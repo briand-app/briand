@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
-import { combinedWait, confirmedWatchlistAnswer, isSimpleGeneralTurn, needsDeepReasoning, requestedAppChange, requestedPublication } from './background-chat.js';
+import { combinedWait, confirmedWatchlistAnswer, isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, requestedAppChange, requestedPublication } from './background-chat.js';
 import { moduleDirectory } from '@briand/shared/module-directory';
 import { ATTACHMENT_PROTOCOL_URI, AttachmentProtocol } from '@briand/shared/attachment-protocol';
 import { join } from 'node:path';
@@ -997,10 +997,20 @@ test('multi-turn conversation preserves earlier attachments, full analysis (>150
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });
 
-test('isSimpleGeneralTurn and needsDeepReasoning route fast general turns while preserving personal and analytical paths', () => {
+test('isSimpleGeneralTurn, needsLiveWebLookup, and needsDeepReasoning route fast general turns while preserving personal, live-web, and analytical paths', () => {
   for (const simple of ['What is the capital of France?', 'Tell me a quick joke', 'How many ounces in a cup?', 'Hi!']) {
     assert.equal(isSimpleGeneralTurn(simple), true, simple);
+    assert.equal(needsLiveWebLookup(simple), false, simple);
     assert.equal(needsDeepReasoning(simple), false, simple);
+  }
+  for (const live of [
+    "What's the weather going to be like today in Miami?",
+    "What's the weather in Miami?",
+    'Who won the Heat game?',
+    'What is the latest Bitcoin price?',
+    'Summarize https://example.com/news',
+  ]) {
+    assert.equal(needsLiveWebLookup(live), true, live);
   }
   for (const personal of [
     'What is on my schedule tomorrow?',

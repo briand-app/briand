@@ -169,15 +169,24 @@ const PERSONAL_OR_RECORD_CUE_PATTERN =
 const DEEP_REASONING_CUE_PATTERN =
   /\b(analyze|analyse|compare|contrast|plan|design|architect|calculate|compute|prove|derive|debug|diagnose|refactor|optimize|code|script|algorithm|strategy|tradeoff|trade-off|step by step|in detail|thoroughly|summarize|review|audit|build|create|save|track|update|delete|chart|csv|budget|portfolio|watchlist)\b/i;
 
+const LIVE_OR_WEB_CUE_PATTERN =
+  /\b(weather|forecast|temperature|rain|snow|storm|wind|humidity|air quality|news|headlines?|score|scores|standings|price|prices|quote|market|crypto|exchange rate|traffic|flight|flights|open now|hours|latest|recent|recently|current|currently|live|right now|breaking|who won|what happened|release|version|search|look up|lookup|google|browse|web|website|url)\b|https?:\/\//i;
+
 /** True when a short turn is plain general knowledge/chitchat that doesn't need
- * pre-inference DWN memory/purge scans or hidden reasoning tokens (tools stay attached). */
+ * pre-inference DWN memory/purge scans (tools stay attached). */
 export function isSimpleGeneralTurn(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > 280) return false;
   return !PERSONAL_OR_RECORD_CUE_PATTERN.test(trimmed);
 }
 
-/** True when a voice turn asks for multi-step analysis, coding, math, or structured work
+/** True when a request likely depends on live/current public web information or URLs,
+ * so reasoning stays enabled for reliable automatic tool calling. */
+export function needsLiveWebLookup(text: string): boolean {
+  return LIVE_OR_WEB_CUE_PATTERN.test(text.trim());
+}
+
+/** True when a turn asks for multi-step analysis, coding, math, or structured work
  * that benefits from hidden reasoning tokens rather than lowest-latency phrasing. */
 export function needsDeepReasoning(text: string): boolean {
   const trimmed = text.trim();
@@ -1474,7 +1483,8 @@ export class BackgroundChatService {
           !finishing &&
           !state.attachments.length &&
           !saved.length &&
-          (skipMemoryScan || (input.voiceMode === true && !needsDeepReasoning(input.text)));
+          skipMemoryScan &&
+          !needsLiveWebLookup(input.text);
         const answer = await inference.run({ execution: 'background', ...(finishing ? { research: false } : {}), ...(input.timeZone ? { userTimeZone: input.timeZone } : {}), ...(input.voiceMode ? { voiceMode: true } : {}), ...(disableReasoning ? { disableReasoning: true } : {}), recordResults: saved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>, messages, memories: recalled, ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}), tools, signal: context.signal, onEvent: event => {
           context.assertActive();
           if (event.type === 'tool') {
