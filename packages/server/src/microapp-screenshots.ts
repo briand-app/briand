@@ -16,7 +16,7 @@ export const MAX_PREVIEW_BYTES_TOTAL = 2_400_000;
 export const DESKTOP_VIEWPORT = { width: 1280, height: 800 } as const;
 export const MOBILE_VIEWPORT = { width: 390, height: 844 } as const;
 
-const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_TIMEOUT_MS = 45_000;
 const CHROMIUM_ARGS = [
   '--no-sandbox',
   '--disable-setuid-sandbox',
@@ -371,7 +371,7 @@ async function attachOfflineRoutes(page: Page, baseUrl: string): Promise<void> {
   });
 }
 
-async function waitForAppSettled(page: Page, settleMs = 700): Promise<void> {
+async function waitForAppSettled(page: Page, settleMs = 550): Promise<void> {
   await page.waitForFunction(
     () => {
       const app = document.getElementById('app');
@@ -380,7 +380,7 @@ async function waitForAppSettled(page: Page, settleMs = 700): Promise<void> {
       if (welcome && !welcome.hidden && (welcome.textContent?.trim().length ?? 0) > 0) return true;
       return false;
     },
-    { timeout: 6_000 },
+    { timeout: 15_000 },
   ).catch(() => {});
   await page.waitForTimeout(settleMs);
 }
@@ -395,11 +395,12 @@ export async function captureAppPreviews(
   let timedOut = false;
   let server: Server | undefined;
   let browser: Browser | undefined;
-  const openContexts: BrowserContext[] = [];
+  let context: BrowserContext | undefined;
+  const shots: AppPreviewScreenshot[] = [];
 
   const timer = setTimeout(() => {
     timedOut = true;
-    for (const ctx of openContexts) void ctx.close().catch(() => {});
+    void context?.close().catch(() => {});
     void browser?.close().catch(() => {});
   }, timeoutMs);
 
@@ -413,9 +414,8 @@ export async function captureAppPreviews(
       ...(executablePath ? { executablePath } : {}),
       args: CHROMIUM_ARGS,
     });
-    if (timedOut) return [];
+    if (timedOut) return sanitizePreviewScreenshots(shots);
 
-    const shots: AppPreviewScreenshot[] = [];
     const seenHashes = new Set<string>();
     let totalBytes = 0;
 
@@ -427,60 +427,74 @@ export async function captureAppPreviews(
       dims: { width: number; height: number },
     ): Promise<boolean> => {
       if (timedOut || shots.length >= maxScreenshots) return false;
-      let buf = await page.screenshot({ type: 'jpeg', quality: 78 });
-      if (buf.byteLength > MAX_PREVIEW_BYTES_EACH) {
-        buf = await page.screenshot({ type: 'jpeg', quality: 60 });
+      try {
+        let buf = await page.screenshot({ type: 'jpeg', quality: 78 });
+        if (buf.byteLength > MAX_PREVIEW_BYTES_EACH) {
+          buf = await page.screenshot({ type: 'jpeg', quality: 60 });
+        }
+        if (buf.byteLength === 0 || buf.byteLength > MAX_PREVIEW_BYTES_EACH) return false;
+        if (totalBytes + buf.byteLength > MAX_PREVIEW_BYTES_TOTAL) return false;
+
+        const digest = createHash('sha256').update(buf).digest('hex');
+        if (seenHashes.has(digest)) return false;
+
+        seenHashes.add(digest);
+        totalBytes += buf.byteLength;
+        shots.push({
+          id,
+          caption,
+          width: dims.width,
+          height: dims.height,
+          viewport,
+          mimeType: 'image/jpeg',
+          data: buf.toString('base64'),
+        });
+        return true;
+      } catch {
+        return false;
       }
-      if (buf.byteLength === 0 || buf.byteLength > MAX_PREVIEW_BYTES_EACH) return false;
-      if (totalBytes + buf.byteLength > MAX_PREVIEW_BYTES_TOTAL) return false;
-
-      const digest = createHash('sha256').update(buf).digest('hex');
-      if (seenHashes.has(digest)) return false;
-
-      seenHashes.add(digest);
-      totalBytes += buf.byteLength;
-      shots.push({
-        id,
-        caption,
-        width: dims.width,
-        height: dims.height,
-        viewport,
-        mimeType: 'image/jpeg',
-        data: buf.toString('base64'),
-      });
-      return true;
     };
 
-    // 1. Desktop overview (sample data) + interactive secondary views + dark mode.
-    const desktopContext = await browser.newContext({
+    // Use a single browser context & page (resizing viewport for mobile) to avoid
+    // paying a second cold service-worker registration + bundle mount in CI/containers.
+    context = await browser.newContext({
       viewport: DESKTOP_VIEWPORT,
       deviceScaleFactor: 1,
       ignoreHTTPSErrors: false,
     });
-    openContexts.push(desktopContext);
-    const desktopPage = await desktopContext.newPage();
-    desktopPage.setDefaultTimeout(6_000);
-    await attachOfflineRoutes(desktopPage, started.baseUrl);
+    const page = await context.newPage();
+    page.setDefaultTimeout(15_000);
+    await attachOfflineRoutes(page, started.baseUrl);
 
-    await desktopPage.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 10_000 });
-    await waitForAppSettled(desktopPage, 700);
-    if (timedOut) return [];
+    await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    await waitForAppSettled(page, 600);
+    if (timedOut) return sanitizePreviewScreenshots(shots);
 
-    await takeShot(desktopPage, 'desktop-overview', 'Desktop · Overview (sample data)', 'desktop', DESKTOP_VIEWPORT);
+    // 1. Desktop overview (sample data).
+    await takeShot(page, 'desktop-overview', 'Desktop · Overview (sample data)', 'desktop', DESKTOP_VIEWPORT);
 
-    // 2. Capture interactive secondary tabs/views on desktop (up to 2).
+    // 2. Mobile responsive overview (390x844, same loaded page — instant media-query + ResizeObserver layout).
+    if (shots.length < maxScreenshots && !timedOut) {
+      await page.setViewportSize(MOBILE_VIEWPORT).catch(() => {});
+      await page.waitForTimeout(300);
+      await takeShot(page, 'mobile-overview', 'Mobile · Overview (sample data)', 'mobile', MOBILE_VIEWPORT);
+      await page.setViewportSize(DESKTOP_VIEWPORT).catch(() => {});
+      await page.waitForTimeout(250);
+    }
+
+    // 3. Interactive secondary tabs/views on desktop (up to 2).
     const seenLabels = new Set<string>();
     let interactiveCaptured = 0;
-    const maxInteractive = Math.min(2, Math.max(0, maxScreenshots - 2));
-    for (let step = 0; step < 3 && interactiveCaptured < maxInteractive && shots.length < maxScreenshots - 1 && !timedOut; step++) {
-      const candidates = await findSafeViewCandidates(desktopPage, seenLabels);
+    const maxInteractive = Math.min(2, Math.max(0, maxScreenshots - shots.length));
+    for (let step = 0; step < 3 && interactiveCaptured < maxInteractive && shots.length < maxScreenshots && !timedOut; step++) {
+      const candidates = await findSafeViewCandidates(page, seenLabels).catch(() => []);
       const next = candidates[0];
       if (!next) break;
       seenLabels.add(next.label.toLowerCase());
-      await desktopPage.mouse.click(next.x, next.y).catch(() => {});
-      await desktopPage.waitForTimeout(500);
+      await page.mouse.click(next.x, next.y).catch(() => {});
+      await page.waitForTimeout(450);
       const captured = await takeShot(
-        desktopPage,
+        page,
         `desktop-${slugId(next.label, `view-${step + 1}`)}`,
         `Desktop · ${next.label} (sample data)`,
         'desktop',
@@ -489,57 +503,39 @@ export async function captureAppPreviews(
       if (captured) interactiveCaptured += 1;
     }
 
-    // 3. Mobile responsive overview (sample data) on a real 390x844 mobile viewport.
-    if (shots.length < maxScreenshots && !timedOut) {
-      const mobileContext = await browser.newContext({
-        viewport: MOBILE_VIEWPORT,
-        deviceScaleFactor: 1,
-        isMobile: true,
-        hasTouch: true,
-        ignoreHTTPSErrors: false,
-      });
-      openContexts.push(mobileContext);
-      const mobilePage = await mobileContext.newPage();
-      mobilePage.setDefaultTimeout(6_000);
-      await attachOfflineRoutes(mobilePage, started.baseUrl);
-
-      await mobilePage.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 10_000 });
-      await waitForAppSettled(mobilePage, 700);
-      if (!timedOut) {
-        await takeShot(mobilePage, 'mobile-overview', 'Mobile · Overview (sample data)', 'mobile', MOBILE_VIEWPORT);
-      }
-      await mobileContext.close().catch(() => {});
-    }
-
     // 4. Desktop dark mode (sample data).
     if (shots.length < maxScreenshots && !timedOut) {
-      await desktopPage.emulateMedia({ colorScheme: 'dark' }).catch(() => {});
-      await desktopPage.evaluate(() => {
+      await page.emulateMedia({ colorScheme: 'dark' }).catch(() => {});
+      await page.evaluate(() => {
         document.documentElement.dataset.theme = 'dark';
       }).catch(() => {});
-      await desktopPage.waitForTimeout(350);
-      await takeShot(desktopPage, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT);
+      await page.waitForTimeout(300);
+      await takeShot(page, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT);
     }
 
     // 5. Connect / Welcome splash screen (when the app renders a distinct splash).
     if (shots.length < maxScreenshots && !timedOut) {
-      await desktopPage.emulateMedia({ colorScheme: 'light' }).catch(() => {});
-      await desktopPage.evaluate(() => {
-        document.documentElement.dataset.theme = 'light';
-      }).catch(() => {});
-      await desktopPage.goto(`${started.baseUrl}/?demo=1&splash=1`, { waitUntil: 'domcontentloaded', timeout: 10_000 });
-      await waitForAppSettled(desktopPage, 500);
-      if (!timedOut) {
-        await takeShot(desktopPage, 'connect-screen', 'Connect screen', 'desktop', DESKTOP_VIEWPORT);
+      try {
+        await page.emulateMedia({ colorScheme: 'light' }).catch(() => {});
+        await page.evaluate(() => {
+          document.documentElement.dataset.theme = 'light';
+        }).catch(() => {});
+        await page.goto(`${started.baseUrl}/?demo=1&splash=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+        await waitForAppSettled(page, 450);
+        if (!timedOut) {
+          await takeShot(page, 'connect-screen', 'Connect screen', 'desktop', DESKTOP_VIEWPORT);
+        }
+      } catch {
+        // Optional splash capture should never discard already-captured demo views.
       }
     }
 
     return sanitizePreviewScreenshots(shots);
   } catch {
-    return [];
+    return sanitizePreviewScreenshots(shots);
   } finally {
     clearTimeout(timer);
-    for (const ctx of openContexts) await ctx.close().catch(() => {});
+    await context?.close().catch(() => {});
     await browser?.close().catch(() => {});
     if (server) {
       await new Promise<void>(resolveClose => server!.close(() => resolveClose()));
