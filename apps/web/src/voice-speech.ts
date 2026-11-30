@@ -296,6 +296,10 @@ export class SpeechPlayer {
     return this.state;
   }
 
+  getAudioContext(): AudioContext | undefined {
+    return this.ctx && this.ctx.state !== 'closed' ? this.ctx : undefined;
+  }
+
   private setState(next: SpeechPlayerState): void {
     if (this.state === next) return;
     this.state = next;
@@ -571,5 +575,104 @@ export class SpeechPlayer {
       this.analyserData = undefined;
       void ctx.close().catch(() => {});
     }
+  }
+}
+
+/** Gentle, non-abrasive Web Audio ambient thinking cue (warm low-passed felt fifths)
+ * that delays onset briefly so quick replies stay silent and fades cleanly on stop. */
+export class ThinkingSoundCue {
+  private timer?: ReturnType<typeof setTimeout>;
+  private active = false;
+  private step = 0;
+  private activeNodes: Array<() => void> = [];
+
+  constructor(private readonly getAudioContext: () => AudioContext | undefined) {}
+
+  start(delayMs = 550): void {
+    if (this.active) return;
+    this.active = true;
+    this.step = 0;
+    this.timer = setTimeout(() => this.pulse(), delayMs);
+  }
+
+  private pulse(): void {
+    if (!this.active) return;
+    const ctx = this.getAudioContext();
+    if (
+      ctx &&
+      (ctx.state as string) === 'running' &&
+      typeof ctx.createOscillator === 'function' &&
+      typeof ctx.createGain === 'function'
+    ) {
+      try {
+        const now = ctx.currentTime;
+        // Soft alternating low-register fifths (C4+G4, D4+A4) through a warm 900 Hz low-pass filter
+        const freqs = this.step % 2 === 0 ? [261.63, 392.0] : [293.66, 440.0];
+        this.step++;
+
+        const master = ctx.createGain();
+        master.gain.setValueAtTime(0.0001, now);
+        master.gain.linearRampToValueAtTime(0.036, now + 0.14);
+        master.gain.exponentialRampToValueAtTime(0.0001, now + 0.92);
+
+        if (typeof ctx.createBiquadFilter === 'function') {
+          const filter = ctx.createBiquadFilter();
+          filter.type = 'lowpass';
+          filter.frequency.setValueAtTime(900, now);
+          master.connect(filter);
+          filter.connect(ctx.destination);
+        } else {
+          master.connect(ctx.destination);
+        }
+
+        const oscs: OscillatorNode[] = [];
+        for (let i = 0; i < freqs.length; i++) {
+          const osc = ctx.createOscillator();
+          const voiceGain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freqs[i], now);
+          voiceGain.gain.setValueAtTime(i === 0 ? 1 : 0.45, now);
+          osc.connect(voiceGain);
+          voiceGain.connect(master);
+          osc.start(now);
+          osc.stop(now + 0.96);
+          oscs.push(osc);
+        }
+
+        const stopNode = () => {
+          try {
+            const t = ctx.currentTime;
+            master.gain.cancelScheduledValues(t);
+            const currentGain = Number.isFinite(master.gain.value) ? master.gain.value : 0.036;
+            master.gain.setValueAtTime(Math.max(0.0001, currentGain), t);
+            master.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
+            for (const osc of oscs) {
+              try {
+                osc.stop(t + 0.12);
+              } catch {}
+            }
+          } catch {}
+        };
+        this.activeNodes.push(stopNode);
+        oscs[0].onended = () => {
+          this.activeNodes = this.activeNodes.filter(item => item !== stopNode);
+        };
+      } catch {
+        // Never disrupt Voice Mode if oscillators are unsupported
+      }
+    }
+    if (this.active) {
+      this.timer = setTimeout(() => this.pulse(), 2100);
+    }
+  }
+
+  stop(): void {
+    this.active = false;
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    const nodes = this.activeNodes.splice(0);
+    for (const stopNode of nodes) stopNode();
   }
 }

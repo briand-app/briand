@@ -311,3 +311,30 @@ test('apps.build checkpoints expose only numeric repair progress and never leak 
     assert.equal(JSON.stringify(view).includes('SECRET_DIAGNOSTICS'), false);
   } finally { await f.close(); }
 });
+
+test('passive background jobs never block the same owner\'s interactive assistant.turn', async () => {
+  const f = await fixture();
+  const runner = new BackgroundJobRunner(f.ledger, { pollMs: 10 });
+  let releasePassive!: () => void;
+  const passiveWork = new Promise<void>(resolve => { releasePassive = resolve; });
+  let passiveStarted = false;
+  runner.register('capture.records', async () => {
+    passiveStarted = true;
+    await passiveWork;
+    return { result: { captured: true } };
+  });
+  runner.register('assistant.turn', async () => ({ result: { ok: true } }));
+  try {
+    const passive = f.ledger.enqueue({ ...request('passive-capture'), kind: 'capture.records' });
+    runner.start();
+    await until(() => passiveStarted);
+    assert.equal(f.ledger.get(alice, passive.id).status, 'running');
+
+    const interactive = f.ledger.enqueue({ ...request('turn-during-passive'), kind: 'assistant.turn' });
+    await until(() => f.ledger.get(alice, interactive.id).status === 'succeeded');
+    assert.equal(f.ledger.get(alice, passive.id).status, 'running');
+
+    releasePassive();
+    await until(() => f.ledger.get(alice, passive.id).status === 'succeeded');
+  } finally { releasePassive(); await runner.close(); await f.close(); }
+});

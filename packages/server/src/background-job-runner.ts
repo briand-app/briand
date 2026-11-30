@@ -33,7 +33,7 @@ export interface JobDiagnosticEvent {
 const APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.suggest', 'apps.build', 'apps.publish', 'apps.refresh'];
 const FAST_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.suggest', 'apps.publish', 'apps.refresh'];
 const BUILD_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.build'];
-type RunnerLane = 'main' | 'app-fast' | 'app-build';
+type RunnerLane = 'main' | 'passive' | 'app-fast' | 'app-build';
 
 const DEFAULT_JOB_TIMEOUT_MS = 3 * 60_000;
 const KIND_TIMEOUT_MS: Partial<Record<BackgroundJobKind, number>> = {
@@ -92,8 +92,8 @@ export class BackgroundJobRunner {
       const fastAppKinds = kinds.filter(kind => FAST_APP_JOB_KINDS.includes(kind));
       const buildAppKinds = kinds.filter(kind => BUILD_APP_JOB_KINDS.includes(kind));
       try {
-        this.fill(interactiveKinds, this.concurrency, 'main', mainKinds);
-        this.fill(passiveKinds, this.concurrency, 'main', mainKinds);
+        this.fill(interactiveKinds, this.concurrency, 'main', interactiveKinds);
+        this.fill(passiveKinds, Math.max(2, Math.floor(this.concurrency / 2)), 'passive', passiveKinds);
       } catch { this.options.onDiagnostic?.({ code: 'BACKGROUND_QUEUE_UNAVAILABLE' }); }
       try {
         this.fill(fastAppKinds, this.appConcurrency, 'app-fast', fastAppKinds);

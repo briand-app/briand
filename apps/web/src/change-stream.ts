@@ -88,12 +88,29 @@ class ChangeStream {
       this.gathered.set(topic, { jobs: [...jobs.values()] });
     } else this.gathered.set(topic, detail);
     clearTimeout(this.debounce.get(topic));
-    this.debounce.set(topic, setTimeout(() => {
+    const flush = () => {
       this.debounce.delete(topic);
       const gathered = this.gathered.get(topic) ?? undefined;
       this.gathered.delete(topic);
       for (const listener of [...this.listeners.get(topic) ?? []]) listener(gathered);
-    }, DEBOUNCE_MS));
+    };
+    // Deliver live answer text and terminal job completions immediately without debounce lag.
+    const urgent =
+      topic === 'jobs' &&
+      Boolean(
+        detail?.jobs?.some(
+          job =>
+            job.status === 'succeeded' ||
+            job.status === 'failed' ||
+            job.progress?.answerReady === true ||
+            (typeof job.progress?.text === 'string' && job.progress.text.length > 0),
+        ),
+      );
+    if (urgent) {
+      flush();
+      return;
+    }
+    this.debounce.set(topic, setTimeout(flush, DEBOUNCE_MS));
   }
 
   private async run(owner: string, signal: AbortSignal): Promise<void> {

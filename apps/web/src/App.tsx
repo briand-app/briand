@@ -828,6 +828,8 @@ export default function App() {
     if (voice.phase !== 'idle') voice.cancel();
     stopReadAloud();
     primeSpeechAudio();
+    // Pre-warm workspace readiness while the user speaks their first turn
+    void browserBackground.ensureReady().catch(() => {});
     setVoiceModeOpen(true);
   }, [stopReadAloud, voice]);
   // A click anywhere in the chat pane puts the cursor in the composer, unless it hit a
@@ -2005,6 +2007,9 @@ export default function App() {
                   : message,
               ),
             );
+          }
+          if (event.type === 'answer-ready' && sameView) {
+            voiceHooks?.onAnswerReady?.(String(event.content || ''));
           }
           if (event.type === 'reasoning' && sameView)
             setMessages(previous =>

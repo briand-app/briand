@@ -163,6 +163,8 @@ export interface InferenceRequest {
   modelOverride?: string;
   /** Server-only reasoning effort hint. */
   reasoningEffort?: 'low' | 'medium' | 'high';
+  /** Skip hidden chain-of-thought reasoning tokens on simple conversational turns. */
+  disableReasoning?: boolean;
   /** The IANA zone of the user's browser, when it sent one. */
   userTimeZone?: string;
   /** True when the reply will be spoken aloud in conversational voice mode. */
@@ -404,7 +406,7 @@ export class OpenRouterClient implements InferenceProvider {
     const messages: ProviderMessage[] = [{ role: 'system', content: input.execution === 'app-planning'
       ? webInstructions + CONTEXT_BOUNDARY + APP_PLANNING_INSTRUCTIONS
       : 'You are Briand, the user’s personal AI sidekick. Your mascot is a dog in glasses: be sharp, warm, loyal and practical, with a light touch of humour; never cutesy, and no dog puns unless the user starts them. Be clear and honest. The user’s memories and records live in their own Enbox wallet. '
-      + `Current server UTC time: ${new Date().toISOString()}. ` + (input.userTimeZone
+      + (input.userTimeZone
         ? `The user’s time zone is ${input.userTimeZone}: times and relative dates they mention are in that zone, and a date-time you write for them carries that zone’s UTC offset. `
         : 'For relative dates, account for the user’s timezone when known; ask if it changes the answer and is unknown. ')
       + (input.execution === 'background'
@@ -426,7 +428,8 @@ export class OpenRouterClient implements InferenceProvider {
       + 'Recalled memories may be stale facts; prioritize corrections in the current conversation. '
       + (input.voiceMode
         ? 'The user is speaking with you in live voice mode and will hear your reply read aloud. Write naturally for speech: be concise and conversational (typically 1–4 short sentences unless they ask for detail), avoid markdown headings, bullet lists, tables, raw URLs, code syntax, or special symbols that sound awkward aloud, and phrase figures clearly. All your tools, memory recall, DWN saves, and review cards still work normally—if you put a review card, permission prompt, chart, or app preview on screen, mention it briefly so the user knows to look. '
-        : '') }, ...recordMessages, ...memoryMessages, ...attachmentMessages, ...history];
+        : '')
+      + `Current server UTC time: ${new Date().toISOString().slice(0, 16)}Z.` }, ...recordMessages, ...memoryMessages, ...attachmentMessages, ...history];
     let usage = emptyUsage();
     const subagents: AgentRun[] = [];
     const reasoningDetails: unknown[] = [];
@@ -516,7 +519,7 @@ export class OpenRouterClient implements InferenceProvider {
       const separator = content ? '\n\n' : '';
       let raw = '', shown = 0;
       currentRound = { round, phase, startedAt: Date.now(), toolStartIdx: toolRuns.length, agentStartIdx: subagents.length };
-      const completion = await this.complete(messages, { signal, tools: definitions, maxTokens: 8192, purpose: 'answer', model: runModel, reasoningEffort: input.reasoningEffort, onDelta: delta => {
+      const completion = await this.complete(messages, { signal, tools: definitions, maxTokens: 8192, purpose: 'answer', model: runModel, disableReasoning: input.disableReasoning, reasoningEffort: input.reasoningEffort, onDelta: delta => {
         raw += delta;
         const visible = visibleBeforeDsml(raw);
         if (visible.length > shown) { emit({ type: 'delta', content: (shown ? '' : separator) + visible.slice(shown) }); shown = visible.length; stepText = separator + visible; }

@@ -172,7 +172,7 @@ const defaultTriggerKeyByLedger = new WeakMap<FleetLedger, Buffer>();
 
 /** The request never got an answer from the worker (as opposed to the worker refusing it). */
 /** How long a machine that answered is trusted to still be up without asking the provisioner again. Well under the idle time. */
-const VERIFIED_AWAKE_MS = 20_000;
+const VERIFIED_AWAKE_MS = 45_000;
 function isWorkerUnreachable(error: unknown): boolean {
   const code = (error as { code?: string } | undefined)?.code;
   return code === 'WORKER_TIMEOUT' || code === 'WORKER_UNREACHABLE';

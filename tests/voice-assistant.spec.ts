@@ -35,10 +35,12 @@ async function installMockAudioAndMic(page: Page, options: { playbackMs?: number
     ({ playDelayMs }) => {
       const stoppedTracks: string[] = [];
       const playedSources: number[] = [];
+      const thinkingOscillators: Array<{ freq: number; stopped: boolean }> = [];
       let stoppedPlaybackCount = 0;
       (window as any).__voiceAssistantTest = {
         stoppedTracks,
         playedSources,
+        thinkingOscillators,
         get stoppedPlaybackCount() {
           return stoppedPlaybackCount;
         },
@@ -121,12 +123,52 @@ async function installMockAudioAndMic(page: Page, options: { playbackMs?: number
       class MockAudioContext {
         state = 'running';
         sampleRate = 16000;
+        currentTime = 1.0;
         destination = {};
         resume() {
           return Promise.resolve();
         }
         close() {
           return Promise.resolve();
+        }
+        createGain() {
+          return {
+            gain: {
+              value: 0.02,
+              setValueAtTime() {},
+              linearRampToValueAtTime() {},
+              exponentialRampToValueAtTime() {},
+              cancelScheduledValues() {},
+            },
+            connect() {},
+          };
+        }
+        createBiquadFilter() {
+          return {
+            type: 'lowpass',
+            frequency: { setValueAtTime() {} },
+            connect() {},
+          };
+        }
+        createOscillator() {
+          const entry = { freq: 0, stopped: false };
+          const osc = {
+            type: 'sine',
+            onended: null as (() => void) | null,
+            frequency: {
+              setValueAtTime(f: number) {
+                entry.freq = f;
+              },
+            },
+            connect() {},
+            start() {
+              thinkingOscillators.push(entry);
+            },
+            stop() {
+              entry.stopped = true;
+            },
+          };
+          return osc;
         }
         createBuffer(_ch: number, len: number, sr: number) {
           return { duration: len / sr, length: len, numberOfChannels: 1, sampleRate: sr, getChannelData: () => new Float32Array(len) };
@@ -452,4 +494,113 @@ test('hides Voice Mode trigger and Read Aloud when ttsReady is false', async ({ 
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect(page.locator('.message-assistant')).toContainText('design sync');
   await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toHaveCount(0);
+});
+
+test('Voice Mode plays gentle thinking sound cue only on slower turns and stops cleanly when speaking starts', async ({ page }) => {
+  await installMockAudioAndMic(page, { playbackMs: 180 });
+  await mockBrowserData(page, { connected: true });
+
+  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
+  const wavPayload = makeSyntheticWavBytes();
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>(resolve => { releaseTurn = resolve; });
+
+  await page.route(
+    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const method = request.method();
+      const body = request.postData() ? request.postDataJSON() : undefined;
+      const json = (data: unknown, status = 200) =>
+        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+
+      if (path === '/api/status') {
+        return json({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+          speechReady: true,
+          ttsReady: true,
+          ttsDefaultVoice: 'en_paul_neutral',
+          ttsVoices: VOICES,
+        });
+      }
+      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/inference/transcribe') {
+        return json({
+          text: 'Check my schedule carefully',
+          model: 'mistralai/voxtral-mini-transcribe-3-0',
+          durationSeconds: 1.2,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 15, cost: 0.0001 },
+        });
+      }
+      if (path === '/api/inference/speak') {
+        return route.fulfill({ status: 200, contentType: 'audio/mpeg', body: wavPayload });
+      }
+      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
+      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
+      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
+      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+      if (recordPath) {
+        const [, type, id] = recordPath;
+        const collection = records[type];
+        if (method === 'GET') return json({ records: collection });
+        if (method === 'POST') {
+          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
+          collection.push(record);
+          return json({ record });
+        }
+        if (method === 'PATCH') {
+          const record = collection.find(item => item.id === id);
+          Object.assign(record, body.changes);
+          return json({ record });
+        }
+      }
+      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
+      if (history) {
+        const [, id, kind] = history;
+        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+      }
+      return json({ error: `Unexpected endpoint ${path}` }, 500);
+    },
+  );
+
+  // Hold the POST /api/background/jobs response briefly so thinking phase exceeds the 550ms onset delay
+  await mockBackgroundApi(page, records, { answer: 'Your schedule looks clear tomorrow.' });
+  await page.route('**/api/background/jobs', async route => {
+    if (route.request().method() === 'POST') {
+      await turnGate;
+    }
+    await route.fallback();
+  });
+  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
+  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Start voice mode', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Briand voice mode' });
+  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible();
+
+  await page.waitForTimeout(250);
+  await dialog.getByRole('button', { name: 'Send spoken turn', exact: true }).click();
+  await expect(dialog.getByRole('heading', { name: 'Thinking…' })).toBeVisible();
+
+  // Wait past the 550ms onset delay and confirm gentle low-register thinking tones started
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__voiceAssistantTest.thinkingOscillators.length), { timeout: 2500 })
+    .toBeGreaterThanOrEqual(2);
+
+  // Release the turn; once speaking finishes and returns to Listening…, all oscillators are stopped
+  releaseTurn();
+  await expect(dialog.locator('.voice-caption-assistant')).toContainText('schedule looks clear');
+  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible({ timeout: 5000 });
+  const allStopped = await page.evaluate(() =>
+    (window as any).__voiceAssistantTest.thinkingOscillators.every((o: { stopped: boolean }) => o.stopped),
+  );
+  expect(allStopped).toBe(true);
 });

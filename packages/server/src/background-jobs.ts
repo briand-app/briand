@@ -89,7 +89,7 @@ export class BackgroundJobLedger {
     if (options.path !== ':memory:') chmodSync(options.path, 0o600);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = FULL;
+      PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
       PRAGMA secure_delete = ON;
@@ -203,6 +203,7 @@ export class BackgroundJobLedger {
       checkpoint || conversationProgress || userMessageProgress || appRepairs !== undefined || appFormatRepairs !== undefined
         ? {
             ...(typeof checkpoint?.partialText === 'string' ? { text: checkpoint.partialText } : {}),
+            ...(checkpoint?.answerReady === true ? { answerReady: true } : {}),
             ...(typeof checkpoint?.activity === 'string' && checkpoint.activity.trim() ? { activity: checkpoint.activity.slice(0, 120) } : {}),
             ...(Array.isArray(checkpoint?.steps) ? { steps: checkpoint.steps.slice(-12) } : {}),
             ...(conversationProgress ? { conversation: conversationProgress } : {}),

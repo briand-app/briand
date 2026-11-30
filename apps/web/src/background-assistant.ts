@@ -95,6 +95,7 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
   let conversationId: string | undefined;
   let userMessageId: string | undefined;
   let displayed = '';
+  let answerReadyEmitted = false;
   const requestedModules = new Set<string>();
   const emittedSteps = new Set<string>();
   // The job's progress (including the reply as it is written) arrives over the change stream.
@@ -126,6 +127,10 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
     }
     if (progress?.text && progress.text.startsWith(displayed) && progress.text.length > displayed.length) {
       input.onEvent({ type: 'delta', content: progress.text.slice(displayed.length) }); displayed = progress.text;
+    }
+    if (progress?.answerReady && !answerReadyEmitted && typeof progress.text === 'string' && progress.text.trim()) {
+      answerReadyEmitted = true;
+      input.onEvent({ type: 'answer-ready', content: progress.text });
     }
     if (job.status === 'succeeded') {
       const result = job.result as { conversation: Conversation; userMessage: Message; assistantMessage: Message; run?: Run };

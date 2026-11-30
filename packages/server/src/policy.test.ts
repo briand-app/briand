@@ -152,3 +152,38 @@ test('GuardedInferenceProvider inspects conversation attachments in context stag
   assert.deepEqual(h.received[0].attachments, []);
   assert.equal(result.policy?.contextQuarantined, true);
 });
+
+test('input and context safety checks run concurrently and output check strips systemPrompt and rounds', async () => {
+  let activePreflight = 0;
+  let maxConcurrentPreflight = 0;
+  let outputPayload: unknown;
+  const h = setup(
+    async input => {
+      if (input.stage === 'input' || input.stage === 'context') {
+        activePreflight++;
+        maxConcurrentPreflight = Math.max(maxConcurrentPreflight, activePreflight);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        activePreflight--;
+      }
+      if (input.stage === 'output') outputPayload = input.content;
+      return verdict(true);
+    },
+    async () => ({
+      ...answer('Clean reply.'),
+      systemPrompt: 'LARGE_SYSTEM_PROMPT_SHOULD_BE_OMITTED',
+      rounds: [{ round: 1, assistantText: 'DUPLICATE_ROUND_PAYLOAD' }] as any,
+      generationIds: ['gen-123'],
+    }),
+  );
+  const result = await h.guarded.run({
+    ...h.request,
+    messages: [{ role: 'assistant', content: 'Earlier turn.' }, ...h.request.messages],
+    memories: [{ id: 'm-1', content: 'User likes tea.' }],
+  });
+  assert.equal(result.content, 'Clean reply.');
+  assert.equal(maxConcurrentPreflight, 2, 'input and context safety checks should run in parallel');
+  const serializedOutput = JSON.stringify(outputPayload);
+  assert.equal(serializedOutput.includes('LARGE_SYSTEM_PROMPT_SHOULD_BE_OMITTED'), false);
+  assert.equal(serializedOutput.includes('DUPLICATE_ROUND_PAYLOAD'), false);
+  assert.equal(serializedOutput.includes('gen-123'), true);
+});
