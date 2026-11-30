@@ -42,6 +42,7 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     webSearch: env.ENBOX_WEB_SEARCH !== 'off',
     attachmentModel: env.ENBOX_ATTACHMENT_MODEL || 'google/gemini-3.1-flash-lite',
     imageModel: env.ENBOX_IMAGE_MODEL || 'google/gemini-3.1-flash-image',
+    speechModel: env.ENBOX_SPEECH_MODEL || 'mistralai/voxtral-mini-transcribe-3-0',
     usageDatabase,
     entitlementsDatabase,
     entitlementsEnforced: env.ENBOX_ENTITLEMENTS_ENFORCED === 'true',

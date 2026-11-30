@@ -51,6 +51,8 @@ import {
   api,
   API_BASE,
   ApiError,
+  clearInferenceSessionToken,
+  transcribeSpeech,
   type Activity,
   type Conversation,
   type Memory,
@@ -99,6 +101,13 @@ import AttachmentComposer, {
   applyAttachmentProgress,
   type DraftAttachment,
 } from './AttachmentComposer';
+import {
+  useVoiceDictation,
+  VoiceDictationBar,
+  VoiceDictationButton,
+  VoiceDictationNotice,
+} from './VoiceDictation';
+import type { CapturedVoiceAudio } from './voice-capture';
 import MessageAttachments from './MessageAttachments';
 import { browserAttachments } from './attachment-store';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
@@ -619,6 +628,81 @@ export default function App() {
   >(undefined);
   const messageEnd = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const composerSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const handleVoiceBeforeStart = useCallback(() => {
+    const el = composer.current;
+    const currentText = draftRef.current;
+    if (!el) {
+      composerSelectionRef.current = { start: currentText.length, end: currentText.length };
+      return;
+    }
+    const isFocused = document.activeElement === el;
+    const start = el.selectionStart ?? currentText.length;
+    const end = el.selectionEnd ?? currentText.length;
+    if (!isFocused && start === 0 && end === 0 && currentText.length > 0) {
+      composerSelectionRef.current = { start: currentText.length, end: currentText.length };
+    } else {
+      composerSelectionRef.current = { start, end };
+    }
+  }, []);
+  const handleVoiceTranscribe = useCallback(async (audio: CapturedVoiceAudio, signal: AbortSignal) => {
+    const owner = browserData.getSnapshot().did;
+    if (!owner) throw new Error('Connect your wallet before using voice dictation.');
+    const enbox = await browserData.localAccess(owner);
+    retrySignInNow();
+    await ensureInferenceSession(enbox);
+    if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+    try {
+      const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal);
+      return result.text;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && !signal.aborted) {
+        clearInferenceSessionToken();
+        retrySignInNow();
+        await ensureInferenceSession(enbox);
+        if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+        const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal);
+        return result.text;
+      }
+      throw err;
+    }
+  }, []);
+  const handleVoiceTranscript = useCallback((spokenText: string) => {
+    const saved = composerSelectionRef.current;
+    composerSelectionRef.current = null;
+    let nextCaret = 0;
+    setDraft(prev => {
+      const start = Math.max(0, Math.min(prev.length, saved?.start ?? prev.length));
+      const end = Math.max(start, Math.min(prev.length, saved?.end ?? start));
+      const before = prev.slice(0, start);
+      const after = prev.slice(end);
+      const leadingSpace = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+      const trailingSpace = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+      const combined = `${before}${leadingSpace}${spokenText}${trailingSpace}${after}`.slice(0, 24_000);
+      nextCaret = Math.min(combined.length, before.length + leadingSpace.length + spokenText.length);
+      return combined;
+    });
+    requestAnimationFrame(() => {
+      const el = composer.current;
+      if (el && !el.disabled) {
+        el.focus();
+        try {
+          el.setSelectionRange(nextCaret, nextCaret);
+        } catch {}
+      }
+    });
+  }, []);
+  const voice = useVoiceDictation({
+    enabled: dataConnected && status?.speechReady === true,
+    disabled: loadingChat || (busy && !!draftAttachments.length),
+    onBeforeStart: handleVoiceBeforeStart,
+    onTranscribe: handleVoiceTranscribe,
+    onTranscript: handleVoiceTranscript,
+  });
+  const voiceCancelRef = useRef(voice.cancel);
+  voiceCancelRef.current = voice.cancel;
   // A click anywhere in the chat pane puts the cursor in the composer, unless it hit a
   // control or ended a text selection. Touch devices are skipped: a tap would open the keyboard.
   const focusComposerFromPane = useCallback((event: { target: EventTarget | null }) => {
@@ -1048,6 +1132,7 @@ export default function App() {
     selectionGeneration.current++;
     dataGeneration.current++;
     controller.current?.abort();
+    voiceCancelRef.current();
     outgoingDraft.current = undefined;
     setSelected(null);
     setMessages([]);
@@ -2882,17 +2967,23 @@ export default function App() {
                 <span>Allow attachment access to open the files in this chat.</span>
                 <button disabled={busy || enablingAttachments} onClick={() => void enableAttachments()}>Enable attachments</button>
               </div>}
-              <form className={`composer ${draggingFiles ? 'attachment-dragging' : ''}`} onSubmit={e => void send(e)}>
-                <AttachmentComposer files={draftAttachments} onRemove={id => void removeAttachment(id)} disabled={busy || !!removingAttachment}
+              <form className={`composer ${draggingFiles ? 'attachment-dragging' : ''} ${voice.phase !== 'idle' ? 'voice-active' : ''}`} onSubmit={e => { if (voice.phase !== 'idle') { e.preventDefault(); return; } void send(e); }}>
+                <AttachmentComposer files={draftAttachments} onRemove={id => void removeAttachment(id)} disabled={busy || !!removingAttachment || voice.phase !== 'idle'}
                   authorized={attachmentsAllowed} enabling={enablingAttachments} onEnable={() => void enableAttachments()} connected={dataConnected} />
+                <VoiceDictationNotice message={voice.notice} onDismiss={voice.dismissNotice} />
                 <textarea
                   ref={composer}
                   aria-label="Message Briand"
-                  placeholder={selected ? 'Reply to Briand…' : 'Ask Briand anything, or share something worth remembering…'}
+                  placeholder={voice.phase === 'recording' ? 'Listening…' : voice.phase === 'transcribing' ? 'Transcribing…' : selected ? 'Reply to Briand…' : 'Ask Briand anything, or share something worth remembering…'}
                   value={draft}
+                  readOnly={voice.phase !== 'idle'}
                   onChange={e => setDraft(e.target.value)}
                   onPaste={pasteFiles}
                   onKeyDown={e => {
+                    if (voice.phase !== 'idle') {
+                      if (e.key === 'Enter' && !e.shiftKey) e.preventDefault();
+                      return;
+                    }
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); }
                     else if (e.key === 'ArrowUp' && !draft && canManageChatTurns && lastUserMessageId) {
                       const lastUser = shownMessages.find(message => message.id === lastUserMessageId);
@@ -2904,17 +2995,37 @@ export default function App() {
                   disabled={loadingChat || (busy && !!draftAttachments.length)}
                 />
                 <div className="composer-bottom">
-                  <div className="composer-left-actions">
-                    <AttachmentPicker onFiles={addFiles} disabled={busy || !!removingAttachment || enablingAttachments} />
-                  </div>
-                  {(busy || conversationWork.length > 0) ? <button type="button" className="send-button stop" disabled={stopping} aria-label="Stop response" title="Stop response"
-                    onClick={() => void stopTurn()}>
-                    <Square size={14} fill="currentColor" />
-                  </button> : <button className="send-button" type="submit"
-                    disabled={(!draft.trim() && !draftAttachments.length) || loadingChat || enablingAttachments || !!removingAttachment || (dataConnected && !!draftAttachments.length && !attachmentsAllowed)}
-                    aria-label={needsRenewal ? 'Renew wallet access to send' : 'Send message'}>
-                    <ArrowUp size={19} />
-                  </button>}
+                  {voice.phase !== 'idle' ? (
+                    <VoiceDictationBar
+                      phase={voice.phase}
+                      elapsedMs={voice.elapsedMs}
+                      levelRef={voice.levelRef}
+                      onCancel={voice.cancel}
+                      onFinish={() => void voice.finish()}
+                    />
+                  ) : (
+                    <>
+                      <div className="composer-left-actions">
+                        <AttachmentPicker onFiles={addFiles} disabled={busy || !!removingAttachment || enablingAttachments} />
+                      </div>
+                      <div className="composer-right-actions">
+                        {voice.available && !(busy || conversationWork.length > 0) && (
+                          <VoiceDictationButton
+                            disabled={loadingChat || enablingAttachments || !!removingAttachment}
+                            onStart={() => void voice.start()}
+                          />
+                        )}
+                        {(busy || conversationWork.length > 0) ? <button type="button" className="send-button stop" disabled={stopping} aria-label="Stop response" title="Stop response"
+                          onClick={() => void stopTurn()}>
+                          <Square size={14} fill="currentColor" />
+                        </button> : <button className="send-button" type="submit"
+                          disabled={(!draft.trim() && !draftAttachments.length) || loadingChat || enablingAttachments || !!removingAttachment || (dataConnected && !!draftAttachments.length && !attachmentsAllowed)}
+                          aria-label={needsRenewal ? 'Renew wallet access to send' : 'Send message'}>
+                          <ArrowUp size={19} />
+                        </button>}
+                      </div>
+                    </>
+                  )}
                 </div>
               </form>
               <p className="composer-footnote">

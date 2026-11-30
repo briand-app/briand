@@ -79,6 +79,7 @@ export interface ModelRouting {
 
 export interface Status {
   inferenceReady: boolean;
+  speechReady?: boolean;
   version?: string;
   authenticated?: boolean;
   principal?: string;
@@ -317,6 +318,25 @@ export interface ProtocolAction {
   authorized?: boolean;
   grantWorker?: { slotIndex: number; workerName: string; allowWrite?: boolean };
   subagent?: import('@briand/shared/record-schema').SubagentRunTelemetry;
+}
+
+export interface SpeechTranscriptionResponse {
+  text: string;
+  model: string;
+  durationSeconds?: number;
+  usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number; cost?: number };
+}
+
+export async function transcribeSpeech(
+  body: { audio: string; format: 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3'; language?: string },
+  signal?: AbortSignal,
+): Promise<SpeechTranscriptionResponse> {
+  return api<SpeechTranscriptionResponse>('/inference/transcribe', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+    timeoutMs: 35_000,
+  });
 }
 
 export async function submitFeedback(bundle: SharedFeedbackBundle): Promise<{

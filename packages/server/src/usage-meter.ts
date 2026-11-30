@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isLosslessNumber, parse as parseLossless } from 'lossless-json';
 
-export type UsagePurpose='answer'|'specialist'|'safety'|'memory'|'web-search'|'media';
+export type UsagePurpose='answer'|'specialist'|'safety'|'memory'|'web-search'|'media'|'speech';
 export interface UsageScope {accountId:string;operationId:string;purpose:UsagePurpose}
 const scopes=new AsyncLocalStorage<UsageScope>();
 export function currentUsageScope(): Readonly<UsageScope> | undefined { return scopes.getStore(); }
@@ -33,7 +33,7 @@ export interface UsageMeterOptions {
  /** Called after an attempt settles in the ledger. */
  onAttemptSettled?:(scope:UsageScope)=>void;
 }
-const purposes=new Set<UsagePurpose>(['answer','specialist','safety','memory','web-search','media']);
+const purposes=new Set<UsagePurpose>(['answer','specialist','safety','memory','web-search','media','speech']);
 const MAX_FRAME_BYTES=262_144;
 const MAX_JSON_BYTES=1_048_576;
 const numeric=(value:unknown):number|undefined=>{

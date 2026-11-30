@@ -1,6 +1,6 @@
 /*
   Strict-Transport-Security: max-age=31536000; includeSubDomains
-  Permissions-Policy: geolocation=(), payment=(), usb=()
+  Permissions-Policy: geolocation=(), payment=(), usb=(), microphone=(self)
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: DENY
@@ -27,6 +27,8 @@
 
 /assets/microapp-preview.html
   Cache-Control: public, max-age=0, must-revalidate
+  ! Permissions-Policy
+  Permissions-Policy: geolocation=(), payment=(), usb=(), microphone=()
   ! X-Frame-Options
   X-Frame-Options: SAMEORIGIN
   ! Content-Security-Policy
@@ -34,6 +36,8 @@
 
 /assets/microapp-preview
   Cache-Control: public, max-age=0, must-revalidate
+  ! Permissions-Policy
+  Permissions-Policy: geolocation=(), payment=(), usb=(), microphone=()
   ! X-Frame-Options
   X-Frame-Options: SAMEORIGIN
   ! Content-Security-Policy

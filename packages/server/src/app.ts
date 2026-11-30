@@ -13,6 +13,7 @@ import type { UsageLedger } from './usage-ledger.js';
 import { withUsageScope } from './usage-meter.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
 import type { ImageGenerator } from './image-generation.js';
+import type { SpeechAudioFormat, SpeechTranscriptionProvider } from './speech-transcription.js';
 import { LocalCodeSandboxRunner, type CodeSandboxRunner } from './code-sandbox.js';
 import { createWebFetchTool } from './web-fetch.js';
 import type { SafetyChecker } from './safety-classifier.js';
@@ -36,7 +37,7 @@ import { buildAccountOverview } from './account-overview.js';
 import { FeedbackValidationError, type FeedbackStore } from './feedback-store.js';
 import { OnboardingHandoffError, OnboardingStorageHandoffStore } from './onboarding-handoff.js';
 
-export interface AppOptions { auth:InferenceAuth; inference?:InferenceProvider; safety?:SafetyChecker; protectedValues?:string[]; origin?:string; production?:boolean; turns?:InferenceTurns; searchTools?:()=>readonly InferenceTool[]; webFetchTool?:()=>InferenceTool; codeSandbox?:CodeSandboxRunner; usageLedger?:UsageLedger; attachmentAnalyzer?:Pick<AttachmentAnalyzer,'analyze'>; imageGenerator?:Pick<ImageGenerator,'model'|'generate'>; fleetLedger?:FleetLedger; coordinator?:CloudCoordinator; machineProvisioner?:MachineProvisioner; oauthIssuer?:OAuthIssuer; oauthMasterKey?:string; oauthDbPath?:string; publicIssuerUrl?:string; walletConnectUrl?:string; walletOrigins?:readonly string[]; defaultDwnEndpoints?:readonly string[]; didResolver?:ConnectAuthenticationResolver; didDhtNetwork?:DidDhtNetworkConfig; dwnRpcClient?:EnboxRpc; appPublisher?:AppPublisher; dataSources?:AppDataSources; appModelVariants?:readonly AppModelVariant[]; entitlementLedger?:EntitlementLedger; blindTokenVerifier?:BriandBlindTokenVerifier; feedbackStore?:FeedbackStore; adminRouter?:express.Router; adminOrigins?:readonly string[]; adminHost?:string; adminHtmlPath?:string; webDistDir?:string; provider?:'cloudflare'|'local'; mintUrl?:string; dwnEastUrl?:string; dwnWestUrl?:string; dwnEastAdminToken?:string; dwnWestAdminToken?:string; onStateDirty?:()=>void; onStateFlush?:()=>Promise<void> }
+export interface AppOptions { auth:InferenceAuth; inference?:InferenceProvider; safety?:SafetyChecker; protectedValues?:string[]; origin?:string; production?:boolean; turns?:InferenceTurns; searchTools?:()=>readonly InferenceTool[]; webFetchTool?:()=>InferenceTool; codeSandbox?:CodeSandboxRunner; usageLedger?:UsageLedger; attachmentAnalyzer?:Pick<AttachmentAnalyzer,'analyze'>; imageGenerator?:Pick<ImageGenerator,'model'|'generate'>; speechTranscriber?:Pick<SpeechTranscriptionProvider,'transcribe'>; fleetLedger?:FleetLedger; coordinator?:CloudCoordinator; machineProvisioner?:MachineProvisioner; oauthIssuer?:OAuthIssuer; oauthMasterKey?:string; oauthDbPath?:string; publicIssuerUrl?:string; walletConnectUrl?:string; walletOrigins?:readonly string[]; defaultDwnEndpoints?:readonly string[]; didResolver?:ConnectAuthenticationResolver; didDhtNetwork?:DidDhtNetworkConfig; dwnRpcClient?:EnboxRpc; appPublisher?:AppPublisher; dataSources?:AppDataSources; appModelVariants?:readonly AppModelVariant[]; entitlementLedger?:EntitlementLedger; blindTokenVerifier?:BriandBlindTokenVerifier; feedbackStore?:FeedbackStore; adminRouter?:express.Router; adminOrigins?:readonly string[]; adminHost?:string; adminHtmlPath?:string; webDistDir?:string; provider?:'cloudflare'|'local'; mintUrl?:string; dwnEastUrl?:string; dwnWestUrl?:string; dwnEastAdminToken?:string; dwnWestAdminToken?:string; onStateDirty?:()=>void; onStateFlush?:()=>Promise<void> }
 const text=(value:unknown,label:string,max=32000)=>{if(typeof value!=='string'||!value.trim()||value.length>max)throw new TurnError(400,`${label} must contain 1–${max} characters.`);return value;};
 const exact=(value:Record<string,unknown>,keys:string[])=>{if(Object.keys(value).some(key=>!keys.includes(key)))throw new TurnError(400,'Unsupported request fields.');};
 function contextInput(value:Record<string,unknown>):{messages:ChatMessage[];memories:MemoryContext[];coordinate:boolean}{
@@ -85,7 +86,7 @@ const errorMessage=(error:unknown,expandedSecrets:readonly string[]=[])=>error i
 
 /** No DWN, wallet delegate, filesystem persistence or user-record API lives here.
  * The browser supplies bounded untrusted context and owns every data operation. */
-export function createApp({auth,inference,safety,protectedValues,origin,production=false,turns=new InferenceTurns(),searchTools,webFetchTool,codeSandbox,usageLedger,attachmentAnalyzer,imageGenerator,fleetLedger,coordinator:passedCoordinator,machineProvisioner,oauthIssuer,oauthMasterKey,oauthDbPath,publicIssuerUrl,walletConnectUrl,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,appPublisher,dataSources,appModelVariants,entitlementLedger,blindTokenVerifier,feedbackStore,adminRouter,adminOrigins,adminHost,adminHtmlPath,webDistDir=resolve('apps/web/dist'),provider,mintUrl,dwnEastUrl,dwnWestUrl,dwnEastAdminToken,dwnWestAdminToken,onStateDirty,onStateFlush}:AppOptions){
+export function createApp({auth,inference,safety,protectedValues,origin,production=false,turns=new InferenceTurns(),searchTools,webFetchTool,codeSandbox,usageLedger,attachmentAnalyzer,imageGenerator,speechTranscriber,fleetLedger,coordinator:passedCoordinator,machineProvisioner,oauthIssuer,oauthMasterKey,oauthDbPath,publicIssuerUrl,walletConnectUrl,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,appPublisher,dataSources,appModelVariants,entitlementLedger,blindTokenVerifier,feedbackStore,adminRouter,adminOrigins,adminHost,adminHtmlPath,webDistDir=resolve('apps/web/dist'),provider,mintUrl,dwnEastUrl,dwnWestUrl,dwnEastAdminToken,dwnWestAdminToken,onStateDirty,onStateFlush}:AppOptions){
  const management = new WorkspaceManagementVerifier({ rpc: dwnRpcClient, didResolver, didDhtNetwork, defaultDwnEndpoints, production });
  auth.configureManagementVerifier((owner, grantId) => management.check(owner, grantId));
  const app=express();app.disable('x-powered-by');app.enable('case sensitive routing');
@@ -94,6 +95,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  const expandedSecrets=expandProtectedSecrets([...(protectedValues??[]),oauthMasterKey,dwnEastAdminToken,dwnWestAdminToken]);
  const pending=new Set<string>();
  const mediaPending=new Map<string,AbortController>();
+ const speechPending=new Map<string,AbortController>();
  const limits=new Map<string,{count:number;until:number}>();
  const configuredOrigins=(origin||'').split(',').map(item=>item.trim()).filter(Boolean).map(item=>new URL(item).origin);
  const allowEnboxPagesPreview=configuredOrigins.includes('https://enbox.pages.dev');
@@ -154,8 +156,8 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  ];
  // Called first on shutdown: open streams would otherwise hold the server's drain open.
  app.locals.closeChanges=()=>{changes.close();for(const stop of stopChanges.splice(0))stop();};
- app.locals.waitForIdle=async(timeoutMs:number)=>{const deadline=Date.now()+timeoutMs;while((turns.size||pending.size||mediaPending.size)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,25));return !turns.size&&!pending.size&&!mediaPending.size;};
- app.locals.closeInference=()=>{app.locals.closeChanges();turns.closeAll();for(const controller of mediaPending.values())controller.abort();if(!ownedOAuthIssuer)activeOAuthIssuer.sealer.setEnclaveSessionBridge?.(undefined);void mcpRegistry?.close();void management.close();void coordinator.close();ownedFleetLedger?.close();ownedOAuthIssuer?.close();};
+ app.locals.waitForIdle=async(timeoutMs:number)=>{const deadline=Date.now()+timeoutMs;while((turns.size||pending.size||mediaPending.size||speechPending.size)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,25));return !turns.size&&!pending.size&&!mediaPending.size&&!speechPending.size;};
+ app.locals.closeInference=()=>{app.locals.closeChanges();turns.closeAll();for(const controller of mediaPending.values())controller.abort();for(const controller of speechPending.values())controller.abort();if(!ownedOAuthIssuer)activeOAuthIssuer.sealer.setEnclaveSessionBridge?.(undefined);void mcpRegistry?.close();void management.close();void coordinator.close();ownedFleetLedger?.close();ownedOAuthIssuer?.close();};
  app.use((req,res,next)=>{
   const pathLower=req.path.toLowerCase();
   const isStateMutation=(['POST','PATCH','PUT','DELETE'].includes(req.method)&&(pathLower.startsWith('/api/')||pathLower.startsWith('/oauth/')||pathLower.startsWith('/mcp')||pathLower.startsWith('/wallet/connect/')))||(req.method==='GET'&&pathLower==='/oauth/authorize');
@@ -166,11 +168,11 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
    res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Headers','Content-Type');res.setHeader('Access-Control-Allow-Methods','POST, OPTIONS');res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');
    if(req.method==='OPTIONS')return res.status(204).end();return next();
   }
-  res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');res.setHeader('X-Frame-Options','DENY');
+  res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');res.setHeader('X-Frame-Options','DENY');res.setHeader('Permissions-Policy','geolocation=(), payment=(), usb=(), microphone=(self)');
   if(production)res.setHeader('Strict-Transport-Security','max-age=31536000; includeSubDomains');
   res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob: https://wallet.enbox.id https://orange-enbox-wallet.pages.dev; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
   if(/^\/assets\/schema-validation\.worker-/.test(pathLower))res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'");
-  if(pathLower==='/assets/microapp-preview.html'){res.setHeader('X-Frame-Options','SAMEORIGIN');res.setHeader('Cache-Control','public, max-age=0, must-revalidate');res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self' blob:; style-src 'unsafe-inline' https:; font-src data: https:; connect-src https:; img-src data: blob: https:; media-src data: blob: https:; frame-src https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");}
+  if(pathLower==='/assets/microapp-preview.html'){res.setHeader('X-Frame-Options','SAMEORIGIN');res.setHeader('Permissions-Policy','geolocation=(), payment=(), usb=(), microphone=()');res.setHeader('Cache-Control','public, max-age=0, must-revalidate');res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self' blob:; style-src 'unsafe-inline' https:; font-src data: https:; connect-src https:; img-src data: blob: https:; media-src data: blob: https:; frame-src https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");}
   const isOAuthOrMcp=pathLower==='/mcp'||pathLower.startsWith('/mcp/')||pathLower.startsWith('/oauth/')||pathLower.startsWith('/.well-known/')||pathLower.startsWith('/wallet/connect/')||pathLower.startsWith('/api/hooks/');
   const isApiOrHealth=pathLower==='/healthz'||pathLower==='/api'||pathLower.startsWith('/api/');
   const isAdminApi=pathLower==='/api/admin'||pathLower.startsWith('/api/admin/');
@@ -244,6 +246,29 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   const result=await withUsageScope({accountId:res.locals.mediaOwner as string,operationId:randomUUID(),purpose:'media'},()=>attachmentAnalyzer!.analyze(input,{signal:controller.signal}));
   res.json(result);
  });
+ // Admit authenticated dictation before allocating the larger JSON body.
+ // Audio bytes stay transient in RAM and are never logged or persisted.
+ app.post('/api/inference/transcribe',(req,res,next)=>{
+  const owner=auth.account(req);if(!owner)return next(new TurnError(401,'Authenticate this browser before using voice dictation.'));
+  if(!speechTranscriber)return next(new TurnError(503,'Voice dictation is not configured.'));
+  if(entitlementLedger){
+   const spentMicros=usageLedger?.accountSpentMicros(owner)??0;
+   try{entitlementLedger.assertLlmAllowed(owner,spentMicros);}catch(err){if(err instanceof EntitlementError)return res.status(err.status).json({error:err.message,code:err.code});return next(err);}
+  }
+  if(speechPending.has(owner))return next(new TurnError(409,'A voice recording is already being transcribed for this account.'));
+  if(speechPending.size>=4)return next(new TurnError(503,'Voice transcription is busy. Please retry shortly.'));
+  const controller=new AbortController();speechPending.set(owner,controller);res.locals.speechOwner=owner;res.locals.speechController=controller;
+  const release=()=>{if(speechPending.get(owner)===controller)speechPending.delete(owner);};
+  res.once('finish',release);res.once('close',()=>{if(!res.writableEnded)controller.abort();release();});next();
+ },express.json({limit:'9mb'}),async(req,res)=>{
+  if(!object(req.body))throw new TurnError(400,'The transcription request must be an object.');
+  exact(req.body,['audio','format','language']);
+  const language=req.body.language===undefined?undefined:text(req.body.language,'Language',16);
+  const input={audio:text(req.body.audio,'Audio data',9*1024*1024),format:text(req.body.format,'Audio format',16) as SpeechAudioFormat,...(language?{language}:{})};
+  const controller=res.locals.speechController as AbortController;
+  const result=await withUsageScope({accountId:res.locals.speechOwner as string,operationId:randomUUID(),purpose:'speech'},()=>speechTranscriber!.transcribe(input,{signal:controller.signal}));
+  res.json(result);
+ });
  const feedbackLimits=new Map<string,{count:number;until:number}>();
  // Dedicated 10 MB JSON limit for owner-approved conversation + trace feedback bundles.
  app.post('/api/feedback',(req,res,next)=>{
@@ -282,7 +307,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  });
  const principal=(req:Request)=>{const identity=auth.principal(req);if(!identity)throw new TurnError(401,'Authenticate this browser before requesting inference.');return identity;};
  const account=(req:Request)=>{const owner=auth.account(req);if(!owner)throw new TurnError(401,'Verify this browser’s account before requesting inference.');return owner;};
- app.get('/api/status',(req,res)=>res.json({...auth.status(req),version:process.env.ENBOX_BUILD_SHA||'dev',inferenceReady:!!inference,attachmentAnalysisReady:!!attachmentAnalyzer,webSearchReady:!!searchTools,usageReady:!!usageLedger,model:inference?.model,...(inference?.models?{models:inference.models}:{}),...(appModelVariants?.length?{appModelVariants}:{}),storage:'personal-dwn',serverDwnAccess:false,gatewayDwnKeys:false,backgroundJobsReady:true,backgroundAccess:'separate-wallet-delegation',appPublishingReady:appPublisher?.configured===true}));
+ app.get('/api/status',(req,res)=>res.json({...auth.status(req),version:process.env.ENBOX_BUILD_SHA||'dev',inferenceReady:!!inference,attachmentAnalysisReady:!!attachmentAnalyzer,speechReady:!!speechTranscriber,webSearchReady:!!searchTools,usageReady:!!usageLedger,model:inference?.model,...(inference?.models?{models:inference.models}:{}),...(appModelVariants?.length?{appModelVariants}:{}),storage:'personal-dwn',serverDwnAccess:false,gatewayDwnKeys:false,backgroundJobsReady:true,backgroundAccess:'separate-wallet-delegation',appPublishingReady:appPublisher?.configured===true}));
  app.get('/api/usage',(req,res)=>{
   const accountId=account(req);if(!usageLedger)throw new TurnError(503,'Usage tracking is not configured.');
   if(Object.keys(req.query).some(key=>!['from','to','limit','cursor'].includes(key)))throw new TurnError(400,'Unsupported usage query fields.');
