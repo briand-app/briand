@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import { mockBackgroundApi } from './background-api-mock';
+import { SpeechChunker, markdownToSpeechText, splitSpeechChunks } from '../apps/web/src/voice-speech';
 
 /** Build a real short 0.1s 16kHz mono WAV payload so Web Audio decodeAudioData / playback works cleanly. */
 function makeSyntheticWavBytes(): Buffer {
@@ -320,11 +321,11 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
   await expect(readBtn).toBeVisible();
   await readBtn.click();
 
-  // Transitions to Stop while playing, then sends cleaned markdown text (no ** or raw https URL)
+  // Wait until actually speaking ("Stop") and verify cleaned markdown payload
   const stopBtn = page.getByRole('button', { name: 'Stop reading aloud', exact: true });
-  await expect(stopBtn).toBeVisible();
+  await expect(stopBtn).toContainText('Stop');
+  await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(1);
   const speakReq = mock.requests.find(r => r.path === '/api/inference/speak');
-  expect(speakReq).toBeDefined();
   expect(speakReq!.body.voice).toBe('en_paul_neutral');
   expect(speakReq!.body.text).toContain('design sync');
   expect(speakReq!.body.text).toContain('lunch notes');
@@ -334,9 +335,28 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
   await stopBtn.click();
   await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
   expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedPlaybackCount)).toBeGreaterThanOrEqual(1);
+
+  // Open Settings, switch voice to Jane, preview it, then return to Chat and confirm Read Aloud uses Jane
+  const openMenu = page.getByRole('button', { name: 'Open navigation' });
+  if (await openMenu.isVisible()) await openMenu.click();
+  await page.getByRole('button', { name: 'Settings and identity' }).click();
+  const voiceSelect = page.getByLabel('Briand voice');
+  await expect(voiceSelect).toBeVisible();
+  await voiceSelect.selectOption('gb_jane_neutral');
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(2);
+  const previewReq = mock.requests.filter(r => r.path === '/api/inference/speak').at(-1);
+  expect(previewReq!.body.voice).toBe('gb_jane_neutral');
+
+  if (await openMenu.isVisible()) await openMenu.click();
+  await page.getByRole('button', { name: /Check my schedule/ }).first().click();
+  await page.getByRole('button', { name: 'Read aloud', exact: true }).click();
+  await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(3);
+  const secondReadReq = mock.requests.filter(r => r.path === '/api/inference/speak').at(-1);
+  expect(secondReadReq!.body.voice).toBe('gb_jane_neutral');
 });
 
-test('Conversational Voice Mode records, submits voiceMode=true turn, speaks reply, switches voices, and releases mic on close', async ({ page }) => {
+test('Conversational Voice Mode records, submits voiceMode=true turn, speaks reply, switches voices, keeps dialog focus, and releases mic on close', async ({ page }) => {
   const mock = await setupVoiceAssistantFixture(page, { playbackMs: 300 });
   await page.goto('/');
 
@@ -360,22 +380,56 @@ test('Conversational Voice Mode records, submits voiceMode=true turn, speaks rep
   await expect(dialog.locator('.voice-caption-user')).toContainText('What is on my schedule tomorrow?');
   await expect(dialog.locator('.voice-caption-assistant')).toContainText('design sync');
 
+  await expect.poll(() => mock.requests.filter(r => r.path === '/api/background/jobs' && r.method === 'POST').length).toBeGreaterThanOrEqual(1);
   const jobSubmit = mock.requests.find(r => r.path === '/api/background/jobs' && r.method === 'POST');
-  expect(jobSubmit).toBeDefined();
   expect(jobSubmit!.body.input.voiceMode).toBe(true);
 
+  await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(1);
   const speakReq = mock.requests.find(r => r.path === '/api/inference/speak');
-  expect(speakReq).toBeDefined();
   expect(speakReq!.body.voice).toBe('gb_jane_neutral');
 
-  // After playback completes, returns to Listening… cleanly
+  // After playback completes, returns to Listening… cleanly without stealing focus to the hidden composer
   await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible({ timeout: 5000 });
+  const activeTag = await page.evaluate(() => document.activeElement?.tagName ?? '');
+  expect(activeTag).not.toBe('TEXTAREA');
 
   // Closing releases mic tracks and leaves the persisted spoken turn visible in chat
   await dialog.getByRole('button', { name: 'End voice session', exact: true }).click();
   await expect(dialog).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedTracks.length)).toBeGreaterThanOrEqual(1);
   await expect(page.locator('.message-assistant')).toContainText('design sync');
+});
+
+test('SpeechChunker and markdownToSpeechText bound chunk sizes and strip code blocks, lists, and markdown cleanly', () => {
+  expect(markdownToSpeechText('Check `my_var_name` and foo_bar_baz with _italics_ and a<br/>b')).toBe(
+    'Check my_var_name and foo_bar_baz with italics and a b',
+  );
+  expect(markdownToSpeechText('```ts\nconst x = 1;\n```')).toBe('I put the code in the chat for you.');
+
+  // Long unpunctuated text (>4000 chars) stays strictly bounded <= 420 chars per chunk
+  const chunker = new SpeechChunker();
+  const huge = 'word '.repeat(1100);
+  const emitted = [...chunker.push(huge), ...chunker.flush()];
+  expect(emitted.length).toBeGreaterThan(10);
+  for (const chunk of emitted) {
+    expect(chunk.length).toBeLessThanOrEqual(420);
+  }
+
+  // Closed fenced code blocks and numbered lists do not leak raw syntax or stray "1."
+  const mixed = new SpeechChunker();
+  const mixedOut = [
+    ...mixed.push('Here is the snippet:\n```ts\nconst a = 1.\n\nconst b = 2.\n```\n'),
+    ...mixed.push('1. First item to remember.\n2. Second item with [docs](https://example.com/a_(b)).'),
+    ...mixed.flush(),
+  ].join(' ');
+  expect(mixedOut).not.toContain('const a = 1');
+  expect(mixedOut).not.toContain('I put the code in the chat for you.');
+  expect(mixedOut).not.toMatch(/\b1\.\s/);
+  expect(mixedOut).toContain('First item to remember');
+  expect(mixedOut).toContain('docs');
+
+  const split = splitSpeechChunks('First sentence here. Second sentence follows. Third sentence ends it.', 45);
+  expect(split.every(c => c.length <= 45)).toBe(true);
 });
 
 test('hides Voice Mode trigger and Read Aloud when ttsReady is false', async ({ page }) => {

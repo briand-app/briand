@@ -2,6 +2,36 @@ import { getAudioContextConstructor } from './voice-capture';
 
 const VOICE_PREF_KEY = 'briand:tts-voice:v1';
 const voiceListeners = new Set<() => void>();
+let primedAudioContext: AudioContext | undefined;
+
+/** Call synchronously inside a user tap/click before opening Voice Mode so iOS
+ * Safari and mobile Chrome unlock Web Audio within the real user gesture. */
+export function primeSpeechAudio(): void {
+  const AudioCtx = getAudioContextConstructor();
+  if (!AudioCtx) return;
+  try {
+    if (!primedAudioContext || primedAudioContext.state === 'closed') {
+      primedAudioContext = new AudioCtx();
+    }
+    if ((primedAudioContext.state as string) !== 'running') {
+      void primedAudioContext.resume().catch(() => {});
+    }
+    const silent = primedAudioContext.createBuffer(1, 1, 22050);
+    const src = primedAudioContext.createBufferSource();
+    src.buffer = silent;
+    src.connect(primedAudioContext.destination);
+    src.start(0);
+  } catch {
+    primedAudioContext = undefined;
+  }
+}
+
+function takePrimedAudioContext(): AudioContext | undefined {
+  const ctx = primedAudioContext;
+  primedAudioContext = undefined;
+  if (!ctx || ctx.state === 'closed') return undefined;
+  return ctx;
+}
 
 export function getStoredVoiceId(): string {
   try {
@@ -28,7 +58,10 @@ export function subscribeVoicePreference(listener: () => void): () => void {
 }
 
 /** Converts assistant Markdown replies into clean natural text suitable for TTS. */
-export function markdownToSpeechText(raw: string): string {
+export function markdownToSpeechText(
+  raw: string,
+  options?: { fallbackForCodeOnly?: boolean },
+): string {
   if (!raw || !raw.trim()) return '';
   let text = raw
     // Strip any leaked DeepSeek tool-call markup
@@ -39,10 +72,12 @@ export function markdownToSpeechText(raw: string): string {
   text = text
     // Replace fenced code blocks so TTS does not read raw code syntax aloud
     .replace(/```[\s\S]*?```/g, ' ')
+    // Line break tags inside markdown tables
+    .replace(/<br\s*\/?>/gi, ' ')
     // Markdown images -> alt text if meaningful, else omit
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt: string) => (alt.trim() ? alt.trim() : ''))
     // Markdown links -> label only
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+    .replace(/\[([^\]]+)\]\(([^)\s]+(?:\([^)]*\)[^)\s]*)*)\)/g, '$1')
     // Markdown table separator lines
     .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm, ' ')
     // Markdown table rows -> comma-separated cells
@@ -59,20 +94,21 @@ export function markdownToSpeechText(raw: string): string {
     .replace(/^\s*[-*+]\s+/gm, '')
     .replace(/^\s*\d+\.\s+/gm, '')
     .replace(/^\s*[-*_]{3,}\s*$/gm, ' ')
-    // Inline code & emphasis markers
+    // Inline code & emphasis markers (preserve snake_case identifiers)
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|[^\w])__([^_]+)__(?!\w)/g, '$1$2')
     .replace(/\*([^*\n]+)\*/g, '$1')
-    .replace(/_([^_\n]+)_/g, '$1')
+    .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1$2')
     .replace(/~~([^~]+)~~/g, '$1')
     // Bare URLs -> clean hostname
     .replace(/https?:\/\/(?:www\.)?([a-z0-9.-]+\.[a-z]{2,})(?:\/[^\s),.;]*)?/gi, '$1')
     // Remove stray markdown symbols and control chars
-    .replace(/[*_`~#<>]/g, ' ')
+    .replace(/[*`~#<>]/g, ' ')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-    // Normalize paragraph breaks to pauses and collapse whitespace
+    // Normalize paragraph breaks to pauses without doubling punctuation
     .replace(/\r\n/g, '\n')
+    .replace(/([.!?,;:])\s*\n{2,}/g, '$1 ')
     .replace(/\n{2,}/g, '. ')
     .replace(/\n/g, ' ')
     .replace(/\s+([,.;:!?])/g, '$1')
@@ -80,7 +116,7 @@ export function markdownToSpeechText(raw: string): string {
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  if (!text && hadCodeBlock) {
+  if (!text && hadCodeBlock && options?.fallbackForCodeOnly !== false) {
     return 'I put the code in the chat for you.';
   }
   return text;
@@ -124,62 +160,82 @@ export function splitSpeechChunks(rawMarkdown: string, maxChunkChars = 420): str
   return chunks;
 }
 
+function isInsideMarkdownLink(text: string): boolean {
+  const openBracket = text.lastIndexOf('[');
+  if (openBracket < 0) return false;
+  const tail = text.slice(openBracket);
+  return !/^\[[^\]]*\]\([^)]*\)/.test(tail);
+}
+
 /** Incremental streaming chunker fed token deltas from Briand's response so TTS
  * begins speaking on the first natural sentence boundary while generation continues. */
 export class SpeechChunker {
   private buffer = '';
   private emittedCount = 0;
+  private sawCodeBlock = false;
 
   push(delta: string): string[] {
     if (!delta) return [];
     this.buffer += delta;
+    // Strip closed fenced code blocks immediately so boundaries never slice inside code
+    if (/```[\s\S]*?```/.test(this.buffer)) {
+      this.sawCodeBlock = true;
+      this.buffer = this.buffer.replace(/```[\s\S]*?```/g, ' ');
+    }
     const out: string[] = [];
 
     // Wait if inside an unclosed fenced code block or incomplete markdown link
-    const fenceCount = (this.buffer.match(/```/g) ?? []).length;
-    if (fenceCount % 2 === 1) return out;
+    if (this.buffer.includes('```')) return out;
     if (/\[[^\]]*\]\([^)]*$/.test(this.buffer)) return out;
 
-    const minSentenceChars = this.emittedCount === 0 ? 28 : 90;
-    const clauseThreshold = this.emittedCount === 0 ? 110 : 260;
-    const hardLimit = this.emittedCount === 0 ? 240 : 420;
+    while (true) {
+      const minSentenceChars = this.emittedCount === 0 ? 28 : 90;
+      const clauseThreshold = this.emittedCount === 0 ? 110 : 260;
+      const hardLimit = this.emittedCount === 0 ? 240 : 420;
+      if (this.buffer.length < minSentenceChars) break;
 
-    while (this.buffer.length >= minSentenceChars) {
+      // Bound all boundary scanning strictly to `hardLimit` so chunks never exceed TTS caps
+      const window = this.buffer.slice(0, hardLimit);
       let cut = -1;
-      // Look for paragraph break or sentence terminator followed by whitespace
       const sentenceRe = /(?:[.!?](?=\s)|\n{2,})/g;
       let match: RegExpExecArray | null;
-      while ((match = sentenceRe.exec(this.buffer)) !== null) {
+      while ((match = sentenceRe.exec(window)) !== null) {
         const end = match.index + match[0].length;
-        if (end >= minSentenceChars) {
-          cut = end;
-          if (this.emittedCount === 0 || end >= 140) break;
-        }
+        if (end < minSentenceChars) continue;
+        const candidate = window.slice(0, end);
+        // Never slice right after a numbered list prefix like "1." or inside an unclosed markdown link
+        if (match[0] === '.' && /(?:^|\n)\s*\d+\.$/.test(candidate)) continue;
+        if (isInsideMarkdownLink(candidate)) continue;
+        cut = end;
+        if (this.emittedCount === 0 || end >= 140) break;
       }
 
       if (cut < 0 && this.buffer.length >= clauseThreshold) {
         const clauseRe = /[,;:—–](?=\s)/g;
-        while ((match = clauseRe.exec(this.buffer)) !== null) {
+        while ((match = clauseRe.exec(window)) !== null) {
           const end = match.index + match[0].length;
-          if (end >= clauseThreshold) {
-            cut = end;
-            break;
-          }
+          if (end < clauseThreshold) continue;
+          if (isInsideMarkdownLink(window.slice(0, end))) continue;
+          cut = end;
+          break;
         }
       }
 
       if (cut < 0 && this.buffer.length >= hardLimit) {
-        const space = this.buffer.lastIndexOf(' ', hardLimit);
+        const space = window.lastIndexOf(' ');
         cut = space >= 40 ? space : hardLimit;
       }
 
       if (cut < 0) break;
       const rawPiece = this.buffer.slice(0, cut);
       this.buffer = this.buffer.slice(cut);
-      const clean = markdownToSpeechText(rawPiece);
+      const clean = markdownToSpeechText(rawPiece, { fallbackForCodeOnly: false });
       if (clean) {
-        out.push(clean);
-        this.emittedCount++;
+        const bounded = clean.length > 420 ? splitSpeechChunks(clean, 420) : [clean];
+        for (const piece of bounded) {
+          out.push(piece);
+          this.emittedCount++;
+        }
       }
     }
 
@@ -189,8 +245,11 @@ export class SpeechChunker {
   flush(): string[] {
     const rest = this.buffer;
     this.buffer = '';
-    if (!rest.trim()) return [];
-    const pieces = splitSpeechChunks(rest, 420);
+    const pieces = rest.trim() ? splitSpeechChunks(rest, 420) : [];
+    if (!pieces.length && this.emittedCount === 0 && this.sawCodeBlock) {
+      this.emittedCount++;
+      return ['I put the code in the chat for you.'];
+    }
     this.emittedCount += pieces.length;
     return pieces;
   }
@@ -198,6 +257,7 @@ export class SpeechChunker {
   reset(): void {
     this.buffer = '';
     this.emittedCount = 0;
+    this.sawCodeBlock = false;
   }
 }
 
@@ -249,7 +309,7 @@ export class SpeechPlayer {
     if (!AudioCtx) return;
     try {
       if (!this.ctx || this.ctx.state === 'closed') {
-        const ctx = new AudioCtx();
+        const ctx = takePrimedAudioContext() ?? new AudioCtx();
         this.ctx = ctx;
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
@@ -258,7 +318,7 @@ export class SpeechPlayer {
         this.analyser = analyser;
         this.analyserData = new Uint8Array(new ArrayBuffer(analyser.fftSize));
       }
-      if (this.ctx.state === 'suspended') {
+      if ((this.ctx.state as string) !== 'running') {
         void this.ctx.resume().catch(() => {});
       }
       // Play a 1-sample silent buffer to unlock iOS WebKit audio session cleanly.
@@ -328,8 +388,15 @@ export class SpeechPlayer {
 
     if (this.ctx && this.ctx.state !== 'closed' && typeof this.ctx.decodeAudioData === 'function') {
       try {
-        if (this.ctx.state === 'suspended') {
-          await this.ctx.resume().catch(() => {});
+        if ((this.ctx.state as string) !== 'running') {
+          await Promise.race([
+            this.ctx.resume().catch(() => {}),
+            new Promise<void>(resolve => setTimeout(resolve, 500)),
+          ]);
+        }
+        if (gen !== this.generation) return;
+        if ((this.ctx.state as string) !== 'running') {
+          throw new Error('AudioContext is not running');
         }
         const decoded = await this.ctx.decodeAudioData(audio.slice(0));
         if (gen !== this.generation) return;

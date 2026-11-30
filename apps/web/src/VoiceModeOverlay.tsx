@@ -18,6 +18,7 @@ import { VoiceCaptureError, type CapturedVoiceAudio } from './voice-capture';
 import {
   SpeechChunker,
   SpeechPlayer,
+  splitSpeechChunks,
   type SpeechPlayerState,
 } from './voice-speech';
 import { startVoiceMonitor, type VoiceMonitorController } from './voice-vad';
@@ -95,6 +96,8 @@ export function VoiceModeOverlay({
   const [notice, setNotice] = useState('');
   const [waitingNotice, setWaitingNotice] = useState<{ kind: 'permission' | 'review' | 'configuration'; detail?: string } | null>(null);
 
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const captionsRef = useRef<HTMLDivElement>(null);
   const orbRef = useRef<HTMLDivElement>(null);
   const micLevelRef = useRef(0);
   const phaseRef = useRef<VoiceModePhase>('starting');
@@ -105,6 +108,8 @@ export function VoiceModeOverlay({
   const turnTokenRef = useRef(0);
   const ttsFailedTokenRef = useRef(-1);
   const turnActiveRef = useRef(false);
+  const stopPromiseRef = useRef<Promise<void> | null>(null);
+  const monitorBootSeqRef = useRef(0);
   const transcribeAbortRef = useRef<AbortController | null>(null);
   const monitorRef = useRef<VoiceMonitorController | null>(null);
   const playerRef = useRef<SpeechPlayer | null>(null);
@@ -156,7 +161,12 @@ export function VoiceModeOverlay({
     playerRef.current?.stop();
     if (turnActiveRef.current) {
       turnActiveRef.current = false;
-      void onStopTurnRef.current().catch(() => {});
+      const stopping = onStopTurnRef.current()
+        .catch(() => {})
+        .finally(() => {
+          if (stopPromiseRef.current === stopping) stopPromiseRef.current = null;
+        });
+      stopPromiseRef.current = stopping;
     }
     setWaitingNotice(null);
     resumeListening();
@@ -191,6 +201,12 @@ export function VoiceModeOverlay({
       return;
     }
 
+    // Wait briefly if a just-interrupted turn is still settling its abort cleanup
+    if (stopPromiseRef.current) {
+      await stopPromiseRef.current;
+      if (!openRef.current || token !== turnTokenRef.current) return;
+    }
+
     setUserCaption(transcript);
     setAssistantCaption('');
     chunkerRef.current.reset();
@@ -199,6 +215,7 @@ export function VoiceModeOverlay({
 
     let streamedText = '';
     let spokenAnyChunk = false;
+    let settled = false;
 
     const enqueueChunks = (pieces: string[]) => {
       if (!pieces.length || token !== turnTokenRef.current || ttsFailedTokenRef.current === token) return;
@@ -208,9 +225,8 @@ export function VoiceModeOverlay({
         spokenAnyChunk = true;
         player.enqueue(piece);
       }
-      if (phaseRef.current !== 'speaking') {
-        updatePhase('speaking', 'Speaking…');
-        monitorRef.current?.setMode('barge-in');
+      if (phaseRef.current === 'thinking') {
+        setStatusLabel('Preparing voice…');
       }
     };
 
@@ -218,7 +234,7 @@ export function VoiceModeOverlay({
       await onRunTurnRef.current(transcript, {
         onStatus: label => {
           if (token !== turnTokenRef.current) return;
-          if (phaseRef.current === 'thinking') {
+          if (phaseRef.current === 'thinking' && !spokenAnyChunk) {
             setStatusLabel(label || 'Thinking…');
           }
         },
@@ -230,6 +246,7 @@ export function VoiceModeOverlay({
         },
         onDone: finalText => {
           if (token !== turnTokenRef.current) return;
+          settled = true;
           turnActiveRef.current = false;
           setAssistantCaption(finalText);
           if (finalText.startsWith(streamedText)) {
@@ -238,8 +255,7 @@ export function VoiceModeOverlay({
             enqueueChunks(chunkerRef.current.flush());
           } else if (!spokenAnyChunk && finalText.trim()) {
             chunkerRef.current.reset();
-            enqueueChunks(chunkerRef.current.push(finalText));
-            enqueueChunks(chunkerRef.current.flush());
+            enqueueChunks(splitSpeechChunks(finalText, 420));
           } else {
             enqueueChunks(chunkerRef.current.flush());
           }
@@ -251,6 +267,7 @@ export function VoiceModeOverlay({
         },
         onWaiting: (kind, detail) => {
           if (token !== turnTokenRef.current) return;
+          settled = true;
           turnActiveRef.current = false;
           setWaitingNotice({ kind, detail });
           const cue =
@@ -269,12 +286,21 @@ export function VoiceModeOverlay({
         },
         onError: message => {
           if (token !== turnTokenRef.current) return;
+          settled = true;
           turnActiveRef.current = false;
           playerRef.current?.stop();
           setNotice(message);
           resumeListening();
         },
       });
+      if (token === turnTokenRef.current && !settled) {
+        turnActiveRef.current = false;
+        if (!spokenAnyChunk || ttsFailedTokenRef.current === token) {
+          resumeListening();
+        } else {
+          playerRef.current?.finishQueue();
+        }
+      }
     } catch (error) {
       if (token !== turnTokenRef.current) return;
       turnActiveRef.current = false;
@@ -284,7 +310,78 @@ export function VoiceModeOverlay({
     }
   }, [resumeListening, updatePhase]);
 
-  // Session lifecycle: create SpeechPlayer (unlocked in user gesture), start VAD monitor, cleanup on close/unmount
+  const bootMonitor = useCallback(() => {
+    if (!openRef.current) return;
+    const bootSeq = ++monitorBootSeqRef.current;
+    monitorRef.current?.dispose();
+    monitorRef.current = null;
+    updatePhase('starting', 'Starting microphone…');
+
+    void startVoiceMonitor({
+      handsFree: handsFreeRef.current,
+      muted: mutedRef.current,
+      onLevel: level => {
+        micLevelRef.current = level;
+      },
+      onSpeechStart: () => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current || phaseRef.current !== 'listening') return;
+        updatePhase('hearing', 'Hearing you…');
+      },
+      onSpeechDiscard: () => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current || phaseRef.current !== 'hearing') return;
+        updatePhase('listening', handsFreeRef.current ? 'Listening…' : 'Tap send when finished');
+      },
+      onUtterance: audio => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        void handleUtterance(audio);
+      },
+      onBargeIn: () => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        if (phaseRef.current === 'speaking') {
+          interruptAssistant();
+        }
+      },
+      onError: error => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        setNotice(error.message);
+        if (error.code === 'empty-audio' && (phaseRef.current === 'listening' || phaseRef.current === 'hearing')) {
+          resumeListening();
+        } else {
+          updatePhase('paused', 'Microphone paused');
+        }
+      },
+      onTrackEnded: () => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        monitorRef.current?.dispose();
+        monitorRef.current = null;
+        setNotice('Microphone disconnected. Check your audio input and tap the mic to reconnect.');
+        updatePhase('paused', 'Microphone disconnected');
+      },
+    }).then(
+      monitor => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) {
+          monitor.dispose();
+          return;
+        }
+        monitorRef.current = monitor;
+        if (mutedRef.current) {
+          monitor.setMode('paused');
+          updatePhase('paused', 'Microphone muted');
+        } else {
+          monitor.setMode('listening');
+          updatePhase('listening', handsFreeRef.current ? 'Listening…' : 'Tap send when finished');
+        }
+      },
+      error => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        const msg = error instanceof VoiceCaptureError ? error.message : errorText(error);
+        setNotice(msg);
+        updatePhase('paused', 'Microphone unavailable');
+      },
+    );
+  }, [handleUtterance, interruptAssistant, resumeListening, updatePhase]);
+
+  // Session lifecycle: create SpeechPlayer, start VAD monitor, cleanup on close/unmount
   useEffect(() => {
     if (!open) return;
 
@@ -293,7 +390,6 @@ export function VoiceModeOverlay({
     setWaitingNotice(null);
     setUserCaption('');
     setAssistantCaption('');
-    updatePhase('starting', 'Starting microphone…');
 
     const player = new SpeechPlayer({
       synthesize: (text, signal) => onSynthesizeRef.current(text, selectedVoiceRef.current, signal),
@@ -306,7 +402,7 @@ export function VoiceModeOverlay({
       },
       onComplete: () => {
         if (cancelled) return;
-        if (phaseRef.current === 'speaking') {
+        if (phaseRef.current === 'speaking' || (phaseRef.current === 'thinking' && !turnActiveRef.current)) {
           resumeListening();
         }
       },
@@ -325,62 +421,10 @@ export function VoiceModeOverlay({
     player.unlock();
     playerRef.current = player;
 
-    void startVoiceMonitor({
-      handsFree: handsFreeRef.current,
-      muted: mutedRef.current,
-      onLevel: level => {
-        micLevelRef.current = level;
-      },
-      onSpeechStart: () => {
-        if (cancelled || phaseRef.current !== 'listening') return;
-        updatePhase('hearing', 'Hearing you…');
-      },
-      onUtterance: audio => {
-        if (cancelled) return;
-        void handleUtterance(audio);
-      },
-      onBargeIn: () => {
-        if (cancelled) return;
-        if (phaseRef.current === 'speaking') {
-          interruptAssistant();
-        }
-      },
-      onError: error => {
-        if (cancelled) return;
-        setNotice(error.message);
-        if (phaseRef.current === 'listening' || phaseRef.current === 'hearing') {
-          resumeListening();
-        }
-      },
-      onTrackEnded: () => {
-        if (cancelled) return;
-        setNotice('Microphone disconnected. Check your audio input and try again.');
-        updatePhase('paused', 'Microphone disconnected');
-      },
-    }).then(
-      monitor => {
-        if (cancelled) {
-          monitor.dispose();
-          return;
-        }
-        monitorRef.current = monitor;
-        if (mutedRef.current) {
-          monitor.setMode('paused');
-          updatePhase('paused', 'Microphone muted');
-        } else {
-          monitor.setMode('listening');
-          updatePhase('listening', handsFreeRef.current ? 'Listening…' : 'Tap send when finished');
-        }
-      },
-      error => {
-        if (cancelled) return;
-        const msg = error instanceof VoiceCaptureError ? error.message : errorText(error);
-        setNotice(msg);
-        updatePhase('paused', 'Microphone unavailable');
-      },
-    );
+    bootMonitor();
 
     const teardown = () => {
+      monitorBootSeqRef.current++;
       turnTokenRef.current++;
       transcribeAbortRef.current?.abort();
       transcribeAbortRef.current = null;
@@ -395,14 +439,17 @@ export function VoiceModeOverlay({
       }
     };
 
-    const onPageHide = () => teardown();
+    const onPageHide = () => {
+      teardown();
+      onCloseRef.current();
+    };
     window.addEventListener('pagehide', onPageHide);
     return () => {
       cancelled = true;
       window.removeEventListener('pagehide', onPageHide);
       teardown();
     };
-  }, [open, handleUtterance, interruptAssistant, resumeListening, updatePhase]);
+  }, [open, bootMonitor, resumeListening, updatePhase]);
 
   // Smooth 60fps CSS-variable audio halo animation without React re-renders
   useEffect(() => {
@@ -430,6 +477,25 @@ export function VoiceModeOverlay({
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, [open]);
+
+  // Initial focus inside dialog and focus restoration on close
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement;
+    sheetRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus();
+      }
+    };
+  }, [open]);
+
+  // Keep streaming captions scrolled to latest text
+  useEffect(() => {
+    if (!open || !showCaptions) return;
+    const el = captionsRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [open, showCaptions, userCaption, assistantCaption]);
 
   // Escape exits Voice Mode cleanly
   useEffect(() => {
@@ -468,6 +534,7 @@ export function VoiceModeOverlay({
 
   const handlePrimaryAction = () => {
     playerRef.current?.unlock();
+    monitorRef.current?.resumeMeter();
     if (phase === 'listening' || phase === 'hearing') {
       void monitorRef.current?.commitNow();
       return;
@@ -482,7 +549,40 @@ export function VoiceModeOverlay({
       monitorRef.current?.setMuted(false);
     }
     setWaitingNotice(null);
+    setNotice('');
+    if (!monitorRef.current) {
+      bootMonitor();
+      return;
+    }
     resumeListening();
+  };
+
+  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onCloseRef.current();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const controls = [
+      ...event.currentTarget.querySelectorAll<HTMLElement>(
+        'button:enabled, input:enabled, textarea:enabled, select:enabled, a[href]',
+      ),
+    ].filter(control => control.getClientRects().length > 0);
+    if (!controls.length) {
+      event.preventDefault();
+      return;
+    }
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === sheetRef.current)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
   };
 
   if (!open) return null;
@@ -520,12 +620,17 @@ export function VoiceModeOverlay({
       aria-modal="true"
       aria-label="Briand voice mode"
     >
-      <div className={`voice-mode-sheet phase-${phase}`}>
+      <div
+        ref={sheetRef}
+        tabIndex={-1}
+        className={`voice-mode-sheet phase-${phase}`}
+        onKeyDown={handleDialogKeyDown}
+      >
         <header className="voice-mode-header">
           <div className="voice-mode-header-left">
             <span className="voice-mode-badge">
               <AudioLines size={14} aria-hidden="true" />
-              Voice mode
+              <span>Voice mode</span>
             </span>
             {voices.length > 0 && (
               <label className="voice-picker-pill">
@@ -549,6 +654,7 @@ export function VoiceModeOverlay({
             <button
               type="button"
               className={`voice-mode-chip${handsFree ? ' is-active' : ''}`}
+              aria-label={handsFree ? 'Hands-free mode (switch to tap to send)' : 'Tap-to-send mode (switch to hands-free)'}
               aria-pressed={handsFree}
               title={handsFree ? 'Switch to tap-to-send' : 'Switch to hands-free listening'}
               onClick={toggleHandsFree}
@@ -620,7 +726,7 @@ export function VoiceModeOverlay({
           )}
 
           {showCaptions && (userCaption || assistantCaption) && (
-            <div className="voice-mode-captions" aria-live="polite">
+            <div ref={captionsRef} className="voice-mode-captions">
               {userCaption && (
                 <p className="voice-caption-user">
                   <strong>You</strong> {userCaption}

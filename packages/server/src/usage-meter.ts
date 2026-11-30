@@ -89,6 +89,7 @@ export class UsageMeter {
  private readonly now:()=>number;
  private active=new Set<AttemptState>();
  private timer?:ReturnType<typeof setInterval>;
+ private speechReconcileTimer?:ReturnType<typeof setTimeout>;
  private reconciling?:Promise<void>;
  private reconcileAbort?:AbortController;
  private closed=false;
@@ -131,9 +132,13 @@ export class UsageMeter {
   const release=()=>{if(finished&&dispatchSettled){this.active.delete(state);resolveDone();}};
   const finish=(status:Status)=>{
    if(finished){release();return;}finished=true;signal.removeEventListener('abort',onAbort);
-   finalStatus=generationConflict||status==='completed'&&!sawUsage&&!binaryAudio?'unknown':status;
+   finalStatus=generationConflict||status==='completed'&&!sawUsage&&!(binaryAudio&&firstGeneration)?'unknown':status;
    this.write(()=>this.options.ledger.finish(id,{status:finalStatus!,...(httpStatus?{httpStatus}:{}),receivedAt:new Date(this.now()).toISOString()}));
    releaseOnce();
+   if(this.timer&&!this.closed&&binaryAudio&&firstGeneration&&!this.speechReconcileTimer){
+    this.speechReconcileTimer=setTimeout(()=>{this.speechReconcileTimer=undefined;void this.reconcileOnce();},2_000);
+    this.speechReconcileTimer.unref();
+   }
    try{this.options.onAttemptSettled?.(scope);}catch{}
    release();
   };
@@ -253,7 +258,7 @@ export class UsageMeter {
   if(this.closed||!this.options.apiKey)return Promise.resolve();if(this.reconciling)return this.reconciling;
   const run=(async()=>{
    let pending:ReturnType<UsageLedgerSink['listPendingReconciliation']>;
-   try{pending=this.options.ledger.listPendingReconciliation(10,new Date(this.now()).toISOString());}catch{this.diagnostic('usage-reconciliation-read-failed');return;}
+   try{pending=this.options.ledger.listPendingReconciliation(25,new Date(this.now()).toISOString());}catch{this.diagnostic('usage-reconciliation-read-failed');return;}
    for(const item of pending){if(this.closed)break;const controller=new AbortController();this.reconcileAbort=controller;
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(this.options.reconcileTimeoutMs??10_000)]);
     try {
@@ -268,9 +273,12 @@ export class UsageMeter {
      const data=body.data;const cost=decimal(data.total_cost);if(cost===undefined)throw new Error('cost-pending');
      const terminalReason=[data.finish_reason,data.native_finish_reason].some(reason=>typeof reason==='string'&&!!reason.trim());
      const generationTime=numeric(data.generation_time);
+     const latency=numeric(data.latency);
      const cancelledSettled=data.cancelled===true&&generationTime!==undefined&&generationTime>=0;
-     const speechSettled=(data.api_type==='speech'||data.api_type==='audio'||item.generationId.startsWith('gen-tts-'))&&generationTime!==undefined&&generationTime>=0;
-     if((!terminalReason&&!cancelledSettled&&!speechSettled)||generationTime===undefined||generationTime<0)throw new Error('generation-pending');
+     const isSpeechApi=data.api_type==='tts'||data.api_type==='stt'||data.api_type==='speech'||data.api_type==='audio'||item.generationId.startsWith('gen-tts-');
+     const speechSettled=isSpeechApi&&((generationTime!==undefined&&generationTime>=0)||(latency!==undefined&&latency>=0&&Number(cost)>0));
+     const standardSettled=(terminalReason||cancelledSettled)&&generationTime!==undefined&&generationTime>=0;
+     if(!standardSettled&&!speechSettled)throw new Error('generation-pending');
      const usage:Record<string,unknown>={};
      for(const[target,key]of [['prompt_tokens','native_tokens_prompt'],['completion_tokens','native_tokens_completion']] as const){const amount=numeric(data[key]);if(amount!==undefined)usage[target]=amount;}
      if(numeric(data.native_tokens_cached)!==undefined)usage.prompt_tokens_details={cached_tokens:numeric(data.native_tokens_cached)};
@@ -289,7 +297,7 @@ export class UsageMeter {
  }
  async drain(){await Promise.allSettled([...this.active].map(item=>item.done));if(this.reconciling)await this.reconciling;}
  async close(){
-  this.closed=true;if(this.timer)clearInterval(this.timer);this.timer=undefined;this.reconcileAbort?.abort();for(const item of [...this.active])item.stop();
+  this.closed=true;if(this.timer)clearInterval(this.timer);this.timer=undefined;if(this.speechReconcileTimer)clearTimeout(this.speechReconcileTimer);this.speechReconcileTimer=undefined;this.reconcileAbort?.abort();for(const item of [...this.active])item.stop();
   let timeout:ReturnType<typeof setTimeout>|undefined;
   try{await Promise.race([this.drain(),new Promise<void>(resolve=>{timeout=setTimeout(()=>{this.diagnostic('usage-drain-timeout');resolve();},this.options.closeTimeoutMs??1000);})]);}
   finally{if(timeout)clearTimeout(timeout);this.acceptingObservations=false;this.active.clear();}

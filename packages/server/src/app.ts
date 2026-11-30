@@ -14,7 +14,7 @@ import { withUsageScope } from './usage-meter.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
 import type { ImageGenerator } from './image-generation.js';
 import type { SpeechAudioFormat, SpeechTranscriptionProvider } from './speech-transcription.js';
-import type { SpeechOutputFormat, SpeechSynthesisProvider } from './speech-synthesis.js';
+import { SpeechSynthesisError, type SpeechOutputFormat, type SpeechSynthesisProvider } from './speech-synthesis.js';
 import { LocalCodeSandboxRunner, type CodeSandboxRunner } from './code-sandbox.js';
 import { createWebFetchTool } from './web-fetch.js';
 import type { SafetyChecker } from './safety-classifier.js';
@@ -282,7 +282,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
    try{entitlementLedger.assertLlmAllowed(owner,spentMicros);}catch(err){if(err instanceof EntitlementError)return res.status(err.status).json({error:err.message,code:err.code});return next(err);}
   }
   const accountSet=ttsPending.get(owner);
-  if((accountSet?.size??0)>=2)return next(new TurnError(429,'Too many voice clips are synthesizing at once.'));
+  if((accountSet?.size??0)>=2){res.setHeader('Retry-After','1');return next(new TurnError(429,'Too many voice clips are synthesizing at once.'));}
   if(ttsPendingCount()>=8)return next(new TurnError(503,'Voice synthesis is busy. Please retry shortly.'));
   const controller=new AbortController();
   const bucket=accountSet??new Set<AbortController>();
@@ -304,7 +304,9 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   exact(req.body,['text','voice','format','speed']);
   const spokenText=text(req.body.text,'Speech text',4000);
   const voice=req.body.voice===undefined?undefined:text(req.body.voice,'Voice',64);
-  const format=req.body.format===undefined?undefined:text(req.body.format,'Audio format',16) as SpeechOutputFormat;
+  const rawFormat=req.body.format===undefined?undefined:text(req.body.format,'Audio format',16);
+  if(rawFormat!==undefined&&rawFormat!=='mp3'&&rawFormat!=='pcm')throw new TurnError(400,'Unsupported audio format.');
+  const format=rawFormat as SpeechOutputFormat|undefined;
   let speed:number|undefined;
   if(req.body.speed!==undefined){
    if(typeof req.body.speed!=='number'||!Number.isFinite(req.body.speed)||req.body.speed<0.25||req.body.speed>4)throw new TurnError(400,'Speech speed must be between 0.25 and 4.');
@@ -312,24 +314,49 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   }
   const controller=res.locals.ttsController as AbortController;
   const result=await withUsageScope({accountId:res.locals.ttsOwner as string,operationId:randomUUID(),purpose:'speech'},()=>speechSynthesizer!.synthesize({text:spokenText,...(voice?{voice}:{}),...(format?{format}:{}),...(speed!==undefined?{speed}:{})},{signal:controller.signal}));
-  res.status(200);
-  res.setHeader('Content-Type',result.contentType);
-  res.setHeader('Cache-Control','no-store');
-  res.setHeader('X-Content-Type-Options','nosniff');
-  res.setHeader('X-Accel-Buffering','no');
   const reader=result.audio.getReader();
+  let wroteAudio=false;
   try{
    while(true){
     const part=await reader.read();
     if(part.done)break;
-    if(res.destroyed||res.writableEnded)break;
+    if(!part.value||part.value.byteLength===0)continue;
+    if(res.destroyed||res.writableEnded||controller.signal.aborted)break;
+    if(!wroteAudio){
+     wroteAudio=true;
+     res.status(200);
+     res.setHeader('Content-Type',result.contentType);
+     res.setHeader('Cache-Control','no-store');
+     res.setHeader('X-Content-Type-Options','nosniff');
+     res.setHeader('X-Accel-Buffering','no');
+    }
     if(!res.write(Buffer.from(part.value))){
+     if(res.destroyed||res.writableEnded||controller.signal.aborted){
+      if(!res.destroyed&&!res.writableEnded)res.destroy();
+      break;
+     }
      await new Promise<void>(resolve=>{
-      const onDone=()=>{res.off('drain',onDone);res.off('close',onDone);resolve();};
+      const onDone=()=>{
+       res.off('drain',onDone);
+       res.off('close',onDone);
+       res.off('error',onDone);
+       controller.signal.removeEventListener('abort',onDone);
+       resolve();
+      };
       res.once('drain',onDone);
       res.once('close',onDone);
+      res.once('error',onDone);
+      controller.signal.addEventListener('abort',onDone,{once:true});
      });
+     if(controller.signal.aborted&&!res.destroyed&&!res.writableEnded){
+      res.destroy();
+      break;
+     }
     }
+   }
+   if(!wroteAudio){
+    if(controller.signal.aborted)return;
+    throw new SpeechSynthesisError('unavailable');
    }
    if(!res.destroyed&&!res.writableEnded)res.end();
   }catch(error){

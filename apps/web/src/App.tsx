@@ -117,6 +117,7 @@ import {
 } from './VoiceModeOverlay';
 import {
   getStoredVoiceId,
+  primeSpeechAudio,
   setStoredVoiceId,
   SpeechPlayer,
   splitSpeechChunks,
@@ -468,6 +469,7 @@ export default function App() {
     setFocusedJobId(undefined);
   }, [workspaceView]);
   function openActivity(jobId?: string) {
+    stopReadAloudRef.current();
     const url = new URL(window.location.href);
     url.searchParams.set('view', 'activity');
     url.searchParams.delete('module');
@@ -481,6 +483,7 @@ export default function App() {
   }
   function navigate(view: PrimaryView) {
     if (view === 'activity') { openActivity(); return; }
+    if (view !== 'chat') stopReadAloudRef.current();
     setDetailsOpen(false);
     setSidebar(false);
     setWorkspaceView(view);
@@ -501,6 +504,7 @@ export default function App() {
   }, []);
 
   function openSavedModule(module: string) {
+    stopReadAloudRef.current();
     const url = new URL(window.location.href);
     url.searchParams.set('view', 'data');
     url.searchParams.set('module', module);
@@ -648,6 +652,7 @@ export default function App() {
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const handleVoiceBeforeStart = useCallback(() => {
+    stopReadAloudRef.current();
     const el = composer.current;
     const currentText = draftRef.current;
     if (!el) {
@@ -731,6 +736,8 @@ export default function App() {
   const activeTtsVoiceRef = useRef(activeTtsVoice);
   activeTtsVoiceRef.current = activeTtsVoice;
   const [voiceModeOpen, setVoiceModeOpen] = useState(false);
+  const voiceModeOpenRef = useRef(voiceModeOpen);
+  voiceModeOpenRef.current = voiceModeOpen;
   const [readingMessageId, setReadingMessageId] = useState<string | null>(null);
   const [readingState, setReadingState] = useState<SpeechPlayerState>('idle');
   const readAloudPlayerRef = useRef<SpeechPlayer | null>(null);
@@ -806,6 +813,7 @@ export default function App() {
   const openVoiceMode = useCallback(() => {
     if (voice.phase !== 'idle') voice.cancel();
     stopReadAloud();
+    primeSpeechAudio();
     setVoiceModeOpen(true);
   }, [stopReadAloud, voice]);
   // A click anywhere in the chat pane puts the cursor in the composer, unless it hit a
@@ -1445,6 +1453,7 @@ export default function App() {
       return;
     }
     if (busy) controller.current?.abort();
+    stopReadAloudRef.current();
     if (id !== selected) outgoingDraft.current = undefined;
     const generation = ++selectionGeneration.current;
     const owner = browserData.getSnapshot().did;
@@ -2035,7 +2044,11 @@ export default function App() {
         setMessages(previous => previous.filter(message => message.id !== placeholder || message.content));
         backgroundWork.reload();
         if (voiceHooks) {
-          voiceHooks.onWaiting(voiceWaitInfo?.kind ?? 'review', voiceWaitInfo?.detail);
+          if (voiceWaitInfo) {
+            voiceHooks.onWaiting(voiceWaitInfo.kind, voiceWaitInfo.detail);
+          } else {
+            voiceHooks.onError('Lost live connection — Briand is still working in the background.');
+          }
         }
       }
     } catch (error) {
@@ -2096,7 +2109,7 @@ export default function App() {
       void refreshData().catch(err => {
         if (browserData.getSnapshot().did === turnOwner) setAppError(err);
       });
-      if (isCurrentTurn() && conversationView.current.workspaceView === 'chat') {
+      if (!voiceHooks && !voiceModeOpenRef.current && isCurrentTurn() && conversationView.current.workspaceView === 'chat') {
         composer.current?.focus();
       }
     }
@@ -2617,7 +2630,7 @@ export default function App() {
               <button className="text-button" onClick={() => openSavedModule(m.savedModules![0])}><Database size={14} /> View saved records</button>
             )}
             <CopyButton text={m.content} label="Copy response" />
-            {dataConnected && status?.ttsReady && (() => {
+            {dataConnected && status?.ttsReady && !m.id.startsWith('stream-') && (() => {
               const isThisReading = readingMessageId === m.id && readingState !== 'idle';
               const isThisBuffering = readingMessageId === m.id && readingState === 'buffering';
               return (
@@ -2861,7 +2874,7 @@ export default function App() {
               profile={userProfile} avatarUrl={profileAvatarUrl} heroUrl={profileHeroUrl}
               ttsReady={status?.ttsReady} ttsVoices={status?.ttsVoices} ttsVoice={activeTtsVoice}
               onSelectTtsVoice={setStoredVoiceId}
-              onPreviewTtsVoice={status?.ttsReady ? (voiceId, signal) => handleVoiceSynthesize('Hi, I’m Briand — ready whenever you want to talk.', voiceId, signal) : undefined}
+              onPreviewTtsVoice={status?.ttsReady ? (voiceId, signal) => { stopReadAloudRef.current(); return handleVoiceSynthesize('Hi, I’m Briand — ready whenever you want to talk.', voiceId, signal); } : undefined}
               onEditProfile={() => setProfileWizardMode('edit')}
               onConnect={() => void startConnection()} onRenew={() => void renewBrowser()} onDisconnect={() => void disconnect()} />
           </Suspense>}

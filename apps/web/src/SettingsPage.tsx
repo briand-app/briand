@@ -163,7 +163,7 @@ export default function SettingsPage({
     };
   }, []);
 
-  async function toggleVoicePreview() {
+  function toggleVoicePreview() {
     if (!onPreviewTtsVoice) return;
     if (previewingVoice && previewPlayerRef.current) {
       previewPlayerRef.current.stop();

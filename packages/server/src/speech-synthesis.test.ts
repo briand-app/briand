@@ -62,6 +62,13 @@ test('validateSpeechSynthesisInput enforces exact fields, bounds, voice allowlis
   assert.ok(!ok.text.includes('SECRET_KEY_123456'));
   assert.ok(!ok.text.includes('\u0000'));
 
+  // Built-in OpenRouter key redaction applies even when expandedSecrets is omitted
+  const builtinRedacted = validateSpeechSynthesisInput(
+    { text: 'Key sk-or-v1-abcdef1234567890 here' },
+    { defaultVoice: 'en_paul_neutral' },
+  );
+  assert.ok(!builtinRedacted.text.includes('sk-or-v1-abcdef1234567890'));
+
   for (const bad of [
     { text: '' },
     { text: '   ' },
@@ -129,6 +136,43 @@ test('OpenRouterSpeechSynthesizer rejects non-audio responses, oversized bodies,
     (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unavailable',
   );
 
+  // Chunked stream exceeding MAX_TTS_AUDIO_BYTES without Content-Length errors with SpeechSynthesisError and cancels upstream
+  let upstreamCancelled = false;
+  const synthOversizedStream = new OpenRouterSpeechSynthesizer({
+    apiKey: 'test-key-12345678',
+    fetch: async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(MAX_TTS_AUDIO_BYTES / 2 + 1024));
+            controller.enqueue(new Uint8Array(MAX_TTS_AUDIO_BYTES / 2 + 1024));
+          },
+          cancel() {
+            upstreamCancelled = true;
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'audio/mpeg' } },
+      ),
+  });
+  const bigRes = await synthOversizedStream.synthesize({ text: 'Hi' }, { signal: new AbortController().signal });
+  await assert.rejects(
+    readStream(bigRes.audio),
+    (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unavailable' && err.status === 503,
+  );
+  assert.equal(upstreamCancelled, true);
+
+  // Unexpected/malformed audio content-type falls back safely to audio/mpeg
+  const synthWeirdMime = new OpenRouterSpeechSynthesizer({
+    apiKey: 'test-key-12345678',
+    fetch: async () => new Response(streamFromChunks([new Uint8Array([1, 2, 3])]), {
+      status: 200,
+      headers: { 'content-type': 'audio/x-untrusted; weird="value"' },
+    }),
+  });
+  const weirdRes = await synthWeirdMime.synthesize({ text: 'Hi' }, { signal: new AbortController().signal });
+  assert.equal(weirdRes.contentType, 'audio/mpeg');
+  await readStream(weirdRes.audio);
+
   const aborted = new AbortController();
   aborted.abort();
   await assert.rejects(
@@ -137,33 +181,39 @@ test('OpenRouterSpeechSynthesizer rejects non-audio responses, oversized bodies,
   );
 });
 
-test('UsageMeter streams binary audio/mpeg cleanly and reconciles gen-tts cost without decoding bytes as JSON', async () => {
+test('UsageMeter streams binary audio/mpeg cleanly, reconciles OpenRouter api_type=tts with nullable generation_time, and flags missing generation IDs as unknown', async () => {
   const ledger = new UsageLedger({ path: ':memory:' });
   const audioBytes = Buffer.from([0xff, 0xfb, 0x90, 0x64, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+  let postCount = 0;
   const meter = new UsageMeter({
     ledger,
     apiKey: 'test-key-12345678',
     fetch: async (input, init) => {
       if (init?.method === 'GET') {
-        assert.match(String(input), /\/generation\?id=gen-tts-abc123$/);
+        assert.match(String(input), /\/generation\?id=gen-1735000001-abc123$/);
         return new Response(
           JSON.stringify({
             data: {
-              id: 'gen-tts-abc123',
-              api_type: 'speech',
+              id: 'gen-1735000001-abc123',
+              api_type: 'tts',
               model: DEFAULT_TTS_MODEL,
               provider_name: 'Mistral',
               total_cost: 0.00045,
               finish_reason: null,
-              generation_time: 180,
+              generation_time: null,
+              latency: 180,
             },
           }),
           { headers: { 'content-type': 'application/json' } },
         );
       }
+      postCount++;
       return new Response(streamFromChunks([audioBytes]), {
         status: 200,
-        headers: { 'content-type': 'audio/mpeg', 'x-generation-id': 'gen-tts-abc123' },
+        headers: {
+          'content-type': 'audio/mpeg',
+          ...(postCount === 1 ? { 'x-generation-id': 'gen-1735000001-abc123' } : {}),
+        },
       });
     },
   });
@@ -181,7 +231,7 @@ test('UsageMeter streams binary audio/mpeg cleanly and reconciles gen-tts cost w
     assert.equal(rows.length, 1);
     assert.equal(rows[0].purpose, 'speech');
     assert.equal(rows[0].status, 'completed');
-    assert.equal(rows[0].generationId, 'gen-tts-abc123');
+    assert.equal(rows[0].generationId, 'gen-1735000001-abc123');
     assert.equal(rows[0].reconciliation, 'pending');
 
     await meter.reconcileOnce();
@@ -189,6 +239,16 @@ test('UsageMeter streams binary audio/mpeg cleanly and reconciles gen-tts cost w
     assert.equal(rows[0].reconciliation, 'reconciled');
     assert.equal(rows[0].reportedCostDecimal, '0.00045');
     assert.equal(ledger.accountSpentMicros('did:example:tts'), 450);
+
+    // Binary audio response without X-Generation-Id must be marked 'unknown', never completed at $0
+    await withUsageScope({ accountId: 'did:example:tts-noid', operationId: 'op-tts-2', purpose: 'speech' }, async () => {
+      const res = await synth.synthesize({ text: 'No generation header.' }, { signal: new AbortController().signal });
+      return readStream(res.audio);
+    });
+    await meter.drain();
+    const noIdRows = ledger.list('did:example:tts-noid').entries;
+    assert.equal(noIdRows.length, 1);
+    assert.equal(noIdRows[0].status, 'unknown');
   } finally {
     await meter.close();
     ledger.close();

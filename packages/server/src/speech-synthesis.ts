@@ -9,6 +9,8 @@ export const MAX_TTS_AUDIO_BYTES = 12 * 1024 * 1024;
 const ENDPOINT = 'https://openrouter.ai/api/v1/audio/speech';
 const FORMATS = new Set(['mp3', 'pcm'] as const);
 const VOICE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+const SAFE_AUDIO_CONTENT_TYPE =
+  /^audio\/(?:mpeg|mp3|pcm|wav|x-wav|ogg|webm|aac|mp4|flac)(?:\s*;\s*[a-z0-9_-]{1,32}=[a-z0-9._-]{1,64}){0,4}$/i;
 
 export type SpeechOutputFormat = 'mp3' | 'pcm';
 
@@ -151,9 +153,7 @@ export function validateSpeechSynthesisInput(
   const cleaned = input.text
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
     .trim();
-  const redacted = options.expandedSecrets?.length
-    ? redactProtectedSecrets(cleaned, options.expandedSecrets).trim()
-    : cleaned;
+  const redacted = redactProtectedSecrets(cleaned, options.expandedSecrets ?? []).trim();
   if (!redacted.length || redacted.length > MAX_TTS_CHARS) {
     throw new SpeechSynthesisError('invalid-input');
   }
@@ -205,11 +205,16 @@ async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise
 function boundedAudioStream(
   source: ReadableStream<Uint8Array>,
   signal: AbortSignal,
+  userSignal: AbortSignal,
   maxBytes: number,
 ): ReadableStream<Uint8Array> {
   const reader = source.getReader();
   let totalBytes = 0;
   let closed = false;
+  const toSpeechError = (error: unknown) =>
+    error instanceof SpeechSynthesisError
+      ? error
+      : new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
   const cleanup = () => {
     if (closed) return;
     closed = true;
@@ -222,7 +227,7 @@ function boundedAudioStream(
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
   const onAbort = () => {
     try {
-      streamController?.error(signal.reason);
+      streamController?.error(toSpeechError(signal.reason));
     } catch {}
     cleanup();
   };
@@ -236,6 +241,7 @@ function boundedAudioStream(
     async pull(controller) {
       try {
         const part = await abortable(reader.read(), signal);
+        if (closed) return;
         if (part.done) {
           controller.close();
           cleanup();
@@ -250,10 +256,12 @@ function boundedAudioStream(
         }
         controller.enqueue(part.value);
       } catch (error) {
-        try {
-          controller.error(error);
-        } catch {}
-        cleanup();
+        if (!closed) {
+          try {
+            controller.error(toSpeechError(error));
+          } catch {}
+          cleanup();
+        }
       }
     },
     cancel() {
@@ -344,9 +352,15 @@ export class OpenRouterSpeechSynthesizer implements SpeechSynthesisProvider {
         throw new Error('Speech synthesis provider failed');
       }
 
-      const fullContentType = response.headers.get('content-type')?.trim() || (validated.format === 'pcm' ? 'audio/pcm' : 'audio/mpeg');
+      const rawContentType = response.headers.get('content-type')?.trim() ?? '';
+      const fullContentType =
+        rawContentType.length <= 128 && SAFE_AUDIO_CONTENT_TYPE.test(rawContentType)
+          ? rawContentType
+          : validated.format === 'pcm'
+            ? 'audio/pcm'
+            : 'audio/mpeg';
       return {
-        audio: boundedAudioStream(response.body, signal, MAX_TTS_AUDIO_BYTES),
+        audio: boundedAudioStream(response.body, signal, userSignal, MAX_TTS_AUDIO_BYTES),
         contentType: fullContentType,
         model: this.model,
         voice: validated.voice,

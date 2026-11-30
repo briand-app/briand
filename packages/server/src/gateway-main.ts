@@ -162,7 +162,11 @@ export async function startGateway(
     beforeDispatch: async scope => {
       if (!scope.accountId || scope.accountId.startsWith('system:')) return;
       const spentMicros = usageLedger.accountSpentMicros(scope.accountId);
-      const reservation = entitlementLedger.reserveLlm(scope.accountId, spentMicros);
+      const reservation = entitlementLedger.reserveLlm(
+        scope.accountId,
+        spentMicros,
+        scope.purpose === 'speech' ? 2_000 : undefined,
+      );
       try {
         if (resolveInferenceApiKey) {
           const apiKey = await resolveInferenceApiKey(scope.accountId, cfg.apiKey);

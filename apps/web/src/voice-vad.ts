@@ -16,6 +16,7 @@ export interface VoiceMonitorOptions {
   muted: boolean;
   onLevel?: (level: number) => void;
   onSpeechStart?: () => void;
+  onSpeechDiscard?: () => void;
   onUtterance: (audio: CapturedVoiceAudio) => void;
   onBargeIn: () => void;
   onError?: (error: VoiceCaptureError) => void;
@@ -32,6 +33,7 @@ export interface VoiceMonitorController {
   setMode: (mode: VoiceMonitorMode) => void;
   setMuted: (muted: boolean) => void;
   setHandsFree: (handsFree: boolean) => void;
+  resumeMeter: () => void;
   commitNow: () => Promise<void>;
   dispose: () => void;
 }
@@ -39,7 +41,9 @@ export interface VoiceMonitorController {
 const DEFAULT_SILENCE_HANGOVER_MS = 1_100;
 const DEFAULT_MIN_SPEECH_MS = 300;
 const DEFAULT_MAX_TURN_MS = 45_000;
-const IDLE_RECORDER_ROTATE_MS = 15_000;
+const MANUAL_MAX_TURN_MS = 90_000;
+const IDLE_RECORDER_ROTATE_MS = 5_000;
+const STOP_RECORDER_TIMEOUT_MS = 2_500;
 const BARGE_IN_GRACE_MS = 350;
 const BARGE_IN_HOLD_MS = 240;
 const SPEECH_ONSET_HOLD_MS = 160;
@@ -86,6 +90,9 @@ export async function startVoiceMonitor(
 
   // Active MediaRecorder segment while in `listening` mode
   let activeSegment: { recorder: MediaRecorder; chunks: Blob[] } | undefined;
+  let stoppingRecorder: Promise<void> | undefined;
+  let startingRecorder = false;
+  let modeGen = 0;
   let segmentStartedAt = 0;
   let segmentPeakRms = 0;
   let sawAnalyserFrames = false;
@@ -103,7 +110,7 @@ export async function startVoiceMonitor(
   let rafId: number | undefined;
   let meterCtx: AudioContext | undefined;
 
-  const stopRecorderSilently = () => {
+  const stopRecorderSilently = (): Promise<void> => {
     const active = activeSegment;
     activeSegment = undefined;
     speechCandidateSince = 0;
@@ -111,35 +118,69 @@ export async function startVoiceMonitor(
     speechStartedAt = 0;
     lastVoiceAt = 0;
     segmentPeakRms = 0;
-    if (active) {
-      active.recorder.ondataavailable = null;
+    if (!active) return stoppingRecorder ?? Promise.resolve();
+    active.recorder.ondataavailable = null;
+    if (active.recorder.state === 'inactive') return stoppingRecorder ?? Promise.resolve();
+    const wait = new Promise<void>(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        active.recorder.removeEventListener('stop', finish);
+        active.recorder.removeEventListener('error', finish);
+        if (stoppingRecorder === wait) stoppingRecorder = undefined;
+        resolve();
+      };
+      const timer = setTimeout(finish, STOP_RECORDER_TIMEOUT_MS);
+      active.recorder.addEventListener('stop', finish, { once: true });
+      active.recorder.addEventListener('error', finish, { once: true });
       try {
-        if (active.recorder.state !== 'inactive') active.recorder.stop();
-      } catch {}
-    }
+        active.recorder.stop();
+      } catch {
+        finish();
+      }
+    });
+    stoppingRecorder = wait;
+    return wait;
   };
 
   const startRecorderSegment = () => {
-    stopRecorderSilently();
-    if (disposed || muted || mode !== 'listening') return;
-    try {
-      const next = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
-      const segmentChunks: Blob[] = [];
-      segmentStartedAt = Date.now();
-      segmentPeakRms = 0;
-      next.ondataavailable = event => {
-        if (event.data && event.data.size > 0) segmentChunks.push(event.data);
-      };
-      next.start(250);
-      activeSegment = { recorder: next, chunks: segmentChunks };
-    } catch {
-      options.onError?.(new VoiceCaptureError('capture-failed', 'Could not start microphone recorder.'));
+    if (disposed || muted || mode !== 'listening' || startingRecorder) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const gen = modeGen;
+    const launch = () => {
+      if (disposed || muted || mode !== 'listening' || gen !== modeGen || activeSegment || startingRecorder) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      startingRecorder = true;
+      try {
+        const next = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+        const segmentChunks: Blob[] = [];
+        segmentStartedAt = Date.now();
+        segmentPeakRms = 0;
+        next.ondataavailable = event => {
+          if (event.data && event.data.size > 0) segmentChunks.push(event.data);
+        };
+        next.start(250);
+        activeSegment = { recorder: next, chunks: segmentChunks };
+      } catch {
+        mode = 'paused';
+        options.onError?.(new VoiceCaptureError('capture-failed', 'Could not start microphone recorder.'));
+      } finally {
+        startingRecorder = false;
+      }
+    };
+    if (activeSegment || stoppingRecorder) {
+      void stopRecorderSilently().then(launch);
+    } else {
+      launch();
     }
   };
 
   const commitSegment = async (allowManualShort = false): Promise<void> => {
     if (disposed || committing || !activeSegment) return;
     committing = true;
+    const genAtStart = modeGen;
     const { recorder: active, chunks: segmentChunks } = activeSegment;
     const elapsedMs = Date.now() - segmentStartedAt;
     const peak = segmentPeakRms;
@@ -158,16 +199,24 @@ export async function startVoiceMonitor(
           resolve(new Blob(segmentChunks, { type: active.mimeType || chosenMime || 'audio/webm' }));
           return;
         }
+        let settled = false;
         const onStop = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           active.removeEventListener('stop', onStop);
           active.removeEventListener('error', onError);
           resolve(new Blob(segmentChunks, { type: active.mimeType || chosenMime || 'audio/webm' }));
         };
         const onError = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           active.removeEventListener('stop', onStop);
           active.removeEventListener('error', onError);
           reject(new VoiceCaptureError('capture-failed', 'Audio capture failed. Please try again.'));
         };
+        const timer = setTimeout(onStop, STOP_RECORDER_TIMEOUT_MS);
         active.addEventListener('stop', onStop, { once: true });
         active.addEventListener('error', onError, { once: true });
         try {
@@ -176,17 +225,20 @@ export async function startVoiceMonitor(
           onStop();
         }
       });
-      if (disposed) return;
+      if (disposed || genAtStart !== modeGen) return;
       const fallbackFormat = formatFromMimeType(blob.type || active.mimeType || chosenMime || '');
       const captured = await normalizeAudioBlob(blob, fallbackFormat, elapsedMs, peak, hadFrames);
-      if (disposed) return;
+      if (disposed || genAtStart !== modeGen) return;
       options.onUtterance(captured);
     } catch (error) {
-      if (disposed) return;
+      if (disposed || genAtStart !== modeGen) return;
       if (error instanceof VoiceCaptureError && error.code === 'empty-audio' && !allowManualShort) {
-        // Quiet ambient trigger in hands-free mode: resume listening silently
-        mode = 'listening';
-        startRecorderSegment();
+        // Quiet ambient trigger in hands-free mode: revert UI and resume listening silently
+        if (!muted) {
+          mode = 'listening';
+          startRecorderSegment();
+          options.onSpeechDiscard?.();
+        }
       } else {
         options.onError?.(
           error instanceof VoiceCaptureError
@@ -203,6 +255,20 @@ export async function startVoiceMonitor(
     track.onended = () => {
       if (!disposed) options.onTrackEnded?.();
     };
+  }
+
+  const onVisibilityChange = () => {
+    if (disposed) return;
+    if (document.visibilityState === 'hidden') {
+      if (mode === 'listening') {
+        void stopRecorderSilently();
+      }
+    } else if (mode === 'listening' && !muted && !activeSegment && !committing) {
+      startRecorderSegment();
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
   // Adaptive speech-band energy + RMS monitor
@@ -223,12 +289,14 @@ export async function startVoiceMonitor(
       const freqData = hasFreq ? new Uint8Array(analyser.frequencyBinCount) : undefined;
       const sampleRate = ctx.sampleRate || 48_000;
       const binHz = hasFreq ? sampleRate / analyser.fftSize : 0;
-      const speechLowBin = hasFreq ? Math.max(1, Math.floor(280 / binHz)) : 0;
+      const speechLowBin = hasFreq ? Math.max(1, Math.floor(120 / binHz)) : 0;
       const speechHighBin = hasFreq ? Math.min(analyser.frequencyBinCount - 1, Math.ceil(3400 / binHz)) : 0;
+      const highCapBin = hasFreq ? Math.min(analyser.frequencyBinCount - 1, Math.ceil(8000 / binHz)) : 0;
 
       const tick = () => {
         if (disposed) return;
         const now = Date.now();
+        const ctxRunning = (ctx.state as string) === 'running';
         analyser.getByteTimeDomainData(timeData);
         let sumSq = 0;
         for (let i = 0; i < timeData.length; i++) {
@@ -236,21 +304,23 @@ export async function startVoiceMonitor(
           sumSq += sample * sample;
         }
         const rms = Math.sqrt(sumSq / timeData.length);
-        sawAnalyserFrames = true;
+        if (ctxRunning) sawAnalyserFrames = true;
 
-        // Check whether energy concentrates in human speech band (280-3400 Hz)
+        // Compare mean per-bin dB energy in human speech band (120-3400 Hz)
+        // vs high non-speech band (3400-8000 Hz) so 48 kHz mics stay accurate.
         let speechBandActive = true;
-        if (freqData && speechHighBin > speechLowBin) {
+        if (freqData && speechHighBin > speechLowBin && highCapBin > speechHighBin) {
           analyser.getByteFrequencyData(freqData);
-          let speechEnergy = 0;
-          let totalEnergy = 0;
-          for (let i = 1; i < freqData.length; i++) {
-            const v = freqData[i];
-            totalEnergy += v;
-            if (i >= speechLowBin && i <= speechHighBin) speechEnergy += v;
-          }
-          if (totalEnergy > 10) {
-            speechBandActive = speechEnergy / totalEnergy >= 0.35;
+          let speechSum = 0;
+          const speechCount = speechHighBin - speechLowBin + 1;
+          for (let i = speechLowBin; i <= speechHighBin; i++) speechSum += freqData[i];
+          let highSum = 0;
+          const highCount = highCapBin - speechHighBin;
+          for (let i = speechHighBin + 1; i <= highCapBin; i++) highSum += freqData[i];
+          const speechMean = speechSum / speechCount;
+          const highMean = highSum / highCount;
+          if (speechMean > 0 || highMean > 0) {
+            speechBandActive = speechMean >= highMean * 0.9;
           }
         }
 
@@ -261,6 +331,10 @@ export async function startVoiceMonitor(
         if (!muted) {
           if (mode === 'listening' && activeSegment && !committing) {
             if (effectiveRms > segmentPeakRms) segmentPeakRms = effectiveRms;
+
+            if (!handsFree && now - segmentStartedAt >= MANUAL_MAX_TURN_MS) {
+              void commitSegment(true);
+            }
 
             const speechThreshold = Math.max(0.022, noiseFloor * 2.4);
             const isSpeechFrame = effectiveRms >= speechThreshold && speechBandActive;
@@ -325,25 +399,30 @@ export async function startVoiceMonitor(
   return {
     setMode(nextMode) {
       if (disposed) return;
-      if (mode === nextMode && (nextMode !== 'listening' || activeSegment)) return;
+      if (nextMode === 'barge-in') {
+        bargeInEnteredAt = Date.now();
+        bargeInCandidateSince = 0;
+        if (mode === 'barge-in') return;
+      } else if (mode === nextMode && (nextMode !== 'listening' || activeSegment)) {
+        return;
+      }
+      modeGen++;
       mode = nextMode;
       bargeInCandidateSince = 0;
       if (nextMode === 'listening') {
         if (!muted) startRecorderSegment();
       } else {
-        stopRecorderSilently();
-        if (nextMode === 'barge-in') {
-          bargeInEnteredAt = Date.now();
-        }
+        void stopRecorderSilently();
       }
     },
     setMuted(nextMuted) {
       if (disposed || muted === nextMuted) return;
+      modeGen++;
       muted = nextMuted;
       applyTrackMute();
       bargeInCandidateSince = 0;
       if (muted) {
-        stopRecorderSilently();
+        void stopRecorderSilently();
         options.onLevel?.(0);
       } else if (mode === 'listening') {
         startRecorderSegment();
@@ -355,6 +434,11 @@ export async function startVoiceMonitor(
       speechCandidateSince = 0;
       bargeInCandidateSince = 0;
     },
+    resumeMeter() {
+      if (!disposed && meterCtx && (meterCtx.state as string) !== 'running') {
+        void meterCtx.resume?.().catch(() => {});
+      }
+    },
     async commitNow() {
       if (disposed) return;
       if (mode === 'listening' && activeSegment) {
@@ -364,7 +448,11 @@ export async function startVoiceMonitor(
     dispose() {
       if (disposed) return;
       disposed = true;
-      stopRecorderSilently();
+      modeGen++;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      void stopRecorderSilently();
       if (rafId !== undefined) {
         cancelAnimationFrame(rafId);
         rafId = undefined;
