@@ -37,6 +37,18 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     notes: 'Attribution: © OpenStreetMap contributors, Tiles style by Humanitarian OpenStreetMap Team. Works without an API key or Referer header (unlike tile.openstreetmap.org, which blocks requests when browsers omit Referer).',
   },
   {
+    id: 'arcgis-geocode',
+    category: 'geocoding',
+    name: 'ArcGIS World Geocoder (Transient Display)',
+    purpose: 'Convert venue names, intersections, and street addresses into map coordinates for live display',
+    url: 'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine={query}&f=json&maxLocations=1&forStorage=false',
+    probeUrl: 'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami+Beach+Convention+Center&f=json&maxLocations=1&forStorage=false',
+    format: 'json',
+    browserCors: true,
+    shape: '{candidates:[{address,location:{x:lon,y:lat},score}]}',
+    notes: 'High accuracy on real-world venue names, intersections, and street addresses; use candidates[0] when score >= 70 with [location.y, location.x] for Leaflet. IMPORTANT: forStorage=false means keep results strictly in in-memory React state—NEVER persist to localStorage or DWN records. Track attempted strings in a useRef Set so failures never auto-retry in a loop.',
+  },
+  {
     id: 'photon-geocode',
     category: 'geocoding',
     name: 'Photon Geocoder (Komoot / OSM)',
@@ -46,7 +58,7 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     format: 'json',
     browserCors: true,
     shape: '{features:[{geometry:{coordinates:[lng,lat]},properties:{name,city,state,country,street,osm_key,osm_value}}]}',
-    notes: 'Preferred over Nominatim (which has strict 1 req/s limits and rejects verbose queries). Coordinates are [lng, lat] — flip to [lat, lng] for Leaflet. Cache results in localStorage, clean narrative prefixes (e.g. "Dinner — Wine Bar George" -> "Wine Bar George, Orlando"), and pace batches (2-3 concurrent).',
+    notes: 'OpenStreetMap (ODbL) geocoder; results may be cached in localStorage. Coordinates are [lng, lat] — flip to [lat, lng] for Leaflet. Strip parentheticals/narrative prefixes, use progressive comma-segment fallback when a full "Venue, Street, City" misses, pace batches (at most 2 concurrent, >=300ms delay), and guard with a useRef Set of attempted strings so failed locations NEVER auto-retry in a loop.',
   },
   {
     id: 'open-meteo-geocode',

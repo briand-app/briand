@@ -97,6 +97,14 @@ function inspectUrlLiteral(node, text, problems) {
       problems.push(located(line, 'Esri ArcGIS tile URLs use {z}/{y}/{x} (row then column), not {z}/{x}/{y}. Change the tile URL to .../MapServer/tile/{z}/{y}/{x}.'));
     }
   }
+  if (/geocode\.arcgis\.com/i.test(text) && /forStorage=true/i.test(text)) {
+    const line = lineOf(node);
+    const key = `${line}:arcgis-for-storage`;
+    if (!reportedTileProblems.has(key)) {
+      reportedTileProblems.add(key);
+      problems.push(located(line, 'Keyless ArcGIS World Geocoder requests must use forStorage=false and keep coordinates in memory only (never persist to localStorage or DWN).'));
+    }
+  }
 }
 function inspectSource(node, problems) {
   let specifier;

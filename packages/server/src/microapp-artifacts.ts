@@ -97,15 +97,27 @@ function exampleRows(module: AppBuildPackage['modules'][number], schemaUri?: str
     if (label && i > 0) variant[label] += ' ' + (i + 1);
     if (typeof variant.symbol === 'string') variant.symbol = `DEMO${i + 1}`;
     if (isRecord(variant.instrument) && typeof variant.instrument.symbol === 'string') variant.instrument.symbol = `DEMO${i + 1}`;
-    // Stagger dates and venues across demo items so calendars, schedules, and maps show realistic spread.
+    // Stagger dates, venues, and coordinates across demo items so calendars, schedules, and maps show realistic spread.
     if (i > 0) {
       for (const [key, value] of Object.entries(variant)) {
-        if (typeof value !== 'string') continue;
-        if (/^(?:starts|ends|due|occurred|scheduled|published|start|end|date)/i.test(key) || /(?:At|On|Date)$/.test(key)) {
-          const shifted = shiftIsoCalendarString(value, i);
-          if (shifted) variant[key] = shifted;
-        } else if (/^(?:location|venue|placeName)$/i.test(key)) {
-          variant[key] = SAMPLE_DEMO_LOCATIONS[i % SAMPLE_DEMO_LOCATIONS.length];
+        if (typeof value === 'string') {
+          if (/^(?:starts|ends|due|occurred|scheduled|published|start|end|date)/i.test(key) || /(?:At|On|Date)$/.test(key)) {
+            const shifted = shiftIsoCalendarString(value, i);
+            if (shifted) variant[key] = shifted;
+          } else if (/^(?:location|venue|placeName)$/i.test(key)) {
+            variant[key] = SAMPLE_DEMO_LOCATIONS[i % SAMPLE_DEMO_LOCATIONS.length];
+          }
+        } else if (
+          key === 'coordinates' &&
+          isRecord(value) &&
+          typeof value.latitude === 'number' &&
+          typeof value.longitude === 'number'
+        ) {
+          variant[key] = {
+            ...value,
+            latitude: Math.round(Math.max(-90, Math.min(90, value.latitude + i * 0.014)) * 1_000_000) / 1_000_000,
+            longitude: Math.round(Math.max(-180, Math.min(180, value.longitude + i * 0.018)) * 1_000_000) / 1_000_000,
+          };
         }
       }
     }

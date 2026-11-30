@@ -62,7 +62,7 @@ export class BackgroundWorkspace {
   private readonly connectorAccess?: ConnectorAccess;
   /** How long a request may sit fully decided before looking at the list continues it. */
   private readonly decidedGraceMs: number;
-  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[] } = {}) {
+  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[] } = {}) {
     this.connectorAccess = options.connectorAccess;
     this.decidedGraceMs = options.decidedGraceMs ?? 20_000;
     // No usage allowance is enforced; every background model call must still be attributed to an account.
@@ -109,6 +109,7 @@ export class BackgroundWorkspace {
       codeSandbox: options.codeSandbox,
       webFetchTool: options.webFetchTool,
       searchTools,
+      geocodeFetch: options.geocodeFetch,
     });
     this.register('assistant.turn', (input, context) => chat.run(input, context));
     this.microapps = new MicroAppService(this, { ...options, searchTools });
