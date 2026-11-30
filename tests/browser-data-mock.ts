@@ -18,15 +18,33 @@ export const REAL_NAME_SLOT_KEY='profile:real_name';
 const PLACEHOLDER_RE=/^(Keen Lynx|Mystic Ember|Curious Panda|Default|Anonymous|)$/i;
 export const isPlaceholderDisplayName=n=>PLACEHOLDER_RE.test((n||'').trim());
 export const isNewlyCreatedProfile=p=>!p.exists||(!p.data?.tagline&&!p.data?.bio&&!p.data?.location&&!p.data?.website&&!p.data?.pronouns&&!p.linkCount&&!p.realName&&isPlaceholderDisplayName(p.data?.displayName));
+const normUrl=(raw,label)=>{const t=(raw||'').trim();if(!t)return'';const c=/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)?t:'https://'+t;const u=new URL(c);if(u.protocol!=='http:'&&u.protocol!=='https:')throw new Error(label+' must start with https:// or http://.');if(!u.hostname)throw new Error(label+' must include a valid host.');return c;};
+export const validateProfileInput=input=>{try{const displayName=(input.displayName||'').trim();if(!displayName)return{valid:false,error:'Enter a display name.'};const realName=(input.realName||'').trim();const website=input.website?normUrl(input.website,'Website'):'';const profileData={displayName,...(input.bio?.trim()?{bio:input.bio.trim()}:{}),...(input.tagline?.trim()?{tagline:input.tagline.trim()}:{}),...(input.location?.trim()?{location:input.location.trim()}:{}),...(website?{website}:{}),...(input.pronouns?.trim()?{pronouns:input.pronouns.trim()}:{})};const links=[];for(let i=0;i<(input.links||[]).length;i++){const row=input.links[i],title=(row.title||'').trim(),urlRaw=(row.url||'').trim();if(!title&&!urlRaw)continue;if(!title)return{valid:false,error:'Link #'+(i+1)+' needs a title.'};if(!urlRaw)return{valid:false,error:'Link "'+title+'" needs a URL.'};links.push({...(row.recordId?{recordId:row.recordId}:{}),title,url:normUrl(urlRaw,'Link "'+title+'"'),sortOrder:links.length});}return{valid:true,profileData,links,realName};}catch(e){return{valid:false,error:e instanceof Error?e.message:'Check your profile details.'};}};
 const seenKey=did=>'briand:profile-onboarding:'+did;
 export const hasSeenProfileOnboarding=async did=>!did?true:localStorage.getItem(seenKey(did))==='1';
 export const markProfileOnboardingSeen=async did=>{if(did)localStorage.setItem(seenKey(did),'1');};
 const b64ToBlob=(b64,mime)=>{if(!b64)return undefined;const bin=atob(b64);const bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);return new Blob([bytes],{type:mime||'image/png'});};
 const blobToB64=async blob=>{const buf=new Uint8Array(await blob.arrayBuffer());let s='';for(let i=0;i<buf.length;i++)s+=String.fromCharCode(buf[i]);return btoa(s);};
 async function q(path,body){const res=await fetch('/__dwn-test'+path,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});const data=await res.json();if(!res.ok)throw new Error(data.error||'Profile request failed.');return data;}
+const profileObservers=new Set();
+window.__emitProfileSync=(opts={})=>{for(const fn of profileObservers)fn(opts);};
 export const browserProfile={
- load:async owner=>{
-  const [res,mems]=await Promise.all([q('/profile'),browserData.memories(owner).catch(()=>[])]);
+ observe:(owner,onState)=>{
+  let cancelled=false;
+  const emit=async(opts={})=>{
+   const res=await q('/profile').catch(()=>null);
+   if(cancelled)return;
+   const profile=await browserProfile.load(owner,res);
+   if(cancelled)return;
+   const current=opts.current!==undefined?opts.current:(res?.current!==undefined?res.current:profile!==null);
+   onState({profile,current});
+  };
+  profileObservers.add(emit);
+  void emit();
+  return()=>{cancelled=true;profileObservers.delete(emit);};
+ },
+ load:async(owner,preloaded)=>{
+  const [res,mems]=await Promise.all([preloaded!==undefined?Promise.resolve(preloaded):q('/profile'),browserData.memories(owner).catch(()=>[])]);
   if(!res||res.profile===null)return null;
   const p=res.profile;
   const rnMem=mems.find(m=>m.slotKey===REAL_NAME_SLOT_KEY);

@@ -294,24 +294,23 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
     assert.equal(finalLoad.links[0].title, 'GitHub Profile');
     assert.deepEqual(new Uint8Array(await finalLoad.avatarBlob!.arrayBuffer()), updatedPng);
 
-    // Offline/unreachable remote DWN must return null so onboarding never misfires.
-    const offlineApi = {
+    // Storage/query failures must return null so onboarding never misfires.
+    const failingApi = {
       connectedDid: ownerDid,
       dwn: { records: { query: async () => ({ records: [] }) } },
       using: () => ({
         records: {
-          query: async (_path: string, opts?: { from?: string }) => {
-            if (opts?.from) throw new Error('Network offline');
-            return { records: [] };
+          query: async () => {
+            throw new Error('Store unavailable');
           },
         },
       }),
     } as unknown as Enbox;
-    const offlineService = new BrowserProfileService({
-      localAccess: async () => offlineApi,
+    const failingService = new BrowserProfileService({
+      localAccess: async () => failingApi,
       memories: async () => [],
     });
-    assert.equal(await offlineService.load(ownerDid), null);
+    assert.equal(await failingService.load(ownerDid), null);
   } finally {
     rpc.mock.restore();
     await harness.closeStorage();
@@ -319,7 +318,7 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
   }
 });
 
-test('BrowserProfileService loads and updates wallet-created placeholder profiles through a delegated session', async () => {
+test('BrowserProfileService observes and syncs wallet-created placeholder profiles bidirectionally through a delegated session', async () => {
   const ownerDir = await mkdtemp(join(tmpdir(), 'enbox-profile-owner-'));
   const delegateDir = await mkdtemp(join(tmpdir(), 'enbox-profile-delegate-'));
   const ownerHarness = await PlatformAgentTestHarness.setup({
@@ -332,17 +331,30 @@ test('BrowserProfileService loads and updates wallet-created placeholder profile
     agentStores: 'memory',
     testDataLocation: delegateDir,
   });
+  const toDataStream = (data: unknown) =>
+    data === undefined
+      ? undefined
+      : data instanceof Readable
+        ? (Readable.toWeb(data) as ReadableStream<Uint8Array>)
+        : new Response(data as BodyInit).body!;
   const rpc = mock.method(
     EnboxRpcClient.prototype,
     'sendDwnRequest',
-    async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) => {
-      const dataStream = request.data === undefined
-        ? undefined
-        : request.data instanceof Readable
-          ? (Readable.toWeb(request.data) as ReadableStream<Uint8Array>)
-          : new Response(request.data).body!;
-      return ownerHarness.dwn.processMessage(request.targetDid, request.message, { dataStream });
-    },
+    async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) =>
+      ownerHarness.dwn.processMessage(request.targetDid, request.message, { dataStream: toDataStream(request.data) }),
+  );
+  const rpcApply = mock.method(
+    EnboxRpcClient.prototype,
+    'applyReplicatedMessage',
+    async (request: Parameters<EnboxRpcClient['applyReplicatedMessage']>[0]) =>
+      ownerHarness.dwn.applyReplicatedMessage(
+        request.targetDid,
+        request.message as Parameters<typeof ownerHarness.dwn.applyReplicatedMessage>[1],
+        {
+          dataStream: toDataStream(request.data),
+          ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
+        },
+      ),
   );
 
   try {
@@ -361,32 +373,25 @@ test('BrowserProfileService loads and updates wallet-created placeholder profile
     const owner = new Enbox({ agent: ownerHarness.agent, connectedDid: ownerDid });
     const configured = await owner.dwn.modules.configure({ definition: ProfileDefinition });
     assert.equal(configured.status.code, 202);
-    const remoteCfg = await ownerHarness.dwn.processMessage(ownerDid, configured.module!.toJSON());
-    assert.ok([202, 409].includes(remoteCfg.status.code));
 
-    // Simulate Enbox Wallet auto-identity creation: placeholder name + generated avatar & hero.
+    // Simulate Enbox Wallet auto-identity creation: placeholder name + unpublished generated avatar & hero.
     const ownerTyped = owner.using(ProfileModule);
-    const createdRoot = await ownerTyped.records.create('profile', {
-      from: ownerDid,
+    const createdRoot = await ownerTyped.records.set('profile', {
       data: { displayName: 'Mystic Ember' },
       published: true,
     });
     const avatarBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
     const heroBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 5, 6, 7, 8]);
-    await ownerTyped.records.create('profile/avatar', {
-      from: ownerDid,
-      parentContextId: createdRoot.contextId,
+    const createdAvatar = await ownerTyped.records.set('profile/avatar', {
+      within: createdRoot.contextId,
       data: new Blob([avatarBytes], { type: 'image/png' }),
-      published: true,
     });
-    await ownerTyped.records.create('profile/hero', {
-      from: ownerDid,
-      parentContextId: createdRoot.contextId,
+    const createdHero = await ownerTyped.records.set('profile/hero', {
+      within: createdRoot.contextId,
       data: new Blob([heroBytes], { type: 'image/png' }),
-      published: true,
     });
 
-    // Connect a separate browser delegate with Profile read+write access.
+    // Connect a separate browser delegate with Profile read+write access and register SDK sync.
     const appManifest = defineApplicationManifest({
       modules: [{ module: ProfileModule, permissions: ['read', 'write'] }],
     });
@@ -417,6 +422,13 @@ test('BrowserProfileService loads and updates wallet-created placeholder profile
       delegateDid: approval.delegateDid,
       grants: approval.delegateGrants!,
     });
+    await delegateHarness.agent.sync.setIdentityOptions({
+      did: ownerDid,
+      options: {
+        delegateDid: approval.delegateDid,
+        modules: [ProfileDefinition.module],
+      },
+    });
 
     const delegateEnbox = new Enbox({
       agent: delegateHarness.agent,
@@ -432,23 +444,83 @@ test('BrowserProfileService loads and updates wallet-created placeholder profile
       flushPending: async () => {},
     });
 
-    const loaded = await profileService.load(ownerDid);
-    assert.ok(loaded);
-    assert.equal(loaded.exists, true);
-    assert.equal(loaded.data.displayName, 'Mystic Ember');
-    assert.equal(loaded.isPlaceholderDisplayName, true);
-    assert.ok(loaded.avatarBlob);
-    assert.ok(loaded.heroBlob);
-    assert.equal(loaded.isNewlyCreated, true);
+    const observedStates: Array<{ displayName?: string; exists?: boolean; hasAvatar?: boolean; current: boolean }> = [];
+    const waitForState = async (
+      predicate: (state: { displayName?: string; exists?: boolean; hasAvatar?: boolean; current: boolean }) => boolean,
+    ) => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const match = observedStates.find(predicate);
+        if (match) return match;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      throw new Error(`Timed out waiting for observed profile state. Saw: ${JSON.stringify(observedStates)}`);
+    };
 
-    const updated = await profileService.save(ownerDid, {
-      displayName: 'Liran',
-      tagline: 'Building on Enbox',
-    }, loaded);
-    assert.equal(updated.recordId, loaded.recordId);
-    assert.equal(updated.isNewlyCreated, false);
-    assert.equal(updated.data.displayName, 'Liran');
+    const stopObserving = profileService.observe(ownerDid, state => {
+      observedStates.push({
+        displayName: state.profile?.data.displayName,
+        exists: state.profile?.exists,
+        hasAvatar: Boolean(state.profile?.avatarBlob),
+        current: state.current,
+      });
+    });
+
+    try {
+      // Pull wallet-created placeholder profile into the delegate's synced local DWN;
+      // RecordView wakes up automatically with the materialized placeholder + unpublished images.
+      await delegateHarness.agent.sync.sync('pull', { did: ownerDid });
+      await waitForState(s => s.displayName === 'Mystic Ember' && s.hasAvatar === true);
+
+      const loaded = await profileService.load(ownerDid);
+      assert.ok(loaded);
+      assert.equal(loaded.exists, true);
+      assert.equal(loaded.data.displayName, 'Mystic Ember');
+      assert.equal(loaded.isPlaceholderDisplayName, true);
+      assert.ok(loaded.avatarBlob);
+      assert.ok(loaded.heroBlob);
+      assert.equal(loaded.isNewlyCreated, true);
+
+      // Updating from Briand updates singletons in place via typed records.set() and pushes back to the wallet.
+      const updatedAvatarBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7, 6]);
+      const updatedHeroBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 4, 3, 2, 1]);
+      const updated = await profileService.save(ownerDid, {
+        displayName: 'Liran',
+        tagline: 'Building on Enbox',
+        avatarFile: new Blob([updatedAvatarBytes], { type: 'image/png' }),
+        heroFile: new Blob([updatedHeroBytes], { type: 'image/png' }),
+      }, loaded);
+      assert.equal(updated.recordId, loaded.recordId);
+      assert.equal(updated.avatarRecordId, createdAvatar.id);
+      assert.equal(updated.heroRecordId, createdHero.id);
+      assert.equal(updated.isNewlyCreated, false);
+      assert.equal(updated.data.displayName, 'Liran');
+
+      await waitForState(s => s.displayName === 'Liran');
+
+      // Explicit push verifies delegated writes sync back to the owner's remote DWN.
+      await delegateHarness.agent.sync.sync('push', { did: ownerDid });
+      const ownerView = (await ownerTyped.records.query('profile', {
+        materialize: { children: ['profile/avatar', 'profile/hero'] },
+        pagination: { limit: 1 },
+      })).records[0];
+      assert.ok(ownerView);
+      assert.equal(ownerView.value.displayName, 'Liran');
+      assert.deepEqual(new Uint8Array(await ownerView.children.avatar!.value.arrayBuffer()), updatedAvatarBytes);
+      assert.deepEqual(new Uint8Array(await ownerView.children.hero!.value.arrayBuffer()), updatedHeroBytes);
+
+      // A subsequent edit on the wallet side wakes Briand's RecordView automatically once pulled.
+      await ownerTyped.records.set('profile', {
+        data: { displayName: 'Liran Cohen', tagline: 'Edited in wallet' },
+        published: true,
+      });
+      await delegateHarness.agent.sync.sync('pull', { did: ownerDid });
+      await waitForState(s => s.displayName === 'Liran Cohen');
+    } finally {
+      stopObserving();
+    }
   } finally {
+    rpcApply.mock.restore();
     rpc.mock.restore();
     await delegateHarness.closeStorage();
     await ownerHarness.closeStorage();

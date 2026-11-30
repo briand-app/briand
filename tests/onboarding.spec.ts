@@ -168,12 +168,12 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   await expect(onboarding).toContainText('30-day Workspace Pass');
   await expect(onboarding).toContainText('$20.00 AI credits');
   await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeEnabled();
-  await expect(onboarding.getByRole('button', { name: 'Connect without an invite' })).toBeEnabled();
+  await expect(onboarding.getByRole('button', { name: 'Sign in with Enbox Wallet' })).toBeEnabled();
 
   await page.getByText('What happens when I click connect?').click();
   await expect(onboarding).toContainText('Choose how to connect:');
   await expect(onboarding).toContainText('Create wallet');
-  await expect(onboarding).toContainText('Briand’s cloud workspace and connected AI tools can read and update only collections you approve');
+  await expect(onboarding).toContainText('Briand’s private workspace and connected AI tools can read and update only collections you approve');
   await expect(onboarding).toContainText('Settings → Plan & Credits');
 
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -196,7 +196,7 @@ test('walks through live wallet opening and workspace setup progress before show
 
   await page.goto('/');
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Connect without an invite', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
 
   await expect(page.getByText('Waiting for Enbox Wallet…')).toBeVisible();
   await expect(page.getByRole('button', { name: /Opening Enbox Wallet/ })).toBeDisabled();
@@ -220,11 +220,11 @@ test('treats cancelled wallet approval calmly without an error alert', async ({ 
   });
 
   await page.goto('/');
-  await page.getByRole('button', { name: 'Connect without an invite', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
 
   await expect(page.getByText('Connection cancelled — nothing was shared.')).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Connect without an invite', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true })).toBeEnabled();
 });
 
 test('shows friendly AI credits message on 402 and renders Plan & Credits, Workspace, and Enbox Node Storage in Settings', async ({ page }) => {
@@ -377,10 +377,13 @@ test('opens the profile onboarding wizard for a newly-created placeholder profil
   const wizard = page.getByRole('dialog', { name: 'Set up your profile' });
   await expect(wizard).toBeVisible();
   await expect(wizard).toContainText('Your wallet started with the default name “Keen Lynx”');
-  await expect(wizard.getByLabel('Display name')).toHaveValue('');
+  await expect(wizard.getByLabel('Display name')).toHaveValue('Keen Lynx');
+  await expect(wizard.getByLabel('Profile preview')).toContainText('Keen Lynx');
+  await expect(wizard.getByLabel('Profile preview')).toContainText('Wallet default');
 
-  // Step 1: Identity
+  // Step 1: Identity — edit the pre-filled placeholder name
   await wizard.getByLabel('Display name').fill('Liran');
+  await expect(wizard.getByLabel('Profile preview')).not.toContainText('Wallet default');
   await wizard.getByLabel(/Real name/).fill('Liran Cohen');
   await wizard.getByLabel(/Pronouns/).fill('he/him');
   await wizard.getByLabel(/Tagline/).fill('Building on Enbox');
@@ -475,8 +478,8 @@ test('skipping profile onboarding remembers dismissal and allows editing later f
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test('opens the profile onboarding wizard for a wallet-generated placeholder profile that already has avatar and hero images', async ({ page }) => {
-  await setupOnboardingFixture(page, {
+test('opens the profile onboarding wizard pre-filled with wallet placeholder name, avatar, and hero, and allows keeping them', async ({ page }) => {
+  const fixture = await setupOnboardingFixture(page, {
     connected: true,
     profile: {
       exists: true,
@@ -492,6 +495,154 @@ test('opens the profile onboarding wizard for a wallet-generated placeholder pro
   const wizard = page.getByRole('dialog', { name: 'Set up your profile' });
   await expect(wizard).toBeVisible();
   await expect(wizard).toContainText('Your wallet started with the default name “Mystic Ember”');
-  await wizard.getByRole('button', { name: 'Skip for now', exact: true }).click();
+  await expect(wizard.getByLabel('Display name')).toHaveValue('Mystic Ember');
+  await expect(wizard.getByLabel('Profile preview')).toContainText('Mystic Ember');
+  await expect(wizard.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+
+  // Step 2 shows the wallet-generated avatar & hero already loaded
+  await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(wizard).toContainText('Default avatar from your wallet');
+  await expect(wizard).toContainText('Default banner from your wallet');
+  await expect(wizard.getByRole('img', { name: 'Selected avatar preview' })).toBeVisible();
+  await expect(wizard.getByRole('img', { name: 'Selected hero banner preview' })).toBeVisible();
+
+  // Keeping the pre-filled placeholder name and saving finishes onboarding cleanly
+  await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
+  await wizard.getByRole('button', { name: 'Save profile', exact: true }).click();
   await expect(wizard).toHaveCount(0);
+  expect(fixture.profileSaves).toHaveLength(1);
+  expect(fixture.profileSaves[0].data.displayName).toBe('Mystic Ember');
+});
+
+test('waits for initial profile sync currentness before opening the wizard pre-filled with the wallet profile', async ({ page }) => {
+  await setupOnboardingFixture(page, {
+    connected: false,
+    profile: { exists: false },
+  });
+
+  let syncResponse: Record<string, unknown> = { profile: { exists: false }, current: false };
+  await page.route('**/__dwn-test/profile', async route => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(syncResponse),
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
+
+  // While RecordView reports current: false, the onboarding wizard must not open empty.
+  const wizard = page.getByRole('dialog', { name: 'Set up your profile' });
+  await expect(wizard).toHaveCount(0);
+
+  // Live sync delivers the wallet-created placeholder name + avatar + hero and marks current: true.
+  syncResponse = {
+    current: true,
+    profile: {
+      exists: true,
+      data: { displayName: 'Mystic Ember' },
+      avatarB64: TINY_PNG.toString('base64'),
+      avatarFormat: 'image/png',
+      heroB64: TINY_PNG.toString('base64'),
+      heroFormat: 'image/png',
+    },
+  };
+  await page.evaluate(() => (window as unknown as { __emitProfileSync?: () => void }).__emitProfileSync?.());
+
+  await expect(wizard).toBeVisible();
+  await expect(wizard.getByLabel('Display name')).toHaveValue('Mystic Ember');
+  await expect(wizard.getByLabel('Profile preview')).toContainText('Mystic Ember');
+  await expect(wizard.getByRole('img', { name: 'Profile hero preview' })).toBeVisible();
+});
+
+test('never clobbers user edits when live profile sync arrives while the wizard is open', async ({ page }) => {
+  await setupOnboardingFixture(page, {
+    connected: true,
+    profile: { exists: false },
+  });
+
+  let currentProfile: Record<string, unknown> = { exists: false };
+  await page.route('**/__dwn-test/profile', async route => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ profile: currentProfile }),
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/');
+  const wizard = page.getByRole('dialog', { name: 'Set up your profile' });
+  await expect(wizard).toBeVisible();
+
+  // User edits Display name before the wallet's live sync delivery arrives.
+  await wizard.getByLabel('Display name').fill('Liran');
+
+  // Wallet pushes an update and Briand receives a live sync event.
+  currentProfile = {
+    exists: true,
+    data: { displayName: 'Mystic Ember', tagline: 'From wallet' },
+    avatarB64: TINY_PNG.toString('base64'),
+    avatarFormat: 'image/png',
+  };
+  await page.evaluate(() => (window as unknown as { __emitProfileSync?: () => void }).__emitProfileSync?.());
+
+  // Untouched tagline & avatar hydrate in real time; user's edited display name stays intact.
+  await expect(wizard.getByLabel(/Tagline/)).toHaveValue('From wallet');
+  await expect(wizard.getByLabel('Display name')).toHaveValue('Liran');
+});
+
+test('updates Sidebar and Settings profile in real time on live wallet sync without reloading', async ({ page }) => {
+  await setupOnboardingFixture(page, {
+    connected: true,
+    profile: {
+      exists: true,
+      data: { displayName: 'Liran', tagline: 'Initial tagline' },
+    },
+  });
+
+  let currentProfile: Record<string, unknown> = {
+    exists: true,
+    data: { displayName: 'Liran', tagline: 'Initial tagline' },
+  };
+  await page.route('**/__dwn-test/profile', async route => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ profile: currentProfile }),
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/?view=settings');
+  await expect(page.locator('.settings-profile-card')).toContainText('Liran');
+  await expect(page.locator('.settings-profile-card')).toContainText('Initial tagline');
+
+  // Simulate profile edited in Enbox Wallet and delivered via live sync WebSocket.
+  currentProfile = {
+    exists: true,
+    data: { displayName: 'Liran Cohen', tagline: 'Synced live from wallet' },
+    avatarB64: TINY_PNG.toString('base64'),
+    avatarFormat: 'image/png',
+  };
+  await page.evaluate(() => (window as unknown as { __emitProfileSync?: () => void }).__emitProfileSync?.());
+
+  // Settings and Sidebar reflect the new name, tagline, and avatar immediately with no reload.
+  await expect(page.locator('.settings-profile-card')).toContainText('Liran Cohen');
+  await expect(page.locator('.settings-profile-card')).toContainText('Synced live from wallet');
+
+  const menu = page.getByRole('button', { name: 'Open navigation' });
+  if (await menu.isVisible()) await menu.click();
+  const accountButton = page.getByRole('button', { name: /Settings and identity/ });
+  await expect(accountButton).toContainText('Liran Cohen');
+  await expect(accountButton.locator('img.account-avatar-img')).toBeVisible();
 });

@@ -1,7 +1,6 @@
-import type { Enbox, Record as DwnRecord } from '@enbox/api';
+import type { Enbox, MaterializedRecord, Record as DwnRecord } from '@enbox/api';
 import { ProfileDefinition, ProfileModule, type ProfileData } from '@enbox/modules';
 import { ownerDidHash } from '@briand/shared/capability-contract';
-import { updateRemoteRecord } from '@briand/shared/remote-records';
 import { browserData } from './enbox-client';
 import type { Memory } from './api';
 
@@ -370,100 +369,45 @@ export async function markProfileOnboardingSeen(ownerDid: string): Promise<void>
   }
 }
 
-async function queryRootProfileRecord(
-  api: Enbox,
-  ownerDid: string,
-): Promise<{ status: 'ok'; record?: DwnRecord } | { status: 'unreachable' }> {
-  const typed = api.using(ProfileModule);
-  try {
-    const remote = await (typed.records.query as (p: string, opts: Record<string, unknown>) => Promise<{ records: DwnRecord[] }>)(
-      'profile',
-      { from: ownerDid, pagination: { limit: 1 } },
-    );
-    return { status: 'ok', record: remote.records[0] };
-  } catch {
-    /* Remote unavailable — check local cache before giving up. */
-  }
-  try {
-    const local = await (typed.records.query as (p: string, opts: Record<string, unknown>) => Promise<{ records: DwnRecord[] }>)(
-      'profile',
-      { pagination: { limit: 1 } },
-    );
-    if (local.records[0]) return { status: 'ok', record: local.records[0] };
-    return { status: 'unreachable' };
-  } catch {
-    return { status: 'unreachable' };
-  }
-}
+export type ProfileViewState = {
+  profile: UserProfile | null;
+  current: boolean;
+};
 
-async function queryProfileRecords(
-  api: Enbox,
-  path: 'profile' | 'profile/avatar' | 'profile/hero' | 'profile/link',
-  ownerDid: string,
-  options: { within?: string; limit?: number } = {},
-): Promise<DwnRecord[]> {
-  const typed = api.using(ProfileModule);
-  const pagination = { limit: options.limit ?? 1 };
-  try {
-    const remote = await (typed.records.query as (p: string, opts: Record<string, unknown>) => Promise<{ records: DwnRecord[] }>)(
-      path,
-      { from: ownerDid, ...(options.within ? { within: options.within } : {}), pagination },
-    );
-    if (remote.records.length) return remote.records;
-  } catch {
-    /* Fall back to local cache query when remote is unreachable or unconfigured. */
-  }
-  try {
-    const local = await (typed.records.query as (p: string, opts: Record<string, unknown>) => Promise<{ records: DwnRecord[] }>)(
-      path,
-      { ...(options.within ? { within: options.within } : {}), pagination },
-    );
-    return local.records;
-  } catch {
-    return [];
-  }
-}
+const PROFILE_MATERIALIZATION = {
+  children: ['profile/avatar', 'profile/hero'],
+} as const;
 
-async function readProfileImage(
-  api: Enbox,
-  path: 'profile/avatar' | 'profile/hero',
-  ownerDid: string,
-  contextId: string | undefined,
+type MaterializedProfileEntry = {
+  record: DwnRecord;
+  value: ProfileData;
+  children: {
+    avatar?: MaterializedRecord<Blob>;
+    hero?: MaterializedRecord<Blob>;
+  };
+};
+
+type MaterializedLinkEntry = {
+  record: DwnRecord;
+  value: {
+    url?: string;
+    title?: string;
+    icon?: string;
+    sortOrder?: number;
+  };
+};
+
+function extractMaterializedImage(
+  entry: MaterializedRecord<Blob> | undefined,
   maxBytes: number,
-): Promise<{ blob?: Blob; record?: DwnRecord; recordId?: string; format?: string }> {
-  const records = await queryProfileRecords(api, path, ownerDid, { within: contextId, limit: 1 });
-  let record: DwnRecord | undefined = records[0];
-
-  // Wallets often store avatar/hero unpublished under `who: 'anyone'`, readable via direct RecordsRead.
-  if (!record && typeof api.dwn?.records?.read === 'function') {
-    try {
-      const reply = await api.dwn.records.read({
-        from: ownerDid,
-        filter: { module: PROFILE_PROTOCOL_URI, modulePath: path },
-      });
-      if (reply.status.code < 300 && reply.record) {
-        record = reply.record as unknown as DwnRecord;
-      }
-    } catch {
-      /* Ignore 404 or missing unpublished image. */
-    }
+): { blob?: Blob; recordId?: string; format?: string } {
+  if (!entry) return {};
+  const format = entry.record.dataFormat || entry.value.type;
+  if (!entry.value || entry.value.size === 0 || entry.value.size > maxBytes) {
+    return { recordId: entry.record.id, format };
   }
-
-  if (!record) return {};
-  if (typeof record.dataSize === 'number' && record.dataSize > maxBytes) {
-    return { record, recordId: record.id, format: record.dataFormat };
-  }
-  try {
-    const rawBlob = await record.data.blob();
-    if (!rawBlob || rawBlob.size === 0 || rawBlob.size > maxBytes) {
-      return { record, recordId: record.id, format: record.dataFormat };
-    }
-    const format = record.dataFormat || rawBlob.type;
-    const blob = rawBlob.type || !format ? rawBlob : new Blob([rawBlob], { type: format });
-    return { blob, record, recordId: record.id, format };
-  } catch {
-    return { record, recordId: record.id, format: record.dataFormat };
-  }
+  const blob = entry.value.type || !format ? entry.value : new Blob([entry.value], { type: format });
+  return { blob, recordId: entry.record.id, format };
 }
 
 function sanitizeProfileJson(raw: unknown): ProfileData {
@@ -483,6 +427,71 @@ function sanitizeProfileJson(raw: unknown): ProfileData {
   };
 }
 
+function buildUserProfile(
+  root: MaterializedProfileEntry | undefined,
+  linkEntries: readonly MaterializedLinkEntry[],
+  realName: string,
+): UserProfile {
+  if (!root) {
+    return {
+      exists: false,
+      data: { displayName: '' },
+      links: [],
+      realName,
+      isNewlyCreated: true,
+      isPlaceholderDisplayName: true,
+    };
+  }
+
+  const data = sanitizeProfileJson(root.value);
+  const contextId = root.record.contextId;
+  const avatar = extractMaterializedImage(root.children.avatar, MAX_AVATAR_BYTES);
+  const hero = extractMaterializedImage(root.children.hero, MAX_HERO_BYTES);
+
+  const links: ProfileLinkItem[] = [];
+  for (const item of linkEntries) {
+    if (contextId && item.record.contextId && !item.record.contextId.startsWith(contextId)) continue;
+    const val = item.value;
+    if (typeof val?.url === 'string' && typeof val?.title === 'string') {
+      links.push({
+        recordId: item.record.id,
+        url: val.url,
+        title: val.title,
+        ...(typeof val.icon === 'string' ? { icon: val.icon } : {}),
+        ...(typeof val.sortOrder === 'number' ? { sortOrder: val.sortOrder } : {}),
+      });
+    }
+  }
+  links.sort((a, b) => (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER));
+
+  const placeholder = isPlaceholderDisplayName(data.displayName);
+  const newlyCreated = isNewlyCreatedProfile({
+    exists: true,
+    data,
+    hasAvatar: Boolean(avatar.blob),
+    hasHero: Boolean(hero.blob),
+    linkCount: links.length,
+    realName,
+  });
+
+  return {
+    exists: true,
+    recordId: root.record.id,
+    contextId,
+    data,
+    ...(avatar.blob ? { avatarBlob: avatar.blob } : {}),
+    ...(avatar.recordId ? { avatarRecordId: avatar.recordId } : {}),
+    ...(avatar.format ? { avatarFormat: avatar.format } : {}),
+    ...(hero.blob ? { heroBlob: hero.blob } : {}),
+    ...(hero.recordId ? { heroRecordId: hero.recordId } : {}),
+    ...(hero.format ? { heroFormat: hero.format } : {}),
+    links,
+    realName,
+    isNewlyCreated: newlyCreated,
+    isPlaceholderDisplayName: placeholder,
+  };
+}
+
 export class BrowserProfileService {
   constructor(private readonly adapters: ProfileStoreAdapters = {}) {}
 
@@ -494,12 +503,132 @@ export class BrowserProfileService {
     return this.adapters.writeAccess ? this.adapters.writeAccess(ownerDid) : browserData.access(ownerDid);
   }
 
-  private async readMemories(ownerDid: string): Promise<Memory[]> {
+  private async readRealName(ownerDid: string): Promise<string> {
     try {
-      return this.adapters.memories ? await this.adapters.memories(ownerDid) : await browserData.memories(ownerDid);
+      const memories = this.adapters.memories
+        ? await this.adapters.memories(ownerDid)
+        : await browserData.memories(ownerDid);
+      return extractRealNameFromMemory(memories.find(item => item.slotKey === REAL_NAME_SLOT_KEY)?.content);
     } catch {
-      return [];
+      return '';
     }
+  }
+
+  /**
+   * Observe the synced local profile via the SDK's native `RecordView`
+   * (`records.observe()`), which handles wake subscriptions, live sync updates,
+   * and replication currentness (`current`) automatically.
+   */
+  observe(ownerDid: string, onState: (state: ProfileViewState) => void): () => void {
+    if (!ownerDid) return () => {};
+    const controller = new AbortController();
+    const closers: Array<() => void | Promise<void>> = [];
+    let emitSeq = 0;
+
+    void this.accessLocal(ownerDid)
+      .then(async api => {
+        if (controller.signal.aborted || !api || api.connectedDid !== ownerDid) return;
+        const typed = api.using(ProfileModule);
+        if (typeof typed.records?.observe !== 'function') {
+          const loaded = await this.load(ownerDid);
+          if (!controller.signal.aborted) onState({ profile: loaded, current: loaded !== null });
+          return;
+        }
+
+        const profileView = await typed.records.observe('profile', {
+          materialize: PROFILE_MATERIALIZATION,
+          pagination: { limit: 1 },
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted) {
+          await profileView.close();
+          return;
+        }
+
+        let linksContextId: string | undefined;
+        let linksView: Awaited<ReturnType<typeof typed.records.observe<'profile/link', true>>> | undefined;
+        let linksUnsub: (() => void) | undefined;
+        let openingLinksFor: string | undefined;
+
+        const closeLinksView = () => {
+          linksUnsub?.();
+          linksUnsub = undefined;
+          const prev = linksView;
+          linksView = undefined;
+          linksContextId = undefined;
+          openingLinksFor = undefined;
+          if (prev) void prev.close().catch(() => {});
+        };
+
+        const ensureLinksView = async (contextId: string | undefined) => {
+          if (!contextId) {
+            closeLinksView();
+            return;
+          }
+          if (linksContextId === contextId || openingLinksFor === contextId) return;
+          closeLinksView();
+          openingLinksFor = contextId;
+          try {
+            const nextView = await typed.records.observe('profile/link', {
+              within: contextId,
+              materialize: true,
+              pagination: { limit: 50 },
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted || openingLinksFor !== contextId) {
+              await nextView.close().catch(() => {});
+              return;
+            }
+            linksContextId = contextId;
+            linksView = nextView;
+            linksUnsub = nextView.subscribe(() => { void publish(); });
+            await nextView.ready({ signal: controller.signal }).catch(() => {});
+          } catch {
+            if (openingLinksFor === contextId) openingLinksFor = undefined;
+          }
+        };
+
+        const publish = async () => {
+          const seq = ++emitSeq;
+          const profileSnap = profileView.getSnapshot();
+          if (profileSnap.status === 'loading') return;
+          if (profileSnap.status === 'error' && profileSnap.records.length === 0) {
+            onState({ profile: null, current: false });
+            return;
+          }
+          const root = profileSnap.records[0] as unknown as MaterializedProfileEntry | undefined;
+          await ensureLinksView(root?.record.contextId);
+          const linksSnap = linksView?.getSnapshot();
+          const realName = await this.readRealName(ownerDid);
+          if (controller.signal.aborted || seq !== emitSeq) return;
+          const profile = buildUserProfile(
+            root,
+            (linksSnap?.status === 'ready' ? linksSnap.records : []) as unknown as MaterializedLinkEntry[],
+            realName,
+          );
+          onState({ profile, current: profileSnap.status === 'ready' && profileSnap.current });
+        };
+
+        closers.push(
+          profileView.subscribe(() => { void publish(); }),
+          () => closeLinksView(),
+          () => profileView.close(),
+        );
+        await publish();
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          onState({ profile: null, current: false });
+        }
+      });
+
+    return () => {
+      controller.abort();
+      for (const close of closers.splice(0)) {
+        void Promise.resolve(close()).catch(() => {});
+      }
+    };
   }
 
   async load(ownerDid: string): Promise<UserProfile | null> {
@@ -508,95 +637,34 @@ export class BrowserProfileService {
       return null;
     }
     if (api.connectedDid !== ownerDid) return null;
+    const typed = api.using(ProfileModule);
 
-    const [rootResult, allMemories] = await Promise.all([
-      queryRootProfileRecord(api, ownerDid),
-      this.readMemories(ownerDid),
-    ]);
+    try {
+      const [profilePage, realName] = await Promise.all([
+        typed.records.query('profile', {
+          materialize: PROFILE_MATERIALIZATION,
+          pagination: { limit: 1 },
+        }),
+        this.readRealName(ownerDid),
+      ]);
 
-    if (rootResult.status === 'unreachable') {
+      const root = profilePage.records[0] as unknown as MaterializedProfileEntry | undefined;
+      const linksPage = root?.record.contextId
+        ? await typed.records.query('profile/link', {
+            within: root.record.contextId,
+            materialize: true,
+            pagination: { limit: 50 },
+          }).catch(() => ({ records: [] }))
+        : { records: [] };
+
+      return buildUserProfile(
+        root,
+        linksPage.records as unknown as MaterializedLinkEntry[],
+        realName,
+      );
+    } catch {
       return null;
     }
-
-    const realNameMemory = allMemories.find(item => item.slotKey === REAL_NAME_SLOT_KEY);
-    const realName = extractRealNameFromMemory(realNameMemory?.content);
-
-    const root = rootResult.record;
-    if (!root) {
-      return {
-        exists: false,
-        data: { displayName: '' },
-        links: [],
-        realName,
-        isNewlyCreated: true,
-        isPlaceholderDisplayName: true,
-      };
-    }
-
-    let rawData: unknown;
-    try {
-      rawData = await root.value();
-    } catch {
-      try {
-        rawData = await root.data.json();
-      } catch {
-        rawData = {};
-      }
-    }
-    const data = sanitizeProfileJson(rawData);
-    const contextId = root.contextId;
-
-    const [avatar, hero, linkRecords] = await Promise.all([
-      readProfileImage(api, 'profile/avatar', ownerDid, contextId, MAX_AVATAR_BYTES),
-      readProfileImage(api, 'profile/hero', ownerDid, contextId, MAX_HERO_BYTES),
-      queryProfileRecords(api, 'profile/link', ownerDid, { within: contextId, limit: 50 }),
-    ]);
-
-    const links: ProfileLinkItem[] = [];
-    for (const rec of linkRecords) {
-      try {
-        const val = (await rec.value()) as unknown as Record<string, unknown>;
-        if (typeof val?.url === 'string' && typeof val?.title === 'string') {
-          links.push({
-            recordId: rec.id,
-            url: val.url,
-            title: val.title,
-            ...(typeof val.icon === 'string' ? { icon: val.icon } : {}),
-            ...(typeof val.sortOrder === 'number' ? { sortOrder: val.sortOrder } : {}),
-          });
-        }
-      } catch {
-        /* Skip malformed link record. */
-      }
-    }
-    links.sort((a, b) => (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER));
-
-    const placeholder = isPlaceholderDisplayName(data.displayName);
-    const newlyCreated = isNewlyCreatedProfile({
-      exists: true,
-      data,
-      hasAvatar: Boolean(avatar.blob),
-      hasHero: Boolean(hero.blob),
-      linkCount: links.length,
-      realName,
-    });
-
-    return {
-      exists: true,
-      recordId: root.id,
-      contextId,
-      data,
-      ...(avatar.blob ? { avatarBlob: avatar.blob } : {}),
-      ...(avatar.recordId ? { avatarRecordId: avatar.recordId } : {}),
-      ...(avatar.format ? { avatarFormat: avatar.format } : {}),
-      ...(hero.blob ? { heroBlob: hero.blob } : {}),
-      ...(hero.recordId ? { heroRecordId: hero.recordId } : {}),
-      ...(hero.format ? { heroFormat: hero.format } : {}),
-      links,
-      realName,
-      isNewlyCreated: newlyCreated,
-      isPlaceholderDisplayName: placeholder,
-    };
   }
 
   async save(ownerDid: string, input: ProfileSaveInput, current?: UserProfile | null): Promise<UserProfile> {
@@ -611,43 +679,40 @@ export class BrowserProfileService {
     }
 
     const typed = api.using(ProfileModule);
-    const existingRoots = await queryProfileRecords(api, 'profile', ownerDid, { limit: 1 });
-    const existingRoot = existingRoots[0];
 
     let savedRoot: DwnRecord;
-    if (existingRoot) {
-      savedRoot = await updateRemoteRecord(
-        api,
-        existingRoot,
-        new Blob([JSON.stringify(profileData)], { type: 'application/json' }),
-        { published: true },
-      );
-    } else {
-      savedRoot = await (typed.records.create as (p: string, opts: Record<string, unknown>) => Promise<DwnRecord>)(
-        'profile',
-        { from: ownerDid, data: profileData, published: true },
-      );
+    try {
+      savedRoot = await typed.records.set('profile', {
+        data: profileData,
+        published: true,
+      });
+    } catch (error) {
+      const statusCode = (error as { status?: { code?: number }; code?: number } | null)?.status?.code
+        ?? (error as { statusCode?: number } | null)?.statusCode;
+      if (statusCode === 401 || statusCode === 403) {
+        throw new Error('Briand needs permission to update your profile in Enbox Wallet. Reconnect your wallet in Settings and try again.');
+      }
+      throw error;
     }
 
-    const contextId = savedRoot.contextId || existingRoot?.contextId || savedRoot.id;
+    const contextId = savedRoot.contextId || current?.contextId || savedRoot.id;
 
     let nextAvatarBlob = current?.avatarBlob;
     let nextAvatarRecordId = current?.avatarRecordId;
     let nextAvatarFormat = current?.avatarFormat;
     if (input.avatarFile) {
-      const existingImages = await queryProfileRecords(api, 'profile/avatar', ownerDid, { within: contextId, limit: 1 });
-      const existingImage = existingImages[0];
+      const existingFormat = current?.avatarFormat
+        ?? (await typed.records.query('profile/avatar', { within: contextId, pagination: { limit: 1 } }).catch(() => ({ records: [] }))).records[0]?.dataFormat;
       const prepared = await prepareImageBlob(input.avatarFile, {
         maxDimension: 1024,
         maxBytes: MAX_AVATAR_BYTES,
-        targetMime: existingImage?.dataFormat,
+        targetMime: existingFormat,
       });
-      const savedAvatar = existingImage
-        ? await updateRemoteRecord(api, existingImage, prepared, { published: true })
-        : await (typed.records.create as (p: string, opts: Record<string, unknown>) => Promise<DwnRecord>)(
-            'profile/avatar',
-            { from: ownerDid, parentContextId: contextId, data: prepared, published: true },
-          );
+      const savedAvatar = await typed.records.set('profile/avatar', {
+        within: contextId,
+        data: prepared,
+        published: true,
+      });
       nextAvatarBlob = prepared;
       nextAvatarRecordId = savedAvatar.id;
       nextAvatarFormat = prepared.type;
@@ -657,19 +722,18 @@ export class BrowserProfileService {
     let nextHeroRecordId = current?.heroRecordId;
     let nextHeroFormat = current?.heroFormat;
     if (input.heroFile) {
-      const existingHeroes = await queryProfileRecords(api, 'profile/hero', ownerDid, { within: contextId, limit: 1 });
-      const existingHero = existingHeroes[0];
+      const existingFormat = current?.heroFormat
+        ?? (await typed.records.query('profile/hero', { within: contextId, pagination: { limit: 1 } }).catch(() => ({ records: [] }))).records[0]?.dataFormat;
       const prepared = await prepareImageBlob(input.heroFile, {
         maxDimension: 2400,
         maxBytes: MAX_HERO_BYTES,
-        targetMime: existingHero?.dataFormat,
+        targetMime: existingFormat,
       });
-      const savedHero = existingHero
-        ? await updateRemoteRecord(api, existingHero, prepared, { published: true })
-        : await (typed.records.create as (p: string, opts: Record<string, unknown>) => Promise<DwnRecord>)(
-            'profile/hero',
-            { from: ownerDid, parentContextId: contextId, data: prepared, published: true },
-          );
+      const savedHero = await typed.records.set('profile/hero', {
+        within: contextId,
+        data: prepared,
+        published: true,
+      });
       nextHeroBlob = prepared;
       nextHeroRecordId = savedHero.id;
       nextHeroFormat = prepared.type;
@@ -677,18 +741,16 @@ export class BrowserProfileService {
 
     let finalLinks = current?.links ?? [];
     if (input.links !== undefined) {
-      const existingLinks = await queryProfileRecords(api, 'profile/link', ownerDid, { within: contextId, limit: 50 });
+      const existingLinks = (await typed.records.query('profile/link', { within: contextId, pagination: { limit: 50 } })).records;
       const byId = new Map(existingLinks.map(rec => [rec.id, rec]));
       const keptLinks: ProfileLinkItem[] = [];
 
       if (input.removedLinkIds?.length) {
         for (const removeId of input.removedLinkIds) {
           if (!byId.has(removeId)) continue;
-          const del = await api.dwn.records.delete({ from: ownerDid, recordId: removeId }).catch(() => undefined);
-          if (del && del.status.code >= 400) {
-            throw new Error('Removing saved links requires delete permission in Enbox Wallet. You can edit the link URL or title instead.');
-          }
-          if (!del) {
+          try {
+            await typed.records.delete('profile/link', { recordId: removeId });
+          } catch {
             throw new Error('Removing saved links requires delete permission in Enbox Wallet. You can edit the link URL or title instead.');
           }
         }
@@ -705,7 +767,7 @@ export class BrowserProfileService {
         if (existingRec) {
           let prevData: Record<string, unknown> | undefined;
           try {
-            prevData = (await existingRec.value()) as Record<string, unknown>;
+            prevData = (await existingRec.value()) as unknown as Record<string, unknown>;
           } catch {
             prevData = undefined;
           }
@@ -714,20 +776,16 @@ export class BrowserProfileService {
             prevData?.title === payload.title &&
             prevData?.icon === payload.icon &&
             prevData?.sortOrder === payload.sortOrder;
-          const savedRec = unchanged
-            ? existingRec
-            : await updateRemoteRecord(
-                api,
-                existingRec,
-                new Blob([JSON.stringify(payload)], { type: 'application/json' }),
-                { published: true },
-              );
-          keptLinks.push({ ...payload, recordId: savedRec.id });
+          if (!unchanged) {
+            await existingRec.update({ data: payload, published: true });
+          }
+          keptLinks.push({ ...payload, recordId: existingRec.id });
         } else {
-          const created = await (typed.records.create as (p: string, opts: Record<string, unknown>) => Promise<DwnRecord>)(
-            'profile/link',
-            { from: ownerDid, parentContextId: contextId, data: payload, published: true },
-          );
+          const created = await typed.records.create('profile/link', {
+            parentContextId: contextId,
+            data: payload,
+            published: true,
+          });
           keptLinks.push({ ...payload, recordId: created.id });
         }
       }
@@ -736,7 +794,9 @@ export class BrowserProfileService {
 
     let savedRealName = current?.realName ?? '';
     if (input.realName !== undefined && realName !== savedRealName) {
-      const existingMemories = await this.readMemories(ownerDid);
+      const existingMemories = this.adapters.memories
+        ? await this.adapters.memories(ownerDid)
+        : await browserData.memories(ownerDid).catch(() => [] as Memory[]);
       const existingRealNameMem = existingMemories.find(item => item.slotKey === REAL_NAME_SLOT_KEY);
       if (realName) {
         const content = `${REAL_NAME_PREFIX}${realName}`;
@@ -788,6 +848,7 @@ export class BrowserProfileService {
     }
 
     await markProfileOnboardingSeen(ownerDid);
+    void api.agent?.sync?.sync('push', { did: ownerDid }).catch(() => {});
 
     const placeholder = isPlaceholderDisplayName(profileData.displayName);
     return {

@@ -21,6 +21,7 @@ import {
   markProfileOnboardingSeen,
   MAX_AVATAR_BYTES,
   MAX_HERO_BYTES,
+  validateProfileInput,
   type ProfileLinkItem,
   type UserProfile,
 } from './profile-service';
@@ -28,6 +29,16 @@ import { errorText } from './ui';
 import './background-workspace.css';
 
 type WizardStep = 1 | 2 | 3;
+
+type EditableField =
+  | 'displayName'
+  | 'realName'
+  | 'pronouns'
+  | 'tagline'
+  | 'bio'
+  | 'location'
+  | 'website'
+  | 'links';
 
 export type ProfileWizardProps = {
   ownerDid: string;
@@ -67,13 +78,12 @@ export default function ProfileWizard({
   onSaved,
   onClose,
 }: ProfileWizardProps) {
-  const isOnboardingPlaceholder =
-    mode === 'onboarding' && Boolean(initialProfile?.isPlaceholderDisplayName);
-
+  const hydrating = initialProfile === null;
   const [step, setStep] = useState<WizardStep>(1);
-  const [displayName, setDisplayName] = useState(() =>
-    isOnboardingPlaceholder ? '' : initialProfile?.data.displayName ?? '',
-  );
+
+  // Always pre-fill the wallet's current profile values (including placeholder names)
+  // so users immediately see what their wallet created and can edit or keep it.
+  const [displayName, setDisplayName] = useState(() => initialProfile?.data.displayName ?? '');
   const [realName, setRealName] = useState(() => initialProfile?.realName ?? '');
   const [pronouns, setPronouns] = useState(() => initialProfile?.data.pronouns ?? '');
   const [tagline, setTagline] = useState(() => initialProfile?.data.tagline ?? '');
@@ -92,9 +102,50 @@ export default function ProfileWizard({
   const [error, setError] = useState('');
 
   const bodyRef = useRef<HTMLDivElement>(null);
+  const displayNameInputRef = useRef<HTMLInputElement>(null);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const heroInputRef = useRef<HTMLInputElement>(null);
   const submitting = useRef(false);
+  const dirtyFieldsRef = useRef<Set<EditableField>>(new Set());
+  const selectedPlaceholderOnceRef = useRef(false);
+
+  const isOnboardingPlaceholder =
+    mode === 'onboarding' &&
+    Boolean(initialProfile?.isPlaceholderDisplayName) &&
+    Boolean(initialProfile?.data.displayName?.trim());
+
+  // Hydrate untouched fields whenever the parent's live RecordView emits a newer profile snapshot.
+  useEffect(() => {
+    if (!initialProfile?.exists) return;
+    const dirty = dirtyFieldsRef.current;
+    if (!dirty.has('displayName') && initialProfile.data.displayName) setDisplayName(initialProfile.data.displayName);
+    if (!dirty.has('realName')) setRealName(initialProfile.realName ?? '');
+    if (!dirty.has('pronouns')) setPronouns(initialProfile.data.pronouns ?? '');
+    if (!dirty.has('tagline')) setTagline(initialProfile.data.tagline ?? '');
+    if (!dirty.has('bio')) setBio(initialProfile.data.bio ?? '');
+    if (!dirty.has('location')) setLocation(initialProfile.data.location ?? '');
+    if (!dirty.has('website')) setWebsite(initialProfile.data.website ?? '');
+    if (!dirty.has('links')) setLinks(initialProfile.links.map(item => ({ ...item })));
+  }, [initialProfile]);
+
+  // Select the pre-filled placeholder name once so typing replaces it in one keystroke
+  // while keeping the existing wallet name visible and editable.
+  useEffect(() => {
+    if (
+      step !== 1 ||
+      selectedPlaceholderOnceRef.current ||
+      !isOnboardingPlaceholder ||
+      dirtyFieldsRef.current.has('displayName') ||
+      !displayName
+    ) {
+      return;
+    }
+    const input = displayNameInputRef.current;
+    if (input && document.activeElement === input) {
+      input.select();
+      selectedPlaceholderOnceRef.current = true;
+    }
+  }, [step, isOnboardingPlaceholder, displayName]);
 
   const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string | undefined>(undefined);
   useEffect(() => {
@@ -133,6 +184,21 @@ export default function ProfileWizard({
     { num: 3, label: 'About & Links' },
   ];
 
+  function markDirty(field: EditableField) {
+    dirtyFieldsRef.current.add(field);
+    if (error) setError('');
+  }
+
+  function goToStep(next: WizardStep) {
+    if (next > 1 && !canAdvance) {
+      setError('Enter a display name.');
+      displayNameInputRef.current?.focus();
+      return;
+    }
+    setError('');
+    setStep(next);
+  }
+
   function handleAvatarSelected(file: File | undefined) {
     if (!file) return;
     const issue = validateSelectedImage(file, MAX_AVATAR_BYTES, 'Avatar image');
@@ -167,14 +233,17 @@ export default function ProfileWizard({
 
   function addLinkRow() {
     if (links.length >= 8) return;
+    markDirty('links');
     setLinks(current => [...current, { title: '', url: '' }]);
   }
 
   function updateLinkRow(index: number, patch: Partial<ProfileLinkItem>) {
+    markDirty('links');
     setLinks(current => current.map((row, idx) => (idx === index ? { ...row, ...patch } : row)));
   }
 
   function removeLinkRow(index: number) {
+    markDirty('links');
     const target = links[index];
     if (target?.recordId) {
       setRemovedLinkIds(prev => [...new Set([...prev, target.recordId!])]);
@@ -189,7 +258,29 @@ export default function ProfileWizard({
   }
 
   async function submitProfile() {
-    if (submitting.current || !canAdvance) return;
+    if (submitting.current) return;
+    const payload = {
+      displayName,
+      realName,
+      tagline,
+      bio,
+      location,
+      website,
+      pronouns,
+      avatarFile,
+      heroFile,
+      links,
+      removedLinkIds,
+    };
+    const checked = validateProfileInput(payload);
+    if (!checked.valid) {
+      setError(checked.error);
+      if (!displayName.trim()) {
+        setStep(1);
+      }
+      return;
+    }
+
     submitting.current = true;
     setBusy(true);
     setError('');
@@ -197,23 +288,7 @@ export default function ProfileWizard({
       if (browserData.getSnapshot().did !== ownerDid) {
         throw new Error('The connected wallet changed.');
       }
-      const saved = await browserProfile.save(
-        ownerDid,
-        {
-          displayName,
-          realName,
-          tagline,
-          bio,
-          location,
-          website,
-          pronouns,
-          avatarFile,
-          heroFile,
-          links,
-          removedLinkIds,
-        },
-        initialProfile,
-      );
+      const saved = await browserProfile.save(ownerDid, payload, initialProfile);
       if (browserData.getSnapshot().did !== ownerDid) return;
       onSaved(saved);
     } catch (problem) {
@@ -244,10 +319,11 @@ export default function ProfileWizard({
     >
       <form
         className="app-creator-form"
+        noValidate
         onSubmit={event => {
           event.preventDefault();
           if (step < 3) {
-            if (canAdvance) setStep((step + 1) as WizardStep);
+            goToStep((step + 1) as WizardStep);
           } else {
             void submitProfile();
           }
@@ -265,7 +341,7 @@ export default function ProfileWizard({
                 className={`app-wizard-step${current ? ' is-current' : ''}${done ? ' is-done' : ''}`}
                 aria-current={current ? 'step' : undefined}
                 disabled={disabled}
-                onClick={() => setStep(item.num)}
+                onClick={() => goToStep(item.num)}
               >
                 <span className="wizard-step-badge" aria-hidden="true">
                   {done ? <Check size={12} /> : item.num}
@@ -295,8 +371,16 @@ export default function ProfileWizard({
                 <div className="profile-preview-name-row">
                   <strong>{displayName.trim() || 'Your display name'}</strong>
                   {pronouns.trim() && <span className="pill muted">{pronouns.trim()}</span>}
+                  {isOnboardingPlaceholder &&
+                    displayName.trim() === initialProfile?.data.displayName?.trim() && (
+                      <span className="pill warn">Wallet default</span>
+                    )}
                 </div>
-                <p>{tagline.trim() || 'Add a short tagline or headline'}</p>
+                <p>
+                  {hydrating
+                    ? 'Loading your wallet profile…'
+                    : tagline.trim() || 'Add a short tagline or headline'}
+                </p>
               </div>
             </div>
           </div>
@@ -311,6 +395,7 @@ export default function ProfileWizard({
                   </span>
                 </div>
                 <input
+                  ref={displayNameInputRef}
                   id="profile-display-name"
                   type="text"
                   required
@@ -319,11 +404,14 @@ export default function ProfileWizard({
                   autoFocus
                   placeholder="How you appear across Enbox (e.g. Alex Rivera)"
                   value={displayName}
-                  onChange={event => setDisplayName(event.target.value)}
+                  onChange={event => {
+                    markDirty('displayName');
+                    setDisplayName(event.target.value);
+                  }}
                 />
                 <small className="profile-field-hint">
                   {isOnboardingPlaceholder && initialProfile?.data.displayName
-                    ? `Your wallet started with the default name “${initialProfile.data.displayName}” — pick your preferred name here.`
+                    ? `Your wallet started with the default name “${initialProfile.data.displayName}” — edit it here or keep it as-is.`
                     : 'Your public name saved to your Enbox Profile.'}
                 </small>
               </div>
@@ -344,7 +432,10 @@ export default function ProfileWizard({
                   disabled={busy}
                   placeholder="Optional — only Briand sees this"
                   value={realName}
-                  onChange={event => setRealName(event.target.value)}
+                  onChange={event => {
+                    markDirty('realName');
+                    setRealName(event.target.value);
+                  }}
                 />
                 <small className="profile-field-hint">
                   Stored encrypted in your private Briand Memory — never published on your public profile.
@@ -363,7 +454,10 @@ export default function ProfileWizard({
                     disabled={busy}
                     placeholder="e.g. she/her, they/them"
                     value={pronouns}
-                    onChange={event => setPronouns(event.target.value)}
+                    onChange={event => {
+                      markDirty('pronouns');
+                      setPronouns(event.target.value);
+                    }}
                   />
                 </div>
 
@@ -378,7 +472,10 @@ export default function ProfileWizard({
                     disabled={busy}
                     placeholder="Short one-liner about you"
                     value={tagline}
-                    onChange={event => setTagline(event.target.value)}
+                    onChange={event => {
+                      markDirty('tagline');
+                      setTagline(event.target.value);
+                    }}
                   />
                 </div>
               </div>
@@ -444,7 +541,9 @@ export default function ProfileWizard({
                   <small className="profile-field-hint">
                     {avatarFile
                       ? `${avatarFile.name} (${formatFileSize(avatarFile.size)})`
-                      : 'PNG, JPEG, WebP, or GIF up to 12 MB.'}
+                      : isOnboardingPlaceholder && avatarPreviewUrl
+                        ? 'Default avatar from your wallet — upload a new one or keep this.'
+                        : 'PNG, JPEG, WebP, or GIF up to 12 MB.'}
                   </small>
                 </section>
 
@@ -504,7 +603,9 @@ export default function ProfileWizard({
                   <small className="profile-field-hint">
                     {heroFile
                       ? `${heroFile.name} (${formatFileSize(heroFile.size)})`
-                      : 'PNG, JPEG, WebP, or GIF up to 24 MB.'}
+                      : isOnboardingPlaceholder && heroPreviewUrl
+                        ? 'Default banner from your wallet — upload a new one or keep this.'
+                        : 'PNG, JPEG, WebP, or GIF up to 24 MB.'}
                   </small>
                 </section>
               </div>
@@ -527,7 +628,10 @@ export default function ProfileWizard({
                   disabled={busy}
                   placeholder="Share a little about what you do, care about, or are building…"
                   value={bio}
-                  onChange={event => setBio(event.target.value)}
+                  onChange={event => {
+                    markDirty('bio');
+                    setBio(event.target.value);
+                  }}
                 />
               </div>
 
@@ -543,7 +647,10 @@ export default function ProfileWizard({
                     disabled={busy}
                     placeholder="City, Country"
                     value={location}
-                    onChange={event => setLocation(event.target.value)}
+                    onChange={event => {
+                      markDirty('location');
+                      setLocation(event.target.value);
+                    }}
                   />
                 </div>
 
@@ -559,7 +666,10 @@ export default function ProfileWizard({
                     disabled={busy}
                     placeholder="https://example.com"
                     value={website}
-                    onChange={event => setWebsite(event.target.value)}
+                    onChange={event => {
+                      markDirty('website');
+                      setWebsite(event.target.value);
+                    }}
                   />
                 </div>
               </div>
@@ -673,7 +783,7 @@ export default function ProfileWizard({
                   type="button"
                   className="button secondary"
                   disabled={busy}
-                  onClick={() => setStep((step - 1) as WizardStep)}
+                  onClick={() => goToStep((step - 1) as WizardStep)}
                 >
                   <ArrowLeft size={14} /> Back
                 </button>
