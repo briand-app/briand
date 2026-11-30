@@ -17,6 +17,7 @@ import { BriandBlindTokenVerifier } from './blind-token-verifier.js';
 import { UsageMeter } from './usage-meter.js';
 import { AttachmentAnalyzer } from './media-analysis.js';
 import { OpenRouterImageGenerator } from './image-generation.js';
+import { OpenRouterSpeechTranscriber } from './speech-transcription.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import type { MachineProvisioner } from './machine-provisioner.js';
@@ -248,6 +249,14 @@ export async function startGateway(
         safety: safety!,
       })
     : undefined;
+  const speechTranscriber = cfg.apiKey
+    ? new OpenRouterSpeechTranscriber({
+        apiKey: cfg.apiKey,
+        model: cfg.speechModel,
+        fetch: usageMeter.fetch,
+        protectedValues,
+      })
+    : undefined;
   let machineProvisioner: MachineProvisioner | undefined = deps.machineProvisioner;
   let machineProvider: 'cloudflare' | 'local' = machineProvisioner ? 'cloudflare' : 'local';
   if (!machineProvisioner && cfg.cfWorkersControlUrl) {
@@ -398,6 +407,7 @@ export async function startGateway(
     coordinator,
     attachmentAnalyzer,
     imageGenerator,
+    speechTranscriber,
     appPublisher,
     dataSources,
     oauthIssuer,

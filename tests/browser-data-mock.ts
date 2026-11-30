@@ -1,4 +1,8 @@
+import { resolve } from 'node:path';
 import type { Page } from '@playwright/test';
+
+const sharedModuleUrl = (file: string) =>
+  `/@fs${resolve(import.meta.dirname, '../packages/shared/src', file).replace(/\\/g, '/')}`;
 
 /** Browser-UI fixture only: replace the SDK adapter module with a controlled
  * DWN transport. Production has no injection hook or alternate data endpoint. */
@@ -73,9 +77,9 @@ export const ensureInferenceSession=ensureGatewaySession;
 export const retrySignInNow=()=>{};
 `}));
   await page.route('**/src/enbox-client.ts*',route=>route.fulfill({contentType:'application/javascript',body:`
-import {resolveMemorySet,confirmMemoryStatus,normalizeMemoryRecord} from '/shared/memory.ts';
-import {buildCoordinatorSpiffeId,ownerDidHash} from '/shared/capability-contract.ts';
-import {purgeTargetDigest} from '/shared/purge-plan.ts';
+import {resolveMemorySet,confirmMemoryStatus,normalizeMemoryRecord} from ${JSON.stringify(sharedModuleUrl('memory.ts'))};
+import {buildCoordinatorSpiffeId,ownerDidHash} from ${JSON.stringify(sharedModuleUrl('capability-contract.ts'))};
+import {purgeTargetDigest} from ${JSON.stringify(sharedModuleUrl('purge-plan.ts'))};
 const config=${JSON.stringify(config)};
 let snapshot={phase:config.connected?'connected':'disconnected',did:config.connected?config.did:undefined,delegateDid:'did:jwk:browser-delegate',connection:config.grant};
 const listeners=new Set();
