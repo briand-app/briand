@@ -51,7 +51,11 @@ export interface VoiceModeOverlayProps {
   voices: readonly SpeechVoiceOption[];
   selectedVoice: string;
   onSelectVoice: (voiceId: string) => void;
-  onTranscribe: (audio: CapturedVoiceAudio, signal: AbortSignal) => Promise<string>;
+  onTranscribe: (
+    audio: CapturedVoiceAudio,
+    signal: AbortSignal,
+    options?: { replace?: boolean },
+  ) => Promise<string>;
   onSynthesize: (text: string, voice: string, signal: AbortSignal) => Promise<{ audio: ArrayBuffer; contentType: string }>;
   onRunTurn: (transcript: string, callbacks: VoiceTurnCallbacks) => Promise<void>;
   onStopTurn: () => Promise<void>;
@@ -192,20 +196,23 @@ export function VoiceModeOverlay({
     setNotice(null);
     setWaitingNotice(null);
     monitorRef.current?.setMode('paused');
-    updatePhase('transcribing', 'Transcribing…');
 
-    const controller = new AbortController();
-    transcribeAbortRef.current = controller;
-    let transcript = '';
-    try {
-      transcript = (await onTranscribeRef.current(audio, controller.signal)).trim();
-    } catch (error) {
-      if (controller.signal.aborted || token !== turnTokenRef.current) return;
-      setNotice({ text: errorText(error), tone: 'error' });
-      resumeListening();
-      return;
-    } finally {
-      if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
+    let transcript = typeof audio.transcript === 'string' ? audio.transcript.trim() : '';
+    if (!transcript) {
+      updatePhase('transcribing', 'Transcribing…');
+
+      const controller = new AbortController();
+      transcribeAbortRef.current = controller;
+      try {
+        transcript = (await onTranscribeRef.current(audio, controller.signal, { replace: true })).trim();
+      } catch (error) {
+        if (controller.signal.aborted || token !== turnTokenRef.current) return;
+        setNotice({ text: errorText(error), tone: 'error' });
+        resumeListening();
+        return;
+      } finally {
+        if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
+      }
     }
 
     if (!openRef.current || token !== turnTokenRef.current) return;
@@ -356,11 +363,26 @@ export function VoiceModeOverlay({
       onSpeechStart: () => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current || phaseRef.current !== 'listening') return;
         setNotice(prev => (prev?.tone === 'hint' ? null : prev));
+        setUserCaption('');
         updatePhase('hearing', 'Hearing you…');
       },
       onSpeechDiscard: () => {
-        if (!openRef.current || bootSeq !== monitorBootSeqRef.current || phaseRef.current !== 'hearing') return;
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current || (phaseRef.current !== 'hearing' && phaseRef.current !== 'transcribing')) return;
+        setUserCaption('');
         updatePhase('listening', 'Listening…');
+      },
+      transcribeStream: (audio, signal, opts) => onTranscribeRef.current(audio, signal, opts),
+      onPartialTranscript: text => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        if (phaseRef.current === 'listening' || phaseRef.current === 'hearing') {
+          setUserCaption(text);
+        }
+      },
+      onFinalizing: () => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        if (phaseRef.current === 'listening' || phaseRef.current === 'hearing') {
+          updatePhase('transcribing', 'Finishing transcript…');
+        }
       },
       onUtterance: audio => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;

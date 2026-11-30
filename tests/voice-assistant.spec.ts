@@ -604,3 +604,239 @@ test('Voice Mode plays gentle thinking sound cue only on slower turns and stops 
   );
   expect(allStopped).toBe(true);
 });
+
+test('Voice Mode streams live user caption while speaking and hands off directly to thinking on pause', async ({ page }) => {
+  await page.addInitScript(() => {
+    const state = { speaking: false };
+    (window as any).__voiceModeStream = state;
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          const track = {
+            kind: 'audio',
+            enabled: true,
+            readyState: 'live',
+            onended: null as (() => void) | null,
+            stop() {
+              this.readyState = 'ended';
+            },
+          };
+          return { getTracks: () => [track], getAudioTracks: () => [track] };
+        },
+      },
+    });
+
+    class MockMediaRecorder extends EventTarget {
+      static isTypeSupported(mime: string) {
+        return mime.includes('webm') || mime.includes('wav');
+      }
+      state: 'inactive' | 'recording' = 'inactive';
+      mimeType = 'audio/wav';
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      start() {
+        this.state = 'recording';
+      }
+      stop() {
+        this.state = 'inactive';
+        this.dispatchEvent(new Event('stop'));
+      }
+    }
+    (window as any).MediaRecorder = MockMediaRecorder;
+
+    class StreamingVoiceModeAudioContext {
+      state = 'running';
+      sampleRate = 16000;
+      currentTime = 1.0;
+      destination = {};
+      resume() {
+        return Promise.resolve();
+      }
+      close() {
+        return Promise.resolve();
+      }
+      createBuffer(_ch: number, len: number, sr: number) {
+        return { duration: len / sr, length: len, numberOfChannels: 1, sampleRate: sr, getChannelData: () => new Float32Array(len) };
+      }
+      createBufferSource() {
+        const node = {
+          buffer: null as any,
+          onended: null as (() => void) | null,
+          connect() {},
+          start() {
+            setTimeout(() => node.onended?.(), 80);
+          },
+          stop() {},
+        };
+        return node;
+      }
+      createGain() {
+        return {
+          gain: {
+            value: 0,
+            setValueAtTime() {},
+            linearRampToValueAtTime() {},
+            exponentialRampToValueAtTime() {},
+            cancelScheduledValues() {},
+          },
+          connect() {},
+          disconnect() {},
+        };
+      }
+      createBiquadFilter() {
+        return { type: 'lowpass', frequency: { setValueAtTime() {} }, connect() {} };
+      }
+      createOscillator() {
+        return { type: 'sine', onended: null, frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} };
+      }
+      createMediaStreamSource() {
+        return { connect() {}, disconnect() {} };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 512,
+          frequencyBinCount: 256,
+          smoothingTimeConstant: 0.5,
+          connect() {},
+          getByteTimeDomainData(arr: Uint8Array) {
+            for (let i = 0; i < arr.length; i++) {
+              arr[i] = state.speaking ? Math.round(128 + Math.sin(i * 0.35) * 60) : 128;
+            }
+          },
+          getByteFrequencyData(arr: Uint8Array) {
+            arr.fill(0);
+            if (state.speaking) {
+              for (let i = 4; i < 60; i++) arr[i] = 180;
+            }
+          },
+        };
+      }
+      createScriptProcessor(bufferSize: number) {
+        const proc: any = {
+          onaudioprocess: null as ((ev: any) => void) | null,
+          connect() {},
+          disconnect() {
+            clearInterval(timer);
+          },
+        };
+        const timer = setInterval(() => {
+          if (!proc.onaudioprocess) return;
+          const samples = new Float32Array(bufferSize);
+          if (state.speaking) {
+            for (let i = 0; i < samples.length; i++) {
+              samples[i] = Math.sin(i * 0.15) * 0.35;
+            }
+          }
+          proc.onaudioprocess({ inputBuffer: { getChannelData: () => samples } });
+        }, 120);
+        return proc;
+      }
+      decodeAudioData() {
+        return Promise.resolve({
+          duration: 0.1,
+          length: 1600,
+          numberOfChannels: 1,
+          sampleRate: 16000,
+          getChannelData: () => new Float32Array(1600),
+        });
+      }
+    }
+    (window as any).AudioContext = StreamingVoiceModeAudioContext;
+  });
+
+  await mockBrowserData(page, { connected: true });
+  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
+  const requests: Array<{ path: string; method: string; body: any }> = [];
+  const wavPayload = makeSyntheticWavBytes();
+
+  await page.route(
+    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const method = request.method();
+      const body = request.postData() ? request.postDataJSON() : undefined;
+      requests.push({ path, method, body });
+      const json = (data: unknown, status = 200) =>
+        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+
+      if (path === '/api/status') {
+        return json({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+          speechReady: true,
+          ttsReady: true,
+          ttsDefaultVoice: 'en_paul_neutral',
+          ttsVoices: VOICES,
+        });
+      }
+      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/inference/transcribe') {
+        return json({
+          text: 'How warm is Miami right now?',
+          model: 'mistralai/voxtral-mini-transcribe-3-0',
+          durationSeconds: 1.0,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 14, cost: 0.0001 },
+        });
+      }
+      if (path === '/api/inference/speak') {
+        return route.fulfill({ status: 200, contentType: 'audio/mpeg', body: wavPayload });
+      }
+      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
+      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
+      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
+      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+      if (recordPath) {
+        const [, type, id] = recordPath;
+        const collection = records[type];
+        if (method === 'GET') return json({ records: collection });
+        if (method === 'POST') {
+          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
+          collection.push(record);
+          return json({ record });
+        }
+        if (method === 'PATCH') {
+          const record = collection.find(item => item.id === id);
+          Object.assign(record, body.changes);
+          return json({ record });
+        }
+      }
+      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
+      if (history) {
+        const [, id, kind] = history;
+        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+      }
+      return json({ error: `Unexpected endpoint ${path}` }, 500);
+    },
+  );
+  await mockBackgroundApi(page, records, { requests, answer: 'Miami is around 80 degrees and sunny.' });
+  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
+  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Start voice mode', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Briand voice mode' });
+  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible();
+
+  // Start speaking -> switches to Hearing you… and populates user caption LIVE before pausing!
+  await page.evaluate(() => {
+    (window as any).__voiceModeStream.speaking = true;
+  });
+  await expect(dialog.getByRole('heading', { name: 'Hearing you…' })).toBeVisible({ timeout: 3000 });
+  await expect(dialog.locator('.voice-caption-user')).toContainText('How warm is Miami right now?', { timeout: 4000 });
+
+  // Pause -> hands-free auto-submits straight into assistant.turn and speaks reply!
+  await page.evaluate(() => {
+    (window as any).__voiceModeStream.speaking = false;
+  });
+  await expect(dialog.locator('.voice-caption-assistant')).toContainText('80 degrees and sunny', { timeout: 6000 });
+  const jobSubmit = requests.find(r => r.path === '/api/background/jobs' && r.method === 'POST');
+  expect(jobSubmit!.body.input.text).toBe('How warm is Miami right now?');
+  expect(jobSubmit!.body.input.voiceMode).toBe(true);
+});

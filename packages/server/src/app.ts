@@ -258,7 +258,15 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
    const spentMicros=usageLedger?.accountSpentMicros(owner)??0;
    try{entitlementLedger.assertLlmAllowed(owner,spentMicros);}catch(err){if(err instanceof EntitlementError)return res.status(err.status).json({error:err.message,code:err.code});return next(err);}
   }
-  if(speechPending.has(owner))return next(new TurnError(409,'A voice recording is already being transcribed for this account.'));
+  if(speechPending.has(owner)){
+   if(req.query.replace==='1'){
+    const prev=speechPending.get(owner)!;
+    speechPending.delete(owner);
+    prev.abort();
+   } else {
+    return next(new TurnError(409,'A voice recording is already being transcribed for this account.'));
+   }
+  }
   if(speechPending.size>=4)return next(new TurnError(503,'Voice transcription is busy. Please retry shortly.'));
   const controller=new AbortController();speechPending.set(owner,controller);res.locals.speechOwner=owner;res.locals.speechController=controller;
   const release=()=>{if(speechPending.get(owner)===controller)speechPending.delete(owner);};

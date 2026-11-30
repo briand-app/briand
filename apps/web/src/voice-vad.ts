@@ -8,6 +8,13 @@ import {
   VoiceCaptureError,
   type CapturedVoiceAudio,
 } from './voice-capture';
+import {
+  attachPcmTap,
+  LiveSpeechTranscriber,
+  STREAM_SAMPLE_RATE,
+  type PcmTapHandle,
+  type StreamTranscribeFn,
+} from './voice-pcm-stream';
 
 export type VoiceMonitorMode = 'listening' | 'barge-in' | 'paused';
 
@@ -17,6 +24,9 @@ export interface VoiceMonitorOptions {
   onLevel?: (level: number) => void;
   onSpeechStart?: () => void;
   onSpeechDiscard?: () => void;
+  onPartialTranscript?: (text: string) => void;
+  onFinalizing?: () => void;
+  transcribeStream?: StreamTranscribeFn;
   onUtterance: (audio: CapturedVoiceAudio) => void;
   onBargeIn: () => void;
   onError?: (error: VoiceCaptureError) => void;
@@ -109,6 +119,30 @@ export async function startVoiceMonitor(
 
   let rafId: number | undefined;
   let meterCtx: AudioContext | undefined;
+  let pcmTap: PcmTapHandle | null = null;
+  let livePcmActive = false;
+  let currentSpeechFrame = false;
+  const PRE_SPEECH_MAX_SAMPLES = Math.round(STREAM_SAMPLE_RATE * 0.45);
+  let preSpeechChunks: Float32Array[] = [];
+  let preSpeechSamples = 0;
+
+  const liveTranscriber = options.transcribeStream
+    ? new LiveSpeechTranscriber({
+        transcribe: options.transcribeStream,
+        onPartial: text => {
+          if (disposed || mode !== 'listening' || committing) return;
+          if (speechDetected || !handsFree) {
+            options.onPartialTranscript?.(text);
+          }
+        },
+      })
+    : null;
+
+  const resetLiveBuffers = () => {
+    liveTranscriber?.reset();
+    preSpeechChunks = [];
+    preSpeechSamples = 0;
+  };
 
   const stopRecorderSilently = (): Promise<void> => {
     const active = activeSegment;
@@ -118,6 +152,7 @@ export async function startVoiceMonitor(
     speechStartedAt = 0;
     lastVoiceAt = 0;
     segmentPeakRms = 0;
+    resetLiveBuffers();
     if (!active) return stoppingRecorder ?? Promise.resolve();
     active.recorder.ondataavailable = null;
     if (active.recorder.state === 'inactive') return stoppingRecorder ?? Promise.resolve();
@@ -185,6 +220,12 @@ export async function startVoiceMonitor(
     const elapsedMs = Date.now() - segmentStartedAt;
     const peak = segmentPeakRms;
     const hadFrames = sawAnalyserFrames;
+    const useLiveStream = Boolean(
+      liveTranscriber &&
+      livePcmActive &&
+      liveTranscriber.hasAudio &&
+      (liveTranscriber.hasSpeech || allowManualShort),
+    );
     activeSegment = undefined;
     speechCandidateSince = 0;
     speechDetected = false;
@@ -194,6 +235,40 @@ export async function startVoiceMonitor(
     mode = 'paused';
 
     try {
+      if (useLiveStream && liveTranscriber) {
+        active.ondataavailable = null;
+        try {
+          if (active.state !== 'inactive') active.stop();
+        } catch {}
+        options.onFinalizing?.();
+        const transcript = (await liveTranscriber.finalize()).trim();
+        resetLiveBuffers();
+        if (disposed || genAtStart !== modeGen) return;
+        if (!transcript) {
+          if (!allowManualShort) {
+            if (!muted) {
+              mode = 'listening';
+              startRecorderSegment();
+              options.onSpeechDiscard?.();
+            }
+          } else {
+            options.onError?.(
+              new VoiceCaptureError('empty-audio', 'No speech was detected. Try speaking again.'),
+            );
+          }
+          return;
+        }
+        options.onUtterance({
+          audio: '',
+          format: 'wav',
+          durationMs: elapsedMs,
+          bytes: 0,
+          transcript,
+        });
+        return;
+      }
+
+      resetLiveBuffers();
       const blob = await new Promise<Blob>((resolve, reject) => {
         if (active.state === 'inactive') {
           resolve(new Blob(segmentChunks, { type: active.mimeType || chosenMime || 'audio/webm' }));
@@ -293,6 +368,33 @@ export async function startVoiceMonitor(
       const speechHighBin = hasFreq ? Math.min(analyser.frequencyBinCount - 1, Math.ceil(3400 / binHz)) : 0;
       const highCapBin = hasFreq ? Math.min(analyser.frequencyBinCount - 1, Math.ceil(8000 / binHz)) : 0;
 
+      if (liveTranscriber) {
+        void attachPcmTap(ctx, source, pcm16k => {
+          if (disposed || muted || mode !== 'listening' || committing) return;
+          if (!handsFree) {
+            liveTranscriber.pushSamples(pcm16k, true);
+          } else if (!speechDetected) {
+            preSpeechChunks.push(pcm16k);
+            preSpeechSamples += pcm16k.length;
+            while (preSpeechSamples > PRE_SPEECH_MAX_SAMPLES && preSpeechChunks.length > 1) {
+              const dropped = preSpeechChunks.shift()!;
+              preSpeechSamples -= dropped.length;
+            }
+          } else {
+            liveTranscriber.pushSamples(pcm16k, currentSpeechFrame);
+          }
+        }).then(handle => {
+          if (disposed) {
+            handle?.dispose();
+            return;
+          }
+          if (handle) {
+            pcmTap = handle;
+            livePcmActive = true;
+          }
+        });
+      }
+
       const tick = () => {
         if (disposed) return;
         const now = Date.now();
@@ -338,6 +440,7 @@ export async function startVoiceMonitor(
 
             const speechThreshold = Math.max(0.022, noiseFloor * 2.4);
             const isSpeechFrame = effectiveRms >= speechThreshold && speechBandActive;
+            currentSpeechFrame = isSpeechFrame;
 
             if (!speechDetected) {
               // Slowly track ambient noise floor while waiting for user speech
@@ -354,6 +457,13 @@ export async function startVoiceMonitor(
                   speechDetected = true;
                   speechStartedAt = speechCandidateSince;
                   lastVoiceAt = now;
+                  if (liveTranscriber && preSpeechChunks.length) {
+                    for (const buffered of preSpeechChunks) {
+                      liveTranscriber.pushSamples(buffered, true, now);
+                    }
+                    preSpeechChunks = [];
+                    preSpeechSamples = 0;
+                  }
                   options.onSpeechStart?.();
                 }
               }
@@ -361,6 +471,7 @@ export async function startVoiceMonitor(
               if (isSpeechFrame) {
                 lastVoiceAt = now;
               }
+              liveTranscriber?.tick(isSpeechFrame, now);
               const spokenDuration = now - speechStartedAt;
               const silentDuration = now - lastVoiceAt;
               if (
@@ -452,6 +563,12 @@ export async function startVoiceMonitor(
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
+      livePcmActive = false;
+      if (pcmTap) {
+        pcmTap.dispose();
+        pcmTap = null;
+      }
+      liveTranscriber?.dispose();
       void stopRecorderSilently();
       if (rafId !== undefined) {
         cancelAnimationFrame(rafId);

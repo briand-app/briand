@@ -1,6 +1,11 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import { mockBackgroundApi } from './background-api-mock';
+import {
+  downsampleTo16k,
+  joinTranscriptParts,
+  LiveSpeechTranscriber,
+} from '../apps/web/src/voice-pcm-stream';
 
 async function installMockMic(
   page: Page,
@@ -310,4 +315,267 @@ test('hides microphone button when speechReady is false on the server', async ({
   await page.goto('/');
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Dictate message', exact: true })).toHaveCount(0);
+});
+
+test('LiveSpeechTranscriber downsamples, deduplicates overlaps, streams partials, and finalizes in 0ms when caught up', async () => {
+  // Boxcar decimation 48 kHz -> 16 kHz reduces length by 3x cleanly
+  const src = new Float32Array(4800).fill(0.5);
+  const down = downsampleTo16k(src, 48_000);
+  expect(down.length).toBe(1600);
+  expect(down[0]).toBeCloseTo(0.5, 4);
+
+  // Overlap deduplication removes boundary duplicates and stray partial periods
+  expect(
+    joinTranscriptParts(
+      'What is the weather in Miami.',
+      'in Miami today and tomorrow?',
+    ),
+  ).toBe('What is the weather in Miami today and tomorrow?');
+  expect(joinTranscriptParts('Hello world', 'how are you?')).toBe('Hello world how are you?');
+
+  // LiveSpeechTranscriber emits live partials and hits the 0ms fast path on finalize when caught up
+  const partials: string[] = [];
+  const calls: Array<{ durationMs: number; replace?: boolean }> = [];
+  const replies = ['What is the weather', 'What is the weather in Miami today?'];
+  const streamer = new LiveSpeechTranscriber({
+    chunkIntervalMs: 500,
+    clausePauseMs: 300,
+    transcribe: async (audio, _signal, opts) => {
+      calls.push({ durationMs: audio.durationMs, replace: opts?.replace });
+      return replies.shift() ?? 'What is the weather in Miami today?';
+    },
+    onPartial: text => partials.push(text),
+  });
+
+  const makeSpeech = (ms: number) => {
+    const out = new Float32Array(Math.round(16 * ms));
+    for (let i = 0; i < out.length; i++) out[i] = Math.sin(i * 0.15) * 0.35;
+    return out;
+  };
+
+  // Push 600 ms of speech -> triggers first partial
+  streamer.pushSamples(makeSpeech(600), true, 1000);
+  await new Promise(r => setTimeout(r, 20));
+  expect(partials).toEqual(['What is the weather']);
+  expect(calls.length).toBe(1);
+  expect(calls[0].replace).toBe(true);
+
+  // Push another 500 ms of speech at t=1600ms -> triggers second partial
+  streamer.pushSamples(makeSpeech(500), true, 1600);
+  await new Promise(r => setTimeout(r, 20));
+  expect(partials.at(-1)).toBe('What is the weather in Miami today?');
+  expect(calls.length).toBe(2);
+
+  // Finalize after speech already caught up -> 0 extra STT calls!
+  const finalText = await streamer.finalize();
+  expect(finalText).toBe('What is the weather in Miami today?');
+  expect(calls.length).toBe(2);
+  streamer.dispose();
+});
+
+test('streaming composer dictation populates the prompt live while speaking, restores draft on cancel, and auto-submits on pause', async ({ page }) => {
+  // Install PCM-streaming mock mic with controllable speaking/paused state
+  await page.addInitScript(() => {
+    const stoppedTracks: string[] = [];
+    const state = { speaking: true, stoppedTracks };
+    (window as any).__streamVoice = state;
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          const track = {
+            kind: 'audio',
+            readyState: 'live',
+            onended: null as (() => void) | null,
+            stop() {
+              if (this.readyState !== 'ended') {
+                this.readyState = 'ended';
+                stoppedTracks.push('stopped');
+              }
+            },
+          };
+          return { getTracks: () => [track], getAudioTracks: () => [track] };
+        },
+      },
+    });
+
+    class MockMediaRecorder extends EventTarget {
+      static isTypeSupported(mime: string) {
+        return mime.includes('webm') || mime.includes('wav');
+      }
+      state: 'inactive' | 'recording' = 'inactive';
+      mimeType = 'audio/wav';
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      start() {
+        this.state = 'recording';
+      }
+      stop() {
+        this.state = 'inactive';
+        this.dispatchEvent(new Event('stop'));
+      }
+    }
+    (window as any).MediaRecorder = MockMediaRecorder;
+
+    class StreamingMockAudioContext {
+      state = 'running';
+      sampleRate = 16000;
+      destination = {};
+      resume() {
+        return Promise.resolve();
+      }
+      close() {
+        return Promise.resolve();
+      }
+      createMediaStreamSource() {
+        return { connect() {}, disconnect() {} };
+      }
+      createGain() {
+        return { gain: { value: 0 }, connect() {}, disconnect() {} };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 512,
+          frequencyBinCount: 256,
+          smoothingTimeConstant: 0.5,
+          connect() {},
+          getByteTimeDomainData(arr: Uint8Array) {
+            for (let i = 0; i < arr.length; i++) {
+              arr[i] = state.speaking ? Math.round(128 + Math.sin(i * 0.35) * 60) : 128;
+            }
+          },
+          getByteFrequencyData(arr: Uint8Array) {
+            arr.fill(0);
+            if (state.speaking) {
+              for (let i = 4; i < 60; i++) arr[i] = 180;
+            }
+          },
+        };
+      }
+      createScriptProcessor(bufferSize: number) {
+        const proc: any = {
+          onaudioprocess: null as ((ev: any) => void) | null,
+          connect() {},
+          disconnect() {
+            clearInterval(timer);
+          },
+        };
+        const timer = setInterval(() => {
+          if (!proc.onaudioprocess) return;
+          const samples = new Float32Array(bufferSize);
+          if (state.speaking) {
+            for (let i = 0; i < samples.length; i++) {
+              samples[i] = Math.sin(i * 0.15) * 0.35;
+            }
+          }
+          proc.onaudioprocess({
+            inputBuffer: { getChannelData: () => samples },
+          });
+        }, 120);
+        return proc;
+      }
+    }
+    (window as any).AudioContext = StreamingMockAudioContext;
+  });
+
+  await mockBrowserData(page, { connected: true });
+  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
+  const requests: Array<{ path: string; method: string; body: any; url: string }> = [];
+  let sttCalls = 0;
+
+  await page.route(
+    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    async route => {
+      const request = route.request();
+      const urlObj = new URL(request.url());
+      const path = urlObj.pathname;
+      const method = request.method();
+      const body = request.postData() ? request.postDataJSON() : undefined;
+      requests.push({ path, method, body, url: request.url() });
+      const json = (data: unknown, status = 200) =>
+        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+
+      if (path === '/api/status') {
+        return json({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+          speechReady: true,
+        });
+      }
+      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/inference/transcribe') {
+        sttCalls++;
+        const text =
+          sttCalls === 1
+            ? 'What is the weather'
+            : 'What is the weather in Miami today?';
+        return json({
+          text,
+          model: 'mistralai/voxtral-mini-transcribe-3-0',
+          durationSeconds: 1.0,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 15, cost: 0.0001 },
+        });
+      }
+      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
+      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
+      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
+      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+      if (recordPath) {
+        const [, type, id] = recordPath;
+        const collection = records[type];
+        if (method === 'GET') return json({ records: collection });
+        if (method === 'POST') {
+          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
+          collection.push(record);
+          return json({ record });
+        }
+        if (method === 'PATCH') {
+          const record = collection.find(item => item.id === id);
+          Object.assign(record, body.changes);
+          return json({ record });
+        }
+      }
+      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
+      if (history) {
+        const [, id, kind] = history;
+        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+      }
+      return json({ error: `Unexpected endpoint ${path}` }, 500);
+    },
+  );
+  await mockBackgroundApi(page, records, {
+    requests,
+    answer: 'It is sunny and 78 degrees in Miami today.',
+  });
+  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
+  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
+
+  await page.goto('/');
+  const textbox = page.getByRole('textbox', { name: 'Message Briand' });
+
+  // 1) Start dictating with an existing draft, verify live words populate BEFORE stopping, then cancel restores original draft
+  await textbox.fill('Existing note');
+  await page.getByRole('button', { name: 'Dictate message', exact: true }).click();
+  await expect(textbox).toHaveValue(/Existing note What is the weather/, { timeout: 4000 });
+  await expect(page.locator('.voice-waveform')).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel dictation', exact: true }).click();
+  await expect(textbox).toHaveValue('Existing note');
+
+  // 2) Clear draft, start dictating again, see prompt populate live, then pause -> auto-submits!
+  await textbox.fill('');
+  await page.getByRole('button', { name: 'Dictate message', exact: true }).click();
+  await expect(textbox).toHaveValue(/What is the weather in Miami today\?/, { timeout: 4000 });
+  // Simulate user pausing (silence)
+  await page.evaluate(() => {
+    (window as any).__streamVoice.speaking = false;
+  });
+
+  // Pause triggers automatic submission without clicking Finish or Send
+  await expect(page.locator('.message-assistant')).toContainText('sunny and 78 degrees in Miami', { timeout: 6000 });
+  expect(requests.some(r => r.path === '/api/inference/transcribe' && r.url.includes('replace=1'))).toBe(true);
 });

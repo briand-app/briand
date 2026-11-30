@@ -648,79 +648,110 @@ export default function App() {
   >(undefined);
   const messageEnd = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
-  const composerSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const composerSelectionRef = useRef<{ start: number; end: number; baseDraft: string } | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const sendRef = useRef<typeof send | null>(null);
+  sendRef.current = send;
+  const composeDictatedDraft = (
+    saved: { start: number; end: number; baseDraft: string } | null,
+    spokenText: string,
+  ) => {
+    const base = saved?.baseDraft ?? draftRef.current;
+    const start = Math.max(0, Math.min(base.length, saved?.start ?? base.length));
+    const end = Math.max(start, Math.min(base.length, saved?.end ?? start));
+    const before = base.slice(0, start);
+    const after = base.slice(end);
+    const leadingSpace = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+    const trailingSpace = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+    const combined = `${before}${leadingSpace}${spokenText}${trailingSpace}${after}`.slice(0, 24_000);
+    const caret = Math.min(combined.length, before.length + leadingSpace.length + spokenText.length);
+    return { combined, caret };
+  };
   const handleVoiceBeforeStart = useCallback(() => {
     stopReadAloudRef.current();
     const el = composer.current;
     const currentText = draftRef.current;
     if (!el) {
-      composerSelectionRef.current = { start: currentText.length, end: currentText.length };
+      composerSelectionRef.current = { start: currentText.length, end: currentText.length, baseDraft: currentText };
       return;
     }
     const isFocused = document.activeElement === el;
     const start = el.selectionStart ?? currentText.length;
     const end = el.selectionEnd ?? currentText.length;
     if (!isFocused && start === 0 && end === 0 && currentText.length > 0) {
-      composerSelectionRef.current = { start: currentText.length, end: currentText.length };
+      composerSelectionRef.current = { start: currentText.length, end: currentText.length, baseDraft: currentText };
     } else {
-      composerSelectionRef.current = { start, end };
+      composerSelectionRef.current = { start, end, baseDraft: currentText };
     }
   }, []);
-  const handleVoiceTranscribe = useCallback(async (audio: CapturedVoiceAudio, signal: AbortSignal) => {
-    const owner = browserData.getSnapshot().did;
-    if (!owner) throw new Error('Connect your wallet before using voice dictation.');
-    const enbox = await browserData.localAccess(owner);
-    retrySignInNow();
-    await ensureInferenceSession(enbox);
-    if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-    try {
-      const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal);
-      return result.text;
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401 && !signal.aborted) {
-        clearInferenceSessionToken();
-        retrySignInNow();
-        await ensureInferenceSession(enbox);
-        if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-        const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal);
+  const handleVoiceTranscribe = useCallback(
+    async (audio: CapturedVoiceAudio, signal: AbortSignal, options?: { replace?: boolean }) => {
+      const owner = browserData.getSnapshot().did;
+      if (!owner) throw new Error('Connect your wallet before using voice dictation.');
+      const enbox = await browserData.localAccess(owner);
+      retrySignInNow();
+      await ensureInferenceSession(enbox);
+      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+      try {
+        const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal, options);
         return result.text;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && !signal.aborted) {
+          clearInferenceSessionToken();
+          retrySignInNow();
+          await ensureInferenceSession(enbox);
+          if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+          const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal, options);
+          return result.text;
+        }
+        throw err;
       }
-      throw err;
-    }
+    },
+    [],
+  );
+  const handleVoicePartialTranscript = useCallback((partialText: string) => {
+    const { combined } = composeDictatedDraft(composerSelectionRef.current, partialText);
+    setDraft(combined);
+  }, []);
+  const handleVoiceCancelTranscript = useCallback(() => {
+    const saved = composerSelectionRef.current;
+    composerSelectionRef.current = null;
+    if (saved) setDraft(saved.baseDraft);
   }, []);
   const handleVoiceTranscript = useCallback((spokenText: string) => {
     const saved = composerSelectionRef.current;
     composerSelectionRef.current = null;
-    let nextCaret = 0;
-    setDraft(prev => {
-      const start = Math.max(0, Math.min(prev.length, saved?.start ?? prev.length));
-      const end = Math.max(start, Math.min(prev.length, saved?.end ?? start));
-      const before = prev.slice(0, start);
-      const after = prev.slice(end);
-      const leadingSpace = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
-      const trailingSpace = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
-      const combined = `${before}${leadingSpace}${spokenText}${trailingSpace}${after}`.slice(0, 24_000);
-      nextCaret = Math.min(combined.length, before.length + leadingSpace.length + spokenText.length);
-      return combined;
-    });
+    const { combined, caret } = composeDictatedDraft(saved, spokenText);
+    setDraft(combined);
     requestAnimationFrame(() => {
       const el = composer.current;
       if (el && !el.disabled) {
         el.focus();
         try {
-          el.setSelectionRange(nextCaret, nextCaret);
+          el.setSelectionRange(caret, caret);
         } catch {}
       }
     });
+  }, []);
+  const handleVoiceAutoSubmit = useCallback((spokenText: string) => {
+    const saved = composerSelectionRef.current;
+    composerSelectionRef.current = null;
+    const { combined } = composeDictatedDraft(saved, spokenText);
+    setDraft(combined);
+    if (combined.trim()) {
+      void sendRef.current?.(undefined, combined, undefined, undefined, { fromDictation: true });
+    }
   }, []);
   const voice = useVoiceDictation({
     enabled: dataConnected && status?.speechReady === true,
     disabled: loadingChat || (busy && !!draftAttachments.length),
     onBeforeStart: handleVoiceBeforeStart,
     onTranscribe: handleVoiceTranscribe,
+    onPartialTranscript: handleVoicePartialTranscript,
     onTranscript: handleVoiceTranscript,
+    onAutoSubmit: handleVoiceAutoSubmit,
+    onCancelTranscript: handleVoiceCancelTranscript,
   });
   const voiceCancelRef = useRef(voice.cancel);
   voiceCancelRef.current = voice.cancel;
@@ -1811,11 +1842,12 @@ export default function App() {
     customMessage?: string,
     preservedAttachments?: AttachmentRef[],
     voiceHooks?: VoiceTurnCallbacks & { voiceMode?: boolean },
+    options?: { fromDictation?: boolean },
   ) {
     event?.preventDefault();
     const rawDraft = customMessage !== undefined ? customMessage : draft;
-    const carriedAttachments = customMessage !== undefined ? sanitizeAttachmentRefs(preservedAttachments) : [];
-    const sendingDrafts = customMessage === undefined ? draftAttachments : [];
+    const carriedAttachments = customMessage !== undefined && !options?.fromDictation ? sanitizeAttachmentRefs(preservedAttachments) : [];
+    const sendingDrafts = customMessage === undefined || options?.fromDictation ? draftAttachments : [];
     if (
       (!rawDraft.trim() && !sendingDrafts.length && !carriedAttachments.length) ||
       busy ||
@@ -1991,7 +2023,7 @@ export default function App() {
                   createdAt: new Date().toISOString(),
                 },
               ]);
-              if (customMessage === undefined) {
+              if (customMessage === undefined || options?.fromDictation) {
                 setDraft(current => (current === typedDraft ? '' : current));
                 setDraftAttachments([]);
               }
@@ -3195,7 +3227,10 @@ export default function App() {
                   onPaste={pasteFiles}
                   onKeyDown={e => {
                     if (voice.phase !== 'idle') {
-                      if (e.key === 'Enter' && !e.shiftKey) e.preventDefault();
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        if (voice.phase === 'recording') void voice.finish({ autoSubmit: true });
+                      }
                       return;
                     }
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); }
@@ -3213,6 +3248,7 @@ export default function App() {
                     <VoiceDictationBar
                       phase={voice.phase}
                       elapsedMs={voice.elapsedMs}
+                      liveStreaming={voice.liveStreaming}
                       levelRef={voice.levelRef}
                       onCancel={voice.cancel}
                       onFinish={() => void voice.finish()}
