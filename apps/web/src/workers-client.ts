@@ -1,3 +1,4 @@
+import { iterateRecordPage } from '@briand/shared/typed-module';
 import { mapWithConcurrency } from './dwn-client-pacing';
 import type {
   WorkerActionRecord,
@@ -331,35 +332,19 @@ export class BrowserWorkersClient {
           this.localEscrow.clear();
         }
         const enbox = await this.browserData.localAccess(snap.did);
-        const dwnRecords: FleetWorkerRecord[] = [];
-        const seenCursors = new Set<string>();
-        let page: any = await enbox.using(WorkerFleetProtocol).records.query('worker', {
+        const rawRecords: any[] = [];
+        const page = await enbox.using(WorkerFleetProtocol).records.query('worker', {
           from: snap.did,
           pagination: { limit: 100 },
         });
-        while (page) {
-          const values = await mapWithConcurrency<any, FleetWorkerRecord>(
-            page.records ?? [],
-            4,
-            rec => (typeof rec.value === 'function' ? rec.value() : Promise.resolve(rec)) as Promise<FleetWorkerRecord>,
-          );
-          dwnRecords.push(...values);
-          if (typeof page.next === 'function') {
-            const nextPage = await page.next();
-            if (!nextPage || (!nextPage.records?.length && !nextPage.cursor)) break;
-            page = nextPage;
-          } else if (page.cursor) {
-            const cursorKey = typeof page.cursor === 'string' ? page.cursor : JSON.stringify(page.cursor);
-            if (seenCursors.has(cursorKey)) break;
-            seenCursors.add(cursorKey);
-            page = await enbox.using(WorkerFleetProtocol).records.query('worker', {
-              from: snap.did,
-              pagination: { limit: 100, cursor: page.cursor },
-            });
-          } else {
-            break;
-          }
+        for await (const rec of iterateRecordPage<any>(page)) {
+          rawRecords.push(rec);
         }
+        const dwnRecords = await mapWithConcurrency<any, FleetWorkerRecord>(
+          rawRecords,
+          4,
+          rec => (typeof rec.value === 'function' ? rec.value() : Promise.resolve(rec)) as Promise<FleetWorkerRecord>,
+        );
         // Put localEscrow first and reverse DWN records so later writes tie-break ahead of older writes
         for (const local of this.localEscrow.values()) {
           collected.push({ ...local });

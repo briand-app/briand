@@ -6,6 +6,7 @@ import type { MemoryEvidence, MemoryKind, MemoryOriginClass, MemoryStatus } from
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import type { AppCodeAttemptTrace, AppPlanningAttemptTrace, InferenceRoundTrace, SharedFeedbackBundle, TraceErrorInfo, TracePolicyAudit, TraceToolRun, TurnPassTrace } from '@briand/shared/traces';
 export type { AppModelVariant };
+export interface ConversationDraftIds { conversation: string; userMessage: string; assistantMessage: string }
 
 const rawApiOrigin = import.meta.env
   ? import.meta.env.VITE_API_ORIGIN || import.meta.env.VITE_PUBLIC_API_ORIGIN

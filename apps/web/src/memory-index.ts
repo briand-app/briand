@@ -1,4 +1,5 @@
 import MiniSearch from 'minisearch';
+import { sha256Hex as digest } from '@briand/shared/capability-contract';
 
 export type IndexKind = 'memory' | 'message' | 'record';
 export type SourceTrust = 'user' | 'assistant' | 'external';
@@ -44,10 +45,6 @@ export const normalizePhone = (value: string) => {
   const digits = value.replace(/\D/g, '');
   return digits.length >= 7 && digits.length <= 15 ? (value.trim().startsWith('+') ? '+' : '') + digits : undefined;
 };
-async function digest(value: string) {
-  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
-  return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
-}
 function fieldsOf(data: unknown): {fields: Record<string, string[]>; text: string; truncated: boolean} {
   const fields: Record<string, string[]> = Object.create(null); const lines: string[] = [];
   let length = 0, count = 0, truncated = false;

@@ -55,6 +55,7 @@ import {
   transcribeSpeech,
   type Activity,
   type Conversation,
+  type ConversationDraftIds,
   type Memory,
   type Message,
   type ProtocolAction,
@@ -113,7 +114,6 @@ import { browserAttachments } from './attachment-store';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { sanitizeAttachmentRefs, validateAttachmentBatch, type AttachmentRef } from '@briand/shared/attachments';
-import type { ConversationDraftIds } from './conversation-records';
 import { browserConversationCrdt } from './conversation-crdt';
 import { CopyButton, EmptyState, Modal, PanelFallback, errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode } from './ui';
 import { OnboardingFlow } from './OnboardingFlow';
@@ -259,6 +259,7 @@ export default function App() {
   const [connectNote, setConnectNote] = useState('');
   const [justConnected, setJustConnected] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [profileSyncCurrent, setProfileSyncCurrent] = useState(false);
   const [profileAvatarUrl, setProfileAvatarUrl] = useState<string | undefined>(undefined);
   const [profileHeroUrl, setProfileHeroUrl] = useState<string | undefined>(undefined);
   const [profileWizardMode, setProfileWizardMode] = useState<'onboarding' | 'edit' | null>(null);
@@ -770,14 +771,14 @@ export default function App() {
         setUserProfile(null);
         setProfileWizardMode(null);
       }
+      setProfileSyncCurrent(false);
       return;
     }
-    let active = true;
-    void browserProfile.load(owner).then(loaded => {
-      if (!active || browserData.getSnapshot().did !== owner) return;
-      setUserProfile(loaded);
-    }).catch(() => {});
-    return () => { active = false; };
+    return browserProfile.observe(owner, ({ profile, current }) => {
+      if (browserData.getSnapshot().did !== owner) return;
+      setUserProfile(prev => profile ?? prev);
+      setProfileSyncCurrent(current);
+    });
   }, [browser.did, dataConnected, needsRenewal, protocolRevision]);
 
   useEffect(() => {
@@ -787,6 +788,7 @@ export default function App() {
       !owner ||
       needsRenewal ||
       definitionOutdated ||
+      !profileSyncCurrent ||
       !userProfile?.isNewlyCreated ||
       focusedJobId ||
       applyingInvite ||
@@ -808,6 +810,7 @@ export default function App() {
     browser.did,
     needsRenewal,
     definitionOutdated,
+    profileSyncCurrent,
     userProfile?.isNewlyCreated,
     focusedJobId,
     applyingInvite,

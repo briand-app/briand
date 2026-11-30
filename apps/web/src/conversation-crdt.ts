@@ -4,7 +4,9 @@ import type {CollabDoc} from '@enbox/crdt';
 import {SessionProtocol,SESSION_PROTOCOL_URI,MAX_SESSION_DELTA_BYTES} from '@briand/shared/session-protocol';
 import {SessionDocument,projectSessionMessages,type SessionConversation,type SessionMessageLike} from '@briand/shared/session-crdt';
 import {attachmentRecordIds} from '@briand/shared/attachments';
+import {sha256Hex as hash} from '@briand/shared/capability-contract';
 import {browserData,BrowserDataClient,BrowserDataError} from './enbox-client';
+import {errorStatusOf as statusCode} from './error-text';
 import {AssistantProtocol} from '@briand/shared/protocol';
 
 interface Anchor {id:string;contextId:string;local:boolean}
@@ -20,9 +22,7 @@ export interface ConversationCrdtOptions {
 }
 const namesPrefix='enbox:session-crdt:v1:';
 class ParentConversationGoneError extends BrowserDataError {constructor(){super('This conversation was deleted. Start a new conversation to continue.',404);}}
-function statusCode(error:unknown):number|undefined{const status=error&&typeof error==='object'?(error as {status?:unknown}).status:undefined;return typeof status==='number'?status:status&&typeof status==='object'&&typeof(status as {code?:unknown}).code==='number'?(status as {code:number}).code:undefined;}
 const id=(value:unknown):value is string=>typeof value==='string'&&value.length>0&&value.length<=256&&!/[\u0000-\u001f\u007f]/.test(value);
-async function hash(value:string){return[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)))].map(byte=>byte.toString(16).padStart(2,'0')).join('');}
 export async function conversationKey(owner:string,conversationId:string){return hash(JSON.stringify([owner,conversationId]));}
 
 /** Browser-owned structured session CRDT. Existing message bodies stay in

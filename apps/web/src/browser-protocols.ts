@@ -1,4 +1,4 @@
-import { defineModule, type Enbox, type RecordCodec, type Record as DwnRecord } from '@enbox/api';
+import type { Enbox, Record as DwnRecord } from '@enbox/api';
 import { DwnInterface } from '@enbox/agent';
 import { sha256Hex as browserHash } from '@briand/shared/capability-contract';
 import { updateRemoteRecord } from '@briand/shared/remote-records';
@@ -8,6 +8,7 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { moduleDirectory } from '@briand/shared/module-directory';
 import { appModuleParentOptions } from '@briand/shared/personal-apps';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
+import { createTypedProtocol, findDirectoryBundle, iterateRecordPage } from '@briand/shared/typed-module';
 import {
   findStarterModulePack,
   PREFERENCES_PROTOCOL_URI,
@@ -33,23 +34,16 @@ import {
 import { validateBrowserSchema, type SchemaValidator } from './browser-schema-validation';
 import { MAX_DIRECTORY_MODULES, validateCaptureHints, type ModuleCaptureHints } from '@briand/shared/module-directory';
 import { isReservedModule } from '@briand/shared/reserved-modules';
+import { withBrowserLock } from './browser-lock';
 import { mapWithConcurrency } from './dwn-client-pacing';
+import { errorStatusOf } from './error-text';
 
-export { browserCanonical, browserHash };
+export { browserCanonical, browserHash, findDirectoryBundle };
 
 export class BrowserProtocolError extends Error {
   constructor(message: string, public status = 400, public issues: FieldIssue[] = [], public code?: string) { super(message); }
 }
-const isAuthOrConflictError = (error: unknown): boolean => {
-  if (!error || typeof error !== 'object') return false;
-  const rawStatus = (error as { status?: unknown }).status;
-  const code = typeof rawStatus === 'number'
-    ? rawStatus
-    : rawStatus && typeof rawStatus === 'object' && typeof (rawStatus as { code?: unknown }).code === 'number'
-      ? (rawStatus as { code: number }).code
-      : 0;
-  return [401, 403, 404, 409, 410].includes(code);
-};
+const isAuthOrConflictError = (error: unknown): boolean => [401, 403, 404, 409, 410].includes(errorStatusOf(error) ?? 0);
 const bytes = (value: string) => new TextEncoder().encode(value);
 const byteLength = (value: string) => bytes(value).byteLength;
 function bounded(value: unknown, label: string, max = 131072) {
@@ -74,56 +68,19 @@ async function inner(bundle: ProtocolBundle, path: ProtocolPathDescriptor, value
   return value.data;
 }
 
-export function findDirectoryBundle(idOrUri: string, extraBundles: readonly ProtocolBundle[] = []): ProtocolBundle | undefined {
-  const clean = String(idOrUri || '').trim();
-  if (!clean) return undefined;
-  const fromCatalog = PROTOCOL_CATALOG.find(item => item.id === clean || item.definition.module === clean);
-  if (fromCatalog) return fromCatalog;
-  const fromExtra = extraBundles.find(item => item.id === clean || item.definition.module === clean);
-  if (fromExtra) return fromExtra;
-  return legacyReadBundle(clean);
-}
-
 /** Browser-native codec factory. Never imports server code or Node crypto. */
 export function browserTypedProtocol(
   bundle: ProtocolBundle,
   selected?: { path: string; dataFormat?: string },
   extraBundles: readonly ProtocolBundle[] = [],
 ) {
-  const codecs: Record<string, RecordCodec<unknown>> = {};
-  for (const path of protocolPaths(bundle)) {
-    if (path.rules.$ref || !Object.hasOwn(bundle.definition.types, path.type)) continue;
-    const format = (selected?.path.split('/').at(-1) === path.type ? selected.dataFormat : undefined)
-      ?? path.dataFormats.find(format => format === 'application/json' || format === 'text/plain') ?? path.dataFormats[0];
-    codecs[path.type] = {
-      encode(value) {
-        if (value instanceof Blob) return { data: value, dataFormat: value.type || format };
-        if (!['application/json', 'text/plain'].includes(format)) throw new BrowserProtocolError('This format requires a file application.');
-        if (format === 'text/plain' && typeof value !== 'string') throw new BrowserProtocolError('Plain-text data must be text.');
-        return { data: new Blob([format === 'application/json' ? JSON.stringify(value) : value as string], { type: format }), dataFormat: format };
-      },
-      async decode(data, dataFormat) {
-        if (dataFormat === 'application/json') return data.json();
-        if (dataFormat === 'text/plain') return data.text();
-        if (typeof (data as any).blob === 'function') return (data as any).blob();
-        throw new BrowserProtocolError('This format requires a file application.');
-      },
-    };
-  }
-  const uses = (bundle.definition as { uses?: Record<string, string> }).uses;
-  const dependencies: Record<string, any> = {};
-  if (uses && typeof uses === 'object') {
-    for (const [alias, depUri] of Object.entries(uses)) {
-      const depBundle = findDirectoryBundle(depUri, extraBundles);
-      if (!depBundle) throw new BrowserProtocolError(`Missing dependency module "${depUri}" for alias "${alias}".`);
-      dependencies[alias] = browserTypedProtocol(depBundle, undefined, extraBundles);
-    }
-  }
-  return defineModule({
-    definition: bundle.definition as any,
-    codecs: codecs as Record<string, RecordCodec<any>>,
-    ...(Object.keys(dependencies).length ? { dependencies } : {}),
-  } as any);
+  return createTypedProtocol(bundle, {
+    selected,
+    extraBundles,
+    strictDependencies: true,
+    decodeBinary: 'blob',
+    createError: message => new BrowserProtocolError(message),
+  });
 }
 export interface BrowserProtocolOptions {
   getEnbox(): Promise<Enbox>;
@@ -143,7 +100,6 @@ type RecordQuery = { path: string; limit?: number; cursor?: string; parentContex
  * DWN. The assistant server has no role in these reads, saves or receipts. */
 export class BrowserProtocolService {
   private readonly validate: SchemaValidator;
-  private readonly operations = new Map<string, Promise<unknown>>();
   private readonly cursors = new Map<string, { owner: string; selection: string; cursor: unknown; expiresAt: number }>();
   private listInFlight?: { api: Enbox; promise: Promise<ProtocolSummary[]> };
   constructor(private readonly options: BrowserProtocolOptions) { this.validate = options.validateSchema ?? validateBrowserSchema; }
@@ -200,17 +156,14 @@ export class BrowserProtocolService {
   private async imports(expected?: Enbox): Promise<ProtocolBundle[]> {
     const api = await this.access(DataProtocol.definition.module, expected);
     const all: ProtocolBundle[] = [];
-    let page = await api.using(DataProtocol).records.query('catalog', { from: api.connectedDid, pagination: { limit: 50 } });
-    while (page) {
-      for (const record of page.records) {
-        const stored = await record.value(); const bundle = stored.value as ProtocolBundle;
-        if (!bundle || bundle.source !== 'imported' || typeof bundle.id !== 'string' || !isObject(bundle.definition) || !isObject(bundle.schemas)) throw new BrowserProtocolError('The stored protocol library is invalid.');
-        bounded(bundle, 'Stored protocol bundle');
-        if (isReservedModule(bundle.definition.module)) continue;
-        if (!all.some(item => item.id === bundle.id)) all.push(bundle);
-        if (all.length > MAX_DIRECTORY_MODULES) throw new BrowserProtocolError(`This browser supports at most ${MAX_DIRECTORY_MODULES} imported modules.`);
-      }
-      const next = await page.next(); if (!next) break; page = next;
+    const page = await api.using(DataProtocol).records.query('catalog', { from: api.connectedDid, pagination: { limit: 50 } });
+    for await (const record of iterateRecordPage(page)) {
+      const stored = await record.value(); const bundle = stored.value as ProtocolBundle;
+      if (!bundle || bundle.source !== 'imported' || typeof bundle.id !== 'string' || !isObject(bundle.definition) || !isObject(bundle.schemas)) throw new BrowserProtocolError('The stored protocol library is invalid.');
+      bounded(bundle, 'Stored protocol bundle');
+      if (isReservedModule(bundle.definition.module)) continue;
+      if (!all.some(item => item.id === bundle.id)) all.push(bundle);
+      if (all.length > MAX_DIRECTORY_MODULES) throw new BrowserProtocolError(`This browser supports at most ${MAX_DIRECTORY_MODULES} imported modules.`);
     }
     return all;
   }
@@ -542,13 +495,7 @@ export class BrowserProtocolService {
   async save(id: string, input: ProtocolRecordInput): Promise<BrowserSaveResult> {
     const api = await this.options.getEnbox();
     const key = api.connectedDid + ':' + (input.idempotencyKey || 'missing');
-    const previous = this.operations.get(key) ?? Promise.resolve();
-    const operation = previous.catch(() => {}).then(async () => {
-      const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
-      return locks ? await locks.request('enbox-record:' + key, () => this.saveOnce(id, input, api)) : await this.saveOnce(id, input, api);
-    });
-    this.operations.set(key, operation);
-    try { return await operation; } finally { if (this.operations.get(key) === operation) this.operations.delete(key); }
+    return withBrowserLock('enbox-record:' + key, () => this.saveOnce(id, input, api));
   }
   private async saveOnce(id: string, input: ProtocolRecordInput, expected: Enbox): Promise<BrowserSaveResult> {
     const api = await this.access(undefined, expected);

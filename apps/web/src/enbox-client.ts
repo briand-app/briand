@@ -28,6 +28,8 @@ import type { ConversationCrdtStore } from './conversation-crdt';
 import { setApiOwnerProvider } from './api';
 import { WORKFLOW_TTL_MS } from './record-workflow';
 import { DwnPacers } from '@briand/shared/dwn-pacing';
+import { iterateRecordPage } from '@briand/shared/typed-module';
+import { withBrowserLock } from './browser-lock';
 import { BROWSER_DWN_PACE, mapWithConcurrency, paceBrowserRpcClient } from './dwn-client-pacing';
 
 export interface BrowserSnapshot {
@@ -118,8 +120,6 @@ export class BrowserDataClient {
   }
   private readStatus=new Map<string,boolean>();
   readCompleteness(type:RecordType,owner:string){return this.readStatus.get(owner+':'+type)===true;}
-  private localStateQueue:Promise<unknown>=Promise.resolve();
-  private coordinatorLocks=new Map<string,Promise<unknown>>();
   private flushing=new Map<string,Promise<{remaining:number}>>();
   private remoteGrantSyncInFlight?:Promise<{addedModules:string[]}>;
   private lastRemoteGrantSyncAt=0;
@@ -615,15 +615,10 @@ export class BrowserDataClient {
           if (importedCatalog === undefined) {
             try {
               const all: ProtocolBundle[] = [];
-              let page = await api.using(DataProtocol).records.query('catalog', { from: ownerDid, pagination: { limit: 50 } });
-              while (page) {
-                for (const record of page.records) {
-                  const stored = await record.value() as { value?: ProtocolBundle };
-                  if (stored?.value?.definition?.module) all.push(stored.value);
-                }
-                const next = await page.next();
-                if (!next) break;
-                page = next;
+              const page = await api.using(DataProtocol).records.query('catalog', { from: ownerDid, pagination: { limit: 50 } });
+              for await (const record of iterateRecordPage(page)) {
+                const stored = await record.value() as { value?: ProtocolBundle };
+                if (stored?.value?.definition?.module) all.push(stored.value);
               }
               importedCatalog = all;
             } catch {
@@ -868,8 +863,8 @@ export class BrowserDataClient {
     if(!did)return;
     await auth.agent.secrets.delete(await this.workflowSecretKey(did,key));
   }
-  private async changePending(owner:string,change:(items:PendingRecord[])=>PendingRecord[]) {
-    const operation=async()=>{
+  private changePending(owner:string,change:(items:PendingRecord[])=>PendingRecord[]) {
+    return withBrowserLock('enbox-pending:'+owner,async()=>{
       const current=await this.readLocalState<PendingRecord[]>(owner,'pending-records')||[];
       const next=change(current);
       const unchanged=next.length===current.length&&next.every((item,idx)=>item===current[idx]);
@@ -878,9 +873,7 @@ export class BrowserDataClient {
         const nextPendingSync=next.length+(this.dirtySessions.get(owner)?.size??0);
         if(this.snapshot.pendingSync!==nextPendingSync)this.publish({...this.snapshot,pendingSync:nextPendingSync});
       }
-    };
-    if(typeof navigator!=='undefined' && navigator.locks)return navigator.locks.request('enbox-pending:'+owner,operation);
-    const task=this.localStateQueue.catch(()=>{}).then(operation);this.localStateQueue=task;await task;
+    });
   }
   async createDurable<T>(type:RecordType,data:JsonData,owner:string):Promise<T> {
     const api=await this.localAccess(owner);const record=await api.using(AssistantProtocol).records.create(type,{data});
@@ -894,17 +887,6 @@ export class BrowserDataClient {
     await this.changePending(owner,items=>[...items.filter(item=>!corePending(item)||item.type!==type||item.id!==id),{type,id,version:pendingVersion(record)}]);
     const result={...await record.value(),id,pendingSync:true};this.changed({owner,type,id,record:result});return result as T;
   }
-  async replaceMemoryIfUnchanged(id:string,expectedContent:string,changes:JsonData,owner:string):Promise<Memory|undefined> {
-    const replace=async()=>{
-      const api=await this.access(owner);
-      const fresh=await api.using(AssistantProtocol).records.read('memory',{from:owner,filter:{recordId:id}});
-      const local=await api.using(AssistantProtocol).records.read('memory',id);
-      if(!fresh || !local || (await fresh.value()).content!==expectedContent || (await local.value()).content!==expectedContent || fresh.timestamp!==local.timestamp)return;
-      return this.updateDurable<Memory>('memory',id,changes,owner);
-    };
-    if(typeof navigator!=='undefined'&&navigator.locks)return navigator.locks.request('enbox-memory:'+owner+':'+id,replace);
-    return replace();
-  }
   async flushPending(owner=this.snapshot.did):Promise<{remaining:number}> {
     if(!owner)return{remaining:0};const existing=this.flushing.get(owner);if(existing)return existing;
     const task=(async()=>{
@@ -912,11 +894,12 @@ export class BrowserDataClient {
       const api=await this.localAccess(owner);const pending=await this.readLocalState<PendingRecord[]>(owner,'pending-records')||[];
       if(!pending.length)return{remaining:0};
       await api.agent.sync.sync('push',{did:owner});
+      const typed=api.using(BriandProtocol);
       const confirmed=new Map<string,string|undefined>();
       for(const item of pending){
-        const local=item.protocol==='attachments'?await api.using(AttachmentProtocol).records.read('attachment',item.id):item.protocol==='sessions'?await api.using(SessionProtocol).records.read(item.type as 'session'|'session/delta',item.id):await api.using(AssistantProtocol).records.read(item.type as RecordType,item.id);
+        const local=await typed.records.read(item.type,item.id);
         if(!local){confirmed.set(item.id,item.version);continue;}
-        const remote=item.protocol==='attachments'?await api.using(AttachmentProtocol).records.read('attachment',{from:owner,filter:{recordId:item.id}}):item.protocol==='sessions'?await api.using(SessionProtocol).records.read(item.type as 'session'|'session/delta',{from:owner,filter:{recordId:item.id}}):await api.using(AssistantProtocol).records.read(item.type as RecordType,{from:owner,filter:{recordId:item.id}});
+        const remote=await typed.records.read(item.type,{from:owner,filter:{recordId:item.id}});
         if(remote && (remote.timestamp>local.timestamp || remote.timestamp===local.timestamp && remote.dataCid===local.dataCid))confirmed.set(item.id,item.version);
       }
       await this.changePending(owner,items=>items.filter(item=>!confirmed.has(item.id)||confirmed.get(item.id)!==item.version));
@@ -984,12 +967,6 @@ export class BrowserDataClient {
     if(inflightKey)this.listInFlight.set(inflightKey,task);
     try{return await task;}finally{if(inflightKey&&this.listInFlight.get(inflightKey)===task)this.listInFlight.delete(inflightKey);}
   }
-  async create<T>(type:RecordType,data:JsonData,expectedOwner?:string):Promise<T> {
-    const api=await this.access(expectedOwner);const record=await api.using(AssistantProtocol).records.create(type,{from:api.connectedDid,data});
-    const confirmed=await api.using(AssistantProtocol).records.read(type,{from:api.connectedDid,filter:{recordId:record.id}});
-    if(!confirmed)throw new BrowserDataError('The remote data store has not confirmed this record yet. Reload before retrying.');
-    const result=flatten<JsonData&{id:string}>({id:confirmed.id,data:await confirmed.value()});this.changed({owner:api.connectedDid,type,id:confirmed.id,record:result});return result as T;
-  }
   async update<T>(type:RecordType,id:string,changes:JsonData,expectedOwner?:string):Promise<T> {
     const api=await this.access(expectedOwner);const record=await api.using(AssistantProtocol).records.read(type,{from:api.connectedDid,filter:{recordId:id}});
     if(!record)throw new BrowserDataError('Record not found in your data store.',404);
@@ -1016,8 +993,7 @@ export class BrowserDataClient {
       await this.changePending(owner,items=>items.filter(item=>!corePending(item)||item.type!==type||item.id!==id));
       await guard();this.changed({owner,type,id,deleted:true});
     };
-    if(type==='memory'&&typeof navigator!=='undefined'&&navigator.locks)return navigator.locks.request('enbox-memory:'+owner+':'+id,erase);
-    return erase();
+    return type==='memory'?withBrowserLock('enbox-memory:'+owner+':'+id,erase):erase();
   }
   async remove(type:RecordType,id:string,expectedOwner?:string) {
     const api=await this.access(expectedOwner);
@@ -1032,7 +1008,6 @@ export class BrowserDataClient {
     }
     await this.localAccess(expected);return result.sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt))||a.id.localeCompare(b.id));
   }
-  createConversation(title:string) {return this.create<Conversation>('conversation',{title,createdAt:now(),updatedAt:now()});}
   async renameConversation(id:string,title:string,expectedOwner?:string) {
     const owner=(await this.localAccess(expectedOwner)).connectedDid;const existing=(await this.list('conversation',owner)).find(item=>item.id===id);
     if(!existing)throw new BrowserDataError('Conversation not found in your data store.',404);
@@ -1087,7 +1062,6 @@ export class BrowserDataClient {
       this.changed({owner:expected,type:'message',id:item.id,deleted:true});
     }
   }
-  createUserMessage(conversationId:string,content:string) {return this.create<Message>('message',{conversationId,role:'user',content,createdAt:now()});}
   async runs(conversationId:string,owner?:string):Promise<Run[]> {
     const rows=(await this.list('trace',owner)).filter(item=>item.conversationId===conversationId);
     return reassembleTraceChunks(rows) as unknown as Run[];
@@ -1145,53 +1119,17 @@ export class BrowserDataClient {
     if(local)return this.updateDurable<Memory>('memory',id,changes,owner);
     return this.update<Memory>('memory',id,changes,owner);
   }
-  async withCoordinatorLock<T>(lockName:string,operation:()=>Promise<T>):Promise<T> {
-    const runInProcess=async():Promise<T>=>{
-      const previous=this.coordinatorLocks.get(lockName)??Promise.resolve();
-      const next=previous.catch(()=>{}).then(operation);
-      this.coordinatorLocks.set(lockName,next);
-      try{
-        return await next;
-      }finally{
-        if(this.coordinatorLocks.get(lockName)===next)this.coordinatorLocks.delete(lockName);
-      }
-    };
-    if(typeof navigator!=='undefined'&&navigator.locks){
-      return navigator.locks.request(lockName,runInProcess);
-    }
-    return runInProcess();
-  }
   async purgedTargetDigests(expectedOwner?:string):Promise<Set<string>> {
     const api=await this.localAccess(expectedOwner);const owner=api.connectedDid;
     const digests=new Set<string>();
     const localList=await this.readLocalState<string[]>(owner,'purge-tombstones')||[];
     for(const item of localList)if(typeof item==='string'&&item)digests.add(item);
     try{
-      const seenCursors=new Set<string>();
-      let page:any=await api.using(DataProtocol).records.query('purge',{from:owner,pagination:{limit:100}});
-      while(page){
-        for(const rec of page.records??[]){
-          const val=typeof rec.value==='function'?await rec.value():rec;
-          if(typeof val?.targetDigest==='string'&&val.targetDigest)digests.add(val.targetDigest);
-          if(Array.isArray(val?.cascadedDigests))for(const d of val.cascadedDigests)if(typeof d==='string'&&d)digests.add(d);
-        }
-        if(typeof page.next==='function'){
-          if(page.cursor){
-            const cursorKey=typeof page.cursor==='string'?page.cursor:JSON.stringify(page.cursor);
-            if(seenCursors.has(cursorKey))break;
-            seenCursors.add(cursorKey);
-          }
-          const nextPage=await page.next();
-          if(!nextPage||(!nextPage.records?.length&&!nextPage.cursor))break;
-          page=nextPage;
-        }else if(page.cursor){
-          const cursorKey=typeof page.cursor==='string'?page.cursor:JSON.stringify(page.cursor);
-          if(seenCursors.has(cursorKey))break;
-          seenCursors.add(cursorKey);
-          page=await (api.using(DataProtocol).records.query as any)('purge',{from:owner,pagination:{limit:100,cursor:page.cursor}});
-        }else{
-          break;
-        }
+      const page=await api.using(DataProtocol).records.query('purge',{from:owner,pagination:{limit:100}});
+      for await(const rec of iterateRecordPage<any>(page)){
+        const val=typeof rec.value==='function'?await rec.value():rec;
+        if(typeof val?.targetDigest==='string'&&val.targetDigest)digests.add(val.targetDigest);
+        if(Array.isArray(val?.cascadedDigests))for(const d of val.cascadedDigests)if(typeof d==='string'&&d)digests.add(d);
       }
     }catch{
       /* Retain local tombstone set when remote DataProtocol.purge is offline or pre-refresh. */
@@ -1215,7 +1153,7 @@ export class BrowserDataClient {
       createdAt:now(),
       actorSpiffeId:prov.spiffeId,
     };
-    await this.withCoordinatorLock(`enbox-purge-tombstones:${owner}`,async()=>{
+    await withBrowserLock(`enbox-purge-tombstones:${owner}`,async()=>{
       const existingLocal=await this.readLocalState<string[]>(owner,'purge-tombstones')||[];
       const merged=[...new Set([...existingLocal,targetDigest,...tombstone.cascadedDigests])];
       await this.writeLocalState(owner,'purge-tombstones',merged);
@@ -1240,7 +1178,7 @@ export class BrowserDataClient {
   }
   async supersedeMemory(predecessorId:string,nextData:JsonData,expectedOwner?:string):Promise<{created:Memory;superseded?:Memory}> {
     const api=await this.localAccess(expectedOwner);const owner=api.connectedDid;
-    const run=async()=>{
+    return withBrowserLock('enbox-memory:'+owner+':'+predecessorId,async()=>{
       const all=await this.memories(owner);
       const predecessor=all.find(item=>item.id===predecessorId);
       const timestamp=now();
@@ -1267,30 +1205,26 @@ export class BrowserDataClient {
         }
       }
       return {created:normalizeMemoryRecord(created),superseded:superseded?normalizeMemoryRecord(superseded):undefined};
-    };
-    return typeof navigator!=='undefined'&&navigator.locks?navigator.locks.request('enbox-memory:'+owner+':'+predecessorId,run):run();
+    });
   }
   async confirmMemory(id:string,expectedOwner?:string):Promise<Memory> {
     const api=await this.localAccess(expectedOwner);const owner=api.connectedDid;
-    const run=async()=>{
+    return withBrowserLock('enbox-memory:'+owner+':'+id,async()=>{
       const all=await this.memories(owner);const existing=all.find(item=>item.id===id);
       if(!existing)throw new BrowserDataError('Memory not found in your data store.',404);
       const confirmed=confirmMemoryStatus(existing,now());
       return normalizeMemoryRecord(await this.patchMemoryRecord(id,{status:'confirmed',originClass:confirmed.originClass,updatedAt:confirmed.updatedAt},owner));
-    };
-    return typeof navigator!=='undefined'&&navigator.locks?navigator.locks.request('enbox-memory:'+owner+':'+id,run):run();
+    });
   }
   async hideMemory(id:string,expectedOwner?:string):Promise<Memory> {
     const api=await this.localAccess(expectedOwner);const owner=api.connectedDid;
-    const run=async()=>{
+    return withBrowserLock('enbox-memory:'+owner+':'+id,async()=>{
       const all=await this.memories(owner);const existing=all.find(item=>item.id===id);
       if(!existing)throw new BrowserDataError('Memory not found in your data store.',404);
       const normalized=normalizeMemoryRecord(existing);
       return normalizeMemoryRecord(await this.patchMemoryRecord(id,{status:'hidden',originClass:normalized.originClass,updatedAt:now()},owner));
-    };
-    return typeof navigator!=='undefined'&&navigator.locks?navigator.locks.request('enbox-memory:'+owner+':'+id,run):run();
+    });
   }
-  editMemory(id:string,content:string) {const owner=this.snapshot.did;const edit=()=>this.update<Memory>('memory',id,{content,updatedAt:now()},owner);return typeof navigator!=='undefined'&&navigator.locks?navigator.locks.request('enbox-memory:'+owner+':'+id,edit):edit();}
   forgetMemory(id:string) {return this.remove('memory',id);}
 }
 export const browserData = new BrowserDataClient();
