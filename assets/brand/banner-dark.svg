@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="220" viewBox="0 0 960 220" fill="none" role="img" aria-label="Briand — Your private AI sidekick on Enbox">
+  <rect width="960" height="220" rx="20" fill="#141724" stroke="#282E45" stroke-width="1.5"/>
+  <rect x="44" y="42" width="136" height="136" rx="28" fill="#1C2133" stroke="#2D3550" stroke-width="1.5"/>
+  <g transform="translate(112,110) scale(1.1) translate(-60,-59)">
+    <g stroke-linejoin="round" stroke-width="8" fill="#FFB627" stroke="#FFB627"><path d="M28 60L17 24L40 17L50 38Z"/><path d="M92 60L103 24L80 17L70 38Z"/></g>
+    <path d="M60 34C80 34 97 44 97 64C97 86 81 104 60 104C39 104 23 86 23 64C23 44 40 34 60 34Z" fill="#FFB627"/>
+    <g stroke-linejoin="round" stroke-width="8" fill="#F29D12" stroke="#F29D12"><path d="M19 27L40 20L35.5 42.5Z"/><path d="M101 27L80 20L84.5 42.5Z"/></g>
+    <g stroke-linejoin="round" stroke-width="8" fill="#D9791F" stroke="#D9791F"><path d="M17 24L40 17L35 40Z"/><path d="M103 24L80 17L85 40Z"/></g>
+    <ellipse cx="60" cy="85" rx="21" ry="16.5" fill="#FFF3DC"/>
+    <path d="M53 74Q60 70 67 74Q66.5 81 60 83Q53.5 81 53 74Z" fill="#1B1B3A"/>
+    <path d="M60 83V87M60 87Q56 91.5 52 88.5M60 87Q64 91.5 68 88.5" stroke="#1B1B3A" stroke-width="2.4" stroke-linecap="round"/>
+    <circle cx="43" cy="60" r="12.5" fill="#F6F8FF" stroke="#4D6BFF" stroke-width="4"/>
+    <circle cx="77" cy="60" r="12.5" fill="#F6F8FF" stroke="#4D6BFF" stroke-width="4"/>
+    <path d="M55.3 58Q60 54.5 64.7 58M30.6 58L24.5 55.5M89.4 58L95.5 55.5" stroke="#4D6BFF" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="45" cy="61.5" r="6" fill="#1B1B3A"/><circle cx="75" cy="61.5" r="6" fill="#1B1B3A"/>
+    <circle cx="47.2" cy="59.2" r="2.1" fill="#fff"/><circle cx="77.2" cy="59.2" r="2.1" fill="#fff"/>
+  </g>
+  <text x="216" y="102" font-family="Georgia, 'Fraunces', serif" font-size="52" font-weight="700" letter-spacing="-1.2" fill="#FBF8F2">br&#x0131;and</text>
+  <circle cx="286" cy="66" r="5" fill="#FFB627"/>
+  <text x="216" y="142" font-family="-apple-system, BlinkMacSystemFont, 'DM Sans', 'Segoe UI', sans-serif" font-size="20" font-weight="500" fill="#DDE2F2">Your private AI sidekick on Enbox.</text>
+  <text x="216" y="170" font-family="-apple-system, BlinkMacSystemFont, 'DM Sans', 'Segoe UI', sans-serif" font-size="15.5" fill="#99A1BD">Encrypted DWN memory, durable capture, MCP, and wallet-connected micro-apps.</text>
+  <rect x="786" y="54" width="128" height="36" rx="18" fill="#232B47" stroke="#394678" stroke-width="1"/>
+  <text x="850" y="77" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'DM Sans', 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#9BB1FF">briand.app</text>
+</svg>

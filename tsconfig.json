@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": [
+    "scripts",
+    "tests",
+    "playwright.config.ts",
+    "playwright.microapps.config.ts",
+    "playwright.sw.config.ts"
+  ]
+}

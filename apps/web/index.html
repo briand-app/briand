@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="canonical" href="https://briand.app/" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#fbf8f2" />
+    <script src="/theme.js"></script>
+    <meta name="description" content="Briand is your AI sidekick. It remembers what matters, stores your data in your own Enbox Node, and builds you tools from it." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Briand" />
+    <meta property="og:title" content="Briand — your AI sidekick" />
+    <meta property="og:description" content="Briand remembers what matters, stores your data in your own Enbox Node, and builds personal tools from it." />
+    <meta property="og:url" content="https://briand.app/" />
+    <meta property="og:image" content="https://briand.app/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Briand — your AI sidekick" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Briand — your AI sidekick" />
+    <meta name="twitter:description" content="Briand remembers what matters, stores your data in your own Enbox Node, and builds personal tools from it." />
+    <meta name="twitter:image" content="https://briand.app/og-card.png" />
+    <title>Briand — your AI sidekick</title>
+    <!-- Painted before the app's own styles arrive: Briand, while the browser gets ready. -->
+    <style>
+      html { background: #fbf8f2; }
+      html[data-theme="dark"] { background: #121322; }
+      html[data-theme="dark"] .boot { color: #9093ad; }
+      .boot { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; padding: 24px; text-align: center; color: #7a7d92; font: 500 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; }
+      .boot svg { width: 92px; height: 92px; animation: boot-bob 1.5s ease-in-out infinite; }
+      .boot p { margin: 0; max-width: 420px; }
+      .boot button { padding: 9px 16px; border: 0; border-radius: 12px; background: #2f4bf0; color: #fff; font: inherit; font-weight: 650; cursor: pointer; }
+      @keyframes boot-bob { 50% { transform: translateY(-8px); } }
+      @media (prefers-reduced-motion: reduce) { .boot svg { animation: none; } }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="boot" role="status">
+        <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="10 9 100 100" fill="none">
+        <g stroke-linejoin="round" stroke-width="8" fill="#FFB627" stroke="#FFB627"><path d="M28 60L17 24L40 17L50 38Z"/><path d="M92 60L103 24L80 17L70 38Z"/></g>
+        <path d="M60 34C80 34 97 44 97 64C97 86 81 104 60 104C39 104 23 86 23 64C23 44 40 34 60 34Z" fill="#FFB627"/>
+        <g stroke-linejoin="round" stroke-width="8" fill="#F29D12" stroke="#F29D12"><path d="M19 27L40 20L35.5 42.5Z"/><path d="M101 27L80 20L84.5 42.5Z"/></g>
+        <g stroke-linejoin="round" stroke-width="8" fill="#D9791F" stroke="#D9791F"><path d="M17 24L40 17L35 40Z"/><path d="M103 24L80 17L85 40Z"/></g>
+        <ellipse cx="60" cy="85" rx="21" ry="16.5" fill="#FFF3DC"/>
+        <path d="M53 74Q60 70 67 74Q66.5 81 60 83Q53.5 81 53 74Z" fill="#1B1B3A"/>
+        <path d="M60 83V87M60 87Q56 91.5 52 88.5M60 87Q64 91.5 68 88.5" stroke="#1B1B3A" stroke-width="2.4" stroke-linecap="round"/>
+        <circle cx="43" cy="60" r="12.5" fill="#F6F8FF" stroke="#2F4BF0" stroke-width="4"/>
+        <circle cx="77" cy="60" r="12.5" fill="#F6F8FF" stroke="#2F4BF0" stroke-width="4"/>
+        <path d="M55.3 58Q60 54.5 64.7 58M30.6 58L24.5 55.5M89.4 58L95.5 55.5" stroke="#2F4BF0" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="45" cy="61.5" r="6" fill="#1B1B3A"/><circle cx="75" cy="61.5" r="6" fill="#1B1B3A"/>
+        <circle cx="47.2" cy="59.2" r="2.1" fill="#fff"/><circle cx="77.2" cy="59.2" r="2.1" fill="#fff"/>
+        </svg>
+        <p>Starting Briand…</p>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

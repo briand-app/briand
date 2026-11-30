@@ -1,0 +1,165 @@
+import type {FileEnvelopeData} from '@enbox/api';
+import {AttachmentProtocol} from '@briand/shared/attachment-protocol';
+import {attachmentFilename,attachmentMimeType,isTextAttachment,MAX_ATTACHMENT_BYTES,validAttachmentId,type AttachmentRef} from '@briand/shared/attachments';
+import {browserData,BrowserDataClient,BrowserDataError} from './enbox-client';
+
+export interface AttachmentProgress {stage:'saving'|'saved';loaded?:number;total?:number}
+interface UploadReceipt {recordId?:string;sha256:string;size:number;filename:string;mimeType:string;state:'saving'|'saved'|'deleted'}
+const uploadKey=(id:string)=>'attachment-upload:'+id;
+const validUploadId=(value:string)=>/^[A-Za-z0-9_-]{16,128}$/.test(value);
+const hex=(bytes:ArrayBuffer)=>[...new Uint8Array(bytes)].map(byte=>byte.toString(16).padStart(2,'0')).join('');
+async function digest(blob:Blob){return hex(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()));}
+/** Inspect signatures before treating a claimed MIME type as inline media.
+ * This is a render/type boundary, not malware scanning or a document parser. */
+export async function inspectAttachmentMimeType(blob:Blob,filename=''):Promise<string> {
+ const bytes=new Uint8Array(await blob.slice(0,4096).arrayBuffer());
+ const starts=(values:number[])=>values.every((value,index)=>bytes[index]===value);
+ if(starts([137,80,78,71,13,10,26,10]))return'image/png';
+ if(starts([255,216,255]))return'image/jpeg';
+ const ascii=new TextDecoder('latin1').decode(bytes);
+ if(ascii.startsWith('GIF87a')||ascii.startsWith('GIF89a'))return'image/gif';
+ if(ascii.startsWith('RIFF')&&ascii.slice(8,12)==='WEBP')return'image/webp';
+ if(ascii.startsWith('%PDF-'))return'application/pdf';
+ if(ascii.slice(4,8)==='ftyp'&&bytes.length>=16){
+  const size=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(0,false);
+  const videoBrands=new Set(['isom','iso2','iso4','iso5','iso6','avc1','mp41','mp42','M4V ','M4VH','MSNV','dash']);
+  if(size>=16&&size<=bytes.length){for(let offset=8;offset<size;offset+=4){if(offset!==12&&videoBrands.has(ascii.slice(offset,offset+4)))return'video/mp4';}}
+ }
+ if(starts([0x1a,0x45,0xdf,0xa3])&&ascii.includes('webm'))return'video/webm';
+ const claimed=attachmentMimeType(blob.type);
+ if(claimed.startsWith('image/')||claimed.startsWith('video/')||claimed==='application/pdf')return'application/octet-stream';
+ if(isTextAttachment(claimed,filename)){
+  if(bytes.includes(0))return'application/octet-stream';
+  try{new TextDecoder('utf-8',{fatal:true}).decode(bytes,{stream:true});return claimed==='application/octet-stream'?'text/plain':claimed;}catch{return'application/octet-stream';}
+ }
+ return claimed;
+}
+
+/** Browser-owned immutable files. The inference server never receives this
+ * service, an Enbox facade, a DWN endpoint, or permission to retrieve a file. */
+export class BrowserAttachmentStore {
+ private operations=new Map<string,Promise<unknown>>();
+ constructor(private readonly data:BrowserDataClient=browserData){}
+ authorized(owner:string){return this.data.attachmentsAuthorized(owner);}
+ async ensureAccess(owner:string):Promise<void> {
+  await this.data.initialize();if(this.data.getSnapshot().did!==owner)throw new BrowserDataError('The connected wallet changed. Re-select the files for the current wallet.',409);
+  if(await this.authorized(owner))return;
+  const current=this.data.getSnapshot();
+  // Do not rotate a working delegate away from its unpublished local writes.
+  // An expired grant must be renewed first so those writes can synchronize.
+  if(['active','expiring-soon'].includes(current.connection??'')){
+   const pending=await this.data.flushPending(owner);if(pending.remaining)throw new BrowserDataError('Sync the changes saved on this device before enabling attachment access.',409);
+  }
+  await this.data.connect([], false, 'delete');
+  await this.data.localAccess(owner);
+  if(!await this.authorized(owner))throw new BrowserDataError('Approve this browser’s attachment read, write, and delete permissions in Enbox Wallet.',403);
+ }
+ private async access(owner:string,signal?:AbortSignal){
+  signal?.throwIfAborted();const api=await this.data.localAccess(owner);
+  if(!await this.authorized(owner))throw new BrowserDataError('Enable attachment access in this browser before using files.',403);
+  await this.data.localAccess(owner);signal?.throwIfAborted();return api;
+ }
+ private async fence(owner:string,signal?:AbortSignal){await this.data.localAccess(owner);signal?.throwIfAborted();}
+ private async locked<T>(owner:string,key:string,operation:()=>Promise<T>):Promise<T>{
+  if(typeof navigator!=='undefined'&&navigator.locks)return navigator.locks.request('enbox-attachment:'+owner+':'+key,operation);
+  const name=owner+':'+key;const previous=this.operations.get(name)??Promise.resolve();const next=previous.catch(()=>{}).then(operation);this.operations.set(name,next);
+  try{return await next;}finally{if(this.operations.get(name)===next)this.operations.delete(name);}
+ }
+ async saveDraft(owner:string,uploadId:string,file:File,options:{signal?:AbortSignal;onProgress?:(progress:AttachmentProgress)=>void}={}):Promise<AttachmentRef> {
+  if(!validUploadId(uploadId))throw new BrowserDataError('The upload needs a stable browser-generated identifier.');
+  if(!(file instanceof Blob)||file.size>MAX_ATTACHMENT_BYTES)throw new BrowserDataError('Each attachment must be at most 25 MiB.');
+  return this.locked(owner,uploadId,async()=>{
+   const api=await this.access(owner,options.signal);const filename=attachmentFilename(file.name);
+   options.onProgress?.({stage:'saving',loaded:0,total:file.size});
+   const mimeType=await inspectAttachmentMimeType(file,filename);await this.fence(owner,options.signal);
+   const sha256=await digest(file);await this.fence(owner,options.signal);
+   const previous=await this.data.readLocalState<UploadReceipt>(owner,uploadKey(uploadId));await this.fence(owner,options.signal);
+   if(previous&&(previous.sha256!==sha256||previous.size!==file.size||previous.filename!==filename||previous.mimeType!==mimeType))throw new BrowserDataError('This upload identifier already belongs to another file. Re-select the file.',409);
+   if(previous?.state==='deleted')throw new BrowserDataError('This attachment was removed. Re-select it to attach a new copy.',409);
+   const receipt:UploadReceipt={sha256,size:file.size,filename,mimeType,state:'saving',...(previous?.recordId?{recordId:previous.recordId}:{})};
+   if(!previous)await this.data.writeLocalState(owner,uploadKey(uploadId),receipt);await this.fence(owner,options.signal);
+   const typed=api.using(AttachmentProtocol);
+   let existing=previous?.recordId?await typed.records.read('attachment',previous.recordId):undefined;await this.fence(owner,options.signal);
+   if(!existing){
+    const page=await typed.records.query('attachment',{filter:{tags:{uploadId}},pagination:{limit:2}});await this.fence(owner,options.signal);
+    if(page.records.length>1)throw new BrowserDataError('This upload has conflicting local records. Its files were retained for recovery.',409);
+    existing=page.records[0];
+   }
+   if(!existing&&previous?.recordId){
+    await this.data.access(owner);existing=await typed.records.read('attachment',{from:owner,filter:{recordId:previous.recordId}});await this.fence(owner,options.signal);
+    if(!existing)throw new BrowserDataError('The previous attachment is unavailable. Re-select the file instead of retrying this upload.',404);
+   }
+   if(existing){
+    const value=await existing.value();await this.fence(owner,options.signal);
+    if(value.filename!==filename||value.mimeType!==mimeType||value.blob.size!==file.size||await digest(value.blob)!==sha256)throw new BrowserDataError('The saved upload does not match this file. Its existing data was retained.',409);
+    await this.fence(owner,options.signal);
+   }
+   const created=!existing;
+   const record=existing??await typed.records.create('attachment',{data:{filename,mimeType,blob:file},tags:{uploadId}});
+   // Once a local write exists, finish its journal/receipt even if a UI abort
+   // arrived during create. Retrying the same upload then reuses that record.
+   await this.fence(owner);
+   if(created||previous?.state!=='saved')await this.data.rememberPendingAttachment(owner,record);
+   await this.data.writeLocalState(owner,uploadKey(uploadId),{...receipt,recordId:record.id,state:'saved'});
+   await this.fence(owner,options.signal);
+   const pendingSync=await this.data.attachmentIsPending(owner,record.id);await this.fence(owner,options.signal);
+   options.onProgress?.({stage:'saved',loaded:file.size,total:file.size});
+   return{recordId:record.id,filename,mimeType,size:file.size,sha256,pendingSync};
+  });
+ }
+ async read(owner:string,recordId:string,signal?:AbortSignal):Promise<FileEnvelopeData> {
+  if(!validAttachmentId(recordId))throw new BrowserDataError('Invalid attachment reference.');
+  const api=await this.access(owner,signal);const typed=api.using(AttachmentProtocol);
+  let record=await typed.records.read('attachment',recordId);await this.fence(owner,signal);
+  if(!record){await this.data.access(owner);record=await typed.records.read('attachment',{from:owner,filter:{recordId}});await this.fence(owner,signal);}
+  if(!record)throw new BrowserDataError('This attachment is unavailable in your data store.',404);
+  const value=await record.value();await this.fence(owner,signal);
+  const mimeType=await inspectAttachmentMimeType(value.blob,value.filename);await this.fence(owner,signal);
+  return{filename:value.filename,mimeType,blob:value.blob.slice(0,value.blob.size,mimeType)};
+ }
+ /** Explicit Remove for an unsent draft, including an upload whose local
+  * create completed just before cancellation hid the returned reference. */
+ async removeDraft(owner:string,uploadId:string):Promise<void> {
+  if(!validUploadId(uploadId))throw new BrowserDataError('Invalid upload identifier.');
+  return this.locked(owner,uploadId,async()=>{
+   const api=await this.access(owner);const receipt=await this.data.readLocalState<UploadReceipt>(owner,uploadKey(uploadId));await this.fence(owner);
+   let recordId=receipt?.recordId;
+   if(!recordId){const page=await api.using(AttachmentProtocol).records.query('attachment',{filter:{tags:{uploadId}},pagination:{limit:2}});await this.fence(owner);
+    if(page.records.length>1)throw new BrowserDataError('This draft has conflicting saved copies. They were retained for recovery.',409);
+    recordId=page.records[0]?.id;
+   }
+   if(recordId)await this.remove(owner,recordId);await this.fence(owner);
+   if(receipt)await this.data.writeLocalState(owner,uploadKey(uploadId),{...receipt,state:'deleted'});
+  });
+ }
+ async remove(
+  owner:string,
+  recordId:string,
+  options?:{
+   verifiedApi?:Awaited<ReturnType<BrowserDataClient['access']>>;
+   preloadedMessages?:({id:string}&Record<string,unknown>)[];
+  },
+ ):Promise<void> {
+  if(!validAttachmentId(recordId))throw new BrowserDataError('Invalid attachment reference.');
+  return this.locked(owner,'delete:'+recordId,async()=>{
+   const api=options?.verifiedApi??await this.access(owner);
+   if(options?.verifiedApi)await this.fence(owner);
+   const messages=options?.preloadedMessages??await this.data.list('message',owner);
+   await this.fence(owner);
+   if(!options?.preloadedMessages&&!this.data.readCompleteness('message',owner))throw new BrowserDataError('The browser could not verify all attachment references. Retry deletion when connected.',503);
+   if(messages.some(message=>Array.isArray(message.attachments)&&message.attachments.some((item:unknown)=>item&&typeof item==='object'&&(item as {recordId?:unknown}).recordId===recordId)))throw new BrowserDataError('This file is still referenced by a saved message.',409);
+   if(options?.verifiedApi)await this.fence(owner);
+   else await this.data.access(owner);
+   const typed=api.using(AttachmentProtocol);
+   const local=await typed.records.read('attachment',recordId);await this.fence(owner);
+   const remote=await typed.records.read('attachment',{from:owner,filter:{recordId}});await this.fence(owner);
+   await typed.records.delete('attachment',{from:owner,recordId});await this.fence(owner);
+   if(await typed.records.read('attachment',{from:owner,filter:{recordId}}))throw new BrowserDataError('The attachment deletion is not confirmed yet. Retry before discarding its reference.',503);
+   await this.fence(owner);if(local)await typed.records.delete('attachment',{recordId});await this.fence(owner);
+   const uploadId=local?.tags?.uploadId??remote?.tags?.uploadId;
+   if(typeof uploadId==='string'&&validUploadId(uploadId)){const receipt=await this.data.readLocalState<UploadReceipt>(owner,uploadKey(uploadId));if(receipt)await this.data.writeLocalState(owner,uploadKey(uploadId),{...receipt,state:'deleted'});}
+   await this.data.forgetPendingAttachment(owner,recordId);await this.fence(owner);
+  });
+ }
+}
+export const browserAttachments=new BrowserAttachmentStore();

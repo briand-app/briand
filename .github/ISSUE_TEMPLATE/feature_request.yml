@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest an improvement or new capability for Briand
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What problem does this solve or what capability would you like to see?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details & privacy considerations
+      description: Describe how this should work while preserving wallet-owned data and user privacy.

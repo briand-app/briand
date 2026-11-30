@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a bug in Briand
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: package
+    attributes:
+      label: Affected area
+      options:
+        - apps/web (@briand/web)
+        - packages/enclave (@briand/enclave)
+        - packages/microapp-runtime (@briand/microapp-runtime)
+        - packages/shared (@briand/shared)
+        - packages/modules (@briand/modules)
+        - packages/verifier (@briand/verifier)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "Browser, OS, Node/Bun version, DWN endpoint (if relevant)"

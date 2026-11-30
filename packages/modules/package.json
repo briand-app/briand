@@ -1,0 +1,18 @@
+{
+  "name": "@briand/modules",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0",
+  "description": "Canonical Enbox module directory and chat capture index for Briand.",
+  "exports": {
+    "./index.json": "./index.json",
+    "./chat-index.json": "./chat-index.json"
+  },
+  "dependencies": {
+    "@enbox/modules": "0.2.125"
+  },
+  "scripts": {
+    "refresh": "node scripts/refresh-module-directory.mjs"
+  }
+}

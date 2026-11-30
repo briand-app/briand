@@ -1,0 +1,523 @@
+[
+  {
+    "id": "drivers_license_v1",
+    "label": "Driver’s license",
+    "description": "Private extracted license details. Stores supplied information without certifying its authenticity.",
+    "definition": {
+      "module": "https://enbox.id/protocols/catalog/drivers-license/v1",
+      "published": false,
+      "types": {
+        "record": {
+          "schema": "https://enbox.id/schemas/catalog/drivers-license/v1",
+          "dataFormats": [
+            "application/json"
+          ],
+          "encryptionRequired": true
+        }
+      },
+      "structure": {
+        "record": {
+          "$immutable": true,
+          "$size": {
+            "max": 16384
+          },
+          "$tags": {
+            "$allowUndefinedTags": false
+          }
+        }
+      }
+    },
+    "schemas": {
+      "https://enbox.id/schemas/catalog/drivers-license/v1": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "fullName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "licenseNumber": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "issuingCountry": {
+            "type": "string",
+            "pattern": "^[A-Z]{2}$"
+          },
+          "issuingRegion": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "dateOfBirth": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$"
+          },
+          "issueDate": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$"
+          },
+          "expiryDate": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$"
+          },
+          "licenseClass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "address": {
+            "type": "object",
+            "properties": {
+              "street": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "city": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "region": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "postalCode": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "country": {
+                "type": "string",
+                "pattern": "^[A-Z]{2}$"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "fullName",
+          "licenseNumber"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "source": "catalog",
+    "storage": "broker-catalog-v1"
+  },
+  {
+    "id": "contact_v1",
+    "label": "Contact",
+    "description": "Private extracted contact information.",
+    "definition": {
+      "module": "https://enbox.id/protocols/catalog/contact/v1",
+      "published": false,
+      "types": {
+        "record": {
+          "schema": "https://enbox.id/schemas/catalog/contact/v1",
+          "dataFormats": [
+            "application/json"
+          ],
+          "encryptionRequired": true
+        }
+      },
+      "structure": {
+        "record": {
+          "$immutable": true,
+          "$size": {
+            "max": 16384
+          },
+          "$tags": {
+            "$allowUndefinedTags": false
+          }
+        }
+      }
+    },
+    "schemas": {
+      "https://enbox.id/schemas/catalog/contact/v1": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "organization": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "jobTitle": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "emails": {
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 254,
+              "format": "email",
+              "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+            }
+          },
+          "phones": {
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          "addresses": {
+            "maxItems": 4,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "street": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                "city": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "region": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "postalCode": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32
+                },
+                "country": {
+                  "type": "string",
+                  "pattern": "^[A-Z]{2}$"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "website": {
+            "type": "string",
+            "maxLength": 1024,
+            "format": "uri"
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 2048
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "source": "catalog",
+    "storage": "broker-catalog-v1"
+  },
+  {
+    "id": "purchase_receipt_v1",
+    "label": "Purchase receipt",
+    "description": "Private extracted merchant, payment and line-item information.",
+    "definition": {
+      "module": "https://enbox.id/protocols/catalog/purchase-receipt/v1",
+      "published": false,
+      "types": {
+        "record": {
+          "schema": "https://enbox.id/schemas/catalog/purchase-receipt/v1",
+          "dataFormats": [
+            "application/json"
+          ],
+          "encryptionRequired": true
+        }
+      },
+      "structure": {
+        "record": {
+          "$immutable": true,
+          "$size": {
+            "max": 16384
+          },
+          "$tags": {
+            "$allowUndefinedTags": false
+          }
+        }
+      }
+    },
+    "schemas": {
+      "https://enbox.id/schemas/catalog/purchase-receipt/v1": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "merchant": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "transactionDate": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$"
+          },
+          "receiptNumber": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "total": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000000000
+          },
+          "subtotal": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000000000
+          },
+          "tax": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000000000
+          },
+          "paymentMethod": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "items": {
+            "maxItems": 64,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "description": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "quantity": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 1000000
+                },
+                "unitPrice": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "amount": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                }
+              },
+              "required": [
+                "description"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "merchant"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "source": "catalog",
+    "storage": "broker-catalog-v1"
+  },
+  {
+    "id": "vehicle_registration_v1",
+    "label": "Vehicle registration",
+    "description": "Private extracted vehicle registration information.",
+    "definition": {
+      "module": "https://enbox.id/protocols/catalog/vehicle-registration/v1",
+      "published": false,
+      "types": {
+        "record": {
+          "schema": "https://enbox.id/schemas/catalog/vehicle-registration/v1",
+          "dataFormats": [
+            "application/json"
+          ],
+          "encryptionRequired": true
+        }
+      },
+      "structure": {
+        "record": {
+          "$immutable": true,
+          "$size": {
+            "max": 16384
+          },
+          "$tags": {
+            "$allowUndefinedTags": false
+          }
+        }
+      }
+    },
+    "schemas": {
+      "https://enbox.id/schemas/catalog/vehicle-registration/v1": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "registrationNumber": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "vin": {
+            "type": "string",
+            "pattern": "^[A-HJ-NPR-Z0-9]{17}$"
+          },
+          "ownerName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "make": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "year": {
+            "type": "integer",
+            "minimum": 1886,
+            "maximum": 2200
+          },
+          "issuingCountry": {
+            "type": "string",
+            "pattern": "^[A-Z]{2}$"
+          },
+          "issuingRegion": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "issueDate": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$"
+          },
+          "expiryDate": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$"
+          }
+        },
+        "required": [
+          "registrationNumber"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "source": "catalog",
+    "storage": "broker-catalog-v1"
+  },
+  {
+    "id": "appointment_v1",
+    "label": "Appointment",
+    "description": "Private appointment details; storing a record does not schedule notifications.",
+    "definition": {
+      "module": "https://enbox.id/protocols/catalog/appointment/v1",
+      "published": false,
+      "types": {
+        "record": {
+          "schema": "https://enbox.id/schemas/catalog/appointment/v1",
+          "dataFormats": [
+            "application/json"
+          ],
+          "encryptionRequired": true
+        }
+      },
+      "structure": {
+        "record": {
+          "$immutable": true,
+          "$size": {
+            "max": 16384
+          },
+          "$tags": {
+            "$allowUndefinedTags": false
+          }
+        }
+      }
+    },
+    "schemas": {
+      "https://enbox.id/schemas/catalog/appointment/v1": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "startAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+          },
+          "endAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+          },
+          "timeZone": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "location": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "participants": {
+            "maxItems": 32,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 2048
+          }
+        },
+        "required": [
+          "title",
+          "startAt"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "source": "catalog",
+    "storage": "broker-catalog-v1"
+  }
+]

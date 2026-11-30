@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { AddressInfo } from 'node:net';
+import { sniffImageMimeType } from '@briand/shared/attachments';
+import { executeCodeLocally, rasterizeSvgToPng, RemoteCodeSandboxRunner, sanitizeSvgForRaster } from './code-sandbox.js';
+import { startBuilderServer } from './builder-machine-main.js';
+
+test('executeCodeLocally computes exact portfolio math, stats helpers, and stdout cleanly', async () => {
+  const prevSecret = process.env.SUPER_SECRET_TEST_KEY;
+  process.env.SUPER_SECRET_TEST_KEY = 'must-never-leak-into-sandbox';
+  try {
+    const out = await executeCodeLocally(
+      {
+        data: {
+          collections: {
+            positions: [
+              { id: 'p1', data: { symbol: 'AAPL', shares: 12, price: 225.5 } },
+              { id: 'p2', data: { symbol: 'NVDA', shares: 30, price: 140.25 } },
+              { id: 'p3', data: { symbol: 'MSFT', shares: 8, price: 420.1 } },
+            ],
+          },
+          params: { cash: 1500 },
+        },
+        code: `
+          const rows = input.collections.positions.map(r => ({
+            symbol: r.data.symbol,
+            value: stats.round(r.data.shares * r.data.price, 2),
+          }));
+          const values = rows.map(r => r.value);
+          const equityTotal = stats.sum(values);
+          console.log('Positions:', rows.length, 'Equity:', equityTotal);
+          return {
+            rows,
+            equityTotal: stats.round(equityTotal, 2),
+            totalWithCash: stats.round(equityTotal + input.params.cash, 2),
+            medianPosition: stats.round(stats.median(values), 2),
+            envLeakCheck: typeof process === 'undefined' ? 'no-process' : Object.keys(process.env || {}).length,
+          };
+        `,
+      },
+      { useBwrap: 'auto' },
+    );
+
+    assert.equal(out.ok, true, out.error);
+    assert.match(out.stdout, /Positions: 3 Equity:/);
+    assert.deepEqual(out.result, {
+      rows: [
+        { symbol: 'AAPL', value: 2706 },
+        { symbol: 'NVDA', value: 4207.5 },
+        { symbol: 'MSFT', value: 3360.8 },
+      ],
+      equityTotal: 10274.3,
+      totalWithCash: 11774.3,
+      medianPosition: 3360.8,
+      envLeakCheck: 'no-process',
+    });
+  } finally {
+    if (prevSecret === undefined) delete process.env.SUPER_SECRET_TEST_KEY;
+    else process.env.SUPER_SECRET_TEST_KEY = prevSecret;
+  }
+});
+
+test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newlines and exports CSV + PNG charts', async () => {
+  const csvContent = [
+    'Date,"Merchant, Note",Category,Amount',
+    '2026-11-01,"Whole Foods\nAustin, TX",Groceries,142.55',
+    '2026-11-02,"Acme ""Cloud""",Software,49.00',
+    '2026-11-03,"Trader Joe\'s",Groceries,87.45',
+  ].join('\n');
+
+  const out = await executeCodeLocally(
+    {
+      files: [{ name: 'expenses.csv', content: csvContent }],
+      code: `
+        const rows = readCsv('expenses.csv');
+        const byCategory = new Map();
+        for (const r of rows) {
+          const cat = r.Category;
+          byCategory.set(cat, (byCategory.get(cat) || 0) + Number(r.Amount));
+        }
+        const labels = [...byCategory.keys()];
+        const values = labels.map(k => stats.round(byCategory.get(k), 2));
+        writeChart('spending-pie.svg', charts.pie({ title: 'Spending by Category', labels, values, valuePrefix: '$' }));
+        writeChart('spending-bars.svg', charts.bar({ title: 'Spending Bars', labels, values, horizontal: true, valuePrefix: '$' }));
+        writeChart('spending-line.svg', charts.line({ title: 'Daily Trend', labels: rows.map(r => r.Date), values: rows.map(r => Number(r.Amount)), valuePrefix: '$' }));
+        const summaryRows = labels.map((category, idx) => ({ category, total: values[idx] }));
+        writeFile('summary.csv', csv.stringify(summaryRows));
+        return { rowCount: rows.length, groceries: byCategory.get('Groceries'), note: rows[0]['Merchant, Note'] };
+      `,
+    },
+    { useBwrap: 'auto' },
+  );
+
+  assert.equal(out.ok, true, out.error);
+  assert.deepEqual(out.result, {
+    rowCount: 3,
+    groceries: 230,
+    note: 'Whole Foods\nAustin, TX',
+  });
+  assert.equal(out.files.length, 4);
+
+  const pie = out.files.find(f => f.filename === 'spending-pie.png');
+  const bars = out.files.find(f => f.filename === 'spending-bars.png');
+  const line = out.files.find(f => f.filename === 'spending-line.png');
+  const csvOut = out.files.find(f => f.filename === 'summary.csv');
+  assert.ok(pie && bars && line && csvOut);
+  assert.equal(pie.mimeType, 'image/png');
+  assert.equal(sniffImageMimeType(Buffer.from(pie.data, 'base64')), 'image/png');
+  assert.equal(sniffImageMimeType(Buffer.from(bars.data, 'base64')), 'image/png');
+  assert.equal(sniffImageMimeType(Buffer.from(line.data, 'base64')), 'image/png');
+  assert.equal(csvOut.mimeType, 'text/csv');
+  const csvDecoded = Buffer.from(csvOut.data, 'base64').toString('utf8');
+  assert.match(csvDecoded, /category,total\nGroceries,230\nSoftware,49/);
+});
+
+test('sanitizeSvgForRaster rejects unsafe SVG constructs and rasterizeSvgToPng produces valid PNG', async () => {
+  for (const evil of [
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    '<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>hi</div></foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="fetch(1)"></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a xlink:href="https://evil.example"><rect width="10" height="10"/></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///etc/passwd"/></svg>',
+  ]) {
+    assert.throws(() => sanitizeSvgForRaster(evil));
+  }
+
+  const valid = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><rect width="320" height="160" fill="#fbf8f2"/><rect x="20" y="40" width="60" height="80" fill="#2c4f7c"/></svg>';
+  const png = await rasterizeSvgToPng(valid);
+  assert.equal(sniffImageMimeType(png.bytes), 'image/png');
+  assert.ok(png.width >= 320 && png.height >= 160);
+});
+
+test('executeCodeLocally terminates infinite loops via timeout', async () => {
+  const out = await executeCodeLocally(
+    {
+      code: 'while (true) {}',
+      timeoutMs: 600,
+    },
+    { useBwrap: 'auto' },
+  );
+  assert.equal(out.ok, false);
+  assert.match(out.error ?? '', /timed out/i);
+});
+
+test('RemoteCodeSandboxRunner round-trips POST /run-code against builder server', async () => {
+  const server = await startBuilderServer({ HOST: '127.0.0.1', PORT: '0' });
+  const addr = server.address() as AddressInfo;
+  const runner = new RemoteCodeSandboxRunner({ remoteUrl: `http://127.0.0.1:${addr.port}/run-code` });
+  try {
+    const out = await runner.run({
+      data: { params: { x: 21 } },
+      code: `
+        writeFile('double.json', { result: input.params.x * 2 });
+        return input.params.x * 2;
+      `,
+    });
+    assert.equal(out.ok, true);
+    assert.equal(out.result, 42);
+    assert.equal(out.files.length, 1);
+    assert.equal(out.files[0].filename, 'double.json');
+    assert.equal(out.files[0].mimeType, 'application/json');
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+  }
+});

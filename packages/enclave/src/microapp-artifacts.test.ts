@@ -1,0 +1,371 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { findModule, moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
+import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
+import { canonicalJson, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { reachableAppPaths } from '@briand/shared/personal-apps';
+import { validateImportedSchema } from './schema-validation.js';
+import type { AppBuildPackage } from '@briand/shared/app-artifacts';
+import { WorkerSandboxManager } from './worker-sandbox.js';
+import { sourceArchiveZip } from './zip-archive.js';
+import { MicroAppArtifactStore } from './microapp-artifacts.js';
+
+export function sampleAppPackage(): AppBuildPackage {
+  const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
+  return {
+    manifest: { schemaVersion: 1, appId: 'app-watchlist-test', name: 'Watchlist', description: 'A personal watchlist dashboard.', runtimeVersion: 1, bindings: [{ module: STOCKS_PROTOCOL_URI, fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'), paths: ['holding'], permissions: ['read'] }], dataSources: [] },
+    modules: [{ ...bundle, paths: protocolPaths(bundle) }],
+    source: {
+      tsx: `import React, {useState} from 'react'; import {useRecords} from './bridge';
+export default function App(){ const {records,loading,error,refresh}=useRecords('${STOCKS_PROTOCOL_URI}','holding'); const [filter,setFilter]=useState(''); return <main><h1>My watchlist</h1><label>Filter<input aria-label="Filter" value={filter} onChange={e=>setFilter(e.target.value)}/></label><button onClick={()=>void refresh()}>Refresh records</button>{loading?<p>Loading…</p>:null}{error?<p role="alert">{error}</p>:null}<ul>{records.filter(r=>String(r.data.symbol).includes(filter)).map(r=><li key={r.id}>{String(r.data.symbol)}</li>)}</ul></main>}`,
+      css: 'body{margin:0;font-family:system-ui;color:#243b2b;background:#f7f8f5}main{max-width:900px;margin:auto;padding:32px}li{padding:12px;background:white;margin:8px 0}input,button{padding:10px;margin:8px}',
+    },
+  };
+}
+
+test('all buildable catalog modules fit a real portable app and its encrypted version record', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-app-whole-directory-'));
+  const store = new MicroAppArtifactStore({ rootDir: join(dir, 'artifacts'), sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }) });
+  try {
+    const bundles = moduleDirectory().map(item => item.bundle);
+    const input = sampleAppPackage();
+    input.modules = bundles.map(bundle => ({ ...bundle, paths: protocolPaths(bundle) }));
+    input.manifest.bindings = bundles.flatMap(bundle => {
+      const paths = reachableAppPaths(bundle, bundles);
+      return paths.length ? [{ module: bundle.definition.module, fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
+        paths, permissions: ['read', 'write'] as Array<'read' | 'write'> }] : [];
+    });
+    assert.ok(input.manifest.bindings.length > 40);
+    input.source.tsx = "import React from 'react'; export default function App(){return <main>Workspace</main>;}";
+    const artifact = await store.build(input);
+    const manifest = JSON.parse(Buffer.from(artifact.files.find(file => file.path === 'manifest.json')!.data, 'base64').toString());
+    assert.deepEqual(manifest.bindings, input.manifest.bindings);
+    assert.equal(sourceArchiveZip(artifact.sourceArchive).readUInt32LE(0), 0x04034b50);
+    assert.ok(Buffer.byteLength(JSON.stringify({ ...input.manifest, sourceArchive: artifact.sourceArchive, source: input.source })) < 430_000);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('Goals and Bookmarks preview usable authored records with valid combinations and distinct states', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-app-sample-data-'));
+  const store = new MicroAppArtifactStore({ rootDir: join(dir, 'artifacts'), sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }) });
+  const goals = findModule('goals')!.bundle, bookmarks = findModule('bookmarks')!.bundle;
+  const privateUri = 'https://private.example/modules/library';
+  const privateSchemaUri = privateUri + '/schemas/item';
+  const privateBundle: ProtocolBundle = {
+    id: 'user-library', label: 'Library', description: '', source: 'imported',
+    definition: { module: privateUri, published: false, types: { item: { schema: privateSchemaUri, dataFormats: ['application/json'], encryptionRequired: true } }, structure: { item: {} } },
+    schemas: { [privateSchemaUri]: { type: 'object', properties: { title: {type:'string'} }, examples: [{title:'PRIVATE-EXAMPLE-CANARY'}] } },
+  };
+  try {
+    const input = sampleAppPackage();
+    const selected = [[goals, 'goal'], [bookmarks, 'bookmark'], [privateBundle, 'item']] as const;
+    input.modules = selected.map(([bundle]) => ({ ...bundle, paths: protocolPaths(bundle) }));
+    input.manifest.bindings = selected.map(([bundle, path]) => ({
+      module: bundle.definition.module,
+      fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
+      paths: [path],
+      permissions: ['read'],
+    }));
+    input.source.tsx = `import React from 'react';import {useRecords} from './bridge';export default function App(){const goals=useRecords('${goals.definition.module}','goal');const bookmarks=useRecords('${bookmarks.definition.module}','bookmark');return <main>{goals.records.map(r=><p key={r.id}>{r.data.name}</p>)}{bookmarks.records.map(r=><p key={r.id}>{r.data.title}</p>)}</main>}`;
+    const artifact = await store.build(input);
+    const data = Buffer.from(artifact.files.find(f => f.path === 'fixtures.json')!.data,'base64').toString('utf8');
+    assert.ok(!data.includes('PRIVATE-EXAMPLE-CANARY'));
+    const fixtures = JSON.parse(data);
+    const goalRows = fixtures[goals.definition.module + '#goal'].map((row: any) => row.data);
+    const bookmarkRows = fixtures[bookmarks.definition.module + '#bookmark'].map((row: any) => row.data);
+    assert.deepEqual(goalRows.map((row:any) => row.state), ['planned', 'active', 'paused']);
+    assert.equal(new Set(goalRows.map((row:any) => row.name)).size, 3);
+    assert.deepEqual(goalRows[0].target, {value:'10',unit:'km'});
+    assert.equal(new Set(bookmarkRows.map((row:any) => row.title)).size, 3);
+    assert.ok(bookmarkRows.every((row:any) => new URL(row.url).hostname === 'example.com' && !row.record));
+    for (const [bundle, path, rows] of [[goals,'goal',goalRows],[bookmarks,'bookmark',bookmarkRows]] as const) {
+      for (const row of rows) assert.equal((await validateImportedSchema(bundle.schemas[bundle.definition.types[path].schema!],bundle.schemas,row)).valid, true);
+    }
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test('micro-app builds are real static bundles with portable source and immutable receipts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-app-build-'));
+  const store = new MicroAppArtifactStore({ rootDir: join(dir, 'artifacts'), sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }) });
+  try {
+    const input = sampleAppPackage();
+    const artifact = await store.build(input);
+    assert.ok(artifact.files.some(file => file.path === 'host.js' && file.size > 1000));
+    assert.ok(artifact.files.some(file => file.path === 'app.js' && file.size > 1000));
+    assert.ok(artifact.files.some(file => file.path === 'sw.js' && file.size > 1000));
+    assert.equal((await store.build(input)).digest, artifact.digest);
+    assert.equal((await store.read(input.manifest.appId, artifact.versionId)).versionId, artifact.versionId);
+    const source = JSON.parse(gunzipSync(Buffer.from(artifact.sourceArchive, 'base64')).toString('utf8'));
+    assert.equal(source['src/App.tsx'], input.source.tsx);
+    assert.ok(source['package-lock.json']);
+    for (const path of ['build-host.mjs', 'src/bootstrap.ts', 'src/sw.ts']) assert.ok(source[path], path);
+    assert.match(source['README.md'], /prepareBrowser/);
+    assert.equal(Object.keys(source).some(path => path.includes('node_modules') || path.includes('.env')), false);
+    const manifest = JSON.parse(Buffer.from(artifact.files.find(file => file.path === 'manifest.json')!.data, 'base64').toString('utf8'));
+    assert.equal(manifest.ownerDid, undefined);
+    await assert.rejects(store.read('../escape', artifact.versionId), /not found/);
+    // Safe HTTPS/data URLs survive cleanly; unsafe CSS execution primitives are rejected.
+    const styled = await store.build({ ...input, source: { ...input.source, css: 'html{scroll-behavior:smooth}\n.card{background:#fff url("https://example.com/bg.png") no-repeat}\n.pin{background-image:url("data:image/svg+xml,<svg></svg>")}' } });
+    const builtCss = Buffer.from(styled.files.find(file => file.path === 'styles.css')!.data, 'base64').toString('utf8');
+    assert.match(builtCss, /scroll-behavior:smooth/);
+    assert.match(builtCss, /https:\/\/example\.com\/bg\.png/);
+    assert.match(builtCss, /data:image\/svg\+xml/);
+    assert.doesNotMatch(builtCss, /\.leaflet-container/);
+    await assert.rejects(store.build({ ...input, source: { ...input.source, css: '.a{width:expression(alert(1))}' } }), /cannot use expression\(/);
+    await assert.rejects(store.build({ ...input, source: { ...input.source, css: '.a{behavior:url(x.htc)}' } }), /cannot use behavior:/);
+    await assert.rejects(store.build({ ...input, source: { ...input.source, css: '.a{background:url("javascript:alert(1)")}' } }), /cannot use url\(/);
+    await assert.rejects(store.build({ ...input, source: { ...input.source, tsx: `import {AuthManager} from '@enbox/browser';export default function App(){return null;}` } }), /only import react, \.\/bridge, leaflet, and lucide-react/);
+
+    // The check is for what would stop the app running, and it says where. A hand-narrowed record
+    // type that strict typing would reject still builds, because the code is correct when it runs.
+    const app = (body: string) => ({
+      ...input,
+      manifest: { ...input.manifest, bindings: input.manifest.bindings.map(binding => ({ ...binding, permissions: ['read', 'write'] as Array<'read' | 'write'> })) },
+      source: { ...input.source, tsx: `import { useState } from 'react';\nimport { useRecords, updateRecord } from './bridge';\n${body}` },
+    });
+    await store.build(app(`type Row = { id: string; data: { symbol?: string } };
+      export default function App(){ const rows = useRecords('${STOCKS_PROTOCOL_URI}', 'holding').records as Row[]; const [busy] = useState<string>(0 as any);
+        return <ul>{rows.map(row => <li key={row.id}><button onClick={() => void updateRecord('${STOCKS_PROTOCOL_URI}', 'holding', row, { ...row.data })}>{row.data.symbol}{busy}</button></li>)}</ul>; }`));
+    // Standard web APIs (fetch, localStorage, iframe) and Leaflet/lucide-react build cleanly, and
+    // importing leaflet auto-bundles sanitized Leaflet CSS into styles.css without relative image URLs.
+    const mapArtifact = await store.build({
+      ...input,
+      source: {
+        ...input.source,
+        tsx: `import React, { useEffect, useRef } from 'react';
+          import L from 'leaflet';
+          import 'leaflet/dist/leaflet.css';
+          import { MapPin } from 'lucide-react';
+          import { useRecords } from './bridge';
+          export default function App() {
+            const { records } = useRecords('${STOCKS_PROTOCOL_URI}', 'holding');
+            const mapRef = useRef<HTMLDivElement>(null);
+            useEffect(() => {
+              if (!mapRef.current) return;
+              const map = L.map(mapRef.current).setView([28.5, -81.3], 11);
+              return () => { map.remove(); };
+            }, []);
+            const loadCache = () => {
+              void fetch('https://photon.komoot.io/api/?q=Orlando');
+              return localStorage.getItem('cache');
+            };
+            return <main><div ref={mapRef} /><MapPin size={16} /><iframe title="embed" src="https://example.com" /><button onClick={loadCache}>{records.length}</button></main>;
+          }`,
+      },
+    });
+    const mapCss = Buffer.from(mapArtifact.files.find(file => file.path === 'styles.css')!.data, 'base64').toString('utf8');
+    assert.match(mapCss, /\.leaflet-container/);
+    assert.doesNotMatch(mapCss, /url\(\s*["']?images\//i);
+
+    await assert.rejects(store.build(app(`export default function App(){ const [n] = useState(0); return <p onClick={() => void eval(missing)}>{n}</p>; }`)), (error: Error) => {
+      assert.match(error.message, /App\.tsx line 3: Cannot find name 'missing'/);
+      assert.match(error.message, /eval is not allowed in generated app code/);
+      assert.match(error.message, /> export default function App/);
+      assert.doesNotMatch(error.message, /build\.mjs|at checkTypes|node:internal/);
+      return true;
+    });
+    await assert.rejects(store.build(app(`export default function App(){ return <figure><object data="x" /><div dangerouslySetInnerHTML={{ __html: '' }} /><script>{'alert(1)'}</script></figure>; }`)), (error: Error) => {
+      assert.match(error.message, /<object> is not allowed/);
+      assert.match(error.message, /dangerouslySetInnerHTML is not (?:allowed|available)/);
+      assert.match(error.message, /<script> is not allowed/);
+      assert.doesNotMatch(error.message, /<figure> is not available/);
+      return true;
+    });
+    await assert.rejects(store.build(app(`export function App(){ return null; }`)), /App\.tsx must be a module whose default export is the React component/);
+
+    for (const contextArgument of ['', ', missing']) {
+      const source = `import {useRecords as rows} from './bridge'; const missing = undefined;
+        export default function App(){ const notes=rows('${STOCKS_PROTOCOL_URI}', 'holding/note'${contextArgument});return null; }`;
+      await assert.rejects(store.build({ ...input, source: { ...input.source, tsx:source } }), /Nested useRecords needs a parent contextId/);
+    }
+    await assert.rejects(store.build({ ...input, requireWalletUi: true }), /useWallet\(\)/);
+    await assert.rejects(store.build({
+      ...input,
+      requireWalletUi: true,
+      source: {
+        ...input.source,
+        tsx: input.source.tsx
+          .replace("import {useRecords} from './bridge';", "import {useRecords, useWallet} from './bridge';")
+          .replace('export default function App(){', 'export default function App(){ const wallet=useWallet(); void wallet;'),
+      },
+    }), /wallet\.connect\(\)/);
+    await store.build({
+      ...input,
+      requireWalletUi: true,
+      source: {
+        ...input.source,
+        tsx: input.source.tsx
+          .replace("import {useRecords} from './bridge';", "import {useRecords, useWallet} from './bridge';")
+          .replace('export default function App(){', 'export default function App(){ const wallet=useWallet(); if (!wallet.connected && !wallet.demo) return <button onClick={() => wallet.connect()}>Connect</button>;'),
+      },
+    });
+
+    // Past versions remain readable for preview, export and rollback. The
+    // original ten file paths/digests are retained without adding a fake sw.js.
+    const legacyVersion = 'v-' + 'b'.repeat(40);
+    const files = artifact.files.flatMap(file => file.path === 'sw.js' ? [] : file.path === 'app.js' ? [{ ...file, path: 'frame.js' }, { ...file, path: 'worker.js' }] : [file]);
+    const digest = createHash('sha256').update(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))).digest('hex');
+    const legacyDir = join(dir, 'artifacts', artifact.appId, legacyVersion);
+    await mkdir(legacyDir);
+    await writeFile(join(legacyDir, 'artifact.json'), JSON.stringify({ ...artifact, files, digest, versionId: legacyVersion }));
+    assert.equal((await store.read(artifact.appId, legacyVersion)).digest, digest);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('build.mjs catches invalid bindings, read-only writes, unknown data sources, strict fields, missing wallet.connect, and unsupported DOM event props', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-app-static-checks-'));
+  const store = new MicroAppArtifactStore({ rootDir: join(dir, 'artifacts'), sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }) });
+  try {
+    const base = sampleAppPackage();
+    const writableBase = {
+      ...base,
+      manifest: {
+        ...base.manifest,
+        bindings: base.manifest.bindings.map(binding => ({ ...binding, permissions: ['read', 'write'] as Array<'read' | 'write'> })),
+        dataSources: [{ id: 'quotes', label: 'Quotes', url: 'https://quotes.example.com/v1', format: 'json' as const }],
+      },
+    };
+
+    // Valid usage of currentTarget.value, preventDefault, and declared source passes cleanly.
+    await store.build({
+      ...writableBase,
+      requireWalletUi: true,
+      source: {
+        ...writableBase.source,
+        tsx: `import React, { useState } from 'react';
+          import { useWallet, useRecords, createRecord, useDataSource } from './bridge';
+          export default function App() {
+            const wallet = useWallet();
+            const { records } = useRecords('${STOCKS_PROTOCOL_URI}', 'holding');
+            const feed = useDataSource('quotes');
+            const [sym, setSym] = useState('');
+            if (!wallet.connected && !wallet.demo) return <main><button onClick={() => wallet.connect()}>Connect</button></main>;
+            const submit = async (e: React.FormEvent<HTMLFormElement>) => {
+              e.preventDefault();
+              await createRecord('${STOCKS_PROTOCOL_URI}', 'holding', { symbol: sym, status: 'watching' });
+            };
+            return <main><form onSubmit={submit}><input value={sym} onChange={e => setSym(e.currentTarget.value)} /><button>Add</button></form>{records.length}{feed.loading ? 'loading' : ''}</main>;
+          }`,
+      },
+    });
+
+    // Rejects unknown binding path & read-only write & unknown sourceId.
+    await assert.rejects(store.build({
+      ...base,
+      source: {
+        ...base.source,
+        tsx: `import React from 'react';
+          import { useRecords, createRecord, useDataSource } from './bridge';
+          export default function App() {
+            const badRead = useRecords('${STOCKS_PROTOCOL_URI}', 'nonexistent');
+            const badFeed = useDataSource('missing-feed');
+            const onAdd = () => void createRecord('${STOCKS_PROTOCOL_URI}', 'holding', { symbol: 'AAPL', status: 'watching' });
+            return <main><button onClick={onAdd}>{badRead.records.length}{String(badFeed.loading)}</button></main>;
+          }`,
+      },
+    }), (error: Error) => {
+      assert.match(error.message, /Unknown collection binding/);
+      assert.match(error.message, /is read-only/);
+      assert.match(error.message, /Unknown data source 'missing-feed'/);
+      return true;
+    });
+
+    // Rejects hallucinated literal field name on additionalProperties:false schema.
+    await assert.rejects(store.build({
+      ...writableBase,
+      source: {
+        ...writableBase.source,
+        tsx: `import React from 'react';
+          import { createRecord } from './bridge';
+          export default function App() {
+            return <button onClick={() => void createRecord('${STOCKS_PROTOCOL_URI}', 'holding', { tickerSymbol: 'AAPL', status: 'watching' })}>Add</button>;
+          }`,
+      },
+    }), /Field 'tickerSymbol' is not declared in the schema/);
+
+    // Allows standard React DOM controls, refs, propagation guards, and full event targets.
+    await store.build({
+      ...base,
+      source: {
+        ...base.source,
+        tsx: `import React, { useRef } from 'react';
+          export default function App() {
+            const ref = useRef<HTMLInputElement>(null);
+            return <dialog open onClick={e => { if (e.target === e.currentTarget) void window.innerWidth; }}>
+              <form onDragStart={() => {}}><input ref={ref} autoFocus onChange={e => { e.stopPropagation(); void e.nativeEvent; void e.target.closest('form'); }} /></form>
+            </dialog>;
+          }`,
+      },
+    });
+    // Still rejects eval, Function, importScripts, and unapproved packages.
+    await assert.rejects(store.build({
+      ...base,
+      source: {
+        ...base.source,
+        tsx: `import React from 'react';
+          export default function App() {
+            return <button onClick={() => { void Function('return 1')(); void importScripts('/'); }}>Go</button>;
+          }`,
+      },
+    }), (error: Error) => {
+      assert.match(error.message, /Function is not allowed/);
+      assert.match(error.message, /importScripts is not allowed/);
+      return true;
+    });
+    await assert.rejects(store.build({
+      ...base,
+      source: {
+        ...base.source,
+        tsx: `import axios from 'axios';
+          export default function App() {
+            return <button>{String(Boolean(axios))}</button>;
+          }`,
+      },
+    }), (error: Error) => {
+      assert.match(error.message, /only import react, \.\/bridge, leaflet, and lucide-react/);
+      return true;
+    });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('MicroAppArtifactStore remoteBuilderUrl retries once on transient 503 and returns validated artifact', async t => {
+  const localDir = await mkdtemp(join(tmpdir(), 'briand-remote-seed-'));
+  const remoteCacheDir = await mkdtemp(join(tmpdir(), 'briand-remote-client-'));
+  try {
+    const pkg = sampleAppPackage();
+    const seedStore = new MicroAppArtifactStore({
+      rootDir: localDir,
+      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(localDir, 'sandbox'), useBwrap: false }),
+    });
+    const built = await seedStore.build(pkg);
+
+    const realSetTimeout = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', ((cb: (...args: any[]) => void, ms?: number, ...args: any[]) =>
+      realSetTimeout(cb, ms === 1500 ? 0 : ms, ...args)) as typeof setTimeout);
+    let attempts = 0;
+    const remoteStore = new MicroAppArtifactStore({
+      rootDir: remoteCacheDir,
+      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(remoteCacheDir, 'sandbox'), useBwrap: false }),
+      remoteBuilderUrl: 'http://builder.briand.internal/build',
+      remoteBuilderFetch: async () => {
+        attempts++;
+        if (attempts === 1) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return Response.json({ ok: true, artifact: built });
+      },
+    });
+    const artifact = await remoteStore.build(pkg);
+    assert.equal(attempts, 2);
+    assert.equal(artifact.versionId, built.versionId);
+    assert.equal(artifact.digest, built.digest);
+  } finally {
+    await rm(localDir, { recursive: true, force: true });
+    await rm(remoteCacheDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,2162 @@
+import { randomBytes } from 'node:crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import type { ConnectAuthenticationResolver } from '@enbox/connect';
+import type { DidDhtNetworkConfig } from '@enbox/dids';
+import type { EnboxRpc } from '@enbox/dwn-clients';
+import {
+  DEFAULT_CONNECTOR_MEMORY_SCOPES,
+  type ConnectorMemoryScope,
+  type ConnectorRegistrationEntry,
+} from '@briand/shared/capability-contract';
+import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { isReservedModule } from '@briand/shared/reserved-modules';
+import { InferenceAuthenticationError, type InferenceAuth } from '../inference-auth.js';
+import { EntitlementError } from '../entitlement-ledger.js';
+import { TurnError } from '../inference-turns.js';
+import type { SafetyChecker } from '../safety-classifier.js';
+import {
+  ALLOWED_NATIVE_REDIRECT_SCHEMES,
+  matchesRegisteredRedirectUri,
+  normalizeAndValidateOAuthScopes,
+  OAuthEnrollmentError,
+  type RegisteredOAuthClient,
+} from '../wallet-oauth/connect-controller.js';
+import { OAuthIssuer } from '../wallet-oauth/oidc-issuer.js';
+import { createWalletConnectRoutes } from '../wallet-oauth/wallet-connect-routes.js';
+import { WalletConnectError } from '../wallet-oauth/wallet-transactions.js';
+import {
+  DelegatedConnectorMcpStore,
+  DelegatedDwnSessionPool,
+  PersistentMcpStagingStore,
+  type EnclaveDelegatedReadExecutor,
+} from './delegated-dwn-store.js';
+import {
+  ENBOX_MCP_SERVER_INSTRUCTIONS,
+  MEMORY_MCP_TOOLS,
+  MemoryMcpError,
+  MemoryMcpServer,
+  SAVE_CARD_URI,
+} from './mcp-server.js';
+import { resultText } from './presentation.js';
+import { MCP_APP_MIME_TYPE, SAVE_CARD_HTML } from './save-card.js';
+import { BRIAND_MARK_SVG } from './brand.js';
+import { isRecord } from '@briand/shared/record-schema';
+
+/** Handshake versions we answer on initialize; 2026-07-28 clients instead send their version on every request. */
+const HANDSHAKE_MCP_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
+const STATELESS_MCP_VERSION = '2026-07-28';
+const MCP_APPS_EXTENSION = 'io.modelcontextprotocol/ui';
+const MCP_SERVER_INFO = { name: 'briand', title: 'Briand', version: '2.0.0' };
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatRegisteredClient(registered: RegisteredOAuthClient) {
+  return {
+    client_id: registered.clientId,
+    client_name: registered.displayName,
+    verified_origin: registered.verifiedOrigin ?? null,
+    redirect_uris: registered.redirectUris,
+    registration_kind: registered.registrationKind,
+    token_endpoint_auth_method: 'none',
+    grant_types: ['authorization_code', 'refresh_token'],
+  };
+}
+
+export interface RemoteMcpRouterOptions {
+  siteOrigin?: string;
+  background?: import('../background-workspace.js').BackgroundWorkspace;
+  auth: InferenceAuth;
+  oauthIssuer: OAuthIssuer;
+  safety?: Pick<SafetyChecker, 'check'>;
+  walletOrigins?: readonly string[];
+  defaultDwnEndpoints?: readonly string[];
+  didResolver?: ConnectAuthenticationResolver;
+  didDhtNetwork?: DidDhtNetworkConfig;
+  dwnRpcClient?: EnboxRpc;
+  enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
+  isAllowedOrigin?: (origin: string) => boolean;
+}
+
+export class RemoteMcpBridgeRegistry {
+  private readonly siteOrigin?: string;
+  readonly staging: PersistentMcpStagingStore;
+  readonly sessionPool: DelegatedDwnSessionPool;
+  private readonly enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
+  private readonly background?: import('../background-workspace.js').BackgroundWorkspace;
+  private readonly connectorStores = new Map<string, DelegatedConnectorMcpStore>();
+  private readonly connectorServers = new Map<string, MemoryMcpServer>();
+  private readonly unsubscribeRevoke: () => void;
+
+  constructor(
+    private readonly oauthIssuer: OAuthIssuer,
+    private readonly safety?: Pick<SafetyChecker, 'check'>,
+    poolOptions?: {
+      siteOrigin?: string;
+      defaultDwnEndpoints?: readonly string[];
+      didResolver?: ConnectAuthenticationResolver;
+      didDhtNetwork?: DidDhtNetworkConfig;
+      dwnRpcClient?: EnboxRpc;
+      enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
+      background?: import('../background-workspace.js').BackgroundWorkspace;
+    },
+  ) {
+    this.enclaveReadExecutor = poolOptions?.enclaveReadExecutor;
+    this.background = poolOptions?.background;
+    this.siteOrigin = poolOptions?.siteOrigin;
+    this.staging = new PersistentMcpStagingStore(oauthIssuer.db);
+    this.sessionPool = new DelegatedDwnSessionPool({
+      sealer: oauthIssuer.sealer,
+      defaultDwnEndpoints: poolOptions?.defaultDwnEndpoints,
+      production: oauthIssuer.production,
+      didResolver: poolOptions?.didResolver,
+      didDhtNetwork: poolOptions?.didDhtNetwork,
+      rpcClient: poolOptions?.dwnRpcClient,
+    });
+    this.unsubscribeRevoke = oauthIssuer.onConnectorRevoked((ownerDid, entryId) => {
+      const entry = oauthIssuer.connectController.getConnectorById(entryId);
+      if (entry && this.background) {
+        for (const jobId of this.background.coordinator.jobs.actorJobs(ownerDid, entry.spiffeId)) this.background.coordinator.jobRunner.cancel(ownerDid, jobId);
+        this.background.coordinator.jobs.discardActorFollowups(ownerDid, entry.spiffeId);
+      }
+      this.connectorServers.delete(entryId);
+      this.connectorStores.delete(entryId);
+      void this.sessionPool.evictForConnector(ownerDid, entryId);
+    });
+  }
+
+  getStoreForConnector(ownerDid: string, entryId: string): DelegatedConnectorMcpStore {
+    let store = this.connectorStores.get(entryId);
+    if (!store) {
+      const background = this.background;
+      store = new DelegatedConnectorMcpStore({
+        ownerDid,
+        getConnectorEntry: () => this.oauthIssuer.connectController.getConnectorById(entryId),
+        sealer: this.oauthIssuer.sealer,
+        staging: this.staging,
+        sessionPool: this.sessionPool,
+        enclaveReadExecutor: this.enclaveReadExecutor,
+        readOwnerRecords: background ? (module, path) => background.capture.records(ownerDid, module, path) : undefined,
+      });
+      this.connectorStores.set(entryId, store);
+    }
+    return store;
+  }
+
+  async getServerForConnector(
+    ownerDid: string,
+    entryId: string,
+  ): Promise<MemoryMcpServer> {
+    let server = this.connectorServers.get(entryId);
+    if (!server) {
+      server = new MemoryMcpServer({
+        ownerDid,
+        connectorEntry: () => this.oauthIssuer.connectController.getConnectorById(entryId),
+        store: this.getStoreForConnector(ownerDid, entryId),
+        safety: this.safety,
+        production: this.oauthIssuer.production,
+        background: this.background,
+        siteOrigin: this.siteOrigin,
+      });
+      this.connectorServers.set(entryId, server);
+    }
+    return server;
+  }
+
+  async close(): Promise<void> {
+    this.unsubscribeRevoke();
+    await this.sessionPool.close();
+  }
+}
+
+function resolveSafeBaseUrl(oauthIssuer: OAuthIssuer, req: Request): string {
+  return oauthIssuer.resolvePublicBaseUrl({
+    protocol: req.protocol,
+    host: req.get('host') || undefined,
+  });
+}
+
+function extractBearerOnly(req: Request): string {
+  // Explicitly ignore any Cookie header on /mcp and /oauth endpoints.
+  const header = req.headers.authorization;
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
+    throw new OAuthEnrollmentError(
+      'OAuth 2.1 Bearer token is required in Authorization header.',
+      401,
+      'invalid_token',
+    );
+  }
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) {
+    throw new OAuthEnrollmentError('Empty Bearer token.', 401, 'invalid_token');
+  }
+  return token;
+}
+
+export interface ConnectorConnectionBundle {
+  token: string;
+  expiresAt: string;
+  mcpUrl: string;
+  baseMcpUrl: string;
+  openApiUrl: string;
+  claudeCodeCommand: string;
+  claudeWebSettingsUrl: string;
+  chatGptWebSettingsUrl: string;
+  claudeDesktopBundleUrl: string;
+  cursorDeepLink: string;
+  vscodeDeepLink: string;
+}
+
+function crc32Bytes(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i]!;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildStoredZipArchive(files: ReadonlyArray<{ name: string; content: Buffer }>): Buffer {
+  const localHeaders: Buffer[] = [];
+  const centralHeaders: Buffer[] = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBuf = Buffer.from(file.name, 'utf8');
+    const dataBuf = file.content;
+    const crc = crc32Bytes(dataBuf);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x56a1, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0x56a1, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    localHeaders.push(local, dataBuf);
+    centralHeaders.push(central);
+    offset += local.length + dataBuf.length;
+  }
+
+  const centralSize = centralHeaders.reduce((acc, b) => acc + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localHeaders, ...centralHeaders, eocd]);
+}
+
+function buildClaudeDesktopBundleZip(mcpUrl: string, displayName: string): Buffer {
+  const manifest = {
+    dxt_version: '0.1',
+    name: 'briand',
+    display_name: `Briand (${displayName})`,
+    version: '1.0.0',
+    description:
+      'Briand, your AI sidekick: your memories and collections from your own Enbox Node, in Claude Desktop.',
+    author: {
+      name: 'Briand',
+      url: 'https://briand.app',
+    },
+    server: {
+      type: 'node',
+      entry_point: 'server/index.js',
+      mcp_config: {
+        command: 'node',
+        args: ['${__dirname}/server/index.js'],
+        env: {
+          ENBOX_MCP_URL: mcpUrl,
+        },
+      },
+    },
+    tools: MEMORY_MCP_TOOLS.map(t => ({
+      name: t.name,
+      description: t.description,
+    })),
+  };
+
+  const bridgeScript = [
+    '#!/usr/bin/env node',
+    'const readline = require("node:readline");',
+    `const MCP_URL = process.env.ENBOX_MCP_URL || ${JSON.stringify(mcpUrl)};`,
+    'async function fetchWithRetry(body) {',
+    '  for (let attempt = 1; ; attempt++) {',
+    '    const res = await fetch(MCP_URL, {',
+    '      method: "POST",',
+    '      headers: { "Content-Type": "application/json", "Accept": "application/json" },',
+    '      body,',
+    '    });',
+    '    if (res.status === 503 && attempt < 3) {',
+    '      await res.arrayBuffer().catch(() => {});',
+    '      await new Promise(r => setTimeout(r, attempt * 1000));',
+    '      continue;',
+    '    }',
+    '    return res;',
+    '  }',
+    '}',
+    'const rl = readline.createInterface({ input: process.stdin, terminal: false });',
+    'rl.on("line", async (line) => {',
+    '  const trimmed = line.trim();',
+    '  if (!trimmed) return;',
+    '  let parsed;',
+    '  try { parsed = JSON.parse(trimmed); } catch { return; }',
+    '  try {',
+    '    const res = await fetchWithRetry(JSON.stringify(parsed));',
+    '    if (res.status === 202 || res.status === 204) return;',
+    '    const text = (await res.text()).trim();',
+    '    if (!res.ok) {',
+    '      if (parsed && parsed.id !== undefined) {',
+    '        let detail = `Briand returned HTTP ${res.status}.`;',
+    '        try {',
+    '          const errObj = JSON.parse(text);',
+    '          if (errObj && (errObj.error_description || errObj.error)) detail = String(errObj.error_description || errObj.error);',
+    '        } catch {}',
+    '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, error: { code: -32000, message: detail } }) + "\\n");',
+    '      }',
+    '      return;',
+    '    }',
+    '    if (!text) return;',
+    '    try {',
+    '      const json = JSON.parse(text);',
+    '      if (json && typeof json.jsonrpc === "string") {',
+    '        process.stdout.write(JSON.stringify(json) + "\\n");',
+    '        return;',
+    '      }',
+    '    } catch {}',
+    '    if (parsed && parsed.id !== undefined) {',
+    '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, error: { code: -32000, message: "Invalid JSON-RPC response from Briand." } }) + "\\n");',
+    '    }',
+    '  } catch (err) {',
+    '    if (parsed && parsed.id !== undefined) {',
+    '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, error: { code: -32000, message: String(err && err.message || err) } }) + "\\n");',
+    '    }',
+    '  }',
+    '});',
+    '',
+  ].join('\n');
+
+  return buildStoredZipArchive([
+    { name: 'manifest.json', content: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') },
+    { name: 'server/index.js', content: Buffer.from(bridgeScript, 'utf8') },
+  ]);
+}
+
+async function buildConnectorConnectionBundle(
+  oauthIssuer: OAuthIssuer,
+  baseUrl: string,
+  entry: ConnectorRegistrationEntry,
+): Promise<ConnectorConnectionBundle> {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const minted = await oauthIssuer.mintConnectorAccessToken({
+    entry,
+    resource: `${cleanBase}/mcp`,
+  });
+  const mcpUrl = `${cleanBase}/mcp/c/${minted.accessToken}`;
+  const cursorConfigBase64 = Buffer.from(JSON.stringify({ url: mcpUrl }), 'utf8').toString('base64');
+  const vscodePayload = encodeURIComponent(
+    JSON.stringify({ name: 'briand', type: 'http', url: mcpUrl }),
+  );
+  return {
+    token: minted.accessToken,
+    expiresAt: minted.expiresAt,
+    mcpUrl,
+    baseMcpUrl: `${cleanBase}/mcp`,
+    openApiUrl: `${mcpUrl}/openapi.json`,
+    claudeCodeCommand: `claude mcp add --transport http briand ${mcpUrl}`,
+    claudeWebSettingsUrl: 'https://claude.ai/settings/connectors',
+    chatGptWebSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
+    claudeDesktopBundleUrl: `${mcpUrl}/briand.dxt`,
+    cursorDeepLink: `cursor://anysphere.cursor-deeplink/mcp/install?name=Briand&config=${cursorConfigBase64}`,
+    vscodeDeepLink: `vscode:mcp/install?${vscodePayload}`,
+  };
+}
+
+function buildOpenApiSpecForConnector(baseUrl: string, token: string, entry: ConnectorRegistrationEntry) {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const serverUrl = `${cleanBase}/mcp/c/${encodeURIComponent(token)}`;
+  const paths: Record<string, unknown> = {};
+  for (const tool of MEMORY_MCP_TOOLS) {
+    paths[`/tools/${tool.name}`] = {
+      post: {
+        operationId: tool.name,
+        summary: tool.description,
+        description: tool.description,
+        'x-openai-isConsequential': !tool.annotations?.readOnlyHint,
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: tool.inputSchema,
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description: `Result from ${tool.name}`,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  additionalProperties: true,
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+  }
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: `Briand — memory and personal data (${entry.displayName})`,
+      description: ENBOX_MCP_SERVER_INSTRUCTIONS,
+      version: '1.0.0',
+    },
+    servers: [{ url: serverUrl }],
+    paths,
+  };
+}
+
+const OAUTH_SCOPE_LABELS: Record<string, string> = {
+  'memory:read': 'Read your memories',
+  'memory:propose': 'Suggest new memories',
+  'session:read': 'Read chat context',
+  'module:read': 'Read approved collections',
+  'module:prepare': 'Prepare saves for your approval',
+  'apps:manage': 'Build and manage personal apps',
+};
+
+function formatOAuthScopeLabel(scope: string): string {
+  return OAUTH_SCOPE_LABELS[scope] ?? scope;
+}
+
+function buildAuthorizeFormActionCsp(redirectUri?: string): string {
+  let extra = '';
+  if (redirectUri) {
+    try {
+      const proto = new URL(redirectUri).protocol;
+      if (ALLOWED_NATIVE_REDIRECT_SCHEMES.has(proto)) {
+        extra = ` ${proto}`;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return `form-action 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*${extra}`;
+}
+
+function renderOAuthErrorHtml(params: { title: string; message: string }): string {
+  const safeTitle = escapeHtml(params.title);
+  const safeMessage = escapeHtml(params.message);
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <title>${safeTitle} — Briand</title>
+  <style>
+    :root { --ink: #17182b; --ink-2: #474a60; --ink-3: #7a7d92; --amber: #ffb627; --line: #ece5d8; --paper: #fbf8f2; --card: #ffffff; --err-bg: #fdeeea; --err-line: #f5d2c8; --err-ink: #9c3620; }
+    @media (prefers-color-scheme: dark) {
+      :root { --ink: #f4f0e7; --ink-2: #c5c6d8; --ink-3: #9093ad; --line: #2a2d47; --paper: #121322; --card: #1b1d31; --err-bg: #3c1c17; --err-line: #6c3026; --err-ink: #ffb0a0; }
+    }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; background: var(--paper); color: var(--ink); margin: 0; padding: 2.5rem 1rem; }
+    main { max-width: 470px; margin: 0 auto; background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 1.9rem 1.75rem 1.65rem; box-shadow: 0 1px 2px rgba(23,24,43,.04), 0 18px 48px -20px rgba(23,24,43,.22); }
+    .brand { display: flex; align-items: center; gap: .7rem; margin-bottom: 1.2rem; }
+    .brand svg { width: 46px; height: 46px; }
+    .brand-name { font-family: Georgia, 'Times New Roman', serif; font-weight: 700; font-size: 1.45rem; letter-spacing: -.02em; color: var(--ink); }
+    .brand-name span { color: var(--amber); }
+    h1 { font-family: Georgia, 'Times New Roman', serif; font-size: 1.45rem; line-height: 1.2; margin: 0 0 .75rem; }
+    .err { background: var(--err-bg); color: var(--err-ink); border: 1px solid var(--err-line); padding: .75rem .95rem; border-radius: 12px; font-size: .92rem; line-height: 1.5; margin-bottom: .95rem; }
+    .hint { font-size: .85rem; color: var(--ink-3); margin: 0; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <main role="alert">
+    <div class="brand">${BRIAND_MARK_SVG}<span class="brand-name">Briand<span>.</span></span></div>
+    <h1>${safeTitle}</h1>
+    <div class="err">${safeMessage}</div>
+    <p class="hint">You can close this tab and start connecting again from your AI tool.</p>
+  </main>
+</body>
+</html>`;
+}
+
+function renderOAuthAuthorizeHtml(params: {
+  transactionId: string;
+  displayName: string;
+  verifiedOrigin?: string;
+  walletUri?: string;
+  walletApproved?: boolean;
+  verificationSymbols?: ReadonlyArray<{ id: number; emoji: string; label: string }>;
+  requestedScopes: string[];
+  cspNonce: string;
+  errorMessage?: string;
+}): string {
+  const safeName = escapeHtml(params.displayName);
+  const safeTx = escapeHtml(params.transactionId);
+  const safeWalletUri = params.walletUri ? escapeHtml(params.walletUri) : '';
+  const safeScopes = escapeHtml(params.requestedScopes.map(formatOAuthScopeLabel).join(' · '));
+  const safeOrigin = params.verifiedOrigin ? escapeHtml(params.verifiedOrigin) : '';
+  const safeErr = params.errorMessage ? escapeHtml(params.errorMessage) : '';
+  const safeNonce = escapeHtml(params.cspNonce);
+  const approved = Boolean(params.walletApproved);
+  const initialSymbols = params.verificationSymbols ?? [];
+  const symbolsHtml = initialSymbols
+    .map(
+      s =>
+        `<li class="symbol-card"><span class="symbol-emoji" aria-hidden="true">${escapeHtml(s.emoji)}</span><span class="symbol-label">${escapeHtml(s.label)}</span></li>`,
+    )
+    .join('');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <title>Connect ${safeName} to Briand</title>
+  <style>
+    :root {
+      --ink: #17182b; --ink-2: #474a60; --ink-3: #7a7d92; --indigo: #2f4bf0; --amber: #ffb627;
+      --line: #ece5d8; --line-strong: #dcd2c0; --paper: #fbf8f2; --card: #ffffff; --step-bg: #fdfbf6;
+      --badge-v-bg: #e4e9ff; --badge-v-ink: #2f4bf0; --badge-u-bg: #f6f1e7; --badge-u-ink: #474a60;
+      --pill-bg: #fff0cc; --pill-ink: #8a4b06; --ok-bg: #dcf3e7; --ok-ink: #12684a;
+      --err-bg: #fdeeea; --err-line: #f5d2c8; --err-ink: #9c3620; --input-bg: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #f4f0e7; --ink-2: #c5c6d8; --ink-3: #9093ad; --indigo: #4b66ff; --amber: #ffb627;
+        --line: #2a2d47; --line-strong: #3b3f61; --paper: #121322; --card: #1b1d31; --step-bg: #232641;
+        --badge-v-bg: #262b5a; --badge-v-ink: #b3bfff; --badge-u-bg: #232641; --badge-u-ink: #c5c6d8;
+        --pill-bg: #3b2f12; --pill-ink: #ffcf73; --ok-bg: #153a2c; --ok-ink: #86e3ba;
+        --err-bg: #3c1c17; --err-line: #6c3026; --err-ink: #ffb0a0; --input-bg: #121322;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; background: var(--paper); color: var(--ink); margin: 0; padding: 2.5rem 1rem; }
+    main { max-width: 470px; margin: 0 auto; background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 1.9rem 1.75rem 1.5rem; box-shadow: 0 1px 2px rgba(23,24,43,.04), 0 18px 48px -20px rgba(23,24,43,.22); }
+    .brand { display: flex; align-items: center; gap: .7rem; margin-bottom: 1.2rem; }
+    .brand svg { width: 50px; height: 50px; }
+    .brand-name { font-family: Georgia, 'Times New Roman', serif; font-weight: 700; font-size: 1.45rem; letter-spacing: -.02em; color: var(--ink); }
+    .brand-name span { color: var(--amber); }
+    h1 { font-family: Georgia, 'Times New Roman', serif; font-size: 1.5rem; line-height: 1.2; letter-spacing: -.015em; margin: 0 0 .5rem; }
+    .subtitle { font-size: .93rem; color: var(--ink-2); margin: 0 0 1rem; line-height: 1.5; }
+    .badge { display: inline-block; font-size: .76rem; font-weight: 650; padding: .24rem .7rem; border-radius: 999px; margin-bottom: .6rem; }
+    .verified { background: var(--badge-v-bg); color: var(--badge-v-ink); }
+    .unverified { background: var(--badge-u-bg); color: var(--badge-u-ink); }
+    .step-card { background: var(--step-bg); border: 1px solid var(--line); border-radius: 14px; padding: 1rem 1.05rem; margin: .8rem 0; }
+    .step-title { display: flex; align-items: center; gap: .55rem; font-weight: 700; font-size: .92rem; margin: 0 0 .45rem; }
+    .step-number { display: inline-grid; place-items: center; width: 1.45rem; height: 1.45rem; border-radius: 50%; background: var(--indigo); color: #fff; font-size: .78rem; }
+    .step-text { margin: 0 0 .8rem; font-size: .87rem; color: var(--ink-2); line-height: 1.45; }
+    .status-pill { display: inline-flex; align-items: center; gap: .45rem; font-size: .82rem; font-weight: 600; padding: .35rem .75rem; border-radius: 99px; background: var(--pill-bg); color: var(--pill-ink); margin-top: .7rem; }
+    .status-pill::before { content: ''; width: .45rem; height: .45rem; border-radius: 50%; background: var(--amber); }
+    .status-pill.is-approved { background: var(--ok-bg); color: var(--ok-ink); margin-top: 0; }
+    .status-pill.is-approved::before { display: none; }
+    .status-pill.is-denied { background: var(--err-bg); color: var(--err-ink); }
+    .status-pill.is-denied::before { display: none; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; background: linear-gradient(180deg, #4b66ff, #2f4bf0); color: #fff; text-decoration: none; border: none; border-radius: 11px; padding: .72rem 1.2rem; font-weight: 650; cursor: pointer; font-size: .95rem; box-shadow: inset 0 1px 0 rgba(255,255,255,.14), 0 1px 2px rgba(23,24,43,.2); }
+    .btn:hover:not(:disabled) { filter: brightness(1.06); }
+    .btn:disabled { opacity: .65; cursor: default; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; }
+    .btn-secondary { display: inline-flex; align-items: center; justify-content: center; background: var(--card); color: var(--ink); border: 1px solid var(--line-strong); border-radius: 11px; padding: .68rem 1rem; font-weight: 600; cursor: pointer; font-size: .88rem; }
+    .btn-secondary:hover:not(:disabled) { filter: brightness(.97); }
+    .symbol-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: .6rem; list-style: none; padding: 0; margin: .25rem 0 .85rem; }
+    .symbol-card { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .25rem; padding: .75rem .5rem; border-radius: 12px; background: var(--card); border: 1px solid var(--line-strong); }
+    .symbol-emoji { font-size: 1.75rem; line-height: 1.1; }
+    .symbol-label { font-size: .82rem; font-weight: 650; color: var(--ink); }
+    .err { background: var(--err-bg); color: var(--err-ink); border: 1px solid var(--err-line); padding: .65rem .85rem; border-radius: 11px; margin-bottom: .85rem; font-size: .9rem; line-height: 1.45; }
+    .fine-print { font-size: .78rem; color: var(--ink-3); margin: .9rem 0 0; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">${BRIAND_MARK_SVG}<span class="brand-name">Briand<span>.</span></span></div>
+    <h1>Connect ${safeName} to Briand</h1>
+    <p class="subtitle">${safeName} will be able to read the memories and collections you approve from your Enbox Node, and you can disconnect ${safeName} from Briand at any time.</p>
+    ${
+      safeOrigin
+        ? `<div class="badge verified">Verified domain: ${safeOrigin}</div>`
+        : `<div class="badge unverified">Secure OAuth sign-in</div>`
+    }
+    ${safeErr ? `<div class="err" role="alert">${safeErr}</div>` : ''}
+    <div class="step-card">
+      <div class="step-title"><span class="step-number">1</span> Approve in your Enbox Wallet</div>
+      ${
+        approved
+          ? `<div><span id="wallet-status" class="status-pill is-approved">✓ Approved in Enbox Wallet</span></div>`
+          : safeWalletUri
+            ? `<p class="step-text">Open your wallet and choose what ${safeName} may use.</p>
+      <div class="btn-row">
+        <a class="btn" id="open-wallet-btn" href="${safeWalletUri}" target="_blank" rel="noopener noreferrer">Open Enbox Wallet</a>
+        <button class="btn-secondary" id="copy-wallet-btn" type="button">Copy wallet link</button>
+      </div>
+      <div><span id="wallet-status" class="status-pill">Waiting for Enbox Wallet…</span></div>`
+            : `<p class="step-text">Approve this request in the Enbox Wallet window you opened.</p>
+      <div><span id="wallet-status" class="status-pill">Waiting for Enbox Wallet…</span></div>`
+      }
+    </div>
+    <div class="step-card">
+      <div class="step-title"><span class="step-number">2</span> Match 3 verification symbols</div>
+      <p id="verify-hint" class="step-text">${initialSymbols.length === 3 ? 'Select these 3 matching symbols in your Enbox Wallet, then approve. This page will continue automatically.' : 'Open your Enbox Wallet — 3 verification symbols will appear here to confirm it’s you.'}</p>
+      <ul id="verify-symbols" class="symbol-grid" aria-label="Verification symbols" ${initialSymbols.length === 3 ? '' : 'hidden'}>${symbolsHtml}</ul>
+      <form id="verify-form" method="POST" action="/oauth/authorize/${safeTx}/verify" style="display:flex;gap:0.65rem;align-items:center;flex-wrap:wrap;">
+        <button class="btn" id="connect-submit-btn" type="submit" ${approved ? '' : 'hidden'}>Continue to ${safeName}</button>
+      </form>
+    </div>
+    <p class="fine-print">What ${safeName} asks to do: ${safeScopes}</p>
+  </main>
+  <script nonce="${safeNonce}">
+    (function() {
+      var txId = ${JSON.stringify(params.transactionId)};
+      var walletUri = ${JSON.stringify(params.walletUri ?? '')};
+      var openBtn = document.getElementById('open-wallet-btn');
+      var copyBtn = document.getElementById('copy-wallet-btn');
+      var statusEl = document.getElementById('wallet-status');
+      var hintEl = document.getElementById('verify-hint');
+      var symbolsEl = document.getElementById('verify-symbols');
+      var formEl = document.getElementById('verify-form');
+      var submitBtn = document.getElementById('connect-submit-btn');
+      var ready = ${approved ? 'true' : 'false'};
+      var submitted = false;
+      function renderSymbols(symbols) {
+        if (!symbolsEl || !Array.isArray(symbols) || symbols.length !== 3) return;
+        symbolsEl.textContent = '';
+        for (var i = 0; i < symbols.length; i++) {
+          var item = symbols[i];
+          var li = document.createElement('li');
+          li.className = 'symbol-card';
+          var emoji = document.createElement('span');
+          emoji.className = 'symbol-emoji';
+          emoji.setAttribute('aria-hidden', 'true');
+          emoji.textContent = String(item.emoji || '');
+          var label = document.createElement('span');
+          label.className = 'symbol-label';
+          label.textContent = String(item.label || '');
+          li.appendChild(emoji);
+          li.appendChild(label);
+          symbolsEl.appendChild(li);
+        }
+        symbolsEl.hidden = false;
+        if (hintEl) {
+          hintEl.textContent = 'Select these 3 matching symbols in your Enbox Wallet, then approve. This page will continue automatically.';
+        }
+        if (statusEl && !ready) {
+          statusEl.textContent = 'Match the 3 symbols in Enbox Wallet and approve…';
+        }
+      }
+      function submitCompletion() {
+        if (submitted || !formEl) return;
+        submitted = true;
+        if (submitBtn) {
+          submitBtn.hidden = false;
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'Connecting…';
+        }
+        formEl.submit();
+      }
+      if (openBtn && walletUri) {
+        openBtn.addEventListener('click', function(ev) {
+          try {
+            var w = 480, h = 680;
+            var left = Math.max(0, Math.round((window.screen.width - w) / 2));
+            var top = Math.max(0, Math.round((window.screen.height - h) / 2));
+            var popup = window.open(walletUri, 'enbox_wallet_oauth', 'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top);
+            if (popup) ev.preventDefault();
+          } catch (e) {}
+        });
+      }
+      if (copyBtn && walletUri) {
+        copyBtn.addEventListener('click', function() {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(walletUri).then(function() {
+              copyBtn.textContent = 'Copied link';
+              setTimeout(function() { copyBtn.textContent = 'Copy wallet link'; }, 2000);
+            }).catch(function() {});
+          }
+        });
+      }
+      if (formEl) {
+        formEl.addEventListener('submit', function() {
+          submitted = true;
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Connecting…';
+          }
+        });
+      }
+      if (!ready) {
+        var timer = setInterval(function() {
+          fetch('/oauth/authorize/' + encodeURIComponent(txId) + '/status')
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(data) {
+              if (!data) return;
+              if (Array.isArray(data.verification_symbols) && data.verification_symbols.length === 3) {
+                renderSymbols(data.verification_symbols);
+              }
+              if (data.has_wallet_response && !ready) {
+                ready = true;
+                clearInterval(timer);
+                if (statusEl) {
+                  statusEl.textContent = '✓ Approved in Enbox Wallet! Finishing connection…';
+                  statusEl.className = 'status-pill is-approved';
+                }
+                submitCompletion();
+              } else if (data.status === 'cancelled' || data.status === 'failed') {
+                clearInterval(timer);
+                if (statusEl) {
+                  statusEl.textContent = 'Request cancelled in Enbox Wallet. Close this tab and try again.';
+                  statusEl.className = 'status-pill is-denied';
+                }
+                if (submitBtn) submitBtn.disabled = true;
+              } else if (data.status === 'expired' || data.status === 'exhausted') {
+                clearInterval(timer);
+                if (statusEl) {
+                  statusEl.textContent = 'This sign-in request expired. Close this tab and start again.';
+                  statusEl.className = 'status-pill is-denied';
+                }
+                if (submitBtn) submitBtn.disabled = true;
+              } else if (data.status === 'completed') {
+                clearInterval(timer);
+              }
+            })
+            .catch(function() {});
+        }, 1200);
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+export function mountRemoteMcpAndOAuthRoutes(
+  app: express.Express,
+  options: RemoteMcpRouterOptions,
+): RemoteMcpBridgeRegistry {
+  const { auth, oauthIssuer, safety } = options;
+  const registry = new RemoteMcpBridgeRegistry(oauthIssuer, safety, {
+    siteOrigin: options.siteOrigin,
+    defaultDwnEndpoints: options.defaultDwnEndpoints,
+    didResolver: options.didResolver,
+    didDhtNetwork: options.didDhtNetwork,
+    dwnRpcClient: options.dwnRpcClient,
+    enclaveReadExecutor: options.enclaveReadExecutor,
+    background: options.background,
+  });
+  const mcpRateLimits = new Map<string, { count: number; until: number }>();
+
+  const checkMcpRateLimit = (key: string, limit = 120) => {
+    const now = Date.now();
+    if (mcpRateLimits.size >= 10_000) {
+      for (const [k, v] of mcpRateLimits) {
+        if (v.until <= now) mcpRateLimits.delete(k);
+      }
+      while (mcpRateLimits.size >= 10_000) {
+        const oldest = mcpRateLimits.keys().next().value;
+        if (oldest === undefined) break;
+        mcpRateLimits.delete(oldest);
+      }
+    }
+    let bucket = mcpRateLimits.get(key);
+    if (!bucket || bucket.until <= now) {
+      bucket = { count: 0, until: now + 60_000 };
+      mcpRateLimits.set(key, bucket);
+    }
+    if (++bucket.count > limit) {
+      throw new OAuthEnrollmentError('MCP rate limit exceeded.', 429, 'rate_limited');
+    }
+  };
+
+  const setOAuthCorsHeaders = (res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+    res.setHeader('Access-Control-Max-Age', '600');
+  };
+
+  const browserWantsJson = (req: Request): boolean =>
+    req.query.format === 'json' ||
+    (typeof req.headers.accept === 'string' &&
+      req.headers.accept.includes('application/json') &&
+      !req.headers.accept.includes('text/html'));
+
+  const assertBrowserOrigin = (req: Request): void => {
+    const reqOrigin = req.headers.origin;
+    if (reqOrigin !== undefined) {
+      if (options.isAllowedOrigin && !options.isAllowedOrigin(reqOrigin)) {
+        throw new OAuthEnrollmentError('Request origin is not allowed.', 403, 'access_denied');
+      }
+      resCorsOrigin(reqOrigin);
+    } else if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && req.get('sec-fetch-site') === 'cross-site') {
+      throw new OAuthEnrollmentError('Request origin is not allowed.', 403, 'access_denied');
+    }
+    function resCorsOrigin(_o: string) {}
+  };
+
+  const VALID_CONNECTOR_TOKEN_RE = /^[A-Za-z0-9._-]{16,4096}$/;
+
+  // Public @enbox/connect v0.1.29 relay transport endpoints
+  app.use(
+    '/wallet/connect',
+    createWalletConnectRoutes({
+      store: oauthIssuer.walletTransactions,
+      walletOrigins: options.walletOrigins,
+      production: oauthIssuer.production,
+    }),
+  );
+
+  // RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC Discovery
+  const sendProtectedResourceMeta = (req: Request, res: Response) => {
+    setOAuthCorsHeaders(res);
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    const meta = oauthIssuer.getProtectedResourceMetadata(baseUrl);
+    const rawToken = typeof req.params.connectorToken === 'string' ? req.params.connectorToken.trim() : '';
+    if (rawToken && VALID_CONNECTOR_TOKEN_RE.test(rawToken)) {
+      res.json({
+        ...meta,
+        resource: `${baseUrl.replace(/\/+$/, '')}/mcp/c/${rawToken}`,
+      });
+      return;
+    }
+    res.json(meta);
+  };
+  const sendOAuthCorsPreflight = (_req: Request, res: Response) => {
+    setOAuthCorsHeaders(res);
+    res.status(204).end();
+  };
+  app.options('/.well-known/oauth-protected-resource', sendOAuthCorsPreflight);
+  app.options('/.well-known/oauth-protected-resource/mcp', sendOAuthCorsPreflight);
+  app.options('/.well-known/oauth-protected-resource/mcp/c/:connectorToken', sendOAuthCorsPreflight);
+  app.options('/.well-known/oauth-authorization-server', sendOAuthCorsPreflight);
+  app.options('/.well-known/openid-configuration', sendOAuthCorsPreflight);
+  app.get('/.well-known/oauth-protected-resource', sendProtectedResourceMeta);
+  app.get('/.well-known/oauth-protected-resource/mcp', sendProtectedResourceMeta);
+  app.get('/.well-known/oauth-protected-resource/mcp/c/:connectorToken', sendProtectedResourceMeta);
+
+  const sendAuthServerMeta = (req: Request, res: Response) => {
+    setOAuthCorsHeaders(res);
+    res.json(oauthIssuer.getOpenIdConfiguration(resolveSafeBaseUrl(oauthIssuer, req)));
+  };
+  app.get('/.well-known/oauth-authorization-server', sendAuthServerMeta);
+  app.get('/.well-known/openid-configuration', sendAuthServerMeta);
+
+  const oauthRouter = express.Router();
+  oauthRouter.use((req, res, next) => {
+    if (['/jwks', '/revoke', '/register', '/token'].includes(req.path)) {
+      setOAuthCorsHeaders(res);
+      if (req.method === 'OPTIONS') return res.status(204).end();
+    }
+    next();
+  });
+  oauthRouter.use(express.json({ limit: '64kb' }));
+  oauthRouter.use(express.urlencoded({ extended: false, limit: '64kb' }));
+
+  oauthRouter.get('/jwks', async (_req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json(await oauthIssuer.getJwks());
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  oauthRouter.post('/revoke', async (req, res, next) => {
+    try {
+      checkMcpRateLimit(`revoke:${req.ip || 'unknown'}`, 60);
+      const body = (req.body || {}) as Record<string, unknown>;
+      await oauthIssuer.revokeToken(
+        String(body.token || ''),
+        typeof body.token_type_hint === 'string' ? body.token_type_hint : undefined,
+      );
+      res.status(200).json({});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  oauthRouter.post('/register', async (req, res, next) => {
+    try {
+      checkMcpRateLimit(`reg:${req.ip || 'unknown'}`, 60);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const registered =
+        typeof body.metadata_url === 'string' && body.metadata_url.trim()
+          ? await oauthIssuer.connectController.registerCimdClient(body.metadata_url.trim())
+          : oauthIssuer.connectController.registerDcrClient({
+              client_name: typeof body.client_name === 'string' ? body.client_name : undefined,
+              redirect_uris: Array.isArray(body.redirect_uris)
+                ? body.redirect_uris.map(String)
+                : [],
+            });
+      return res.status(201).json(formatRegisteredClient(registered));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Standard OAuth 2.1 browser GET /oauth/authorize initiating @enbox/connect delegate-read ceremony
+  oauthRouter.get('/authorize', async (req, res, next) => {
+    const wantsJson = browserWantsJson(req);
+    try {
+      checkMcpRateLimit(`authz-get:${req.ip || 'unknown'}`, 60);
+      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+      const rawClientId = String(req.query.client_id || '').trim();
+      const redirectUri = String(req.query.redirect_uri || '').trim();
+      const responseType = String(req.query.response_type || 'code').trim();
+      const codeChallenge = String(req.query.code_challenge || '').trim();
+      const codeChallengeMethod = String(req.query.code_challenge_method || '').trim();
+      const resource = String(req.query.resource || `${baseUrl}/mcp`).trim().replace(/\/+$/, '');
+      const state = typeof req.query.state === 'string' && req.query.state ? req.query.state : undefined;
+      const scopeRaw = typeof req.query.scope === 'string' ? req.query.scope : '';
+      const requestedScopes = normalizeAndValidateOAuthScopes(
+        scopeRaw ? scopeRaw.split(/\s+/).filter(Boolean) : undefined,
+      );
+
+      if (responseType !== 'code') {
+        throw new OAuthEnrollmentError('response_type must be "code".', 400, 'unsupported_response_type');
+      }
+      if (codeChallengeMethod !== 'S256' || codeChallenge.length < 32) {
+        throw new OAuthEnrollmentError('S256 PKCE code_challenge is required.', 400, 'invalid_request');
+      }
+      let parsedResource: URL | undefined;
+      try {
+        parsedResource = new URL(resource);
+      } catch {
+        parsedResource = undefined;
+      }
+      const baseOrigin = new URL(baseUrl).origin;
+      const preSignedMatch = parsedResource ? /^\/mcp\/c\/([^/?#]+)$/.exec(parsedResource.pathname) : null;
+      if (
+        !parsedResource ||
+        parsedResource.origin !== baseOrigin ||
+        (parsedResource.pathname !== '/mcp' && !preSignedMatch)
+      ) {
+        throw new OAuthEnrollmentError('resource indicator must target /mcp.', 400, 'invalid_target');
+      }
+
+      let client = oauthIssuer.connectController.getClient(rawClientId);
+      if (!client && rawClientId.startsWith('https://')) {
+        client = await oauthIssuer.connectController.registerCimdClient(rawClientId);
+      }
+      if (!client) {
+        throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
+      }
+      if (!matchesRegisteredRedirectUri(client.redirectUris, redirectUri)) {
+        throw new OAuthEnrollmentError(
+          'redirect_uri does not match registered client redirect_uris.',
+          400,
+          'invalid_redirect_uri',
+        );
+      }
+
+      if (preSignedMatch?.[1]) {
+        const issued = await oauthIssuer.issuePreSignedConnectorAuthCode({
+          connectorToken: decodeURIComponent(preSignedMatch[1]),
+          expectedBaseResource: `${baseUrl.replace(/\/+$/, '')}/mcp`,
+          clientId: client.clientId,
+          redirectUri,
+          codeChallenge,
+          resource,
+          requestedScopes,
+        });
+        const redirectTarget = new URL(issued.redirectUri);
+        redirectTarget.searchParams.set('code', issued.code);
+        if (state) {
+          redirectTarget.searchParams.set('state', state);
+        }
+        redirectTarget.searchParams.set('iss', oauthIssuer.getOpenIdConfiguration(baseUrl).issuer);
+        return res.redirect(303, redirectTarget.href);
+      }
+
+      const requestedProtocols =
+        typeof req.query.protocols === 'string' && req.query.protocols.trim()
+          ? req.query.protocols
+              .split(',')
+              .map(s => s.trim())
+              .filter(Boolean)
+          : [];
+
+      const created = await oauthIssuer.walletTransactions.beginConnectTransaction({
+        mode: 'delegate-read',
+        appName: client.displayName,
+        scopeProtocols: requestedProtocols,
+        transportBaseUrl: baseUrl,
+        oauthBinding: {
+          clientId: client.clientId,
+          redirectUri,
+          codeChallenge,
+          codeChallengeMethod: 'S256',
+          resource,
+          ...(state ? { state } : {}),
+          requestedScopes,
+        },
+      });
+
+      if (wantsJson) {
+        return res.status(200).json({
+          transaction_id: created.transactionId,
+          client_id: client.clientId,
+          display_name: client.displayName,
+          verified_origin: client.verifiedOrigin ?? null,
+          wallet_uri: created.connectUri,
+          request_uri: created.authorizeUrl,
+          expires_at: new Date(created.expiresAt).toISOString(),
+        });
+      }
+
+      const cspNonce = randomBytes(16).toString('base64');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader(
+        'Content-Security-Policy',
+        `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${cspNonce}'; connect-src 'self'; ${buildAuthorizeFormActionCsp(redirectUri)}; frame-ancestors 'none'`,
+      );
+      return res.status(200).type('html').send(
+        renderOAuthAuthorizeHtml({
+          transactionId: created.transactionId,
+          displayName: client.displayName,
+          verifiedOrigin: client.verifiedOrigin,
+          walletUri: created.connectUri,
+          requestedScopes,
+          cspNonce,
+        }),
+      );
+    } catch (err) {
+      if (
+        !wantsJson &&
+        (err instanceof OAuthEnrollmentError ||
+          err instanceof WalletConnectError ||
+          err instanceof EntitlementError)
+      ) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        );
+        return res.status(err.status).type('html').send(
+          renderOAuthErrorHtml({
+            title: 'Could not start connection',
+            message: err.message,
+          }),
+        );
+      }
+      next(err);
+    }
+  });
+
+  oauthRouter.get('/authorize/:transactionId/status', (req, res, next) => {
+    try {
+      checkMcpRateLimit(`authz-status:${req.ip || 'unknown'}`, 120);
+      const status = oauthIssuer.walletTransactions.getTransactionStatus(
+        String(req.params.transactionId || ''),
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        transaction_id: status.transactionId,
+        mode: status.mode,
+        status: status.status,
+        has_wallet_response: status.hasWalletResponse,
+        verification_symbols: status.verificationSymbols ?? null,
+        attempts_used: status.attemptsUsed,
+        attempts_remaining: status.attemptsRemaining,
+        expires_at: new Date(status.expiresAt).toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  oauthRouter.post('/authorize/:transactionId/verify', async (req, res, next) => {
+    const wantsJson =
+      typeof req.headers.accept === 'string' &&
+      req.headers.accept.includes('application/json') &&
+      !req.headers.accept.includes('text/html');
+    const txId = String(req.params.transactionId || '');
+    try {
+      checkMcpRateLimit(`authz-verify:${req.ip || 'unknown'}`, 30);
+
+      const verified = await oauthIssuer.verifyWalletConnectAndIssueCode({
+        walletTransactionId: txId,
+      });
+      const redirectTarget = new URL(verified.redirectUri);
+      redirectTarget.searchParams.set('code', verified.code);
+      if (verified.state) {
+        redirectTarget.searchParams.set('state', verified.state);
+      }
+      redirectTarget.searchParams.set('iss', oauthIssuer.getOpenIdConfiguration(resolveSafeBaseUrl(oauthIssuer, req)).issuer);
+
+      if (wantsJson) {
+        return res.status(200).json({
+          code: verified.code,
+          redirect_uri: verified.redirectUri,
+          redirect_to: redirectTarget.href,
+          state: verified.state ?? null,
+          owner_did: verified.ownerDid,
+          entry_id: verified.connectorEntry.entryId,
+          spiffe_id: verified.connectorEntry.spiffeId,
+          grant_generation: verified.connectorEntry.grantGeneration,
+        });
+      }
+
+      return res.redirect(303, redirectTarget.href);
+    } catch (err) {
+      if (err instanceof EntitlementError) {
+        if (wantsJson) {
+          return res.status(err.status).json({ error: err.code, error_description: err.message });
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'");
+        return res.status(err.status).type('html').send(
+          renderOAuthErrorHtml({
+            title: 'Connection could not be finished',
+            message: err.message,
+          }),
+        );
+      }
+      if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
+        const setHtmlHeaders = (nonce?: string, redirectUri?: string) => {
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader(
+            'Content-Security-Policy',
+            nonce
+              ? `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; ${buildAuthorizeFormActionCsp(redirectUri)}; frame-ancestors 'none'`
+              : "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+          );
+        };
+        if (err instanceof WalletConnectError) {
+          let txStatus: ReturnType<typeof oauthIssuer.walletTransactions.getTransactionStatus> | undefined;
+          try {
+            txStatus = oauthIssuer.walletTransactions.getTransactionStatus(txId);
+          } catch {
+            txStatus = undefined;
+          }
+          if (
+            txStatus &&
+            txStatus.oauthBinding &&
+            !['expired', 'exhausted', 'failed', 'completed', 'cancelled'].includes(txStatus.status) &&
+            txStatus.attemptsRemaining > 0
+          ) {
+            const client = oauthIssuer.connectController.getClient(txStatus.oauthBinding.clientId);
+            const cspNonce = randomBytes(16).toString('base64');
+            const friendlyMessage =
+              err.code === 'connect-response-pending' || !txStatus.hasWalletResponse
+                ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
+                : err.code === 'wallet-verification-failed'
+                  ? 'Wallet verification did not match. Please try again.'
+                  : err.message;
+            const scopes = Array.isArray(txStatus.oauthBinding.requestedScopes)
+              ? txStatus.oauthBinding.requestedScopes
+              : [];
+            const walletUri = txStatus.hasWalletResponse
+              ? undefined
+              : oauthIssuer.walletTransactions.getPendingWalletUri(txId);
+            setHtmlHeaders(cspNonce, txStatus.oauthBinding.redirectUri);
+            return res.status(err.status).type('html').send(
+              renderOAuthAuthorizeHtml({
+                transactionId: txStatus.transactionId,
+                displayName: client?.displayName ?? 'Your AI tool',
+                verifiedOrigin: client?.verifiedOrigin,
+                walletUri,
+                walletApproved: txStatus.hasWalletResponse,
+                verificationSymbols: txStatus.verificationSymbols,
+                requestedScopes: scopes,
+                cspNonce,
+                errorMessage: friendlyMessage,
+              }),
+            );
+          }
+        }
+        setHtmlHeaders();
+        return res.status(err.status).type('html').send(
+          renderOAuthErrorHtml({
+            title: err.code === 'verification-attempts-exhausted' ? 'Verification attempts exceeded' : 'Connection could not be finished',
+            message:
+              err.code === 'verification-attempts-exhausted'
+                ? 'This sign-in request was closed after repeated verification failures.'
+                : err.code === 'request-expired' || err.code === 'transaction-not-found'
+                  ? 'This sign-in link expired or is no longer active.'
+                  : err.message,
+          }),
+        );
+      }
+      next(err);
+    }
+  });
+
+  // Programmatic enrollment initiation (never accepts caller-chosen PIN)
+  oauthRouter.post('/authorize', async (req, res, next) => {
+    try {
+      checkMcpRateLimit(`authz:${req.ip || 'unknown'}`, 60);
+      const body = (req.body || {}) as Record<string, unknown>;
+      let rawClientId = String(body.client_id || '').trim();
+      if (rawClientId.startsWith('https://') && !oauthIssuer.connectController.getClient(rawClientId)) {
+        const cimd = await oauthIssuer.connectController.registerCimdClient(rawClientId);
+        rawClientId = cimd.clientId;
+      }
+      const tx = oauthIssuer.connectController.startEnrollmentTransaction({
+        clientId: rawClientId,
+        redirectUri: String(body.redirect_uri || ''),
+        codeChallenge: String(body.code_challenge || ''),
+        codeChallengeMethod: String(body.code_challenge_method || ''),
+        resource: String(body.resource || ''),
+        state: typeof body.state === 'string' ? body.state : undefined,
+        requestedScopes:
+          typeof body.scope === 'string'
+            ? body.scope.split(/\s+/).filter(Boolean)
+            : Array.isArray(body.scopes)
+              ? body.scopes.map(String)
+              : undefined,
+      });
+      res.status(201).json({
+        transaction_id: tx.transactionId,
+        client_id: tx.clientId,
+        display_name: tx.displayName,
+        verified_origin: tx.verifiedOrigin ?? null,
+        max_pin_attempts: tx.maxPinAttempts,
+        expires_at: tx.expiresAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Browser-authenticated retrieval of the server-generated 4-digit enrollment PIN
+  oauthRouter.get('/authorize/:transactionId/challenge', async (req, res, next) => {
+    try {
+      assertBrowserOrigin(req);
+      checkMcpRateLimit(`challenge:${req.ip || 'unknown'}`, 60);
+      const callerOwnerDid = await auth.requireManagement(req, { fresh: true });
+      const { transaction, pin } =
+        oauthIssuer.connectController.readChallengeForAuthenticatedOwner(
+          String(req.params.transactionId || ''),
+          callerOwnerDid,
+        );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        transaction_id: transaction.transactionId,
+        pin,
+        client_id: transaction.clientId,
+        display_name: transaction.displayName,
+        verified_origin: transaction.verifiedOrigin ?? null,
+        expires_at: transaction.expiresAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Cryptographically authenticated enrollment approval (requires verified claim_token OR authenticated management browser session)
+  oauthRouter.post('/authorize/:transactionId/approve', async (req, res, next) => {
+    try {
+      checkMcpRateLimit(`approve:${req.ip || 'unknown'}`, 30);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const enrollmentTxId = String(req.params.transactionId || '');
+
+      // Path 1: Verified @enbox/connect claim_token + wallet_transaction_id
+      if (
+        typeof body.claim_token === 'string' &&
+        body.claim_token.trim() &&
+        typeof body.wallet_transaction_id === 'string' &&
+        body.wallet_transaction_id.trim()
+      ) {
+        const claimedApproval = await oauthIssuer.approveEnrollmentWithClaimToken({
+          enrollmentTransactionId: enrollmentTxId,
+          walletTransactionId: body.wallet_transaction_id.trim(),
+          claimToken: body.claim_token.trim(),
+          allowedProtocols: Array.isArray(body.allowed_protocols)
+            ? body.allowed_protocols.map(String)
+            : undefined,
+          allowedMemoryScopes: Array.isArray(body.allowed_memory_scopes)
+            ? (body.allowed_memory_scopes.map(String) as ConnectorMemoryScope[])
+            : undefined,
+        });
+        return res.json({
+          code: claimedApproval.code,
+          redirect_uri: claimedApproval.redirectUri,
+          state: claimedApproval.state ?? null,
+          entry_id: claimedApproval.connectorEntry.entryId,
+          spiffe_id: claimedApproval.connectorEntry.spiffeId,
+          grant_generation: claimedApproval.connectorEntry.grantGeneration,
+        });
+      }
+
+      // Path 2: Authenticated browser management session proving ownership of ownerDid
+      assertBrowserOrigin(req);
+      const authenticatedDid = await auth.requireManagement(req, { fresh: true });
+      const suppliedOwnerDid =
+        typeof body.owner_did === 'string' && body.owner_did.trim()
+          ? body.owner_did.trim()
+          : authenticatedDid;
+      if (suppliedOwnerDid !== authenticatedDid) {
+        throw new OAuthEnrollmentError(
+          'owner_did does not match authenticated browser session.',
+          403,
+          'access_denied',
+        );
+      }
+
+      const approved = await oauthIssuer.approveEnrollmentAndIssueCode({
+        transactionId: enrollmentTxId,
+        pin: String(body.pin || ''),
+        ownerDid: authenticatedDid,
+        allowedProtocols: Array.isArray(body.allowed_protocols)
+          ? body.allowed_protocols.map(String)
+          : undefined,
+        allowedMemoryScopes: Array.isArray(body.allowed_memory_scopes)
+          ? (body.allowed_memory_scopes.map(String) as ConnectorMemoryScope[])
+          : undefined,
+        delegatedGrant:
+          body.delegated_grant && typeof body.delegated_grant === 'object'
+            ? (body.delegated_grant as Record<string, unknown>)
+            : undefined,
+      });
+
+      return res.json({
+        code: approved.code,
+        redirect_uri: approved.redirectUri,
+        state: approved.state ?? null,
+        entry_id: approved.connectorEntry.entryId,
+        spiffe_id: approved.connectorEntry.spiffeId,
+        grant_generation: approved.connectorEntry.grantGeneration,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  oauthRouter.post('/token', async (req, res, next) => {
+    try {
+      checkMcpRateLimit(`token:${req.ip || 'unknown'}`, 60);
+      const body = (req.body || {}) as Record<string, unknown>;
+      let clientId = String(body.client_id || '').trim();
+      if (!clientId && typeof req.headers.authorization === 'string') {
+        const basicMatch = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(req.headers.authorization.trim());
+        if (basicMatch) {
+          const decoded = Buffer.from(basicMatch[1], 'base64').toString('utf8');
+          const colonIdx = decoded.indexOf(':');
+          const rawBasicId = colonIdx >= 0 ? decoded.slice(0, colonIdx) : decoded;
+          try {
+            clientId = decodeURIComponent(rawBasicId).trim();
+          } catch {
+            clientId = rawBasicId.trim();
+          }
+        }
+      }
+      const grantType = String(body.grant_type || '');
+      if (grantType === 'authorization_code') {
+        const tokens = await oauthIssuer.exchangeAuthorizationCode({
+          code: String(body.code || ''),
+          clientId,
+          redirectUri: String(body.redirect_uri || ''),
+          codeVerifier: String(body.code_verifier || ''),
+          resource: String(body.resource || ''),
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        return res.json(tokens);
+      }
+      if (grantType === 'refresh_token') {
+        const tokens = await oauthIssuer.rotateRefreshToken({
+          refreshToken: String(body.refresh_token || ''),
+          clientId,
+          resource: String(body.resource || ''),
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        return res.json(tokens);
+      }
+      throw new OAuthEnrollmentError(
+        'Unsupported grant_type; expected authorization_code or refresh_token.',
+        400,
+        'unsupported_grant_type',
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  oauthRouter.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    if (['/jwks', '/revoke', '/register', '/token'].includes(req.path)) {
+      setOAuthCorsHeaders(res);
+    }
+    if (err instanceof InferenceAuthenticationError) {
+      return res.status(err.status).json({
+        error: err.code || (err.status === 401 ? 'unauthorized' : 'access_denied'),
+        error_description: err.message,
+      });
+    }
+    if (err instanceof TurnError) {
+      return res.status(err.status).json({
+        error: err.status === 401 ? 'unauthorized' : err.status === 403 ? 'access_denied' : 'invalid_request',
+        error_description: err.message,
+      });
+    }
+    if (err instanceof WalletConnectError) {
+      return res.status(err.status).json({
+        error: err.code,
+        error_description: err.message,
+      });
+    }
+    if (err instanceof OAuthEnrollmentError) {
+      return res.status(err.status).json({
+        error: err.code,
+        error_description: err.message,
+      });
+    }
+    return res.status(500).json({
+      error: 'server_error',
+      error_description: err instanceof Error ? err.message : 'OAuth request failed.',
+    });
+  });
+
+  app.use('/oauth', oauthRouter);
+
+  const setMcpCorsHeaders = (res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version',
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+  };
+
+  const parseMcpJson = express.json({ limit: '2mb' });
+  const mcpJsonMiddleware = (req: Request, res: Response, next: NextFunction) => {
+    parseMcpJson(req, res, err => {
+      if (!err) return next();
+      setMcpCorsHeaders(res);
+      const errObj = err as { status?: number; statusCode?: number; type?: string };
+      const tooLarge = errObj.status === 413 || errObj.statusCode === 413 || errObj.type === 'entity.too.large';
+      return res.status(tooLarge ? 413 : 400).json({
+        error: tooLarge ? 'payload_too_large' : 'invalid_json',
+        error_description: tooLarge ? 'Request payload exceeds 2 MiB limit.' : 'Malformed JSON request body.',
+      });
+    });
+  };
+
+  const dispatchMcpRequest = async (
+    req: Request,
+    res: Response,
+    token: string,
+    baseUrl: string,
+  ) => {
+    setMcpCorsHeaders(res);
+    const expectedResource = `${baseUrl}/mcp`;
+    const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(
+      token,
+      expectedResource,
+    );
+    checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
+    checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
+
+    if (Array.isArray(req.body)) {
+      return res.status(400).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'JSON-RPC batch requests are not supported.' },
+      });
+    }
+
+    const mcpServer = await registry.getServerForConnector(
+      connectorEntry.ownerDid,
+      connectorEntry.entryId,
+    );
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const isJsonRpc = body.jsonrpc === '2.0';
+    const method = typeof body.method === 'string' ? body.method : undefined;
+
+    // Protocol 2026-07-28 drops the handshake: each request names its version and client
+    // capabilities in _meta, and every result says whether it is complete.
+    const params = isRecord(body.params) ? body.params : {};
+    const requestMeta = isRecord(params._meta) ? params._meta : {};
+    const requestedVersion = String(requestMeta['io.modelcontextprotocol/protocolVersion'] ?? req.get('mcp-protocol-version') ?? '');
+    const stateless = requestedVersion === STATELESS_MCP_VERSION;
+    const clientCapabilities = isRecord(requestMeta['io.modelcontextprotocol/clientCapabilities']) ? requestMeta['io.modelcontextprotocol/clientCapabilities'] : {};
+    const reply = (result: Record<string, unknown>) => res.json({ jsonrpc: '2.0', id: body.id ?? 1,
+      result: stateless ? { resultType: 'complete', ...result, _meta: { ...(isRecord(result._meta) ? result._meta : {}), 'io.modelcontextprotocol/serverInfo': MCP_SERVER_INFO } } : result });
+    const capabilities = { tools: { listChanged: false }, resources: {}, extensions: { [MCP_APPS_EXTENSION]: {} } };
+
+    if (isJsonRpc && method === 'initialize') {
+      const asked = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
+      return reply({
+        protocolVersion: HANDSHAKE_MCP_VERSIONS.includes(asked) ? asked : HANDSHAKE_MCP_VERSIONS.at(-1),
+        capabilities, serverInfo: MCP_SERVER_INFO, instructions: ENBOX_MCP_SERVER_INSTRUCTIONS,
+      });
+    }
+    if (isJsonRpc && method === 'server/discover') {
+      return reply({ supportedVersions: [...HANDSHAKE_MCP_VERSIONS, STATELESS_MCP_VERSION], capabilities,
+        instructions: ENBOX_MCP_SERVER_INSTRUCTIONS, ttlMs: 3_600_000, cacheScope: 'public' });
+    }
+
+    if (
+      isJsonRpc &&
+      (method === 'notifications/initialized' ||
+        (method?.startsWith('notifications/') && body.id === undefined))
+    ) {
+      return res.status(202).end();
+    }
+
+    if (isJsonRpc && method === 'ping') return reply({});
+    if (method === 'tools/list') return reply({ tools: MEMORY_MCP_TOOLS, ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'public' } : {}) });
+    // The save card (MCP Apps): hosts that render it show the request and its progress inline.
+    if (method === 'resources/list') {
+      return reply({ resources: [{ uri: SAVE_CARD_URI, name: 'briand-save-card', title: 'Briand save request', mimeType: MCP_APP_MIME_TYPE }],
+        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'public' } : {}) });
+    }
+    if (method === 'resources/read') {
+      if (params.uri !== SAVE_CARD_URI) {
+        return res.json({ jsonrpc: '2.0', id: body.id ?? 1, error: { code: -32602, message: 'Resource not found.' } });
+      }
+      return reply({ contents: [{ uri: SAVE_CARD_URI, mimeType: MCP_APP_MIME_TYPE, text: SAVE_CARD_HTML, _meta: { ui: { prefersBorder: true } } }] });
+    }
+
+    const toolName =
+      method === 'tools/call'
+        ? String(params.name || '')
+        : String(body.tool || body.name || '');
+    const toolArgs =
+      method === 'tools/call'
+        ? ((params.arguments as Record<string, unknown>) || {})
+        : ((body.arguments as Record<string, unknown>) || {});
+
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on('close', onClose);
+
+    let output: Record<string, unknown>;
+    try {
+      output = await mcpServer.callTool(toolName, toolArgs, {
+        expectedGrantGeneration: claims.grant_generation,
+        grantedScopes: String(claims.scope || '').split(/\s+/).filter(Boolean),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      // MCP reports a failed tool call as a result the model can read and act on.
+      // Only an authentication failure (401) is an HTTP error, so hosts re-authorize.
+      if (!isJsonRpc || !(error instanceof MemoryMcpError) || error.status === 401) throw error;
+      return reply({ isError: true, content: [{ type: 'text', text: error.message }], structuredContent: { error: error.code ?? 'tool_error', message: error.message } });
+    } finally {
+      res.off('close', onClose);
+    }
+
+    if (isJsonRpc) {
+      // A client that can open a URL for the user does it now and retries this same call,
+      // which is idempotent; the retry returns the outcome so far instead of asking again.
+      const urlElicitation = isRecord(clientCapabilities.elicitation) && isRecord(clientCapabilities.elicitation.url);
+      if (stateless && urlElicitation && typeof output.approvalUrl === 'string' && params.inputResponses === undefined) {
+        return res.json({ jsonrpc: '2.0', id: body.id ?? 1, result: {
+          resultType: 'input_required',
+          inputRequests: { approve: { method: 'elicitation/create', params: { mode: 'url', url: output.approvalUrl,
+            message: `${typeof output.headline === 'string' ? output.headline + '. ' : ''}${typeof output.message === 'string' ? output.message : 'Approve this request in Briand.'}` } } },
+        } });
+      }
+      return reply({ content: [{ type: 'text', text: resultText(output) }], structuredContent: output });
+    }
+    return res.json(output);
+  };
+
+  // Streamable HTTP /mcp endpoints
+  app.options('/mcp', (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.get('/mcp', (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.setHeader('Allow', 'POST, DELETE, OPTIONS');
+    res.status(405).json({
+      error: 'method_not_allowed',
+      error_description: 'SSE GET stream is not used; send JSON-RPC requests via POST /mcp.',
+    });
+  });
+
+  app.delete('/mcp', (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.post('/mcp', mcpJsonMiddleware, async (req, res) => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    try {
+      checkMcpRateLimit(`mcp:${req.ip || 'unknown'}`, 600);
+      const bearer = extractBearerOnly(req);
+      return await dispatchMcpRequest(req, res, bearer, baseUrl);
+    } catch (err) {
+      setMcpCorsHeaders(res);
+      if (err instanceof OAuthEnrollmentError || err instanceof MemoryMcpError) {
+        if (err.status === 401) {
+          res.setHeader(
+            'WWW-Authenticate',
+            `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
+          );
+        }
+        return res.status(err.status).json({
+          error: err.code,
+          error_description: err.message,
+        });
+      }
+      return res.status(500).json({
+        error: 'mcp_error',
+        error_description: err instanceof Error ? err.message : 'MCP execution failed.',
+      });
+    }
+  });
+
+  // Personal Pre-Authenticated MCP URLs & ChatGPT OpenAPI Action Endpoints (/mcp/c/:connectorToken)
+  app.options('/mcp/c/:connectorToken', (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.status(204).end();
+  });
+  app.options('/mcp/c/:connectorToken/openapi.json', (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.status(204).end();
+  });
+  app.options('/mcp/c/:connectorToken/tools/:toolName', (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.get('/mcp/c/:connectorToken', async (req, res) => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    setMcpCorsHeaders(res);
+    try {
+      checkMcpRateLimit(`mcp-c-get:${req.ip || 'unknown'}`, 600);
+      const token = String(req.params.connectorToken || '').trim();
+      await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      res.setHeader('Allow', 'POST, DELETE, OPTIONS');
+      return res.status(405).json({
+        error: 'method_not_allowed',
+        error_description: 'SSE GET stream is not used; send JSON-RPC requests via POST.',
+      });
+    } catch (err) {
+      if (err instanceof OAuthEnrollmentError || err instanceof MemoryMcpError) {
+        if (err.status === 401) {
+          res.setHeader(
+            'WWW-Authenticate',
+            `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
+          );
+        }
+        return res.status(err.status).json({
+          error: err.code,
+          error_description: err.message,
+        });
+      }
+      res.setHeader(
+        'WWW-Authenticate',
+        `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
+      );
+      return res.status(401).json({
+        error: 'invalid_token',
+        error_description: 'Invalid or revoked connector URL.',
+      });
+    }
+  });
+
+  app.delete('/mcp/c/:connectorToken', (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.post('/mcp/c/:connectorToken', mcpJsonMiddleware, async (req, res) => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    try {
+      checkMcpRateLimit(`mcp-c:${req.ip || 'unknown'}`, 600);
+      const token = String(req.params.connectorToken || '').trim();
+      return await dispatchMcpRequest(req, res, token, baseUrl);
+    } catch (err) {
+      setMcpCorsHeaders(res);
+      if (err instanceof OAuthEnrollmentError || err instanceof MemoryMcpError) {
+        if (err.status === 401) {
+          res.setHeader(
+            'WWW-Authenticate',
+            `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
+          );
+        }
+        return res.status(err.status).json({
+          error: err.code,
+          error_description: err.message,
+        });
+      }
+      return res.status(500).json({
+        error: 'mcp_error',
+        error_description: err instanceof Error ? err.message : 'MCP execution failed.',
+      });
+    }
+  });
+
+  app.get('/mcp/c/:connectorToken/openapi.json', async (req, res) => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    setMcpCorsHeaders(res);
+    try {
+      checkMcpRateLimit(`mcp-openapi:${req.ip || 'unknown'}`, 60);
+      const token = String(req.params.connectorToken || '').trim();
+      const { connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      return res.json(buildOpenApiSpecForConnector(baseUrl, token, connectorEntry));
+    } catch (err) {
+      if (err instanceof OAuthEnrollmentError || err instanceof MemoryMcpError) {
+        return res.status(err.status).json({
+          error: err.code,
+          error_description: err.message,
+        });
+      }
+      return res.status(401).json({
+        error: 'invalid_token',
+        error_description: 'Invalid or revoked connector OpenAPI URL.',
+      });
+    }
+  });
+
+  const serveClaudeDesktopBundle = async (req: Request, res: Response, ext: 'dxt' | 'mcpb') => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    setMcpCorsHeaders(res);
+    try {
+      checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
+      const token = String(req.params.connectorToken || '').trim();
+      const { connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      const cleanBase = baseUrl.replace(/\/+$/, '');
+      const mcpUrl = `${cleanBase}/mcp/c/${token}`;
+      const zipBuf = buildClaudeDesktopBundleZip(mcpUrl, connectorEntry.displayName);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="briand.${ext}"`);
+      res.setHeader('Content-Length', String(zipBuf.length));
+      return res.status(200).send(zipBuf);
+    } catch (err) {
+      if (err instanceof OAuthEnrollmentError || err instanceof MemoryMcpError) {
+        return res.status(err.status).json({
+          error: err.code,
+          error_description: err.message,
+        });
+      }
+      return res.status(401).json({
+        error: 'invalid_token',
+        error_description: 'Invalid or revoked connector bundle URL.',
+      });
+    }
+  };
+
+  app.get('/mcp/c/:connectorToken/briand.dxt', (req, res) =>
+    void serveClaudeDesktopBundle(req, res, 'dxt'),
+  );
+  app.get('/mcp/c/:connectorToken/briand.mcpb', (req, res) =>
+    void serveClaudeDesktopBundle(req, res, 'mcpb'),
+  );
+  app.get('/mcp/c/:connectorToken/enbox.dxt', (req, res) =>
+    void serveClaudeDesktopBundle(req, res, 'dxt'),
+  );
+  app.get('/mcp/c/:connectorToken/enbox.mcpb', (req, res) =>
+    void serveClaudeDesktopBundle(req, res, 'mcpb'),
+  );
+
+  app.post(
+    '/mcp/c/:connectorToken/tools/:toolName',
+    mcpJsonMiddleware,
+    async (req, res) => {
+      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+      setMcpCorsHeaders(res);
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) controller.abort();
+      };
+      res.on('close', onClose);
+      try {
+        checkMcpRateLimit(`mcp-tool:${req.ip || 'unknown'}`, 600);
+        const token = String(req.params.connectorToken || '').trim();
+        const toolName = String(req.params.toolName || '').trim();
+        const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(
+          token,
+          `${baseUrl}/mcp`,
+        );
+        checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
+        checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
+        const mcpServer = await registry.getServerForConnector(
+          connectorEntry.ownerDid,
+          connectorEntry.entryId,
+        );
+        const toolArgs =
+          req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+            ? (req.body as Record<string, unknown>)
+            : {};
+        const output = await mcpServer.callTool(toolName, toolArgs, {
+          expectedGrantGeneration: claims.grant_generation,
+          grantedScopes: String(claims.scope || '').split(/\s+/).filter(Boolean),
+          signal: controller.signal,
+        });
+        return res.json(output);
+      } catch (err) {
+        if (err instanceof OAuthEnrollmentError || err instanceof MemoryMcpError) {
+          if (err.status === 401) {
+            res.setHeader(
+              'WWW-Authenticate',
+              `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
+            );
+          }
+          return res.status(err.status).json({
+            error: err.code,
+            error_description: err.message,
+          });
+        }
+        return res.status(500).json({
+          error: 'mcp_error',
+          error_description: err instanceof Error ? err.message : 'Tool execution failed.',
+        });
+      } finally {
+        res.off('close', onClose);
+      }
+    },
+  );
+
+  // Browser-authenticated Connected Tools management endpoints
+  const connectorApiRouter = express.Router();
+  const requireBrowserAccount = (req: Request): string => {
+    const owner = auth.account(req);
+    if (!owner) {
+      throw new TurnError(401, 'Verify this browser’s account before managing connected tools.');
+    }
+    return owner;
+  };
+
+  connectorApiRouter.get('/', async (req, res, next) => {
+    try {
+      const ownerDid =
+        req.query.connections === '1'
+          ? await auth.requireManagement(req, { fresh: true })
+          : requireBrowserAccount(req);
+      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+      const connectors = oauthIssuer.connectController.listConnectorsForOwner(ownerDid);
+      // Personal connector URLs embed a fresh bearer token, so mint them only for
+      // the page that shows them (`?connections=1`), never for background refreshes.
+      const connections: Record<string, ConnectorConnectionBundle> = {};
+      for (const conn of req.query.connections === '1' ? connectors : []) {
+        if (!conn.revokedAt) {
+          try {
+            connections[conn.clientId] = await buildConnectorConnectionBundle(
+              oauthIssuer,
+              baseUrl,
+              conn,
+            );
+          } catch {
+            /* Skip if bundle cannot be minted */
+          }
+        }
+      }
+      const serverProposals = registry.staging.listProposalsForOwner(ownerDid, {
+        status: 'pending',
+      });
+      const preparedDrafts = registry.staging.listDraftsForOwner(ownerDid, {
+        status: 'pending',
+      });
+      res.json({
+        connectors,
+        connections,
+        unreviewedProposals: serverProposals.map(p => p.memory),
+        serverProposals,
+        preparedDrafts,
+        backgroundSync: Boolean(options.background),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  connectorApiRouter.post('/enroll', async (req, res, next) => {
+    try {
+      const ownerDid = requireBrowserAccount(req);
+      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const requestedProtocols = Array.isArray(body.allowedProtocols)
+        ? body.allowedProtocols.map(String)
+        : [ASSISTANT_PROTOCOL_URI];
+      const forbidden = requestedProtocols.find(
+        uri => isReservedModule(uri) && uri !== ASSISTANT_PROTOCOL_URI && uri !== DATA_PROTOCOL_URI,
+      );
+      if (forbidden) {
+        throw new TurnError(400, 'Forbidden reserved module in allowedProtocols.');
+      }
+      // Never pass caller-supplied verifiedOrigin; connectController enforces CIMD-only verifiedOrigin.
+      const entry = await oauthIssuer.connectController.upsertConnectorEntry({
+        ownerDid,
+        clientId: String(body.clientId || 'claude-code'),
+        displayName: String(body.displayName || body.clientId || 'Claude Code'),
+        allowedProtocols: requestedProtocols,
+        allowedMemoryScopes: Array.isArray(body.allowedMemoryScopes)
+          ? (body.allowedMemoryScopes.map(String) as ConnectorMemoryScope[])
+          : [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+        delegatedGrant:
+          body.delegatedGrant && typeof body.delegatedGrant === 'object'
+            ? (body.delegatedGrant as Record<string, unknown>)
+            : { scope: 'connector-delegated' },
+      });
+      const connection = await buildConnectorConnectionBundle(oauthIssuer, baseUrl, entry);
+      res.status(201).json({ connector: entry, connection });
+    } catch (err) {
+      if (err instanceof OAuthEnrollmentError) {
+        return next(new TurnError(err.status, err.message));
+      }
+      next(err);
+    }
+  });
+
+  connectorApiRouter.post('/:entryId/token', async (req, res, next) => {
+    try {
+      const ownerDid = requireBrowserAccount(req);
+      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+      const entryId = String(req.params.entryId || '').trim();
+      const entry = oauthIssuer.connectController.getConnectorById(entryId);
+      if (!entry || entry.ownerDid !== ownerDid || entry.revokedAt) {
+        throw new TurnError(404, 'Active connector registration entry not found.');
+      }
+      const connection = await buildConnectorConnectionBundle(oauthIssuer, baseUrl, entry);
+      res.json({ connector: entry, connection });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  connectorApiRouter.post('/enroll/start', async (req, res, next) => {
+    try {
+      const ownerDid = requireBrowserAccount(req);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const clientId = String(body.clientId || 'claude-code').trim();
+      const displayName = String(body.displayName || clientId).trim().slice(0, 120);
+      const requestedProtocols = Array.isArray(body.allowedProtocols)
+        ? body.allowedProtocols.map(String)
+        : [];
+      const allowedMemoryScopes = Array.isArray(body.allowedMemoryScopes)
+        ? (body.allowedMemoryScopes.map(String) as ConnectorMemoryScope[])
+        : [...DEFAULT_CONNECTOR_MEMORY_SCOPES];
+
+      const created = await oauthIssuer.walletTransactions.beginConnectTransaction({
+        mode: 'delegate-read',
+        appName: displayName,
+        scopeProtocols: requestedProtocols,
+        expectedOwnerDid: ownerDid,
+        transportBaseUrl: resolveSafeBaseUrl(oauthIssuer, req),
+        connectorMeta: {
+          clientId,
+          displayName,
+          allowedMemoryScopes,
+          allowedProtocols: requestedProtocols,
+        },
+      });
+
+      res.status(201).json({
+        transactionId: created.transactionId,
+        walletUri: created.connectUri,
+        requestUri: created.authorizeUrl,
+        expiresAt: new Date(created.expiresAt).toISOString(),
+      });
+    } catch (err) {
+      if (err instanceof WalletConnectError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      next(err);
+    }
+  });
+
+  connectorApiRouter.get('/enroll/:transactionId/status', (req, res, next) => {
+    try {
+      const ownerDid = requireBrowserAccount(req);
+      const txId = String(req.params.transactionId || '').trim();
+      const status = oauthIssuer.walletTransactions.getTransactionStatus(txId);
+      if (status.expectedOwnerDid !== ownerDid) {
+        return res.status(404).json({ error: 'Wallet transaction not found.', code: 'transaction-not-found' });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        transactionId: status.transactionId,
+        status: status.status,
+        hasWalletResponse: status.hasWalletResponse,
+        verificationSymbols: status.verificationSymbols ?? null,
+        expiresAt: new Date(status.expiresAt).toISOString(),
+      });
+    } catch (err) {
+      if (err instanceof WalletConnectError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      next(err);
+    }
+  });
+
+  connectorApiRouter.post('/enroll/verify', async (req, res, next) => {
+    try {
+      const ownerDid = requireBrowserAccount(req);
+      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const transactionId = String(body.transactionId || '').trim();
+
+      const claimed = await oauthIssuer.walletTransactions.verifyAndClaim({
+        transactionId,
+      });
+      if (claimed.session.ownerDid !== ownerDid) {
+        throw new TurnError(403, 'Wallet approval DID does not match the connected browser account.');
+      }
+      const completed = oauthIssuer.walletTransactions.completeClaimedTransaction({
+        transactionId,
+        claimToken: claimed.claimToken,
+      });
+
+      const meta = completed.connectorMeta;
+      const clientId = meta?.clientId || 'claude-code';
+      const displayName = meta?.displayName || clientId;
+      const session = completed.session;
+      const nowIso = new Date().toISOString();
+
+      const connector = await oauthIssuer.connectController.upsertConnectorEntry({
+        ownerDid,
+        clientId,
+        displayName,
+        allowedProtocols:
+          session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI],
+        allowedMemoryScopes: meta?.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+        delegatedGrant: {
+          protocol: ASSISTANT_PROTOCOL_URI,
+          scope: 'wallet-connect-delegated',
+        },
+        providerDid: session.providerDid,
+        delegatePortableDid: session.delegatePortableDid,
+        delegateGrants: session.delegateGrants,
+        sessionRevocations: session.sessionRevocations,
+        dwnEndpoints: session.dwnEndpoints,
+        scopeProtocols: session.scopeProtocols,
+        delegatedSession: {
+          ownerDid: session.ownerDid,
+          providerDid: session.providerDid,
+          delegatePortableDid: session.delegatePortableDid,
+          delegateGrants: session.delegateGrants,
+          sessionRevocations: session.sessionRevocations,
+          dwnEndpoints: session.dwnEndpoints,
+          scopeProtocols: session.scopeProtocols,
+          createdAt: nowIso,
+        },
+      });
+
+      const connection = await buildConnectorConnectionBundle(oauthIssuer, baseUrl, connector);
+      res.json({ connector, connection });
+    } catch (err) {
+      if (err instanceof WalletConnectError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      next(err);
+    }
+  });
+
+  connectorApiRouter.post('/proposals/:proposalId/verdict', (req, res, next) => {
+    try {
+      const ownerDid = requireBrowserAccount(req);
+      const proposalId = String(req.params.proposalId || '');
+      const body = (req.body || {}) as Record<string, unknown>;
+      const verdict = body.verdict === 'confirmed' || body.verdict === 'dismissed' ? body.verdict : undefined;
+      if (!verdict) {
+        throw new TurnError(400, 'verdict must be "confirmed" or "dismissed".');
+      }
+      const committedRecordId =
+        typeof body.committedRecordId === 'string' && body.committedRecordId.trim()
+          ? body.committedRecordId.trim()
+          : undefined;
+      const updated = registry.staging.applyProposalVerdict({
+        ownerDid,
+        proposalId,
+        verdict,
+        committedRecordId,
+      });
+      if (!updated) {
+        throw new TurnError(404, 'Staged memory proposal not found.');
+      }
+      res.json({ proposal: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  connectorApiRouter.post('/drafts/:draftId/verdict', (req, res, next) => {
+    try {
+      const ownerDid = requireBrowserAccount(req);
+      const draftId = String(req.params.draftId || '');
+      const body = (req.body || {}) as Record<string, unknown>;
+      const verdict = body.verdict === 'confirmed' || body.verdict === 'dismissed' ? body.verdict : undefined;
+      if (!verdict) {
+        throw new TurnError(400, 'verdict must be "confirmed" or "dismissed".');
+      }
+      const committedRecordId =
+        typeof body.committedRecordId === 'string' && body.committedRecordId.trim()
+          ? body.committedRecordId.trim()
+          : undefined;
+      const updated = registry.staging.applyDraftVerdict({
+        ownerDid,
+        draftId,
+        verdict,
+        committedRecordId,
+      });
+      if (!updated) {
+        throw new TurnError(404, 'Prepared draft not found.');
+      }
+      res.json({ draft: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  connectorApiRouter.post('/:entryId/revoke', (req, res, next) => {
+    try {
+      const ownerDid = requireBrowserAccount(req);
+      const entryId = String(req.params.entryId || '');
+      const revoked = oauthIssuer.revokeConnector(ownerDid, entryId);
+      if (!revoked) {
+        throw new TurnError(404, 'Connector registration entry not found.');
+      }
+      res.json({ connector: revoked });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.use('/api/connectors', connectorApiRouter);
+
+  return registry;
+}

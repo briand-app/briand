@@ -1,0 +1,217 @@
+import { Router, type Request } from 'express';
+import { BACKGROUND_JOB_KINDS, type BackgroundJobKind } from '@briand/shared/background-jobs';
+import { moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
+import { isRecord, protocolPaths } from '@briand/shared/record-schema';
+import { createHash } from 'node:crypto';
+import type { BackgroundWorkspace, ReviewDecision } from './background-workspace.js';
+import type { ChangeFeed } from './change-feed.js';
+import type { InferenceAuth } from './inference-auth.js';
+import { TurnError } from './inference-turns.js';
+import { JobExecutionError, JobWaitError } from './background-job-runner.js';
+import { sourceArchiveZip } from './zip-archive.js';
+import { detectCredentialLeak } from '@briand/shared/memory';
+
+const string = (value: unknown, label: string, max = 240): string => {
+  if (typeof value !== 'string' || !value.trim() || value.length > max) throw new TurnError(400, `Invalid ${label}.`);
+  return value.trim();
+};
+function exact(body: unknown, fields: string[]): asserts body is Record<string, any> {
+  if (!isRecord(body) || Object.keys(body).some(key => !fields.includes(key))) throw new TurnError(400, 'Unsupported request fields.');
+}
+export function createBackgroundRouter(options: { auth: InferenceAuth; workspace: BackgroundWorkspace; changes?: ChangeFeed }): Router {
+  const router = Router();
+  const { workspace } = options;
+  const owner = (req: Request) => {
+    const id = options.auth.account(req);
+    if (!id) throw new TurnError(401, 'Connect your wallet before using background work.');
+    return id;
+  };
+  router.use(async (req, _res, next) => { try { await options.auth.requireManagement(req); next(); } catch (error) { next(error); } });
+  router.get('/jobs', (req, res) => res.json({ jobs: workspace.coordinator.jobs.list(owner(req)), inferenceReady: Boolean(workspace.inference) }));
+  // Without `after`, returns only the cursor, so a client can start watching from now.
+  router.get('/events', (req, res) => {
+    const jobs = workspace.coordinator.jobs, id = owner(req);
+    const cursor = jobs.latestEventSequence(id);
+    res.json({ events: req.query.after === undefined ? [] : jobs.events(id, Number(req.query.after)), cursor });
+  });
+  // One long-lived stream per tab announcing which topics changed (see ChangeFeed).
+  router.get('/stream', (req, res) => {
+    const id = owner(req);
+    const stillAuthorized = async () => (await options.auth.requireManagement(req)) === id;
+    if (!options.changes?.open(id, res, stillAuthorized)) throw new TurnError(503, 'Live updates are unavailable. Reload to retry.');
+  });
+  router.get('/jobs/:id', (req, res) => res.json({ job: workspace.coordinator.jobs.get(owner(req), string(req.params.id, 'job ID')) }));
+  router.post('/jobs', (req, res) => {
+    exact(req.body, ['kind', 'input', 'requestId']);
+    const kind = string(req.body.kind, 'job kind') as BackgroundJobKind;
+    if (!BACKGROUND_JOB_KINDS.includes(kind)) throw new TurnError(400, 'Unsupported background job.');
+    if (['conversation.sync', 'memory.propose', 'module.access', 'records.read'].includes(kind)) throw new TurnError(400, 'This job is submitted through its authenticated connector.');
+    let input = req.body.input;
+    if (kind === 'capture.records') {
+      if (!isRecord(input)) throw new TurnError(400, 'Provide capture evidence.');
+      input = { ...input, source: 'site', actorId: owner(req) };
+    }
+    const job = workspace.submit(owner(req), kind, input, string(req.body.requestId, 'request ID', 160), { channel: 'site', actorId: options.auth.principal(req)! });
+    res.status(202).json({ job });
+  });
+  router.post('/jobs/:id/retry', (req, res) => {
+    const job = workspace.coordinator.jobs.resume(owner(req), string(req.params.id, 'job ID'));
+    workspace.coordinator.jobRunner.tick(); res.status(202).json({ job });
+  });
+  router.post('/jobs/:id/cancel', (req, res) => res.json({ job: workspace.coordinator.jobRunner.cancel(owner(req), string(req.params.id, 'job ID')) }));
+  router.post('/jobs/:id/authorize', async (req, res) => {
+    exact(req.body, ['modules', 'access']);
+    const { modules, access } = req.body;
+    if (!Array.isArray(modules) || modules.length < 1 || new Set(modules).size !== modules.length ||
+      modules.some(uri => typeof uri !== 'string' || uri.length > 2048 || !uri.startsWith('https://')) || !['read', 'write', 'delete'].includes(access)) {
+      throw new TurnError(400, 'Choose the permissions shown on the request.');
+    }
+    res.status(202).json({ job: await workspace.authorizeJob(owner(req), string(req.params.id, 'job ID'), modules, access) });
+  });
+  router.post('/jobs/:id/answer', (req, res) => {
+    exact(req.body, ['answer', 'approveSharing']);
+    const answer = string(req.body.answer, 'answer', 4000);
+    if (detectCredentialLeak(answer).leaked) throw new TurnError(400, 'Do not put credentials in an app decision. Describe the required connection instead.');
+    const job = workspace.coordinator.jobs.answer(owner(req), string(req.params.id, 'job ID'), answer, req.body.approveSharing === true);
+    workspace.coordinator.jobRunner.tick(); res.status(202).json({ job });
+  });
+  router.post('/session', async (req, res) => {
+    exact(req.body, ['grantGeneration', 'allowedProtocols', 'envelope']);
+    const id = owner(req);
+    const result = await workspace.registerSession(id, req.body as any);
+    options.changes?.notify(id, 'reviews');
+    res.json(result);
+  });
+  router.get('/session', async (req, res) => {
+    try { res.json(await workspace.data(owner(req), { operation: 'status' })); }
+    catch (error) {
+      // A valid Briand login can have no worker copy yet. New clients represent
+      // that setup state explicitly; preserve the older client's 401 contract.
+      if (req.query.state === '1' && ['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes((error as { code?: string }).code ?? '')) { res.json({ ready: false, modules: [] }); return; }
+      throw error;
+    }
+  });
+  router.delete('/session', async (req, res) => { await workspace.disable(owner(req)); res.json({ stopped: true }); });
+  router.get('/access', async (req, res) => {
+    const module = string(req.query.module, 'module URI', 2048);
+    const access = req.query.access;
+    if (!module.startsWith('https://') || (access !== 'read' && access !== 'write' && access !== 'delete')) throw new TurnError(400, 'Invalid permission request.');
+    try { res.json(await workspace.data(owner(req), { operation: 'check-access', module, access })); }
+    catch (error) {
+      if (['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED', 'BACKGROUND_MODULE_OUTDATED'].includes((error as { code?: string }).code ?? '')) res.json({ ready: false });
+      else throw error;
+    }
+  });
+  router.get('/directory', async (req, res) => {
+    let entries;
+    let backgroundConnected = true;
+    try { entries = await workspace.capture.directory(owner(req)); }
+    catch (error) {
+      const code = (error as { code?: string }).code;
+      if (!['NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'REVOKED'].includes(code ?? '')) throw error;
+      entries = moduleDirectory(); backgroundConnected = false;
+    }
+    res.json({ backgroundConnected, modules: entries.map(item => ({ ...item.bundle, capture: item.capture, fingerprint: createHash('sha256').update(moduleFingerprintSource(item.bundle)).digest('hex'), paths: protocolPaths(item.bundle) })) });
+  });
+  router.get('/policies', async (req, res) => res.json({ policies: await workspace.capture.policies(owner(req)) }));
+  router.get('/records', async (req, res) => {
+    const module = string(req.query.module, 'module URI', 2048), path = string(req.query.path, 'record path', 256);
+    const parentContextId = req.query.parentContextId === undefined ? undefined : string(req.query.parentContextId, 'parent context', 600);
+    res.json(await workspace.data(owner(req), { operation: 'query', module, path, parentContextId, limit: 100 }));
+  });
+  router.post('/policies', async (req, res) => {
+    exact(req.body, ['module', 'mode', 'requestId']);
+    res.json({ policy: await workspace.setPolicy(owner(req), string(req.body.module, 'module URI', 2048), req.body.mode, string(req.body.requestId, 'request ID', 160)) });
+  });
+  // Reviews and receipts live in the wallet and are read through Briand's background session.
+  // Right after a wallet connects that session may not be sealed yet: there is simply nothing
+  // to list, which is not an authentication failure.
+  const beforeBackgroundSession = async <T>(read: () => Promise<T[]>) => {
+    try { return { items: await read(), backgroundConnected: true }; }
+    catch (error) {
+      if (!['NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'REVOKED'].includes((error as { code?: string }).code ?? '')) throw error;
+      return { items: [] as T[], backgroundConnected: false };
+    }
+  };
+  router.get('/receipts', async (req, res) => {
+    const { items, backgroundConnected } = await beforeBackgroundSession(() => workspace.receipts(owner(req)));
+    res.json({ receipts: items, backgroundConnected });
+  });
+  router.get('/reviews', async (req, res) => {
+    const { items, backgroundConnected } = await beforeBackgroundSession(() => workspace.reviews(owner(req)));
+    res.json({ reviews: items, backgroundConnected });
+  });
+  // One request's records are decided together; the single-review form is kept for older tabs.
+  const reviewDecision = (value: unknown): ReviewDecision => {
+    if (!isRecord(value)) throw new TurnError(400, 'Invalid review decision.');
+    exact(value, ['reviewId', 'verdict', 'data', 'recordId']);
+    if (!['approved', 'dismissed'].includes(value.verdict as string) || (value.data !== undefined && !isRecord(value.data))) throw new TurnError(400, 'Invalid review decision.');
+    return { reviewId: string(value.reviewId, 'review ID'), verdict: value.verdict as ReviewDecision['verdict'], ...(value.data ? { data: value.data as Record<string, unknown> } : {}),
+      ...(value.recordId === undefined ? {} : { recordId: string(value.recordId, 'record ID') }) };
+  };
+  router.post('/reviews', async (req, res) => {
+    exact(req.body, ['decisions', 'requestId']);
+    if (!Array.isArray(req.body.decisions) || !req.body.decisions.length || req.body.decisions.length > 50) throw new TurnError(400, 'Decide between one and 50 reviews at a time.');
+    res.json({ reviews: await workspace.decideReviews(owner(req), req.body.decisions.map(reviewDecision), string(req.body.requestId, 'request ID', 160)) });
+  });
+  router.post('/reviews/:id', async (req, res) => {
+    exact(req.body, ['verdict', 'data', 'requestId', 'recordId']);
+    const { requestId, ...decision } = req.body;
+    const [review] = await workspace.decideReviews(owner(req), [reviewDecision({ ...decision, reviewId: req.params.id })], string(requestId, 'request ID', 160));
+    res.json({ review });
+  });
+  router.get('/apps', async (req, res) => res.json(await workspace.apps(owner(req))));
+  router.delete('/apps/:id', async (req, res) => {
+    res.json(await workspace.deleteApp(owner(req), string(req.params.id, 'app ID')));
+  });
+  router.get('/apps/:id/versions', async (req, res) => {
+    const versions = await workspace.microapps.versions(owner(req), string(req.params.id, 'app ID'));
+    res.json({ versions: versions.map(({ sourceArchive: _archive, source: _source, ...version }) => version) });
+  });
+  router.get('/apps/:id/versions/:version/artifact', async (req, res) => {
+    const artifact = await workspace.microapps.artifact(owner(req), string(req.params.id, 'app ID'), string(req.params.version, 'version ID'));
+    const { sourceArchive: _source, ...response } = artifact;
+    if (req.query.preview === '1') {
+      // Screenshot-enabled artifacts only need the manifest for external-service disclosure;
+      // older artifacts retain the interactive preview bundle.
+      const previewFiles = response.previews?.length
+        ? new Set(['manifest.json'])
+        : new Set(['manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'app.js']);
+      res.json({ ...response, files: response.files.filter(file => previewFiles.has(file.path)) });
+    } else res.json(response);
+  });
+  router.get('/apps/:id/versions/:version/source.zip', async (req, res) => {
+    const versions = await workspace.microapps.versions(owner(req), string(req.params.id, 'app ID'));
+    const version = versions.find(version => version.versionId === req.params.version);
+    if (!version) throw new TurnError(404, 'App version not found.');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${version.appId}-${version.versionId}.zip"`);
+    res.send(sourceArchiveZip(version.sourceArchive));
+  });
+  router.post('/apps/:id/refresh-schedule', async (req, res) => {
+    exact(req.body, ['intervalMinutes', 'enabled']);
+    const appId = string(req.params.id, 'app ID');
+    const app = (await workspace.apps(owner(req))).apps.find(app => app.appId === appId);
+    if (!app) throw new TurnError(404, 'App not found.');
+    if (!Number.isInteger(req.body.intervalMinutes) || req.body.intervalMinutes < 5 || req.body.intervalMinutes > 10080 || typeof req.body.enabled !== 'boolean') throw new TurnError(400, 'Choose a refresh interval between five minutes and one week.');
+    const schedule = workspace.coordinator.jobs.upsertSchedule({ ownerDid: owner(req), id: `refresh-${createHash('sha256').update(owner(req) + '\0' + appId).digest('hex').slice(0, 32)}`, kind: 'apps.refresh', title: `Refresh ${app.name}`, input: { appId }, intervalMs: req.body.intervalMinutes * 60_000, enabled: req.body.enabled });
+    res.json({ schedule });
+  });
+  router.get('/apps/:id/refresh-schedule', async (req, res) => {
+    const appId = string(req.params.id, 'app ID');
+    const scheduleId = `refresh-${createHash('sha256').update(owner(req) + '\0' + appId).digest('hex').slice(0, 32)}`;
+    res.json({ schedule: workspace.coordinator.jobs.listSchedules(owner(req)).find(schedule => schedule.id === scheduleId) ?? null });
+  });
+  router.post('/suggestions/:id/dismiss', async (req, res) => {
+    exact(req.body, ['requestId']);
+    await workspace.dismissSuggestion(owner(req), string(req.params.id, 'suggestion ID'), string(req.body.requestId, 'request ID', 160)); res.json({ ok: true });
+  });
+  router.get('/schedules', (req, res) => res.json({ schedules: workspace.coordinator.jobs.listSchedules(owner(req)) }));
+  router.delete('/schedules/:id', (req, res) => { workspace.coordinator.jobs.deleteSchedule(owner(req), string(req.params.id, 'schedule ID')); res.json({ ok: true }); });
+  router.use((error: unknown, _req: Request, _res: unknown, next: (error?: unknown) => void) => {
+    if (error instanceof JobWaitError) return next(Object.assign(new TurnError(error.status === 'waiting_permission' ? 403 : error.status === 'waiting_configuration' ? 503 : 409, error.message), { code: error.code }));
+    if (error instanceof JobExecutionError) return next(Object.assign(new TurnError(error.retryable ? 503 : 422, error.message), { code: error.code }));
+    next(error);
+  });
+  return router;
+}

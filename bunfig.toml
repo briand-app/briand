@@ -1,0 +1,7 @@
+[install]
+peer = true
+linker = "hoisted"
+
+[install.scopes]
+"@enbox" = { }
+"@briand" = { }

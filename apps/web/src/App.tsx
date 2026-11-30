@@ -1,0 +1,3067 @@
+import {
+  Fragment,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ClipboardEvent,
+  type ComponentPropsWithoutRef,
+  type DragEvent,
+  type FormEvent,
+} from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Database,
+  Flag,
+  Inbox,
+  LayoutGrid,
+  ListChecks,
+  LoaderCircle,
+  Menu,
+  MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  TrendingUp,
+  Wallet,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  api,
+  API_BASE,
+  ApiError,
+  type Activity,
+  type Conversation,
+  type Memory,
+  type Message,
+  type ProtocolAction,
+  type Run,
+  type Status,
+} from './api';
+import MemoryPanel from './MemoryPanel';
+import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
+import { browserData, browserProtocols } from './enbox-client';
+import {
+  clearPendingRecordWorkflow,
+  loadPendingRecordWorkflow,
+  savePendingRecordWorkflow,
+  toResumedProtocolAction,
+} from './record-workflow';
+import {
+  confirmPreparedConnectorDraft,
+  gatewayApi,
+} from './approval-service';
+import { executeCleanForget, previewCleanForget } from './purge-service';
+import type { PurgePreviewPlan } from '@briand/shared/purge-plan';
+import { fetchRemoteInboxSnapshot, type PreparedConnectorModuleDraft } from './inbox-service';
+import { serviceWorkerUpdates } from './browser-startup';
+import { runBackgroundAssistant } from './background-assistant';
+import { backgroundApi, browserBackground, describeBackgroundStage, useBackgroundConnection } from './background-client';
+import { useBackgroundJobs } from './use-background-jobs';
+import { watchChanges } from './change-stream';
+import { isTerminalJob, type BackgroundJob, type JobProgressStep } from '@briand/shared/background-jobs';
+import { isRecord } from '@briand/shared/record-schema';
+import { BriandMark, BriandWordmark } from './BriandMark';
+import { AppBuildCard, CollectionApp, messageAppJobs } from './ContextApp';
+import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
+import { turnStep } from './job-progress';
+import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
+import { cancelJob } from './job-access';
+import { setStarterHandoffToken, withApprovalReason } from './wallet-approval';
+import { LocalSearchPanel } from './LocalSearchPanel';
+import { LocalMemoryIndex, type IndexHit } from './memory-index';
+import { attachBrowserIndexUpdates, refreshBrowserIndex, restrictBrowserIndex } from './index-data';
+import { findDirectoryBundle } from './browser-protocols';
+import { browserProfile, hasSeenProfileOnboarding, markProfileOnboardingSeen, type UserProfile } from './profile-service';
+import AttachmentComposer, {
+  AttachmentPicker,
+  applyAttachmentProgress,
+  type DraftAttachment,
+} from './AttachmentComposer';
+import MessageAttachments from './MessageAttachments';
+import { browserAttachments } from './attachment-store';
+import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { sanitizeAttachmentRefs, validateAttachmentBatch, type AttachmentRef } from '@briand/shared/attachments';
+import type { ConversationDraftIds } from './conversation-records';
+import { browserConversationCrdt } from './conversation-crdt';
+import { CopyButton, EmptyState, Modal, PanelFallback, errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode } from './ui';
+import { OnboardingFlow } from './OnboardingFlow';
+import { MessageActions, MessageSources, actionRecords } from './MessageActions';
+import ResponseDetails from './ResponseDetails';
+import FeedbackDialog from './FeedbackDialog';
+import { collectConversationTraces, jobConversationId } from './trace-bundle';
+import type { FeedbackFailureContext, FeedbackRating, FeedbackRecord } from '@briand/shared/traces';
+import ConversationImport from './ConversationImport';
+import { Sidebar, WorkspaceNavigation, initialView, primaryView, type PrimaryView, type WorkspaceView } from './Sidebar';
+import { stripDsmlMarkup } from '@briand/shared/worker-triggers';
+import { setServerAppModelVariants } from './app-ab';
+import { ensureInferenceSession, retrySignInNow } from './inference-auth';
+import type { AccountOverviewResponse } from '@briand/shared/account-overview';
+import type { RedeemEntitlementsResponse } from './api';
+import {
+  createStarterStorageMessageListener,
+  getOnboardingMintCredits,
+  getOnboardingMintTokens,
+  getPendingBriandTokens,
+  getPendingInviteCode,
+  getSavedMintChangeCredits,
+  hasOnboardingStorageSplit,
+  migrateOnboardingTokensToOwner,
+  planBriandAllocation,
+  prepareOnboardingStorageHandoff,
+  reclaimUnusedOnboardingStorageSplit,
+  redeemInviteForBriand,
+  retryPendingBriandTokens,
+  setPendingInviteCode,
+  type BlindToken,
+  type InvitePreview,
+} from './mint-client';
+
+const ProtocolPanel = lazy(() => import('./ProtocolPanel'));
+const PersonalAppsPanel = lazy(() => import('./PersonalAppsPanel'));
+const DataDirectoryPanel = lazy(() => import('./DataDirectoryPanel'));
+const BackgroundActivityPanel = lazy(() => import('./BackgroundActivityPanel'));
+const InboxPanel = lazy(() => import('./InboxPanel'));
+const ConnectorPanel = lazy(() => import('./ConnectorPanel'));
+const SettingsPage = lazy(() => import('./SettingsPage'));
+const ProfileWizard = lazy(() => import('./ProfileWizard'));
+
+const prompts = [
+  { icon: TrendingUp, title: 'Save a watchlist', hint: 'Track stocks you care about', text: 'Keep track of these stocks for me: ' },
+  { icon: ListChecks, title: 'Find a saved task', hint: 'Ask about anything you have saved', text: 'Which tasks have I saved that still need my attention?' },
+  { icon: LayoutGrid, title: 'Build a personal app', hint: 'Turn your data into a tool', text: 'Build me an app that uses my saved tasks to help me decide what to work on today.' },
+];
+
+/** GitHub-flavored markdown: tables, task lists and strikethrough in replies. */
+const markdownPlugins = [remarkGfm];
+const markdownComponents = {
+  table: ({ children, ...props }: ComponentPropsWithoutRef<'table'>) => (
+    <div className="table-scroll"><table {...props}>{children}</table></div>
+  ),
+};
+
+export default function App() {
+  const backgroundConnection = useBackgroundConnection();
+  const appUpdate = useSyncExternalStore(
+    serviceWorkerUpdates.subscribe,
+    serviceWorkerUpdates.getSnapshot,
+    serviceWorkerUpdates.getSnapshot,
+  );
+  const [dismissedUpdate, setDismissedUpdate] = useState(false);
+  useEffect(() => {
+    if (!appUpdate.available) setDismissedUpdate(false);
+  }, [appUpdate.available]);
+  const [protocolUpdateBlocked, setProtocolUpdateBlocked] = useState(false);
+  const [serverStatus, setServerStatus] = useState<Status | null>(null);
+  const [offline, setOffline] = useState(() => typeof navigator !== 'undefined' && navigator.onLine === false);
+  const refreshStatus = useCallback(async () => {
+    const s = await api<Status>('/status');
+    setServerAppModelVariants(s.appModelVariants ?? []);
+    setServerStatus(s);
+    return s;
+  }, []);
+  useEffect(() => {
+    const onOnline = () => {
+      setOffline(false);
+      retrySignInNow();
+      void refreshStatus().catch(() => {});
+    };
+    const onOffline = () => setOffline(true);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [refreshStatus]);
+  const browser = useSyncExternalStore(
+    browserData.subscribe,
+    browserData.getSnapshot,
+    browserData.getSnapshot,
+  );
+  const dataConnected =
+    !!browser.did && (browser.phase === 'connected' || browser.phase === 'connecting');
+  const status: Status | null =
+    browser.phase === 'initializing' && !serverStatus
+      ? null
+      : {
+          ...serverStatus,
+          connected: dataConnected,
+          inferenceReady: serverStatus?.inferenceReady ?? false,
+          userDid: browser.did,
+          connection: browser.connection === 'none' ? undefined : browser.connection,
+          grantExpiresAt: browser.expiresAt,
+        };
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [memories, setMemories] = useState<Memory[]>([]);
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [feedbacks, setFeedbacks] = useState<Array<FeedbackRecord & { id?: string }>>([]);
+  const [feedbackModal, setFeedbackModal] = useState<{
+    rating: FeedbackRating;
+    targetMessageId?: string;
+    targetTraceId?: string;
+    failure?: FeedbackFailureContext;
+    conversation?: Conversation;
+    messages?: Message[];
+  } | null>(null);
+  const [draft, setDraft] = useState('');
+  const [draftAttachments, setDraftAttachments] = useState<DraftAttachment[]>([]);
+  const [attachmentsAllowed, setAttachmentsAllowed] = useState(false);
+  const [enablingAttachments, setEnablingAttachments] = useState(false);
+  const [removingAttachment, setRemovingAttachment] = useState<string | null>(null);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [loadingChat, setLoadingChat] = useState(false);
+  const [loadingData, setLoadingData] = useState(false);
+  const [error, setError] = useState('');
+  const [errorCode, setErrorCode] = useState<string | undefined>();
+  const setAppError = useCallback((problem: unknown) => {
+    setError(errorText(problem));
+    setErrorCode(errorCodeOf(problem));
+  }, []);
+  const clearAppError = useCallback(() => {
+    setError('');
+    setErrorCode(undefined);
+  }, []);
+  const [connectNote, setConnectNote] = useState('');
+  const [justConnected, setJustConnected] = useState(false);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [profileAvatarUrl, setProfileAvatarUrl] = useState<string | undefined>(undefined);
+  const [profileHeroUrl, setProfileHeroUrl] = useState<string | undefined>(undefined);
+  const [profileWizardMode, setProfileWizardMode] = useState<'onboarding' | 'edit' | null>(null);
+  const [disconnectWarning, setDisconnectWarning] = useState<string | null>(null);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [pendingInviteCode, setPendingInviteState] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const url = new URL(window.location.href);
+    const code = url.searchParams.get('invite')?.trim();
+    if (code) {
+      setPendingInviteCode(code);
+      url.searchParams.delete('invite');
+      window.history.replaceState(null, '', url);
+      return code;
+    }
+    return getPendingInviteCode();
+  });
+  const [pendingInvitePreview, setPendingInvitePreview] = useState<InvitePreview | null>(null);
+  const [onboardingCreditsReady, setOnboardingCreditsReady] = useState<number>(() => getOnboardingMintCredits());
+  const [storageAlreadySplit, setStorageAlreadySplit] = useState<boolean>(() => hasOnboardingStorageSplit());
+  const [applyingInvite, setApplyingInvite] = useState(false);
+  const [inviteAppliedNote, setInviteAppliedNote] = useState('');
+  const [inviteApplyError, setInviteApplyError] = useState('');
+  const pendingInviteCodeRef = useRef(pendingInviteCode);
+  pendingInviteCodeRef.current = pendingInviteCode;
+  const pendingInvitePreviewRef = useRef(pendingInvitePreview);
+  pendingInvitePreviewRef.current = pendingInvitePreview;
+  const applyingInvitePromiseRef = useRef<{ did: string; promise: Promise<boolean> } | null>(null);
+
+  useEffect(() => {
+    if (dataConnected && browser.phase !== 'connecting') return;
+    return createStarterStorageMessageListener({
+      getInviteCode: () => pendingInviteCodeRef.current,
+      getInviteCredits: () => pendingInvitePreviewRef.current?.credits ?? null,
+      onInviteClaimed: result => {
+        setPendingInviteCode(null);
+        setPendingInviteState(null);
+        setPendingInvitePreview(null);
+        setOnboardingCreditsReady(result.remainingCredits);
+        setStorageAlreadySplit(hasOnboardingStorageSplit());
+      },
+    });
+  }, [dataConnected, browser.phase]);
+
+  const hasSpendableSavedMintChange = (ownerDid: string): boolean =>
+    planBriandAllocation(getSavedMintChangeCredits(ownerDid), 'starter').creditsUsed > 0;
+
+  const applyOnboardingInvite = useCallback(async (ownerDid: string): Promise<boolean> => {
+    if (!ownerDid) return true;
+    if (applyingInvitePromiseRef.current?.did === ownerDid) {
+      return applyingInvitePromiseRef.current.promise;
+    }
+    const migrated = migrateOnboardingTokensToOwner(ownerDid);
+    const code = pendingInviteCodeRef.current?.trim() || undefined;
+    const pendingBriand = getPendingBriandTokens(ownerDid).length;
+    const hasSavedChange = hasSpendableSavedMintChange(ownerDid);
+    if (migrated === 0 && !code && pendingBriand === 0 && !hasSavedChange) {
+      setOnboardingCreditsReady(getOnboardingMintCredits());
+      setStorageAlreadySplit(hasOnboardingStorageSplit());
+      return true;
+    }
+
+    let task!: Promise<boolean>;
+    task = (async (): Promise<boolean> => {
+      setApplyingInvite(true);
+      setInviteApplyError('');
+      try {
+        const redeemOnGateway = async (blindTokens: readonly BlindToken[]) => {
+          const enbox = await browserData.localAccess(ownerDid);
+          retrySignInNow();
+          await ensureInferenceSession(enbox);
+          return api<RedeemEntitlementsResponse>('/entitlements/redeem', {
+            method: 'POST',
+            body: JSON.stringify({ blindTokens }),
+          });
+        };
+
+        const retried = await retryPendingBriandTokens({ ownerDid, redeemOnGateway });
+        let vmSeatActive = Boolean(retried?.status?.vmSeatActive);
+        if (!retried) {
+          try {
+            const enbox = await browserData.localAccess(ownerDid);
+            retrySignInNow();
+            await ensureInferenceSession(enbox);
+            const overview = await api<AccountOverviewResponse>('/account/overview');
+            vmSeatActive = Boolean(overview.entitlements?.vmSeatActive);
+          } catch {
+            vmSeatActive = false;
+          }
+        }
+
+        const mode = vmSeatActive ? 'llm_only' : 'starter';
+        const result = await redeemInviteForBriand({
+          ownerDid,
+          inviteCode: code,
+          mode,
+          redeemOnGateway,
+        });
+
+        setPendingInviteCode(null);
+        setPendingInviteState(null);
+        setPendingInvitePreview(null);
+        setOnboardingCreditsReady(getOnboardingMintCredits());
+
+        if (result.applied || retried) {
+          const parts: string[] = [];
+          const days = result.vmDaysAdded || (retried?.redeemed?.addedVmDays ?? 0);
+          const llmUsd = result.llmUsdAdded || ((retried?.redeemed?.addedLlmMicros ?? 0) / 1_000_000);
+          if (days > 0) parts.push(`${days}-day Workspace Pass`);
+          if (llmUsd > 0) parts.push(`$${llmUsd.toFixed(2)} AI credits`);
+          setInviteAppliedNote(
+            parts.length > 0
+              ? `Starter pack active — ${parts.join(' + ')} applied.`
+              : 'Starter pack credits applied.',
+          );
+        }
+        return true;
+      } catch (err) {
+        setInviteApplyError(errorText(err));
+        return false;
+      } finally {
+        if (applyingInvitePromiseRef.current?.promise === task) {
+          applyingInvitePromiseRef.current = null;
+        }
+        setApplyingInvite(false);
+        setStorageAlreadySplit(hasOnboardingStorageSplit());
+      }
+    })();
+
+    applyingInvitePromiseRef.current = { did: ownerDid, promise: task };
+    return task;
+  }, []);
+  const onboardingInitialized = useRef(false);
+  const previouslyConnected = useRef(false);
+  useEffect(() => {
+    if (browser.phase === 'initializing') return;
+    if (!onboardingInitialized.current) {
+      onboardingInitialized.current = true;
+      previouslyConnected.current = dataConnected;
+      return;
+    }
+    if (dataConnected && !previouslyConnected.current) {
+      previouslyConnected.current = true;
+      setConnectNote('');
+      setJustConnected(true);
+    } else if (!dataConnected && previouslyConnected.current) {
+      previouslyConnected.current = false;
+      setJustConnected(false);
+    }
+  }, [browser.phase, dataConnected]);
+  const [activities, setActivities] = useState<Activity[]>([]);
+  const [sidebar, setSidebar] = useState(false);
+  const sidebarClose = useRef<HTMLButtonElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!sidebar) return;
+    sidebarClose.current?.focus();
+    const viewport = window.matchMedia('(max-width: 760px)');
+    const resized = () => { if (!viewport.matches) setSidebar(false); };
+    viewport.addEventListener('change', resized);
+    return () => viewport.removeEventListener('change', resized);
+  }, [sidebar]);
+
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
+  function closeSidebar() {
+    setSidebar(false);
+    menuButton.current?.focus();
+  }
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(initialView);
+  const activeView = primaryView(workspaceView);
+  const dataOpen = activeView === 'data';
+  const appsOpen = activeView === 'apps';
+  const inboxOpen = activeView === 'activity';
+  const [focusedJobId, setFocusedJobId] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('view') === 'activity' ? params.get('job') || undefined : undefined;
+  });
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const target = url.searchParams.get('view');
+    if (workspaceView === target || (!target && workspaceView === 'chat')) return;
+    url.searchParams.delete('app');
+    url.searchParams.delete('version');
+    if (workspaceView !== 'chat') url.searchParams.delete('conversation');
+    url.searchParams.delete('job');
+    url.searchParams.delete('module');
+    if (workspaceView === 'chat') url.searchParams.delete('view');
+    else url.searchParams.set('view', workspaceView);
+    window.history.replaceState(null, '', url);
+    setFocusedJobId(undefined);
+  }, [workspaceView]);
+  function openActivity(jobId?: string) {
+    const url = new URL(window.location.href);
+    url.searchParams.set('view', 'activity');
+    url.searchParams.delete('module');
+    if (jobId) url.searchParams.set('job', jobId);
+    else url.searchParams.delete('job');
+    window.history.replaceState(null, '', url);
+    setFocusedJobId(jobId);
+    setDetailsOpen(false);
+    setWorkspaceView('activity');
+    setSidebar(false);
+  }
+  function navigate(view: PrimaryView) {
+    if (view === 'activity') { openActivity(); return; }
+    setDetailsOpen(false);
+    setSidebar(false);
+    setWorkspaceView(view);
+  }
+  // Cmd/Ctrl+K opens search from anywhere.
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
+        event.preventDefault();
+        navigateRef.current('search');
+      }
+    }
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, []);
+
+  function openSavedModule(module: string) {
+    const url = new URL(window.location.href);
+    url.searchParams.set('view', 'data');
+    url.searchParams.set('module', module);
+    url.searchParams.delete('job');
+    window.history.replaceState(null, '', url);
+    setDataEditorModule(undefined);
+    setProtocolAction(null);
+    setDetailsOpen(false);
+    setWorkspaceView('data');
+    setSidebar(false);
+  }
+  // A wallet approval for one more collection passes through "connecting" with the same identity. The work
+  // on screen stays as it is meanwhile: dropping it would unmount the card that asked for the approval.
+  const backgroundWork = useBackgroundJobs(browser.did, dataConnected);
+  const pendingReviews = useReviews(browser.did, dataConnected);
+  const conversationTurns = backgroundWork.jobs.filter(job =>
+    job.kind === 'assistant.turn' && !!selected && job.progress?.conversation?.id === selected);
+  const conversationWaits = conversationTurns.filter(job => job.status === 'waiting_permission' || job.status === 'waiting_review');
+  const conversationWaitReviewJobIds = new Set(conversationWaits.map(job => job.id));
+  const passiveConversationReviews = !selected
+    ? []
+    : reviewRequests(
+        pendingReviews.reviews.filter(
+          review =>
+            review.candidate.evidence?.conversationId === selected &&
+            !conversationWaitReviewJobIds.has(review.jobId),
+        ),
+      );
+  // A turn that waited on the owner and is running again is not followed by a send, so the chat shows it
+  // from the job itself: at work while it runs, and its reply the moment it finishes. The wallet's copy of
+  // the conversation can arrive later; until it does the reply would otherwise be missing.
+  const conversationWork = conversationTurns.filter(job => job.status === 'queued' || job.status === 'running');
+  const [dismissedFailedJobIds, setDismissedFailedJobIds] = useState<string[]>([]);
+  const [failedTurn, setFailedTurn] = useState<{
+    text: string;
+    messageId?: string;
+    logicalId?: string;
+    jobId?: string;
+    createdAt: string;
+    conversationId: string | null;
+    reason: 'stopped' | 'failed';
+    error?: string;
+    errorCode?: string;
+    attachments?: Message['attachments'];
+  } | null>(null);
+  const has = (list: Message[], id: unknown, logicalId?: unknown) => list.some(message => message.id === id || (!!logicalId && message.logicalId === logicalId));
+  const finishedReplies = conversationTurns.flatMap(job => {
+    const result = job.status === 'succeeded' && isRecord(job.result) ? job.result : undefined;
+    const reply = isRecord(result?.assistantMessage) ? result.assistantMessage as unknown as Message : undefined;
+    const asked = isRecord(result?.userMessage) ? result.userMessage as unknown as Message : undefined;
+    if (!reply || typeof reply.id !== 'string' || typeof reply.content !== 'string' || has(messages, reply.id, reply.logicalId)) return [];
+    // Only next to the message it answers, so a finished turn never resurfaces in a chat that no longer shows it.
+    return has(messages, asked?.id, `${job.id}-user`) || has(messages, `pending-${job.id}`) ? [reply] : [];
+  });
+  const baseShown = finishedReplies.length ? [...messages, ...finishedReplies] : messages;
+  const pendingTurnUsers = conversationTurns.flatMap(job => {
+    if (!['queued', 'running', 'waiting_permission', 'waiting_review', 'failed', 'waiting_configuration'].includes(job.status)) return [];
+    if (dismissedFailedJobIds.includes(job.id)) return [];
+    const userMessage = job.progress?.userMessage;
+    if (!isRecord(userMessage) || typeof userMessage.id !== 'string' || typeof userMessage.content !== 'string') return [];
+    if (has(baseShown, userMessage.id, userMessage.logicalId)) return [];
+    return [{
+      ...(userMessage as unknown as Message),
+      id: userMessage.id,
+      logicalId: typeof userMessage.logicalId === 'string' ? userMessage.logicalId : `${job.id}-user`,
+      conversationId: selected ?? undefined,
+      role: 'user' as const,
+      content: userMessage.content,
+      createdAt: typeof userMessage.createdAt === 'string' ? userMessage.createdAt : job.createdAt,
+    }];
+  });
+  const withPendingUsers = pendingTurnUsers.length ? [...baseShown, ...pendingTurnUsers] : baseShown;
+  const shownMessages =
+    !busy &&
+    failedTurn &&
+    failedTurn.conversationId === (selected ?? null) &&
+    !has(withPendingUsers, failedTurn.messageId, failedTurn.logicalId)
+      ? [
+          ...withPendingUsers,
+          {
+            id: failedTurn.messageId ?? `failed-${failedTurn.logicalId ?? failedTurn.createdAt}`,
+            ...(failedTurn.logicalId ? { logicalId: failedTurn.logicalId } : {}),
+            ...(selected ? { conversationId: selected } : {}),
+            role: 'user' as const,
+            content: failedTurn.text,
+            createdAt: failedTurn.createdAt,
+            ...(failedTurn.attachments?.length ? { attachments: failedTurn.attachments } : {}),
+          },
+        ]
+      : withPendingUsers;
+  // What the user last asked in this chat: the "why" on a wallet approval the turn needs.
+  const lastAsked = [...messages].reverse().find(message => message.role === 'user')?.content.trim();
+  const [remoteInboxCounts, setRemoteInboxCounts] = useState<{
+    remoteTotal: number;
+    connectorMemoryIds: string[];
+  }>({ remoteTotal: 0, connectorMemoryIds: [] });
+  const [linkedDraft, setLinkedDraft] = useState<PreparedConnectorModuleDraft>();
+  const [mcpApprovalOpen, setMcpApprovalOpen] = useState<boolean>(
+    () =>
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).has('approveDraft'),
+  );
+  const [mcpApproving, setMcpApproving] = useState(false);
+  const [savedDraftModule, setSavedDraftModule] = useState<string>();
+  const [mcpApprovalError, setMcpApprovalError] = useState('');
+  const [approvingModuleActionId, setApprovingModuleActionId] = useState<string | null>(null);
+  const [approvedModuleActionIds, setApprovedModuleActionIds] = useState<Record<string, boolean>>({});
+  const [protocolRevision, setProtocolRevision] = useState(0);
+  const [protocolAction, setProtocolAction] = useState<ProtocolAction | null>(null);
+  const [dataEditorModule, setDataEditorModule] = useState<string>();
+  const [editingMemory, setEditingMemory] = useState<Memory | null>(null);
+  const [editText, setEditText] = useState('');
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [purgePreview, setPurgePreview] = useState<{
+    memory?: Memory;
+    plan: PurgePreviewPlan;
+  } | null>(null);
+  const [deleting, setDeleting] = useState<Conversation | null>(null);
+  const [deletingBusy, setDeletingBusy] = useState(false);
+  const [deletingError, setDeletingError] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const controller = useRef<AbortController | null>(null);
+  const activeJobId = useRef<string | null>(null);
+  const userStopped = useRef(false);
+  const [stopping, setStopping] = useState(false);
+  const [turnStatus, setTurnStatus] = useState('Thinking');
+  const [turnSteps, setTurnSteps] = useState<JobProgressStep[]>([]);
+  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState('');
+  const outgoingDraft = useRef<
+    | {
+        owner: string;
+        conversationId: string | null;
+        signature: string;
+        ids: ConversationDraftIds;
+      }
+    | undefined
+  >(undefined);
+  const messageEnd = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  // A click anywhere in the chat pane puts the cursor in the composer, unless it hit a
+  // control or ended a text selection. Touch devices are skipped: a tap would open the keyboard.
+  const focusComposerFromPane = useCallback((event: { target: EventTarget | null }) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest('a, button, input, textarea, select, summary, label, iframe, [role="button"], [role="dialog"], [contenteditable="true"]')) return;
+    if (window.getSelection()?.toString() || !window.matchMedia('(pointer: fine)').matches) return;
+    if (composer.current && !composer.current.disabled) composer.current.focus({ preventScroll: true });
+  }, []);
+  const selectionGeneration = useRef(0);
+  const dataGeneration = useRef(0);
+  const activeOwner = useRef<string | undefined>(undefined);
+  const userScrolled = useRef(false);
+  const [showScroll, setShowScroll] = useState(false);
+  const current = conversations.find(c => c.id === selected);
+  const refreshingConversation = useRef(false);
+  const conversationView = useRef({
+    owner: browser.did,
+    selected,
+    current,
+    busy,
+    loadingChat,
+    loadingData,
+    dataOpen,
+    workspaceView,
+  });
+  conversationView.current = {
+    owner: browser.did,
+    selected,
+    current,
+    busy,
+    loadingChat,
+    loadingData,
+    dataOpen,
+    workspaceView,
+  };
+  const needsRenewal = status?.connection === 'expired' || status?.connection === 'revoked';
+  const definitionOutdated = status?.connection === 'definition-outdated';
+
+  useEffect(() => {
+    const blob = userProfile?.avatarBlob;
+    if (!blob) {
+      setProfileAvatarUrl(undefined);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    setProfileAvatarUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [userProfile?.avatarBlob]);
+
+  useEffect(() => {
+    const blob = userProfile?.heroBlob;
+    if (!blob) {
+      setProfileHeroUrl(undefined);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    setProfileHeroUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [userProfile?.heroBlob]);
+
+  useEffect(() => {
+    const owner = browser.did;
+    if (!owner || !dataConnected || needsRenewal) {
+      if (!owner) {
+        setUserProfile(null);
+        setProfileWizardMode(null);
+      }
+      return;
+    }
+    let active = true;
+    void browserProfile.load(owner).then(loaded => {
+      if (!active || browserData.getSnapshot().did !== owner) return;
+      setUserProfile(loaded);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [browser.did, dataConnected, needsRenewal, protocolRevision]);
+
+  useEffect(() => {
+    const owner = browser.did;
+    if (
+      !status?.connected ||
+      !owner ||
+      needsRenewal ||
+      definitionOutdated ||
+      !userProfile?.isNewlyCreated ||
+      focusedJobId ||
+      applyingInvite ||
+      inviteApplyError ||
+      loadingData ||
+      (backgroundConnection.phase === 'connecting' && backgroundConnection.stage === 'approving_access') ||
+      profileWizardMode
+    ) {
+      return;
+    }
+    let active = true;
+    void hasSeenProfileOnboarding(owner).then(seen => {
+      if (!active || browserData.getSnapshot().did !== owner || seen) return;
+      setProfileWizardMode('onboarding');
+    });
+    return () => { active = false; };
+  }, [
+    status?.connected,
+    browser.did,
+    needsRenewal,
+    definitionOutdated,
+    userProfile?.isNewlyCreated,
+    focusedJobId,
+    applyingInvite,
+    inviteApplyError,
+    loadingData,
+    backgroundConnection.phase,
+    backgroundConnection.stage,
+    profileWizardMode,
+  ]);
+
+  useEffect(() => {
+    const owner = browser.did;
+    if (!dataConnected || needsRenewal || !owner) return;
+    if (
+      pendingInviteCodeRef.current?.trim()
+      || getOnboardingMintTokens().length > 0
+      || getPendingBriandTokens(owner).length > 0
+      || hasSpendableSavedMintChange(owner)
+    ) {
+      void applyOnboardingInvite(owner).then(ok => {
+        if (ok && browserData.getSnapshot().did === owner && browserBackground.getSnapshot().phase === 'error') {
+          retrySignInNow();
+          void browserBackground.ensureReady().catch(() => {});
+        }
+      });
+    }
+  }, [dataConnected, needsRenewal, browser.did, applyOnboardingInvite]);
+
+  useEffect(() => {
+    return browserData.subscribeGrants(addedModules => {
+      if (!addedModules.length) return;
+      setProtocolRevision(v => v + 1);
+      const owner = browserData.getSnapshot().did;
+      const bg = browserBackground.getSnapshot();
+      if (owner && bg.owner === owner && bg.phase === 'ready') {
+        void browserBackground.sync().catch(() => {});
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    const owner = browser.did;
+    if (!dataConnected || needsRenewal || !owner) return;
+    const syncGrants = () => {
+      if (browserData.getSnapshot().did !== owner) return;
+      void browserData.syncRemoteGrants().catch(() => {});
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncGrants();
+    };
+    window.addEventListener('focus', syncGrants);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', syncGrants);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [dataConnected, needsRenewal, browser.did]);
+
+  useEffect(() => {
+    const owner = browser.did;
+    if (!dataOpen || !dataConnected || needsRenewal || !owner) return;
+    void browserData.syncRemoteGrants({ force: true }).catch(() => {});
+  }, [dataOpen, dataConnected, needsRenewal, browser.did]);
+  const updateBlocked =
+    busy ||
+    !!draft.trim() ||
+    memoryBusy ||
+    !!editingMemory ||
+    renaming ||
+    !!deleting ||
+    deletingBusy ||
+    browser.phase === 'connecting' ||
+    browser.phase === 'initializing' ||
+    loadingChat ||
+    loadingData ||
+    protocolUpdateBlocked ||
+    !!browser.pendingSync ||
+    !!draftAttachments.length ||
+    enablingAttachments ||
+    !!removingAttachment;
+
+  async function applyAppUpdate() {
+    try {
+      await serviceWorkerUpdates.applyUpdate(async () => {
+        if (updateBlocked)
+          throw new Error('Finish or discard your drafts and pending work before updating.');
+      });
+    } catch (error) {
+      setError(errorText(error));
+    }
+  }
+
+
+  const updateRemoteInboxCounts = useCallback(
+    (next: { remoteTotal: number; connectorMemoryIds: string[] }) => {
+      setRemoteInboxCounts(prev =>
+        prev.remoteTotal === next.remoteTotal &&
+        prev.connectorMemoryIds.length === next.connectorMemoryIds.length &&
+        prev.connectorMemoryIds.every((id, idx) => id === next.connectorMemoryIds[idx])
+          ? prev
+          : next,
+      );
+    },
+    [],
+  );
+
+  const refreshInboxBadge = useCallback(async () => {
+    const snap = browserData.getSnapshot();
+    if (!snap.did || snap.phase !== 'connected') {
+      updateRemoteInboxCounts({ remoteTotal: 0, connectorMemoryIds: [] });
+      setLinkedDraft(undefined);
+      return;
+    }
+    try {
+      const remote = await fetchRemoteInboxSnapshot();
+      if (browserData.getSnapshot().did !== snap.did) return;
+      updateRemoteInboxCounts({
+        remoteTotal:
+          remote.workerProposals.length +
+          remote.connectorProposals.length +
+          remote.preparedDrafts.length,
+        connectorMemoryIds: remote.connectorProposals.map(item => item.memory.id),
+      });
+      const draftId = new URLSearchParams(window.location.search).get('approveDraft');
+      setLinkedDraft(remote.preparedDrafts.find(draft => draft.draftId === draftId));
+    } catch {
+      /* Non-fatal badge poll error */
+    }
+  }, [updateRemoteInboxCounts]);
+
+  // The badge re-reads the connector queue when the Gateway reports a change.
+  useEffect(() => {
+    if (!dataConnected || !browser.did) return;
+    void refreshInboxBadge();
+    return watchChanges(browser.did, 'connectors', () => void refreshInboxBadge());
+  }, [dataConnected, browser.did, refreshInboxBadge]);
+
+  useEffect(() => {
+    const onConversationsUpdated = () => {
+      const snap = browserData.getSnapshot();
+      if (!snap.did || snap.phase !== 'connected') return;
+      void browserData
+        .conversations(snap.did)
+        .then(list => {
+          setConversations(list);
+          if (selected) {
+            if (!list.some(c => c.id === selected)) {
+              void selectConversation(null);
+              return;
+            }
+            return browserData.messages(selected, snap.did).then(msgs => setMessages(msgs));
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('enbox:conversations-updated', onConversationsUpdated);
+    return () => window.removeEventListener('enbox:conversations-updated', onConversationsUpdated);
+  }, [selected]);
+
+  async function resolveLinkedDraft(approve: boolean) {
+    const draft = linkedDraft;
+    const owner = browserData.getSnapshot().did;
+    if (!owner || !draft || mcpApproving) return;
+    setMcpApproving(true);
+    setMcpApprovalError('');
+    try {
+      if (approve) {
+        await confirmPreparedConnectorDraft(draft);
+      } else {
+        await gatewayApi(`/connectors/drafts/${encodeURIComponent(draft.draftId)}/verdict`, {
+          method: 'POST', body: JSON.stringify({ verdict: 'dismissed' }),
+        });
+      }
+      if (browserData.getSnapshot().did !== owner) return;
+      if (approve) {
+        setProtocolRevision(value => value + 1);
+        setSavedDraftModule(findDirectoryBundle(draft.protocol)?.label || draft.protocol);
+      } else {
+        setMcpApprovalOpen(false);
+      }
+      setLinkedDraft(undefined);
+      const url = new URL(window.location.href);
+      url.searchParams.delete('approveDraft');
+      window.history.replaceState(null, '', url);
+      void refreshInboxBadge();
+    } catch (error) {
+      if (browserData.getSnapshot().did === owner) setMcpApprovalError(errorText(error));
+    } finally {
+      setMcpApproving(false);
+    }
+  }
+
+  const handleInboxPendingCountChange = useCallback(
+    (
+      _count: number,
+      remoteCounts?: { remoteTotal: number; connectorMemoryIds: string[] },
+    ) => {
+      if (remoteCounts) {
+        updateRemoteInboxCounts(remoteCounts);
+      }
+    },
+    [updateRemoteInboxCounts],
+  );
+
+  /** Suggested memories awaiting a decision. Server-staged suggestions are counted separately. */
+  const memoriesToReview = useMemo(() => {
+    const serverIds = new Set(remoteInboxCounts.connectorMemoryIds);
+    return resolveMemorySet(memories).filter(item =>
+      isActiveMemory(item) && item.status === 'unreviewed' && !serverIds.has(item.id));
+  }, [memories, remoteInboxCounts.connectorMemoryIds]);
+  // The badge counts what waits on the owner's decision. Failures and operator setup show in the
+  // Inbox and in their chat, but cannot be dismissed, so counting them would never clear.
+  const totalPendingInbox = !dataConnected ? 0 : remoteInboxCounts.remoteTotal + memoriesToReview.length +
+    backgroundWork.jobs.filter(job => job.status === 'waiting_permission' || job.status === 'waiting_review').length;
+
+  const refreshData = useCallback(async () => {
+    const owner = browserData.getSnapshot().did;
+    if (!owner) return;
+    const generation = ++dataGeneration.current;
+    setLoadingData(true);
+    try {
+      const [c, m] = await Promise.all([
+        browserData.conversations(owner),
+        browserData.memories(owner),
+      ]);
+      if (browserData.getSnapshot().did === owner && dataGeneration.current === generation) {
+        setConversations(c);
+        setMemories(m);
+        void refreshInboxBadge();
+      }
+    } finally {
+      if (browserData.getSnapshot().did === owner && dataGeneration.current === generation)
+        setLoadingData(false);
+    }
+  }, [refreshInboxBadge]);
+
+  const lastCompletedJobs = useRef('');
+  useEffect(() => {
+    const signature = `${browser.did ?? ''}:${backgroundWork.jobs.filter(job => job.status === 'succeeded').map(job => job.id).sort().join(',')}`;
+    if (lastCompletedJobs.current === signature) return;
+    lastCompletedJobs.current = signature;
+    if (!browser.did || !backgroundWork.jobs.some(job => job.status === 'succeeded')) return;
+    void refreshData().catch(() => {});
+    const owner = browser.did;
+    if (selected && !busy) void browserData.messages(selected, owner).then(records => { if (browserData.getSnapshot().did === owner) setMessages(records); }).catch(() => {});
+  }, [backgroundWork.jobs, browser.did, selected, busy, refreshData]);
+
+  const resumePendingWorkflow = useCallback(async (expectedOwner?: string) => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('view') === 'activity' && params.has('job')) return;
+    const snap = browserData.getSnapshot();
+    const owner = expectedOwner || snap.did;
+    if (
+      !owner ||
+      snap.phase !== 'connected' ||
+      !['active', 'expiring-soon'].includes(snap.connection || '')
+    )
+      return;
+    try {
+      const wf = await loadPendingRecordWorkflow(browserData, owner);
+      if (!wf || browserData.getSnapshot().did !== owner) return;
+      const detail = await browserProtocols.describe(wf.protocolId);
+      if (!detail.authorized || browserData.getSnapshot().did !== owner) return;
+      setDetailsOpen(false);
+      setProtocolAction(toResumedProtocolAction(wf));
+      setWorkspaceView('data');
+    } catch {
+      /* Retain pending workflow if describe transiently fails. */
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshStatus().catch(e => setError(errorText(e)));
+    void browserData
+      .initialize()
+      .then(async s => {
+          if (s.phase === 'connected') {
+            void (s.did ? applyOnboardingInvite(s.did) : Promise.resolve(true))
+              .then(ok => {
+                if (ok && browserData.getSnapshot().did === s.did) {
+                  return browserBackground.ensureReady();
+                }
+              })
+              .catch(() => {});
+            await resumePendingWorkflow(s.did);
+          }
+        if (s.error) setError(s.error);
+      })
+      .catch(e => setError(errorText(e)));
+    const scrubOnVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const owner = browserData.getSnapshot().did;
+        if (owner) {
+          void loadPendingRecordWorkflow(browserData, owner).catch(() => {});
+          void refreshInboxBadge();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', scrubOnVisibility);
+    return () => document.removeEventListener('visibilitychange', scrubOnVisibility);
+  }, [refreshStatus, refreshData, resumePendingWorkflow, refreshInboxBadge]);
+
+  useEffect(() => {
+    if (messages.length && !userScrolled.current)
+      messageEnd.current?.scrollIntoView({ behavior: busy ? 'instant' : 'smooth' });
+  }, [messages, activities, busy, conversationWork.length, finishedReplies.length]);
+
+  useEffect(() => {
+    const el = composer.current;
+    if (el) {
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    }
+  }, [draft]);
+
+  useEffect(() => () => controller.current?.abort(), []);
+
+  useEffect(() => {
+    const previous = activeOwner.current;
+    activeOwner.current = browser.did;
+    if (previous === browser.did) return;
+    selectionGeneration.current++;
+    dataGeneration.current++;
+    controller.current?.abort();
+    outgoingDraft.current = undefined;
+    setSelected(null);
+    setMessages([]);
+    setRuns([]);
+    setFeedbacks([]);
+    setActivities([]);
+    setDismissedFailedJobIds([]);
+    setFailedTurn(null);
+    setConversations([]);
+    setMemories([]);
+    setRemoteInboxCounts({ remoteTotal: 0, connectorMemoryIds: [] });
+    setDetailsOpen(false);
+    // Initial wallet restoration can finish after a collection link renders.
+    // Leave that destination in place. Clear it when leaving an actual owner.
+    if (previous) {
+      conversationLink.current = null;
+      rememberConversation(null);
+      setWorkspaceView('chat');
+    }
+    setProtocolAction(null);
+    setDataEditorModule(undefined);
+    setEditingMemory(null);
+    setRenaming(false);
+    setDeleting(null);
+    setDeletingBusy(false);
+    setDeletingError('');
+    setLoadingChat(false);
+    setLoadingData(false);
+    if (previous) {
+      setDraft('');
+      setDraftAttachments([]);
+    }
+    setAttachmentsAllowed(false);
+    setEnablingAttachments(false);
+    setRemovingAttachment(null);
+    setDraggingFiles(false);
+    setInviteAppliedNote('');
+    setInviteApplyError('');
+    setApplyingInvite(false);
+    setStorageAlreadySplit(hasOnboardingStorageSplit());
+    setDisconnectWarning(null);
+    clearAppError();
+    if (browser.did) void refreshData().catch(error => setAppError(error));
+  }, [browser.did, refreshData, clearAppError, setAppError]);
+
+  useEffect(() => {
+    const owner = browser.did;
+    if (!owner) return;
+    if (browser.connection === 'expired' || browser.connection === 'revoked') {
+      setDetailsOpen(false);
+      void restrictBrowserIndex(owner).catch(() => {});
+      return;
+    }
+    if (browser.phase !== 'connected') return;
+    const stop = attachBrowserIndexUpdates(owner);
+    const abort = new AbortController();
+    let opened: LocalMemoryIndex | undefined;
+    void LocalMemoryIndex.open(owner)
+      .then(async index => {
+        opened = index;
+        if (abort.signal.aborted) return;
+        await refreshBrowserIndex(index, owner, { signal: abort.signal, background: true });
+      })
+      .catch(() => {})
+      .finally(() => opened?.close());
+    const retry = () => {
+      void browserData.flushPending(owner).catch(() => {});
+    };
+    retry();
+    window.addEventListener('online', retry);
+    return () => {
+      abort.abort();
+      stop();
+      opened?.close();
+      window.removeEventListener('online', retry);
+    };
+  }, [browser.did, browser.phase, browser.connection, protocolRevision]);
+
+  const lastPassiveRefresh = useRef(0);
+  useEffect(() => {
+    const owner = browser.did,
+      conversationId = selected;
+    if (!owner || !conversationId) return;
+    let stopped = false;
+    const ready = () => {
+      const view = conversationView.current,
+        snapshot = browserData.getSnapshot();
+      return (
+        !stopped &&
+        document.visibilityState === 'visible' &&
+        snapshot.did === owner &&
+        snapshot.phase === 'connected' &&
+        ['active', 'expiring-soon', 'definition-outdated'].includes(snapshot.connection || '') &&
+        view.owner === owner &&
+        view.selected === conversationId &&
+        !controller.current &&
+        !view.busy &&
+        !view.loadingChat &&
+        !view.loadingData &&
+        !view.dataOpen &&
+        view.workspaceView === 'chat'
+      );
+    };
+    const refresh = async () => {
+      if (!ready() || refreshingConversation.current) return;
+      const generation = selectionGeneration.current;
+      const current = conversationView.current.current;
+      if (!current) return;
+      refreshingConversation.current = true;
+      try {
+        const [messages, fbList] = await Promise.all([
+          browserData.messages(conversationId, owner),
+          typeof browserData.feedbacks === 'function' ? browserData.feedbacks(conversationId, owner).catch(() => []) : Promise.resolve([]),
+        ]);
+        if (!ready() || selectionGeneration.current !== generation) return;
+        const view = await browserConversationCrdt.project(owner, current, messages);
+        const runs = await collectConversationTraces(owner, conversationId, view.messages, backgroundWork.jobs) as unknown as Run[];
+        if (!ready() || selectionGeneration.current !== generation) return;
+        if (view.deleted) {
+          selectionGeneration.current++;
+          outgoingDraft.current = undefined;
+          setConversations(previous => previous.filter(item => item.id !== conversationId));
+          setSelected(null);
+          setMessages([]);
+          setRuns([]);
+          setFeedbacks([]);
+          setActivities([]);
+        } else {
+          setMessages(view.messages);
+          setRuns(runs);
+          setFeedbacks(fbList);
+          setConversations(previous =>
+            previous.map(item =>
+              item.id === conversationId ? { ...item, ...view.conversation } : item,
+            ),
+          );
+        }
+      } catch {
+        /* Retain the current view when a background read cannot finish. */
+      } finally {
+        refreshingConversation.current = false;
+      }
+    };
+    const update = () => void refresh();
+    const passiveUpdate = () => {
+      const nowMs = Date.now();
+      if (nowMs - lastPassiveRefresh.current < 5_000) return;
+      lastPassiveRefresh.current = nowMs;
+      void refresh();
+    };
+    const onVisibility = () => { if (document.visibilityState === 'visible') passiveUpdate(); };
+    // No timer: re-read when the change stream says a job touched this chat (a turn from
+    // another tab, or a chat mirrored from a connected AI), and when the user comes back.
+    const unwatch = watchChanges(owner, 'jobs', detail => {
+      const touched = !detail?.jobs || detail.jobs.some(job => job.kind === 'conversation.sync' ||
+        job.progress?.conversation?.id === conversationId ||
+        (isTerminalJob(job.status) && isRecord(job.result) && isRecord(job.result.conversation) && job.result.conversation.id === conversationId));
+      if (touched) update();
+    });
+    window.addEventListener('focus', passiveUpdate);
+    window.addEventListener('online', update);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stopped = true;
+      unwatch();
+      window.removeEventListener('focus', passiveUpdate);
+      window.removeEventListener('online', update);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [browser.did, selected]);
+
+  const conversationLink = useRef(new URLSearchParams(window.location.search).get('conversation'));
+  function rememberConversation(id: string | null) {
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set('conversation', id);
+    else url.searchParams.delete('conversation');
+    window.history.replaceState(null, '', url);
+  }
+  useEffect(() => {
+    const id = conversationLink.current;
+    if (!id || workspaceView !== 'chat' || !browser.did || !conversations.some(conversation => conversation.id === id)) return;
+    conversationLink.current = null;
+    void selectConversation(id);
+  }, [workspaceView, browser.did, conversations]);
+
+  const trackingStart = busy ? turnStartedAt : null;
+  useEffect(() => {
+    if (!trackingStart) { setElapsedSec(0); return; }
+    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - trackingStart) / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [trackingStart]);
+
+  async function selectConversation(id: string | null, force = false) {
+    conversationLink.current = null;
+    rememberConversation(id);
+    if (id && id === selected && !force) {
+      setWorkspaceView('chat');
+      setSidebar(false);
+      return;
+    }
+    if (busy) controller.current?.abort();
+    if (id !== selected) outgoingDraft.current = undefined;
+    const generation = ++selectionGeneration.current;
+    const owner = browserData.getSnapshot().did;
+    setWorkspaceView('chat');
+    setSelected(id);
+    setMessages([]);
+    setRuns([]);
+    setFeedbacks([]);
+    setFeedbackModal(null);
+    setActivities([]);
+    setTurnSteps([]);
+    setTurnStatus('Thinking');
+    setFailedTurn(null);
+    setEditingMessageId(null);
+    setError('');
+    setSidebar(false);
+    setDetailsOpen(false);
+    userScrolled.current = false;
+    if (!id) {
+      setLoadingChat(false);
+      composer.current?.focus();
+      return;
+    }
+    setLoadingChat(true);
+    try {
+      const [m, fbList] = await Promise.all([
+        browserData.messages(id, owner),
+        typeof browserData.feedbacks === 'function' ? browserData.feedbacks(id, owner).catch(() => []) : Promise.resolve([]),
+      ]);
+      const r = owner ? (await collectConversationTraces(owner, id, m, backgroundWork.jobs) as unknown as Run[]) : [];
+      if (selectionGeneration.current === generation && browserData.getSnapshot().did === owner) {
+        setMessages(m);
+        setRuns(r);
+        setFeedbacks(fbList);
+      }
+    } catch (e) {
+      if (selectionGeneration.current === generation && browserData.getSnapshot().did === owner)
+        setError(errorText(e));
+    } finally {
+      if (selectionGeneration.current === generation && browserData.getSnapshot().did === owner)
+        setLoadingChat(false);
+    }
+  }
+
+  async function openIndexedSource(hit: IndexHit) {
+    const owner = browserData.getSnapshot().did;
+    if (!owner) return;
+    if (hit.conversationId) {
+      void selectConversation(hit.conversationId);
+      setDetailsOpen(false);
+      return;
+    }
+    try {
+      const bundles = await browserData.approvedBundles();
+      if (browserData.getSnapshot().did !== owner) return;
+      const bundle = findDirectoryBundle(hit.protocol, bundles);
+      if (!bundle) {
+        navigate('memory');
+        return;
+      }
+      const record = await browserProtocols.getRecord(bundle.id, {
+        path: hit.path,
+        recordId: hit.recordId,
+      });
+      if (browserData.getSnapshot().did !== owner) return;
+      setProtocolAction({
+        id: crypto.randomUUID(),
+        type: 'record_prepare',
+        protocolId: bundle.id,
+        path: hit.path,
+        recordId: hit.recordId,
+        data: record.data,
+        dataFormat: record.dataFormat,
+        parentContextId: record.parentContextId,
+        recipient: record.recipient,
+        protocolRole: record.protocolRole,
+        tags: record.tags,
+      });
+      setWorkspaceView('data');
+      setDetailsOpen(false);
+    } catch (error) {
+      if (browserData.getSnapshot().did === owner) setError(errorText(error));
+    }
+  }
+
+  async function openModuleFromInbox(protocolIdOrUri?: string) {
+    setDetailsOpen(false);
+    if (protocolIdOrUri) {
+      try {
+        const list = await browserProtocols.list();
+        const existing = list.find(
+          item => item.id === protocolIdOrUri || item.protocol === protocolIdOrUri,
+        );
+        if (existing) {
+          setProtocolAction({
+            id: crypto.randomUUID(),
+            type: 'protocol_install',
+            protocolId: existing.id,
+          });
+        }
+      } catch {
+        /* Fall back to opening Modules catalog */
+      }
+    }
+    setWorkspaceView('data');
+  }
+
+  async function startConnection(protocolId?: string) {
+    clearAppError();
+    retrySignInNow();
+    setConnectNote('');
+    try {
+      if (protocolId) {
+        await browserProtocols.authorize(protocolId);
+        setProtocolRevision(value => value + 1);
+        await resumePendingWorkflow(browserData.getSnapshot().did);
+        void browserBackground.sync().catch(() => {});
+        return;
+      }
+      const previousDid = browserData.getSnapshot().did;
+      let preparedHandoffToken: string | undefined;
+      if (!previousDid) {
+        const hasInviteOrStarter =
+          Boolean(pendingInviteCodeRef.current?.trim()) ||
+          getOnboardingMintCredits() > 0 ||
+          hasOnboardingStorageSplit();
+        if (hasInviteOrStarter) {
+          const handoff = await prepareOnboardingStorageHandoff({
+            inviteCode: pendingInviteCodeRef.current,
+            apiBase: API_BASE || window.location.origin,
+          });
+          if (handoff) {
+            preparedHandoffToken = handoff.token;
+            setStarterHandoffToken(handoff.token);
+            setPendingInviteCode(null);
+            setPendingInviteState(null);
+            setPendingInvitePreview(null);
+            setOnboardingCreditsReady(getOnboardingMintCredits());
+            setStorageAlreadySplit(hasOnboardingStorageSplit());
+          }
+        }
+      }
+      let connected: { did?: string };
+      try {
+        connected = !previousDid && draftAttachments.length
+          ? await browserData.connect([internalWorkspaceBundle(ATTACHMENT_PROTOCOL_URI)!], false, 'delete')
+          : await browserData.connect();
+      } finally {
+        if (preparedHandoffToken) setStarterHandoffToken(undefined);
+      }
+      if (!previousDid && connected.did) {
+        const reclaimed = await reclaimUnusedOnboardingStorageSplit().catch(() => null);
+        if (reclaimed?.restoredCredits) {
+          setOnboardingCreditsReady(getOnboardingMintCredits());
+        }
+        setStorageAlreadySplit(hasOnboardingStorageSplit());
+      }
+      if (previousDid !== connected.did) {
+        setSelected(null);
+        setMessages([]);
+        setRuns([]);
+        setFeedbacks([]);
+        setActivities([]);
+        setConversations([]);
+        setMemories([]);
+      }
+      await refreshData();
+      await resumePendingWorkflow(connected.did);
+      if (connected.did) {
+        retrySignInNow();
+        const inviteOk = await applyOnboardingInvite(connected.did);
+        if (!inviteOk) return;
+      }
+      retrySignInNow();
+      await browserBackground.ensureReady();
+      void refreshStatus().catch(() => {});
+      void browserData
+        .flushPending(connected.did)
+        .then(() => refreshData())
+        .catch(() => {});
+    } catch (error) {
+      if (!protocolId && isConnectCancelledError(error)) {
+        if (!browserData.getSnapshot().did) {
+          setConnectNote('Connection cancelled — nothing was shared. Connect whenever you’re ready.');
+        } else {
+          clearAppError();
+          setError('Wallet renewal was cancelled. Renew access whenever you’re ready.');
+        }
+        return;
+      }
+      setAppError(error);
+    }
+  }
+
+  async function connectWithoutInvite() {
+    setPendingInviteCode(null);
+    setPendingInviteState(null);
+    setPendingInvitePreview(null);
+    setStarterHandoffToken(undefined);
+    await reclaimUnusedOnboardingStorageSplit().catch(() => {});
+    setInviteApplyError('');
+    void startConnection();
+  }
+
+  async function renewBrowser() {
+    clearAppError();
+    try {
+      const renewed = await browserData.renew();
+      await browserBackground.sync();
+      await refreshData();
+      setProtocolRevision(value => value + 1);
+      await resumePendingWorkflow(renewed.did);
+    } catch (error) {
+      if (isConnectCancelledError(error)) {
+        clearAppError();
+        setError('Wallet renewal was cancelled. Renew access whenever you’re ready.');
+      } else {
+        setAppError(error);
+      }
+    }
+  }
+
+  useEffect(() => {
+    const owner = browser.did;
+    let live = true;
+    setAttachmentsAllowed(false);
+    if (owner && browser.phase === 'connected' && !needsRenewal)
+      void browserAttachments
+        .authorized(owner)
+        .then(allowed => {
+          if (live && browserData.getSnapshot().did === owner) setAttachmentsAllowed(allowed);
+        })
+        .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [browser.did, browser.phase, browser.connection, browser.delegateDid, needsRenewal]);
+
+  function addFiles(files: File[]) {
+    if (busy || removingAttachment) {
+      setError('Finish the current operation before adding files.');
+      return;
+    }
+    if (!files.length) return;
+    try {
+      validateAttachmentBatch([...draftAttachments.map(item => item.file), ...files]);
+      setDraftAttachments(previous => [
+        ...previous,
+        ...files.map(file => ({
+          uploadId: crypto.randomUUID(),
+          file,
+          status: 'ready' as const,
+        })),
+      ]);
+      setError('');
+    } catch (error) {
+      setError(errorText(error));
+    }
+  }
+
+  async function enableAttachments() {
+    const owner = browserData.getSnapshot().did;
+    if (!owner) {
+      void startConnection();
+      return;
+    }
+    if (busy || enablingAttachments) return;
+    setEnablingAttachments(true);
+    setError('');
+    try {
+      await withApprovalReason({ purpose: 'Attach files to your chats. Files are saved in your Enbox Node so Briand can read them in this chat.' }, () => browserAttachments.ensureAccess(owner));
+      if (browserData.getSnapshot().did === owner) {
+        setAttachmentsAllowed(true);
+        void refreshData().catch(() => {});
+      }
+    } catch (error) {
+      if (browserData.getSnapshot().did === owner) setError(errorText(error));
+    } finally {
+      if (browserData.getSnapshot().did === owner) setEnablingAttachments(false);
+    }
+  }
+
+  async function removeAttachment(uploadId: string) {
+    if (busy || removingAttachment) return;
+    const item = draftAttachments.find(file => file.uploadId === uploadId);
+    if (!item) return;
+    if (item.status === 'ready') {
+      setDraftAttachments(previous => previous.filter(file => file.uploadId !== uploadId));
+      return;
+    }
+    const owner = browserData.getSnapshot().did;
+    if (!owner) return;
+    setRemovingAttachment(uploadId);
+    try {
+      await browserAttachments.removeDraft(owner, uploadId);
+      if (browserData.getSnapshot().did === owner)
+        setDraftAttachments(previous => previous.filter(file => file.uploadId !== uploadId));
+    } catch (error) {
+      if (browserData.getSnapshot().did === owner)
+        setDraftAttachments(previous =>
+          applyAttachmentProgress(previous, { uploadId, error: errorText(error) }),
+        );
+    } finally {
+      if (browserData.getSnapshot().did === owner) setRemovingAttachment(null);
+    }
+  }
+
+  function pasteFiles(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const files = [...event.clipboardData.items]
+      .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+      .map(item => item.getAsFile())
+      .filter((file): file is File => !!file);
+    if (files.length) {
+      event.preventDefault();
+      addFiles(files);
+    }
+  }
+
+  function dragFiles(event: DragEvent<HTMLElement>) {
+    if (!status?.connected) return;
+    if (event.dataTransfer.types.includes('Files')) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+      setDraggingFiles(true);
+    }
+  }
+
+  function dropFiles(event: DragEvent<HTMLElement>) {
+    if (!status?.connected) return;
+    if (event.dataTransfer.types.includes('Files')) {
+      event.preventDefault();
+      setDraggingFiles(false);
+      addFiles([...event.dataTransfer.files]);
+    }
+  }
+
+  async function send(event?: FormEvent, customMessage?: string, preservedAttachments?: AttachmentRef[]) {
+    event?.preventDefault();
+    const rawDraft = customMessage !== undefined ? customMessage : draft;
+    const carriedAttachments = customMessage !== undefined ? sanitizeAttachmentRefs(preservedAttachments) : [];
+    const sendingDrafts = customMessage === undefined ? draftAttachments : [];
+    if (
+      (!rawDraft.trim() && !sendingDrafts.length && !carriedAttachments.length) ||
+      busy ||
+      loadingChat ||
+      enablingAttachments ||
+      removingAttachment
+    )
+      return;
+    if (!status?.connected || needsRenewal) {
+      void startConnection();
+      return;
+    }
+    if (sendingDrafts.length && !attachmentsAllowed) {
+      setError('Enable attachment access before sending files.');
+      return;
+    }
+    const typedDraft = rawDraft;
+    const content = rawDraft.trim();
+    const turnOwner = browserData.getSnapshot().did;
+    if (!turnOwner) return;
+    const turnGeneration = selectionGeneration.current;
+    const isCurrentTurn = () => selectionGeneration.current === turnGeneration && browserData.getSnapshot().did === turnOwner;
+    let id = selected;
+    const signature = JSON.stringify([
+      content,
+      sendingDrafts.map(item => item.uploadId),
+      carriedAttachments.map(item => item.recordId),
+    ]);
+    if (
+      !outgoingDraft.current ||
+      outgoingDraft.current.owner !== turnOwner ||
+      outgoingDraft.current.conversationId !== id ||
+      outgoingDraft.current.signature !== signature
+    )
+      outgoingDraft.current = {
+        owner: turnOwner,
+        conversationId: id,
+        signature,
+        ids: {
+          conversation: crypto.randomUUID(),
+          userMessage: crypto.randomUUID(),
+          assistantMessage: crypto.randomUUID(),
+        },
+      };
+    const logicalIds = outgoingDraft.current.ids;
+    const optimisticUserId = `optimistic-${logicalIds.userMessage}`;
+    const optimisticCreatedAt = new Date().toISOString();
+    let submittedUserMessageId: string | undefined;
+    let submittedUserLogicalId: string | undefined = logicalIds.userMessage;
+    let submittedAttachments: Message['attachments'] | undefined = carriedAttachments.length ? carriedAttachments : undefined;
+    const placeholder = `stream-${crypto.randomUUID()}`;
+    activeJobId.current = null;
+    userStopped.current = false;
+    setStopping(false);
+    setBusy(true);
+    clearAppError();
+    setFailedTurn(null);
+    setEditingMessageId(null);
+    setActivities([]);
+    setTurnStatus(sendingDrafts.length ? 'Uploading files…' : 'Connecting to workspace…');
+    setTurnSteps([]);
+    setTurnStartedAt(Date.now());
+    userScrolled.current = false;
+    setMessages(previous => [
+      ...previous.filter(message => message.id !== optimisticUserId && message.id !== placeholder && message.logicalId !== logicalIds.userMessage),
+      {
+        id: optimisticUserId,
+        logicalId: logicalIds.userMessage,
+        ...(id ? { conversationId: id } : {}),
+        role: 'user',
+        content,
+        createdAt: new Date().toISOString(),
+        ...(carriedAttachments.length ? { attachments: carriedAttachments } : {}),
+      },
+      {
+        id: placeholder,
+        ...(id ? { conversationId: id } : {}),
+        role: 'assistant',
+        content: '',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    if (customMessage === undefined && !sendingDrafts.length) {
+      setDraft(current => (current === typedDraft ? '' : current));
+    }
+    const abort = new AbortController();
+    controller.current = abort;
+    retrySignInNow();
+    try {
+      const reply = await runBackgroundAssistant({
+        logicalIds,
+        conversationId: id,
+        conversation: current,
+        history: messages,
+        attachments: sendingDrafts.map(({ uploadId, file, ref }) => ({ uploadId, file, ref })),
+        ...(carriedAttachments.length ? { savedAttachments: carriedAttachments } : {}),
+        message: content,
+        coordinate: false,
+        signal: abort.signal,
+        onEvent: event => {
+          if (browserData.getSnapshot().did !== turnOwner) {
+            abort.abort();
+            return;
+          }
+          const sameView = isCurrentTurn();
+          if (event.type === 'accepted' && isRecord(event.job) && typeof event.job.id === 'string') {
+            if (controller.current === abort) activeJobId.current = event.job.id;
+          }
+          if (event.type === 'status' && sameView) {
+            if (typeof event.status === 'string') setTurnStatus(event.status);
+            if (Array.isArray(event.steps)) setTurnSteps(event.steps as JobProgressStep[]);
+          }
+          if (event.type === 'conversation') {
+            const conversation = event.conversation as Conversation;
+            id = conversation.id;
+            if (outgoingDraft.current?.ids === logicalIds)
+              outgoingDraft.current.conversationId = id;
+            setConversations(previous => [
+              { ...previous.find(item => item.id === id), ...conversation },
+              ...previous.filter(item => item.id !== id),
+            ]);
+            if (sameView) {
+              setSelected(id);
+              rememberConversation(id);
+            }
+          }
+          if (event.type === 'attachment-progress' && sameView)
+            setDraftAttachments(previous =>
+              applyAttachmentProgress(
+                previous,
+                event as unknown as Parameters<typeof applyAttachmentProgress>[1],
+              ),
+            );
+          if (event.type === 'user-message-updated' && sameView)
+            setMessages(previous =>
+              previous.map(message =>
+                message.id === (event.message as Message).id
+                  ? (event.message as Message)
+                  : message,
+              ),
+            );
+          if (event.type === 'user-message') {
+            const realUser = event.message as Message;
+            submittedUserMessageId = realUser.id;
+            submittedUserLogicalId = realUser.logicalId ?? submittedUserLogicalId;
+            submittedAttachments = realUser.attachments;
+            if (outgoingDraft.current?.ids === logicalIds) outgoingDraft.current = undefined;
+            if (sameView) {
+              setMessages(previous => [
+                ...previous.filter(
+                  message =>
+                    message.id !== realUser.id &&
+                    message.id !== optimisticUserId &&
+                    message.id !== placeholder &&
+                    (!message.logicalId || (message.logicalId !== realUser.logicalId && message.logicalId !== logicalIds.userMessage)),
+                ),
+                realUser,
+                previous.find(message => message.id === placeholder) ?? {
+                  id: placeholder,
+                  role: 'assistant',
+                  content: '',
+                  createdAt: new Date().toISOString(),
+                },
+              ]);
+              if (customMessage === undefined) {
+                setDraft(current => (current === typedDraft ? '' : current));
+                setDraftAttachments([]);
+              }
+            }
+          }
+          if (event.type === 'delta' && sameView)
+            setMessages(previous =>
+              previous.map(message =>
+                message.id === placeholder
+                  ? { ...message, content: message.content + String(event.content || '') }
+                  : message,
+              ),
+            );
+          if (event.type === 'reasoning' && sameView)
+            setMessages(previous =>
+              previous.map(message =>
+                message.id === placeholder
+                  ? { ...message, reasoning: (message.reasoning || '') + String(event.content || '') }
+                  : message,
+              ),
+            );
+          if (event.type === 'activity' && sameView)
+            setActivities(previous => {
+              const incoming = event.activity as Activity;
+              if (incoming.id) {
+                const idx = previous.findIndex(item => item.id === incoming.id);
+                if (idx >= 0) return previous.map((item, i) => (i === idx ? incoming : item));
+              }
+              return [...previous, incoming];
+            });
+          if (event.type === 'action' && sameView)
+            setMessages(previous =>
+              previous.map(message =>
+                message.id === placeholder
+                  ? {
+                      ...message,
+                      actions: [...(message.actions || []), event.action as unknown as ProtocolAction],
+                    }
+                  : message,
+              ),
+            );
+          if (event.type === 'done' && sameView) {
+            setMessages(previous =>
+              previous.map(message =>
+                message.id === placeholder ? (event.message as Message) : message,
+              ),
+            );
+            setRuns(previous => [...previous, event.run as Run]);
+          }
+        },
+      });
+      if (!reply && isCurrentTurn()) {
+        setMessages(previous => previous.filter(message => message.id !== placeholder || message.content));
+        backgroundWork.reload();
+      }
+    } catch (error) {
+      if (!isCurrentTurn()) return;
+      const stoppedByUser = userStopped.current || abort.signal.reason === 'user-stop';
+      if (stoppedByUser) {
+        clearAppError();
+        setFailedTurn({
+          text: content,
+          messageId: submittedUserMessageId ?? optimisticUserId,
+          logicalId: submittedUserLogicalId,
+          createdAt: optimisticCreatedAt,
+          conversationId: id ?? null,
+          reason: 'stopped',
+          ...(submittedAttachments?.length ? { attachments: submittedAttachments } : {}),
+        });
+        backgroundWork.reload();
+      } else {
+        const failureMessage = abort.signal.aborted
+          ? 'Disconnected from live updates. Briand is still working in the background — check Inbox to follow or cancel.'
+          : errorText(error);
+        const failureCode = abort.signal.aborted ? undefined : errorCodeOf(error);
+        setError(failureMessage);
+        setErrorCode(failureCode);
+        setFailedTurn({
+          text: content,
+          messageId: submittedUserMessageId ?? optimisticUserId,
+          logicalId: submittedUserLogicalId,
+          ...(activeJobId.current ? { jobId: activeJobId.current } : {}),
+          createdAt: optimisticCreatedAt,
+          conversationId: id ?? null,
+          reason: 'failed',
+          error: failureMessage,
+          errorCode: failureCode,
+          ...(submittedAttachments?.length ? { attachments: submittedAttachments } : {}),
+        });
+      }
+      if (id) {
+        try {
+          const restored = await browserData.messages(id, turnOwner);
+          if (isCurrentTurn()) setMessages(restored);
+        } catch {
+          if (isCurrentTurn()) setMessages(previous => previous.filter(message => message.id !== placeholder));
+        }
+      } else {
+        setMessages(previous => previous.filter(message => message.id !== placeholder && message.id !== optimisticUserId));
+      }
+    } finally {
+      if (controller.current === abort) {
+        activeJobId.current = null;
+        userStopped.current = false;
+        setStopping(false);
+        setBusy(false);
+        setTurnStartedAt(null);
+        controller.current = null;
+      }
+      void refreshData().catch(err => {
+        if (browserData.getSnapshot().did === turnOwner) setAppError(err);
+      });
+      if (isCurrentTurn() && conversationView.current.workspaceView === 'chat') {
+        composer.current?.focus();
+      }
+    }
+  }
+
+  async function stopTurn() {
+    const targetJobId = activeJobId.current ?? conversationWork[0]?.id ?? null;
+    userStopped.current = true;
+    setStopping(true);
+    setTurnStatus('Stopping…');
+    controller.current?.abort('user-stop');
+    if (targetJobId) {
+      try {
+        await cancelJob(targetJobId);
+        backgroundWork.reload();
+      } catch { /* Job may already be finished or cancelled. */ }
+    }
+    if (!busy) {
+      setStopping(false);
+      const latestUser = [...shownMessages].reverse().find(message => message.role === 'user');
+      if (latestUser) {
+        setFailedTurn({
+          text: latestUser.content,
+          messageId: latestUser.id,
+          logicalId: latestUser.logicalId,
+          createdAt: latestUser.createdAt,
+          conversationId: selected ?? null,
+          reason: 'stopped',
+          ...(latestUser.attachments?.length ? { attachments: latestUser.attachments } : {}),
+        });
+      }
+    }
+  }
+
+  async function deleteTailMessages(fromMessageId: string) {
+    const owner = browserData.getSnapshot().did;
+    const convId = selected;
+    const idx = shownMessages.findIndex(item => item.id === fromMessageId);
+    const tail = idx >= 0 ? shownMessages.slice(idx) : [];
+    const removeIds = new Set(tail.map(item => item.id));
+    if (owner && convId) {
+      const persisted = tail.filter(
+        item =>
+          !item.id.startsWith('optimistic-') &&
+          !item.id.startsWith('stream-') &&
+          !item.id.startsWith('pending-') &&
+          !item.id.startsWith('failed-'),
+      );
+      if (persisted.length) await browserData.deleteMessages(convId, persisted.map(item => ({ id: item.id, logicalId: item.logicalId })), owner);
+    }
+    setMessages(previous => previous.filter(item => !removeIds.has(item.id)));
+  }
+
+  async function reportJobFailure(job: BackgroundJob) {
+    const convId = jobConversationId(job);
+    const linkedConv = convId ? conversations.find(c => c.id === convId) : undefined;
+    const owner = browserData.getSnapshot().did;
+    const linkedMessages = linkedConv && linkedConv.id === selected
+      ? messages
+      : linkedConv && owner
+        ? await browserData.messages(linkedConv.id, owner).catch(() => [])
+        : [];
+    const errorMessage = job.error
+      ? errorText(new ApiError(job.error.message, 500, [], job.error.code))
+      : 'The background operation could not finish.';
+    setFeedbackModal({
+      rating: 'down',
+      targetTraceId: job.id,
+      ...(linkedConv ? { conversation: linkedConv, messages: linkedMessages } : {}),
+      failure: {
+        source: 'background-job',
+        title: job.title,
+        jobId: job.id,
+        jobKind: job.kind,
+        jobStatus: job.status,
+        jobStage: job.stage,
+        attempts: job.attempts,
+        maxAttempts: job.maxAttempts,
+        ...(job.error?.code ? { errorCode: job.error.code } : {}),
+        errorMessage,
+        ...(job.progress?.steps?.length ? { steps: job.progress.steps } : {}),
+        occurredAt: job.completedAt || job.updatedAt,
+      },
+    });
+  }
+
+  async function resubmitEdited(targetMsg: Message, rawNext: string, fallbackAttachments?: AttachmentRef[]) {
+    const nextText = rawNext.trim();
+    const keptAttachments = sanitizeAttachmentRefs(targetMsg.attachments?.length ? targetMsg.attachments : fallbackAttachments);
+    if ((!nextText && !keptAttachments.length) || busy) return;
+    if (conversationFailed) {
+      setDismissedFailedJobIds(previous => (previous.includes(conversationFailed.id) ? previous : [...previous, conversationFailed.id]));
+    }
+    setEditingMessageId(null);
+    setFailedTurn(null);
+    clearAppError();
+    try {
+      await deleteTailMessages(targetMsg.id);
+    } catch (e) {
+      setError(errorText(e));
+      return;
+    }
+    void send(undefined, nextText, keptAttachments);
+  }
+
+  async function regenerateLast() {
+    if (busy || conversationWork.length || conversationWaits.length) return;
+    const lastAssistantIdx = shownMessages.findLastIndex(message => message.role === 'assistant');
+    if (lastAssistantIdx < 0) return;
+    const precedingUser = [...shownMessages.slice(0, lastAssistantIdx)].reverse().find(message => message.role === 'user');
+    if (!precedingUser) return;
+    setFailedTurn(null);
+    try {
+      await deleteTailMessages(precedingUser.id);
+    } catch (e) {
+      setError(errorText(e));
+      return;
+    }
+    void send(undefined, precedingUser.content, precedingUser.attachments);
+  }
+
+  async function deleteConversation() {
+    if (!deleting || deletingBusy) return;
+    const target = deleting;
+    const owner = browserData.getSnapshot().did;
+    if (!owner) return;
+    setDeletingBusy(true);
+    setDeletingError('');
+    try {
+      await browserData.deleteConversation(target.id, owner);
+      if (browserData.getSnapshot().did !== owner) {
+        setDeleting(null);
+        return;
+      }
+      setConversations(prev => prev.filter(c => c.id !== target.id));
+      if (conversationView.current.selected === target.id) void selectConversation(null);
+      setDeleting(null);
+      setDeletingError('');
+    } catch (e) {
+      if (browserData.getSnapshot().did !== owner) {
+        setDeleting(null);
+        return;
+      }
+      const message = errorText(e);
+      let stillExists = true;
+      try {
+        const fresh = await browserData.conversations(owner);
+        if (browserData.getSnapshot().did === owner && !fresh.some(c => c.id === target.id)) {
+          stillExists = false;
+          setConversations(fresh);
+          if (conversationView.current.selected === target.id) void selectConversation(null);
+          setDeleting(null);
+          setDeletingError('');
+          setError(message);
+        }
+      } catch {
+        /* Keep modal open with inline error if refreshing conversations also failed. */
+      }
+      if (stillExists && browserData.getSnapshot().did === owner) {
+        setDeletingError(message);
+      }
+    } finally {
+      setDeletingBusy(false);
+    }
+  }
+
+  async function renameConversation(e: FormEvent) {
+    e.preventDefault();
+    if (!selected || !newTitle.trim()) return;
+    const target = selected;
+    const owner = browserData.getSnapshot().did;
+    if (!owner) return;
+    try {
+      const result = await browserData.renameConversation(target, newTitle.trim(), owner);
+      if (browserData.getSnapshot().did !== owner) return;
+      setConversations(prev => prev.map(c => (c.id === target ? result : c)));
+      setRenaming(false);
+    } catch (e) {
+      if (browserData.getSnapshot().did === owner) setError(errorText(e));
+    }
+  }
+
+  /** Open a proposed record in the data editor. */
+  function editActionInData(action: ProtocolAction) {
+    setProtocolAction(action);
+    setWorkspaceView('data');
+  }
+
+  /** Open an action that needs wallet approval, remembering its draft so it resumes after approval. */
+  function reviewActionInData(action: ProtocolAction) {
+    const record = action.pendingRecord;
+    if (action.type === 'protocol_install' && record && browser.did) {
+      void savePendingRecordWorkflow(browserData, {
+        ownerDid: browser.did,
+        protocolId: action.protocolId,
+        draft: {
+          path: record.path,
+          data: record.data ?? {},
+          recordId: record.recordId,
+          parentContextId: record.parentContextId,
+          recipient: record.recipient,
+          protocolRole: record.protocolRole,
+          tags: record.tags,
+          dataFormat: record.dataFormat,
+          idempotencyKey: record.idempotencyKey || action.id,
+        },
+        status: 'awaiting-wallet',
+        failureKind: 'authorization-required',
+      }).catch(() => {});
+    }
+    editActionInData(action);
+  }
+
+  async function approveAndSaveModuleAction(action: ProtocolAction) {
+    if (approvingModuleActionId) return;
+    setApprovingModuleActionId(action.id);
+    try {
+      const detail = await browserProtocols.describe(action.protocolId);
+      if (!detail.authorized || detail.writable === false || detail.installed !== true) {
+        await browserProtocols.authorize(action.protocolId);
+      }
+
+      const recordsList = actionRecords(action);
+      for (let i = 0; i < recordsList.length; i += 1) {
+        const rec = recordsList[i];
+        const rawKey = (rec.idempotencyKey || `${action.id}-${i}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+        const safeKey = (rawKey.length >= 16 ? rawKey : `${rawKey}-0000000000000000`).slice(0, 64);
+        const saved = await browserProtocols.save(action.protocolId, {
+          path: rec.path,
+          ...(rec.recordId ? { recordId: rec.recordId } : {}),
+          ...(rec.parentContextId ? { parentContextId: rec.parentContextId } : {}),
+          ...(rec.recipient ? { recipient: rec.recipient } : {}),
+          ...(rec.protocolRole ? { protocolRole: rec.protocolRole } : {}),
+          ...(rec.tags ? { tags: rec.tags } : {}),
+          ...(rec.dataFormat ? { dataFormat: rec.dataFormat } : {}),
+          data: rec.data ?? {},
+          idempotencyKey: safeKey,
+        });
+        if (!saved.committed) throw new Error(saved.message);
+      }
+      if (browserData.getSnapshot().did) {
+        await clearPendingRecordWorkflow(browserData, browserData.getSnapshot().did!).catch(() => {});
+      }
+
+      setApprovedModuleActionIds(prev => ({ ...prev, [action.id]: true }));
+      setProtocolRevision(v => v + 1);
+      await refreshData();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setApprovingModuleActionId(null);
+    }
+  }
+
+  async function saveMemory(e: FormEvent) {
+    e.preventDefault();
+    if (!editingMemory || !editText.trim()) return;
+    setMemoryBusy(true);
+    try {
+      const { created, superseded } = await browserData.supersedeMemory(editingMemory.id, {
+        content: editText.trim(),
+        status: 'confirmed',
+        originClass: 'user',
+      });
+      setMemories(prev => {
+        if (!superseded || created.id === editingMemory.id) {
+          return prev.map(m => (m.id === editingMemory.id ? created : m));
+        }
+        return [created, ...prev.map(m => (m.id === editingMemory.id ? superseded : m))];
+      });
+      setEditingMemory(null);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  // Callers that render their own error state (e.g. the Review Inbox) pass `rethrow` so a
+  // failed write is reported where the user is looking instead of in the hidden chat view.
+  async function confirmMemory(memory: Memory, options?: { rethrow?: boolean }) {
+    setMemoryBusy(true);
+    try {
+      const updated = await browserData.confirmMemory(memory.id);
+      setMemories(prev => prev.map(m => (m.id === memory.id ? updated : m)));
+    } catch (e) {
+      if (options?.rethrow) throw e;
+      setError(errorText(e));
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function hideMemory(memory: Memory, options?: { rethrow?: boolean }) {
+    setMemoryBusy(true);
+    try {
+      const updated = await browserData.hideMemory(memory.id);
+      setMemories(prev => prev.map(m => (m.id === memory.id ? updated : m)));
+    } catch (e) {
+      if (options?.rethrow) throw e;
+      setError(errorText(e));
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function applyCleanForgetPlan(plan: PurgePreviewPlan) {
+    await executeCleanForget(plan, browser.did);
+    const removedIds = new Set(plan.allMemoryIds);
+    setMemories(prev => prev.filter(m => !removedIds.has(m.id)));
+  }
+
+  async function forgetMemory(memory: Memory) {
+    setMemoryBusy(true);
+    try {
+      const plan = await previewCleanForget(
+        { type: 'memory', id: memory.id, label: memory.content.slice(0, 80) },
+        browser.did,
+      );
+      const hasCascadingImpact =
+        plan.derivedMemoryIds.length > 0 || plan.workerNodeImpacts.length > 0;
+      if (hasCascadingImpact) {
+        setPurgePreview({ memory, plan });
+        return;
+      }
+      await applyCleanForgetPlan(plan);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function confirmCleanForget() {
+    if (!purgePreview) return;
+    setMemoryBusy(true);
+    try {
+      await applyCleanForgetPlan(purgePreview.plan);
+      setPurgePreview(null);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function disconnect(force = false) {
+    if (disconnecting) return;
+    setDisconnecting(true);
+    if (force) setDisconnectWarning(null);
+    try {
+      await browserData.disconnect({ force });
+    } catch (error) {
+      setDisconnecting(false);
+      if (!force) {
+        setDisconnectWarning(errorText(error));
+        return;
+      }
+      setAppError(error);
+      return;
+    }
+    selectionGeneration.current++;
+    dataGeneration.current++;
+    try {
+      await api('/auth/logout', { method: 'POST', body: '{}' });
+    } catch {
+      /* Browser data access can end while inference is offline. */
+    } finally {
+      setServerStatus(prev =>
+        prev
+          ? {
+              ...prev,
+              connected: false,
+              userDid: undefined,
+              authenticated: false,
+              principal: undefined,
+            }
+          : null,
+      );
+      setConversations([]);
+      setMemories([]);
+      setRemoteInboxCounts({ remoteTotal: 0, connectorMemoryIds: [] });
+      setWorkspaceView('chat');
+      setSelected(null);
+      setMessages([]);
+      setRuns([]);
+      setFeedbacks([]);
+      setActivities([]);
+      setDismissedFailedJobIds([]);
+      setFailedTurn(null);
+      setDraft('');
+      setDraftAttachments([]);
+      setInviteAppliedNote('');
+      setInviteApplyError('');
+      setDisconnectWarning(null);
+      setDisconnecting(false);
+      clearAppError();
+    }
+  }
+
+  // Wallet data is readable: connected and the grant has not lapsed.
+  // The wallet is connected and its grant is current, so data can be read.
+  const dataReady = dataConnected && !needsRenewal;
+  const walletState = browser.phase === 'initializing'
+    ? 'Checking session…'
+    : !status?.connected
+      ? (browser.phase === 'connecting' ? 'Opening wallet…' : 'Wallet not connected')
+      : needsRenewal || definitionOutdated ? 'Wallet access needed'
+        : backgroundConnection.phase === 'ready'
+          ? (userProfile?.data.displayName?.trim() || 'Wallet connected')
+          : backgroundConnection.phase === 'connecting' ? describeBackgroundStage(backgroundConnection.stage).short
+            : backgroundConnection.phase === 'error' ? 'Wallet needs attention' : 'Wallet settings';
+  const walletWarning = needsRenewal || definitionOutdated || backgroundConnection.phase === 'error';
+
+  const canManageChatTurns = !busy && !conversationWork.length && !conversationWaits.length;
+  const lastUserMessageId = [...shownMessages].reverse().find(message => message.role === 'user')?.id;
+  const lastAssistantMessageId = [...shownMessages].reverse().find(message => message.role === 'assistant')?.id;
+  const latestAssistantAt = [...shownMessages].reverse().find(message => message.role === 'assistant')?.createdAt ?? '';
+  const conversationFailed = !failedTurn && !busy
+    ? conversationTurns.find(
+        job =>
+          !dismissedFailedJobIds.includes(job.id) &&
+          (job.status === 'failed' || job.status === 'waiting_configuration') &&
+          job.createdAt >= latestAssistantAt,
+      )
+    : undefined;
+
+  function renderThinking(label: string, steps: JobProgressStep[], showElapsed = false) {
+    return <div className="thinking-box">
+      <div className="thinking">
+        <span className="thinking-dot" aria-hidden="true" />
+        <span className="thinking-dot" aria-hidden="true" />
+        <span className="thinking-dot" aria-hidden="true" />
+        <span className="thinking-label" role="status">{label}</span>
+        {showElapsed && elapsedSec >= 2 && <span className="thinking-elapsed" aria-hidden="true">· {elapsedSec}s</span>}
+      </div>
+      {showElapsed && elapsedSec >= 6 && /workspace|waking|starting/i.test(label) && (
+        <p className="thinking-hint">Your Briand workspace is warming up — this usually takes just a moment.</p>
+      )}
+      {steps.length > 0 && (
+        <details className="thinking-steps">
+          <summary><ChevronRight size={13} /> Steps ({steps.filter(step => step.status === 'completed').length}/{steps.length})</summary>
+          <ul>
+            {steps.map(step => (
+              <li key={step.id} className={`is-${step.status}`}>
+                {step.status === 'running' ? <LoaderCircle size={12} className="spin" /> : step.status === 'failed' ? <X size={12} /> : <Check size={12} />}
+                <span>{step.label}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>;
+  }
+
+  function renderMessage(raw: Message) {
+    const isAssistant = raw.role === 'assistant';
+    // Older replies may contain DeepSeek tool-call markup saved before the server filtered it.
+    const m = isAssistant && /DSML/i.test(raw.content) ? { ...raw, content: stripDsmlMarkup(raw.content) } : raw;
+    const time = new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const hasAttachments = sanitizeAttachmentRefs(m.attachments).length > 0;
+    const isEditingThis = !isAssistant && editingMessageId === m.id;
+    const isLastUser = !isAssistant && m.id === lastUserMessageId;
+    const isLastAssistant = isAssistant && m.id === lastAssistantMessageId;
+    return <article key={m.id} className={`message message-${m.role}`}>
+      {isAssistant && <div className="message-avatar"><BriandMark thinking={busy && !m.content} /></div>}
+      <div className="message-body">
+        {isAssistant && <div className="message-author">Briand <span>{time}</span></div>}
+        {m.reasoning && <details className="reasoning">
+          <summary><Sparkles size={14} /> Reasoning <ChevronDown size={14} /></summary>
+          <p>{m.reasoning}</p>
+        </details>}
+        {isEditingThis ? (
+          <div className="inline-prompt-editor">
+            <textarea
+              aria-label="Edit message"
+              value={editingDraft}
+              onChange={event => setEditingDraft(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === 'Escape') { event.preventDefault(); setEditingMessageId(null); }
+                else if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void resubmitEdited(m, editingDraft);
+                }
+              }}
+              rows={Math.min(8, Math.max(2, editingDraft.split('\n').length))}
+              autoFocus
+            />
+            <div className="inline-prompt-actions">
+              <button type="button" className="button secondary small" onClick={() => setEditingMessageId(null)}>Cancel</button>
+              <button type="button" className="button primary small" disabled={!editingDraft.trim() && !hasAttachments} onClick={() => void resubmitEdited(m, editingDraft)}>Save & send</button>
+            </div>
+          </div>
+        ) : (
+          (m.content || isAssistant || !hasAttachments) && <div className="markdown">
+            {m.content ? <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>{m.content}</ReactMarkdown>
+              : busy && isAssistant ? renderThinking(turnStatus, turnSteps, true)
+                : <p className="muted">No response was saved.</p>}
+          </div>
+        )}
+        {browser.did && hasAttachments && <MessageAttachments key={browser.did + ':' + m.id} attachments={m.attachments} ownerDid={browser.did} enabled={attachmentsAllowed} autoPreview={isAssistant} />}
+        {m.actions && <MessageActions actions={m.actions} savedIds={approvedModuleActionIds} savingId={approvingModuleActionId}
+          onSave={action => void approveAndSaveModuleAction(action)} onEdit={editActionInData} onReview={reviewActionInData}
+          onOpenInbox={() => setWorkspaceView('inbox')} />}
+        {isAssistant && <MessageSources sources={m.sources} />}
+        {isAssistant && browser.did && messageAppJobs(m).map(id => <AppBuildCard key={id} owner={browser.did!} jobId={id} jobs={backgroundWork.jobs} reload={backgroundWork.reload} />)}
+        {isAssistant && browser.did && !messageAppJobs(m).length && Array.isArray(m.savedModules) && m.savedModules.length > 0 && m.savedModules.every(module => typeof module === 'string') && (
+          <CollectionApp key={`${browser.did}:${m.id}`} owner={browser.did} modules={m.savedModules} messageId={m.id} conversationId={m.conversationId ?? selected ?? undefined} jobs={backgroundWork.jobs} reload={backgroundWork.reload} onStart={() => rememberConversation(m.conversationId ?? selected)} />
+        )}
+        {isAssistant && m.content && (() => {
+          const msgFeedback = feedbacks.filter(f => f.targetMessageId === m.id);
+          const upActive = msgFeedback.some(f => f.rating === 'up');
+          const downActive = msgFeedback.some(f => f.rating === 'down');
+          return <div className="message-tools">
+            {Array.isArray(m.savedModules) && m.savedModules.length === 1 && typeof m.savedModules[0] === 'string' && (
+              <button className="text-button" onClick={() => openSavedModule(m.savedModules![0])}><Database size={14} /> View saved records</button>
+            )}
+            <CopyButton text={m.content} label="Copy response" />
+            {browser.did && current && <>
+              <button
+                type="button"
+                className={`text-button ${upActive ? 'is-active' : ''}`}
+                aria-label="Thumbs up"
+                aria-pressed={upActive}
+                onClick={() => setFeedbackModal({ rating: 'up', targetMessageId: m.id, targetTraceId: m.runId })}
+              >
+                <ThumbsUp size={14} />
+              </button>
+              <button
+                type="button"
+                className={`text-button ${downActive ? 'is-active' : ''}`}
+                aria-label="Thumbs down"
+                aria-pressed={downActive}
+                onClick={() => setFeedbackModal({ rating: 'down', targetMessageId: m.id, targetTraceId: m.runId })}
+              >
+                <ThumbsDown size={14} />
+              </button>
+            </>}
+            {isLastAssistant && canManageChatTurns && lastUserMessageId && (
+              <button type="button" className="text-button" onClick={() => void regenerateLast()}><RotateCcw size={14} /> Regenerate</button>
+            )}
+            {runs.length > 0 && <button className="text-button" onClick={() => setDetailsOpen(true)}><Zap size={14} /> Response details</button>}
+          </div>;
+        })()}
+        {!isAssistant && !isEditingThis && <div className="user-message-tools">
+          {m.content && <CopyButton text={m.content} label="Copy message" />}
+          {isLastUser && canManageChatTurns && (
+            <button type="button" className="text-button" onClick={() => { setEditingMessageId(m.id); setEditingDraft(m.content); }}>
+              <Pencil size={13} /> Edit
+            </button>
+          )}
+          <span className="message-time">{time}</span>
+        </div>}
+      </div>
+    </article>;
+  }
+
+  return (
+    <div className="app-shell">
+      <a className="skip-link" href="#main-content">Skip to content</a>
+      {sidebar && <button className="sidebar-scrim" aria-label="Close navigation" onClick={closeSidebar} />}
+      <Sidebar
+        open={sidebar} closeButton={sidebarClose} onClose={closeSidebar}
+        active={activeView} pending={totalPendingInbox} onNavigate={navigate}
+        busy={busy} canSearch={dataReady} onNewChat={() => void selectConversation(null)}
+        conversations={conversations} selectedId={selected} chatVisible={workspaceView === 'chat'} loading={loadingData}
+        onSelect={id => void selectConversation(id)} onDelete={conversation => { setDeletingError(''); setDeleting(conversation); }}
+        onImport={dataReady ? () => { setSidebar(false); setImporting(true); } : undefined}
+        wallet={{
+          connected: !!status?.connected,
+          connecting: browser.phase === 'connecting',
+          initializing: browser.phase === 'initializing',
+          settingUp: !!status?.connected && backgroundConnection.phase === 'connecting',
+          label: walletState,
+          warning: walletWarning,
+          avatarUrl: profileAvatarUrl,
+        }}
+        onWallet={() => status?.connected ? navigate('settings') : void startConnection()}
+      />
+
+      <main id="main-content" tabIndex={-1} className="main" onDragOver={dragFiles} onDrop={dropFiles}
+        onDragLeave={event => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDraggingFiles(false); }}>
+        <header className={`topbar ${workspaceView === 'chat' ? '' : 'page-topbar'}`}>
+          <div className="topbar-left">
+            <button ref={menuButton} aria-expanded={sidebar} aria-controls="workspace-sidebar" className="icon-button mobile-menu"
+              aria-label="Open navigation" onClick={() => setSidebar(true)}>
+              <Menu size={20} />
+            </button>
+            {/* Pages carry their own large title, so the mobile bar shows the wordmark instead of repeating it. */}
+            {workspaceView === 'chat' ? <span className="topbar-title">{current?.title || 'New chat'}</span>
+              : <span className="topbar-brand" aria-hidden="true"><BriandMark /><BriandWordmark /></span>}
+            {current && workspaceView === 'chat' && <button className="icon-button subtle" aria-label="Rename conversation" disabled={busy}
+              onClick={() => { setNewTitle(current.title); setRenaming(true); }}><Pencil size={14} /></button>}
+          </div>
+          <div className="topbar-actions">
+            {workspaceView === 'chat' && selected && current && browser.did && (
+              <button
+                type="button"
+                className="text-button topbar-feedback-btn"
+                aria-label="Share feedback and traces"
+                title="Share feedback"
+                onClick={() => setFeedbackModal({ rating: 'note' })}
+              >
+                <MessageSquare size={15} /> <span className="topbar-action-label">Share feedback</span>
+              </button>
+            )}
+            {workspaceView === 'chat' && (runs.length > 0 || activities.length > 0) && <button type="button"
+              className={`icon-button ${detailsOpen ? 'is-active' : ''}`} aria-pressed={detailsOpen}
+              aria-label={detailsOpen ? 'Hide response details' : 'Show response details'} title="Response details"
+              onClick={() => setDetailsOpen(open => !open)}>
+              {detailsOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
+            </button>}
+            {workspaceView === 'chat' && selected && <button type="button" className="icon-button mobile-only-new" aria-label="New chat" disabled={busy}
+              onClick={() => void selectConversation(null)}><Plus size={18} /></button>}
+          </div>
+        </header>
+
+        <WorkspaceNavigation mobile inert={sidebar} active={activeView} onNavigate={navigate} pending={totalPendingInbox} />
+
+        {offline && <div className="offline-banner" role="status">
+          You’re offline. You can read saved chats and memories here — Briand will reply once you’re back online.
+        </div>}
+
+        {appUpdate.available && !dismissedUpdate && <div className="app-update-banner" role="status">
+          <span>{updateBlocked ? 'An update is ready. Finish or discard your drafts and pending work first.' : 'A new version of Briand is ready.'}</span>
+          <div>
+            <button type="button" className="button secondary small" disabled={updateBlocked || appUpdate.updating} onClick={() => void applyAppUpdate()}>
+              {appUpdate.updating ? 'Updating…' : 'Update now'}
+            </button>
+            {!appUpdate.updating && (
+              <button type="button" className="button ghost small" onClick={() => setDismissedUpdate(true)}>
+                Later
+              </button>
+            )}
+          </div>
+          {appUpdate.error && <span className="inline-error">{appUpdate.error}</span>}
+        </div>}
+
+        {definitionOutdated && <div className="notice-banner renewal-banner page-banner" role="status">
+          <span>New capabilities are ready. Update your wallet permissions to use them.</span>
+          <button onClick={() => void renewBrowser()}>Update permissions <ArrowRight size={14} /></button>
+        </div>}
+
+        {(needsRenewal || status?.connection === 'expiring-soon') && <div className="notice-banner renewal-banner page-banner" role="status">
+          <span>{needsRenewal ? 'Your wallet authorization needs renewing before we can continue.' : 'Your wallet authorization expires soon.'}</span>
+          <button onClick={() => void renewBrowser()}>Renew access <ArrowRight size={14} /></button>
+        </div>}
+
+        {workspaceView !== 'chat' && error && <div className="error-banner page-banner" role="alert">
+          <span>{error}</span>
+          <div>
+            {isEntitlementErrorCode(errorCode) && <button onClick={() => navigate('settings')}>Open Plan &amp; Credits</button>}
+            {!status?.connected && <button onClick={() => void startConnection()}>Connect</button>}
+            <button aria-label="Dismiss error" onClick={clearAppError}><X size={15} /></button>
+          </div>
+        </div>}
+
+        {workspaceView !== 'chat' && <div className="view-container">
+          {dataOpen && <Suspense fallback={<PanelFallback label="Loading your data…" />}>
+            {dataEditorModule !== undefined || protocolAction ? <ProtocolPanel
+              key={browser.did || 'disconnected'} active={dataOpen} connected={dataConnected}
+              initialModuleId={dataEditorModule} revision={protocolRevision} action={protocolAction}
+              onAuthorize={protocolId => void startConnection(protocolId)}
+              onBack={() => { setDataEditorModule(undefined); setProtocolAction(null); }}
+              onActionHandled={() => { setDataEditorModule(''); setProtocolAction(null); }}
+              onCatalogChanged={async () => { setProtocolRevision(value => value + 1); }}
+              onUpdateBlockedChange={setProtocolUpdateBlocked}
+            /> : <DataDirectoryPanel key={browser.did} connected={dataConnected} ownerDid={browser.did}
+              onConnect={() => void startConnection()}
+              renderApp={module => browser.did && <CollectionApp key={module} owner={browser.did} modules={[module]} jobs={backgroundWork.jobs} reload={backgroundWork.reload} />}
+              onEditModule={id => setDataEditorModule(id ?? '')}
+              onEditProfile={() => setProfileWizardMode('edit')}
+              revision={protocolRevision} onCatalogChanged={() => setProtocolRevision(value => value + 1)} />}
+          </Suspense>}
+
+          {appsOpen && <Suspense fallback={<PanelFallback label="Loading your apps…" />}>
+            <PersonalAppsPanel key={browser.did} connected={dataConnected} ownerDid={browser.did} onConnect={() => void startConnection()} onActivity={() => openActivity()} onOpenSettings={() => navigate('settings')} />
+          </Suspense>}
+
+          {inboxOpen && <Suspense fallback={<PanelFallback label="Loading your inbox…" />}>
+            <BackgroundActivityPanel key={`${browser.did}:${focusedJobId ?? ''}`} jobId={focusedJobId} initializing={browser.phase === 'initializing'} connected={dataConnected} ownerDid={browser.did}
+              onConnect={() => void startConnection()} onBack={() => openActivity()} onApps={() => setWorkspaceView('apps')} onOpenSettings={() => navigate('settings')}
+              onConversation={id => void selectConversation(id)} onReportFailure={job => void reportJobFailure(job)} memories={memoriesToReview}
+              onConfirmMemory={memory => confirmMemory(memory, { rethrow: true })} onDismissMemory={memory => hideMemory(memory, { rethrow: true })}
+              legacyOpen={workspaceView === 'inbox' || remoteInboxCounts.remoteTotal > 0}
+              legacy={<InboxPanel
+                key={'inbox:' + (browser.did || 'disconnected')}
+                active={inboxOpen}
+                connected={dataConnected}
+                ownerDid={browser.did}
+                onConnect={() => void startConnection()}
+                onMemorySaved={() => void refreshData()}
+                onOpenModule={protocolIdOrUri => void openModuleFromInbox(protocolIdOrUri)}
+                onPendingCountChange={handleInboxPendingCountChange}
+              />} />
+          </Suspense>}
+
+          {workspaceView === 'memory' && <MemoryPanel
+            memories={memories}
+            conversations={conversations}
+            connected={!!status?.connected}
+            loading={loadingData}
+            busy={busy}
+            memoryBusy={memoryBusy}
+            onConnect={() => void startConnection()}
+            onConfirm={memory => void confirmMemory(memory)}
+            onEdit={memory => { setEditingMemory(memory); setEditText(memory.content); }}
+            onHide={memory => void hideMemory(memory)}
+            onForget={memory => void forgetMemory(memory)}
+            onOpenConversation={conversationId => void selectConversation(conversationId)}
+          />}
+
+          {workspaceView === 'connections' && <Suspense fallback={<PanelFallback label="Loading connected tools…" />}>
+            <ConnectorPanel
+              ownerDid={browser.did}
+              connected={!!status?.connected}
+              memories={memories}
+              onConnect={() => void startConnection()}
+              onConfirmMemory={memory => void confirmMemory(memory)}
+              onDismissMemory={memory => void hideMemory(memory)}
+              onMemorySaved={() => void refreshData()}
+            />
+          </Suspense>}
+
+          {workspaceView === 'search' && (browser.did && dataReady
+            ? <LocalSearchPanel key={browser.did} ownerDid={browser.did} onOpenSource={hit => void openIndexedSource(hit)} />
+            : <section className="page narrow" aria-label="Search your data">
+              <EmptyState icon={<Search size={22} />} title="Connect your wallet to search"
+                action={<button className="button primary" onClick={() => void startConnection()}>{needsRenewal ? 'Renew access' : 'Connect wallet'}</button>}>
+                Search looks through your memories, chats and saved data on this device.
+              </EmptyState>
+            </section>)}
+
+          {workspaceView === 'settings' && <Suspense fallback={<PanelFallback label="Loading settings…" />}>
+            <SettingsPage connected={!!status?.connected} needsRenewal={needsRenewal} ownerDid={browser.did} delegateDid={browser.delegateDid}
+              grantExpiresAt={status?.grantExpiresAt} model={status?.model} models={status?.models} busy={busy}
+              profile={userProfile} avatarUrl={profileAvatarUrl} heroUrl={profileHeroUrl}
+              onEditProfile={() => setProfileWizardMode('edit')}
+              onConnect={() => void startConnection()} onRenew={() => void renewBrowser()} onDisconnect={() => void disconnect()} />
+          </Suspense>}
+        </div>}
+
+        <div className="workspace" hidden={workspaceView !== 'chat'}>
+          <div className="chat-column" onClick={focusComposerFromPane}>
+            <div className={`chat-scroll ${!shownMessages.length ? 'chat-scroll-empty' : ''}`}
+              onScroll={e => {
+                const el = e.currentTarget;
+                const away = el.scrollHeight - el.scrollTop - el.clientHeight > 120;
+                userScrolled.current = away;
+                setShowScroll(away);
+              }}>
+              {loadingChat ? <div className="loading-state"><BriandMark thinking /><p>Fetching your conversation…</p></div>
+                : !shownMessages.length ? <section className="chat-welcome">
+                  <span className="welcome-mark"><BriandMark className="lively" title="Briand" mood={justConnected ? 'happy' : 'bright'} follow /></span>
+                  <h1>Hi, I’m <em>Briand</em>.</h1>
+                  <p>Your personal AI sidekick. Everything you save lives in your own Enbox Node — portable and under your control.</p>
+                  {!status?.connected && error && <div className="error-banner" role="alert">
+                    <span>{error}</span>
+                    <div>
+                      {browser.phase === 'error' && <button onClick={() => void startConnection()}>Connect</button>}
+                      <button aria-label="Dismiss error" onClick={clearAppError}><X size={15} /></button>
+                    </div>
+                  </div>}
+                  <OnboardingFlow
+                    initializing={browser.phase === 'initializing'}
+                    connected={!!status?.connected}
+                    ownerDid={browser.did}
+                    walletConnecting={!status?.connected && browser.phase === 'connecting'}
+                    workspacePhase={backgroundConnection.phase}
+                    workspaceStage={backgroundConnection.stage}
+                    workspaceError={backgroundConnection.error}
+                    workspaceErrorCode={backgroundConnection.errorCode}
+                    loadingData={loadingData}
+                    cancelledNote={connectNote}
+                    justConnected={justConnected}
+                    pendingInviteCode={pendingInviteCode}
+                    pendingInvitePreview={pendingInvitePreview}
+                    onboardingCreditsReady={onboardingCreditsReady}
+                    storageAlreadySplit={storageAlreadySplit}
+                    applyingInvite={applyingInvite}
+                    inviteAppliedNote={inviteAppliedNote}
+                    inviteApplyError={inviteApplyError}
+                    onPendingInviteChange={code => {
+                      setPendingInviteCode(code);
+                      setPendingInviteState(code);
+                    }}
+                    onPendingInvitePreviewChange={setPendingInvitePreview}
+                    onConnect={() => void startConnection()}
+                    onConnectWithoutInvite={connectWithoutInvite}
+                    onRetryInvite={() => {
+                      if (!browser.did) return;
+                      clearAppError();
+                      retrySignInNow();
+                      void applyOnboardingInvite(browser.did).then(ok => {
+                        if (ok) {
+                          retrySignInNow();
+                          void browserBackground.ensureReady().catch(err => setAppError(err));
+                        }
+                      });
+                    }}
+                    onDismissInviteError={() => {
+                      clearAppError();
+                      retrySignInNow();
+                      setPendingInviteCode(null);
+                      setPendingInviteState(null);
+                      setPendingInvitePreview(null);
+                      setInviteApplyError('');
+                      setStorageAlreadySplit(hasOnboardingStorageSplit());
+                      void browserBackground.ensureReady().catch(err => setAppError(err));
+                    }}
+                    onRetryWorkspace={() => {
+                      clearAppError();
+                      retrySignInNow();
+                      const owner = browserData.getSnapshot().did;
+                      void (owner ? applyOnboardingInvite(owner) : Promise.resolve(true))
+                        .then(ok => {
+                          if (ok) {
+                            retrySignInNow();
+                            return browserBackground.ensureReady();
+                          }
+                        })
+                        .catch(err => setAppError(err));
+                    }}
+                    onOpenSettings={() => navigate('settings')}
+                    onDismissReady={() => {
+                      setJustConnected(false);
+                      setInviteAppliedNote('');
+                    }}
+                  />
+                  {status?.connected && !applyingInvite && !inviteApplyError && backgroundConnection.phase !== 'connecting' && backgroundConnection.phase !== 'error' && (
+                    <div className="chat-starters">
+                      {prompts.map(({ icon: Icon, title, hint, text }) => <button key={title} type="button" onClick={() => { setDraft(text); composer.current?.focus(); }}>
+                        <Icon size={18} /><span>{title}<small>{hint}</small></span>
+                      </button>)}
+                    </div>
+                  )}
+                </section>
+                  : <div className="messages">
+                    {shownMessages.map(renderMessage)}
+                    {/* A turn back at work after its approval: what it is doing, and its reply as it is written. */}
+                    {!busy && conversationWork.map(job => <article key={job.id} className="message message-assistant" aria-label="Briand is working">
+                      <div className="message-avatar"><BriandMark thinking /></div>
+                      <div className="message-body">
+                        <div className="message-author">Briand</div>
+                        <div className="markdown">
+                          {job.progress?.text ? <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>{job.progress.text}</ReactMarkdown>
+                            : renderThinking(turnStep(job), job.progress?.steps ?? [])}
+                        </div>
+                      </div>
+                    </article>)}
+                    {conversationFailed && !editingMessageId && (() => {
+                      const jobUserMsg = isRecord(conversationFailed.progress?.userMessage) ? conversationFailed.progress.userMessage : undefined;
+                      const jobTarget = [...shownMessages].reverse().find(
+                        message =>
+                          message.role === 'user' &&
+                          ((typeof jobUserMsg?.id === 'string' && message.id === jobUserMsg.id) ||
+                            message.logicalId === `${conversationFailed.id}-user`),
+                      );
+                      const failureText = errorText(new ApiError(conversationFailed.error?.message || 'Briand could not finish this reply.', 500, [], conversationFailed.error?.code));
+                      return <div className="turn-feedback is-error" role="alert">
+                        <span>{failureText}</span>
+                        <div className="turn-feedback-actions">
+                          {isEntitlementErrorCode(conversationFailed.error?.code) && (
+                            <button type="button" className="button primary small" onClick={() => navigate('settings')}>Open Plan &amp; Credits</button>
+                          )}
+                          <button type="button" className="button secondary small" onClick={() => {
+                            void backgroundApi(`/jobs/${encodeURIComponent(conversationFailed.id)}/retry`, { method: 'POST' })
+                              .then(() => backgroundWork.reload())
+                              .catch(err => setAppError(err));
+                          }}><RotateCcw size={13} /> Retry</button>
+                          {browser.did && current && (
+                            <button type="button" className="button secondary small" onClick={() => setFeedbackModal({
+                              rating: 'down',
+                              targetMessageId: jobTarget?.id,
+                              targetTraceId: conversationFailed.id,
+                              failure: {
+                                source: 'chat-job',
+                                title: conversationFailed.title,
+                                jobId: conversationFailed.id,
+                                jobKind: conversationFailed.kind,
+                                jobStatus: conversationFailed.status,
+                                jobStage: conversationFailed.stage,
+                                attempts: conversationFailed.attempts,
+                                maxAttempts: conversationFailed.maxAttempts,
+                                ...(conversationFailed.error?.code ? { errorCode: conversationFailed.error.code } : {}),
+                                errorMessage: failureText,
+                                ...(jobTarget?.content ? { promptPreview: jobTarget.content.slice(0, 400) } : {}),
+                                ...(conversationFailed.progress?.steps?.length ? { steps: conversationFailed.progress.steps } : {}),
+                                occurredAt: conversationFailed.completedAt || conversationFailed.updatedAt,
+                              },
+                            })}><Flag size={13} /> Report issue</button>
+                          )}
+                          {canManageChatTurns && jobTarget && (
+                            <button type="button" className="button secondary small" onClick={() => {
+                              setEditingMessageId(jobTarget.id);
+                              setEditingDraft(jobTarget.content);
+                            }}><Pencil size={13} /> Edit prompt</button>
+                          )}
+                        </div>
+                      </div>;
+                    })()}
+                    {!busy && failedTurn && canManageChatTurns && !editingMessageId && (() => {
+                      const target = [...shownMessages].reverse().find(
+                        message =>
+                          message.role === 'user' &&
+                          ((failedTurn.messageId && message.id === failedTurn.messageId) ||
+                            (failedTurn.logicalId && message.logicalId === failedTurn.logicalId)),
+                      );
+                      const isFailed = failedTurn.reason === 'failed';
+                      const failureText = failedTurn.error || 'Briand could not finish this reply.';
+                      return <div className={`turn-feedback${isFailed ? ' is-error' : ''}`} role={isFailed ? 'alert' : undefined}>
+                        <span>{isFailed ? failureText : 'Stopped before finishing.'}</span>
+                        <div className="turn-feedback-actions">
+                          {isFailed && isEntitlementErrorCode(failedTurn.errorCode) && (
+                            <button type="button" className="button primary small" onClick={() => navigate('settings')}>Open Plan &amp; Credits</button>
+                          )}
+                          <button type="button" className="button secondary small" onClick={() => {
+                            if (target) void resubmitEdited(target, failedTurn.text, failedTurn.attachments);
+                            else { setFailedTurn(null); void send(undefined, failedTurn.text, failedTurn.attachments); }
+                          }}><RotateCcw size={13} /> Retry</button>
+                          {isFailed && browser.did && current && (
+                            <button type="button" className="button secondary small" onClick={() => setFeedbackModal({
+                              rating: 'down',
+                              targetMessageId: target?.id ?? failedTurn.messageId,
+                              targetTraceId: failedTurn.jobId,
+                              failure: {
+                                source: 'chat-turn',
+                                ...(failedTurn.jobId ? { jobId: failedTurn.jobId } : {}),
+                                ...(failedTurn.errorCode ? { errorCode: failedTurn.errorCode } : {}),
+                                errorMessage: failureText,
+                                ...(failedTurn.text ? { promptPreview: failedTurn.text.slice(0, 400) } : {}),
+                                occurredAt: failedTurn.createdAt,
+                              },
+                            })}><Flag size={13} /> Report issue</button>
+                          )}
+                          <button type="button" className="button secondary small" onClick={() => {
+                            if (target) {
+                              setEditingMessageId(target.id);
+                              setEditingDraft(target.content);
+                            } else {
+                              setDraft(failedTurn.text);
+                              composer.current?.focus();
+                              setFailedTurn(null);
+                            }
+                          }}><Pencil size={13} /> Edit prompt</button>
+                          {isFailed && selected && (
+                            <button type="button" className="button secondary small" onClick={() => void selectConversation(selected, true)}>Reload</button>
+                          )}
+                        </div>
+                      </div>;
+                    })()}
+                    {/* Approvals this chat asked for appear right here; the Inbox shows the same requests. */}
+                    {!busy && conversationWaits.map(job => {
+                      const jobReviews = pendingReviews.reviews.filter(review => review.jobId === job.id);
+                      if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} reason={lastAsked ? { said: lastAsked } : undefined} onChange={backgroundWork.reload} />;
+                      if (jobReviews.length) return <ReviewRequest key={job.id} inChat reviews={jobReviews} onDecided={() => { backgroundWork.reload(); void pendingReviews.refresh(); }} />;
+                      if (job.status === 'waiting_review' && backgroundConnection.phase === 'connecting') {
+                        return <span className="live-activity" key={job.id} role="status"><LoaderCircle size={15} className="spin" /><span>Loading your review…</span></span>;
+                      }
+                      return <button className="live-activity" key={job.id} onClick={() => openActivity(job.id)}>
+                        {job.status === 'waiting_permission' ? <Wallet size={15} /> : <Inbox size={15} />}
+                        <span>{job.status === 'waiting_permission' ? 'Review wallet access' : 'Review this save'}</span>
+                        <ArrowRight size={15} />
+                      </button>;
+                    })}
+                    {!busy && passiveConversationReviews.map(reviews => (
+                      <ReviewRequest
+                        key={reviews[0]?.id ?? reviews[0]?.jobId}
+                        inChat
+                        reviews={reviews}
+                        onDecided={() => { backgroundWork.reload(); void pendingReviews.refresh(); }}
+                      />
+                    ))}
+                  </div>}
+              <div ref={messageEnd} />
+            </div>
+
+            {status?.connected && <div className="composer-area">
+              {showScroll && <button className="scroll-bottom icon-button" title="Jump to latest" aria-label="Jump to latest"
+                onClick={() => { userScrolled.current = false; messageEnd.current?.scrollIntoView({ behavior: 'smooth' }); }}>
+                <ArrowDown size={18} />
+              </button>}
+              {error && !(failedTurn?.reason === 'failed' && shownMessages.length > 0) && <div className="error-banner" role="alert">
+                <span>{error}</span>
+                <div>
+                  {isEntitlementErrorCode(errorCode) && <button onClick={() => navigate('settings')}>Open Plan &amp; Credits</button>}
+                  {browser.did && <button type="button" onClick={() => setFeedbackModal({
+                    rating: 'down',
+                    failure: {
+                      source: 'error-banner',
+                      ...(errorCode ? { errorCode } : {}),
+                      errorMessage: error,
+                      occurredAt: new Date().toISOString(),
+                    },
+                  })}>Report issue</button>}
+                  {selected && !busy && <button onClick={() => void selectConversation(selected, true)}>Reload</button>}
+                  <button aria-label="Dismiss error" onClick={clearAppError}><X size={15} /></button>
+                </div>
+              </div>}
+              {backgroundConnection.phase === 'connecting' && shownMessages.length > 0 && (
+                <div className="notice-banner workspace-status-banner" role="status">
+                  <LoaderCircle size={14} className="spin" aria-hidden="true" />
+                  <span>{describeBackgroundStage(backgroundConnection.stage).title}</span>
+                </div>
+              )}
+              {serverStatus !== null && !status.inferenceReady && <div className="notice-banner" role="status">
+                Your wallet is connected, but Briand’s AI service isn’t available right now.
+              </div>}
+              {dataConnected && !attachmentsAllowed && !draftAttachments.length && messages.some(message => sanitizeAttachmentRefs(message.attachments).length > 0) && <div className="notice-banner renewal-banner">
+                <span>Allow attachment access to open the files in this chat.</span>
+                <button disabled={busy || enablingAttachments} onClick={() => void enableAttachments()}>Enable attachments</button>
+              </div>}
+              <form className={`composer ${draggingFiles ? 'attachment-dragging' : ''}`} onSubmit={e => void send(e)}>
+                <AttachmentComposer files={draftAttachments} onRemove={id => void removeAttachment(id)} disabled={busy || !!removingAttachment}
+                  authorized={attachmentsAllowed} enabling={enablingAttachments} onEnable={() => void enableAttachments()} connected={dataConnected} />
+                <textarea
+                  ref={composer}
+                  aria-label="Message Briand"
+                  placeholder={selected ? 'Reply to Briand…' : 'Ask Briand anything, or share something worth remembering…'}
+                  value={draft}
+                  onChange={e => setDraft(e.target.value)}
+                  onPaste={pasteFiles}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); }
+                    else if (e.key === 'ArrowUp' && !draft && canManageChatTurns && lastUserMessageId) {
+                      const lastUser = shownMessages.find(message => message.id === lastUserMessageId);
+                      if (lastUser) { e.preventDefault(); setEditingMessageId(lastUser.id); setEditingDraft(lastUser.content); }
+                    }
+                  }}
+                  rows={1}
+                  maxLength={24000}
+                  disabled={loadingChat || (busy && !!draftAttachments.length)}
+                />
+                <div className="composer-bottom">
+                  <div className="composer-left-actions">
+                    <AttachmentPicker onFiles={addFiles} disabled={busy || !!removingAttachment || enablingAttachments} />
+                  </div>
+                  {(busy || conversationWork.length > 0) ? <button type="button" className="send-button stop" disabled={stopping} aria-label="Stop response" title="Stop response"
+                    onClick={() => void stopTurn()}>
+                    <Square size={14} fill="currentColor" />
+                  </button> : <button className="send-button" type="submit"
+                    disabled={(!draft.trim() && !draftAttachments.length) || loadingChat || enablingAttachments || !!removingAttachment || (dataConnected && !!draftAttachments.length && !attachmentsAllowed)}
+                    aria-label={needsRenewal ? 'Renew wallet access to send' : 'Send message'}>
+                    <ArrowUp size={19} />
+                  </button>}
+                </div>
+              </form>
+              <p className="composer-footnote">
+                {browser.pendingSync ? <>
+                  <ShieldCheck size={13} /> Waiting to sync with your Enbox Node.
+                  <button className="text-button" disabled={busy} onClick={() => void browserData.flushPending().then(() => refreshData()).catch(error => setError(errorText(error)))}>Sync now</button>
+                </> : <span>Enter to send · Shift + Enter for a new line</span>}
+              </p>
+            </div>}
+          </div>
+          {detailsOpen && (
+            <ResponseDetails
+              runs={runs}
+              activities={activities}
+              onShareFeedback={current && browser.did ? () => setFeedbackModal({ rating: 'note' }) : undefined}
+              onClose={() => setDetailsOpen(false)}
+            />
+          )}
+        </div>
+      </main>
+
+      {feedbackModal && browser.did && (feedbackModal.conversation || current || feedbackModal.failure) && (
+        <FeedbackDialog
+          owner={browser.did}
+          conversation={feedbackModal.conversation ?? current}
+          messages={feedbackModal.messages ?? (feedbackModal.conversation ? undefined : current ? messages : undefined)}
+          jobs={backgroundWork.jobs}
+          briandVersion={serverStatus?.version}
+          initialRating={feedbackModal.rating}
+          targetMessageId={feedbackModal.targetMessageId}
+          targetTraceId={feedbackModal.targetTraceId}
+          failure={feedbackModal.failure}
+          onSubmitted={record => setFeedbacks(prev => [record, ...prev])}
+          onClose={() => setFeedbackModal(null)}
+        />
+      )}
+
+      {importing && <Modal title="Import past conversations" description="Bring your ChatGPT or Claude history into Briand." onClose={() => setImporting(false)} wide>
+        <ConversationImport />
+      </Modal>}
+
+      {editingMemory && <Modal title="Edit memory" description="Update what Briand remembers across your chats and connected tools." onClose={() => setEditingMemory(null)}>
+        <form className="edit-form" onSubmit={e => void saveMemory(e)}>
+          <label htmlFor="memory-content">Memory</label>
+          <textarea id="memory-content" value={editText} onChange={e => setEditText(e.target.value)} rows={5} maxLength={2000} autoFocus />
+          <button className="button primary" disabled={memoryBusy || !editText.trim()}>
+            {memoryBusy ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />} Save memory
+          </button>
+        </form>
+      </Modal>}
+
+      {purgePreview && <Modal title="Forget and remove related items"
+        description="Forgetting this also removes everything that was derived from it. Here is what will be cleared."
+        onClose={() => setPurgePreview(null)}>
+        <div className="purge-summary"><strong>{purgePreview.plan.summaryText}</strong></div>
+        {purgePreview.plan.derivedMemoryIds.length > 0 && <div className="purge-list">
+          <strong>Related memories ({purgePreview.plan.derivedMemoryIds.length}):</strong>
+          <ul>{purgePreview.plan.derivedMemoryIds.map(id => <li key={id}>{memories.find(item => item.id === id)?.content || id}</li>)}</ul>
+        </div>}
+        {purgePreview.plan.workerNodeImpacts.length > 0 && <div className="purge-list">
+          <strong>Background workers:</strong>
+          <ul>{purgePreview.plan.workerNodeImpacts.map(impact => <li key={impact.slotIndex}>
+            {impact.workerName} (Slot #{String(impact.slotIndex).padStart(2, '0')}): {impact.proposalsCount} {impact.proposalsCount === 1 ? 'proposal' : 'proposals'}{impact.contextScrubbed ? ' + active workspace summary' : ''}
+          </li>)}</ul>
+        </div>}
+        <div className="modal-actions">
+          <button className="button secondary" disabled={memoryBusy} onClick={() => setPurgePreview(null)}>Keep it</button>
+          <button className="button destructive" disabled={memoryBusy} onClick={() => void confirmCleanForget()}>
+            {memoryBusy ? <LoaderCircle size={15} className="spin" /> : <Trash2 size={15} />} Forget permanently
+          </button>
+        </div>
+      </Modal>}
+
+      {disconnectWarning && <Modal title="Unsynced changes on this device"
+        description={disconnectWarning}
+        onClose={() => { if (!disconnecting) setDisconnectWarning(null); }}>
+        <p className="field-hint">If you disconnect now, any changes that haven’t synced to your Enbox Node yet will be cleared from this browser.</p>
+        <div className="modal-actions">
+          <button type="button" className="button secondary" disabled={disconnecting} onClick={() => setDisconnectWarning(null)}>Keep connected</button>
+          <button type="button" className="button destructive" disabled={disconnecting} onClick={() => void disconnect(true)}>
+            {disconnecting ? <LoaderCircle size={15} className="spin" /> : null} Disconnect anyway
+          </button>
+        </div>
+      </Modal>}
+
+      {deleting && <Modal title="Delete this conversation?"
+        description={`“${deleting.title}” and its messages and unshared files will be removed from your Enbox Node. Memories are kept in Memory.`}
+        closeDisabled={deletingBusy}
+        onClose={() => { if (!deletingBusy) { setDeleting(null); setDeletingError(''); } }}>
+        <p className="field-hint">Deleted chats won’t reappear on your other devices.</p>
+        {deletingError && <p className="inline-error" role="alert">{deletingError}</p>}
+        <div className="modal-actions">
+          <button className="button secondary" disabled={deletingBusy} onClick={() => { setDeleting(null); setDeletingError(''); }}>Keep it</button>
+          <button className="button destructive" disabled={deletingBusy} onClick={() => void deleteConversation()}>
+            {deletingBusy ? <LoaderCircle size={15} className="spin" /> : <Trash2 size={15} />} {deletingBusy ? 'Deleting…' : 'Delete conversation'}
+          </button>
+        </div>
+      </Modal>}
+
+      {renaming && <Modal title="Rename conversation" onClose={() => setRenaming(false)}>
+        <form className="edit-form" onSubmit={e => void renameConversation(e)}>
+          <label htmlFor="conversation-title">Conversation title</label>
+          <input id="conversation-title" value={newTitle} onChange={e => setNewTitle(e.target.value)} maxLength={120} autoFocus />
+          <button className="button primary" disabled={!newTitle.trim()}>Save title <Check size={15} /></button>
+        </form>
+      </Modal>}
+
+      {mcpApprovalOpen && (linkedDraft || savedDraftModule) && <Modal title={savedDraftModule ? 'Record saved' : 'Review this save'}
+        description={savedDraftModule ? undefined : 'A connected tool prepared this record. Check the fields, then save it to your Enbox Node or decline.'}
+        onClose={() => { setMcpApprovalOpen(false); setMcpApprovalError(''); }}>
+        {savedDraftModule ? <>
+          <p>Saved to {savedDraftModule}.</p>
+          <div className="modal-actions"><button className="button primary" onClick={() => setMcpApprovalOpen(false)}>Done</button></div>
+        </> : linkedDraft && <>
+          <h3 className="save-card-title"><Database size={16} /> {findDirectoryBundle(linkedDraft.protocol)?.label || linkedDraft.protocol}</h3>
+          <dl className="kv draft-fields">{Object.entries(linkedDraft.data).map(([field, value]) => <Fragment key={field}>
+            <dt>{field}</dt><dd>{typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')}</dd>
+          </Fragment>)}</dl>
+          {mcpApprovalError && <p className="inline-error" role="alert">{mcpApprovalError}</p>}
+          <div className="modal-actions">
+            <button className="button secondary" disabled={mcpApproving} onClick={() => void resolveLinkedDraft(false)}>Decline</button>
+            <button className="button primary" disabled={mcpApproving} onClick={() => void resolveLinkedDraft(true)}>{mcpApproving ? 'Working…' : 'Save record'}</button>
+          </div>
+        </>}
+      </Modal>}
+
+      {profileWizardMode && browser.did && (
+        <Suspense fallback={null}>
+          <ProfileWizard
+            ownerDid={browser.did}
+            mode={profileWizardMode}
+            initialProfile={userProfile}
+            onSaved={saved => {
+              setUserProfile(saved);
+              setProfileWizardMode(null);
+              void refreshData().catch(() => {});
+              setProtocolRevision(value => value + 1);
+            }}
+            onClose={() => {
+              if (profileWizardMode === 'onboarding' && browser.did) {
+                void markProfileOnboardingSeen(browser.did);
+              }
+              setProfileWizardMode(null);
+            }}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+}

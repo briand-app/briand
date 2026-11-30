@@ -1,0 +1,28 @@
+{
+  "name": "@briand/microapp-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0",
+  "description": "Maintained standalone micro-dapp shell, worker/iframe bridge, and schema validator for Briand.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./bridge": "./template/src/bridge.ts",
+    "./bridge.js": "./template/src/bridge.ts",
+    "./preview-records": "./template/src/preview-records.ts",
+    "./preview-records.js": "./template/src/preview-records.ts",
+    "./record-normalize": "./template/src/record-normalize.ts",
+    "./record-normalize.js": "./template/src/record-normalize.ts",
+    "./preview-frame": "./template/src/preview-frame.ts"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.2",
+    "react": "19.3.1"
+  },
+  "scripts": {
+    "check": "tsc --noEmit"
+  }
+}

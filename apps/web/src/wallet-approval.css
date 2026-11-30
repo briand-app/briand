@@ -1,0 +1,144 @@
+/* Briand's wallet approval: what is asked, why, and how to approve, in one sheet. */
+.wallet-approval {
+  --wa-pad: 22px;
+  width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); padding: 0; overflow: auto;
+  border: 0; border-radius: var(--radius-xl, 22px); background: var(--surface, #fff); color: var(--ink, #17182b);
+  box-shadow: var(--shadow-lg, 0 32px 80px -24px rgba(23, 24, 43, .38)); font-family: var(--font, system-ui, sans-serif);
+  overscroll-behavior: contain;
+}
+.wallet-approval[open] { animation: wallet-approval-in .22s cubic-bezier(.2, .8, .2, 1); }
+.wallet-approval::backdrop { background: rgba(var(--shadow-ink, 23, 24, 43), .42); backdrop-filter: blur(4px); }
+@keyframes wallet-approval-in { from { opacity: 0; transform: translateY(10px) scale(.985); } }
+
+.wallet-approval-head {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 14px;
+  padding: var(--wa-pad) var(--wa-pad) 0;
+}
+.wallet-approval-mark { width: 56px; height: 56px; padding: 6px; border-radius: 18px; background: var(--amber-soft, #fff0cc); }
+.wallet-approval-eyebrow {
+  margin: 0 0 2px; font-size: 11px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--amber-deep, #9a5507);
+}
+.wallet-approval-head h2 {
+  margin: 0; font-family: var(--font-display, Georgia, serif); font-size: 23px; line-height: 1.15; font-weight: 600;
+  font-variation-settings: 'SOFT' 100, 'opsz' 48; letter-spacing: -.01em; color: var(--midnight, #17182b); text-wrap: balance;
+}
+.wallet-approval-head h2:focus { outline: none; }
+.wallet-approval-close {
+  align-self: start; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 10px;
+  color: var(--ink-3, #7a7d92); background: transparent;
+}
+.wallet-approval-close:hover { background: var(--surface-2, #f6f1e7); color: var(--ink, #17182b); }
+.wallet-approval-lead { margin: 12px var(--wa-pad) 0; font-size: 14px; line-height: 1.55; color: var(--ink-2, #474a60); }
+
+.wallet-approval-reason {
+  display: flex; gap: 10px; align-items: flex-start; margin: 14px var(--wa-pad) 0; padding: 10px 12px;
+  border-radius: var(--radius, 12px); background: var(--amber-soft, #fff0cc); color: var(--ink-2, #474a60);
+}
+.wallet-approval-reason > svg { flex-shrink: 0; margin-top: 2px; color: var(--amber-deep, #9a5507); }
+.wallet-approval-reason blockquote, .wallet-approval-reason p { margin: 0; font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.wallet-approval-reason span {
+  display: block; font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--amber-deep, #9a5507);
+}
+
+.wallet-approval-access { margin: 16px var(--wa-pad) 0; }
+.wallet-approval-access ul { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line, #ece5d8); border-radius: 14px; overflow: hidden; }
+.wallet-approval-access li { display: flex; align-items: center; gap: 11px; padding: 10px 12px; }
+.wallet-approval-access li + li { border-top: 1px solid var(--line, #ece5d8); }
+.wallet-approval-access li.is-new { background: var(--accent-softer, #f1f4ff); }
+.wallet-approval-access .initial-tile, .wallet-approval-workspace-mark { flex-shrink: 0; width: 32px; height: 32px; border-radius: 9px; }
+.wallet-approval-workspace-mark { padding: 3px; background: var(--amber-soft, #fff0cc); }
+.wallet-approval-collection { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.wallet-approval-collection strong { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 650; }
+.wallet-approval-collection em {
+  font-style: normal; font-size: 10.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
+  padding: 1px 7px; border-radius: 99px; background: var(--amber-soft, #fff0cc); color: var(--amber-deep, #9a5507);
+}
+.wallet-approval-collection small {
+  font-size: 12.5px; line-height: 1.4; color: var(--ink-3, #7a7d92);
+  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
+}
+.wallet-approval-chips { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; flex-shrink: 0; }
+.wallet-approval-chips > span { font-size: 11.5px; font-weight: 650; line-height: 20px; padding: 0 8px; border-radius: 99px; background: var(--surface-2, #f6f1e7); color: var(--ink-2, #474a60); }
+.wallet-approval-chips > .chip-save { background: var(--accent-soft, #e4e9ff); color: var(--accent-ink, #1c31b0); }
+.wallet-approval-chips > .chip-remove { background: var(--danger-soft, #fdeeea); color: var(--danger-ink, #9c3620); }
+.wallet-approval-more button {
+  width: 100%; text-align: left; font-size: 13px; font-weight: 550; color: var(--accent-ink, #1c31b0); background: none; padding: 0;
+}
+.wallet-approval-more button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.wallet-approval-assurance { display: flex; gap: 7px; align-items: flex-start; margin: 10px 2px 0; font-size: 12.5px; line-height: 1.45; color: var(--ink-3, #7a7d92); }
+.wallet-approval-assurance svg { flex-shrink: 0; margin-top: 2px; }
+
+.wallet-approval-method {
+  margin: 18px var(--wa-pad) 0; padding: 6px; border-radius: 16px;
+  background: var(--surface-2, #f6f1e7); border: 1px solid var(--line, #ece5d8);
+}
+.wallet-approval-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.wallet-approval-tabs button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 36px; border-radius: 11px;
+  font-size: 13.5px; font-weight: 600; color: var(--ink-2, #474a60); background: transparent;
+}
+.wallet-approval-tabs button:hover { color: var(--ink, #17182b); }
+.wallet-approval-tabs button[aria-selected="true"] { background: var(--surface, #fff); color: var(--accent-ink, #1c31b0); box-shadow: var(--shadow-sm, 0 1px 2px rgba(23, 24, 43, .08)); }
+.wallet-approval-tabs button:focus-visible, .wallet-approval-close:focus-visible { outline: 2px solid var(--focus, #4b66ff); outline-offset: 2px; }
+.wallet-approval-stage {
+  min-height: 140px; margin-top: 6px; padding: 18px 16px; border-radius: 12px; background: var(--surface, #fff);
+  display: flex; align-items: center; justify-content: center; text-align: center;
+}
+.wallet-approval-stage .stage-caption { margin: 0; font-size: 14.5px; font-weight: 650; color: var(--ink, #17182b); text-wrap: balance; }
+.wallet-approval-stage .stage-detail { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink-2, #474a60); text-wrap: pretty; }
+.wallet-approval-stage .stage-error { margin: 0; font-size: 13px; font-weight: 550; color: var(--danger-ink, #9c3620); }
+.wallet-approval-stage .text-button { display: inline; padding: 0; }
+.stage-choose, .stage-busy, .stage-done, .stage-verify { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 380px; }
+.stage-busy > svg { color: var(--accent-bright, #4b66ff); }
+.stage-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.stage-check { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--accent-gradient, #2f4bf0); color: #fff; box-shadow: 0 0 0 6px var(--accent-soft, #e4e9ff); animation: stage-pop .3s cubic-bezier(.2, 1.4, .4, 1); }
+@keyframes stage-pop { from { transform: scale(.6); opacity: 0; } }
+
+.stage-qr { display: flex; align-items: center; gap: 18px; text-align: left; }
+.stage-qr > div { display: flex; flex-direction: column; gap: 6px; }
+.stage-qr.is-mobile { flex-direction: column; text-align: center; gap: 10px; }
+.stage-qr-code {
+  display: block; flex-shrink: 0; width: 156px; height: 156px; padding: 8px; border-radius: 14px;
+  background: #fff; border: 1px solid var(--line, #ece5d8); box-shadow: var(--shadow-sm, none);
+}
+.stage-qr.is-mobile .stage-qr-code { width: 132px; height: 132px; }
+.stage-qr-code svg { display: block; width: 100%; height: 100%; }
+.stage-divider { display: flex; align-items: center; gap: 10px; width: 100%; font-size: 12px; color: var(--ink-3, #7a7d92); }
+.stage-divider::before, .stage-divider::after { content: ''; flex: 1; height: 1px; background: var(--line, #ece5d8); }
+
+.verify-symbols {
+  display: grid; grid-template-columns: repeat(3, minmax(84px, 1fr)); gap: 10px;
+  list-style: none; margin: 4px 0; padding: 0; width: 100%; max-width: 320px;
+}
+.verify-symbol {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  padding: 12px 8px; border-radius: 14px;
+  background: var(--surface-2, #f6f1e7); border: 1px solid var(--line-strong, #dcd2c0);
+}
+.verify-emoji { font-size: 28px; line-height: 1.1; }
+.verify-label { font-size: 12.5px; font-weight: 650; color: var(--ink, #17182b); }
+
+.wallet-approval-foot { display: flex; justify-content: center; padding: 10px var(--wa-pad) 16px; }
+.wallet-approval .button.ghost { background: transparent; color: var(--ink-2, #474a60); }
+.wallet-approval .button.ghost:hover { background: var(--surface-2, #f6f1e7); color: var(--ink, #17182b); }
+.wallet-approval-stage + * { margin-top: 0; }
+
+/* Phones: a bottom sheet. */
+@media (max-width: 760px) {
+  .wallet-approval {
+    --wa-pad: 18px; width: 100vw; max-width: 100vw; margin: auto 0 0; max-height: calc(100dvh - 32px);
+    border-radius: 22px 22px 0 0; padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .wallet-approval[open] { animation-name: wallet-approval-up; }
+  .wallet-approval-head h2 { font-size: 21px; }
+  .wallet-approval-close { width: 40px; height: 40px; }
+  .wallet-approval-access li { flex-wrap: wrap; }
+  .wallet-approval-chips { margin-left: 43px; justify-content: flex-start; }
+  .wallet-approval-tabs button { min-height: 42px; }
+  .wallet-approval-foot { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+  .stage-qr { flex-direction: column; text-align: center; }
+}
+@keyframes wallet-approval-up { from { transform: translateY(40px); opacity: .4; } }
+@media (prefers-reduced-motion: reduce) {
+  .wallet-approval[open], .stage-check { animation: none; }
+}

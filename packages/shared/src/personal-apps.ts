@@ -1,0 +1,180 @@
+import { protocolPaths, type ProtocolBundle } from './record-schema.js';
+
+export const PERSONAL_APP_RUNTIME_VERSION = 1;
+
+/** Paths the standalone app bridge can bind, including those in private imports. */
+export function appBindingPaths(bundle: ProtocolBundle): string[] {
+  return protocolPaths(bundle)
+    .filter(path => path.supported && path.encrypted && !path.role && path.schema && path.dataFormats.includes('application/json'))
+    .map(path => path.path);
+}
+
+/** A composition attachment is a structural alias. Its record lives under
+ * the referenced module and path, which may itself be nested. */
+export function appPathParent(bundle: ProtocolBundle, path: string): { module: string; path: string } | undefined {
+  const slash = path.lastIndexOf('/');
+  if (slash < 0) return;
+  const parentPath = path.slice(0, slash);
+  const ref = bundle.definition.structure[parentPath]?.$ref;
+  if (typeof ref === 'string') {
+    const colon = ref.indexOf(':');
+    const parentModule = bundle.definition.uses?.[ref.slice(0, colon)];
+    if (colon > 0 && parentModule) return { module: parentModule, path: ref.slice(colon + 1) };
+  }
+  return { module: bundle.definition.module, path: parentPath };
+}
+
+/** For each usable path, collect the other modules needed to traverse its
+ * actual record ancestry. A role, binary record, cycle or missing module in
+ * that chain makes it inaccessible through the app's JSON record bridge. */
+function appPathRequirements(bundle: ProtocolBundle, directory: readonly ProtocolBundle[]) {
+  const available = new Map(directory.map(item => [item.definition.module, item]));
+  available.set(bundle.definition.module, bundle);
+  const ownPaths = appBindingPaths(bundle);
+  const bindable = new Map([[bundle.definition.module, new Set(ownPaths)]]);
+  const requirements = new Map<string, string[]>();
+  for (const path of ownPaths) {
+    const parents = new Set<string>();
+    const seen = new Set<string>();
+    let parent = appPathParent(bundle, path);
+    while (parent) {
+      const owner = available.get(parent.module);
+      const key = JSON.stringify([parent.module, parent.path]);
+      if (!owner || seen.has(key)) break;
+      seen.add(key);
+      if (!bindable.has(parent.module)) bindable.set(parent.module, new Set(appBindingPaths(owner)));
+      if (!bindable.get(parent.module)!.has(parent.path)) break;
+      if (parent.module !== bundle.definition.module) parents.add(parent.module);
+      parent = appPathParent(owner, parent.path);
+    }
+    if (!parent) requirements.set(path, [...parents].sort());
+  }
+  return requirements;
+}
+
+export function reachableAppPaths(bundle: ProtocolBundle, selected: readonly ProtocolBundle[]): string[] {
+  return [...appPathRequirements(bundle, selected).keys()];
+}
+
+/** Minimal alternative module selections that enable at least one path.
+ * [[]] means the module can be used alone and [] means no path is usable. */
+export function appModuleParentOptions(bundle: ProtocolBundle, directory: readonly ProtocolBundle[]): string[][] {
+  const options: string[][] = [];
+  for (const parents of [...appPathRequirements(bundle, directory).values()].sort((a, b) => a.length - b.length)) {
+    if (!options.some(option => option.every(uri => parents.includes(uri)))) options.push(parents);
+  }
+  return options;
+}
+
+export function appModuleSelectionIssue(selected: readonly ProtocolBundle[], directory: readonly ProtocolBundle[]): string | undefined {
+  const selection = new Set(selected.map(bundle => bundle.definition.module));
+  for (const bundle of selected) {
+    const options = appModuleParentOptions(bundle, directory);
+    if (!options.length) return `${bundle.label} has no encrypted JSON record path the app can access. Choose another module.`;
+    const missing = options.map(option => option.filter(uri => !selection.has(uri)));
+    if (missing.some(option => !option.length)) continue;
+    const labels = missing.map(option => option.map(uri => directory.find(item => item.definition.module === uri)?.label ?? uri).join(' and '));
+    return `Select ${[...new Set(labels)].join(' or ')} alongside ${bundle.label} to access its parent records.`;
+  }
+}
+export interface PersonalAppBinding {
+  module: string;
+  fingerprint: string;
+  paths: string[];
+  permissions: Array<'read' | 'write'>;
+}
+export interface PersonalAppManifest {
+  schemaVersion: 1;
+  appId: string;
+  name: string;
+  description: string;
+  runtimeVersion: number;
+  bindings: PersonalAppBinding[];
+  /** Agent-discovered, verified public data sources; generated code cannot fetch arbitrary URLs. */
+  dataSources: import('./app-data-sources.js').AppDataSource[];
+  services?: { dataSources: string; sourceToken: string };
+  cache?: { module: string; path: 'cache' };
+}
+export interface PersonalApp {
+  schemaVersion: 1;
+  appId: string;
+  name: string;
+  description: string;
+  status: 'building' | 'preview' | 'published' | 'failed';
+  manifest: PersonalAppManifest;
+  currentVersion?: string;
+  publishedVersion?: string;
+  publishedUrl?: string;
+  createdAt: string;
+  updatedAt: string;
+  createdByActor?: string;
+  createdByGeneration?: number;
+  buildJobId?: string;
+  lastRefreshedAt?: string;
+}
+export interface PersonalAppSuggestion {
+  schemaVersion: 1;
+  suggestionId: string;
+  name: string;
+  description: string;
+  modules: string[];
+  recordCount: number;
+  status: 'available' | 'dismissed' | 'created';
+  createdAt: string;
+}
+export const MAX_APP_REQUEST_LENGTH = 4000;
+
+export interface AppBuildProposal {
+  name?: string;
+  summary: string;
+  highlights?: string[];
+}
+
+export interface AppBuildQuestionOption {
+  label: string;
+  detail?: string;
+  recommended?: boolean;
+}
+
+export interface AppBuildQuestion {
+  id: string;
+  prompt: string;
+  kind: 'single' | 'multi' | 'text';
+  options?: AppBuildQuestionOption[];
+  allowCustom?: boolean;
+  placeholder?: string;
+}
+
+export interface AppBuildInput {
+  /** Optional requirements for the workflow inferred from the selected modules. */
+  request?: string;
+  modules: string[];
+  appId?: string;
+  suggestionId?: string;
+  publish?: boolean;
+  /** Caps editable modules. Omission lets the planner choose, within existing scope on revisions. */
+  writeModules?: string[];
+  /** Opt-in two-step planning: analyze selected collections first, then ask tailored product questions before generating code. */
+  interactive?: boolean;
+  clarifications?: string[];
+  /** Optional allowlisted A/B variant ID resolved on the server. */
+  modelVariant?: string;
+  /** Set only by the authenticated app-clarification decision path. */
+  approvedSourceBindings?: string[];
+  context?: import('./background-jobs.js').AppJobContext;
+}
+export interface PersonalAppVersion {
+  schemaVersion: 1;
+  appId: string;
+  versionId: string;
+  manifest: PersonalAppManifest;
+  createdAt: string;
+  artifactDigest: string;
+  /** Gzip-compressed JSON source archive, encrypted with this DWN record. */
+  sourceArchive: string;
+  source: { tsx: string; css: string };
+  parentVersion?: string;
+  modelVariant?: string;
+  buildModels?: { appPlanning: string; appCode: string };
+  deployment?: { url: string; deploymentId: string; publishedAt: string };
+}

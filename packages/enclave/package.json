@@ -1,0 +1,59 @@
+{
+  "name": "@briand/enclave",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0",
+  "description": "Briand private workspace runtime, DWN capture engine, micro-app builder, MCP server, and sandboxed worker.",
+  "exports": {
+    "./*.js": "./src/*.ts",
+    "./*": "./src/*.ts"
+  },
+  "bin": {
+    "briand-mcp": "./bin/enbox-mcp.ts"
+  },
+  "dependencies": {
+    "@briand/microapp-runtime": "workspace:*",
+    "@briand/modules": "workspace:*",
+    "@briand/shared": "workspace:*",
+    "@cloudflare/blindrsa-ts": "^0.4.6",
+    "@enbox/agent": "0.8.55",
+    "@enbox/api": "0.6.98",
+    "@enbox/auth": "0.6.102",
+    "@enbox/browser": "0.3.92",
+    "@enbox/common": "0.1.9",
+    "@enbox/connect": "0.1.30",
+    "@enbox/crdt": "0.3.1",
+    "@enbox/crypto": "0.1.13",
+    "@enbox/dids": "0.1.16",
+    "@enbox/dwn-clients": "0.4.41",
+    "@enbox/dwn-sdk-js": "0.4.33",
+    "@enbox/modules": "0.2.125",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
+    "dotenv": "^17.2.3",
+    "esbuild": "0.28.2",
+    "express": "^5.1.0",
+    "lossless-json": "^4.3.3",
+    "sharp": "^0.35.5",
+    "ws": "^8.21.0",
+    "yjs": "13.6.31"
+  },
+  "devDependencies": {
+    "@briand/web": "workspace:*",
+    "@playwright/test": "^1.56.1",
+    "@types/express": "^5.0.5",
+    "@types/react": "^19.2.2",
+    "@types/ws": "^8.18.2",
+    "fake-indexeddb": "^6.2.7",
+    "playwright-core": "^1.56.1",
+    "react": "19.3.1"
+  },
+  "scripts": {
+    "dev": "node --watch --import tsx src/index.ts",
+    "start": "node --import tsx src/index.ts",
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test src/*.test.ts"
+  }
+}

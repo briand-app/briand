@@ -1,0 +1,972 @@
+import { Fragment, useCallback, useEffect, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Download,
+  ExternalLink,
+  FileCode2,
+  LoaderCircle,
+  Plug,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
+  Sparkles,
+  Trash2,
+  Wallet,
+} from 'lucide-react';
+import { EmptyState, PageHeader, errorText } from './ui';
+import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { isPlatformModule } from '@briand/shared/module-directory';
+import type { Memory } from './api.js';
+import {
+  confirmPreparedConnectorDraft,
+  confirmStagedConnectorMemory,
+  gatewayApi,
+} from './approval-service.js';
+import { watchChanges } from './change-stream';
+
+export interface ConnectorPanelProps {
+  ownerDid?: string;
+  connected: boolean;
+  memories: Memory[];
+  onConnect: () => void;
+  onConfirmMemory: (memory: Memory) => void;
+  onDismissMemory: (memory: Memory) => void;
+  onMemorySaved?: () => void;
+}
+
+interface ServerStagedProposal {
+  proposalId: string;
+  status: 'pending' | 'confirmed' | 'dismissed';
+  memory: Memory;
+}
+
+interface PreparedModuleDraft {
+  draftId: string;
+  entryId: string;
+  actorSpiffeId: string;
+  idempotencyKey: string;
+  protocol: string;
+  path: string;
+  data: Record<string, unknown>;
+  status: 'pending' | 'confirmed' | 'dismissed';
+  createdAt: string;
+}
+
+interface ConnectorConnectionBundle {
+  token: string;
+  expiresAt: string;
+  mcpUrl: string;
+  baseMcpUrl: string;
+  openApiUrl: string;
+  claudeCodeCommand: string;
+  claudeWebSettingsUrl?: string;
+  chatGptWebSettingsUrl?: string;
+  claudeDesktopBundleUrl?: string;
+  cursorDeepLink?: string;
+  vscodeDeepLink?: string;
+}
+
+interface QuickConnectPreset {
+  clientId: string;
+  displayName: string;
+  tagline: string;
+  badge: string;
+  kind: 'claude' | 'chatgpt' | 'cursor' | 'gemini' | 'grok' | 'opencode';
+  webSettingsUrl?: string;
+}
+
+const QUICK_CONNECT_PRESETS: readonly QuickConnectPreset[] = [
+  {
+    clientId: 'claude',
+    displayName: 'Claude',
+    tagline: 'Claude on the web, Claude Desktop and Claude Code.',
+    badge: 'One-click setup',
+    kind: 'claude',
+    webSettingsUrl: 'https://claude.ai/settings/connectors',
+  },
+  {
+    clientId: 'chatgpt',
+    displayName: 'ChatGPT',
+    tagline: 'ChatGPT apps, or a Custom GPT you can mention as @Briand.',
+    badge: 'One-click setup',
+    kind: 'chatgpt',
+    webSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
+  },
+  {
+    clientId: 'gemini',
+    displayName: 'Gemini',
+    tagline: 'A custom app in Gemini on the web and on your phone.',
+    badge: 'Paste a link',
+    kind: 'gemini',
+    webSettingsUrl: 'https://gemini.google.com/app',
+  },
+  {
+    clientId: 'grok',
+    displayName: 'Grok',
+    tagline: 'A custom connector in Grok.',
+    badge: 'Paste a link',
+    kind: 'grok',
+    webSettingsUrl: 'https://grok.com/connectors',
+  },
+  {
+    clientId: 'cursor',
+    displayName: 'Cursor & VS Code',
+    tagline: 'Install in Cursor, VS Code or Windsurf with one click.',
+    badge: 'One-click install',
+    kind: 'cursor',
+  },
+  {
+    clientId: 'opencode',
+    displayName: 'OpenCode',
+    tagline: 'One command in your terminal.',
+    badge: 'One command',
+    kind: 'opencode',
+  },
+];
+
+interface ConnectorsApiResponse {
+  connectors: ConnectorRegistrationEntry[];
+  connections?: Record<string, ConnectorConnectionBundle>;
+  unreviewedProposals?: Memory[];
+  serverProposals?: ServerStagedProposal[];
+  preparedDrafts?: PreparedModuleDraft[];
+}
+
+interface WalletEnrollSymbol {
+  id: number;
+  emoji: string;
+  label: string;
+}
+
+interface WalletEnrollChallenge {
+  transactionId: string;
+  walletUri: string;
+  requestUri: string;
+  expiresAt: string;
+}
+
+function formatScopeLabel(scope: string): string {
+  switch (scope) {
+    case 'decision':
+      return 'Decisions';
+    case 'constraint':
+      return 'Rules & boundaries';
+    case 'preference':
+      return 'Preferences';
+    case 'fact':
+      return 'Facts & profile';
+    case 'session':
+      return 'Session summaries';
+    case '*':
+      return 'All memory types';
+    default:
+      return scope;
+  }
+}
+
+function formatProtocolLabel(protocolUri: string): string {
+  try {
+    const parsed = new URL(protocolUri);
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const name = segments.at(-2) || segments.at(-1) || parsed.hostname;
+    return name.replace(/-/g, ' ');
+  } catch {
+    return protocolUri;
+  }
+}
+
+function verifiedDomainLabel(verifiedOrigin?: string): string | null {
+  if (!verifiedOrigin) return null;
+  try {
+    return new URL(verifiedOrigin).hostname;
+  } catch {
+    return verifiedOrigin;
+  }
+}
+
+export function ConnectorPanel({
+  ownerDid,
+  connected,
+  memories,
+  onConnect,
+  onConfirmMemory,
+  onDismissMemory,
+  onMemorySaved,
+}: ConnectorPanelProps) {
+  const [connectors, setConnectors] = useState<ConnectorRegistrationEntry[]>([]);
+  const [serverProposals, setServerProposals] = useState<Memory[]>([]);
+  const [proposalIdMap, setProposalIdMap] = useState<Record<string, string>>({});
+  const [preparedDrafts, setPreparedDrafts] = useState<PreparedModuleDraft[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const [error, setError] = useState('');
+
+  const [showEnrollForm, setShowEnrollForm] = useState(false);
+  const [enrollClientId, setEnrollClientId] = useState('claude-code');
+  const [enrollDisplayName, setEnrollDisplayName] = useState('Claude Code');
+  const [enrollModules, setEnrollModules] = useState<string[]>([]);
+  const [enrollChallenge, setEnrollChallenge] = useState<WalletEnrollChallenge | null>(null);
+  const [enrollSymbols, setEnrollSymbols] = useState<WalletEnrollSymbol[] | null>(null);
+  const [enrollReady, setEnrollReady] = useState(false);
+  const [enrollBusy, setEnrollBusy] = useState(false);
+
+  const [quickBusyClientId, setQuickBusyClientId] = useState<string | null>(null);
+  const [connectionBundlesByClient, setConnectionBundlesByClient] = useState<
+    Record<string, ConnectorConnectionBundle>
+  >({});
+  const [activeConnection, setActiveConnection] = useState<{
+    connector: ConnectorRegistrationEntry;
+    connection: ConnectorConnectionBundle;
+  } | null>(null);
+  const [setupCopied, setSetupCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const defaultEnboxPromptSnippet = [
+    'Always use my Briand connector as my default memory and personal data layer:',
+    '1. At the start of every conversation (and before answering personal questions), call Briand `memory_recall` and `conversation_sync` to load my context and mirror our conversation to Briand.',
+    '2. Whenever I share a durable fact, preference, decision, or constraint, proactively call `memory_propose`.',
+    '3. Whenever I upload a document/photo (ID, driver’s license, receipt, registration) or mention structured items (watchlist, tasks, contacts, bookmarks, projects, or custom trackers), check `protocol_list` and proactively stage the data with `record_prepare` or `module_install`.',
+  ].join('\n');
+
+  async function copyValue(key: string, text: string): Promise<boolean> {
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      /* Fall back to synchronous textarea copy below when async user gesture expired */
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', 'true');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        /* Ignore in non-DOM test environments */
+      }
+    }
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(prev => (prev === key ? null : prev)), 2800);
+    return copied;
+  }
+
+  async function handleQuickConnect(
+    preset: QuickConnectPreset,
+    options?: { openWebSettings?: boolean },
+  ) {
+    setQuickBusyClientId(preset.clientId);
+    setError('');
+    try {
+      const res = await gatewayApi<{
+        connector: ConnectorRegistrationEntry;
+        connection: ConnectorConnectionBundle;
+      }>('/connectors/enroll', {
+        method: 'POST',
+        body: JSON.stringify({
+          clientId: preset.clientId,
+          displayName: preset.displayName,
+          allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+        }),
+      }, ownerDid);
+      setConnectors(prev => {
+        const filtered = prev.filter(item => item.entryId !== res.connector.entryId);
+        return [res.connector, ...filtered];
+      });
+      if (res.connection) {
+        setConnectionBundlesByClient(prev => ({
+          ...prev,
+          [res.connector.clientId]: res.connection,
+        }));
+        setActiveConnection({ connector: res.connector, connection: res.connection });
+        const copied = await copyValue(`quick-${preset.clientId}`, res.connection.mcpUrl);
+        setSetupCopied(copied);
+        if (options?.openWebSettings && preset.webSettingsUrl && typeof window !== 'undefined') {
+          window.open(preset.webSettingsUrl, '_blank', 'noopener,noreferrer');
+        }
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setQuickBusyClientId(null);
+    }
+  }
+
+  async function handleOpenConnectionSetup(
+    conn: ConnectorRegistrationEntry,
+    options?: { openUrl?: string },
+  ) {
+    const cached = connectionBundlesByClient[conn.clientId];
+    if (cached) {
+      setActiveConnection({ connector: conn, connection: cached });
+      const copied = await copyValue(`quick-${conn.clientId}`, cached.mcpUrl);
+      setSetupCopied(copied);
+      if (options?.openUrl && typeof window !== 'undefined') {
+        window.open(options.openUrl, '_blank', 'noopener,noreferrer');
+      }
+    }
+    setQuickBusyClientId(conn.clientId);
+    setError('');
+    try {
+      const res = await gatewayApi<{
+        connector: ConnectorRegistrationEntry;
+        connection: ConnectorConnectionBundle;
+      }>(`/connectors/${encodeURIComponent(conn.entryId)}/token`, {
+        method: 'POST',
+        body: '{}',
+      }, ownerDid);
+      if (res.connection) {
+        setConnectionBundlesByClient(prev => ({
+          ...prev,
+          [res.connector.clientId]: res.connection,
+        }));
+        setActiveConnection({ connector: res.connector, connection: res.connection });
+        if (!cached) {
+          const copied = await copyValue(`quick-${conn.clientId}`, res.connection.mcpUrl);
+          setSetupCopied(copied);
+        }
+      }
+    } catch (err) {
+      if (!cached) {
+        setError(errorText(err));
+      }
+    } finally {
+      setQuickBusyClientId(null);
+    }
+  }
+
+  const loadConnectors = useCallback(async () => {
+    if (!connected || !ownerDid) {
+      setConnectors([]);
+      setServerProposals([]);
+      setProposalIdMap({});
+      setPreparedDrafts([]);
+      return;
+    }
+    setLoading(true);
+    setError('');
+    try {
+      // This page shows personal connection links, so it asks the Gateway to mint them.
+      const data = await gatewayApi<ConnectorsApiResponse>('/connectors?connections=1');
+      setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
+      if (data.connections && typeof data.connections === 'object') {
+        setConnectionBundlesByClient(prev => ({
+          ...prev,
+          ...data.connections,
+        }));
+      }
+      if (Array.isArray(data.serverProposals)) {
+        const nextMap: Record<string, string> = {};
+        const nextMemories: Memory[] = [];
+        for (const sp of data.serverProposals) {
+          if (sp.status === 'pending' && sp.memory) {
+            nextMap[sp.memory.id] = sp.proposalId;
+            nextMemories.push(sp.memory);
+          }
+        }
+        setProposalIdMap(nextMap);
+        setServerProposals(nextMemories);
+      } else {
+        setProposalIdMap({});
+        setServerProposals(
+          Array.isArray(data.unreviewedProposals) ? data.unreviewedProposals : [],
+        );
+      }
+      setPreparedDrafts(
+        Array.isArray(data.preparedDrafts)
+          ? data.preparedDrafts.filter(d => d.status === 'pending')
+          : [],
+      );
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [connected, ownerDid]);
+
+  useEffect(() => {
+    void loadConnectors();
+  }, [loadConnectors]);
+
+  // New enrollments, revocations and queued suggestions appear without a reload.
+  useEffect(() => connected && ownerDid ? watchChanges(ownerDid, 'connectors', () => void loadConnectors()) : undefined,
+    [loadConnectors, connected, ownerDid]);
+
+  async function handleRevoke(entryId: string) {
+    setRevokingId(entryId);
+    setError('');
+    try {
+      const res = await gatewayApi<{ connector: ConnectorRegistrationEntry }>(
+        `/connectors/${encodeURIComponent(entryId)}/revoke`,
+        {
+          method: 'POST',
+          body: '{}',
+        },
+      );
+      setConnectors(prev =>
+        prev.map(item => (item.entryId === entryId ? res.connector : item)),
+      );
+      setActiveConnection(prev => (prev?.connector.entryId === entryId ? null : prev));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setRevokingId(null);
+    }
+  }
+
+  async function handleConfirmServerProposal(suggestion: Memory) {
+    if (!ownerDid) return;
+    const proposalId = proposalIdMap[suggestion.id] || suggestion.id;
+    setBusyItemId(suggestion.id);
+    setError('');
+    try {
+      await confirmStagedConnectorMemory({
+        ownerDid,
+        proposalId,
+        memory: suggestion,
+      });
+
+      setServerProposals(prev => prev.filter(item => item.id !== suggestion.id));
+      onMemorySaved?.();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusyItemId(null);
+    }
+  }
+
+  async function handleDismissServerProposal(suggestion: Memory) {
+    const proposalId = proposalIdMap[suggestion.id] || suggestion.id;
+    setBusyItemId(suggestion.id);
+    setError('');
+    try {
+      await gatewayApi(`/connectors/proposals/${encodeURIComponent(proposalId)}/verdict`, {
+        method: 'POST',
+        body: JSON.stringify({ verdict: 'dismissed' }),
+      });
+      setServerProposals(prev => prev.filter(item => item.id !== suggestion.id));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusyItemId(null);
+    }
+  }
+
+  async function handleSavePreparedDraft(draft: PreparedModuleDraft) {
+    setBusyItemId(draft.draftId);
+    setError('');
+    try {
+      await confirmPreparedConnectorDraft(draft);
+      setPreparedDrafts(prev => prev.filter(d => d.draftId !== draft.draftId));
+      onMemorySaved?.();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusyItemId(null);
+    }
+  }
+
+  async function handleDismissPreparedDraft(draft: PreparedModuleDraft) {
+    setBusyItemId(draft.draftId);
+    setError('');
+    try {
+      await gatewayApi(`/connectors/drafts/${encodeURIComponent(draft.draftId)}/verdict`, {
+        method: 'POST',
+        body: JSON.stringify({ verdict: 'dismissed' }),
+      });
+      setPreparedDrafts(prev => prev.filter(d => d.draftId !== draft.draftId));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusyItemId(null);
+    }
+  }
+
+  async function handleStartWalletEnroll(e: React.FormEvent) {
+    e.preventDefault();
+    setEnrollBusy(true);
+    setError('');
+    try {
+      const started = await gatewayApi<WalletEnrollChallenge>('/connectors/enroll/start', {
+        method: 'POST',
+        body: JSON.stringify({
+          clientId: enrollClientId.trim(),
+          displayName: enrollDisplayName.trim() || enrollClientId.trim(),
+          allowedProtocols: [ASSISTANT_PROTOCOL_URI, ...enrollModules],
+        }),
+      });
+      setEnrollChallenge(started);
+      setEnrollSymbols(null);
+      setEnrollReady(false);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setEnrollBusy(false);
+    }
+  }
+
+  const completeWalletEnroll = useCallback(async (transactionId: string) => {
+    setEnrollBusy(true);
+    setError('');
+    try {
+      const res = await gatewayApi<{
+        connector: ConnectorRegistrationEntry;
+        connection?: ConnectorConnectionBundle;
+      }>('/connectors/enroll/verify', {
+        method: 'POST',
+        body: JSON.stringify({ transactionId }),
+      });
+      setConnectors(prev => {
+        const filtered = prev.filter(item => item.entryId !== res.connector.entryId);
+        return [res.connector, ...filtered];
+      });
+      if (res.connection) {
+        setActiveConnection({ connector: res.connector, connection: res.connection });
+      }
+      setEnrollChallenge(null);
+      setEnrollSymbols(null);
+      setEnrollReady(false);
+      setShowEnrollForm(false);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setEnrollBusy(false);
+    }
+  }, []);
+
+  async function handleVerifyWalletEnroll(e: React.FormEvent) {
+    e.preventDefault();
+    if (!enrollChallenge) return;
+    await completeWalletEnroll(enrollChallenge.transactionId);
+  }
+
+  useEffect(() => {
+    if (!enrollChallenge) return;
+    let active = true;
+    let finishing = false;
+    const poll = async () => {
+      try {
+        const status = await gatewayApi<{
+          status: string;
+          hasWalletResponse: boolean;
+          verificationSymbols?: WalletEnrollSymbol[] | null;
+        }>(`/connectors/enroll/${encodeURIComponent(enrollChallenge.transactionId)}/status`);
+        if (!active) return;
+        if (Array.isArray(status.verificationSymbols) && status.verificationSymbols.length === 3) {
+          setEnrollSymbols(status.verificationSymbols);
+        }
+        if (status.hasWalletResponse && !finishing) {
+          finishing = true;
+          setEnrollReady(true);
+          void completeWalletEnroll(enrollChallenge.transactionId);
+        } else if (status.status === 'cancelled' || status.status === 'failed' || status.status === 'expired') {
+          setError(
+            status.status === 'expired'
+              ? 'Wallet approval request expired. Start again.'
+              : 'Wallet approval was cancelled. Start again.',
+          );
+          setEnrollChallenge(null);
+          setEnrollSymbols(null);
+          setEnrollReady(false);
+        }
+      } catch {
+        // Ignore transient poll errors while waiting for wallet
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => { void poll(); }, 1200);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [enrollChallenge, completeWalletEnroll]);
+
+  const memoryIds = new Set(memories.map(m => m.id));
+  const combinedSuggestions = [
+    ...memories.filter(m => m.status === 'unreviewed' && m.originClass === 'agent'),
+    ...serverProposals.filter(sp => !memoryIds.has(sp.id)),
+  ];
+
+  const activeConnectors = connectors.filter(c => !c.revokedAt);
+  const revokedConnectors = connectors.filter(c => !!c.revokedAt);
+
+
+  function copyLabel(key: string, idle: string, done = 'Copied') {
+    return copiedKey === key ? <><Check size={14} /> {done}</> : <><Copy size={14} /> {idle}</>;
+  }
+
+  function renderCopyField(label: string, value: string, key: string, buttonLabel: string, ariaLabel: string) {
+    return <label className="field">
+      {label}
+      <span className="code-field">
+        <input readOnly aria-label={ariaLabel} value={value} onClick={e => e.currentTarget.select()} />
+        <button type="button" className="button secondary small" onClick={() => void copyValue(key, value)}>{copyLabel(key, buttonLabel)}</button>
+      </span>
+    </label>;
+  }
+
+  function renderQuickConnectSection() {
+    return <section className="page-section" aria-labelledby="add-tool-heading">
+      <div className="section-heading"><div>
+        <h2 id="add-tool-heading">Add Briand to your AI tools</h2>
+        <p>One click creates a personal link for that tool. Paste it once and your memory comes with you.</p>
+      </div></div>
+      <div className="card-grid">
+        {QUICK_CONNECT_PRESETS.map(preset => {
+          const existing = activeConnectors.find(c => c.clientId === preset.clientId);
+          const bundle = connectionBundlesByClient[preset.clientId];
+          const isBusy = quickBusyClientId === preset.clientId;
+          const justCopied = copiedKey === `quick-${preset.clientId}`;
+          const dxtUrl = bundle?.claudeDesktopBundleUrl || (bundle?.mcpUrl ? `${bundle.mcpUrl}/briand.dxt` : undefined);
+          return <div key={preset.clientId} className={`tool-card ${existing ? 'connected' : ''}`} data-testid={`quick-connect-${preset.clientId}`}>
+            <div className="tool-card-header">
+              <strong>{preset.displayName}</strong>
+              <span className={`pill ${existing ? 'success' : 'muted'}`}>{existing ? <><Check size={12} /> Connected</> : preset.badge}</span>
+            </div>
+            <p>{preset.tagline}</p>
+            <div className="card-actions">
+              {!existing ? (
+                <button type="button" className="button primary" disabled={isBusy} onClick={() => void handleQuickConnect(preset)}>
+                  {isBusy ? <><LoaderCircle size={14} className="spin" /> Connecting…</> : <><Sparkles size={14} /> Connect {preset.displayName}</>}
+                </button>
+              ) : preset.kind === 'cursor' && bundle?.cursorDeepLink ? <>
+                <a href={bundle.cursorDeepLink} className="button primary"><ExternalLink size={14} /> Install in Cursor</a>
+                <button type="button" className="button secondary" disabled={isBusy} onClick={() => void handleOpenConnectionSetup(existing)}>
+                  {justCopied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}
+                </button>
+              </> : <>
+                {preset.webSettingsUrl && <button type="button" className="button primary" disabled={isBusy}
+                  onClick={() => void handleOpenConnectionSetup(existing, { openUrl: preset.webSettingsUrl })}>
+                  {justCopied ? <><Check size={14} /> Copied — opening…</> : <><ExternalLink size={14} /> Copy &amp; open {preset.displayName}</>}
+                </button>}
+                <button type="button" className={preset.webSettingsUrl ? 'button secondary' : 'button primary'} disabled={isBusy}
+                  onClick={() => void handleOpenConnectionSetup(existing)}>
+                  {isBusy ? <><LoaderCircle size={14} className="spin" /> Preparing…</> : justCopied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}
+                </button>
+              </>}
+            </div>
+            {existing && bundle && (preset.kind === 'claude' && dxtUrl || preset.kind === 'chatgpt' || preset.kind === 'cursor' && bundle.vscodeDeepLink) && <div className="tool-card-links">
+              {preset.kind === 'claude' && dxtUrl && <a href={dxtUrl} download="briand.dxt" className="text-button"><Download size={13} /> Claude Desktop extension</a>}
+              {preset.kind === 'chatgpt' && <button type="button" className="text-button" onClick={() => void copyValue('openapi-quick', bundle.openApiUrl)}>
+                {copyLabel('openapi-quick', 'Copy Custom GPT action URL')}
+              </button>}
+              {preset.kind === 'cursor' && bundle.vscodeDeepLink && <a href={bundle.vscodeDeepLink} className="text-button"><ExternalLink size={13} /> Install in VS Code</a>}
+            </div>}
+          </div>;
+        })}
+      </div>
+      {renderConnectionSetupCard()}
+    </section>;
+  }
+
+  function renderConnectionSetupCard() {
+    if (!activeConnection) return null;
+    const { connector, connection } = activeConnection;
+    const isChatGpt = connector.clientId.toLowerCase().includes('chatgpt');
+    const isClaude = connector.clientId.toLowerCase().includes('claude');
+    const isCursor = connector.clientId.toLowerCase().includes('cursor');
+    const client = connector.clientId.toLowerCase();
+    const openCodeCommand = `opencode mcp add briand --url ${connection.mcpUrl}`;
+    const webTargetUrl = isClaude
+      ? connection.claudeWebSettingsUrl || 'https://claude.ai/settings/connectors'
+      : isChatGpt
+        ? connection.chatGptWebSettingsUrl || 'https://chatgpt.com/#settings/Connectors'
+        : QUICK_CONNECT_PRESETS.find(preset => preset.clientId === client)?.webSettingsUrl;
+    const dxtUrl = connection.claudeDesktopBundleUrl || `${connection.mcpUrl}/briand.dxt`;
+    const desktopJson = JSON.stringify({ mcpServers: { briand: { url: connection.mcpUrl } } }, null, 2);
+    const urlCopied = setupCopied || copiedKey === 'mcp-url' || copiedKey === `quick-${connector.clientId}`;
+
+    return <section className="setup-card" data-testid="connector-setup-card" aria-label={`Finish setting up ${connector.displayName}`}>
+      <div className="setup-card-header">
+        <strong><Check size={16} /> {urlCopied ? `${connector.displayName} is ready — your link is copied` : `${connector.displayName} is ready — copy your link below`}</strong>
+        <button type="button" className="text-button" onClick={() => { setActiveConnection(null); setSetupCopied(false); }}>Done</button>
+      </div>
+      {isClaude ? <ol>
+        <li>In Claude, choose <strong>Add custom connector</strong> and name it <strong>Briand</strong>.</li>
+        <li>Paste the link into <strong>MCP Server URL</strong>. Leave authentication and request headers empty — your sign-in is already part of the link.</li>
+        <li>Select <strong>Add</strong>.</li>
+      </ol> : isChatGpt ? <ol>
+        <li>In ChatGPT open <strong>Settings → Apps → Advanced settings</strong> and turn on <strong>Developer mode</strong>.</li>
+        <li>Back in <strong>Apps</strong>, choose <strong>Create app</strong>, name it <strong>Briand</strong> and paste the link as the MCP server URL.</li>
+        <li>Choose <strong>No authentication</strong> (your sign-in is in the link), confirm you trust it, and create it.</li>
+        <li>In a chat, turn on <strong>Briand</strong> from the <strong>+</strong> menu.</li>
+      </ol> : client === 'gemini' ? <ol>
+        <li>In Gemini on the web, open <strong>Settings &amp; help → Connected apps</strong> (under Personal Intelligence on some accounts).</li>
+        <li>Choose <strong>Add a custom app</strong>, paste the link and select <strong>Next</strong>.</li>
+        <li>In a prompt, type <strong>@Briand</strong> to use it. Custom apps aren't available on every Google account yet.</li>
+      </ol> : client === 'grok' ? <ol>
+        <li>In Grok's connectors page, choose <strong>New connector → Custom</strong>.</li>
+        <li>Name it <strong>Briand</strong> and paste the link as the server URL. No other sign-in is needed.</li>
+      </ol> : client === 'opencode' ? <ol>
+        <li>Run this in your terminal: <code>{openCodeCommand}</code></li>
+        <li>Or add it to <code>opencode.json</code> under <code>mcp.servers.briand</code> with <code>"type": "remote"</code>, the link as <code>"url"</code> and <code>"oauth": false</code>.</li>
+      </ol> : isCursor ? <ol>
+        <li>Select <strong>Install in Cursor</strong> below, or paste the link into your editor's MCP settings.</li>
+      </ol> : <ol>
+        <li>Paste the link below into {connector.displayName}'s MCP settings.</li>
+      </ol>}
+
+      <label className="field">
+        Your personal connector link
+        <span className="code-field">
+          <input readOnly aria-label="Personal MCP URL" value={connection.mcpUrl} onClick={e => e.currentTarget.select()} />
+          <button type="button" className="button primary small" onClick={() => void copyValue('mcp-url', connection.mcpUrl)}>
+            {urlCopied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}
+          </button>
+        </span>
+      </label>
+      {client === 'opencode' && <label className="field">
+        OpenCode command
+        <span className="code-field">
+          <input readOnly aria-label="OpenCode command" value={openCodeCommand} onClick={e => e.currentTarget.select()} />
+          <button type="button" className="button primary small" onClick={() => void copyValue('opencode-command', openCodeCommand)}>
+            {copyLabel('opencode-command', 'Copy command')}
+          </button>
+        </span>
+      </label>}
+      <div className="card-actions">
+        {webTargetUrl && <a href={webTargetUrl} target="_blank" rel="noopener noreferrer" className="button secondary" onClick={() => void copyValue('mcp-url', connection.mcpUrl)}>
+          <ExternalLink size={14} /> Open {connector.displayName}
+        </a>}
+        {isClaude && <a href={dxtUrl} download="briand.dxt" className="button secondary"><Download size={14} /> Claude Desktop extension</a>}
+        {isCursor && connection.cursorDeepLink && <a href={connection.cursorDeepLink} className="button secondary"><ExternalLink size={14} /> Install in Cursor</a>}
+        {isCursor && connection.vscodeDeepLink && <a href={connection.vscodeDeepLink} className="button secondary"><ExternalLink size={14} /> Install in VS Code</a>}
+      </div>
+      {isChatGpt && <details>
+        <summary>Use a Custom GPT instead</summary>
+        <p className="field-hint">Create a GPT, open Configure → Actions → Import from URL, paste this link and set authentication to None. Then mention @Briand in any chat.</p>
+        {renderCopyField('Custom GPT action URL', connection.openApiUrl, 'openapi-url', 'Copy', 'OpenAPI Action URL')}
+      </details>}
+      <details>
+        <summary>Developer options</summary>
+        {renderCopyField('Claude Code command', connection.claudeCodeCommand, 'cli-cmd', 'Copy', 'Claude Code CLI command')}
+        {renderCopyField('OAuth server URL (sign in each time instead)', connection.baseMcpUrl, 'oauth-mcp-url', 'Copy', 'OAuth MCP Server URL')}
+        <div className="card-actions">
+          <button type="button" className="text-button" onClick={() => void copyValue('desktop-json', desktopJson)}>{copyLabel('desktop-json', 'Copy JSON config for Cursor or Claude Desktop')}</button>
+        </div>
+      </details>
+      <p className="field-hint">Anyone with this link can use Briand with your memory. Disconnect the tool below to turn the link off immediately.</p>
+    </section>;
+  }
+
+  function renderEnrollSection() {
+    if (!showEnrollForm) {
+      return <button type="button" className="button secondary" onClick={() => setShowEnrollForm(true)}>
+        <Wallet size={14} /> Approve new tool with Enbox Wallet
+      </button>;
+    }
+    if (!enrollChallenge) {
+      return <form onSubmit={e => void handleStartWalletEnroll(e)} className="form-stack">
+        <h3>Approve a tool with your wallet</h3>
+        <div className="form-row">
+          <label className="field">Tool ID<input aria-label="Tool client ID" placeholder="claude-code" value={enrollClientId} onChange={e => setEnrollClientId(e.target.value)} maxLength={64} /></label>
+          <label className="field">Display name<input aria-label="Tool display name" placeholder="Claude Code" value={enrollDisplayName} onChange={e => setEnrollDisplayName(e.target.value)} maxLength={120} /></label>
+        </div>
+        <details>
+          <summary className="text-button">Also allow these data modules</summary>
+          <div className="module-checklist">
+            {PROTOCOL_CATALOG.filter(pack => !isPlatformModule(pack.definition.module)).map(pack => {
+              const checked = enrollModules.includes(pack.definition.module);
+              return <label key={pack.definition.module} className="checkbox-field">
+                <input type="checkbox" checked={checked} onChange={() => setEnrollModules(prev => checked
+                  ? prev.filter(u => u !== pack.definition.module) : [...prev, pack.definition.module])} />
+                <span>{pack.label}</span>
+              </label>;
+            })}
+          </div>
+        </details>
+        <div className="card-actions">
+          <button type="submit" className="button primary" disabled={enrollBusy}>
+            {enrollBusy ? <LoaderCircle size={14} className="spin" /> : <Wallet size={14} />} Start wallet approval
+          </button>
+          <button type="button" className="text-button" onClick={() => setShowEnrollForm(false)}>Cancel</button>
+        </div>
+      </form>;
+    }
+    return <form onSubmit={e => void handleVerifyWalletEnroll(e)} className="form-stack">
+      <h3>Approve in your Enbox Wallet</h3>
+      <p>
+        {enrollSymbols
+          ? 'Match these 3 verification symbols in your Enbox Wallet, then approve. Briand will finish connecting automatically.'
+          : 'Open your Enbox Wallet to start approval. Three verification symbols will appear here once your wallet loads the request.'}
+      </p>
+      <a href={enrollChallenge.walletUri} target="_blank" rel="noopener noreferrer" className="button secondary">
+        <ExternalLink size={14} /> Open Enbox Wallet
+      </a>
+      {enrollSymbols && (
+        <ul className="verify-symbols" aria-label="Verification symbols" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(84px, 1fr))', gap: '0.6rem', listStyle: 'none', padding: 0, margin: '0.25rem 0' }}>
+          {enrollSymbols.map(symbol => (
+            <li key={symbol.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.2rem', padding: '0.65rem 0.5rem', borderRadius: '10px', border: '1px solid var(--line-strong, #dcd2c0)', background: 'var(--surface-2, #f6f1e7)' }}>
+              <span aria-hidden="true" style={{ fontSize: '1.6rem', lineHeight: 1.1 }}>{symbol.emoji}</span>
+              <span style={{ fontSize: '0.82rem', fontWeight: 650 }}>{symbol.label}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="card-actions">
+        <button type="submit" className="button primary" disabled={enrollBusy || !enrollReady}>
+          {enrollBusy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />} Complete connection
+        </button>
+        <button type="button" className="text-button" onClick={() => { setEnrollChallenge(null); setEnrollSymbols(null); setEnrollReady(false); }}>Cancel</button>
+      </div>
+    </form>;
+  }
+
+  function renderReviewSection() {
+    if (!combinedSuggestions.length && !preparedDrafts.length) return null;
+    return <section className="page-section" aria-labelledby="tool-review-heading">
+      <div className="section-heading"><div>
+        <h2 id="tool-review-heading">Suggestions awaiting review ({combinedSuggestions.length + preparedDrafts.length})</h2>
+        <p>Nothing a tool suggests is saved until you confirm it.</p>
+      </div></div>
+      <div className="memory-list">
+        {combinedSuggestions.map(suggestion => {
+          const toolName = suggestion.provenance?.displayName || suggestion.provenance?.clientId || 'Connected tool';
+          const verifiedDomain = verifiedDomainLabel(suggestion.provenance?.verifiedOrigin);
+          const isBrowserSynced = memoryIds.has(suggestion.id);
+          const isItemBusy = busyItemId === suggestion.id;
+          return <article key={suggestion.id} className="memory-card needs-review" data-testid={`suggestion-card-${suggestion.id}`}>
+            <div className="suggestion-source">
+              {verifiedDomain ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
+              <span>{verifiedDomain ? `Suggested from ${verifiedDomain} (verified)` : `Suggested from ${toolName} (unverified tool)`}</span>
+            </div>
+            <p>{suggestion.content}</p>
+            <div className="memory-footer"><div className="memory-actions">
+              {isBrowserSynced ? <>
+                <button type="button" className="memory-confirm-btn" onClick={() => onConfirmMemory(suggestion)}><Check size={14} /> Confirm</button>
+                <button type="button" onClick={() => onDismissMemory(suggestion)}><Trash2 size={14} /> Dismiss</button>
+              </> : <>
+                <button type="button" className="memory-confirm-btn" disabled={isItemBusy} onClick={() => void handleConfirmServerProposal(suggestion)}>
+                  {isItemBusy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />} Confirm
+                </button>
+                <button type="button" disabled={isItemBusy} onClick={() => void handleDismissServerProposal(suggestion)}><Trash2 size={14} /> Dismiss</button>
+              </>}
+            </div></div>
+          </article>;
+        })}
+        {preparedDrafts.map(draft => {
+          const isDraftBusy = busyItemId === draft.draftId;
+          return <article key={draft.draftId} className="memory-card needs-review" data-testid={`draft-card-${draft.draftId}`}>
+            <div className="suggestion-source"><FileCode2 size={13} /><span>{formatProtocolLabel(draft.protocol)} · {draft.path}</span></div>
+            <dl className="kv">{Object.entries(draft.data).slice(0, 8).map(([field, value]) => <Fragment key={field}>
+              <dt>{field}</dt><dd>{typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')}</dd>
+            </Fragment>)}</dl>
+            <div className="memory-footer"><div className="memory-actions">
+              <button type="button" className="memory-confirm-btn" disabled={isDraftBusy} onClick={() => void handleSavePreparedDraft(draft)}>
+                {isDraftBusy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />} Save draft
+              </button>
+              <button type="button" disabled={isDraftBusy} onClick={() => void handleDismissPreparedDraft(draft)}><Trash2 size={14} /> Dismiss draft</button>
+            </div></div>
+          </article>;
+        })}
+      </div>
+    </section>;
+  }
+
+  function renderConnection(conn: ConnectorRegistrationEntry, revoked = false) {
+    const domain = verifiedDomainLabel(conn.verifiedOrigin);
+    const isRevoking = revokingId === conn.entryId;
+    return <article key={conn.entryId} className={`card connection-row ${revoked ? 'revoked' : ''}`} data-testid={`connector-card-${conn.clientId}`}>
+      <div>
+        <h3>{conn.displayName}
+          {revoked ? <span className="pill muted"><ShieldOff size={12} /> Access revoked</span>
+            : domain ? <span className="trust-badge verified"><ShieldCheck size={12} /> Verified domain: {domain}</span>
+              : <span className="trust-badge unverified"><ShieldAlert size={12} /> Unverified tool name (self-registered)</span>}
+        </h3>
+        {!revoked && <div className="connection-scope">
+          <div><strong>Can read &amp; suggest:</strong> {conn.allowedMemoryScopes.map(formatScopeLabel).join(', ')}</div>
+          <div><strong>Data it can use:</strong> {conn.allowedProtocols.map(formatProtocolLabel).join(', ')}</div>
+        </div>}
+      </div>
+      {!revoked && <div className="card-actions">
+        <button type="button" className="button secondary small" disabled={quickBusyClientId === conn.clientId} onClick={() => void handleOpenConnectionSetup(conn)}>
+          {copiedKey === `quick-${conn.clientId}` ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Setup link</>}
+        </button>
+        <button type="button" className="button secondary small" disabled={isRevoking} onClick={() => void handleRevoke(conn.entryId)}>
+          {isRevoking ? <><LoaderCircle size={14} className="spin" /> Revoking…</> : <><ShieldOff size={14} /> Revoke access</>}
+        </button>
+      </div>}
+    </article>;
+  }
+
+  function renderConnections() {
+    if (!connectors.length) return null;
+    return <section className="page-section" aria-labelledby="connected-heading">
+      <div className="section-heading"><div>
+        <h2 id="connected-heading">Connected ({activeConnectors.length})</h2>
+        <p>What each tool can see. Revoking turns its link off immediately.</p>
+      </div></div>
+      {activeConnectors.length > 0 ? activeConnectors.map(conn => renderConnection(conn))
+        : <p className="field-hint">No tools are connected right now.</p>}
+      {revokedConnectors.length > 0 && <details className="collapsible">
+        <summary>Disconnected tools ({revokedConnectors.length})<ChevronDown size={16} className="chevron" /></summary>
+        <div className="collapsible-body">{revokedConnectors.map(conn => renderConnection(conn, true))}</div>
+      </details>}
+    </section>;
+  }
+
+  function renderMoreSection() {
+    return <section className="page-section" aria-labelledby="more-heading">
+      <div className="section-heading"><h2 id="more-heading">More options</h2></div>
+
+      <details className="collapsible" data-testid="connector-default-instructions-card">
+        <summary><Sparkles size={18} /><span>Make Briand the default in Claude and ChatGPT<small>Optional instructions so every new chat uses your memory.</small></span><ChevronDown size={16} className="chevron" /></summary>
+        <div className="collapsible-body">
+          <p className="field-hint">
+            Connected tools already receive Briand's instructions. To have them recall your memory and save to your Enbox Node in every new chat, paste this once into
+            Claude (Settings → Profile → Personal preferences) or ChatGPT (Settings → Personalization → Custom instructions).
+          </p>
+          <pre className="code-block">{defaultEnboxPromptSnippet}</pre>
+          <div className="card-actions">
+            <button type="button" className="button secondary" onClick={() => void copyValue('default-prompt-snippet', defaultEnboxPromptSnippet)}>
+              {copyLabel('default-prompt-snippet', 'Copy instructions')}
+            </button>
+          </div>
+        </div>
+      </details>
+
+      <div className="card">
+        <p className="field-hint">Using another MCP-compatible tool? Approve it with your wallet to give it a scoped connection.</p>
+        <div className="card-actions">{renderEnrollSection()}</div>
+      </div>
+    </section>;
+  }
+
+  return <section className="page" aria-label="Connected tools">
+    <PageHeader title="Connected tools"
+      description="Let Claude, ChatGPT and your code editor use Briand and your memory. You decide what each tool can see, and you can disconnect it at any time." />
+    {error && <p className="inline-error page-error" role="alert">{error}</p>}
+    {!connected ? (
+      <EmptyState icon={<Plug size={24} />} title="Connect your wallet first"
+        action={<button className="button primary" onClick={onConnect}>Connect wallet</button>}>
+        Once your Enbox Wallet is connected you can link Claude, ChatGPT and other tools here.
+      </EmptyState>
+    ) : loading && !connectors.length ? (
+      <div className="loading-state" role="status"><LoaderCircle className="spin" size={22} /><p>Checking connected tools…</p></div>
+    ) : <>
+      {renderReviewSection()}
+      {renderQuickConnectSection()}
+      {renderConnections()}
+      {renderMoreSection()}
+      <p className="page-footnote">
+        <ShieldCheck size={14} /> Connected tools only read collections you approve, never receive your wallet keys, and their suggestions wait for your review.
+      </p>
+    </>}
+  </section>;
+}
+
+export default ConnectorPanel;

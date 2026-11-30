@@ -1,0 +1,77 @@
+/** Public job contract. Queue leases and sealed inputs never cross this boundary. */
+export const BACKGROUND_JOB_KINDS = [
+  'assistant.turn', 'capture.records', 'capture.undo', 'apps.suggest', 'apps.build',
+  'apps.publish', 'apps.refresh', 'conversation.sync', 'memory.propose', 'records.read', 'module.access',
+] as const;
+export type BackgroundJobKind = typeof BACKGROUND_JOB_KINDS[number];
+export type BackgroundJobStatus =
+  | 'queued' | 'running' | 'waiting_permission' | 'waiting_review' | 'waiting_configuration'
+  | 'succeeded' | 'failed' | 'cancelled';
+
+/** Where an app request should appear when its initiating view is reopened.
+ * These references are for navigation. They confer no access to an app or job. */
+export interface AppJobContext {
+  conversationId?: string;
+  messageId?: string;
+  module?: string;
+  buildJobId?: string;
+}
+
+export interface JobProgressStep {
+  id: string;
+  label: string;
+  status: 'running' | 'completed' | 'failed';
+  detail?: string;
+}
+
+export interface BackgroundJob {
+  id: string;
+  kind: BackgroundJobKind;
+  status: BackgroundJobStatus;
+  title: string;
+  stage: string;
+  attempts: number;
+  maxAttempts: number;
+  createdAt: string;
+  updatedAt: string;
+  nextAttemptAt: string;
+  completedAt?: string;
+  error?: { code: string; message: string };
+  result?: unknown;
+  origin?: { channel: 'site' | 'mcp' | 'system'; actorId: string; grantGeneration?: number };
+  appContext?: AppJobContext;
+  publicationJob?: BackgroundJob;
+  progress?: {
+    text?: string;
+    activity?: string;
+    steps?: JobProgressStep[];
+    conversation?: Record<string, unknown>;
+    userMessage?: Record<string, unknown>;
+    repairs?: number;
+    maxRepairs?: number;
+    formatRepairs?: number;
+    maxFormatRepairs?: number;
+  };
+}
+
+export interface BackgroundJobEvent {
+  sequence: number;
+  jobId: string;
+  status: BackgroundJobStatus;
+  stage: string;
+  createdAt: string;
+}
+
+export interface BackgroundSchedule {
+  id: string;
+  kind: BackgroundJobKind;
+  title: string;
+  intervalMs: number;
+  enabled: boolean;
+  nextRunAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const isTerminalJob = (status: BackgroundJobStatus): boolean =>
+  status === 'succeeded' || status === 'failed' || status === 'cancelled';

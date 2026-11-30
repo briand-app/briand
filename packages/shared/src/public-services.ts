@@ -1,0 +1,211 @@
+export interface PublicServiceEntry {
+  id: string;
+  category: string;
+  name: string;
+  purpose: string;
+  url: string;
+  probeUrl: string;
+  format: 'json' | 'tile' | 'image';
+  browserCors: boolean;
+  shape: string;
+  notes: string;
+}
+
+export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
+  {
+    id: 'carto-tiles',
+    category: 'maps',
+    name: 'CARTO Basemap Raster Tiles',
+    purpose: 'Load interactive street and basemap tiles',
+    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+    probeUrl: 'https://a.basemaps.cartocdn.com/rastertiles/voyager/10/280/425.png',
+    format: 'tile',
+    browserCors: true,
+    shape: '256x256 PNG tiles (variants: rastertiles/voyager, light_all, dark_all)',
+    notes: 'Attribution: © OpenStreetMap contributors © CARTO. Match dark_all in dark theme and voyager or light_all in light theme.',
+  },
+  {
+    id: 'osm-tiles',
+    category: 'maps',
+    name: 'OpenStreetMap Raster Tiles',
+    purpose: 'Load OpenStreetMap street and basemap tiles',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    probeUrl: 'https://tile.openstreetmap.org/10/280/425.png',
+    format: 'tile',
+    browserCors: true,
+    shape: '256x256 PNG tiles',
+    notes: 'Attribution: © OpenStreetMap contributors.',
+  },
+  {
+    id: 'photon-geocode',
+    category: 'geocoding',
+    name: 'Photon Geocoder (Komoot / OSM)',
+    purpose: 'Convert place and venue names into map coordinates',
+    url: 'https://photon.komoot.io/api/?q={query}&limit=5',
+    probeUrl: 'https://photon.komoot.io/api/?q=Magic+Kingdom+Orlando&limit=2',
+    format: 'json',
+    browserCors: true,
+    shape: '{features:[{geometry:{coordinates:[lng,lat]},properties:{name,city,state,country,street,osm_key,osm_value}}]}',
+    notes: 'Preferred over Nominatim (which has strict 1 req/s limits and rejects verbose queries). Coordinates are [lng, lat] — flip to [lat, lng] for Leaflet. Cache results in localStorage, clean narrative prefixes (e.g. "Dinner — Wine Bar George" -> "Wine Bar George, Orlando"), and pace batches (2-3 concurrent).',
+  },
+  {
+    id: 'open-meteo-geocode',
+    category: 'geocoding',
+    name: 'Open-Meteo City Geocoding',
+    purpose: 'Look up city coordinates, country, and timezone',
+    url: 'https://geocoding-api.open-meteo.com/v1/search?name={city}&count=5&format=json',
+    probeUrl: 'https://geocoding-api.open-meteo.com/v1/search?name=Orlando&count=2&format=json',
+    format: 'json',
+    browserCors: true,
+    shape: '{results:[{name,latitude,longitude,country,country_code,admin1,timezone}]}',
+    notes: 'Fast city and timezone lookup.',
+  },
+  {
+    id: 'open-meteo-weather',
+    category: 'weather',
+    name: 'Open-Meteo Weather Forecast',
+    purpose: 'Fetch current weather conditions and daily forecasts',
+    url: 'https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto',
+    probeUrl: 'https://api.open-meteo.com/v1/forecast?latitude=28.5383&longitude=-81.3792&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto',
+    format: 'json',
+    browserCors: true,
+    shape: '{current:{temperature_2m,weather_code},daily:{time:[],temperature_2m_max:[],temperature_2m_min:[],weather_code:[]},timezone}',
+    notes: 'WMO weather codes: 0 clear, 1-3 cloudy, 45-48 fog, 51-67 rain, 71-77 snow, 80-82 showers, 95-99 storm.',
+  },
+  {
+    id: 'osrm-route',
+    category: 'routing',
+    name: 'OSRM Public Routing',
+    purpose: 'Calculate travel routes, distances, and drive/walk times between stops',
+    url: 'https://router.project-osrm.org/route/v1/{profile}/{lon1},{lat1};{lon2},{lat2}?overview=simplified&geometries=geojson',
+    probeUrl: 'https://router.project-osrm.org/route/v1/driving/-81.5812,28.4177;-81.5158,28.3702?overview=simplified&geometries=geojson',
+    format: 'json',
+    browserCors: true,
+    shape: '{code:"Ok",routes:[{distance,duration,geometry:{coordinates:[[lng,lat],...]}}]}',
+    notes: 'profile is driving|walking|cycling; distance in meters, duration in seconds; coordinates are [lng, lat].',
+  },
+  {
+    id: 'frankfurter-fx',
+    category: 'currency',
+    name: 'Frankfurter ECB Exchange Rates',
+    purpose: 'Convert amounts using European Central Bank exchange rates',
+    url: 'https://api.frankfurter.dev/v1/latest?base={currency}',
+    probeUrl: 'https://api.frankfurter.dev/v1/latest?base=USD',
+    format: 'json',
+    browserCors: true,
+    shape: '{amount,base,date,rates:{EUR,GBP,...}}',
+    notes: 'Official ECB rates; historical via /v1/{YYYY-MM-DD}?base={currency}.',
+  },
+  {
+    id: 'nager-holidays',
+    category: 'holidays',
+    name: 'Nager.Date Public Holidays',
+    purpose: 'Look up official public holidays by country and year',
+    url: 'https://date.nager.at/api/v3/PublicHolidays/{year}/{countryCode}',
+    probeUrl: 'https://date.nager.at/api/v3/PublicHolidays/2026/US',
+    format: 'json',
+    browserCors: true,
+    shape: 'Array<{date,localName,name,countryCode,global}>',
+    notes: 'ISO-3166 alpha-2 countryCode (e.g. US, GB, JP).',
+  },
+  {
+    id: 'wikipedia-summary',
+    category: 'knowledge',
+    name: 'Wikipedia Page Summary REST API',
+    purpose: 'Fetch place or topic summaries, thumbnails, and links from Wikipedia',
+    url: 'https://en.wikipedia.org/api/rest_v1/page/summary/{title}',
+    probeUrl: 'https://en.wikipedia.org/api/rest_v1/page/summary/Walt_Disney_World',
+    format: 'json',
+    browserCors: true,
+    shape: '{title,description,extract,thumbnail?:{source},coordinates?:{lat,lon},content_urls?:{desktop:{page}}}',
+    notes: 'Encode spaces as _ or %20.',
+  },
+  {
+    id: 'openlibrary-books',
+    category: 'books',
+    name: 'Open Library Search',
+    purpose: 'Search book metadata, authors, publication years, and cover art',
+    url: 'https://openlibrary.org/search.json?q={query}&limit=5&fields=title,author_name,first_publish_year,cover_i,key',
+    probeUrl: 'https://openlibrary.org/search.json?q=dune&limit=2&fields=title,author_name,first_publish_year,cover_i,key',
+    format: 'json',
+    browserCors: true,
+    shape: '{docs:[{title,author_name,first_publish_year,cover_i,key}]}',
+    notes: 'Cover image URL: https://covers.openlibrary.org/b/id/{cover_i}-M.jpg.',
+  },
+  {
+    id: 'itunes-media',
+    category: 'media',
+    name: 'iTunes Search API',
+    purpose: 'Look up movie, podcast, album, or audiobook metadata and artwork',
+    url: 'https://itunes.apple.com/search?term={query}&limit=5',
+    probeUrl: 'https://itunes.apple.com/search?term=stranger+things&limit=2',
+    format: 'json',
+    browserCors: true,
+    shape: '{results:[{trackName,collectionName,artistName,artworkUrl100,releaseDate,primaryGenreName,trackViewUrl}]}',
+    notes: 'Optional &entity=movie|podcast|album|musicTrack|audiobook.',
+  },
+  {
+    id: 'coinbase-crypto',
+    category: 'crypto',
+    name: 'Coinbase Public Spot Price',
+    purpose: 'Fetch live cryptocurrency USD spot prices',
+    url: 'https://api.coinbase.com/v2/prices/{symbol}-USD/spot',
+    probeUrl: 'https://api.coinbase.com/v2/prices/BTC-USD/spot',
+    format: 'json',
+    browserCors: true,
+    shape: '{data:{amount,base,currency}}',
+    notes: 'Keyless crypto USD spot price.',
+  },
+  {
+    id: 'sunrise-sunset',
+    category: 'astronomy',
+    name: 'Sunrise-Sunset Solar Times',
+    purpose: 'Calculate sunrise, sunset, and daylight hours for coordinates',
+    url: 'https://api.sunrise-sunset.org/json?lat={lat}&lng={lng}&formatted=0',
+    probeUrl: 'https://api.sunrise-sunset.org/json?lat=28.5383&longitude=-81.3792&formatted=0'.replace('longitude=', 'lng='),
+    format: 'json',
+    browserCors: true,
+    shape: '{results:{sunrise,sunset,solar_noon,day_length}}',
+    notes: 'ISO-8601 UTC timestamps when formatted=0.',
+  },
+];
+
+export function describeServicePurpose(urlOrHost: string, explicitPurpose?: string, label?: string): string {
+  if (typeof explicitPurpose === 'string' && explicitPurpose.trim()) {
+    return explicitPurpose.trim().slice(0, 200);
+  }
+  const normalized = urlOrHost.trim();
+  let host = '';
+  try {
+    const candidate = normalized.includes('://') ? normalized.replace(/\{[^}]+\}/g, 's') : `https://${normalized}`;
+    host = new URL(candidate).hostname.toLowerCase();
+  } catch {
+    host = normalized.toLowerCase();
+  }
+  for (const entry of PUBLIC_KEYLESS_SERVICES) {
+    try {
+      const entryHost = new URL(entry.probeUrl).hostname.toLowerCase();
+      if (host === entryHost) return entry.purpose;
+      if (entry.url.includes('{s}.')) {
+        const suffix = entryHost.slice(entryHost.indexOf('.'));
+        if (host.endsWith(suffix)) return entry.purpose;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (typeof label === 'string' && label.trim()) {
+    return label.trim().slice(0, 200);
+  }
+  return 'Fetch external public data';
+}
+
+export function publicServicesPromptReference(): string {
+  const lines = PUBLIC_KEYLESS_SERVICES.map(
+    entry => `- ${entry.id} (${entry.category}, ${entry.format}): ${entry.url}\n  Purpose: ${entry.purpose} | Shape: ${entry.shape} | Notes: ${entry.notes}`,
+  );
+  return [
+    'Curated free keyless HTTPS services (verified browser CORS, zero API key; call directly with fetch() or load tiles in Leaflet — avoid Nominatim due to strict 1 req/s shared rate limits):',
+    ...lines,
+  ].join('\n');
+}

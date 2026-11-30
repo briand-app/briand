@@ -1,0 +1,28 @@
+{
+  "name": "@briand/shared",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0",
+  "description": "Shared Enbox protocol schemas, attestation verifiers, and cryptographic contracts for Briand.",
+  "exports": {
+    "./*.js": "./src/*.ts",
+    "./*": "./src/*.ts"
+  },
+  "dependencies": {
+    "@briand/modules": "workspace:*",
+    "@enbox/api": "0.6.98",
+    "@enbox/common": "0.1.9",
+    "@enbox/crdt": "0.3.1",
+    "@enbox/dids": "0.1.16",
+    "@enbox/dwn-clients": "0.4.41",
+    "@enbox/dwn-sdk-js": "0.4.33",
+    "@enbox/modules": "0.2.125",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
+    "yjs": "13.6.31"
+  },
+  "scripts": {
+    "check": "tsc --noEmit"
+  }
+}

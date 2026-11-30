@@ -1,0 +1,584 @@
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
+import { chmodSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { canonicalJson } from '@briand/shared/record-schema';
+import { OwnerChangeListeners } from './change-feed.js';
+import {
+  BACKGROUND_JOB_KINDS,
+  type BackgroundJob,
+  type BackgroundJobEvent,
+  type BackgroundJobKind,
+  type BackgroundJobStatus,
+  type BackgroundSchedule,
+} from '@briand/shared/background-jobs';
+
+export class BackgroundJobError extends Error {
+  constructor(message: string, readonly code: string, readonly status = 400) { super(message); }
+}
+export class JobLeaseLostError extends BackgroundJobError {
+  constructor() { super('This execution no longer owns the job.', 'JOB_LEASE_LOST', 409); }
+}
+export interface EnqueueJob {
+  ownerDid: string;
+  kind: BackgroundJobKind;
+  title: string;
+  input: unknown;
+  idempotencyKey: string;
+  maxAttempts?: number;
+  availableAt?: number;
+  origin?: BackgroundJob['origin'];
+  parentId?: string;
+}
+export interface JobLease {
+  job: BackgroundJob;
+  ownerDid: string;
+  token: string;
+  generation: number;
+  expiresAt: number;
+  input: unknown;
+  checkpoint: unknown;
+}
+type Row = { id: string; owner_did: string; status: BackgroundJobStatus; stage: string; [key: string]: any };
+const iso = (time: number) => new Date(time).toISOString();
+const MAX_INPUT_BYTES = 512 * 1024;
+const MAX_QUEUED_PER_OWNER = 100;
+const referenceKeys = new Set(['id', 'sourceId', 'recordId', 'conversationId', 'sourceConversationId', 'messageId', 'sourceMessageId', 'memoryId', 'conversationKey', 'externalId', 'parentId']);
+function sourceReferences(value: unknown, found = new Set<string>()): Set<string> {
+  if (Array.isArray(value)) { for (const item of value) sourceReferences(item, found); }
+  else if (value && typeof value === 'object') for (const [key, item] of Object.entries(value)) {
+    if (referenceKeys.has(key) && typeof item === 'string') found.add(item);
+    else if (item && typeof item === 'object') sourceReferences(item, found);
+  }
+  return found;
+}
+
+function boundedJson(value: unknown): string {
+  const encoded = JSON.stringify(value ?? null);
+  if (Buffer.byteLength(encoded) > MAX_INPUT_BYTES) {
+    throw new BackgroundJobError('Job data is too large.', 'JOB_INPUT_TOO_LARGE', 413);
+  }
+  return encoded;
+}
+function boundedText(value: string, label: string, max: number): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > max) {
+    throw new BackgroundJobError(`Invalid ${label}.`, 'INVALID_JOB');
+  }
+  return value.trim();
+}
+
+/** Single-authority durable queue. Payloads, checkpoints, results and titles are
+ * encrypted at rest. Only routing/status metadata is plaintext. Never persist
+ * wallet keys here; inputs reference records or contain bounded source material.
+ * Claims and schedule occurrences use BEGIN IMMEDIATE across DB connections. */
+export class BackgroundJobLedger {
+  /** Told which owner's jobs changed after every recorded job event. */
+  readonly changes = new OwnerChangeListeners();
+  private readonly db: DatabaseSync;
+  private readonly key: Buffer;
+  private readonly now: () => number;
+  private closed = false;
+
+  constructor(options: { path: string; secret: string | Uint8Array; now?: () => number }) {
+    const secret = Buffer.from(options.secret);
+    if (secret.byteLength < 32) throw new Error('Background job encryption requires a secret of at least 32 bytes.');
+    this.key = Buffer.from(hkdfSync('sha256', secret, 'enbox-background-jobs-v1', 'payload encryption', 32));
+    this.now = options.now ?? Date.now;
+    if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(options.path);
+    if (options.path !== ':memory:') chmodSync(options.path, 0o600);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA foreign_keys = ON;
+      PRAGMA secure_delete = ON;
+      CREATE TABLE IF NOT EXISTS background_forgotten_sources (owner_did TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(owner_did,digest));
+      CREATE TABLE IF NOT EXISTS background_jobs (
+        id TEXT PRIMARY KEY, owner_did TEXT NOT NULL, kind TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL, request_hash TEXT NOT NULL,
+        payload TEXT NOT NULL, checkpoint TEXT, result TEXT, error TEXT,
+        status TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'queued',
+        attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
+        lease_token TEXT, lease_generation INTEGER NOT NULL DEFAULT 0, lease_until INTEGER,
+        available_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        completed_at INTEGER,
+        UNIQUE(owner_did, idempotency_key)
+      );
+      CREATE INDEX IF NOT EXISTS background_jobs_due ON background_jobs(status, available_at, lease_until);
+      CREATE INDEX IF NOT EXISTS background_jobs_owner ON background_jobs(owner_did, created_at DESC);
+      CREATE TABLE IF NOT EXISTS background_job_events (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
+        owner_did TEXT NOT NULL, status TEXT NOT NULL, stage TEXT NOT NULL, created_at INTEGER NOT NULL,
+        FOREIGN KEY(job_id) REFERENCES background_jobs(id)
+      );
+      CREATE INDEX IF NOT EXISTS background_events_owner ON background_job_events(owner_did, sequence);
+      CREATE TABLE IF NOT EXISTS background_job_outbox (
+        id TEXT PRIMARY KEY, owner_did TEXT NOT NULL, parent_id TEXT NOT NULL,
+        payload TEXT NOT NULL, created_at INTEGER NOT NULL,
+        FOREIGN KEY(parent_id) REFERENCES background_jobs(id)
+      );
+      CREATE TABLE IF NOT EXISTS background_schedules (
+        id TEXT PRIMARY KEY, owner_did TEXT NOT NULL, kind TEXT NOT NULL,
+        payload TEXT NOT NULL, interval_ms INTEGER NOT NULL, enabled INTEGER NOT NULL,
+        next_run_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS background_schedules_due ON background_schedules(enabled, next_run_at);
+    `);
+    // Parent IDs were formerly kept only in the encrypted payload. New builds
+    // can retrieve their publication directly, including after queue restarts.
+    const columns = this.db.prepare('PRAGMA table_info(background_jobs)').all();
+    if (!columns.some(column => column.name === 'parent_job_id')) {
+      this.db.exec('ALTER TABLE background_jobs ADD COLUMN parent_job_id TEXT');
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS background_job_children ON background_jobs(owner_did,parent_job_id,kind,created_at DESC)');
+  }
+
+  private seal(owner: string, id: string, field: string, value: unknown): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.key, iv);
+    cipher.setAAD(Buffer.from(`${owner}\0${id}\0${field}`));
+    const data = Buffer.concat([cipher.update(boundedJson(value)), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64');
+  }
+  private unseal(owner: string, id: string, field: string, value: string | null): any {
+    if (value === null) return undefined;
+    const bytes = Buffer.from(value, 'base64');
+    const cipher = createDecipheriv('aes-256-gcm', this.key, bytes.subarray(0, 12));
+    cipher.setAAD(Buffer.from(`${owner}\0${id}\0${field}`));
+    cipher.setAuthTag(bytes.subarray(12, 28));
+    return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString('utf8'));
+  }
+  private transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const value = fn(); this.db.exec('COMMIT'); return value; }
+    catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  private event(row: Pick<Row, 'id' | 'owner_did' | 'status' | 'stage'>): void {
+    this.db.prepare('INSERT INTO background_job_events(job_id,owner_did,status,stage,created_at) VALUES(?,?,?,?,?)')
+      .run(row.id, row.owner_did, row.status, row.stage, this.now());
+    this.changes.emit(row.owner_did, row.id);
+    // A build shows its publication's progress, so the build changes with it.
+    const parent = (this.db.prepare('SELECT parent_job_id FROM background_jobs WHERE owner_did=? AND id=?').get(row.owner_did, row.id) as { parent_job_id?: string | null } | undefined)?.parent_job_id;
+    if (parent) this.changes.emit(row.owner_did, parent);
+  }
+  private row(owner: string, id: string): Row {
+    const row = this.db.prepare('SELECT * FROM background_jobs WHERE owner_did=? AND id=?').get(owner, id) as Row | undefined;
+    if (!row) throw new BackgroundJobError('Job not found.', 'JOB_NOT_FOUND', 404);
+    return row;
+  }
+  private publicJob(row: Row): BackgroundJob {
+    const payload = this.unseal(row.owner_did, row.id, 'payload', row.payload);
+    const checkpoint = row.kind === 'assistant.turn' && row.checkpoint ? this.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) : undefined;
+    const appCheckpoint = row.kind === 'apps.build' && row.checkpoint && row.stage !== 'forgotten'
+      ? this.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) as { repairs?: unknown; formatRepairs?: unknown } | undefined
+      : undefined;
+    const appRepairs = typeof appCheckpoint?.repairs === 'number' && appCheckpoint.repairs > 0 ? Math.floor(appCheckpoint.repairs) : undefined;
+    const appFormatRepairs = typeof appCheckpoint?.formatRepairs === 'number' && appCheckpoint.formatRepairs > 0 ? Math.floor(appCheckpoint.formatRepairs) : undefined;
+    const failedTurnInput =
+      row.kind === 'assistant.turn' &&
+      row.stage !== 'forgotten' &&
+      ['failed', 'waiting_configuration'].includes(row.status) &&
+      payload.input &&
+      typeof payload.input === 'object'
+        ? (payload.input as { conversationId?: unknown; text?: unknown })
+        : undefined;
+    const conversationProgress = checkpoint?.conversation?.id
+      ? { ...checkpoint.conversation.data, id: checkpoint.conversation.id }
+      : typeof failedTurnInput?.conversationId === 'string' && failedTurnInput.conversationId
+        ? { id: failedTurnInput.conversationId }
+        : undefined;
+    const userMessageProgress = checkpoint?.userMessage?.id
+      ? { ...checkpoint.userMessage.data, id: checkpoint.userMessage.id }
+      : typeof failedTurnInput?.text === 'string' && failedTurnInput.text.trim()
+        ? {
+            id: `pending-${row.id}`,
+            logicalId: `${row.id}-user`,
+            role: 'user',
+            content: failedTurnInput.text,
+            createdAt: iso(row.created_at),
+          }
+        : undefined;
+    const progress =
+      checkpoint || conversationProgress || userMessageProgress || appRepairs !== undefined || appFormatRepairs !== undefined
+        ? {
+            ...(typeof checkpoint?.partialText === 'string' ? { text: checkpoint.partialText } : {}),
+            ...(typeof checkpoint?.activity === 'string' && checkpoint.activity.trim() ? { activity: checkpoint.activity.slice(0, 120) } : {}),
+            ...(Array.isArray(checkpoint?.steps) ? { steps: checkpoint.steps.slice(-12) } : {}),
+            ...(conversationProgress ? { conversation: conversationProgress } : {}),
+            ...(userMessageProgress ? { userMessage: userMessageProgress } : {}),
+            ...(appRepairs !== undefined ? { repairs: appRepairs, maxRepairs: 3 } : {}),
+            ...(appFormatRepairs !== undefined ? { formatRepairs: appFormatRepairs, maxFormatRepairs: 2 } : {}),
+          }
+        : undefined;
+    const result = this.unseal(row.owner_did, row.id, 'result', row.result);
+    let publicationJob: BackgroundJob | undefined;
+    if (row.kind === 'apps.build' && row.status === 'succeeded' && result?.app) {
+      const publication = this.db.prepare("SELECT * FROM background_jobs WHERE owner_did=? AND parent_job_id=? AND kind='apps.publish' ORDER BY created_at DESC,rowid DESC LIMIT 1").get(row.owner_did, row.id) ??
+        (payload.input?.publish ? this.db.prepare("SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=? AND kind='apps.publish'").get(row.owner_did, `publish:${row.id}`) : undefined);
+      if (publication) publicationJob = this.publicJob(publication as Row);
+      result.publicationRequested = Boolean(payload.input?.publish || publication);
+      if (publication) result.publicationJobId = publication.id;
+    }
+    return {
+      id: row.id, kind: row.kind, status: row.status, title: payload.title, stage: row.stage,
+      attempts: row.attempts, maxAttempts: row.max_attempts,
+      createdAt: iso(row.created_at), updatedAt: iso(row.updated_at), nextAttemptAt: iso(row.available_at),
+      ...(row.completed_at !== null ? { completedAt: iso(row.completed_at) } : {}),
+      ...(row.error !== null ? { error: this.unseal(row.owner_did, row.id, 'error', row.error) } : {}),
+      ...(row.result !== null ? { result } : {}),
+      ...((row.kind === 'apps.build' || row.kind === 'apps.publish') && payload.input?.context ? { appContext: payload.input.context } : {}),
+      ...(publicationJob ? { publicationJob } : {}),
+      ...(progress ? { progress } : {}),
+      ...(payload.origin ? { origin: payload.origin } : {}),
+    };
+  }
+
+  private insert(input: EnqueueJob): Row {
+    const owner = boundedText(input.ownerDid, 'owner', 2048);
+    if (!owner.startsWith('did:')) throw new BackgroundJobError('Invalid owner.', 'INVALID_JOB');
+    if (!BACKGROUND_JOB_KINDS.includes(input.kind)) throw new BackgroundJobError('Unsupported job kind.', 'INVALID_JOB');
+    const key = boundedText(input.idempotencyKey, 'idempotency key', 240);
+    const title = boundedText(input.title, 'job title', 160);
+    const maxAttempts = input.maxAttempts ?? 3;
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) throw new BackgroundJobError('Invalid retry limit.', 'INVALID_JOB');
+    if (input.origin && (!['site', 'mcp', 'system'].includes(input.origin.channel) || typeof input.origin.actorId !== 'string' || input.origin.actorId.length > 2048)) throw new BackgroundJobError('Invalid job origin.', 'INVALID_JOB');
+    const payload = { title, input: input.input ?? null, ...(input.origin ? { origin: input.origin } : {}), ...(input.parentId ? { parentId: input.parentId } : {}) };
+    boundedJson(payload);
+    if ([...sourceReferences(payload)].some(reference => this.db.prepare('SELECT 1 FROM background_forgotten_sources WHERE owner_did=? AND digest=?').get(owner, this.referenceDigest(owner, reference)))) throw new BackgroundJobError('This source was forgotten. Start a new conversation to save new information.', 'SOURCE_FORGOTTEN', 410);
+    const hash = createHmac('sha256', this.key).update(canonicalJson({ kind: input.kind, input: payload.input, ...(input.origin?.channel === 'mcp' ? { origin: input.origin } : {}) })).digest('hex');
+    const existing = this.db.prepare('SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=?').get(owner, key) as Row | undefined;
+    if (existing) {
+      if (existing.request_hash !== hash) throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
+      return existing;
+    }
+    const count = this.db.prepare("SELECT count(*) AS n FROM background_jobs WHERE owner_did=? AND status IN ('queued','running','waiting_permission','waiting_review','waiting_configuration')").get(owner) as { n: number };
+    if (count.n >= MAX_QUEUED_PER_OWNER) throw new BackgroundJobError('Too much work is already pending for this account.', 'JOB_QUOTA', 429);
+    const now = this.now();
+    const availableAt = input.availableAt ?? now;
+    if (!Number.isSafeInteger(availableAt) || availableAt < 0) throw new BackgroundJobError('Invalid scheduled time.', 'INVALID_JOB');
+    const id = `job-${randomUUID()}`;
+    this.db.prepare(`INSERT INTO background_jobs(id,owner_did,kind,idempotency_key,request_hash,payload,status,max_attempts,available_at,created_at,updated_at,parent_job_id)
+      VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?)`).run(id, owner, input.kind, key, hash, this.seal(owner, id, 'payload', payload), maxAttempts, availableAt, now, now, input.parentId ?? null);
+    const row = this.row(owner, id); this.event(row); return row;
+  }
+  enqueue(input: EnqueueJob): BackgroundJob { return this.transaction(() => this.publicJob(this.insert(input))); }
+  get(owner: string, id: string): BackgroundJob { return this.publicJob(this.row(owner, id)); }
+  /** The input a job was submitted with, so a requester can be shown what it asked for. */
+  input(owner: string, id: string): unknown { return this.unseal(owner, id, 'payload', this.row(owner, id).payload).input; }
+  list(owner: string, options: { limit?: number; activeOnly?: boolean; kind?: BackgroundJobKind } = {}): BackgroundJob[] {
+    const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 50)));
+    const rows = this.db.prepare(`SELECT * FROM background_jobs WHERE owner_did=? ${options.kind ? 'AND kind=?' : ''} ${options.activeOnly ? "AND status IN ('queued','running','waiting_permission','waiting_review','waiting_configuration')" : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(owner, ...(options.kind ? [options.kind] : []), limit) as Row[];
+    return rows.map(row => this.publicJob(row));
+  }
+  /** The newest event for this owner, so clients can ask only for later changes. */
+  latestEventSequence(owner: string): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(sequence),0) AS sequence FROM background_job_events WHERE owner_did=?').get(owner) as { sequence: number };
+    return Number(row.sequence);
+  }
+  events(owner: string, after = 0, jobId?: string): BackgroundJobEvent[] {
+    if (!Number.isSafeInteger(after) || after < 0) throw new BackgroundJobError('Invalid event cursor.', 'INVALID_JOB');
+    if (jobId) this.row(owner, jobId);
+    const rows = jobId
+      ? this.db.prepare('SELECT * FROM background_job_events WHERE owner_did=? AND job_id=? AND sequence>? ORDER BY sequence LIMIT 200').all(owner, jobId, after)
+      : this.db.prepare('SELECT * FROM background_job_events WHERE owner_did=? AND sequence>? ORDER BY sequence LIMIT 200').all(owner, after);
+    return (rows as Row[]).map(row => ({ sequence: row.sequence, jobId: row.job_id, status: row.status, stage: row.stage, createdAt: iso(row.created_at) }));
+  }
+
+  /** Claims the oldest due job of `kinds`. An owner runs at most one job of these kinds at a
+   * time, so a conversation's turns stay ordered while other kinds may run alongside. */
+  claim(
+    leaseMs: number,
+    kinds: readonly BackgroundJobKind[] = BACKGROUND_JOB_KINDS,
+    excludeIds: readonly string[] = [],
+    conflictKinds: readonly BackgroundJobKind[] = kinds,
+  ): JobLease | undefined {
+    if (!Number.isInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300_000) throw new Error('Invalid job lease duration.');
+    if (!kinds.length || !conflictKinds.length) return undefined;
+    return this.transaction(() => {
+      const now = this.now();
+      // An execution that exhausted its budget must not remain running forever.
+      const exhausted = this.db.prepare("SELECT * FROM background_jobs WHERE status='running' AND lease_until<=? AND attempts>=max_attempts").all(now) as Row[];
+      for (const row of exhausted) {
+        this.db.prepare("UPDATE background_jobs SET status='failed',stage='failed',error=?,lease_token=NULL,lease_until=NULL,updated_at=?,completed_at=? WHERE id=?")
+          .run(this.seal(row.owner_did, row.id, 'error', { code: 'JOB_ATTEMPTS_EXHAUSTED', message: 'Execution was interrupted too many times. Retry this job to continue.' }), now, now, row.id);
+        this.event({ ...row, status: 'failed', stage: 'failed' });
+      }
+      const row = this.db.prepare(`SELECT j.* FROM background_jobs j WHERE j.kind IN (${kinds.map(() => '?').join(',')})
+        ${excludeIds.length ? `AND j.id NOT IN (${excludeIds.map(() => '?').join(',')})` : ''}
+        AND ((j.status='queued' AND j.available_at<=?) OR (j.status='running' AND j.lease_until<=?))
+        AND j.attempts<j.max_attempts
+        AND NOT EXISTS(SELECT 1 FROM background_jobs other WHERE other.owner_did=j.owner_did AND other.id!=j.id AND other.status='running' AND other.lease_until>?
+          AND other.kind IN (${conflictKinds.map(() => '?').join(',')}))
+        ORDER BY j.available_at,j.created_at,j.rowid LIMIT 1`).get(...kinds, ...excludeIds, now, now, now, ...conflictKinds) as Row | undefined;
+      if (!row) return undefined;
+      const token = randomUUID();
+      this.db.prepare("UPDATE background_jobs SET status='running',stage='starting',attempts=attempts+1,lease_generation=lease_generation+1,lease_token=?,lease_until=?,updated_at=?,error=NULL WHERE id=?")
+        .run(token, now + leaseMs, now, row.id);
+      const claimed = this.row(row.owner_did, row.id); this.event(claimed);
+      return {
+        job: this.publicJob(claimed), ownerDid: row.owner_did, token,
+        generation: claimed.lease_generation, expiresAt: now + leaseMs,
+        input: this.unseal(row.owner_did, row.id, 'payload', row.payload).input,
+        checkpoint: this.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint),
+      };
+    });
+  }
+  assertLease(lease: JobLease): void {
+    const row = this.row(lease.ownerDid, lease.job.id);
+    if (row.status !== 'running' || row.lease_token !== lease.token || row.lease_generation !== lease.generation || row.lease_until <= this.now()) throw new JobLeaseLostError();
+  }
+  heartbeat(lease: JobLease, leaseMs: number): void {
+    this.transaction(() => {
+      this.assertLease(lease);
+      const now = this.now();
+      this.db.prepare('UPDATE background_jobs SET lease_until=?,updated_at=? WHERE id=?').run(now + leaseMs, now, lease.job.id);
+      lease.expiresAt = now + leaseMs;
+    });
+  }
+  checkpoint(lease: JobLease, stage: string, checkpoint: unknown): void {
+    if (!/^[a-z][a-z0-9_.-]{0,79}$/.test(stage)) throw new Error('Job stage must be an application-owned identifier.');
+    this.transaction(() => {
+      this.assertLease(lease);
+      this.db.prepare('UPDATE background_jobs SET checkpoint=?,stage=?,updated_at=? WHERE id=?')
+        .run(this.seal(lease.ownerDid, lease.job.id, 'checkpoint', checkpoint), stage, this.now(), lease.job.id);
+      lease.checkpoint = checkpoint;
+      this.event({ id: lease.job.id, owner_did: lease.ownerDid, status: 'running', stage });
+    });
+  }
+  complete(lease: JobLease, result: unknown, followups: Omit<EnqueueJob, 'ownerDid'>[] = []): void {
+    if (followups.length > 100) throw new BackgroundJobError('Too many dependent jobs.', 'JOB_FOLLOWUP_LIMIT');
+    this.transaction(() => {
+      this.assertLease(lease);
+      const now = this.now();
+      this.db.prepare("UPDATE background_jobs SET status='succeeded',stage='completed',result=?,lease_token=NULL,lease_until=NULL,updated_at=?,completed_at=? WHERE id=?")
+        .run(this.seal(lease.ownerDid, lease.job.id, 'result', result), now, now, lease.job.id);
+      this.event({ id: lease.job.id, owner_did: lease.ownerDid, status: 'succeeded', stage: 'completed' });
+      // Atomic outbox: successful completion cannot lose its dependent jobs.
+      for (const followup of followups) {
+        const input = { ...followup, ownerDid: lease.ownerDid, origin: followup.origin ?? lease.job.origin, parentId: lease.job.id };
+        try { this.insert(input); }
+        catch (error) {
+          if (!(error instanceof BackgroundJobError) || error.code !== 'JOB_QUOTA') throw error;
+          const id = createHmac('sha256', this.key).update(`${lease.ownerDid}\0${input.idempotencyKey}`).digest('hex');
+          const existing = this.db.prepare('SELECT payload FROM background_job_outbox WHERE id=?').get(id) as { payload: string } | undefined;
+          if (existing && canonicalJson(this.unseal(lease.ownerDid, id, 'followup', existing.payload)) !== canonicalJson(input)) throw new BackgroundJobError('A dependent job key belongs to different work.', 'JOB_KEY_CONFLICT', 409);
+          this.db.prepare('INSERT OR IGNORE INTO background_job_outbox(id,owner_did,parent_id,payload,created_at) VALUES(?,?,?,?,?)')
+            .run(id, lease.ownerDid, lease.job.id, this.seal(lease.ownerDid, id, 'followup', input), this.now());
+        }
+      }
+    });
+  }
+  enqueuePendingFollowups(): number {
+    return this.transaction(() => {
+      const rows = this.db.prepare('SELECT * FROM background_job_outbox ORDER BY created_at,rowid LIMIT 100').all() as Row[];
+      let count = 0;
+      for (const row of rows) {
+        let shouldDelete = false;
+        try {
+          const input = this.unseal(row.owner_did, row.id, 'followup', row.payload);
+          this.insert(input);
+          shouldDelete = true;
+        } catch (error) {
+          if (error instanceof BackgroundJobError && error.code === 'JOB_QUOTA') {
+            continue;
+          }
+          if (error instanceof BackgroundJobError && error.code === 'SOURCE_FORGOTTEN') {
+            shouldDelete = true;
+          } else {
+            // Isolate corrupt or invalid poison rows so other owners' followups never stall.
+            shouldDelete = true;
+            console.warn(JSON.stringify({
+              event: 'job_outbox_dropped',
+              id: row.id,
+              code: error instanceof BackgroundJobError ? error.code : 'CORRUPT_OUTBOX_ROW',
+            }));
+          }
+        }
+        if (shouldDelete) {
+          this.db.prepare('DELETE FROM background_job_outbox WHERE id=?').run(row.id);
+          count++;
+        }
+      }
+      return count;
+    });
+  }
+  actorJobs(owner: string, actorId: string): string[] {
+    const rows = this.db.prepare("SELECT * FROM background_jobs WHERE owner_did=? AND status IN ('queued','running','waiting_permission','waiting_review','waiting_configuration')").all(owner) as Row[];
+    return rows.filter(row => this.unseal(owner, row.id, 'payload', row.payload).origin?.actorId === actorId).map(row => row.id);
+  }
+  private referenceDigest(owner: string, reference: string): string {
+    return createHmac('sha256', this.key).update(`${owner}\0${reference}`).digest('hex');
+  }
+  isForgottenSource(owner: string, reference: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM background_forgotten_sources WHERE owner_did=? AND digest=?').get(owner, this.referenceDigest(owner, reference)));
+  }
+  /** Redact payloads and invalidate claims before the worker receives the purge. */
+  forgetSources(owner: string, references: readonly string[]): string[] {
+    return this.transaction(() => {
+      const targets = new Set(references.filter(Boolean));
+      const rows = this.db.prepare('SELECT * FROM background_jobs WHERE owner_did=?').all(owner) as Row[];
+      const decoded = rows.map(row => ({ row, payload: this.unseal(owner, row.id, 'payload', row.payload), checkpoint: this.unseal(owner, row.id, 'checkpoint', row.checkpoint), result: this.unseal(owner, row.id, 'result', row.result) }));
+      const forgotten = new Set<string>();
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const item of decoded) {
+          if (forgotten.has(item.row.id)) continue;
+          const refs = sourceReferences([item.payload, item.checkpoint, item.result]);
+          if (![...refs].some(reference => targets.has(reference))) continue;
+          forgotten.add(item.row.id); targets.add(item.row.id);
+          // External transcript IDs must also remain suppressed after resync.
+          for (const reference of refs) targets.add(reference);
+          changed = true;
+        }
+      }
+      for (const { row, payload } of decoded) if (forgotten.has(row.id)) {
+        this.db.prepare("UPDATE background_jobs SET payload=?,checkpoint=NULL,result=NULL,error=NULL,status='cancelled',stage='forgotten',lease_token=NULL,lease_until=NULL,lease_generation=lease_generation+1,updated_at=?,completed_at=? WHERE id=?")
+          .run(this.seal(owner, row.id, 'payload', { title: 'Forgotten work', input: null, origin: payload.origin }), this.now(), this.now(), row.id);
+        this.event({ id: row.id, owner_did: owner, status: 'cancelled', stage: 'forgotten' });
+      }
+      for (const row of this.db.prepare('SELECT * FROM background_job_outbox WHERE owner_did=?').all(owner) as Row[]) {
+        const input = this.unseal(owner, row.id, 'followup', row.payload);
+        if (forgotten.has(row.parent_id) || [...sourceReferences(input)].some(reference => targets.has(reference))) this.db.prepare('DELETE FROM background_job_outbox WHERE id=?').run(row.id);
+      }
+      for (const row of this.db.prepare('SELECT * FROM background_schedules WHERE owner_did=?').all(owner) as Row[]) {
+        if ([...sourceReferences(this.unseal(owner, row.id, 'schedule', row.payload))].some(reference => targets.has(reference))) this.db.prepare('DELETE FROM background_schedules WHERE id=?').run(row.id);
+      }
+      for (const reference of targets) this.db.prepare('INSERT OR IGNORE INTO background_forgotten_sources(owner_did,digest) VALUES(?,?)').run(owner, this.referenceDigest(owner, reference));
+      return [...forgotten];
+    });
+  }
+  disableSchedules(owner: string): void {
+    this.db.prepare('UPDATE background_schedules SET enabled=0,updated_at=? WHERE owner_did=?').run(this.now(), owner);
+  }
+  discardActorFollowups(owner: string, actorId: string): void {
+    this.transaction(() => {
+      for (const row of this.db.prepare('SELECT * FROM background_job_outbox WHERE owner_did=?').all(owner) as Row[]) {
+        if (this.unseal(owner, row.id, 'followup', row.payload).origin?.actorId === actorId) this.db.prepare('DELETE FROM background_job_outbox WHERE id=?').run(row.id);
+      }
+    });
+  }
+  wait(lease: JobLease, status: 'waiting_permission' | 'waiting_review' | 'waiting_configuration', reason: { code: string; message: string }, result?: unknown): void {
+    this.transaction(() => {
+      this.assertLease(lease);
+      this.db.prepare('UPDATE background_jobs SET status=?,stage=?,error=?,result=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE id=?')
+        .run(status, status, this.seal(lease.ownerDid, lease.job.id, 'error', reason), result === undefined ? null : this.seal(lease.ownerDid, lease.job.id, 'result', result), this.now(), lease.job.id);
+      this.event({ id: lease.job.id, owner_did: lease.ownerDid, status, stage: status });
+    });
+  }
+  requeueInterrupted(lease: JobLease): void {
+    this.transaction(() => {
+      this.assertLease(lease);
+      const now = this.now();
+      this.db.prepare(
+        "UPDATE background_jobs SET status='queued',stage='interrupted',attempts=MAX(0,attempts-1),lease_token=NULL,lease_until=NULL,available_at=?,updated_at=? WHERE id=?",
+      ).run(now, now, lease.job.id);
+      this.event({ id: lease.job.id, owner_did: lease.ownerDid, status: 'queued', stage: 'interrupted' });
+    });
+  }
+  fail(lease: JobLease, error: { code: string; message: string }, options: { retryable?: boolean; delayMs?: number } = {}): void {
+    this.transaction(() => {
+      this.assertLease(lease);
+      const row = this.row(lease.ownerDid, lease.job.id);
+      const retry = options.retryable !== false && row.attempts < row.max_attempts;
+      const status = retry ? 'queued' : 'failed';
+      const now = this.now();
+      const delay = Math.max(0, Math.min(300_000, options.delayMs ?? 1000 * 2 ** (row.attempts - 1)));
+      this.db.prepare('UPDATE background_jobs SET status=?,stage=?,error=?,lease_token=NULL,lease_until=NULL,available_at=?,updated_at=?,completed_at=? WHERE id=?')
+        .run(status, retry ? 'retrying' : 'failed', this.seal(lease.ownerDid, lease.job.id, 'error', error), now + delay, now, retry ? null : now, lease.job.id);
+      this.event({ id: lease.job.id, owner_did: lease.ownerDid, status, stage: retry ? 'retrying' : 'failed' });
+    });
+  }
+  resume(owner: string, id: string): BackgroundJob {
+    return this.transaction(() => {
+      const row = this.row(owner, id);
+      if (!['waiting_permission', 'waiting_review', 'waiting_configuration', 'failed'].includes(row.status)) throw new BackgroundJobError('This job cannot be resumed.', 'JOB_NOT_WAITING', 409);
+      // Explicit user retry grants a fresh bounded execution budget; history stays intact.
+      this.db.prepare("UPDATE background_jobs SET status='queued',stage='queued',error=NULL,result=NULL,completed_at=NULL,max_attempts=attempts+3,available_at=?,updated_at=? WHERE id=?")
+        .run(this.now(), this.now(), id);
+      this.event({ id, owner_did: owner, status: 'queued', stage: 'queued' });
+      return this.get(owner, id);
+    });
+  }
+  answer(owner: string, id: string, answer: string, approveSharing = false): BackgroundJob {
+    if (typeof answer !== 'string' || !answer.trim() || answer.length > 4000) throw new BackgroundJobError('Provide a short answer.', 'INVALID_JOB_ANSWER');
+    return this.transaction(() => {
+      const row = this.row(owner, id);
+      const error = this.unseal(owner, id, 'error', row.error);
+      if (row.kind !== 'apps.build' || row.status !== 'waiting_review' || error?.code !== 'APP_CLARIFICATION_REQUIRED') throw new BackgroundJobError('This job is not waiting for an app decision.', 'JOB_NOT_WAITING', 409);
+      const payload = this.unseal(owner, id, 'payload', row.payload);
+      const result = this.unseal(owner, id, 'result', row.result);
+      const answers = [...(payload.input.clarifications ?? []), answer.trim()];
+      if (answers.length > 10) throw new BackgroundJobError('Start a revised app request to continue.', 'JOB_ANSWER_LIMIT');
+      payload.input.clarifications = answers;
+      if (approveSharing && Array.isArray(result?.sharingApprovals)) payload.input.approvedSourceBindings = [...new Set([...(payload.input.approvedSourceBindings ?? []), ...result.sharingApprovals])];
+      this.db.prepare("UPDATE background_jobs SET payload=?,status='queued',stage='queued',error=NULL,result=NULL,completed_at=NULL,max_attempts=attempts+3,available_at=?,updated_at=? WHERE id=?")
+        .run(this.seal(owner, id, 'payload', payload), this.now(), this.now(), id);
+      this.event({ id, owner_did: owner, status: 'queued', stage: 'queued' });
+      return this.get(owner, id);
+    });
+  }
+  cancel(owner: string, id: string): BackgroundJob {
+    return this.transaction(() => {
+      const row = this.row(owner, id);
+      if (['succeeded', 'failed', 'cancelled'].includes(row.status)) return this.publicJob(row);
+      this.db.prepare("UPDATE background_jobs SET status='cancelled',stage='cancelled',lease_token=NULL,lease_until=NULL,lease_generation=lease_generation+1,updated_at=?,completed_at=? WHERE id=?")
+        .run(this.now(), this.now(), id);
+      this.event({ id, owner_did: owner, status: 'cancelled', stage: 'cancelled' });
+      return this.get(owner, id);
+    });
+  }
+
+  upsertSchedule(input: { ownerDid: string; id: string; kind: BackgroundJobKind; title: string; input: unknown; intervalMs: number; enabled: boolean }): BackgroundSchedule {
+    boundedText(input.ownerDid, 'owner', 2048); boundedText(input.id, 'schedule ID', 160); boundedText(input.title, 'schedule title', 160);
+    if (!input.ownerDid.startsWith('did:') || !BACKGROUND_JOB_KINDS.includes(input.kind) || !Number.isSafeInteger(input.intervalMs) || input.intervalMs < 60_000 || input.intervalMs > 31 * 86400_000) throw new BackgroundJobError('Invalid refresh schedule.', 'INVALID_SCHEDULE');
+    return this.transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM background_schedules WHERE id=?').get(input.id) as Row | undefined;
+      if (existing && existing.owner_did !== input.ownerDid) throw new BackgroundJobError('Schedule not found.', 'SCHEDULE_NOT_FOUND', 404);
+      const now = this.now();
+      this.db.prepare(`INSERT INTO background_schedules(id,owner_did,kind,payload,interval_ms,enabled,next_run_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,payload=excluded.payload,interval_ms=excluded.interval_ms,enabled=excluded.enabled,next_run_at=excluded.next_run_at,updated_at=excluded.updated_at`)
+        .run(input.id, input.ownerDid, input.kind, this.seal(input.ownerDid, input.id, 'schedule', { title: input.title, input: input.input }), input.intervalMs, input.enabled ? 1 : 0, now + input.intervalMs, existing?.created_at ?? now, now);
+      return this.listSchedules(input.ownerDid).find(schedule => schedule.id === input.id)!;
+    });
+  }
+  listSchedules(owner: string): BackgroundSchedule[] {
+    const rows = this.db.prepare('SELECT * FROM background_schedules WHERE owner_did=? ORDER BY created_at,id').all(owner) as Row[];
+    return rows.map(row => ({ id: row.id, kind: row.kind, title: this.unseal(owner, row.id, 'schedule', row.payload).title, intervalMs: row.interval_ms, enabled: Boolean(row.enabled), nextRunAt: iso(row.next_run_at), createdAt: iso(row.created_at), updatedAt: iso(row.updated_at) }));
+  }
+  deleteSchedule(owner: string, id: string): void {
+    this.db.prepare('DELETE FROM background_schedules WHERE owner_did=? AND id=?').run(owner, id);
+  }
+  enqueueDueSchedules(): number {
+    return this.transaction(() => {
+      const now = this.now();
+      const due = this.db.prepare('SELECT * FROM background_schedules WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at LIMIT 25').all(now) as Row[];
+      let enqueued = 0;
+      for (const row of due) {
+        try {
+          const payload = this.unseal(row.owner_did, row.id, 'schedule', row.payload);
+          this.insert({ ownerDid: row.owner_did, kind: row.kind, title: payload.title, input: payload.input, idempotencyKey: `schedule:${row.id}:${row.next_run_at}` });
+          // Coalesce missed refreshes into one occurrence, preserving the cadence.
+          const next = row.next_run_at + (Math.floor((now - row.next_run_at) / row.interval_ms) + 1) * row.interval_ms;
+          this.db.prepare('UPDATE background_schedules SET next_run_at=?,updated_at=? WHERE id=?').run(next, now, row.id);
+          enqueued++;
+        } catch (error) {
+          if (error instanceof BackgroundJobError && error.code === 'JOB_QUOTA') {
+            this.db.prepare('UPDATE background_schedules SET next_run_at=?,updated_at=? WHERE id=?').run(now + 5_000, now, row.id);
+            continue;
+          }
+          // Isolate poison/corrupt schedule rows so other owners' schedules still fire.
+          this.db.prepare('UPDATE background_schedules SET enabled=0,updated_at=? WHERE id=?').run(now, row.id);
+          console.warn(JSON.stringify({
+            event: 'job_schedule_disabled',
+            id: row.id,
+            code: error instanceof BackgroundJobError ? error.code : 'CORRUPT_SCHEDULE_ROW',
+          }));
+        }
+      }
+      return enqueued;
+    });
+  }
+  close(): void { if (!this.closed) { this.closed = true; this.db.close(); this.key.fill(0); } }
+}

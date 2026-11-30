@@ -1,0 +1,87 @@
+import type { ProtocolBundle } from './record-schema.js';
+import {
+  APP_CACHE_PROTOCOL_URI,
+  AppCacheProtocol,
+  BRIAND_PROTOCOL_URI,
+  BriandProtocol,
+} from './briand-protocol.js';
+
+export const BACKGROUND_CONTEXT_ID = 'owner-background';
+export const WORKSPACE_PROTOCOL_URI = BRIAND_PROTOCOL_URI;
+export const APPS_PROTOCOL_URI = BRIAND_PROTOCOL_URI;
+export { APP_CACHE_PROTOCOL_URI, AppCacheProtocol, BRIAND_PROTOCOL_URI, BriandProtocol };
+export const WorkspaceProtocol = BriandProtocol;
+export const PersonalAppsProtocol = BriandProtocol;
+
+export interface CapturePolicy {
+  schemaVersion: 1;
+  module: string;
+  mode: 'requested' | 'automatic' | 'review' | 'disabled';
+  /** Fingerprint pins consent to the exact authored module and payload schemas. */
+  moduleFingerprint: string;
+  updatedAt: string;
+}
+export interface CaptureEvidence {
+  source: 'site' | 'mcp' | 'attachment';
+  sourceId: string;
+  conversationId?: string;
+  messageId?: string;
+  actorId?: string;
+  excerpt: string;
+}
+export interface CaptureCandidate {
+  id: string;
+  operation?: 'save' | 'update' | 'delete';
+  replaceData?: boolean;
+  module: string;
+  path: string;
+  data: Record<string, unknown>;
+  recordId?: string;
+  parentContextId?: string;
+  parentCandidateId?: string;
+  needsPlacement?: boolean;
+  expectedUpdatedAt?: string;
+  evidence: CaptureEvidence;
+  confidence: number;
+  /** Missing required facts or uncertain interpretation always require review. */
+  ambiguous?: boolean;
+  /** Defaults fill new records but never overwrite facts in an existing row. */
+  defaultedFields?: string[];
+}
+export interface CaptureReview {
+  schemaVersion: 1;
+  reviewId: string;
+  jobId: string;
+  candidate: CaptureCandidate;
+  reason: string;
+  status: 'pending' | 'approved' | 'dismissed' | 'committed';
+  createdAt: string;
+  updatedAt: string;
+  committedRecordId?: string;
+  recordChoices?: Array<{ recordId: string; label: string }>;
+}
+export interface CaptureReceipt {
+  schemaVersion: 1;
+  operationId: string;
+  operation?: 'create' | 'update' | 'delete';
+  module: string;
+  path: string;
+  recordId: string;
+  parentContextId?: string;
+  before?: unknown;
+  after: unknown;
+  afterDataCid?: string;
+  evidence: CaptureEvidence;
+  createdAt: string;
+  undoneAt?: string;
+}
+
+/** Internal modules are requested explicitly, not suggested as personal data categories. */
+export const WORKSPACE_BUNDLES: readonly ProtocolBundle[] = [
+  { id: BRIAND_PROTOCOL_URI, label: 'Briand workspace', description: 'Your conversations, memories, traces, files, apps, and background reviews.', definition: BriandProtocol.definition, schemas: {}, source: 'catalog' },
+  { id: APP_CACHE_PROTOCOL_URI, label: 'App data cache', description: 'Cached public-source snapshots for personal apps.', definition: AppCacheProtocol.definition, schemas: {}, source: 'catalog' },
+];
+
+export function internalWorkspaceBundle(module: string): ProtocolBundle | undefined {
+  return WORKSPACE_BUNDLES.find(bundle => bundle.definition.module === module);
+}

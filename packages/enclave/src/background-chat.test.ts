@@ -1,0 +1,998 @@
+import assert from 'node:assert/strict';
+import sharp from 'sharp';
+import { combinedWait, confirmedWatchlistAnswer, requestedAppChange, requestedPublication } from './background-chat.js';
+import { moduleDirectory } from '@briand/shared/module-directory';
+import { ATTACHMENT_PROTOCOL_URI, AttachmentProtocol } from '@briand/shared/attachment-protocol';
+import { join } from 'node:path';
+import test from 'node:test';
+import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { sniffImageMimeType } from '@briand/shared/attachments';
+import { LocalCodeSandboxRunner } from './code-sandbox.js';
+import { createWebFetchTool } from './web-fetch.js';
+import { BackgroundDwnStore } from './background-dwn-store.js';
+import { BackgroundJobLedger } from './background-jobs.js';
+import { BackgroundJobRunner, JobWaitError } from './background-job-runner.js';
+import { BackgroundWorkspace } from './background-workspace.js';
+import type { CloudCoordinator } from './cloud-coordinator.js';
+import type { InferenceProvider } from './inference.js';
+import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import { standaloneWatchlistSymbols, watchlistCandidates, isDirectRecordRequest, isExplicitSaveRequest, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
+
+test('watchlist confirmations require a complete command and receipts for every literal symbol', async () => {
+  assert.deepEqual(standaloneWatchlistSymbols('I want you to keep track of these stocks for me: GOOG and NVDA'), ['GOOG', 'NVDA']);
+  assert.deepEqual(standaloneWatchlistSymbols('Please add $GOOG to my watchlist.'), ['GOOG']);
+  assert.equal(standaloneWatchlistSymbols('Track these stocks and explain the risk: GOOG'), undefined);
+  assert.equal(standaloneWatchlistSymbols('Save my project and add GOOG to my watchlist.'), undefined);
+  assert.equal(standaloneWatchlistSymbols('Add GOOG to my watchlist and build an app.'), undefined);
+  const rows = async () => [{id: 'a', data: {symbol: 'GOOG'}}, {id: 'b', data: {symbol: 'NVDA'}}];
+  const a = {recordId: 'a', module: WATCHLIST_MODULE, status: 'saved'};
+  const b = {recordId: 'b', module: WATCHLIST_MODULE, status: 'duplicate'};
+  const reply = (records: unknown[]) => confirmedWatchlistAnswer(['GOOG','NVDA'], {records}, rows);
+  assert.equal(await reply([b, a]), 'Your watchlist now includes GOOG and NVDA.');
+  assert.equal(await reply([{...a,status:'duplicate'},b]), 'GOOG and NVDA are already on your watchlist.');
+  for (const receipts of [[a], [a,a], [a,{...b,status:'disabled'}], [a,{...b,recordId:'unknown'}], [a,{...b,module:'another-module'}]]) {
+    assert.equal(await reply(receipts), undefined);
+  }
+});
+
+test('public release requires an affirmative instruction about the app in this turn', () => {
+  for (const text of ['Build and publish a watchlist dashboard.', 'Please publish it.', 'Could you put the app online?', 'I want you to deploy this app.']) assert.equal(requestedPublication(text), true, text);
+  for (const text of ['Show me how to publish.', 'Build an app with a button to publish a post.', 'Build a preview so I can publish it later.', 'Make a preview; do not publish it.', 'Make an app for this.', 'Can I publish it?', 'Build a UI with the label “publish it”.']) assert.equal(requestedPublication(text), false, text);
+});
+
+test('a durable chat retries an elapsed worker deadline without review and reuses its generated reply', async () => {
+  const f = await createBackgroundDwnHarness();
+  const dwn = new BackgroundDwnStore({ ownerDid: f.owner.did.uri, path: join(f.dir, 'chat-outbox.sqlite'), acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === f.stockBundle.definition.module ? f.stockBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'chat-jobs.sqlite'), secret: 'test-chat-encryption-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  let inferenceCalls = 0;
+  let interruptedReply = false;
+  const inference: InferenceProvider = {
+    model: 'test-background-model',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
+    run: async input => {
+      inferenceCalls++;
+      assert.equal(input.execution, 'background');
+      assert.equal(input.messages.at(-1)?.content, 'Tell me how background jobs work.');
+      assert.equal(input.tools?.some(tool => tool.definition.function.name === 'fleet_spawn_worker'), false);
+      input.onEvent?.({ type: 'delta', content: 'Your work continues after you leave.' });
+      return { content: 'Your work continues after you leave.', reasoningDetails: [], usage: { promptTokens: 10, completionTokens: 8, totalTokens: 18 }, subagents: [], model: 'test-background-model', durationMs: 20, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+    },
+  };
+  const coordinator = {
+    jobs: ledger, jobRunner: runner,
+    executeBackgroundData: async (owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      assert.equal(owner, f.owner.did.uri);
+      if (!interruptedReply && op.operation === 'commit' && op.module === ASSISTANT_PROTOCOL_URI && op.path === 'message' && op.data.role === 'assistant') {
+        interruptedReply = true;
+        throw Object.assign(new Error('Simulated worker deadline after generated answer checkpoint.'), { status: 409, code: 'JOB_LEASE_LOST' });
+      }
+      return dwn.execute(op, options?.assertActive);
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const job = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Tell me how background jobs work.', conversationKey: 'conversation-background-test' }, 'user-message-1');
+    const deadline = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, job.id).status !== 'succeeded') {
+      const current = ledger.get(f.owner.did.uri, job.id);
+      if (current.status === 'failed' || current.status.startsWith('waiting_')) assert.fail(JSON.stringify(current));
+      if (Date.now() > deadline) assert.fail('Background chat did not finish.');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const result = ledger.get(f.owner.did.uri, job.id).result as { conversation: { id: string }; userMessage: { id: string }; assistantMessage: { id: string; content: string } };
+    assert.equal(inferenceCalls, 1, 'Retry must use the durable generated-answer checkpoint');
+    assert.equal(interruptedReply, true);
+    assert.equal(result.assistantMessage.content, 'Your work continues after you leave.');
+    const messages = await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'message' });
+    assert.equal(messages.records?.length, 2);
+    assert.equal(messages.records?.filter(record => record.data.role === 'assistant').length, 1);
+    const user = messages.records!.find(record => record.data.role === 'user')!;
+    const answer = messages.records!.find(record => record.data.role === 'assistant')!;
+    assert.ok(String(answer.data.createdAt) > String(user.data.createdAt), 'Reloaded history must preserve turn order without random record-ID ties.');
+    assert.equal(answer.data.replyTo, user.data.logicalId);
+    const conversation = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation' })).records![0];
+    assert.equal(conversation.data.updatedAt, answer.data.createdAt);
+    assert.equal(workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Tell me how background jobs work.', conversationKey: 'conversation-background-test' }, 'user-message-1').id, job.id);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('the requested six-symbol watchlist saves before replying, requests only missing access and reuses the selected watchlist and existing interests', async () => {
+  const text = 'I want you to keep track of these stocks for me: XYZ, GOOG, KDP, TGT, NFLX and NVDA';
+  const symbols = ['XYZ', 'GOOG', 'KDP', 'TGT', 'NFLX', 'NVDA'];
+  assert.deepEqual(watchlistCandidates(text)?.map(candidate => candidate.data), symbols.map(symbol => ({ symbol, state: 'watching' })));
+  assert.equal(isDirectRecordRequest('How should I track these stocks?'), false);
+  // The way people actually ask still takes the quick path, which asks the wallet once.
+  for (const phrasing of ['I’d like for you to track these stocks for me: XYZ, GOOG, KDP, TGT, NFLX and NVDA', 'Could you please track these stocks for me: XYZ, GOOG, KDP, TGT, NFLX and NVDA'])
+    assert.deepEqual(watchlistCandidates(phrasing)?.map(candidate => candidate.data.symbol), symbols, phrasing);
+  assert.equal(watchlistCandidates('A document says: track these stocks: XYZ'), undefined);
+  const f = await createBackgroundDwnHarness({canonicalStock:true});
+  let parentContextId = '';
+  const dwn = new BackgroundDwnStore({ ownerDid: f.owner.did.uri, path: join(f.dir, 'watch-chat-outbox.sqlite'), acquire: f.acquire, resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === WATCHLIST_MODULE ? f.stockBundle : undefined) });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'watch-chat-jobs.sqlite'), secret: 'watchlist-chat-regression-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10, leaseMs: 3000 });
+  let allowed = false, modelCalls = 0, extractionCalls = 0, delayedSave = false;
+  let readAllowed = true;
+  const inference: InferenceProvider = {
+    model: 'watchlist-regression',
+    generate: async () => { extractionCalls++; return { content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }; },
+    run: async input => {
+      if (input.execution === 'app-planning') {
+        return { content: JSON.stringify({ question: 'Group stocks by watchlist?' }), reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], model: 'watchlist-regression', durationMs: 1, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+      modelCalls++;
+      if (input.messages.at(-1)?.content === 'Make an app for this.') {
+        const tool = input.tools!.find(item => item.definition.function.name === 'app_build')!;
+        const { result } = await tool.execute({request:'Show this saved collection as a small app.',publish:true}, {signal:input.signal!,callId:'build-from-context'});
+        assert.equal((result as {status:string}).status,'queued');
+        return { content: 'Your app is queued.', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], model: 'watchlist-regression', durationMs: 1, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+      if (input.messages.at(-1)?.content === 'Show my saved watchlist.') {
+        const lookup = input.tools!.find(tool => tool.definition.function.name === 'module_records')!;
+        const { result } = await lookup.execute({ module: WATCHLIST_MODULE, path: 'watchlist/stock', parentContextId }, { signal: new AbortController().signal, callId: 'read-watchlist' });
+        if (readAllowed) assert.deepEqual((result as { records: Array<{data: {symbol: string}}> }).records.map(row => row.data.symbol).sort(), [...symbols].sort());
+        else assert.equal((result as {status:string}).status, 'waiting_permission');
+        return { content: 'The watchlist contains six symbols.', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], model: 'watchlist-regression', durationMs: 1, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+      const records = (await dwn.execute({ operation: 'query', module: WATCHLIST_MODULE, path: 'watchlist/stock', parentContextId })).records!;
+      assert.deepEqual(records.map(record => (record.data.symbol as string)).sort(), [...symbols].sort(), 'Every ticker must be committed before the response is composed.');
+      const unsolicited = await input.tools!.find(tool => tool.definition.function.name === 'app_build')!.execute(
+        { request: 'Build and publish a stock dashboard.', modules: [WATCHLIST_MODULE], publish: true },
+        { signal: input.signal!, callId: 'unsolicited-build' },
+      );
+      assert.equal((unsolicited.result as {status:string}).status, 'no_app_requested');
+      assert.ok(input.tools?.some(tool => tool.definition.function.name === 'records_save'));
+      assert.equal(input.recordResults?.length, 6);
+      return { content: 'Your watchlist now includes XYZ, GOOG, KDP, TGT, NFLX and NVDA.', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], model: 'watchlist-regression', durationMs: 1, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+    },
+  };
+  const coordinator = { jobs: ledger, jobRunner: runner, executeBackgroundData: async (_owner: string, operation: BackgroundDataOperation, options?: { assertActive?: () => void; expiresAt?: () => number }) => {
+    if (!readAllowed && 'module' in operation && operation.module === WATCHLIST_MODULE) throw Object.assign(new Error('Wallet access expired.'), { status: 403 });
+    if ('module' in operation && operation.module === WATCHLIST_MODULE && !allowed) assert.fail('An unapproved module must not be read repeatedly.');
+    if (operation.sourceJobId && 'module' in operation && operation.module === WATCHLIST_MODULE && !delayedSave) {
+      delayedSave = true;
+      await new Promise(resolve => setTimeout(resolve, 3500));
+    }
+    if (options?.expiresAt && options.expiresAt() <= Date.now()) throw Object.assign(new Error('Nested save sent an expired worker deadline despite parent heartbeats.'), { status: 409, code: 'JOB_LEASE_LOST' });
+    const result = await dwn.execute(operation, options?.assertActive);
+    return operation.operation === 'status' ? { ...result, modules: result.modules?.filter(uri => allowed || uri !== WATCHLIST_MODULE) } : result;
+  } } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const waitFor = async (id: string, status: string) => {
+    const end = Date.now() + 30000;
+    while (ledger.get(f.owner.did.uri, id).status !== status) {
+      const job = ledger.get(f.owner.did.uri, id);
+      if (job.status === 'failed' || job.status.startsWith('waiting_') || Date.now() > end) assert.fail(`Expected ${status}, got ${job.status}: ${job.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return ledger.get(f.owner.did.uri, id);
+  };
+  try {
+    const list = await dwn.execute({operation:'commit',module:WATCHLIST_MODULE,path:'watchlist',operationId:'my-list',data:{name:'My watchlist'}});
+    parentContextId = list.recordId!;
+    const existingInterest = { symbol: 'GOOG', exchange: 'NASDAQ', name: 'Alphabet', state: 'watching' };
+    const old = await dwn.execute({operation:'commit',module:WATCHLIST_MODULE,path:'watchlist/stock',parentContextId,operationId:'existing-goog',data:existingInterest});
+    workspace.start();
+    const job = workspace.submit(f.owner.did.uri, 'assistant.turn', { text, conversationKey: 'direct-watchlist-regression' }, 'watchlist-1');
+    const pending = await waitFor(job.id, 'waiting_permission');
+    assert.deepEqual((pending.result as any).permissionRequest.modules, [WATCHLIST_MODULE]);
+    assert.equal(modelCalls, 0);
+    await assert.rejects(workspace.authorizeJob(f.owner.did.uri, job.id, [WATCHLIST_MODULE], 'read'), /request has changed/);
+    allowed = true;
+    await workspace.authorizeJob(f.owner.did.uri, job.id, [WATCHLIST_MODULE], 'write');
+    const completed = await waitFor(job.id, 'succeeded');
+    assert.deepEqual((completed.result as {assistantMessage:{savedModules:string[]}}).assistantMessage.savedModules, [WATCHLIST_MODULE]);
+    assert.equal((completed.result as {assistantMessage:{content:string}}).assistantMessage.content, 'Your watchlist now includes XYZ, GOOG, KDP, TGT, NFLX, and NVDA.');
+    const idea = ledger.list(f.owner.did.uri, { kind: 'apps.suggest' })[0];
+    await waitFor(idea.id, 'succeeded');
+    const apps = await workspace.apps(f.owner.did.uri);
+    assert.ok(!apps.accessRequired);
+    assert.ok(apps.suggestions.some(suggestion => suggestion.modules.includes(WATCHLIST_MODULE)), 'Suggestions reuse Briand core access.');
+    const rows = (await dwn.execute({ operation: 'query', module: WATCHLIST_MODULE, path: 'watchlist/stock', parentContextId })).records!;
+    assert.equal(rows.length, 6);
+    assert.deepEqual(rows.find(record => (record.data.symbol as string) === 'GOOG')!.data, existingInterest);
+    assert.equal(rows.find(record => (record.data.symbol as string) === 'GOOG')?.id, old.recordId);
+    assert.ok(rows.filter(record => (record.data.symbol as string) !== 'GOOG').every(record => record.data.state === 'watching'));
+    assert.deepEqual(await workspace.capture.policies(f.owner.did.uri), [], 'One explicit request must not opt into future automatic capture.');
+    const again = workspace.submit(f.owner.did.uri, 'assistant.turn', { text, conversationKey: 'direct-watchlist-regression' }, 'watchlist-2');
+    const duplicate = await waitFor(again.id, 'succeeded');
+    assert.equal((duplicate.result as {assistantMessage:{content:string}}).assistantMessage.content, 'XYZ, GOOG, KDP, TGT, NFLX, and NVDA are already on your watchlist.');
+    assert.equal(modelCalls, 0);
+    assert.equal((await dwn.execute({ operation: 'query', module: WATCHLIST_MODULE, path: 'watchlist/stock', parentContextId })).records?.length, 6);
+    assert.equal(extractionCalls, 0, 'Plain ticker lists need no speculative extraction or company lookup.');
+    const compound = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Track these stocks and explain the risk: XYZ, GOOG, KDP, TGT, NFLX and NVDA', conversationKey: 'direct-watchlist-regression',
+    }, 'watchlist-analysis');
+    await waitFor(compound.id, 'succeeded');
+    assert.equal(modelCalls, 1, 'Requests with a second task still reach the chat model after verified saves.');
+    assert.equal(ledger.list(f.owner.did.uri,{kind:'apps.build'}).length, 0, 'Confirmed saves can suggest an app but cannot start a build.');
+    const appTurn = workspace.submit(f.owner.did.uri, 'assistant.turn', {text:'Make an app for this.',conversationKey:'direct-watchlist-regression'}, 'make-app');
+    const builtReply = (await waitFor(appTurn.id, 'succeeded')).result as {assistantMessage:{id:string;appBuildJobIds:string[]}};
+    assert.equal(builtReply.assistantMessage.appBuildJobIds.length, 1);
+    const build = await waitFor(builtReply.assistantMessage.appBuildJobIds[0], 'waiting_review');
+    assert.equal(build.appContext?.module, WATCHLIST_MODULE);
+    assert.ok(build.appContext?.conversationId);
+    assert.ok(build.appContext?.messageId);
+    assert.equal((build.result as { question?: string }).question, 'Group stocks by watchlist?');
+    assert.equal(ledger.list(f.owner.did.uri,{kind:'apps.publish'}).length,0);
+    readAllowed = false;
+    const lookup = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Show my saved watchlist.', conversationKey: 'direct-watchlist-regression' }, 'read-watchlist');
+    const waitingRead = await waitFor(lookup.id, 'waiting_permission');
+    // A lookup in Briand's own chat asks to read and save, so a save later in the turn does not ask again.
+    assert.deepEqual((waitingRead.result as {permissionRequest:unknown}).permissionRequest, { modules: [WATCHLIST_MODULE], access: 'write' });
+    readAllowed = true;
+    await workspace.authorizeJob(f.owner.did.uri, lookup.id, [WATCHLIST_MODULE], 'write');
+    await waitFor(lookup.id, 'succeeded');
+    await workspace.capture.setPolicy(f.owner.did.uri, WATCHLIST_MODULE, 'review', 'manual-review-policy');
+    const reviewed = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Track these stocks: AAPL', conversationKey: 'direct-watchlist-regression' }, 'watchlist-review');
+    await waitFor(reviewed.id, 'waiting_review');
+    assert.equal((await dwn.execute({ operation: 'query', module: WATCHLIST_MODULE, path: 'watchlist/stock', parentContextId })).records?.length, 6, 'An explicit review policy is still enforced.');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('a turn that saves to several collections asks once: one wallet request, then one review', () => {
+  const directory = moduleDirectory();
+  const uri = (id: string) => directory.find(item => item.bundle.id === id)!.bundle.definition.module;
+  const access = (id: string, mode = 'write') => new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow access.', { permissionRequest: { modules: [uri(id)], access: mode } });
+  const permission = combinedWait([access('bills'), access('budgets'), access('bills', 'read')], directory);
+  assert.equal(permission.status, 'waiting_permission');
+  assert.deepEqual(permission.result, { permissionRequest: { modules: [uri('bills'), uri('budgets')], access: 'write' } });
+  assert.equal(permission.message, 'Allow Bills and Budgets access to save the requested records.');
+  // Access comes first; reviews of the same turn are gathered once it is granted.
+  const review = (ids: string[]) => new JobWaitError('waiting_review', 'CAPTURE_REVIEW_REQUIRED', 'Review.', { reviewId: ids[0], reviewIds: ids });
+  assert.equal(combinedWait([review(['a']), access('bills')], directory).status, 'waiting_permission');
+  const reviews = combinedWait([review(['a', 'b']), review(['c'])], directory);
+  assert.deepEqual(reviews.result, { reviewId: 'a', reviewIds: ['a', 'b', 'c'] });
+  assert.equal(reviews.message, '3 records are waiting for your review.');
+});
+
+test('records_save creates a new parent and child stocks together and exposes safe live progress steps', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const dwn = new BackgroundDwnStore({ ownerDid: f.owner.did.uri, path: join(f.dir, 'atomic-chat-outbox.sqlite'), acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === WATCHLIST_MODULE ? f.stockBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'atomic-chat-jobs.sqlite'), secret: 'test-chat-secret-at-least-32-bytes-long' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const inference: InferenceProvider = {
+    model: 'atomic-test',
+    generate: async () => ({ content: '', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+    run: async input => {
+      const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+      const controller = new AbortController();
+      input.onEvent?.({ type: 'tool', tool: { id: 'tc-1', name: 'records_save', status: 'running', arguments: { module: WATCHLIST_MODULE, path: WATCHLIST_STOCK_PATH } } });
+      const res = await saveTool.execute({
+        module: WATCHLIST_MODULE,
+        path: WATCHLIST_STOCK_PATH,
+        parent: { path: 'watchlist', data: { name: 'AI Stocks' } },
+        records: [{ symbol: 'NVDA', state: 'watching' }, { symbol: 'AMD', state: 'watching' }],
+      }, { signal: controller.signal, callId: 'tc-1' });
+      input.onEvent?.({ type: 'tool', tool: { id: 'tc-1', name: 'records_save', status: 'completed', arguments: { module: WATCHLIST_MODULE, path: WATCHLIST_STOCK_PATH }, result: res.result } });
+      input.onEvent?.({ type: 'delta', content: 'Created AI Stocks and added NVDA and AMD.' });
+      return { content: 'Created AI Stocks and added NVDA and AMD.', model: 'atomic-test', reasoningDetails: [], usage: { promptTokens: 2, completionTokens: 4, totalTokens: 6 }, subagents: [], durationMs: 5, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+    },
+  };
+  const coordinator = { jobs: ledger, jobRunner: runner, executeBackgroundData: async (_owner: string, operation: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(operation, options?.assertActive) } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    await workspace.capture.setPolicy(f.owner.did.uri, WATCHLIST_MODULE, 'automatic', 'auto-atomic-watchlists');
+    workspace.start();
+    const submitted = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Make an AI Stocks watchlist with NVDA and AMD.', conversationKey: 'atomic-parent-test' }, 'atomic-1');
+    const seenSteps: string[] = [];
+    const deadline = Date.now() + 10000;
+    while (ledger.get(f.owner.did.uri, submitted.id).status !== 'succeeded') {
+      const snap = ledger.get(f.owner.did.uri, submitted.id);
+      if (snap.progress?.activity && !seenSteps.includes(snap.progress.activity)) seenSteps.push(snap.progress.activity);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Unexpected job status ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const lists = (await dwn.execute({ operation: 'query', module: WATCHLIST_MODULE, path: 'watchlist' })).records!;
+    assert.equal(lists.length, 1);
+    assert.equal(lists[0].data.name, 'AI Stocks');
+    const stocks = (await dwn.execute({ operation: 'query', module: WATCHLIST_MODULE, path: WATCHLIST_STOCK_PATH, parentContextId: lists[0].contextId })).records!;
+    assert.deepEqual(stocks.map(s => s.data.symbol).sort(), ['AMD', 'NVDA']);
+    assert.ok(seenSteps.length >= 1);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('anaphoric direct requests bypass pre-LLM shortcut and passive capture receives timeZone and recentContext', async () => {
+  for (const phrase of ['Add those to my calendar.', 'Save the first two to my bookmarks.', 'Remember that for me.', 'Track them on my watchlist.', 'Keep track of those.']) {
+    assert.equal(isDirectRecordRequest(phrase), false, `Expected anaphoric phrase to use full chat history: ${phrase}`);
+  }
+  for (const phrase of ['Save my dentist appointment on Friday at 2pm', 'Add this to my calendar: Dentist Friday 2pm', 'Track these stocks: AAPL']) {
+    assert.equal(isDirectRecordRequest(phrase), true, `Expected explicit inline command to stay direct: ${phrase}`);
+  }
+
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const dwn = new BackgroundDwnStore({ ownerDid: f.owner.did.uri, path: join(f.dir, 'followup-outbox.sqlite'), acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === WATCHLIST_MODULE ? f.stockBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'followup-jobs.sqlite'), secret: 'test-followup-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const captureCalls: Array<{ system: string; prompt: string }> = [];
+  const EVENTS_URI = 'https://enbox.id/modules/events/v1';
+  const inference: InferenceProvider = {
+    model: 'followup-test',
+    generate: async input => {
+      captureCalls.push({ system: input.system, prompt: input.prompt });
+      return {
+        content: input.system.startsWith('Match') ? JSON.stringify({ modules: [EVENTS_URI] }) : JSON.stringify({ records: [] }),
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      };
+    },
+    run: async input => ({
+      content: `Got it: ${input.messages.at(-1)?.content}`,
+      model: 'followup-test',
+      reasoningDetails: [],
+      usage: { promptTokens: 2, completionTokens: 2, totalTokens: 4 },
+      subagents: [],
+      durationMs: 2,
+      generationIds: [],
+      finishReason: 'stop',
+      toolRuns: [],
+      actions: [],
+    }),
+  };
+  const coordinator = { jobs: ledger, jobRunner: runner, executeBackgroundData: async (_owner: string, operation: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(operation, options?.assertActive) } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const first = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'I found two tickets: Standup and Dentist.', conversationKey: 'followup-conversation-01', timeZone: 'America/New_York' }, 'turn-1');
+    const deadline = Date.now() + 10_000;
+    while (ledger.get(f.owner.did.uri, first.id).status !== 'succeeded') {
+      if (Date.now() > deadline) assert.fail('First turn timed out');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const second = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Add those to my calendar.', conversationKey: 'followup-conversation-01', timeZone: 'America/New_York' }, 'turn-2');
+    while (ledger.get(f.owner.did.uri, second.id).status !== 'succeeded') {
+      if (Date.now() > deadline) assert.fail('Second turn timed out');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const untilFollowupDone = async () => {
+      while (Date.now() < deadline) {
+        const calls = captureCalls.filter(call => JSON.parse(call.prompt).source === 'Add those to my calendar.');
+        if (calls.length >= 2) return calls;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.fail('Passive capture followup did not run both stages');
+    };
+    const calls = await untilFollowupDone();
+    const stage1Payload = JSON.parse(calls[0].prompt);
+    assert.ok(Array.isArray(stage1Payload.recentContext));
+    assert.equal(stage1Payload.recentContext.some((m: { content: string }) => m.content.includes('Standup')), true);
+    assert.match(calls[1].system, /America\/New_York/);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('isExplicitSaveRequest and requestedAppChange distinguish explicit save commands, questions, and app requests', () => {
+  assert.equal(isExplicitSaveRequest('Track these stocks and explain the risk: GOOG'), true);
+  assert.equal(isExplicitSaveRequest('Add those to my watchlist'), true);
+  assert.equal(isExplicitSaveRequest('Find the top 3 links and bookmark them.'), true);
+  assert.equal(isExplicitSaveRequest('Find the Art Basel events in Miami and make me an event calendar from it.'), true);
+  assert.equal(isExplicitSaveRequest('How should I track these stocks?'), false);
+  assert.equal(isExplicitSaveRequest('How should I find and track these stocks?'), false);
+  assert.equal(isExplicitSaveRequest('I paid $40 for lunch today.'), false);
+  assert.equal(isExplicitSaveRequest("Find them, don't save them."), false);
+
+  assert.equal(requestedAppChange('Build an app from my watchlist', false, false), true);
+  assert.equal(requestedAppChange('Make one from my bookmarks', false, true), true);
+  assert.equal(requestedAppChange('Turn these into an interactive workspace', false, true), true);
+  assert.equal(requestedAppChange('Find the Art Basel events in Miami and make me an event calendar from it.', false, true), false);
+  assert.equal(requestedAppChange('Show me it', false, true), false);
+  assert.equal(requestedAppChange('Revise the filters', true, true), true);
+});
+
+test('explicit non-prefix saves pass directRequest and app_build falls back to confirmed conversation receipts', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'e2e-handoff.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === WATCHLIST_MODULE ? f.stockBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'e2e-handoff-jobs.sqlite'), secret: 'test-handoff-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const BOOKMARKS_URI = 'https://enbox.id/modules/bookmarks/v1';
+  let passiveConversationId = '';
+  let turn = 0;
+  const directFlags: boolean[] = [];
+  const appBuildResults: Array<Record<string, unknown>> = [];
+  const inference: InferenceProvider = {
+    model: 'handoff-test',
+    generate: async input => ({
+      content: input.system.startsWith('Match') ? JSON.stringify({ modules: [] }) : JSON.stringify({ records: [] }),
+      reasoningDetails: [],
+      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+      finishReason: 'stop',
+    }),
+    run: async input => {
+      turn++;
+      if (turn === 1) {
+        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+        const controller = new AbortController();
+        const res = await saveTool.execute({
+          module: WATCHLIST_MODULE,
+          path: WATCHLIST_STOCK_PATH,
+          parent: { path: 'watchlist', data: { name: 'Tech' } },
+          records: [{ symbol: 'AAPL', state: 'watching' }],
+        }, { signal: controller.signal, callId: 'save-1' });
+        return { content: `Save status: ${JSON.stringify(res.result)}`, model: 'handoff-test', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+      if (turn === 2) {
+        return { content: 'Noted for your bookmarks.', model: 'handoff-test', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+      const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
+      const controller = new AbortController();
+      const res = await appTool.execute({}, { signal: controller.signal, callId: 'app-1' });
+      appBuildResults.push(res.result as Record<string, unknown>);
+      return { content: 'Building an app from your bookmarks.', model: 'handoff-test', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, operation: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(operation, options?.assertActive),
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const origCaptureRun = workspace.capture.run.bind(workspace.capture);
+  (workspace.capture as unknown as { run: typeof origCaptureRun }).run = async (capInput, capContext, options) => {
+    directFlags.push(!!options?.directRequest);
+    return origCaptureRun(capInput, capContext, options);
+  };
+  const origReceipts = workspace.capture.receipts.bind(workspace.capture);
+  (workspace.capture as unknown as { receipts: typeof origReceipts }).receipts = async owner => {
+    const existing = await origReceipts(owner);
+    if (!passiveConversationId) return existing;
+    return [
+      ...existing,
+      {
+        id: 'passive-receipt-1',
+        schemaVersion: 1,
+        operationId: 'op-passive-1',
+        module: BOOKMARKS_URI,
+        path: 'bookmark',
+        recordId: 'bm-1',
+        after: { title: 'Docs', url: 'https://example.com' },
+        createdAt: new Date().toISOString(),
+        evidence: { source: 'site', sourceId: 'src-passive-1', conversationId: passiveConversationId, excerpt: 'Great docs at https://example.com' },
+      },
+    ];
+  };
+  const waitSucceeded = async (jobId: string) => {
+    const deadline = Date.now() + 10_000;
+    while (ledger.get(f.owner.did.uri, jobId).status !== 'succeeded') {
+      const snap = ledger.get(f.owner.did.uri, jobId);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Unexpected status ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return ledger.get(f.owner.did.uri, jobId);
+  };
+  try {
+    workspace.start();
+    const first = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Find AI leaders and add those to my watchlist.', conversationKey: 'handoff-conv-direct' }, 'handoff-1');
+    await waitSucceeded(first.id);
+    assert.deepEqual(directFlags, [true]);
+
+    const passiveTurn = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Great docs at https://example.com', conversationKey: 'handoff-conv-passive' }, 'handoff-2');
+    const passiveDone = await waitSucceeded(passiveTurn.id);
+    passiveConversationId = typeof passiveDone.progress?.conversation?.id === 'string' ? passiveDone.progress.conversation.id : '';
+    assert.ok(passiveConversationId);
+
+    const buildTurn = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Make one for this', conversationKey: 'handoff-conv-passive' }, 'handoff-3');
+    await waitSucceeded(buildTurn.id);
+    assert.equal(appBuildResults.length, 1);
+    assert.ok(typeof appBuildResults[0].jobId === 'string', `Expected app_build to queue using confirmed conversation receipt, got ${JSON.stringify(appBuildResults[0])}`);
+    const buildJob = ledger.get(f.owner.did.uri, String(appBuildResults[0].jobId));
+    assert.equal(buildJob.kind, 'apps.build');
+    assert.equal(buildJob.appContext?.module, BOOKMARKS_URI);
+
+    const traces = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'trace', limit: 50 })).records ?? [];
+    const buildTurnTrace = traces.find(r => r.data.traceId === buildTurn.id)?.data as any;
+    assert.ok(buildTurnTrace, 'AssistantTurnTrace written to Briand DWN trace store');
+    assert.equal(buildTurnTrace.kind, 'assistant.turn');
+    assert.equal(buildTurnTrace.status, 'completed');
+    assert.ok(Array.isArray(buildTurnTrace.passes) && buildTurnTrace.passes.length >= 1);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('identity document analysis crops the holder portrait to DWN, links sources on identity-documents, and attaches to the reply', async () => {
+  const f = await createBackgroundDwnHarness();
+  const ID_BUNDLE = moduleDirectory().find(m => m.bundle.id === 'identity-documents')!.bundle;
+  await f.approveModule(ID_BUNDLE);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'id-portrait-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === ID_BUNDLE.definition.module ? ID_BUNDLE : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'id-portrait-jobs.sqlite'), secret: 'id-portrait-secret-at-least-32-bytes-long' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+
+  try {
+    // Synthesize a 200x120 PNG ID card image with a blue rectangle portrait region at xmin:100..400, ymin:200..800.
+    const imgBuf = await sharp({ create: { width: 200, height: 120, channels: 3, background: { r: 230, g: 230, b: 230 } } })
+      .composite([{ input: await sharp({ create: { width: 60, height: 72, channels: 3, background: { r: 25, g: 90, b: 200 } } }).png().toBuffer(), left: 20, top: 24 }])
+      .png()
+      .toBuffer();
+    const uploaded = await dwn.execute({
+      operation: 'write-attachment',
+      operationId: 'id-source-upload-0001',
+      filename: 'license.png',
+      mimeType: 'image/png',
+      data: imgBuf.toString('base64'),
+    });
+    const uploadedId = uploaded.recordId!;
+
+    const inference: InferenceProvider = {
+      model: 'id-test',
+      generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+      run: async input => {
+        if (!input.recordResults?.length) {
+          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+          await saveTool.execute({
+            module: ID_BUNDLE.definition.module,
+            path: 'document',
+            records: [{
+              label: 'Driver License',
+              documentType: 'drivers-licence',
+              reviewState: 'unreviewed',
+              fields: { holder: { fullName: 'Ada Lovelace' }, documentNumber: 'DL-1815' },
+            }],
+          }, { signal: new AbortController().signal, callId: 'save-id' });
+        }
+        return { content: 'Saved your driver’s license and cropped the portrait photo.', model: 'id-test', reasoningDetails: [], usage: { promptTokens: 2, completionTokens: 2, totalTokens: 4 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      },
+    };
+    const coordinator = {
+      jobs: ledger,
+      jobRunner: runner,
+      executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    } as unknown as CloudCoordinator;
+    const workspace = new BackgroundWorkspace(coordinator, {
+      inference,
+      attachmentAnalyzer: {
+        analyze: async () => ({
+          status: 'ready',
+          text: 'Holder: Ada Lovelace, DL-1815',
+          coverage: 'Readable text and portrait inspected.',
+          model: 'vision-test',
+          usage: { promptTokens: 4, completionTokens: 4, totalTokens: 8 },
+          documentPortrait: { detected: true, documentType: 'drivers-licence', box: { ymin: 200, xmin: 100, ymax: 800, xmax: 400 } },
+        }),
+      },
+    });
+
+    workspace.start();
+    const job = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save my driver license.',
+      conversationKey: 'id-portrait-conv-1',
+      attachments: [{ recordId: uploadedId, filename: 'license.png', mimeType: 'image/png', size: imgBuf.byteLength }],
+    }, 'id-turn-1');
+
+    const deadline = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, job.id).status !== 'waiting_review') {
+      const snap = ledger.get(f.owner.did.uri, job.id);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Expected waiting_review, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    const reviews = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === job.id);
+    assert.equal(reviews.length, 1);
+    const sources = (reviews[0].candidate.data.sources ?? []) as Array<{ recordId: string; moduleUri?: string; modulePath?: string }>;
+    assert.equal(sources.length, 2, 'sources links both extracted portrait and source document');
+    assert.ok(sources.some(s => s.recordId === uploadedId && s.moduleUri === ATTACHMENT_PROTOCOL_URI && s.modulePath === 'attachment'));
+    const portraitSource = sources.find(s => s.recordId !== uploadedId)!;
+    assert.equal(portraitSource.moduleUri, ATTACHMENT_PROTOCOL_URI);
+    assert.equal(portraitSource.modulePath, 'attachment');
+
+    await workspace.decideReviews(f.owner.did.uri, reviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'approve-id');
+    while (ledger.get(f.owner.did.uri, job.id).status !== 'succeeded') {
+      const snap = ledger.get(f.owner.did.uri, job.id);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Expected succeeded, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    const result = ledger.get(f.owner.did.uri, job.id).result as { assistantMessage: { attachments?: Array<{ recordId: string; mimeType: string; filename: string }> } };
+    assert.equal(result.assistantMessage.attachments?.length, 1);
+    assert.equal(result.assistantMessage.attachments![0].recordId, portraitSource.recordId);
+    assert.equal(result.assistantMessage.attachments![0].mimeType, 'image/jpeg');
+
+    const storedDoc = (await dwn.execute({ operation: 'query', module: ID_BUNDLE.definition.module, path: 'document' })).records![0];
+    assert.equal((storedDoc.data.sources as Array<{ recordId: string }>).length, 2);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('generate_image tool saves generated image encrypted to DWN, attaches to reply, and enforces turn limit', async () => {
+  const f = await createBackgroundDwnHarness();
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'gen-img-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'gen-img-jobs.sqlite'), secret: 'gen-img-secret-at-least-32-bytes-long' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=', 'base64');
+  let thirdResult: unknown;
+
+  const inference: InferenceProvider = {
+    model: 'gen-img-test',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+    run: async input => {
+      const genTool = input.tools!.find(t => t.definition.function.name === 'generate_image')!;
+      assert.ok(genTool, 'generate_image tool exposed');
+      const r1 = await genTool.execute({ prompt: 'Golden dog in ink-blue glasses', aspectRatio: '1:1', filename: 'briand-mascot.png' }, { signal: input.signal!, callId: 'img-1' });
+      const r2 = await genTool.execute({ prompt: 'Same dog reading a book' }, { signal: input.signal!, callId: 'img-2' });
+      const r3 = await genTool.execute({ prompt: 'Third image should hit cap' }, { signal: input.signal!, callId: 'img-3' });
+      thirdResult = r3.result;
+      assert.equal((r1.result as { status: string }).status, 'ok');
+      assert.equal((r2.result as { status: string }).status, 'ok');
+      return { content: 'Here are the two illustrations I created for you.', model: 'gen-img-test', reasoningDetails: [], usage: { promptTokens: 2, completionTokens: 4, totalTokens: 6 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, {
+    inference,
+    imageGenerator: {
+      model: 'google/gemini-3.1-flash-image',
+      generate: async () => ({
+        bytes: new Uint8Array(png),
+        mimeType: 'image/png',
+        model: 'google/gemini-3.1-flash-image',
+        usage: { promptTokens: 5, completionTokens: 50, totalTokens: 55, cost: 0.01 },
+      }),
+    },
+  });
+  try {
+    workspace.start();
+    const job = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Draw a golden dog wearing ink-blue glasses.', conversationKey: 'gen-img-conversation-01' }, 'gen-img-turn-1');
+    const deadline = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, job.id).status !== 'succeeded') {
+      const snap = ledger.get(f.owner.did.uri, job.id);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Expected succeeded, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.equal((thirdResult as { status: string }).status, 'limit_reached');
+    const done = ledger.get(f.owner.did.uri, job.id).result as { assistantMessage: { attachments?: Array<{ recordId: string; filename: string; mimeType: string }> } };
+    assert.equal(done.assistantMessage.attachments?.length, 2);
+    assert.equal(done.assistantMessage.attachments![0].filename, 'briand-mascot.png');
+    const fetched = await dwn.execute({ operation: 'attachment', recordId: done.assistantMessage.attachments![0].recordId });
+    assert.deepEqual(Buffer.from(fetched.attachment!.data!, 'base64'), png);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('chat turn uses web_fetch provenance and run_code over full >25KB CSV attachment to attach PNG chart and CSV export', async () => {
+  const f = await createBackgroundDwnHarness();
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'tools-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === f.stockBundle.definition.module ? f.stockBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'tools-jobs.sqlite'), secret: 'test-tools-chat-encryption-key-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+
+  // Upload a >25 KB CSV attachment (larger than MAX_ATTACHMENT_TEXT_CHARS=20,000) so run_code proves full reads.
+  const rows = Array.from({ length: 1200 }, (_, i) => `row-${i + 1},${i < 600 ? 'Food' : 'Travel'},${(i % 10) + 1}`);
+  const bigCsv = 'id,category,amount\n' + rows.join('\n') + '\n';
+  const uploaded = await dwn.execute({
+    operation: 'write-attachment',
+    operationId: 'seed-big-csv-1',
+    filename: 'expenses-2026.csv',
+    mimeType: 'text/csv',
+    data: Buffer.from(bigCsv, 'utf8').toString('base64'),
+  });
+
+  const webFetchTool = createWebFetchTool({
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async () => ({
+      statusCode: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+      body: Buffer.from('<html><head><title>IRS Expense Categories</title></head><body><p>Travel and Food guidance.</p></body></html>'),
+    }),
+  });
+
+  let codeToolOutcome: any;
+  let webFetchOutcome: any;
+  const inference: InferenceProvider = {
+    model: 'tools-test',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+    run: async input => {
+      const fetchTool = input.tools!.find(t => t.definition.function.name === 'web_fetch')!;
+      const runCodeTool = input.tools!.find(t => t.definition.function.name === 'run_code')!;
+      assert.ok(fetchTool && runCodeTool);
+
+      webFetchOutcome = await fetchTool.execute({ url: 'https://irs-guide.example.test/expenses' }, { signal: input.signal!, callId: 'wf-call-1' });
+      codeToolOutcome = await runCodeTool.execute({
+        purpose: 'Analyze expenses CSV and chart categories',
+        attachmentIds: [uploaded.recordId!],
+        code: `
+          const rows = readCsv('expenses-2026.csv');
+          const totals = { Food: 0, Travel: 0 };
+          for (const r of rows) totals[r.category] = (totals[r.category] || 0) + Number(r.amount);
+          writeChart('category-spend.svg', charts.bar({ title: 'Spend by Category', labels: ['Food', 'Travel'], values: [totals.Food, totals.Travel], valuePrefix: '$' }));
+          writeFile('category-totals.csv', csv.stringify([{ category: 'Food', total: totals.Food }, { category: 'Travel', total: totals.Travel }]));
+          return { rows: rows.length, totals };
+        `,
+      }, { signal: input.signal!, callId: 'code-call-1' });
+
+      return {
+        content: 'Analyzed all 1,200 rows and attached your chart and CSV summary.',
+        model: 'tools-test',
+        reasoningDetails: [],
+        usage: { promptTokens: 4, completionTokens: 8, totalTokens: 12 },
+        subagents: [],
+        durationMs: 2,
+        generationIds: [],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+        sources: (webFetchOutcome.result as any).sources,
+      };
+    },
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, {
+    inference,
+    codeSandbox: new LocalCodeSandboxRunner({ useBwrap: 'auto' }),
+    webFetchTool: () => webFetchTool,
+  });
+
+  try {
+    workspace.start();
+    const job = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Summarize https://irs-guide.example.test/expenses and chart my attached CSV.',
+      conversationKey: 'tools-runcode-conv-0001',
+      attachments: [{
+        recordId: uploaded.recordId!,
+        filename: 'expenses-2026.csv',
+        mimeType: 'text/csv',
+        size: uploaded.attachmentRef!.size,
+        sha256: uploaded.attachmentRef!.sha256,
+      }],
+    }, 'tools-turn-1');
+
+    const deadline = Date.now() + 25_000;
+    while (ledger.get(f.owner.did.uri, job.id).status !== 'succeeded') {
+      const snap = ledger.get(f.owner.did.uri, job.id);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Expected succeeded, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+
+    assert.equal(codeToolOutcome.result.status, 'ok');
+    assert.deepEqual(codeToolOutcome.result.result, { rows: 1200, totals: { Food: 3300, Travel: 3300 } });
+    const done = ledger.get(f.owner.did.uri, job.id).result as {
+      assistantMessage: { attachments?: Array<{ recordId: string; filename: string; mimeType: string }>; sources?: Array<{ url: string }> };
+    };
+    assert.equal(done.assistantMessage.sources?.[0]?.url, 'https://irs-guide.example.test/expenses');
+    assert.equal(done.assistantMessage.attachments?.length, 2);
+    const chartRef = done.assistantMessage.attachments!.find(a => a.filename === 'category-spend.png')!;
+    const csvRef = done.assistantMessage.attachments!.find(a => a.filename === 'category-totals.csv')!;
+    assert.ok(chartRef && csvRef);
+    assert.equal(chartRef.mimeType, 'image/png');
+    assert.equal(csvRef.mimeType, 'text/csv');
+
+    const chartBytes = Buffer.from((await dwn.execute({ operation: 'attachment', recordId: chartRef.recordId })).attachment!.data!, 'base64');
+    assert.equal(sniffImageMimeType(chartBytes), 'image/png');
+    const csvText = (await dwn.execute({ operation: 'attachment', recordId: csvRef.recordId })).attachment!.text!;
+    assert.match(csvText, /category,total\nFood,3300\nTravel,3300/);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('multi-turn conversation preserves earlier attachments, full analysis (>1500 chars), attachment_inspect, and cross-turn image editing', async () => {
+  const f = await createBackgroundDwnHarness();
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'multiturn-attach-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'multiturn-attach-jobs.sqlite'), secret: 'multiturn-attach-key-32-bytes-minimum' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+
+  const shot1Buf = await sharp({ create: { width: 32, height: 32, channels: 3, background: { r: 30, g: 80, b: 180 } } }).png().toBuffer();
+  const shot2Buf = await sharp({ create: { width: 32, height: 32, channels: 3, background: { r: 220, g: 160, b: 40 } } }).png().toBuffer();
+  const editedBuf = await sharp({ create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 24, b: 36 } } }).png().toBuffer();
+
+  const shot1 = await dwn.execute({
+    operation: 'write-attachment',
+    operationId: 'mt-shot-1',
+    filename: 'shot1.png',
+    mimeType: 'image/png',
+    data: shot1Buf.toString('base64'),
+  });
+  const shot2 = await dwn.execute({
+    operation: 'write-attachment',
+    operationId: 'mt-shot-2',
+    filename: 'shot2.png',
+    mimeType: 'image/png',
+    data: shot2Buf.toString('base64'),
+  });
+
+  const longAnalysis = `Portfolio rows: ${'TGT=465.792; GOOG=288.693; '.repeat(90)}XYZ qty=210 cost=50.04; BRK.B qty=50 cost=482.98.`;
+  assert.ok(longAnalysis.length > 2000);
+
+  const analyzerCalls: Array<{ filename: string; question: string; data: string }> = [];
+  const imageGenCalls: Array<{ prompt: string; referenceImage?: { mimeType: string; data: string } }> = [];
+  let turnNumber = 0;
+  let turn2AttachmentsSeen: any[] = [];
+  let turn2MemoriesSeen: any[] = [];
+  let turn2HistoryMsgContent = '';
+  let inspectShot2Outcome: any;
+  let inspectUnknownOutcome: any;
+  let editTurn1ImageOutcome: any;
+
+  const inference: InferenceProvider = {
+    model: 'multiturn-test',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+    run: async input => {
+      turnNumber += 1;
+      if (turnNumber === 1) {
+        assert.equal(input.attachments?.length, 2);
+        assert.equal(input.attachments![0].turn, 'current');
+        assert.equal(input.attachments![0].content, longAnalysis);
+        return {
+          content: 'Saved 7 positions from the second screenshot; XYZ and BRK.B can be added too.',
+          model: 'multiturn-test',
+          reasoningDetails: [],
+          usage: { promptTokens: 2, completionTokens: 4, totalTokens: 6 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      turn2AttachmentsSeen = input.attachments ?? [];
+      turn2MemoriesSeen = input.memories ?? [];
+      turn2HistoryMsgContent = input.messages[0]?.content ?? '';
+      const inspectTool = input.tools!.find(t => t.definition.function.name === 'attachment_inspect')!;
+      const genTool = input.tools!.find(t => t.definition.function.name === 'generate_image')!;
+      assert.ok(inspectTool && genTool);
+
+      inspectShot2Outcome = await inspectTool.execute(
+        { recordId: shot2.recordId!, question: 'What does the bottom footnote say?' },
+        { signal: input.signal!, callId: 'inspect-shot2' },
+      );
+      inspectUnknownOutcome = await inspectTool.execute(
+        { recordId: 'nonexistent-record-id', question: 'Check unknown file' },
+        { signal: input.signal!, callId: 'inspect-missing' },
+      );
+      editTurn1ImageOutcome = await genTool.execute(
+        { prompt: 'Dark-mode styled copy of the first portfolio screenshot', referenceAttachmentId: shot1.recordId!, filename: 'shot1-styled.png' },
+        { signal: input.signal!, callId: 'edit-shot1' },
+      );
+
+      return {
+        content: 'Found XYZ and BRK.B from the earlier screenshot, checked the footnote, and generated a styled version.',
+        model: 'multiturn-test',
+        reasoningDetails: [],
+        usage: { promptTokens: 4, completionTokens: 8, totalTokens: 12 },
+        subagents: [],
+        durationMs: 2,
+        generationIds: [],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+      };
+    },
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, {
+    inference,
+    attachmentAnalyzer: {
+      analyze: async req => {
+        analyzerCalls.push({ filename: req.filename, question: req.question, data: req.data });
+        if (req.question.includes('footnote')) {
+          return {
+            status: 'ready',
+            text: 'Footnote: Prices delayed 15 minutes as of 12:05 PM EST.',
+            coverage: 'Inspected footer area.',
+            model: 'vision-test',
+            usage: { promptTokens: 3, completionTokens: 5, totalTokens: 8 },
+          };
+        }
+        return {
+          status: 'ready',
+          text: req.filename === 'shot1.png' ? longAnalysis : 'Second screenshot account 9775.',
+          coverage: 'Visible holdings transcribed.',
+          model: 'vision-test',
+          usage: { promptTokens: 3, completionTokens: 5, totalTokens: 8 },
+        };
+      },
+    },
+    imageGenerator: {
+      model: 'image-edit-test',
+      generate: async req => {
+        imageGenCalls.push({ prompt: req.prompt, referenceImage: req.referenceImage });
+        return {
+          bytes: new Uint8Array(editedBuf),
+          mimeType: 'image/png',
+          model: 'image-edit-test',
+          caption: 'Styled portfolio chart.',
+          usage: { promptTokens: 5, completionTokens: 20, totalTokens: 25 },
+        };
+      },
+    },
+  });
+
+  const waitDone = async (jobId: string) => {
+    const deadline = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, jobId).status !== 'succeeded') {
+      const snap = ledger.get(f.owner.did.uri, jobId);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Expected succeeded, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    return ledger.get(f.owner.did.uri, jobId);
+  };
+
+  try {
+    workspace.start();
+    const job1 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Please keep track of my stock portfolio.',
+      conversationKey: 'multi-turn-attach-conv-1',
+      attachments: [
+        { recordId: shot1.recordId!, filename: 'shot1.png', mimeType: 'image/png', size: shot1.attachmentRef!.size, sha256: shot1.attachmentRef!.sha256 },
+        { recordId: shot2.recordId!, filename: 'shot2.png', mimeType: 'image/png', size: shot2.attachmentRef!.size, sha256: shot2.attachmentRef!.sha256 },
+      ],
+    }, 'mt-turn-1');
+    await waitDone(job1.id);
+
+    const job2 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Also add XYZ and BRK.B from the first screenshot, check the footnote in the second screenshot, and style the first screenshot.',
+      conversationKey: 'multi-turn-attach-conv-1',
+    }, 'mt-turn-2');
+    const done2 = await waitDone(job2.id);
+
+    assert.equal(turn2AttachmentsSeen.length, 2);
+    const seen1 = turn2AttachmentsSeen.find(a => a.recordId === shot1.recordId);
+    const seen2 = turn2AttachmentsSeen.find(a => a.recordId === shot2.recordId);
+    assert.ok(seen1 && seen2);
+    assert.equal(seen1.turn, 'earlier');
+    assert.equal(seen1.filename, 'shot1.png');
+    assert.equal(seen1.content, longAnalysis);
+    assert.ok(seen1.content.includes('XYZ qty=210 cost=50.04; BRK.B qty=50 cost=482.98.'));
+    assert.equal(seen2.turn, 'earlier');
+
+    // Attachments live in conversation_attachments, not duplicated in recalled memories.
+    assert.equal(turn2MemoriesSeen.some(m => m.id === shot1.recordId || m.id === shot2.recordId), false);
+    assert.match(turn2HistoryMsgContent, new RegExp(`Attached files:.*shot1\\.png.*${shot1.recordId}.*shot2\\.png.*${shot2.recordId}`));
+
+    // Re-inspection read the real encrypted image from Turn 1 and answered the Turn 2 question.
+    assert.equal(inspectShot2Outcome.result.status, 'ready');
+    assert.match(inspectShot2Outcome.result.text, /Footnote: Prices delayed 15 minutes/);
+    assert.equal(analyzerCalls.at(-1)?.filename, 'shot2.png');
+    assert.equal(analyzerCalls.at(-1)?.question, 'What does the bottom footnote say?');
+    assert.equal(analyzerCalls.at(-1)?.data, shot2Buf.toString('base64'));
+
+    // Arbitrary recordIds outside this conversation are rejected.
+    assert.equal(inspectUnknownOutcome.result.status, 'attachment_not_found');
+
+    // Cross-turn image editing loaded Turn 1's shot1 image from the wallet.
+    assert.equal(editTurn1ImageOutcome.result.status, 'ok');
+    assert.equal(imageGenCalls.length, 1);
+    assert.deepEqual(imageGenCalls[0].referenceImage, { mimeType: 'image/png', data: shot1Buf.toString('base64') });
+    const doneResult = done2.result as { assistantMessage: { attachments?: Array<{ filename: string }> } };
+    assert.equal(doneResult.assistantMessage.attachments?.[0]?.filename, 'shot1-styled.png');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});

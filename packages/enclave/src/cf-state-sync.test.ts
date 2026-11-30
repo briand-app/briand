@@ -1,0 +1,169 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  backupEncryptedStateDir,
+  restoreEncryptedStateDir,
+  StateSyncScheduler,
+} from './cf-state-sync.js';
+
+describe('cf-state-sync encrypted R2 snapshots', () => {
+  it('handles 404 cold boots cleanly and restores consistent live-WAL SQLite + secret files', async () => {
+    const srcDir = await mkdtemp(join(tmpdir(), 'briand-sync-src-'));
+    const dstDir = await mkdtemp(join(tmpdir(), 'briand-sync-dst-'));
+    let snapshot: Uint8Array | undefined;
+    const url = 'http://state.briand.internal/snapshot';
+    const secretKey = 'test-master-secret-at-least-32-bytes-long!';
+    const context = 'briand-test-state-v1';
+
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET') {
+        if (!snapshot) return new Response(null, { status: 404 });
+        return new Response(new Uint8Array(snapshot), { status: 200 });
+      }
+      if (method === 'PUT') {
+        snapshot = new Uint8Array(init?.body as Uint8Array);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(null, { status: 405 });
+    };
+
+    try {
+      // Cold boot -> 404 -> no error
+      const cold = await restoreEncryptedStateDir({ dir: dstDir, url, secretKey, context, fetchImpl: mockFetch });
+      assert.deepEqual(cold, { restored: false, bytes: 0 });
+
+      // Live WAL SQLite DB + uncheckpointed writes + non-SQLite key file
+      const dbPath = join(srcDir, 'usage.sqlite');
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA journal_mode = WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);');
+      db.prepare('INSERT INTO items(id, val) VALUES (?, ?)').run(1, 'hello-wal');
+
+      mkdirSync(join(srcDir, 'lots'), { recursive: true });
+      writeFileSync(join(srcDir, 'lots', 'scratch.txt'), 'ephemeral');
+      writeFileSync(join(srcDir, 'enclave-keys.sealed.json'), JSON.stringify({ v: 1, key: 'sealed' }));
+
+      const up = await backupEncryptedStateDir({ dir: srcDir, url, secretKey, context, fetchImpl: mockFetch });
+      assert.equal(up.backedUp, true);
+      assert.ok(up.bytes > 0);
+      assert.ok(snapshot);
+      // Plaintext markers must never appear in encrypted snapshot
+      assert.equal(Buffer.from(snapshot).includes('hello-wal'), false);
+      assert.equal(Buffer.from(snapshot).includes('SQLite format'), false);
+
+      db.close();
+
+      // Wrong secret fails closed
+      await assert.rejects(
+        restoreEncryptedStateDir({ dir: dstDir, url, secretKey: 'wrong-secret', context, fetchImpl: mockFetch }),
+      );
+
+      // Corrupt ciphertext fails closed
+      const corrupted = new Uint8Array(snapshot);
+      corrupted[corrupted.length - 1] ^= 0xff;
+      await assert.rejects(
+        restoreEncryptedStateDir({
+          dir: dstDir,
+          url,
+          secretKey,
+          context,
+          fetchImpl: async () => new Response(corrupted, { status: 200 }),
+        }),
+      );
+
+      // Valid restore recovers exact SQLite WAL data + key file, skips ephemeral lots/
+      const restored = await restoreEncryptedStateDir({ dir: dstDir, url, secretKey, context, fetchImpl: mockFetch });
+      assert.equal(restored.restored, true);
+      const restoredDb = new DatabaseSync(join(dstDir, 'usage.sqlite'));
+      const row = restoredDb.prepare('SELECT val FROM items WHERE id = 1').get() as { val: string } | undefined;
+      restoredDb.close();
+      assert.equal(row?.val, 'hello-wal');
+      assert.equal(JSON.parse(readFileSync(join(dstDir, 'enclave-keys.sealed.json'), 'utf8')).key, 'sealed');
+      assert.equal(existsSync(join(dstDir, 'lots', 'scratch.txt')), false);
+    } finally {
+      await rm(srcDir, { recursive: true, force: true });
+      await rm(dstDir, { recursive: true, force: true });
+    }
+  });
+
+  it('coalesces debounced dirty triggers and flushes synchronously on flushNow', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-sync-sched-'));
+    let puts = 0;
+    const scheduler = new StateSyncScheduler({
+      dir,
+      url: 'http://state.briand.internal/snapshot',
+      secretKey: 'scheduler-secret-key-32-bytes-minimum!!',
+      context: 'sched-test',
+      debounceMs: 60,
+      pollIntervalMs: 5000,
+      fetchImpl: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT') puts += 1;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    try {
+      writeFileSync(join(dir, 'state.json'), '{"v":1}');
+      scheduler.start();
+      scheduler.markDirty();
+      scheduler.markDirty();
+      scheduler.markDirty();
+      await new Promise(resolve => setTimeout(resolve, 140));
+      assert.equal(puts, 1);
+
+      writeFileSync(join(dir, 'state.json'), '{"v":2}');
+      scheduler.markDirty();
+      await scheduler.flushNow();
+      assert.equal(puts, 2);
+    } finally {
+      scheduler.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still flushes final snapshot in flushNow after stop() is called during shutdown while halting background timers', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-sync-shutdown-'));
+    let puts = 0;
+    let lastEtag: string | undefined;
+    const scheduler = new StateSyncScheduler({
+      dir,
+      url: 'http://state.briand.internal/snapshot',
+      secretKey: 'shutdown-flush-secret-key-32-bytes-min!!',
+      context: 'shutdown-test',
+      debounceMs: 50,
+      pollIntervalMs: 5000,
+      fetchImpl: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
+          puts += 1;
+          lastEtag = `"etag-${puts}"`;
+          return new Response('ok', { status: 200, headers: { ETag: lastEtag } });
+        }
+        return new Response('ok', { status: 200 });
+      },
+    });
+    try {
+      const db = new DatabaseSync(join(dir, 'entitlements.sqlite'));
+      db.exec('PRAGMA journal_mode = WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);');
+      db.prepare('INSERT INTO items(id, val) VALUES (?, ?)').run(1, 'final-shutdown-state');
+      db.close();
+      scheduler.start();
+      // Exact shutdown sequence in gateway-main.ts and worker-machine-main.ts: stop() timers before flushNow().
+      scheduler.markDirty();
+      scheduler.stop();
+      await scheduler.flushNow();
+      assert.equal(puts, 1);
+
+      // Stopped scheduler must not enqueue new debounced writes after stop().
+      scheduler.markDirty();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(puts, 1);
+    } finally {
+      scheduler.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
