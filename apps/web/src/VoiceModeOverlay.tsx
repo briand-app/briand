@@ -21,8 +21,14 @@ import {
   SpeechChunker,
   SpeechPlayer,
   splitSpeechChunks,
+  ThinkingSoundCue,
+  type SpeechChunkKind,
   type SpeechPlayerState,
 } from './voice-speech';
+import {
+  AckPhrasePicker,
+  TurnAcknowledgementCoordinator,
+} from './voice-acknowledgement';
 import { startVoiceMonitor, type VoiceMonitorController } from './voice-vad';
 import './voice-mode.css';
 
@@ -38,6 +44,7 @@ export type VoiceModePhase =
 
 export interface VoiceTurnCallbacks {
   onDelta: (delta: string) => void;
+  onAnswerReady?: (finalText: string) => void;
   onStatus: (label: string) => void;
   onDone: (finalText: string) => void;
   onWaiting: (kind: 'permission' | 'review' | 'configuration', detail?: string) => void;
@@ -49,7 +56,11 @@ export interface VoiceModeOverlayProps {
   voices: readonly SpeechVoiceOption[];
   selectedVoice: string;
   onSelectVoice: (voiceId: string) => void;
-  onTranscribe: (audio: CapturedVoiceAudio, signal: AbortSignal) => Promise<string>;
+  onTranscribe: (
+    audio: CapturedVoiceAudio,
+    signal: AbortSignal,
+    options?: { replace?: boolean },
+  ) => Promise<string>;
   onSynthesize: (text: string, voice: string, signal: AbortSignal) => Promise<{ audio: ArrayBuffer; contentType: string }>;
   onRunTurn: (transcript: string, callbacks: VoiceTurnCallbacks) => Promise<void>;
   onStopTurn: () => Promise<void>;
@@ -110,12 +121,17 @@ export function VoiceModeOverlay({
   const openRef = useRef(open);
   const turnTokenRef = useRef(0);
   const ttsFailedTokenRef = useRef(-1);
+  const playbackFinishedTokenRef = useRef(-1);
   const turnActiveRef = useRef(false);
   const stopPromiseRef = useRef<Promise<void> | null>(null);
   const monitorBootSeqRef = useRef(0);
   const transcribeAbortRef = useRef<AbortController | null>(null);
   const monitorRef = useRef<VoiceMonitorController | null>(null);
   const playerRef = useRef<SpeechPlayer | null>(null);
+  const thinkingCueRef = useRef<ThinkingSoundCue | null>(null);
+  const ackCoordRef = useRef<TurnAcknowledgementCoordinator | null>(null);
+  const ackPickerRef = useRef<AckPhrasePicker | null>(null);
+  const ackAudioCacheRef = useRef(new Map<string, { audio: ArrayBuffer; contentType: string }>());
   const chunkerRef = useRef(new SpeechChunker());
 
   const onTranscribeRef = useRef(onTranscribe);
@@ -139,6 +155,15 @@ export function VoiceModeOverlay({
     setPhase(next);
     if (label !== undefined) setStatusLabel(label);
     setDetailLabel(detail);
+    if (next === 'transcribing') {
+      thinkingCueRef.current?.start(550);
+    } else if (next === 'thinking') {
+      // Delay the ambient chime slightly so a natural spoken acknowledgement can lead cleanly;
+      // if no ack plays or after the ack finishes, the soft chime gently bridges remaining thinking time.
+      thinkingCueRef.current?.start(1_150);
+    } else {
+      thinkingCueRef.current?.stop();
+    }
   }, []);
 
   const resumeListening = useCallback(() => {
@@ -161,7 +186,9 @@ export function VoiceModeOverlay({
     turnTokenRef.current++;
     transcribeAbortRef.current?.abort();
     transcribeAbortRef.current = null;
+    ackCoordRef.current?.stop();
     chunkerRef.current.reset();
+    thinkingCueRef.current?.stop();
     playerRef.current?.stop();
     if (turnActiveRef.current) {
       turnActiveRef.current = false;
@@ -182,20 +209,23 @@ export function VoiceModeOverlay({
     setNotice(null);
     setWaitingNotice(null);
     monitorRef.current?.setMode('paused');
-    updatePhase('transcribing', 'Transcribing…');
 
-    const controller = new AbortController();
-    transcribeAbortRef.current = controller;
-    let transcript = '';
-    try {
-      transcript = (await onTranscribeRef.current(audio, controller.signal)).trim();
-    } catch (error) {
-      if (controller.signal.aborted || token !== turnTokenRef.current) return;
-      setNotice({ text: errorText(error), tone: 'error' });
-      resumeListening();
-      return;
-    } finally {
-      if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
+    let transcript = typeof audio.transcript === 'string' ? audio.transcript.trim() : '';
+    if (!transcript) {
+      updatePhase('transcribing', 'Transcribing…');
+
+      const controller = new AbortController();
+      transcribeAbortRef.current = controller;
+      try {
+        transcript = (await onTranscribeRef.current(audio, controller.signal, { replace: true })).trim();
+      } catch (error) {
+        if (controller.signal.aborted || token !== turnTokenRef.current) return;
+        setNotice({ text: errorText(error), tone: 'error' });
+        resumeListening();
+        return;
+      } finally {
+        if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
+      }
     }
 
     if (!openRef.current || token !== turnTokenRef.current) return;
@@ -219,18 +249,47 @@ export function VoiceModeOverlay({
 
     let streamedText = '';
     let spokenAnyChunk = false;
+    let answerSpoken = false;
     let settled = false;
+
+    const ackCoord = ackCoordRef.current;
+    ackCoord?.start(transcript);
 
     const enqueueChunks = (pieces: string[]) => {
       if (!pieces.length || token !== turnTokenRef.current || ttsFailedTokenRef.current === token) return;
       const player = playerRef.current;
       if (!player) return;
+      // Drop any unplayed queued acknowledgements once real answer chunks begin arriving;
+      // an already-playing short ack finishes gracefully while answer chunk #1 prefetches in parallel.
+      ackCoord?.stop();
+      player.dropPendingAcks();
       for (const piece of pieces) {
         spokenAnyChunk = true;
-        player.enqueue(piece);
+        player.enqueue(piece, 'answer');
       }
       if (phaseRef.current === 'thinking') {
         setDetailLabel('Preparing voice…');
+      }
+    };
+
+    const startFinalSpeech = (finalText: string) => {
+      if (answerSpoken || token !== turnTokenRef.current) return;
+      answerSpoken = true;
+      ackCoord?.stop();
+      playerRef.current?.dropPendingAcks();
+      setAssistantCaption(finalText);
+      if (finalText.startsWith(streamedText)) {
+        const tail = finalText.slice(streamedText.length);
+        if (tail) enqueueChunks(chunkerRef.current.push(tail));
+        enqueueChunks(chunkerRef.current.flush());
+      } else if (!spokenAnyChunk && finalText.trim()) {
+        chunkerRef.current.reset();
+        enqueueChunks(splitSpeechChunks(finalText, 420));
+      } else {
+        enqueueChunks(chunkerRef.current.flush());
+      }
+      if (spokenAnyChunk && ttsFailedTokenRef.current !== token && playerRef.current) {
+        playerRef.current.finishQueue();
       }
     };
 
@@ -240,6 +299,7 @@ export function VoiceModeOverlay({
           if (token !== turnTokenRef.current) return;
           if (phaseRef.current === 'thinking' && !spokenAnyChunk) {
             setDetailLabel(label && label !== 'Thinking' && label !== 'Thinking…' ? label : '');
+            ackCoord?.onStatus(label);
           }
         },
         onDelta: delta => {
@@ -248,24 +308,20 @@ export function VoiceModeOverlay({
           setAssistantCaption(streamedText);
           enqueueChunks(chunkerRef.current.push(delta));
         },
+        onAnswerReady: finalText => {
+          if (token !== turnTokenRef.current) return;
+          startFinalSpeech(finalText);
+        },
         onDone: finalText => {
           if (token !== turnTokenRef.current) return;
           settled = true;
           turnActiveRef.current = false;
-          setAssistantCaption(finalText);
-          if (finalText.startsWith(streamedText)) {
-            const tail = finalText.slice(streamedText.length);
-            if (tail) enqueueChunks(chunkerRef.current.push(tail));
-            enqueueChunks(chunkerRef.current.flush());
-          } else if (!spokenAnyChunk && finalText.trim()) {
-            chunkerRef.current.reset();
-            enqueueChunks(splitSpeechChunks(finalText, 420));
-          } else {
-            enqueueChunks(chunkerRef.current.flush());
-          }
-          if (spokenAnyChunk && ttsFailedTokenRef.current !== token && playerRef.current) {
-            playerRef.current.finishQueue();
-          } else {
+          startFinalSpeech(finalText);
+          if (
+            !spokenAnyChunk ||
+            ttsFailedTokenRef.current === token ||
+            playbackFinishedTokenRef.current === token
+          ) {
             resumeListening();
           }
         },
@@ -273,6 +329,8 @@ export function VoiceModeOverlay({
           if (token !== turnTokenRef.current) return;
           settled = true;
           turnActiveRef.current = false;
+          ackCoord?.stop();
+          playerRef.current?.dropPendingAcks();
           setWaitingNotice({ kind, detail });
           const cue =
             kind === 'permission'
@@ -292,6 +350,7 @@ export function VoiceModeOverlay({
           if (token !== turnTokenRef.current) return;
           settled = true;
           turnActiveRef.current = false;
+          ackCoord?.stop();
           playerRef.current?.stop();
           setNotice({ text: message, tone: 'error' });
           resumeListening();
@@ -299,6 +358,7 @@ export function VoiceModeOverlay({
       });
       if (token === turnTokenRef.current && !settled) {
         turnActiveRef.current = false;
+        ackCoord?.stop();
         if (!spokenAnyChunk || ttsFailedTokenRef.current === token) {
           resumeListening();
         } else {
@@ -308,6 +368,7 @@ export function VoiceModeOverlay({
     } catch (error) {
       if (token !== turnTokenRef.current) return;
       turnActiveRef.current = false;
+      ackCoord?.stop();
       playerRef.current?.stop();
       setNotice({ text: errorText(error), tone: 'error' });
       resumeListening();
@@ -330,11 +391,26 @@ export function VoiceModeOverlay({
       onSpeechStart: () => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current || phaseRef.current !== 'listening') return;
         setNotice(prev => (prev?.tone === 'hint' ? null : prev));
+        setUserCaption('');
         updatePhase('hearing', 'Hearing you…');
       },
       onSpeechDiscard: () => {
-        if (!openRef.current || bootSeq !== monitorBootSeqRef.current || phaseRef.current !== 'hearing') return;
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current || (phaseRef.current !== 'hearing' && phaseRef.current !== 'transcribing')) return;
+        setUserCaption('');
         updatePhase('listening', 'Listening…');
+      },
+      transcribeStream: (audio, signal, opts) => onTranscribeRef.current(audio, signal, opts),
+      onPartialTranscript: text => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        if (phaseRef.current === 'listening' || phaseRef.current === 'hearing') {
+          setUserCaption(text);
+        }
+      },
+      onFinalizing: () => {
+        if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
+        if (phaseRef.current === 'listening' || phaseRef.current === 'hearing') {
+          updatePhase('transcribing', 'Finishing transcript…');
+        }
       },
       onUtterance: audio => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
@@ -402,10 +478,39 @@ export function VoiceModeOverlay({
     setUserCaption('');
     setAssistantCaption('');
 
+    const ackCache = ackAudioCacheRef.current;
     const player = new SpeechPlayer({
-      synthesize: (text, signal) => onSynthesizeRef.current(text, selectedVoiceRef.current, signal),
-      onStateChange: (state: SpeechPlayerState) => {
+      synthesize: async (text, signal, kind: SpeechChunkKind) => {
+        const voiceId = selectedVoiceRef.current;
+        if (kind === 'ack') {
+          const cacheKey = `${voiceId}:${text}`;
+          const cached = ackCache.get(cacheKey);
+          if (cached) {
+            return { audio: cached.audio.slice(0), contentType: cached.contentType };
+          }
+          const synthesized = await onSynthesizeRef.current(text, voiceId, signal);
+          if (!signal.aborted && ackCache.size < 24) {
+            ackCache.set(cacheKey, {
+              audio: synthesized.audio.slice(0),
+              contentType: synthesized.contentType,
+            });
+          }
+          return synthesized;
+        }
+        return onSynthesizeRef.current(text, voiceId, signal);
+      },
+      onStateChange: (state: SpeechPlayerState, kind: SpeechChunkKind) => {
         if (cancelled) return;
+        if (kind === 'ack') {
+          if (state === 'speaking') {
+            // Pause ambient thinking chimes while Briand gives his brief spoken acknowledgement
+            thinkingCueRef.current?.stop();
+          } else if (state === 'idle' && phaseRef.current === 'thinking') {
+            // Gently bring back the soft thinking chime if Briand is still working after his spoken nod
+            thinkingCueRef.current?.start(450);
+          }
+          return;
+        }
         if (state === 'speaking' && phaseRef.current !== 'waiting') {
           updatePhase('speaking', 'Speaking…');
           monitorRef.current?.setMode('barge-in');
@@ -413,12 +518,19 @@ export function VoiceModeOverlay({
       },
       onComplete: () => {
         if (cancelled) return;
-        if (phaseRef.current === 'speaking' || (phaseRef.current === 'thinking' && !turnActiveRef.current)) {
+        playbackFinishedTokenRef.current = turnTokenRef.current;
+        if (!turnActiveRef.current && (phaseRef.current === 'speaking' || phaseRef.current === 'thinking')) {
           resumeListening();
+        } else if (turnActiveRef.current && phaseRef.current === 'speaking') {
+          // Speech finished before post-inference DWN persistence settled; stop barge-in so
+          // the user doesn't accidentally cancel a completed reply during final save.
+          monitorRef.current?.setMode('paused');
         }
       },
-      onError: error => {
+      onError: (error, kind: SpeechChunkKind) => {
         if (cancelled) return;
+        // Ephemeral acknowledgement synthesis errors never interrupt the real turn
+        if (kind === 'ack') return;
         ttsFailedTokenRef.current = turnTokenRef.current;
         setNotice({ text: errorText(error), tone: 'error' });
         if (!turnActiveRef.current && (phaseRef.current === 'speaking' || phaseRef.current === 'thinking')) {
@@ -431,12 +543,30 @@ export function VoiceModeOverlay({
     });
     player.unlock();
     playerRef.current = player;
+    const thinkingCue = new ThinkingSoundCue(() => player.getAudioContext());
+    thinkingCueRef.current = thinkingCue;
+    const picker = ackPickerRef.current ?? new AckPhrasePicker();
+    ackPickerRef.current = picker;
+    const ackCoord = new TurnAcknowledgementCoordinator({
+      picker,
+      onSpeak: phrase => {
+        if (cancelled || phaseRef.current !== 'thinking') return;
+        setDetailLabel(phrase);
+        player.enqueue(phrase, 'ack');
+      },
+    });
+    ackCoordRef.current = ackCoord;
 
     bootMonitor();
 
     const teardown = () => {
       monitorBootSeqRef.current++;
       turnTokenRef.current++;
+      ackCoord.stop();
+      if (ackCoordRef.current === ackCoord) ackCoordRef.current = null;
+      ackCache.clear();
+      thinkingCue.stop();
+      if (thinkingCueRef.current === thinkingCue) thinkingCueRef.current = null;
       transcribeAbortRef.current?.abort();
       transcribeAbortRef.current = null;
       chunkerRef.current.reset();
@@ -478,6 +608,10 @@ export function VoiceModeOverlay({
           const outLevel = playerRef.current?.getOutputLevel() ?? 0;
           // Gentle organic pulse when HTMLAudioElement fallback is active or between chunks
           target = outLevel > 0.02 ? outLevel : 0.18 + Math.sin(now * 0.008) * 0.08;
+        } else if (phaseRef.current === 'thinking' && playerRef.current?.getState() === 'speaking') {
+          // Subtle voice-synced ripple while Briand speaks a brief acknowledgement
+          const outLevel = playerRef.current.getOutputLevel();
+          target = outLevel > 0.02 ? outLevel * 0.85 : 0.14 + Math.sin(now * 0.008) * 0.05;
         } else if (phaseRef.current === 'listening' || phaseRef.current === 'hearing') {
           target = micLevelRef.current;
         }

@@ -740,3 +740,27 @@ test('OpenRouterClient preserves full conversation_attachments (>1500 chars) and
   assert.equal(old1.filename, 'Old1.png');
   assert.equal(old1.content, undefined);
 });
+
+test('disableReasoning forwards reasoning: { enabled: false } and places minute-precision UTC time at end of system prompt', async () => {
+  const requests: any[] = [];
+  const client = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    fetch: (async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return final('Paris.');
+    }) as typeof fetch,
+  });
+
+  await client.run({
+    execution: 'background',
+    disableReasoning: true,
+    messages: [{ role: 'user', content: 'What is the capital of France?' }],
+  });
+
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].reasoning, { enabled: false });
+  const systemPrompt = String(requests[0].messages[0].content);
+  assert.match(systemPrompt, /Current server UTC time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z\.$/);
+  assert.ok(systemPrompt.indexOf('Current server UTC time:') > systemPrompt.length - 120, 'UTC timestamp should appear at the end of the system prompt for prefix caching');
+});

@@ -248,6 +248,44 @@ test('speech concurrency is bounded per account (1) and globally (4) before proc
   }
 });
 
+test('POST /api/inference/transcribe?replace=1 preempts a stale in-flight stream partial for the same owner', async () => {
+  let calls = 0;
+  let firstAborted = false;
+  let releaseFirst!: () => void;
+  const h = await harness({
+    transcribe: async (_body, { signal }) => {
+      calls++;
+      if (calls === 1) {
+        await new Promise<void>(resolve => {
+          releaseFirst = resolve;
+          signal.addEventListener('abort', () => {
+            firstAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        return { ...sampleResult, text: 'stale partial' };
+      }
+      return { ...sampleResult, text: 'fresh final transcript' };
+    },
+  });
+  try {
+    const browser = await h.browser();
+    await browser.login();
+
+    const firstPromise = browser.request('/api/inference/transcribe?replace=1', sampleInput);
+    await until(() => calls === 1);
+
+    const replacement = await browser.request('/api/inference/transcribe?replace=1', sampleInput);
+    assert.equal(replacement.status, 200);
+    assert.equal(((await replacement.json()) as { text: string }).text, 'fresh final transcript');
+    assert.equal(firstAborted, true, 'stale in-flight request for the same owner should be aborted on replace=1');
+    await firstPromise;
+  } finally {
+    releaseFirst?.();
+    await h.close();
+  }
+});
+
 test('speech calls record purpose=speech usage and cost without persisting audio bytes', async () => {
   const ledger = new UsageLedger({ path: ':memory:' });
   const meter = new UsageMeter({

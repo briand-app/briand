@@ -41,6 +41,7 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 export class BackgroundDwnStore {
   private readonly db: DatabaseSync;
   private readonly inFlight = new Map<string, Promise<BackgroundDataResult>>();
+  private readonly importedDefinitions = new WeakMap<Enbox, Set<string>>();
   constructor(private readonly options: {
     ownerDid: string;
     path: string;
@@ -348,10 +349,13 @@ export class BackgroundDwnStore {
       this.db.prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'").run(op.operationId);
       prepared = undefined;
     }
+    let justPrepared = false;
+    let knownPrevious: Awaited<ReturnType<BackgroundDwnStore['readVersion']>> | undefined;
     if (!prepared) {
       await this.importOwnerDefinitions(enbox, bundle, new Set());
       const previous = op.recordId ? await this.readVersion(enbox, op.recordId, op.module, op.path) : undefined;
       if (op.recordId && (!previous || previous.cid !== op.expectedDataCid || previous.descriptor.module !== op.module || previous.descriptor.modulePath !== op.path)) throw new BackgroundDwnError('This record changed. Review the latest version before updating it.', 'BACKGROUND_RECORD_CONFLICT', 409);
+      knownPrevious = previous;
       const inner = orderBySchema(path.schema, op.data);
       const data = bundle.storage === 'broker-catalog-v1'
         ? { schemaVersion: 1, importId: digest(op.operationId).slice(0, 32), inputDigest: digest(bundle.id + '\0' + JSON.stringify(inner)), data: inner }
@@ -382,9 +386,12 @@ export class BackgroundDwnStore {
       this.db.prepare("INSERT INTO background_dwn_outbox(operation_id,digest,record_id,data_cid,message_json,encrypted_data,state,expected_data_cid,created_at,delegate_did) VALUES(?,?,?,?,?,?,'prepared',?,?,?)")
         .run(op.operationId, hash, recordId, cid, JSON.stringify(draft.message), encrypted, op.expectedDataCid ?? null, new Date().toISOString(), enbox.delegateDid ?? null);
       prepared = this.db.prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?').get(op.operationId) as unknown as PreparedWrite;
+      justPrepared = true;
     }
     if (prepared.state === 'committed') return { committed: true, recordId: prepared.record_id, dataCid: prepared.data_cid };
-    const observed = await this.readVersion(enbox, prepared.record_id, op.module, op.path);
+    // For fresh writes prepared in this call, new records cannot exist remotely yet
+    // and updates already checked `knownPrevious` above; outbox replays still probe remote state.
+    const observed = justPrepared ? knownPrevious : await this.readVersion(enbox, prepared.record_id, op.module, op.path);
     if (observed?.cid !== prepared.data_cid) {
       if (observed && observed.cid !== prepared.expected_data_cid) throw new BackgroundDwnError('The record changed while this write was pending.', 'BACKGROUND_RECORD_CONFLICT', 409);
       assertActive();
@@ -404,6 +411,7 @@ export class BackgroundDwnStore {
         throw err;
       }
       if (sent.reply.status.code === 401 || sent.reply.status.code === 403) {
+        this.importedDefinitions.delete(enbox);
         const verifiedOnRefusal = await this.readVersion(enbox, prepared.record_id, op.module, op.path).catch(() => undefined);
         if (verifiedOnRefusal?.cid === prepared.data_cid) {
           assertActive();
@@ -415,8 +423,11 @@ export class BackgroundDwnStore {
         throw Object.assign(this.remoteError(sent.reply.status.code), { unsent: true });
       }
       if (![200, 202, 409].includes(sent.reply.status.code)) throw this.remoteError(sent.reply.status.code);
-      const verified = await this.readVersion(enbox, prepared.record_id, op.module, op.path);
-      if (verified?.cid !== prepared.data_cid) throw this.remoteError(503);
+      if (sent.reply.status.code !== 202) {
+        if (sent.reply.status.code === 409) this.importedDefinitions.delete(enbox);
+        const verified = await this.readVersion(enbox, prepared.record_id, op.module, op.path);
+        if (verified?.cid !== prepared.data_cid) throw this.remoteError(503);
+      }
     }
     assertActive();
     this.db.prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
@@ -544,6 +555,9 @@ export class BackgroundDwnStore {
     if (visited.has(module)) return;
     if (visited.size >= 32) throw new BackgroundDwnError('The module has too many dependencies.', 'BACKGROUND_MODULE_DEPENDENCIES', 422);
     visited.add(module);
+    const cacheKey = `${module}:${digest(canonicalJson(bundle.definition))}`;
+    let importedForSession = this.importedDefinitions.get(enbox);
+    if (importedForSession?.has(cacheKey)) return;
     const remote = await enbox.dwn.modules.query({ from: enbox.connectedDid, filter: { module } });
     if (remote.status.code !== 200) throw this.remoteError(remote.status.code);
     const configured = remote.modules.find(item => item.definition.module === module);
@@ -557,7 +571,11 @@ export class BackgroundDwnStore {
     // crypto workspace. This neither authors nor installs a remote module.
     const imported = await enbox.dwn.importModuleConfiguration(configured.toJSON());
     if (imported.status.code >= 300 && imported.status.code !== 409) throw this.remoteError(imported.status.code);
-
+    if (!importedForSession) {
+      importedForSession = new Set<string>();
+      this.importedDefinitions.set(enbox, importedForSession);
+    }
+    importedForSession.add(cacheKey);
   }
   close(): void { this.db.close(); }
 }

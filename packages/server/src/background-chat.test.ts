@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
-import { combinedWait, confirmedWatchlistAnswer, requestedAppChange, requestedPublication } from './background-chat.js';
+import { combinedWait, confirmedWatchlistAnswer, isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, requestedAppChange, requestedPublication } from './background-chat.js';
 import { moduleDirectory } from '@briand/shared/module-directory';
 import { ATTACHMENT_PROTOCOL_URI, AttachmentProtocol } from '@briand/shared/attachment-protocol';
 import { join } from 'node:path';
@@ -995,4 +995,119 @@ test('multi-turn conversation preserves earlier attachments, full analysis (>150
     const doneResult = done2.result as { assistantMessage: { attachments?: Array<{ filename: string }> } };
     assert.equal(doneResult.assistantMessage.attachments?.[0]?.filename, 'shot1-styled.png');
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('isSimpleGeneralTurn, needsLiveWebLookup, and needsDeepReasoning route fast general turns while preserving personal, live-web, and analytical paths', () => {
+  for (const simple of ['What is the capital of France?', 'Tell me a quick joke', 'How many ounces in a cup?', 'Hi!']) {
+    assert.equal(isSimpleGeneralTurn(simple), true, simple);
+    assert.equal(needsLiveWebLookup(simple), false, simple);
+    assert.equal(needsDeepReasoning(simple), false, simple);
+  }
+  for (const live of [
+    "What's the weather going to be like today in Miami?",
+    "What's the weather in Miami?",
+    'Who won the Heat game?',
+    'What is the latest Bitcoin price?',
+    'Summarize https://example.com/news',
+  ]) {
+    assert.equal(needsLiveWebLookup(live), true, live);
+  }
+  for (const personal of [
+    'What is on my schedule tomorrow?',
+    'Remember that I prefer tea over coffee',
+    'Add NVDA to my watchlist',
+    'Check my notes from yesterday',
+    'Compare Python and Rust tradeoffs in detail',
+    'Build a budget tracker app',
+    'What did we decide about the trip?',
+  ]) {
+    assert.equal(isSimpleGeneralTurn(personal), false, personal);
+  }
+  assert.equal(needsDeepReasoning('Analyze the pros and cons of these two architectures'), true);
+  assert.equal(needsDeepReasoning('What is on my schedule tomorrow?'), false);
+});
+
+test('simple general turns skip memory/message scans on new chats, pass disableReasoning, and emit answerReady with partialText before post-writes', async () => {
+  const f = await createBackgroundDwnHarness();
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'fast-path-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'fast-path-jobs.sqlite'), secret: 'fast-path-secret-at-least-32-bytes-long' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+
+  const queriedPathsBeforeInference: string[] = [];
+  let inferenceStarted = false;
+  const seenRequests: Array<{ disableReasoning?: boolean; memoriesLen: number }> = [];
+  let sawAnswerReadyBeforeAssistantWrite = false;
+  let releaseAssistantWrite!: () => void;
+  const holdAssistantWrite = new Promise<void>(resolve => { releaseAssistantWrite = resolve; });
+
+  const inference: InferenceProvider = {
+    model: 'fast-path-test',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+    run: async input => {
+      inferenceStarted = true;
+      seenRequests.push({ disableReasoning: input.disableReasoning, memoriesLen: input.memories?.length ?? 0 });
+      input.onEvent?.({ type: 'delta', content: 'Paris is the capital of France.' });
+      return {
+        content: 'Paris is the capital of France.',
+        model: 'fast-path-test',
+        reasoningDetails: [],
+        usage: { promptTokens: 5, completionTokens: 8, totalTokens: 13 },
+        subagents: [],
+        durationMs: 5,
+        generationIds: ['gen-fast-1'],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+      };
+    },
+  };
+  let turnJobId = '';
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      if (op.operation === 'query' && !inferenceStarted) queriedPathsBeforeInference.push(`${op.module}:${op.path ?? ''}:${op.recordId ?? ''}`);
+      if (op.operation === 'commit' && op.path === 'message' && op.data?.role === 'assistant') {
+        const snap = ledger.get(f.owner.did.uri, turnJobId);
+        if (snap.status === 'running' && snap.progress?.answerReady === true && snap.progress?.text === 'Paris is the capital of France.') {
+          sawAnswerReadyBeforeAssistantWrite = true;
+        }
+        await holdAssistantWrite;
+      }
+      return dwn.execute(op, options?.assertActive);
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const job = workspace.submit(
+      f.owner.did.uri,
+      'assistant.turn',
+      { text: 'What is the capital of France?', conversationKey: 'fast-path-conv-1' },
+      'fast-turn-1',
+    );
+    turnJobId = job.id;
+    const deadline = Date.now() + 10_000;
+    while (!sawAnswerReadyBeforeAssistantWrite && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(sawAnswerReadyBeforeAssistantWrite, true, 'verified answer text and answerReady should be visible before assistantMessage DWN write finishes');
+    releaseAssistantWrite();
+    while (ledger.get(f.owner.did.uri, job.id).status !== 'succeeded') {
+      const snap = ledger.get(f.owner.did.uri, job.id);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Unexpected status ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(seenRequests.length, 1);
+    assert.equal(seenRequests[0].disableReasoning, true);
+    assert.equal(seenRequests[0].memoriesLen, 0);
+    assert.equal(queriedPathsBeforeInference.some(p => p.includes(':memory:')), false, 'simple general turn should skip memory scan');
+    assert.equal(queriedPathsBeforeInference.some(p => p.includes(':purge:')), false, 'simple general turn should skip purge scan');
+    assert.equal(queriedPathsBeforeInference.some(p => p.includes(':message:')), false, 'new conversation should skip message scan');
+  } finally { releaseAssistantWrite(); await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });

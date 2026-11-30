@@ -175,7 +175,6 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   if(production)res.setHeader('Strict-Transport-Security','max-age=31536000; includeSubDomains');
   res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob: https://wallet.enbox.id https://orange-enbox-wallet.pages.dev; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
   if(/^\/assets\/schema-validation\.worker-/.test(pathLower))res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'");
-  if(pathLower==='/assets/microapp-preview.html'){res.setHeader('X-Frame-Options','SAMEORIGIN');res.setHeader('Permissions-Policy','geolocation=(), payment=(), usb=(), microphone=()');res.setHeader('Cache-Control','public, max-age=0, must-revalidate');res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self' blob:; style-src 'unsafe-inline' https:; font-src data: https:; connect-src https:; img-src data: blob: https:; media-src data: blob: https:; frame-src https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");}
   const isOAuthOrMcp=pathLower==='/mcp'||pathLower.startsWith('/mcp/')||pathLower.startsWith('/oauth/')||pathLower.startsWith('/.well-known/')||pathLower.startsWith('/wallet/connect/')||pathLower.startsWith('/api/hooks/');
   const isApiOrHealth=pathLower==='/healthz'||pathLower==='/api'||pathLower.startsWith('/api/');
   const isAdminApi=pathLower==='/api/admin'||pathLower.startsWith('/api/admin/');
@@ -258,7 +257,15 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
    const spentMicros=usageLedger?.accountSpentMicros(owner)??0;
    try{entitlementLedger.assertLlmAllowed(owner,spentMicros);}catch(err){if(err instanceof EntitlementError)return res.status(err.status).json({error:err.message,code:err.code});return next(err);}
   }
-  if(speechPending.has(owner))return next(new TurnError(409,'A voice recording is already being transcribed for this account.'));
+  if(speechPending.has(owner)){
+   if(req.query.replace==='1'){
+    const prev=speechPending.get(owner)!;
+    speechPending.delete(owner);
+    prev.abort();
+   } else {
+    return next(new TurnError(409,'A voice recording is already being transcribed for this account.'));
+   }
+  }
   if(speechPending.size>=4)return next(new TurnError(503,'Voice transcription is busy. Please retry shortly.'));
   const controller=new AbortController();speechPending.set(owner,controller);res.locals.speechOwner=owner;res.locals.speechController=controller;
   const release=()=>{if(speechPending.get(owner)===controller)speechPending.delete(owner);};

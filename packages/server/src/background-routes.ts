@@ -172,12 +172,9 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     const artifact = await workspace.microapps.artifact(owner(req), string(req.params.id, 'app ID'), string(req.params.version, 'version ID'));
     const { sourceArchive: _source, ...response } = artifact;
     if (req.query.preview === '1') {
-      // Screenshot-enabled artifacts only need the manifest for external-service disclosure;
-      // older artifacts retain the interactive preview bundle.
-      const previewFiles = response.previews?.length
-        ? new Set(['manifest.json'])
-        : new Set(['manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'app.js']);
-      res.json({ ...response, files: response.files.filter(file => previewFiles.has(file.path)) });
+      // In-app previews render builder-captured screenshots and only need manifest.json
+      // for external-service disclosure.
+      res.json({ ...response, files: response.files.filter(file => file.path === 'manifest.json') });
     } else res.json(response);
   });
   router.get('/apps/:id/versions/:version/source.zip', async (req, res) => {

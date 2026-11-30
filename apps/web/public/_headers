@@ -24,21 +24,3 @@
 /assets/schema-validation.worker-*
   ! Content-Security-Policy
   Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'
-
-/assets/microapp-preview.html
-  Cache-Control: public, max-age=0, must-revalidate
-  ! Permissions-Policy
-  Permissions-Policy: geolocation=(), payment=(), usb=(), microphone=()
-  ! X-Frame-Options
-  X-Frame-Options: SAMEORIGIN
-  ! Content-Security-Policy
-  Content-Security-Policy: default-src 'none'; script-src 'self' blob:; style-src 'unsafe-inline'; connect-src 'none'; img-src data: blob:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
-
-/assets/microapp-preview
-  Cache-Control: public, max-age=0, must-revalidate
-  ! Permissions-Policy
-  Permissions-Policy: geolocation=(), payment=(), usb=(), microphone=()
-  ! X-Frame-Options
-  X-Frame-Options: SAMEORIGIN
-  ! Content-Security-Policy
-  Content-Security-Policy: default-src 'none'; script-src 'self' blob:; style-src 'unsafe-inline'; connect-src 'none'; img-src data: blob:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'

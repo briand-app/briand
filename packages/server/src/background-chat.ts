@@ -84,6 +84,7 @@ interface ChatCheckpoint {
   assistantMessage?: { id: string; data: Record<string, unknown> };
   queuedApps?: Array<{ jobId: string; kind?: 'apps.build' | 'apps.publish'; buildJobId?: string }>;
   partialText?: string;
+  answerReady?: boolean;
   activity?: string;
   steps?: JobProgressStep[];
   /** What the model had found and written when the turn stopped to wait for the owner, and the sources it cited. */
@@ -160,6 +161,37 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
   if (reviews.length < 2) return reviews[0] ?? waits[0];
   const reviewIds = [...new Set(reviews.flatMap(wait => isRecord(wait.result) ? (Array.isArray(wait.result.reviewIds) ? wait.result.reviewIds : [wait.result.reviewId]) : []).filter(Boolean))];
   return new JobWaitError('waiting_review', reviews[0].code, `${reviewIds.length} records are waiting for your review.`, { reviewId: reviewIds[0], reviewIds });
+}
+
+const PERSONAL_OR_RECORD_CUE_PATTERN =
+  /\b(i|i['’]m|i['’]ve|i['’]d|i['’]ll|my|mine|myself|we|we['’]re|our|ours|us|about me|for me|know me|call me|remember|recall|remind|saved|save|store|keep|track|log|add|update|edit|change|delete|remove|forget|record|records|list|watchlist|stock|stocks|portfolio|holding|holdings|budget|expense|expenses|bill|bills|calendar|schedule|event|events|meeting|meetings|appointment|note|notes|task|tasks|todo|habit|goal|goals|profile|preference|preferences|app|preview|publish|inbox|wallet|enbox|dwn|connector|file|files|attachment|chart|graph|csv|pdf|image|picture|photo|draw|generate|create|build|analyze|analyse|compare|plan|design|calculate|debug|code|script|yesterday|tomorrow|tonight|today|this week|last week|next week|last month|next month)\b/i;
+
+const DEEP_REASONING_CUE_PATTERN =
+  /\b(analyze|analyse|compare|contrast|plan|design|architect|calculate|compute|prove|derive|debug|diagnose|refactor|optimize|code|script|algorithm|strategy|tradeoff|trade-off|step by step|in detail|thoroughly|summarize|review|audit|build|create|save|track|update|delete|chart|csv|budget|portfolio|watchlist)\b/i;
+
+const LIVE_OR_WEB_CUE_PATTERN =
+  /\b(weather|forecast|temperature|rain|snow|storm|wind|humidity|air quality|news|headlines?|score|scores|standings|price|prices|quote|market|crypto|exchange rate|traffic|flight|flights|open now|hours|latest|recent|recently|current|currently|live|right now|breaking|who won|what happened|release|version|search|look up|lookup|google|browse|web|website|url)\b|https?:\/\//i;
+
+/** True when a short turn is plain general knowledge/chitchat that doesn't need
+ * pre-inference DWN memory/purge scans (tools stay attached). */
+export function isSimpleGeneralTurn(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 280) return false;
+  return !PERSONAL_OR_RECORD_CUE_PATTERN.test(trimmed);
+}
+
+/** True when a request likely depends on live/current public web information or URLs,
+ * so reasoning stays enabled for reliable automatic tool calling. */
+export function needsLiveWebLookup(text: string): boolean {
+  return LIVE_OR_WEB_CUE_PATTERN.test(text.trim());
+}
+
+/** True when a turn asks for multi-step analysis, coding, math, or structured work
+ * that benefits from hidden reasoning tokens rather than lowest-latency phrasing. */
+export function needsDeepReasoning(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length > 300) return true;
+  return DEEP_REASONING_CUE_PATTERN.test(trimmed);
 }
 
 export function validateBackgroundChat(value: unknown): BackgroundChatInput {
@@ -390,13 +422,25 @@ export class BackgroundChatService {
         });
       };
       try {
+      let isNewConversation = false;
       if (!state.conversation) {
         noteStep('prepare', 'Preparing request', 'running', 'preparing');
-        const conversations = await this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'conversation', context);
-        const matches = conversations.filter(record => input.conversationId ? record.id === input.conversationId : record.data.logicalId === input.conversationKey);
-        if (matches.length > 1) throw new JobExecutionError('CONVERSATION_CONFLICT', 'This conversation has conflicting identities.', false);
-        if (input.conversationId && !matches.length) throw new JobExecutionError('CONVERSATION_GONE', 'This conversation was deleted or is no longer available.', false);
-        const existing = matches[0];
+        let existing: BackgroundDataRecord | undefined;
+        if (input.conversationId) {
+          const queried = await this.workspace.data(
+            owner,
+            { operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', recordId: input.conversationId },
+            context,
+          );
+          existing = queried.records?.[0];
+          if (!existing) throw new JobExecutionError('CONVERSATION_GONE', 'This conversation was deleted or is no longer available.', false);
+        } else {
+          const conversations = await this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'conversation', context);
+          const matches = conversations.filter(record => record.data.logicalId === input.conversationKey);
+          if (matches.length > 1) throw new JobExecutionError('CONVERSATION_CONFLICT', 'This conversation has conflicting identities.', false);
+          existing = matches[0];
+        }
+        isNewConversation = !existing;
         state.conversation = existing ? { id: existing.id, data: existing.data } : await this.write(context, 'conversation', { logicalId: input.conversationKey, title: input.text.trim().slice(0, 70) || 'Shared files', createdAt, updatedAt: createdAt }, 'conversation');
         noteStep('prepare', 'Preparing request', 'completed', 'conversation_saved');
       }
@@ -408,11 +452,34 @@ export class BackgroundChatService {
         if (input.attachments?.length) noteStep('attachments', 'Reviewed attached files', 'completed', 'attachments_analyzed');
         else persist('attachments_analyzed');
       }
-      if (!state.userMessage) {
+      const needsImmediateUserWrite =
+        isDirectRecordRequest(input.text) ||
+        Object.keys(state.saves ?? {}).length > 0 ||
+        Boolean(state.answer);
+      const startUserMessageWrite = () => {
         state.userCreatedAt ??= new Date().toISOString();
         persist('user_message_prepared');
-        state.userMessage = await this.write(context, 'message', { logicalId: `${context.lease.job.id}-user`, conversationId: state.conversation.id, role: 'user', content: input.text, createdAt: state.userCreatedAt, submittedAt: createdAt, ...(state.attachments.length ? { attachments: state.attachments } : {}) }, 'user-message');
-        persist('message_saved');
+        return this.write(
+          context,
+          'message',
+          {
+            logicalId: `${context.lease.job.id}-user`,
+            conversationId: state.conversation!.id,
+            role: 'user',
+            content: input.text,
+            createdAt: state.userCreatedAt,
+            submittedAt: createdAt,
+            ...(state.attachments!.length ? { attachments: state.attachments } : {}),
+          },
+          'user-message',
+        ).then(written => {
+          state.userMessage = written;
+          persist('message_saved');
+          return written;
+        });
+      };
+      if (!state.userMessage && needsImmediateUserWrite) {
+        await startUserMessageWrite();
       }
       const saveRecords = async (key: string, candidates?: CaptureInput['candidates']) => {
         const task = (state.saves ??= {})[key] ??= { input: { source: 'site', sourceId: state.userMessage!.id, conversationId: state.conversation!.id, messageId: state.userMessage!.id, text: input.text, ...(input.timeZone ? { timeZone: input.timeZone } : {}), ...(candidates ? { candidates } : {}) } };
@@ -474,13 +541,35 @@ export class BackgroundChatService {
       }
       for (const [key, save] of Object.entries(state.saves ?? {})) if (!save.outcome) await saveRecords(key, save.input.candidates);
       if (!state.answer) {
-        noteStep('context', 'Gathering context and memories', 'running', 'message_saved');
-        const [allMessages, memoryRows, purgeRows] = await Promise.all([
-          this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message', context),
-          this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context),
-          this.workspace.capture.records(owner, DATA_PROTOCOL_URI, 'purge', context),
+        const skipMemoryScan =
+          !state.attachments.length &&
+          !Object.keys(state.saves ?? {}).length &&
+          !isDirectRecordRequest(input.text) &&
+          isSimpleGeneralTurn(input.text);
+        const skipMessageScan = isNewConversation;
+        if (!skipMemoryScan || !skipMessageScan) {
+          noteStep('context', skipMemoryScan ? 'Loading conversation' : 'Gathering context and memories', 'running', 'message_saved');
+        }
+        const userWritePromise = state.userMessage
+          ? Promise.resolve(state.userMessage)
+          : startUserMessageWrite();
+        const [[allMessages, memoryRows, purgeRows]] = await Promise.all([
+          Promise.all([
+            skipMessageScan
+              ? Promise.resolve<BackgroundDataRecord[]>([])
+              : this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message', context),
+            skipMemoryScan
+              ? Promise.resolve<BackgroundDataRecord[]>([])
+              : this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context),
+            skipMemoryScan
+              ? Promise.resolve<BackgroundDataRecord[]>([])
+              : this.workspace.capture.records(owner, DATA_PROTOCOL_URI, 'purge', context),
+          ]),
+          userWritePromise,
         ]);
-        noteStep('context', 'Context ready', 'completed', 'message_saved');
+        if (!skipMemoryScan || !skipMessageScan) {
+          noteStep('context', 'Context ready', 'completed', 'message_saved');
+        }
         const allMemories = memoryRows.map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord));
         const suppressed = new Set(purgeRows.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])]).filter((value): value is string => typeof value === 'string'));
         const memories = await filterPurgedMemories(allMemories, suppressed);
@@ -548,16 +637,28 @@ export class BackgroundChatService {
           ...(ref.analysis?.coverage ? { coverage: ref.analysis.coverage } : {}),
         }));
         const lastSave = history.findLast(record => record.data.role === 'assistant' && Array.isArray(record.data.savedModules) && record.data.savedModules.length);
-        let recentModules = Array.isArray(lastSave?.data.savedModules) ? lastSave.data.savedModules.filter((module): module is string => typeof module === 'string') : [];
-        if (!recentModules.length && typeof this.workspace.capture.receipts === 'function') {
-          try {
-            const receipts = await this.workspace.capture.receipts(owner);
-            const conversationReceipts = receipts.filter(receipt => !receipt.undoneAt && receipt.evidence?.conversationId === state.conversation!.id && typeof receipt.module === 'string');
-            if (conversationReceipts.length) recentModules = [...new Set(conversationReceipts.map(receipt => receipt.module))];
-          } catch {
-            // Best-effort fallback for passive captures without savedModules on the assistant message.
-          }
-        }
+        const historyRecentModules = Array.isArray(lastSave?.data.savedModules) ? lastSave.data.savedModules.filter((module): module is string => typeof module === 'string') : [];
+        let recentModulesPromise: Promise<string[]> | undefined;
+        const getRecentModules = (): Promise<string[]> => {
+          if (historyRecentModules.length) return Promise.resolve(historyRecentModules);
+          if (recentModulesPromise) return recentModulesPromise;
+          if (typeof this.workspace.capture.receipts !== 'function') return Promise.resolve([]);
+          recentModulesPromise = this.workspace.capture
+            .receipts(owner)
+            .then(receipts => {
+              const conversationReceipts = receipts.filter(
+                receipt =>
+                  !receipt.undoneAt &&
+                  receipt.evidence?.conversationId === state.conversation!.id &&
+                  typeof receipt.module === 'string',
+              );
+              return conversationReceipts.length
+                ? [...new Set(conversationReceipts.map(receipt => receipt.module))]
+                : [];
+            })
+            .catch(() => []);
+          return recentModulesPromise;
+        };
         const messages = [
           ...history.map(record => {
             const rawContent = String(record.data.content || '');
@@ -574,11 +675,15 @@ export class BackgroundChatService {
         let directory: Promise<DirectoryModule[]> | undefined;
         let resolvedDirectory: DirectoryModule[] | undefined;
         const getDirectory = () => directory ??= Promise.resolve(this.workspace.capture.directory(owner, context)).then(items => (resolvedDirectory = items));
-        const access = await this.workspace.data(owner, { operation: 'status' }, context);
+        let accessStatus: Promise<Awaited<ReturnType<BackgroundWorkspace['data']>>> | undefined;
+        const getAccessStatus = () => accessStatus ??= this.workspace.data(owner, { operation: 'status' }, context);
         const tools: InferenceTool[] = [
           tool('module_directory', 'Find where data belongs. Search with the kind of thing being saved (for example "bill", "budget", "workout"), or omit the query to list every collection by category. Results include notes on what each collection is not for. Supply an exact module URI to see its paths and parent requirements, then module and path together for the record schema. A live record operation verifies current access.', {
             query: { type: 'string' }, module: { type: 'string' }, path: { type: 'string' },
-          }, [], async args => ({ result: chatModuleDirectory(await getDirectory(), access.modules ?? [], args) })),
+          }, [], async args => {
+            const [dir, access] = await Promise.all([getDirectory(), getAccessStatus()]);
+            return { result: chatModuleDirectory(dir, access.modules ?? [], args) };
+          }),
           tool('module_records', 'Read or search a collection in the user’s DWN. For a nested path, use the contextId of its parent record. Supports optional case-insensitive text filtering via query and a limit (up to 50).', {
             module: { type: 'string' },
             path: { type: 'string' },
@@ -923,6 +1028,7 @@ export class BackgroundChatService {
           ),
           tool('apps_list', 'List the user’s personal apps, their current version IDs, and confirmed published URLs.', {}, [], async () => ({ result: { apps: (await this.workspace.apps(owner)).apps.map(app => ({ appId: app.appId, name: app.name, currentVersion: app.currentVersion, publishedVersion: app.publishedVersion, publishedUrl: app.publishedUrl })) } })),
           tool('app_build', 'Build a preview that helps the user accomplish a task with their selected collections. The builder can choose the task from the module definitions. Pass any specific requirements the user gave in request. Omit modules to reuse the last confirmed save. Omit writeModules to let the builder choose the minimum access its workflow needs. Use [] if the user wants a read-only app. The app requests access when its user connects a wallet.', { request: { type: 'string', maxLength: MAX_APP_REQUEST_LENGTH }, modules: { type: 'array', minItems: 1, items: { type: 'string' } }, writeModules: { type: 'array', items: { type: 'string' } }, appId: { type: 'string' }, publish: { type: 'boolean' } }, [], async args => {
+            const recentModules = await getRecentModules();
             if (!requestedAppChange(input.text, typeof args.appId === 'string', recentModules.length > 0 || history.some(row => Array.isArray(row.data.appBuildJobIds)))) {
               return { result: { status: 'no_app_requested', message: 'Offer an app if useful and wait for a request to build it.' } };
             }
@@ -1373,7 +1479,13 @@ export class BackgroundChatService {
         const finishing = saved.length > 0 && typeof state.draft?.content === 'string' && state.draft.content.trim().length > 0;
         if (finishing) messages.push({ role: 'assistant', content: state.draft!.content },
           { role: 'user', content: 'Those records are now settled, as the outcomes above say. Finish your reply to my request from what you already found: say what was saved. Do not look anything up again.' });
-        const answer = await inference.run({ execution: 'background', ...(finishing ? { research: false } : {}), ...(input.timeZone ? { userTimeZone: input.timeZone } : {}), ...(input.voiceMode ? { voiceMode: true } : {}), recordResults: saved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>, messages, memories: recalled, ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}), tools, signal: context.signal, onEvent: event => {
+        const disableReasoning =
+          !finishing &&
+          !state.attachments.length &&
+          !saved.length &&
+          skipMemoryScan &&
+          !needsLiveWebLookup(input.text);
+        const answer = await inference.run({ execution: 'background', ...(finishing ? { research: false } : {}), ...(input.timeZone ? { userTimeZone: input.timeZone } : {}), ...(input.voiceMode ? { voiceMode: true } : {}), ...(disableReasoning ? { disableReasoning: true } : {}), recordResults: saved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>, messages, memories: recalled, ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}), tools, signal: context.signal, onEvent: event => {
           context.assertActive();
           if (event.type === 'tool') {
             const label = toolLabel(event.tool);
@@ -1437,7 +1549,10 @@ export class BackgroundChatService {
         // The reply written after approval cites what the looking up found.
         if (finishing && !answer.sources?.length && state.draft?.sources?.length) answer.sources = state.draft.sources;
         state.answer = answer;
-        state.partialText = undefined;
+        // Keep the verified answer in progress.text and mark answerReady so the
+        // browser renders text and starts Voice Mode TTS immediately while DWN writes finish.
+        state.partialText = answer.content.slice(0, 64_000);
+        state.answerReady = true;
         recordPass('completed', {
           model: answer.model,
           finishReason: answer.finishReason,
@@ -1452,14 +1567,19 @@ export class BackgroundChatService {
         if (state.steps?.some(step => step.id === 'compose')) {
           noteStep('compose', 'Response ready', 'completed', 'answer_generated');
         }
-        state.answerCreatedAt = new Date(Math.max(Date.now(), Date.parse(String(state.userMessage.data.createdAt)) + 1)).toISOString();
+        state.answerCreatedAt = new Date(Math.max(Date.now(), Date.parse(String(state.userMessage!.data.createdAt)) + 1)).toISOString();
         persist('answer_generated');
       }
+      if (!state.userMessage) {
+        await startUserMessageWrite();
+      }
+      let latestParentRecord: BackgroundDataRecord | undefined;
       if (!state.assistantMessage) {
         // Re-read parent existence after inference so deletion is never undone.
         const parent = await this.workspace.data(owner, { operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', recordId: state.conversation.id }, context);
         if (!parent.records?.length) throw new JobExecutionError('CONVERSATION_GONE', 'This conversation was deleted while the reply was running.', false);
-        state.answerCreatedAt ??= new Date(Math.max(Date.now(), Date.parse(String(state.userMessage.data.createdAt)) + 1)).toISOString();
+        latestParentRecord = parent.records[0];
+        state.answerCreatedAt ??= new Date(Math.max(Date.now(), Date.parse(String(state.userMessage!.data.createdAt)) + 1)).toISOString();
         persist('reply_prepared');
         const savedModules = new Set<string>();
         for (const save of Object.values(state.saves ?? {})) {
@@ -1475,14 +1595,16 @@ export class BackgroundChatService {
           ...(state.derivedAttachments ?? []).map(item => item.ref),
           ...(state.generatedAttachments ?? []),
         ]).slice(0, MAX_ASSISTANT_ATTACHMENTS);
-        state.assistantMessage = await this.write(context, 'message', { logicalId: `${context.lease.job.id}-assistant`, conversationId: state.conversation.id, replyTo: state.userMessage.data.logicalId ?? state.userMessage.id, role: 'assistant', content: state.answer.content, sources: state.answer.sources ?? [], ...(assistantAttachments.length ? { attachments: assistantAttachments } : {}), ...(savedModules.size ? { savedModules: [...savedModules] } : {}), ...(builds.length ? { appBuildJobIds: builds } : {}), ...(publications.length ? { appPublishJobIds: publications } : {}), createdAt: state.answerCreatedAt, runId: context.lease.job.id }, 'assistant-message');
+        state.assistantMessage = await this.write(context, 'message', { logicalId: `${context.lease.job.id}-assistant`, conversationId: state.conversation.id, replyTo: state.userMessage!.data.logicalId ?? state.userMessage!.id, role: 'assistant', content: state.answer.content, sources: state.answer.sources ?? [], ...(assistantAttachments.length ? { attachments: assistantAttachments } : {}), ...(savedModules.size ? { savedModules: [...savedModules] } : {}), ...(builds.length ? { appBuildJobIds: builds } : {}), ...(publications.length ? { appPublishJobIds: publications } : {}), createdAt: state.answerCreatedAt, runId: context.lease.job.id }, 'assistant-message');
         persist('reply_saved');
       }
       // Read the current title before touching activity metadata so a browser
-      // rename during inference is preserved. Reply timestamps must also differ
-      // from the user message: browser history breaks timestamp ties by record ID.
+      // rename during inference is preserved. Reuse the fresh parent query on attempt 0.
       for (let attempt = 0; attempt < 3; attempt++) {
-        const latest: BackgroundDataRecord | undefined = (await this.workspace.data(owner, { operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', recordId: state.conversation.id }, context)).records?.[0];
+        const latest: BackgroundDataRecord | undefined =
+          attempt === 0 && latestParentRecord
+            ? latestParentRecord
+            : (await this.workspace.data(owner, { operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', recordId: state.conversation.id }, context)).records?.[0];
         if (!latest) throw new JobExecutionError('CONVERSATION_GONE', 'This conversation was deleted while the reply was running.', false);
         state.conversation = { id: latest.id, data: latest.data };
         const previous = Date.parse(String(latest.data.updatedAt ?? ''));
@@ -1533,12 +1655,12 @@ export class BackgroundChatService {
         : { ...(fullTrace as unknown as Record<string, unknown>) };
       const attachmentText = state.attachments.filter(ref => ref.analysis?.status === 'ready').map(ref => ref.analysis?.text ?? '').join('\n');
       return {
-        result: { conversation: { ...state.conversation.data, id: state.conversation.id }, userMessage: { ...state.userMessage.data, id: state.userMessage.id }, assistantMessage: { ...state.assistantMessage.data, id: state.assistantMessage.id }, run: { ...compactRun, id: written.id }, appJobs: state.queuedApps ?? [] },
+        result: { conversation: { ...state.conversation.data, id: state.conversation.id }, userMessage: { ...state.userMessage!.data, id: state.userMessage!.id }, assistantMessage: { ...state.assistantMessage.data, id: state.assistantMessage.id }, run: { ...compactRun, id: written.id }, appJobs: state.queuedApps ?? [] },
         followups: [
           ...Object.values(state.saves ?? {}).flatMap(save => save.outcome?.followups ?? []),
           // A turn that saved what the user asked for has handled this message; organizing it again
           // would file the same facts a second time, in a different shape.
-          ...((!state.directCaptureDone && !Object.keys(state.saves ?? {}).length) || attachmentText ? [{ kind: 'capture.records' as const, title: 'Organize conversation data', idempotencyKey: `capture:${state.userMessage.id}`, input: { source: attachmentText ? 'attachment' : 'site', sourceId: state.userMessage.id, conversationId: state.conversation.id, messageId: state.userMessage.id, ...(input.timeZone ? { timeZone: input.timeZone } : {}), ...(state.recentContext?.length ? { recentContext: state.recentContext } : {}), text: `${input.text}${attachmentText ? `\n\nUser-owned uploaded document observations:\n${attachmentText}` : ''}`.slice(0, 64_000) } }] : []),
+          ...((!state.directCaptureDone && !Object.keys(state.saves ?? {}).length) || attachmentText ? [{ kind: 'capture.records' as const, title: 'Organize conversation data', idempotencyKey: `capture:${state.userMessage!.id}`, input: { source: attachmentText ? 'attachment' : 'site', sourceId: state.userMessage!.id, conversationId: state.conversation.id, messageId: state.userMessage!.id, ...(input.timeZone ? { timeZone: input.timeZone } : {}), ...(state.recentContext?.length ? { recentContext: state.recentContext } : {}), text: `${input.text}${attachmentText ? `\n\nUser-owned uploaded document observations:\n${attachmentText}` : ''}`.slice(0, 64_000) } }] : []),
         ],
       };
       } catch (error) {

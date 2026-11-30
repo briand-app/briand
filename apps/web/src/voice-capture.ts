@@ -1,3 +1,5 @@
+import { attachPcmTap, type PcmTapHandle } from './voice-pcm-stream';
+
 export type SpeechAudioFormat = 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3';
 
 export const MAX_VOICE_DURATION_MS = 120_000;
@@ -30,18 +32,29 @@ export interface CapturedVoiceAudio {
   format: SpeechAudioFormat;
   durationMs: number;
   bytes: number;
+  /** Present when live PCM streaming already transcribed this utterance before pause/commit. */
+  transcript?: string;
 }
 
 export interface VoiceCaptureSession {
   stop: () => Promise<CapturedVoiceAudio>;
   cancel: () => void;
+  hasLivePcm: () => boolean;
 }
 
 export interface StartVoiceCaptureOptions {
   onLevel?: (level: number) => void;
+  onPcm16k?: (samples: Float32Array, isSpeech: boolean) => void;
+  onVadTick?: (isSpeech: boolean) => void;
+  onSpeechStart?: () => void;
+  onSilencePause?: () => void;
   onAutoStop?: () => void;
   onTrackEnded?: () => void;
   maxDurationMs?: number;
+  /** Silence duration after speech before auto-submitting dictation (ms). */
+  silenceHangoverMs?: number;
+  /** Minimum continuous speech before silence auto-submit can fire (ms). */
+  minSpeechMs?: number;
 }
 
 export function isVoiceCaptureSupported(): boolean {
@@ -327,12 +340,33 @@ export async function startVoiceCapture(
   let rafId: number | undefined;
   let maxTimer: ReturnType<typeof setTimeout> | undefined;
   let meterCtx: AudioContext | undefined;
+  let pcmTap: PcmTapHandle | null = null;
+  let livePcmActive = false;
   let peakRms = 0;
   let sawAnalyserFrames = false;
+
+  // Adaptive dual-threshold hysteresis VAD for live PCM streaming & pause-to-submit.
+  // Recording PCM from sample 0 guarantees opening syllables are never clipped;
+  // a lower sustain threshold prevents soft syllables / sibilants from tripping pause mid-sentence.
+  const silenceHangoverMs = options.silenceHangoverMs ?? 2_000;
+  const minSpeechMs = options.minSpeechMs ?? 350;
+  const SPEECH_ONSET_HOLD_MS = 120;
+  let noiseFloor = 0.005;
+  let speechCandidateSince = 0;
+  let speechDetected = false;
+  let speechStartedAt = 0;
+  let lastVoiceAt = 0;
+  let currentSpeechFrame = false;
+  let pauseTriggered = false;
 
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    livePcmActive = false;
+    if (pcmTap) {
+      pcmTap.dispose();
+      pcmTap = null;
+    }
     if (rafId !== undefined) {
       cancelAnimationFrame(rafId);
       rafId = undefined;
@@ -354,7 +388,7 @@ export async function startVoiceCapture(
     }
   };
 
-  // Optional live audio-level meter for the scrolling waveform.
+  // Optional live audio-level meter + adaptive speech-band VAD + live 16 kHz PCM tap.
   const AudioCtx = getAudioContextConstructor();
   if (AudioCtx && typeof AudioCtx === 'function') {
     try {
@@ -363,24 +397,110 @@ export async function startVoiceCapture(
       void ctx.resume?.().catch(() => {});
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.6;
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.5;
       source.connect(analyser);
-      const samples = new Uint8Array(analyser.fftSize);
+
+      const timeData = new Uint8Array(analyser.fftSize);
+      const hasFreq =
+        typeof analyser.getByteFrequencyData === 'function' &&
+        typeof analyser.frequencyBinCount === 'number' &&
+        analyser.frequencyBinCount > 0;
+      const freqData = hasFreq ? new Uint8Array(analyser.frequencyBinCount) : undefined;
+      const sampleRate = ctx.sampleRate || 48_000;
+      const binHz = hasFreq ? sampleRate / analyser.fftSize : 0;
+      const speechLowBin = hasFreq ? Math.max(1, Math.floor(120 / binHz)) : 0;
+      const speechHighBin = hasFreq ? Math.min(analyser.frequencyBinCount - 1, Math.ceil(3400 / binHz)) : 0;
+      const highCapBin = hasFreq ? Math.min(analyser.frequencyBinCount - 1, Math.ceil(8000 / binHz)) : 0;
+
+      if (options.onPcm16k) {
+        void attachPcmTap(ctx, source, pcm16k => {
+          if (cleanedUp || stopped || cancelled) return;
+          // Push continuous PCM from t=0 so opening syllables are never clipped;
+          // isSpeech gates when LiveSpeechTranscriber actually dispatches STT requests.
+          options.onPcm16k?.(pcm16k, speechDetected && currentSpeechFrame);
+        }).then(handle => {
+          if (cleanedUp || stopped || cancelled) {
+            handle?.dispose();
+            return;
+          }
+          if (handle) {
+            pcmTap = handle;
+            livePcmActive = true;
+          }
+        });
+      }
+
       const tick = () => {
         if (cleanedUp) return;
-        analyser.getByteTimeDomainData(samples);
+        const now = Date.now();
+        analyser.getByteTimeDomainData(timeData);
         let sumSq = 0;
-        for (let i = 0; i < samples.length; i++) {
-          const normalized = (samples[i] - 128) / 128;
+        for (let i = 0; i < timeData.length; i++) {
+          const normalized = (timeData[i] - 128) / 128;
           sumSq += normalized * normalized;
         }
-        const rms = Math.sqrt(sumSq / samples.length);
+        const rms = Math.sqrt(sumSq / timeData.length);
         sawAnalyserFrames = true;
         if (rms > peakRms) peakRms = rms;
         // Boost typical speech RMS (~0.02-0.25) onto a pleasant visual [0..1] curve.
         const visualLevel = Math.min(1, Math.pow(Math.min(1, rms * 4.5), 0.72));
         options.onLevel?.(visualLevel);
+
+        let speechBandActive = true;
+        if (freqData && speechHighBin > speechLowBin && highCapBin > speechHighBin) {
+          analyser.getByteFrequencyData(freqData);
+          let speechSum = 0;
+          const speechCount = speechHighBin - speechLowBin + 1;
+          for (let i = speechLowBin; i <= speechHighBin; i++) speechSum += freqData[i];
+          let highSum = 0;
+          const highCount = highCapBin - speechHighBin;
+          for (let i = speechHighBin + 1; i <= highCapBin; i++) highSum += freqData[i];
+          const speechMean = speechSum / speechCount;
+          const highMean = highSum / highCount;
+          if (speechMean > 0 || highMean > 0) {
+            speechBandActive = speechMean >= highMean * 0.9;
+          }
+        }
+
+        // Dual-threshold hysteresis: higher threshold + speech-band check to start speaking,
+        // lower sustain threshold without high-band rejection so soft words & sibilants stay alive.
+        const onsetThreshold = Math.max(0.012, noiseFloor * 2.5);
+        const sustainThreshold = Math.max(0.007, noiseFloor * 1.7);
+        const isSpeechOnset = rms >= onsetThreshold && speechBandActive;
+        const isSpeechSustain = rms >= sustainThreshold;
+        currentSpeechFrame = speechDetected ? isSpeechSustain : isSpeechOnset;
+
+        if (!stopped && !cancelled && !pauseTriggered) {
+          if (!speechDetected) {
+            if (!isSpeechOnset) {
+              noiseFloor = noiseFloor * 0.97 + Math.min(0.025, rms) * 0.03;
+              speechCandidateSince = 0;
+            } else if (speechCandidateSince === 0) {
+              speechCandidateSince = now;
+            } else if (now - speechCandidateSince >= SPEECH_ONSET_HOLD_MS) {
+              speechDetected = true;
+              speechStartedAt = speechCandidateSince;
+              lastVoiceAt = now;
+              options.onVadTick?.(true);
+              options.onSpeechStart?.();
+            }
+          } else {
+            if (isSpeechSustain) {
+              lastVoiceAt = now;
+            }
+            options.onVadTick?.(isSpeechSustain);
+            if (
+              options.onSilencePause &&
+              now - speechStartedAt >= minSpeechMs &&
+              now - lastVoiceAt >= silenceHangoverMs
+            ) {
+              pauseTriggered = true;
+              options.onSilencePause();
+            }
+          }
+        }
+
         rafId = requestAnimationFrame(tick);
       };
       rafId = requestAnimationFrame(tick);
@@ -467,5 +587,5 @@ export async function startVoiceCapture(
     cleanup();
   };
 
-  return { stop, cancel };
+  return { stop, cancel, hasLivePcm: () => livePcmActive };
 }

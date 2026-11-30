@@ -86,6 +86,26 @@ test('Goals and Bookmarks preview usable authored records with valid combination
     for (const [bundle, path, rows] of [[goals,'goal',goalRows],[bookmarks,'bookmark',bookmarkRows]] as const) {
       for (const row of rows) assert.equal((await validateImportedSchema(bundle.schemas[bundle.definition.types[path].schema!],bundle.schemas,row)).valid, true);
     }
+
+    // Events fixtures stagger dates and venues across demo records so calendar and map previews show realistic spread.
+    const events = findModule('events')!.bundle;
+    const eventsInput = sampleAppPackage();
+    eventsInput.modules = [{ ...events, paths: protocolPaths(events) }];
+    eventsInput.manifest.bindings = [{
+      module: events.definition.module,
+      fingerprint: createHash('sha256').update(moduleFingerprintSource(events)).digest('hex'),
+      paths: ['event'],
+      permissions: ['read'],
+    }];
+    eventsInput.source.tsx = `import React from 'react';import {useRecords} from './bridge';export default function App(){const ev=useRecords('${events.definition.module}','event');return <main>{ev.records.length}</main>}`;
+    const eventsArtifact = await store.build(eventsInput);
+    const eventsFixtures = JSON.parse(Buffer.from(eventsArtifact.files.find(f => f.path === 'fixtures.json')!.data, 'base64').toString('utf8'));
+    const eventRows = eventsFixtures[events.definition.module + '#event'].map((row: any) => row.data);
+    assert.equal(eventRows.length, 3);
+    assert.equal(new Set(eventRows.map((row: any) => row.startsAt ?? row.startsOn)).size, 3);
+    for (const row of eventRows) {
+      assert.equal((await validateImportedSchema(events.schemas[events.definition.types.event.schema!], events.schemas, row)).valid, true);
+    }
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
@@ -330,6 +350,56 @@ test('build.mjs catches invalid bindings, read-only writes, unknown data sources
       assert.match(error.message, /only import react, \.\/bridge, leaflet, and lucide-react/);
       return true;
     });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('build.mjs rejects API-key-required or blocked map tile hosts and swapped Esri {z}/{x}/{y} tiles while allowing keyless tiles and Google Maps links', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-app-map-tile-checks-'));
+  const store = new MicroAppArtifactStore({ rootDir: join(dir, 'artifacts'), sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }) });
+  try {
+    const base = sampleAppPackage();
+    const withTile = (tileExpr: string, extraJsx = '') => ({
+      ...base,
+      source: {
+        ...base.source,
+        tsx: `import React, { useEffect, useRef } from 'react';
+          import L from 'leaflet';
+          export default function App() {
+            const ref = useRef<HTMLDivElement>(null);
+            useEffect(() => {
+              if (!ref.current) return;
+              const map = L.map(ref.current).setView([25.76, -80.19], 12);
+              L.tileLayer(${tileExpr}, { maxZoom: 19 }).addTo(map);
+              return () => { map.remove(); };
+            }, []);
+            return <main><div ref={ref} />${extraJsx}</main>;
+          }`,
+      },
+    });
+
+    // Keyless Esri {z}/{y}/{x}, OSM HOT {z}/{x}/{y}, and normal Google Maps external deep links build cleanly.
+    await store.build(withTile(
+      `'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'`,
+      `<a href="https://www.google.com/maps/search/?api=1&query=Miami">Open in Maps</a>`,
+    ));
+    await store.build(withTile(`'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png'`));
+
+    // Rejects CARTO (both string and template literal), Stadia, Mapbox, MapTiler, Thunderforest, Google tile/API hosts, Wikimedia, and swapped Esri {z}/{x}/{y}.
+    const rejectedCases: Array<[string, RegExp]> = [
+      [`'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png'`, /CARTO basemap tiles.*require an API key/],
+      ['`https://{s}.basemaps.cartocdn.com/${"dark_all"}/{z}/{x}/{y}{r}.png`', /CARTO basemap tiles.*require an API key/],
+      [`'https://tiles.stadiamaps.com/tiles/alidade_smooth/{z}/{x}/{y}{r}.png'`, /Stadia\/Stamen map tiles/],
+      [`'https://api.mapbox.com/styles/v1/mapbox/streets-v12/tiles/{z}/{x}/{y}'`, /Mapbox map tiles/],
+      [`'https://api.maptiler.com/maps/streets/{z}/{x}/{y}.png'`, /MapTiler map tiles/],
+      [`'https://tile.thunderforest.com/cycle/{z}/{x}/{y}.png'`, /Thunderforest map tiles/],
+      [`'https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}'`, /Google Maps API\/tile endpoints/],
+      [`'https://maps.googleapis.com/maps/api/staticmap?center=Miami'`, /Google Maps API\/tile endpoints/],
+      [`'https://maps.wikimedia.org/osm-intl/{z}/{x}/{y}.png'`, /Wikimedia map tiles/],
+      [`'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{x}/{y}'`, /\{z\}\/\{y\}\/\{x\}/],
+    ];
+    for (const [expr, expected] of rejectedCases) {
+      await assert.rejects(store.build(withTile(expr)), expected, `Expected ${expr} to be rejected`);
+    }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

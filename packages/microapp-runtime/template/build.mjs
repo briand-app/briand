@@ -43,7 +43,61 @@ function report(problems, more = 0) {
 }
 
 const disallowedElements = new Set(['script', 'object', 'embed']);
+const blockedMapTileRules = [
+  {
+    pattern: /basemaps\.cartocdn\.com/i,
+    reason: 'CARTO basemap tiles (basemaps.cartocdn.com) require an API key and render "API KEY REQUIRED" placeholders',
+  },
+  {
+    pattern: /tiles\.stadiamaps\.com|stamen-tiles[a-d-]*\.a\.ssl\.fastly\.net/i,
+    reason: 'Stadia/Stamen map tiles require an API key or are retired',
+  },
+  {
+    pattern: /(?:api|tiles)\.mapbox\.com/i,
+    reason: 'Mapbox map tiles require an access token',
+  },
+  {
+    pattern: /api\.maptiler\.com/i,
+    reason: 'MapTiler map tiles require an API key',
+  },
+  {
+    pattern: /tile\.thunderforest\.com/i,
+    reason: 'Thunderforest map tiles require an API key',
+  },
+  {
+    pattern: /maps\.googleapis\.com|(?:^|\/\/)mt[0-3]\.google\.com/i,
+    reason: 'Google Maps API/tile endpoints require an API key or are restricted',
+  },
+  {
+    pattern: /maps\.wikimedia\.org/i,
+    reason: 'Wikimedia map tiles block external browser requests (HTTP 403)',
+  },
+];
+const KEYLESS_TILE_HINT = 'Use keyless Esri ArcGIS tiles (https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x} — note {z}/{y}/{x} order) or OpenStreetMap HOT tiles (https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png) instead, and apply a CSS filter on .leaflet-tile-pane for dark mode.';
 let usesLeaflet = false;
+const reportedTileProblems = new Set();
+function inspectUrlLiteral(node, text, problems) {
+  if (!text) return;
+  for (const rule of blockedMapTileRules) {
+    if (rule.pattern.test(text)) {
+      const line = lineOf(node);
+      const key = `${line}:${rule.reason}`;
+      if (!reportedTileProblems.has(key)) {
+        reportedTileProblems.add(key);
+        problems.push(located(line, `${rule.reason}. ${KEYLESS_TILE_HINT}`));
+      }
+      return;
+    }
+  }
+  if (/arcgisonline\.com/i.test(text) && /\/tile\/\{z\}\/\{x\}\/\{y\}/i.test(text)) {
+    const line = lineOf(node);
+    const key = `${line}:esri-zxy`;
+    if (!reportedTileProblems.has(key)) {
+      reportedTileProblems.add(key);
+      problems.push(located(line, 'Esri ArcGIS tile URLs use {z}/{y}/{x} (row then column), not {z}/{x}/{y}. Change the tile URL to .../MapServer/tile/{z}/{y}/{x}.'));
+    }
+  }
+}
 function inspectSource(node, problems) {
   let specifier;
   if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) specifier = node.moduleSpecifier;
@@ -54,6 +108,12 @@ function inspectSource(node, problems) {
     } else if (specifier.text === 'leaflet' || specifier.text === 'leaflet/dist/leaflet.css') {
       usesLeaflet = true;
     }
+  }
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    inspectUrlLiteral(node, node.text, problems);
+  } else if (ts.isTemplateExpression(node)) {
+    const combined = node.head.text + node.templateSpans.map(span => '${expr}' + span.literal.text).join('');
+    inspectUrlLiteral(node, combined, problems);
   }
   if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
     const name = node.tagName.getText(generatedSource);

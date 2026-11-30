@@ -43,6 +43,7 @@ export interface BackgroundJob {
   publicationJob?: BackgroundJob;
   progress?: {
     text?: string;
+    answerReady?: boolean;
     activity?: string;
     steps?: JobProgressStep[];
     conversation?: Record<string, unknown>;

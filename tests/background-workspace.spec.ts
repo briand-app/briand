@@ -16,6 +16,10 @@ const appModules = ['stock-watchlists', 'tasks', 'bookmarks', 'contacts', 'pantr
 const [watchlist, tasks] = appModules;
 const STOCKS_PROTOCOL_URI = watchlist.protocol;
 const artifactFile = (path: string, text: string) => ({ path, data: Buffer.from(text).toString('base64'), size: Buffer.byteLength(text), sha256: 'test' });
+const samplePreviewJpeg = Buffer.from(
+  '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
+  'base64',
+).toString('base64');
 async function mockWorkspace(page: Page, options: { connected?: boolean; granted?: string[] } = {}) {
   await mockBrowserData(page, options);
   const granted = new Set(options.granted ?? [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol)]);
@@ -35,16 +39,16 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
   const requests: Array<{ path: string; method: string; body: any }> = [];
   const versionId = `v-${'a'.repeat(40)}`;
   const app = { schemaVersion: 1, appId: 'app-preview-ui', name: 'My watchlist', description: 'A personal dashboard.', status: 'preview', currentVersion: versionId, createdAt: date, updatedAt: date, manifest: { schemaVersion: 1, appId: 'app-preview-ui', name: 'My watchlist', description: 'A personal dashboard.', runtimeVersion: 1, bindings: [{ module: STOCKS_PROTOCOL_URI, fingerprint: 'example', paths: ['watchlist', 'watchlist/stock'], permissions: ['read'] }], dataSources: [] } };
-  const previewAppSource = `export function mountApp(container, host) {
-    const main = document.createElement('main');
-    const h2 = document.createElement('h2');
-    h2.textContent = 'Example preview';
-    main.append(h2);
-    container.replaceChildren(main);
-    host.onRendered?.(true, false);
-    return { updateWalletState() {}, notifyRecordsChanged() {}, unmount() { container.replaceChildren(); } };
-  }`;
-  const artifact = { appId: app.appId, versionId, digest: 'test', files: [artifactFile('manifest.json', JSON.stringify(app.manifest)), artifactFile('modules.json', JSON.stringify([watchlist])), artifactFile('fixtures.json', '{}'), artifactFile('styles.css', 'body{font-family:system-ui}main{padding:30px}'), artifactFile('app.js', previewAppSource)] };
+  const artifact: { appId: string; versionId: string; digest: string; files: ReturnType<typeof artifactFile>[]; previews?: Array<{ id: string; caption: string; width: number; height: number; viewport?: 'desktop' | 'mobile'; mimeType: 'image/jpeg'; data: string }> } = {
+    appId: app.appId,
+    versionId,
+    digest: 'test',
+    files: [artifactFile('manifest.json', JSON.stringify(app.manifest))],
+    previews: [
+      { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: samplePreviewJpeg },
+      { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: samplePreviewJpeg },
+    ],
+  };
   await page.route(url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'), async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method(), body = request.postDataJSON();
     requests.push({ path, method, body });
@@ -465,7 +469,9 @@ test('a save to two modules preselects both, then builds, previews and publishes
   mock.jobs[0].status = 'succeeded'; mock.jobs[0].result = { app:mock.app,versionId:mock.versionId };
   await page.reload();
   await build.getByRole('button',{name:'Preview app'}).click();
-  await expect(page.frameLocator('iframe[title="Micro-dapp preview"]').getByRole('heading', {name:'Example preview'})).toBeVisible();
+  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
+  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
+  await expect(page.locator('iframe')).toHaveCount(0);
   await page.getByRole('button', {name:'Close preview'}).click();
   await build.getByRole('button',{name:'Publish app'}).click();
   await expect(build).toContainText('Publishing');
@@ -538,7 +544,9 @@ test('a connector preview link opens the requested saved app version', async ({p
   const mock = await mockWorkspace(page);
   await page.goto(`/?view=apps&app=${mock.app.appId}&version=${mock.versionId}`);
   await expect(page.getByRole('dialog',{name:'My watchlist'})).toBeVisible();
-  await expect(page.frameLocator('iframe[title="Micro-dapp preview"]').getByRole('heading',{name:'Example preview'})).toBeVisible();
+  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
+  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
+  await expect(page.locator('iframe')).toHaveCount(0);
 });
 
 for (const access of ['existing', 'automatic']) {
@@ -564,14 +572,15 @@ for (const access of ['existing', 'automatic']) {
   });
 }
 
-test('an app preview renders sample data and keeps optional actions tucked away', async ({ page }, testInfo) => {
+test('an app preview renders demo screenshots and keeps optional actions tucked away', async ({ page }, testInfo) => {
   const mock = await mockWorkspace(page); await page.goto('/?view=apps');
   const previewButton = page.getByRole('button', {name:'Preview app'});
   await expect(previewButton).toBeVisible();
   await page.screenshot({path:`/tmp/briand-app-library-${testInfo.project.name}.png`,fullPage:true});
   await previewButton.click();
-  await expect(page.frameLocator('iframe[title="Micro-dapp preview"]').getByRole('heading', { name: 'Example preview' })).toBeVisible();
-  await expect(page.getByText('Preview with sample data')).toBeVisible();
+  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
+  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
+  await expect(page.locator('iframe')).toHaveCount(0);
   await expect(page.getByRole('button', {name:'Export source'})).toBeHidden();
   await page.getByText('App options', {exact:true}).click();
   await expect(page.getByRole('button', {name:'Export source'})).toBeVisible();
@@ -581,93 +590,55 @@ test('an app preview renders sample data and keeps optional actions tucked away'
   await expect(previewButton).toBeFocused();
 });
 
-test('the embedded preview validates edits against the selected module before returning a sample receipt', async ({page}) => {
-  const { app, artifact, versionId, requests } = await mockWorkspace(page);
-  app.manifest.bindings[0].permissions.push('write');
-  const previewApp = `export function mountApp(container, host) {
-    const args = { module: ${JSON.stringify(watchlist.protocol)}, path: 'watchlist' };
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = 'Add watchlist';
-    button.addEventListener('click', async () => {
-      try {
-        try {
-          await host.request('records.create', { ...args, data: {} });
-          button.textContent = 'Unexpected receipt';
-          return;
-        } catch (err) {
-          const msg = String(err?.message ?? err);
-          if (!msg.includes('name')) {
-            button.textContent = msg || 'Unexpected receipt';
-            return;
-          }
-        }
-        const receipt = await host.request('records.create', { ...args, data: { name: 'Weekly research' } });
-        if (receipt?.recordId && receipt.contextId === receipt.recordId) {
-          const listed = await host.request('records.list', args);
-          button.textContent = listed.records.map(row => row.data.name).join(', ');
-        } else {
-          button.textContent = 'Unexpected receipt';
-        }
-      } catch (err) {
-        button.textContent = String(err?.message ?? err) || 'Unexpected receipt';
-      }
-    });
-    container.replaceChildren(button);
-    host.onRendered?.(true, false);
-    return { updateWalletState() {}, notifyRecordsChanged() {}, unmount() { container.replaceChildren(); } };
-  }`;
-  artifact.files = artifact.files.map(file => file.path === 'app.js' ? artifactFile(file.path, previewApp)
-    : file.path === 'manifest.json' ? artifactFile(file.path, JSON.stringify(app.manifest)) : file);
+test('an app version without captured screenshots shows a clear empty state with no iframe', async ({ page }) => {
+  const { app, artifact, versionId } = await mockWorkspace(page);
+  artifact.previews = [];
   await page.goto(`/?view=apps&app=${app.appId}&version=${versionId}`);
-  const preview = page.frameLocator('iframe[title="Micro-dapp preview"]');
-  await preview.getByRole('button', {name:'Add watchlist'}).click();
-  await expect(preview.getByRole('button', {name:'Weekly research'})).toBeVisible();
-  expect(requests.some(request => request.path === '/__dwn-test/wallet/connect')).toBe(false);
+  await expect(page.getByText('Preview screenshots aren’t available for this version yet.')).toBeVisible();
+  await expect(page.locator('iframe')).toHaveCount(0);
 });
 
-test('an app preview with captured screenshots renders the demo screenshot gallery and external service disclosure', async ({ page }) => {
+test('an app preview renders desktop and mobile demo screenshots with viewport framing and external service disclosure', async ({ page }) => {
   const { app, artifact, versionId } = await mockWorkspace(page);
   (app.manifest as { dataSources: unknown[] }).dataSources = [
     {
-      id: 'osm-tiles',
-      label: 'OpenStreetMap Tiles',
+      id: 'esri-topo-tiles',
+      label: 'Esri ArcGIS World Topo Tiles',
       purpose: 'display interactive map tiles',
-      url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
       format: 'text',
     },
   ];
-  const sampleJpeg = Buffer.from(
-    '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
-    'base64',
-  ).toString('base64');
-  artifact.files = artifact.files.map(file =>
-    file.path === 'manifest.json' ? artifactFile(file.path, JSON.stringify(app.manifest)) : file,
-  );
-  (artifact as typeof artifact & { previews?: unknown[] }).previews = [
-    { id: 'overview', caption: 'Overview (demo data)', width: 1280, height: 800, mimeType: 'image/jpeg', data: sampleJpeg },
-    { id: 'map-view', caption: 'Map View (demo data)', width: 1280, height: 800, mimeType: 'image/jpeg', data: sampleJpeg },
+  artifact.files = [artifactFile('manifest.json', JSON.stringify(app.manifest))];
+  artifact.previews = [
+    { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: samplePreviewJpeg },
+    { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: samplePreviewJpeg },
+    { id: 'desktop-map-view', caption: 'Desktop · Map View (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: samplePreviewJpeg },
   ];
 
   await page.goto(`/?view=apps&app=${app.appId}&version=${versionId}`);
 
   await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
-  await expect(page.locator('iframe[title="Micro-dapp preview"]')).toHaveCount(0);
-  await expect(page.getByText('1 / 2')).toBeVisible();
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Overview (demo data)');
+  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.getByText('1 / 3')).toBeVisible();
+  await expect(page.locator('.app-viewport-badge')).toHaveText('Desktop');
+  await expect(page.locator('.app-screenshot-stage')).toHaveClass(/is-desktop/);
+  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
   await expect(page.getByText('External services used by this app')).toBeVisible();
-  await expect(page.getByText('https://tile.openstreetmap.org/{z}/{x}/{y}.png')).toBeVisible();
+  await expect(page.getByText('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}')).toBeVisible();
   await expect(page.getByText('display interactive map tiles')).toBeVisible();
 
   await page.getByRole('button', { name: 'Next screenshot' }).click();
-  await expect(page.getByText('2 / 2')).toBeVisible();
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Map View (demo data)');
+  await expect(page.getByText('2 / 3')).toBeVisible();
+  await expect(page.locator('.app-viewport-badge')).toHaveText('Mobile');
+  await expect(page.locator('.app-screenshot-stage')).toHaveClass(/is-mobile/);
+  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Mobile · Overview (sample data)');
 
   await page.getByRole('button', { name: 'Previous screenshot' }).click();
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Overview (demo data)');
+  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
 
-  await page.getByRole('button', { name: 'Map View (demo data)' }).click();
-  await expect(page.getByText('2 / 2')).toBeVisible();
+  await page.getByRole('button', { name: 'Desktop · Map View (sample data)' }).click();
+  await expect(page.getByText('3 / 3')).toBeVisible();
 });
 
 
@@ -1603,7 +1574,7 @@ test('launched apps can be edited directly from Your apps library with added mod
   expect(submitted.interactive).toBeUndefined();
 });
 
-test('embedded app preview works when the parent document enforces production script-src self CSP', async ({ page }) => {
+test('screenshot-only app preview works under strict production CSP with zero iframes or violations', async ({ page }) => {
   await mockWorkspace(page);
   await page.addInitScript(() => {
     (window as any).__cspViolations = [];
@@ -1620,17 +1591,13 @@ test('embedded app preview works when the parent document enforces production sc
     const headers = {
       ...response.headers(),
       'x-frame-options': 'DENY',
-      // Keep blob: excluded from the parent script-src (same restriction that broke srcdoc)
-      // while permitting Vite dev mode's inline React Refresh preamble and HMR ws: on '/'.
       'content-security-policy': "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: ws:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
     };
     await route.fulfill({ response, headers });
   });
-  let previewHeaders: Record<string, string> | undefined;
-  page.on('response', response => {
-    if (new URL(response.url()).pathname === '/assets/microapp-preview.html') {
-      previewHeaders = response.headers();
-    }
+  let requestedPreviewIframe = false;
+  page.on('request', req => {
+    if (new URL(req.url()).pathname.includes('microapp-preview')) requestedPreviewIframe = true;
   });
   const errors: string[] = [];
   page.on('pageerror', err => errors.push(`pageerror: ${err.message}`));
@@ -1646,9 +1613,9 @@ test('embedded app preview works when the parent document enforces production sc
   });
   await page.goto('/?view=apps');
   await page.getByRole('button', { name: 'Preview app' }).click();
-  await expect(page.frameLocator('iframe[title="Micro-dapp preview"]').getByRole('heading', { name: 'Example preview' })).toBeVisible();
-  expect(previewHeaders?.['x-frame-options']).toBe('SAMEORIGIN');
-  expect(previewHeaders?.['content-security-policy']).toContain("script-src 'self' blob:");
+  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
+  await expect(page.locator('iframe')).toHaveCount(0);
+  expect(requestedPreviewIframe).toBe(false);
   expect(await page.evaluate(() => (window as any).__cspViolations)).toEqual([]);
   expect(errors).toEqual([]);
 });

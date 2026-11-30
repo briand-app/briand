@@ -9,7 +9,7 @@ import { moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
-import { sanitizePreviewScreenshots } from './microapp-screenshots.js';
+import { DESKTOP_VIEWPORT, MOBILE_VIEWPORT, sanitizePreviewScreenshots } from './microapp-screenshots.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
 function createMapTabsBuildPackage(): AppBuildPackage {
@@ -31,9 +31,9 @@ function createMapTabsBuildPackage(): AppBuildPackage {
       dataSources: [
         {
           id: 'tiles',
-          label: 'OpenStreetMap Tiles',
+          label: 'Esri ArcGIS World Topo Tiles',
           purpose: 'display interactive map tiles',
-          url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+          url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
           format: 'text',
         },
       ],
@@ -43,20 +43,34 @@ function createMapTabsBuildPackage(): AppBuildPackage {
       tsx: `import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { useWallet } from './bridge';
+import { useRecords, useWallet } from './bridge';
+
+function MapCanvas() {
+  const mapEl = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!mapEl.current) return;
+    const map = L.map(mapEl.current).setView([25.7743, -80.1918], 12);
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }).addTo(map);
+    L.circleMarker([25.7743, -80.1918], { radius: 8 }).addTo(map);
+    return () => { map.remove(); };
+  }, []);
+  return <div ref={mapEl} className="map-canvas" />;
+}
 
 export default function App() {
   const wallet = useWallet();
+  const { records } = useRecords('${STOCKS_PROTOCOL_URI}', 'holding');
   const [tab, setTab] = useState<'list' | 'map'>('list');
-  const mapEl = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (tab !== 'map' || !mapEl.current) return;
-    const map = L.map(mapEl.current).setView([28.5383, -81.3792], 12);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18 }).addTo(map);
-    L.circleMarker([28.5383, -81.3792], { radius: 8 }).addTo(map);
-    return () => { map.remove(); };
-  }, [tab]);
+  if (!wallet.connected && !wallet.demo) {
+    return (
+      <main className="splash-screen">
+        <h1>{wallet.appName}</h1>
+        <p>{wallet.appDescription}</p>
+        <button type="button" onClick={() => wallet.connect()}>Connect wallet</button>
+      </main>
+    );
+  }
 
   return (
     <main className="app-shell">
@@ -69,12 +83,12 @@ export default function App() {
       </header>
       {tab === 'list' ? (
         <section>
-          <h2>Overview Stops</h2>
-          <ul><li>Downtown Orlando</li><li>Universal Orlando</li></ul>
+          <h2>Overview Stops ({records.length})</h2>
+          <ul>{records.map(r => <li key={r.id}>{String(r.data.symbol ?? r.id)}</li>)}</ul>
         </section>
       ) : (
         <section>
-          <div ref={mapEl} className="map-canvas" />
+          <MapCanvas />
         </section>
       )}
     </main>
@@ -82,28 +96,40 @@ export default function App() {
 }
 `,
       css: `
-.app-shell { font-family: system-ui, sans-serif; padding: 20px; background: #fbf8f2; color: #17182b; min-height: 100vh; }
-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+:root { --bg: #fbf8f2; --ink: #17182b; --card: #ffffff; }
+:root[data-theme="dark"] { --bg: #12151f; --ink: #f3f0e8; --card: #1d2230; }
+.app-shell { font-family: system-ui, sans-serif; padding: 20px; background: var(--bg); color: var(--ink); min-height: 100dvh; }
+.splash-screen { font-family: system-ui, sans-serif; min-height: 100dvh; display: grid; place-content: center; gap: 12px; background: #14242b; color: #f7efe2; text-align: center; padding: 24px; }
+header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
 nav { display: flex; gap: 8px; }
+li { background: var(--card); padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; }
 .map-canvas { width: 100%; height: 520px; border-radius: 12px; border: 1px solid #d5cebe; }
+@media (max-width: 768px) { .app-shell { padding: 14px; } .map-canvas { height: 360px; } }
 `,
     },
   };
 }
 
-test('sanitizePreviewScreenshots drops invalid entries and preserves valid JPEGs within limits', () => {
+test('sanitizePreviewScreenshots drops invalid entries, preserves viewport metadata, and keeps valid JPEGs within limits', () => {
   const jpegData = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
   const cleaned = sanitizePreviewScreenshots([
     null,
     { id: '../bad', caption: 'Bad', width: 100, height: 100, mimeType: 'image/jpeg', data: jpegData },
-    { id: 'overview', caption: 'Overview (demo data)', width: 1280, height: 800, mimeType: 'image/jpeg', data: jpegData },
+    { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: jpegData },
+    { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: jpegData },
+    { id: 'unknown-vp', caption: 'Legacy shot', width: 1280, height: 800, viewport: 'tablet', mimeType: 'image/jpeg', data: jpegData },
     { id: 'too-big', caption: 'Too Big', width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.alloc(410_000, 1).toString('base64') },
   ]);
-  assert.equal(cleaned.length, 1);
-  assert.equal(cleaned[0]?.id, 'overview');
+  assert.equal(cleaned.length, 3);
+  assert.equal(cleaned[0]?.id, 'desktop-overview');
+  assert.equal(cleaned[0]?.viewport, 'desktop');
+  assert.equal(cleaned[1]?.id, 'mobile-overview');
+  assert.equal(cleaned[1]?.viewport, 'mobile');
+  assert.equal(cleaned[2]?.id, 'unknown-vp');
+  assert.equal(cleaned[2]?.viewport, undefined);
 });
 
-test('MicroAppArtifactStore captures offline demo screenshots without changing artifact digest', async () => {
+test('MicroAppArtifactStore captures desktop, mobile, interactive view, dark mode, and connect-screen demo screenshots without changing artifact digest', async () => {
   const baseDir = await mkdtemp(join(tmpdir(), 'briand-shots-'));
   try {
     const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'lots'), useBwrap: false });
@@ -117,17 +143,24 @@ test('MicroAppArtifactStore captures offline demo screenshots without changing a
     assert.equal(plain.previews, undefined);
     assert.equal(withShots.digest, plain.digest);
     assert.equal(withShots.versionId, plain.versionId);
-    assert.ok((withShots.previews?.length ?? 0) >= 2, `Expected >= 2 preview screenshots, got ${withShots.previews?.length ?? 0}`);
+    assert.ok((withShots.previews?.length ?? 0) >= 4, `Expected >= 4 preview screenshots, got ${withShots.previews?.length ?? 0}`);
 
     for (const shot of withShots.previews!) {
       assert.equal(shot.mimeType, 'image/jpeg');
-      assert.equal(shot.width, 1280);
-      assert.equal(shot.height, 800);
+      assert.ok(shot.viewport === 'desktop' || shot.viewport === 'mobile');
+      const expectedDims = shot.viewport === 'mobile' ? MOBILE_VIEWPORT : DESKTOP_VIEWPORT;
+      assert.equal(shot.width, expectedDims.width);
+      assert.equal(shot.height, expectedDims.height);
       const bytes = Buffer.from(shot.data, 'base64');
       assert.equal(bytes[0], 0xff);
       assert.equal(bytes[1], 0xd8);
     }
-    assert.ok(withShots.previews!.some(shot => /map/i.test(shot.caption)), 'Expected a captured screenshot for Map View tab');
+
+    assert.ok(withShots.previews!.some(shot => shot.id === 'desktop-overview' && shot.viewport === 'desktop'), 'Expected desktop overview screenshot');
+    assert.ok(withShots.previews!.some(shot => shot.id === 'mobile-overview' && shot.viewport === 'mobile'), 'Expected mobile overview screenshot');
+    assert.ok(withShots.previews!.some(shot => /map/i.test(shot.caption) && shot.viewport === 'desktop'), 'Expected interactive Map View screenshot');
+    assert.ok(withShots.previews!.some(shot => shot.id === 'desktop-dark'), 'Expected dark mode screenshot');
+    assert.ok(withShots.previews!.some(shot => shot.id === 'connect-screen'), 'Expected connect/splash screen screenshot');
 
     const persisted = await shotStore.read(withShots.appId, withShots.versionId);
     assert.equal(persisted.previews?.length, withShots.previews!.length);

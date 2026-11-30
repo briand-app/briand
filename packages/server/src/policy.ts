@@ -114,18 +114,36 @@ export class GuardedInferenceProvider implements InferenceProvider {
     let unreturnedToolUsage=zero();
     try {
       progress('input', 'running', 'Checking your request');
-      if (!await state.check('input', { request: intent }, intent)) {
+      const hasContext = history.length > 0 || memories.length > 0 || attachments.length > 0;
+      if (this.containsSecret({ request: intent })) {
+        state.audit.decisions.push({ stage: 'input', allowed: false, categories: ['privacy-credentials'], durationMs: 0 });
         progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
         const blocked = this.blocked(state.audit, started); emit({ type: 'delta', content: blocked.content }); return blocked;
       }
-      progress('input', 'completed', 'Request checked');
-      if (history.length || memories.length || attachments.length) {
+      if (hasContext) {
         progress('context', 'running', 'Checking recalled context');
-        if (!await state.check('context', { history, memories, attachments }, intent)) {
+        const [inputAllowed, contextAllowed] = await Promise.all([
+          state.check('input', { request: intent }, intent),
+          state.check('context', { history, memories, attachments }, intent),
+        ]);
+        if (!inputAllowed) {
+          progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
+          const blocked = this.blocked(state.audit, started); emit({ type: 'delta', content: blocked.content }); return blocked;
+        }
+        progress('input', 'completed', 'Request checked');
+        if (!contextAllowed) {
           // Quarantine rather than rewriting potentially hostile source material.
           history = []; memories = []; attachments = []; state.audit.contextQuarantined = true;
           progress('context', 'blocked', 'Some stored context was excluded from this reply');
-        } else progress('context', 'completed', 'Recalled context checked');
+        } else {
+          progress('context', 'completed', 'Recalled context checked');
+        }
+      } else {
+        if (!await state.check('input', { request: intent }, intent)) {
+          progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
+          const blocked = this.blocked(state.audit, started); emit({ type: 'delta', content: blocked.content }); return blocked;
+        }
+        progress('input', 'completed', 'Request checked');
       }
       const tools = input.tools?.map(tool => ({ ...tool, execute: async (args: Record<string, unknown>, context: { signal: AbortSignal; callId: string }) => {
         // The task is the original current request, not instructions retrieved by the agent.
@@ -160,7 +178,13 @@ export class GuardedInferenceProvider implements InferenceProvider {
       if (state.unavailable()) throw state.unavailable();
       progress('output', 'running', 'Checking the response before sharing it');
       const outputForCheck = {
-        ...result,
+        content: result.content,
+        actions: result.actions,
+        reasoningDetails: result.reasoningDetails,
+        subagents: result.subagents,
+        ...(result.sources?.length ? { sources: result.sources } : {}),
+        generationIds: result.generationIds,
+        finishReason: result.finishReason,
         toolRuns: result.toolRuns.map(tr => ({ id: tr.id, name: tr.name, status: tr.status })),
       };
       if (!await state.check('output', outputForCheck, intent)) {

@@ -327,21 +327,16 @@ test('open tabs hear about their own job changes over one stream, which ends whe
  }finally{if(!closed)await h.close();}
 });
 
-test('server/app sets preview CSP and SAMEORIGIN only on /assets/microapp-preview.html while keeping / strict',async()=>{
+test('server/app enforces strict script-src self and DENY framing on all routes without preview-iframe relaxation',async()=>{
  const h=await harness();
  try{
-  const previewRes=await fetch(h.url+'/assets/microapp-preview.html');
-  assert.equal(previewRes.headers.get('x-frame-options'),'SAMEORIGIN');
-  assert.equal(previewRes.headers.get('cache-control'),'public, max-age=0, must-revalidate');
-  const previewCsp=previewRes.headers.get('content-security-policy')??'';
-  assert.match(previewCsp,/script-src 'self' blob:/);
-  assert.match(previewCsp,/frame-ancestors 'self'/);
-
-  const rootRes=await fetch(h.url+'/');
-  assert.equal(rootRes.headers.get('x-frame-options'),'DENY');
-  const rootCsp=rootRes.headers.get('content-security-policy')??'';
-  assert.match(rootCsp,/script-src 'self'(?:;|$)/);
-  assert.match(rootCsp,/frame-ancestors 'none'/);
+  for(const path of ['/','/assets/microapp-preview.html']){
+   const res=await fetch(h.url+path);
+   assert.equal(res.headers.get('x-frame-options'),'DENY');
+   const csp=res.headers.get('content-security-policy')??'';
+   assert.match(csp,/script-src 'self'(?:;|$)/);
+   assert.match(csp,/frame-ancestors 'none'/);
+  }
  }finally{await h.close();}
 });
 

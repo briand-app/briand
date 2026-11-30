@@ -9,11 +9,14 @@ import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 
-export const MAX_PREVIEW_SCREENSHOTS = 4;
+export const MAX_PREVIEW_SCREENSHOTS = 6;
 export const MAX_PREVIEW_BYTES_EACH = 400_000;
-export const MAX_PREVIEW_BYTES_TOTAL = 2_000_000;
+export const MAX_PREVIEW_BYTES_TOTAL = 2_400_000;
 
-const DEFAULT_TIMEOUT_MS = 25_000;
+export const DESKTOP_VIEWPORT = { width: 1280, height: 800 } as const;
+export const MOBILE_VIEWPORT = { width: 390, height: 844 } as const;
+
+const DEFAULT_TIMEOUT_MS = 45_000;
 const CHROMIUM_ARGS = [
   '--no-sandbox',
   '--disable-setuid-sandbox',
@@ -41,56 +44,51 @@ const MIME_BY_EXT: Record<string, string> = {
 
 const OFFLINE_TILE_SVG = [
   '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">',
-  '<rect width="256" height="256" fill="#f3efe4"/>',
-  '<rect x="18" y="24" width="84" height="62" rx="10" fill="#e1ecd6"/>',
-  '<path d="M0 96 H256 M0 184 H256 M92 0 V256 M192 0 V256" stroke="#ded6c6" stroke-width="6"/>',
-  '<path d="M0 144 C72 132, 168 158, 256 138" stroke="#c8d9eb" stroke-width="10" fill="none"/>',
+  '<rect width="256" height="256" fill="#f2efe8"/>',
+  '<rect x="16" y="20" width="84" height="58" rx="8" fill="#dcebd0"/>',
+  '<rect x="162" y="156" width="76" height="68" rx="8" fill="#dcebd0"/>',
+  '<g fill="#e7e1d5">',
+  '<rect x="114" y="22" width="44" height="26" rx="3"/><rect x="172" y="22" width="60" height="32" rx="3"/>',
+  '<rect x="18" y="106" width="54" height="34" rx="3"/><rect x="112" y="106" width="64" height="28" rx="3"/>',
+  '<rect x="26" y="196" width="52" height="38" rx="3"/>',
+  '</g>',
+  '<path d="M0 92 H256 M0 182 H256 M96 0 V256 M196 0 V256" stroke="#ffffff" stroke-width="7"/>',
+  '<path d="M0 92 H256 M96 0 V256" stroke="#e4c99b" stroke-width="2.5"/>',
+  '<path d="M0 148 C68 134, 168 164, 256 140" stroke="#bad4ea" stroke-width="14" fill="none"/>',
   '</svg>',
 ].join('');
 
-const DEMO_PHOTON_GEOJSON = {
-  type: 'FeatureCollection',
-  features: [
-    {
-      type: 'Feature',
-      geometry: { type: 'Point', coordinates: [-81.3792, 28.5383] },
-      properties: { name: 'Downtown Orlando', city: 'Orlando', state: 'Florida', country: 'United States' },
-    },
-    {
-      type: 'Feature',
-      geometry: { type: 'Point', coordinates: [-81.4678, 28.4743] },
-      properties: { name: 'Universal Orlando', city: 'Orlando', state: 'Florida', country: 'United States' },
-    },
-    {
-      type: 'Feature',
-      geometry: { type: 'Point', coordinates: [-81.5812, 28.4195] },
-      properties: { name: 'Lake Buena Vista', city: 'Orlando', state: 'Florida', country: 'United States' },
-    },
-  ],
-};
+const DEMO_GEO_POINTS = [
+  { lon: -80.1918, lat: 25.7743, name: 'Downtown Arts District', city: 'Miami', state: 'Florida', country: 'United States' },
+  { lon: -80.1335, lat: 25.7955, name: 'Waterfront Pavilion', city: 'Miami Beach', state: 'Florida', country: 'United States' },
+  { lon: -80.1993, lat: 25.8011, name: 'Wynwood Walls Plaza', city: 'Miami', state: 'Florida', country: 'United States' },
+  { lon: -80.1929, lat: 25.8132, name: 'Design District Gallery', city: 'Miami', state: 'Florida', country: 'United States' },
+  { lon: -80.2374, lat: 25.7271, name: 'Bayfront Terrace', city: 'Coconut Grove', state: 'Florida', country: 'United States' },
+] as const;
 
-const DEMO_NOMINATIM_RESULTS = [
-  { lat: '28.5383', lon: '-81.3792', display_name: 'Orlando, Orange County, Florida, United States' },
-  { lat: '28.4743', lon: '-81.4678', display_name: 'Universal Orlando, Orlando, Florida, United States' },
-];
+function pickDemoGeoPoints(query: string) {
+  const digest = createHash('sha256').update(query.trim().toLowerCase() || 'default').digest();
+  const offset = digest[0]! % DEMO_GEO_POINTS.length;
+  return Array.from({ length: 3 }, (_, i) => DEMO_GEO_POINTS[(offset + i) % DEMO_GEO_POINTS.length]!);
+}
 
 const DEMO_WEATHER_JSON = {
-  latitude: 28.54,
-  longitude: -81.38,
+  latitude: 25.77,
+  longitude: -80.19,
   timezone: 'America/New_York',
-  current: { temperature_2m: 24.5, weather_code: 1, wind_speed_10m: 9.2 },
+  current: { temperature_2m: 25.2, weather_code: 1, wind_speed_10m: 9.2 },
   daily: {
-    time: ['2026-11-27', '2026-11-28', '2026-11-29'],
-    temperature_2m_max: [26.4, 27.1, 25.8],
-    temperature_2m_min: [15.9, 16.3, 15.1],
-    weather_code: [1, 2, 0],
+    time: ['2026-06-10', '2026-06-11', '2026-06-12', '2026-06-13'],
+    temperature_2m_max: [27.4, 28.1, 26.8, 27.0],
+    temperature_2m_min: [19.9, 20.3, 19.1, 19.5],
+    weather_code: [1, 2, 0, 1],
   },
 };
 
 const DEMO_FX_JSON = {
   amount: 1,
   base: 'USD',
-  date: '2026-11-27',
+  date: '2026-06-10',
   rates: { EUR: 0.92, GBP: 0.79, JPY: 152.4, CAD: 1.39 },
 };
 
@@ -106,6 +104,7 @@ export function sanitizePreviewScreenshots(raw: unknown): AppPreviewScreenshot[]
     const caption = typeof item.caption === 'string' ? item.caption.trim().slice(0, 120) : '';
     const width = item.width;
     const height = item.height;
+    const viewport = item.viewport === 'desktop' || item.viewport === 'mobile' ? item.viewport : undefined;
     const mimeType = item.mimeType;
     const data = typeof item.data === 'string' ? item.data.trim() : '';
 
@@ -135,6 +134,7 @@ export function sanitizePreviewScreenshots(raw: unknown): AppPreviewScreenshot[]
       caption,
       width: width as number,
       height: height as number,
+      ...(viewport ? { viewport } : {}),
       mimeType: 'image/jpeg',
       data: decoded.toString('base64'),
     });
@@ -193,15 +193,21 @@ async function startDistServer(distDir: string): Promise<{ server: Server; baseU
 function isMapTileRequest(parsed: URL): boolean {
   const host = parsed.hostname.toLowerCase();
   if (
+    host === 'server.arcgisonline.com' ||
+    host.endsWith('.arcgisonline.com') ||
     host === 'tile.openstreetmap.org' ||
     host.endsWith('.tile.openstreetmap.org') ||
-    host.endsWith('.basemaps.cartocdn.com') ||
+    host.endsWith('.tile.openstreetmap.fr') ||
+    host === 'tile.openstreetmap.de' ||
     host.endsWith('.tile.opentopomap.org') ||
     /\.tile\./i.test(host)
   ) {
     return true;
   }
-  return /\/\d+\/\d+\/\d+(?:@\d+x)?\.(?:png|jpg|jpeg|webp)(?:\?|$)/i.test(parsed.pathname);
+  return (
+    /\/MapServer\/tile\/\d+\/\d+\/\d+(?:\?|$)/i.test(parsed.pathname) ||
+    /\/\d+\/\d+\/\d+(?:@\d+x)?\.(?:png|jpg|jpeg|webp)(?:\?|$)/i.test(parsed.pathname)
+  );
 }
 
 async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> {
@@ -226,20 +232,45 @@ async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> 
 
   const host = parsed.hostname.toLowerCase();
   if (host === 'photon.komoot.io') {
+    const pts = pickDemoGeoPoints(parsed.searchParams.get('q') ?? '');
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
       headers: cors,
-      body: JSON.stringify(DEMO_PHOTON_GEOJSON),
+      body: JSON.stringify({
+        type: 'FeatureCollection',
+        features: pts.map(p => ({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
+          properties: { name: p.name, city: p.city, state: p.state, country: p.country },
+        })),
+      }),
     });
     return;
   }
   if (host === 'nominatim.openstreetmap.org') {
+    const pts = pickDemoGeoPoints(parsed.searchParams.get('q') ?? '');
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
       headers: cors,
-      body: JSON.stringify(DEMO_NOMINATIM_RESULTS),
+      body: JSON.stringify(pts.map(p => ({
+        lat: String(p.lat),
+        lon: String(p.lon),
+        display_name: `${p.name}, ${p.city}, ${p.state}, ${p.country}`,
+      }))),
+    });
+    return;
+  }
+  if (host === 'geocoding-api.open-meteo.com') {
+    const pt = pickDemoGeoPoints(parsed.searchParams.get('name') ?? '')[0]!;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: cors,
+      body: JSON.stringify({
+        results: [{ name: pt.city, latitude: pt.lat, longitude: pt.lon, country: pt.country, country_code: 'US', admin1: pt.state, timezone: 'America/New_York' }],
+      }),
     });
     return;
   }
@@ -284,7 +315,7 @@ async function findSafeViewCandidates(page: Page, seenLabels: Set<string>): Prom
       if ((el as HTMLButtonElement).disabled) continue;
       if (el.getAttribute('aria-disabled') === 'true') continue;
       if (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true') continue;
-      if (el.closest('[hidden]') || el.closest('.leaflet-control-container')) continue;
+      if (el.closest('[hidden]') || el.closest('.leaflet-control-container') || el.closest('#runtime-dock')) continue;
 
       const style = getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
@@ -329,19 +360,43 @@ function slugId(label: string, fallback: string): string {
   return cleaned || fallback;
 }
 
+async function attachOfflineRoutes(page: Page, baseUrl: string): Promise<void> {
+  await page.route('https://**', route => void fulfillOfflineRoute(route, route.request().url()));
+  await page.route('http://**', route => {
+    const url = route.request().url();
+    if (url.startsWith(`${baseUrl}/`) || url === baseUrl) {
+      return void route.continue();
+    }
+    return void route.abort();
+  });
+}
+
+async function waitForAppSettled(page: Page, settleMs = 550): Promise<void> {
+  await page.waitForFunction(
+    () => {
+      const app = document.getElementById('app');
+      if (app && !app.hidden && (app.children.length > 0 || (app.textContent?.trim().length ?? 0) > 0)) return true;
+      const welcome = document.getElementById('runtime-welcome');
+      if (welcome && !welcome.hidden && (welcome.textContent?.trim().length ?? 0) > 0) return true;
+      return false;
+    },
+    { timeout: 15_000 },
+  ).catch(() => {});
+  await page.waitForTimeout(settleMs);
+}
+
 export async function captureAppPreviews(
   distDir: string,
   options?: { manifest?: PersonalAppManifest; timeoutMs?: number; maxScreenshots?: number },
 ): Promise<AppPreviewScreenshot[]> {
   const timeoutMs = Math.max(5_000, options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const maxScreenshots = Math.max(1, Math.min(MAX_PREVIEW_SCREENSHOTS, options?.maxScreenshots ?? MAX_PREVIEW_SCREENSHOTS));
-  const width = 1280;
-  const height = 800;
 
   let timedOut = false;
   let server: Server | undefined;
   let browser: Browser | undefined;
   let context: BrowserContext | undefined;
+  const shots: AppPreviewScreenshot[] = [];
 
   const timer = setTimeout(() => {
     timedOut = true;
@@ -359,96 +414,125 @@ export async function captureAppPreviews(
       ...(executablePath ? { executablePath } : {}),
       args: CHROMIUM_ARGS,
     });
-    if (timedOut) return [];
+    if (timedOut) return sanitizePreviewScreenshots(shots);
 
+    const seenHashes = new Set<string>();
+    let totalBytes = 0;
+
+    const takeShot = async (
+      page: Page,
+      id: string,
+      caption: string,
+      viewport: 'desktop' | 'mobile',
+      dims: { width: number; height: number },
+    ): Promise<boolean> => {
+      if (timedOut || shots.length >= maxScreenshots) return false;
+      try {
+        let buf = await page.screenshot({ type: 'jpeg', quality: 78 });
+        if (buf.byteLength > MAX_PREVIEW_BYTES_EACH) {
+          buf = await page.screenshot({ type: 'jpeg', quality: 60 });
+        }
+        if (buf.byteLength === 0 || buf.byteLength > MAX_PREVIEW_BYTES_EACH) return false;
+        if (totalBytes + buf.byteLength > MAX_PREVIEW_BYTES_TOTAL) return false;
+
+        const digest = createHash('sha256').update(buf).digest('hex');
+        if (seenHashes.has(digest)) return false;
+
+        seenHashes.add(digest);
+        totalBytes += buf.byteLength;
+        shots.push({
+          id,
+          caption,
+          width: dims.width,
+          height: dims.height,
+          viewport,
+          mimeType: 'image/jpeg',
+          data: buf.toString('base64'),
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    // Use a single browser context & page (resizing viewport for mobile) to avoid
+    // paying a second cold service-worker registration + bundle mount in CI/containers.
     context = await browser.newContext({
-      viewport: { width, height },
+      viewport: DESKTOP_VIEWPORT,
       deviceScaleFactor: 1,
       ignoreHTTPSErrors: false,
     });
     const page = await context.newPage();
-    page.setDefaultTimeout(6_000);
+    page.setDefaultTimeout(15_000);
+    await attachOfflineRoutes(page, started.baseUrl);
 
-    await page.route('https://**', route => void fulfillOfflineRoute(route, route.request().url()));
-    await page.route('http://**', route => {
-      const url = route.request().url();
-      if (url.startsWith(`${started.baseUrl}/`) || url === started.baseUrl) {
-        return void route.continue();
-      }
-      return void route.abort();
-    });
+    await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    await waitForAppSettled(page, 600);
+    if (timedOut) return sanitizePreviewScreenshots(shots);
 
-    await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 10_000 });
-    await page.waitForFunction(
-      () => {
-        const app = document.getElementById('app');
-        if (!app) return false;
-        return app.children.length > 0 || (app.textContent?.trim().length ?? 0) > 0;
-      },
-      { timeout: 6_000 },
-    ).catch(() => {});
-    await page.waitForTimeout(600);
-    if (timedOut) return [];
+    // 1. Desktop overview (sample data).
+    await takeShot(page, 'desktop-overview', 'Desktop · Overview (sample data)', 'desktop', DESKTOP_VIEWPORT);
 
-    const shots: AppPreviewScreenshot[] = [];
-    const seenHashes = new Set<string>();
-    let totalBytes = 0;
+    // 2. Mobile responsive overview (390x844, same loaded page — instant media-query + ResizeObserver layout).
+    if (shots.length < maxScreenshots && !timedOut) {
+      await page.setViewportSize(MOBILE_VIEWPORT).catch(() => {});
+      await page.waitForTimeout(300);
+      await takeShot(page, 'mobile-overview', 'Mobile · Overview (sample data)', 'mobile', MOBILE_VIEWPORT);
+      await page.setViewportSize(DESKTOP_VIEWPORT).catch(() => {});
+      await page.waitForTimeout(250);
+    }
 
-    const takeShot = async (id: string, caption: string): Promise<boolean> => {
-      if (timedOut || shots.length >= maxScreenshots) return false;
-      let buf = await page.screenshot({ type: 'jpeg', quality: 78 });
-      if (buf.byteLength > MAX_PREVIEW_BYTES_EACH) {
-        buf = await page.screenshot({ type: 'jpeg', quality: 60 });
-      }
-      if (buf.byteLength === 0 || buf.byteLength > MAX_PREVIEW_BYTES_EACH) return false;
-      if (totalBytes + buf.byteLength > MAX_PREVIEW_BYTES_TOTAL) return false;
-
-      const digest = createHash('sha256').update(buf).digest('hex');
-      if (seenHashes.has(digest)) return false;
-
-      seenHashes.add(digest);
-      totalBytes += buf.byteLength;
-      shots.push({
-        id,
-        caption,
-        width,
-        height,
-        mimeType: 'image/jpeg',
-        data: buf.toString('base64'),
-      });
-      return true;
-    };
-
-    await takeShot('overview', 'Overview (demo data)');
-
+    // 3. Interactive secondary tabs/views on desktop (up to 2).
     const seenLabels = new Set<string>();
     let interactiveCaptured = 0;
-    for (let step = 0; step < 3 && interactiveCaptured < 2 && shots.length < maxScreenshots && !timedOut; step++) {
-      const candidates = await findSafeViewCandidates(page, seenLabels);
+    const maxInteractive = Math.min(2, Math.max(0, maxScreenshots - shots.length));
+    for (let step = 0; step < 3 && interactiveCaptured < maxInteractive && shots.length < maxScreenshots && !timedOut; step++) {
+      const candidates = await findSafeViewCandidates(page, seenLabels).catch(() => []);
       const next = candidates[0];
       if (!next) break;
       seenLabels.add(next.label.toLowerCase());
       await page.mouse.click(next.x, next.y).catch(() => {});
       await page.waitForTimeout(450);
       const captured = await takeShot(
-        slugId(next.label, `view-${step + 1}`),
-        `${next.label} (demo data)`,
+        page,
+        `desktop-${slugId(next.label, `view-${step + 1}`)}`,
+        `Desktop · ${next.label} (sample data)`,
+        'desktop',
+        DESKTOP_VIEWPORT,
       );
       if (captured) interactiveCaptured += 1;
     }
 
-    if (shots.length < 2 && shots.length < maxScreenshots && !timedOut) {
+    // 4. Desktop dark mode (sample data).
+    if (shots.length < maxScreenshots && !timedOut) {
       await page.emulateMedia({ colorScheme: 'dark' }).catch(() => {});
       await page.evaluate(() => {
         document.documentElement.dataset.theme = 'dark';
       }).catch(() => {});
       await page.waitForTimeout(300);
-      await takeShot('dark-theme', 'Dark theme (demo data)');
+      await takeShot(page, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT);
+    }
+
+    // 5. Connect / Welcome splash screen (when the app renders a distinct splash).
+    if (shots.length < maxScreenshots && !timedOut) {
+      try {
+        await page.emulateMedia({ colorScheme: 'light' }).catch(() => {});
+        await page.evaluate(() => {
+          document.documentElement.dataset.theme = 'light';
+        }).catch(() => {});
+        await page.goto(`${started.baseUrl}/?demo=1&splash=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+        await waitForAppSettled(page, 450);
+        if (!timedOut) {
+          await takeShot(page, 'connect-screen', 'Connect screen', 'desktop', DESKTOP_VIEWPORT);
+        }
+      } catch {
+        // Optional splash capture should never discard already-captured demo views.
+      }
     }
 
     return sanitizePreviewScreenshots(shots);
   } catch {
-    return [];
+    return sanitizePreviewScreenshots(shots);
   } finally {
     clearTimeout(timer);
     await context?.close().catch(() => {});
