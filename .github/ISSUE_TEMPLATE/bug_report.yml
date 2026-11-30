@@ -8,11 +8,10 @@ body:
       label: Affected area
       options:
         - apps/web (@briand/web)
-        - packages/enclave (@briand/enclave)
+        - packages/server (@briand/server)
         - packages/microapp-runtime (@briand/microapp-runtime)
         - packages/shared (@briand/shared)
         - packages/modules (@briand/modules)
-        - packages/verifier (@briand/verifier)
         - Other
     validations:
       required: true

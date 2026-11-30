@@ -5,9 +5,9 @@
     "": {
       "name": "briand",
       "devDependencies": {
-        "@briand/enclave": "workspace:*",
         "@briand/microapp-runtime": "workspace:*",
         "@briand/modules": "workspace:*",
+        "@briand/server": "workspace:*",
         "@briand/shared": "workspace:*",
         "@briand/web": "workspace:*",
         "@playwright/test": "^1.56.1",
@@ -69,8 +69,26 @@
         "workbox-window": "^7.4.1",
       },
     },
-    "packages/enclave": {
-      "name": "@briand/enclave",
+    "packages/microapp-runtime": {
+      "name": "@briand/microapp-runtime",
+      "version": "0.1.0",
+      "dependencies": {
+        "esbuild": "0.28.2",
+      },
+      "devDependencies": {
+        "@types/react": "^19.2.2",
+        "react": "19.3.1",
+      },
+    },
+    "packages/modules": {
+      "name": "@briand/modules",
+      "version": "0.1.0",
+      "dependencies": {
+        "@enbox/modules": "0.2.125",
+      },
+    },
+    "packages/server": {
+      "name": "@briand/server",
       "version": "0.1.0",
       "bin": {
         "briand-mcp": "./bin/enbox-mcp.ts",
@@ -114,24 +132,6 @@
         "react": "19.3.1",
       },
     },
-    "packages/microapp-runtime": {
-      "name": "@briand/microapp-runtime",
-      "version": "0.1.0",
-      "dependencies": {
-        "esbuild": "0.28.2",
-      },
-      "devDependencies": {
-        "@types/react": "^19.2.2",
-        "react": "19.3.1",
-      },
-    },
-    "packages/modules": {
-      "name": "@briand/modules",
-      "version": "0.1.0",
-      "dependencies": {
-        "@enbox/modules": "0.2.125",
-      },
-    },
     "packages/shared": {
       "name": "@briand/shared",
       "version": "0.1.0",
@@ -147,13 +147,6 @@
         "ajv": "^8.20.0",
         "ajv-formats": "^3.0.1",
         "yjs": "13.6.31",
-      },
-    },
-    "packages/verifier": {
-      "name": "@briand/verifier",
-      "version": "0.1.0",
-      "dependencies": {
-        "@briand/shared": "workspace:*",
       },
     },
   },
@@ -344,15 +337,13 @@
 
     "@babel/types": ["@babel/types@7.29.15", "", { "dependencies": { "@babel/helper-string-parser": "^7.29.15", "@babel/helper-validator-identifier": "^7.29.7" } }, "sha512-/XKpKDakL//LZ66bq1XsZOswuqeI5MZqPLDu18o3XdkU1fNJ7bdPtzgnc4ZNS+bBGHV0FJG8jjb8SwcC3nNVQQ=="],
 
-    "@briand/enclave": ["@briand/enclave@workspace:packages/enclave"],
-
     "@briand/microapp-runtime": ["@briand/microapp-runtime@workspace:packages/microapp-runtime"],
 
     "@briand/modules": ["@briand/modules@workspace:packages/modules"],
 
-    "@briand/shared": ["@briand/shared@workspace:packages/shared"],
+    "@briand/server": ["@briand/server@workspace:packages/server"],
 
-    "@briand/verifier": ["@briand/verifier@workspace:packages/verifier"],
+    "@briand/shared": ["@briand/shared@workspace:packages/shared"],
 
     "@briand/web": ["@briand/web@workspace:apps/web"],
 

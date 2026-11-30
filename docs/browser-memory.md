@@ -69,6 +69,4 @@ The next retrieval step is an optional local embedding model in a worker using a
 
 ## Verification of the current implementation
 
-`npm test` exercises index ranking, owner partitioning, revocation/clear behavior, partial-scan retention, paginated protocol refresh, fair scope budgets, date bounds, source linkage, and durable pending writes/deletion. `npm run test:e2e` covers desktop/mobile application flows with a controlled browser data adapter. `npm run test:sw` covers the production worker and offline shell.
-
-`npm run smoke:deployment -- --stub-inference` uses a real Chromium browser, real wallet approval/signatures, actual encrypted DWN records and independent owner decryption, with deterministic inference. Without that flag it exercises the published Pages/Fly deployment and real hosted inference. `--verify-only` reopens its saved browser profile without new inference. Synthetic credentials remain in the ignored `.briand/` directory. `npm run smoke:hosted-policy` tests the live policy boundary using temporary proof-of-possession authentication and synthetic untrusted context, without creating DWN records.
+`bun run test` exercises index ranking, owner partitioning, revocation/clear behavior, partial-scan retention, paginated protocol refresh, fair scope budgets, date bounds, source linkage, and durable pending writes/deletion. `bun run test:e2e` covers desktop/mobile application flows with a controlled browser data adapter. `bun run test:sw` covers the production worker and offline shell.

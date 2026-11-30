@@ -29,6 +29,30 @@ import { R2AppPublisher } from './r2-app-publisher.js';
 import { AppDataSources } from './app-data-sources.js';
 import { FeedbackStore } from './feedback-store.js';
 
+export interface GatewayAdminContext {
+  cfg: GatewayConfig;
+  env: NodeJS.ProcessEnv;
+  version: string;
+  provider: 'cloudflare' | 'local';
+  coordinator: CloudCoordinator;
+  usageLedger: UsageLedger;
+  entitlementLedger: EntitlementLedger;
+  feedbackStore: FeedbackStore;
+  onStateDirty: () => void;
+  onStateFlush: () => Promise<void>;
+  getDiagnostics: () => readonly Record<string, unknown>[];
+  fetch?: typeof fetch;
+}
+
+export interface GatewayAppPublisherContext {
+  cfg: GatewayConfig;
+  publicationsDbPath: string;
+  ownershipSecret: Buffer;
+  onStateDirty: () => void;
+  onStateFlush: () => Promise<void>;
+  fetch?: typeof fetch;
+}
+
 export interface GatewayDependencies {
   /** Overrides outbound fetch for container/machine provisioner calls and Gateway→machine calls (tests). */
   fetch?: typeof fetch;
@@ -36,12 +60,16 @@ export interface GatewayDependencies {
   initialStateEtag?: string;
   /** Optional custom machine provisioner injected by an internal deployment overlay. */
   machineProvisioner?: MachineProvisioner;
-  /** Optional custom app publisher injected by an internal deployment overlay. */
-  appPublisher?: AppPublisher;
-  /** Optional per-account inference key resolver injected by an internal deployment overlay. */
-  resolveInferenceApiKey?: (accountId: string, fallbackKey: string) => Promise<string | undefined>;
-  /** Optional operator admin router injected by an internal deployment overlay. */
-  adminRouter?: Router;
+  /** Optional custom app publisher factory injected by an internal deployment overlay. */
+  createAppPublisher?: (ctx: GatewayAppPublisherContext) => AppPublisher | undefined;
+  /** Optional per-account inference key resolver factory injected by an internal deployment overlay. */
+  createInferenceKeyResolver?: (ctx: {
+    cfg: GatewayConfig;
+    entitlementLedger: EntitlementLedger;
+    fetch?: typeof fetch;
+  }) => (accountId: string, fallbackKey: string) => Promise<string | undefined>;
+  /** Optional operator admin router factory injected by an internal deployment overlay. */
+  createAdminRouter?: (ctx: GatewayAdminContext) => Router;
   adminOrigins?: readonly string[];
   adminHost?: string;
   adminHtmlPath?: string;
@@ -119,6 +147,12 @@ export async function startGateway(
     walletConnectUrl: cfg.walletConnectUrl,
   });
 
+  const resolveInferenceApiKey = deps.createInferenceKeyResolver?.({
+    cfg,
+    entitlementLedger,
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+  });
+
   const usageMeter = new UsageMeter({
     ledger: usageLedger,
     apiKey: cfg.apiKey,
@@ -128,8 +162,8 @@ export async function startGateway(
       const spentMicros = usageLedger.accountSpentMicros(scope.accountId);
       const reservation = entitlementLedger.reserveLlm(scope.accountId, spentMicros);
       try {
-        if (deps.resolveInferenceApiKey) {
-          const apiKey = await deps.resolveInferenceApiKey(scope.accountId, cfg.apiKey);
+        if (resolveInferenceApiKey) {
+          const apiKey = await resolveInferenceApiKey(scope.accountId, cfg.apiKey);
           if (apiKey) return { apiKey, release: reservation.release };
         }
         return { release: reservation.release };
@@ -296,20 +330,43 @@ export async function startGateway(
   const reconciledAccounts = coordinator.reconcileAfterRestart();
   const ownershipSecret = coordinator.deriveBackgroundSecret('app-hosting');
   const publicationsDbPath = `${cfg.fleetDbPath}.publications.sqlite`;
-  const appPublisher: AppPublisher | undefined = deps.appPublisher ?? (
-    cfg.appHostingUrl && cfg.appHostingPublicDomain
+  const onStateDirty = () => stateSync?.markDirty();
+  const onStateFlush = () => (stateSync ? stateSync.flushNow() : Promise.resolve());
+  const appPublisher: AppPublisher | undefined =
+    deps.createAppPublisher?.({
+      cfg,
+      publicationsDbPath,
+      ownershipSecret,
+      onStateDirty,
+      onStateFlush,
+      ...(deps.fetch ? { fetch: deps.fetch } : {}),
+    }) ??
+    (cfg.appHostingUrl && cfg.appHostingPublicDomain
       ? new R2AppPublisher({
           path: publicationsDbPath,
           hostApiUrl: cfg.appHostingUrl,
           publicDomain: cfg.appHostingPublicDomain,
           ownershipSecret,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
-          onStateDirty: () => stateSync?.markDirty(),
-          onStateFlush: () => (stateSync ? stateSync.flushNow() : Promise.resolve()),
+          onStateDirty,
+          onStateFlush,
         })
-      : undefined
-  );
+      : undefined);
   const dataSources = new AppDataSources({ secret: coordinator.deriveBackgroundSecret('app-data-sources') });
+  const adminRouter = deps.createAdminRouter?.({
+    cfg,
+    env,
+    version: env.ENBOX_BUILD_SHA || process.env.ENBOX_BUILD_SHA || 'dev',
+    provider: machineProvider,
+    coordinator,
+    usageLedger,
+    entitlementLedger,
+    feedbackStore,
+    onStateDirty,
+    onStateFlush,
+    getDiagnostics: () => [...recentDiagnostics],
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+  });
 
   const app = createApp({
     auth,
@@ -325,9 +382,9 @@ export async function startGateway(
     entitlementLedger,
     blindTokenVerifier,
     feedbackStore,
-    onStateDirty: () => stateSync?.markDirty(),
-    onStateFlush: () => (stateSync ? stateSync.flushNow() : Promise.resolve()),
-    adminRouter: deps.adminRouter,
+    onStateDirty,
+    onStateFlush,
+    adminRouter,
     adminOrigins: deps.adminOrigins,
     adminHost: deps.adminHost,
     adminHtmlPath: deps.adminHtmlPath,

@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { SAVE_CARD_HTML } from '@briand/enclave/mcp/save-card';
+import { SAVE_CARD_HTML } from '@briand/server/mcp/save-card';
 
 /** Plays the host's side of MCP Apps around the save card, the way Claude or ChatGPT would. */
 const host = (card: string) => `<!doctype html><html><body>

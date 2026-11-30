@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "AGPL-3.0",
-  "description": "Briand consumer web application — browser-owned encrypted workspace on Enbox.",
+  "description": "Briand consumer web application: browser-owned encrypted workspace on Enbox.",
   "exports": {
     "./*.js": "./src/*.ts",
     "./*": "./src/*.ts"

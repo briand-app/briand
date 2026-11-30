@@ -8,7 +8,7 @@ as one text document, and the deployed `assistant/v1` definition is unchanged.
 
 ## The implemented document
 
-`shared/session-crdt.ts` wraps the SDK's `CollabDoc` with structured Yjs maps:
+`packages/shared/src/session-crdt.ts` wraps the SDK's `CollabDoc` with structured Yjs maps:
 
 | Map | Contents |
 |---|---|
@@ -24,7 +24,7 @@ one logical message. Actors retain independent identities for later edits.
 
 Existing messages use their DWN record ID as their logical ID. New messages use
 a browser-generated logical UUID retained with the send intent. The durable
-intent helper in `src/conversation-records.ts` associates that UUID with the
+intent helper in `apps/web/src/conversation-records.ts` associates that UUID with the
 physical record, checks its payload and scope, and recovers interrupted local
 creation before retrying. Two deliberate sends of identical text have different
 logical IDs and remain distinct.
@@ -44,7 +44,7 @@ pending-sync bookkeeping.
 
 ## Native storage and synchronization
 
-`shared/session-protocol.ts` declares a separate private protocol:
+`packages/shared/src/session-protocol.ts` declares a separate private protocol:
 
 ```text
 https://briand.enbox.id/protocols/sessions/v1
@@ -65,7 +65,7 @@ does not advertise squash, and the SDK session is opened with `canSquash:false`.
 The scans and individual frames are bounded; very large histories require a
 future compaction/partitioning design.
 
-`src/conversation-crdt.ts` uses the real SDK `DocumentSessions` owner,
+`apps/web/src/conversation-crdt.ts` uses the real SDK `DocumentSessions` owner,
 `createYjs1Doc`, and lazy `createIndexedDbPersistence` adapter. Local mutations
 flow through the document's update listener and one serialized durable writer.
 Remote/native frames enter through `applyDurable`, preserving the distinction
@@ -128,30 +128,9 @@ text insertion creates another operation even when its characters match. It
 does not determine that a title, a message and a remembered fact mean the same
 thing. Stable logical IDs and source-aware retrieval address those distinctions.
 
-## Reused Notesd patterns
+## Upstream `@enbox/crdt` Patterns
 
-These links refer to sibling repositories in the Enbox workspace:
-
-- [Notesd architecture](../../notesd/docs/architecture/crdt-collaboration.md)
-  describes live state, the durable shadow, recovery and lifecycle rules.
-- [Page sessions](../../notesd/src/store/page-session-manager.ts) provides the
-  pattern for `DocumentSessions`, lazy IndexedDB recovery and strict drains.
-- [Delta repository](../../notesd/src/store/delta-repo.ts) binds typed DWN
-  records to framed updates, signed timestamps and squash metadata.
-- [Page documents](../../notesd/src/store/page-doc.ts) materializes durable
-  updates and keeps the extraction path consistent across cold and live views.
-- [Notebook protocol](../../notesd/src/features/notebooks/protocol.ts) uses
-  encrypted immutable delta children and separate attachment envelopes.
-- [Shared document implementation](../../enbox-crdt/src/collab-doc.ts),
-  [document sessions](../../enbox-crdt/src/enbox/document-sessions.ts), and
-  [durable writer](../../enbox-crdt/src/enbox/durable-writer.ts) explain the
-  acknowledgement and pending-operation behavior reused here.
-
-The installed published 0.3.0 package was inspected before implementation. Its
-actual exports support `CollabDoc.unwrap`, `DocumentSessions` and the IndexedDB
-adapter. A single matching Yjs runtime is installed. The sibling source checkout
-currently identifies itself as 0.2.0; it is a useful reference, while the pinned
-installed release is the implementation contract. Notesd itself was not edited.
+Briand reuses `@enbox/crdt`'s `DocumentSessions`, lazy IndexedDB recovery, framed encrypted delta children, signed timestamps, and squash metadata conventions. The installed `@enbox/crdt` release pinned in `packages/shared/package.json` is the implementation contract.
 
 ## Boundaries and next steps
 

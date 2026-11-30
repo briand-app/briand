@@ -6,7 +6,7 @@ The platform combines a browser-owned Enbox data client, a definition-driven pro
 
 A DWN protocol definition describes valid record paths, formats, relationships, access rules, encryption, tags, and size limits. A type's `schema` value is a URI identifying a separate payload schema. Imported bundles contain `definition` plus a `schemas` map keyed by those URIs, with optional `label` and `description`. Schema resolution uses included documents; arbitrary schema URLs are never fetched.
 
-[The catalog snapshot](../shared/catalog-protocols.json) contains the authored definitions and exact Zod-generated inner-data schemas from `memory-broker/src/protocol/protocol-directory.ts`:
+[The catalog snapshot](../packages/shared/src/catalog-protocols.json) contains the authored definitions and inner-data schemas:
 
 | ID | Protocol URI under `https://enbox.id/protocols/catalog/` |
 |---|---|
@@ -23,9 +23,9 @@ Core application protocols use the `enbox.id` namespace:
 - `https://enbox.id/protocols/attachments/v1` — encrypted file attachments.
 - `https://enbox.id/protocols/sessions/v1` — `@enbox/crdt` Yjs conversation synchronization deltas.
 - `https://enbox.id/protocols/worker-fleet/v1` — encrypted escrow of the retired workers' `PortableIdentity`, still used to verify their pending proposals.
-- `worker-node/v1` record shapes (`shared/worker-node-protocol.ts`) describe the retired workers' runs, traces and Ed25519-signed write-back proposals that accounts still hold.
+- `worker-node/v1` record shapes (`packages/shared/src/worker-node-protocol.ts`) describe the retired workers' runs, traces and Ed25519-signed write-back proposals that accounts still hold.
 
-[SchemaFields](../src/SchemaFields.tsx) renders objects, arrays, strings, numbers, booleans, enums, defaults, constants, and common date/email/URL inputs. Disposable browser workers validate complete payloads against JSON Schema with bounded execution time.
+[SchemaFields](../apps/web/src/SchemaFields.tsx) renders objects, arrays, strings, numbers, booleans, enums, defaults, constants, and common date/email/URL inputs. Disposable browser workers validate complete payloads against JSON Schema with bounded execution time.
 
 ## Record, Worker Proposal, and MCP Confirmation Workflows
 
@@ -39,7 +39,7 @@ Core application protocols use the `enbox.id` namespace:
 
 ## Hosted Inference Safety
 
-The TypeScript [policy wrapper](../server/policy.ts) enforces six Jev safety checkpoints using `ENBOX_SAFETY_MODEL` (`openai/gpt-oss-safeguard-20b`): current input, recalled history/memory, proposed tools and specialist tasks, tool results, generated output, and assistant-generated memory. Worker Machine capability invocations pass through the Gateway capability broker (`:3002/internal/capability-invoke`) where mutual Ed25519 split-plane assertions, FIDES taint rules, outbound slip declassification, and Jev safety stages are enforced fail-closed.
+The TypeScript [policy wrapper](../packages/server/src/policy.ts) enforces six safety checkpoints using `ENBOX_SAFETY_MODEL` (`openai/gpt-oss-safeguard-20b`): current input, recalled history/memory, proposed tools and specialist tasks, tool results, generated output, and assistant-generated memory.
 
 Transient classifier transport errors, rate limits, and upstream server errors receive bounded retries within a 30-second deadline; denied or malformed verdicts never retry and always fail closed. Operational `safety-check-failed` logs exclude inspected content, credentials, generation IDs, and raw provider payloads.
 

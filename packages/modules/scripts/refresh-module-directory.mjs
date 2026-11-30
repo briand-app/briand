@@ -2,14 +2,13 @@
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { ProfileDefinition } from '@enbox/modules';
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const check = args.includes('--check');
 const path = args.find(arg => !arg.startsWith('--'));
-const root = path ? resolve(path) : dirname(createRequire(import.meta.url).resolve('@enbox/modules/package.json'));
+const root = path ? resolve(path) : resolve(here, '../../../node_modules/@enbox/modules');
 const source = await readFile(join(root, 'directory/briand.json'));
 const index = await readFile(join(root, 'src/generated/chat-index.json'));
 const modules = JSON.parse(index).modules;
@@ -27,7 +26,7 @@ if (byUri.size !== bundles.length || byUri.size !== modules.length || new Set(bu
   throw new Error('Directory bundles and capture index must come from the same canonical package version.');
 }
 for (const [name, data] of [['index.json', source], ['chat-index.json', index]]) {
-  const out = join(here, '../modules', name);
+  const out = join(here, '..', name);
   if (check) {
     if (!data.equals(await readFile(out))) throw new Error('Directory snapshot differs: ' + name);
     continue;

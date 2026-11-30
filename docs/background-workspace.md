@@ -22,12 +22,12 @@ flowchart LR
 
 ## Data and authority
 
-- `shared/module-directory.ts` merges starter/catalog modules,
+- `packages/shared/src/module-directory.ts` merges starter/catalog modules,
   `modules/index.json`, and private user imports. Site and MCP use this registry.
   Internal workspace, app, permission and encryption modules are excluded from
   generic imports, capture and generated-app bindings. Maintained services own
   those records; existing stored imports cannot override that boundary.
-- `server/capture-service.ts` extracts bounded candidates, validates schemas,
+- `packages/server/src/capture-service.ts` extracts bounded candidates, validates schemas,
   matches identities, and checks a per-module, version-pinned capture policy.
   Explicit routine save requests authorize that save; automatic capture from
   other conversation data requires per-module opt-in. An explicit review or
@@ -36,13 +36,13 @@ flowchart LR
   job waits once and the owner decides them together (`POST /api/background/reviews`
   with a list of decisions), inline in the chat that asked and in the Inbox.
   Missing module access for several records becomes one wallet request. Receipts
-  support undo against the recorded version. `server/background-chat.ts` completes requested saves before composing
+  support undo against the recorded version. `packages/server/src/background-chat.ts` completes requested saves before composing
   a response and exposes `records_save` for other structured changes. Literal
   watchlist requests default new symbols to `watching`, preserve existing
   holdings, and require no company lookup or briefing schedule.
 - Browser control APIs require an owner-signed, unrestricted `RecordsWrite`
   grant for `background-workspace/v1`, plus fresh proof of the browser key.
-  `server/workspace-management.ts` checks public DWN revocation records on every
+  `packages/server/src/workspace-management.ts` checks public DWN revocation records on every
   control request without any gateway DWN identity or user key. The older
   read-only Assistant association remains sufficient only for stateless
   inference/usage. Existing browsers must renew permissions once after upgrade.
@@ -50,7 +50,7 @@ flowchart LR
   metadata retain the wallet SDK's discovery fallback. There is no provider
   allowlist. A failed check at a selected server still blocks management access;
   it never switches to an unrelated server to obtain a successful result.
-- `src/background-client.ts` reuses Briand's browser delegate, checks the account
+- `apps/web/src/background-client.ts` reuses Briand's browser delegate, checks the account
   machine's key, and seals credentials to that machine without a second wallet
   approval. The gateway stores ciphertext. Chat requests its core workspace
   permissions at connection. Attachments and Personal Apps request access when
@@ -67,7 +67,7 @@ flowchart LR
   from earlier browser delegates and checks revocation for every operation.
   Stopping background work evicts all retained delegates. Readiness comes from
   the worker session and is restored on reload, rather than an enable-button flag.
-- `server/background-dwn-store.ts` validates real current grants, persists a
+- `packages/server/src/background-dwn-store.ts` validates real current grants, persists a
   signed encrypted outbox entry before sending, and reads the result back from
   the DWN before reporting success. A historical signature alone does not permit
   background execution after revocation. Explicit renewal can reconcile a
@@ -83,7 +83,7 @@ flowchart LR
   Its approval link opens the original job. The gateway checks the worker's live
   permissions, binds consent to the current connector registration, and resumes
   that job. Reads return current DWN rows. Browser sync conveys no module authority.
-  The integration cases in `server/background-mcp.test.ts` exercise a fresh
+  The integration cases in `packages/server/src/background-mcp.test.ts` exercise a fresh
   Watchlist and a second authored module under the default save policy.
 
 ## Queue and recovery
@@ -227,7 +227,7 @@ Before release:
 
 ```sh
 npm run check
-npx tsx --test server/mcp-bridge.test.ts server/wallet-oauth.test.ts server/cf-container-provisioner.test.ts
+node --import tsx --test packages/server/src/mcp-bridge.test.ts server/wallet-oauth.test.ts server/cf-container-provisioner.test.ts
 npm test
 npm run build
 npx playwright test
@@ -294,8 +294,8 @@ mistake: storage providers are selected in the wallet, not configured in Briand.
 The temporary provider-list fix has been removed. `ENBOX_ALLOWED_DWN_ENDPOINTS`
 is ignored and no longer forwarded to workers.
 
-`server/dwn-endpoints.ts` discovers and normalizes wallet-selected endpoints,
-including custom HTTPS ports and paths. `server/dwn-rpc-client.ts` uses the public
+`packages/server/src/dwn-endpoints.ts` discovers and normalizes wallet-selected endpoints,
+including custom HTTPS ports and paths. `packages/server/src/dwn-rpc-client.ts` uses the public
 DWN RPC framing with DNS pinned to validated public addresses for each request,
 no redirect following, bounded uploads/responses, and endpoint-scoped bearer
 tokens. These safeguards prevent cloud requests to private/metadata services;

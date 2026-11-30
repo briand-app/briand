@@ -1,6 +1,6 @@
 {
   "name": "briand",
-  "description": "Private AI sidekick on Enbox — browser-owned encrypted workspace, structured DWN memory, MCP server, and wallet-connected micro-apps.",
+  "description": "Personal AI workspace on Enbox: browser-owned encrypted DWN memory, durable capture, MCP server, and wallet-connected micro-apps.",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -22,17 +22,16 @@
     "packages/modules",
     "packages/shared",
     "packages/microapp-runtime",
-    "packages/enclave",
-    "packages/verifier",
+    "packages/server",
     "apps/web"
   ],
   "scripts": {
-    "dev": "concurrently -k -n enclave,web \"bun run --filter @briand/enclave dev\" \"bun run --filter @briand/web dev\"",
+    "dev": "concurrently -k -n server,web \"bun run --filter @briand/server dev\" \"bun run --filter @briand/web dev\"",
     "check": "turbo run check && tsc --noEmit",
     "build": "turbo run build",
     "build:web": "bun run --filter @briand/web build:pages",
-    "start": "bun run --filter @briand/enclave start",
-    "test": "bun run --filter @briand/enclave test",
+    "start": "bun run --filter @briand/server start",
+    "test": "bun run --filter @briand/server test",
     "test:e2e": "playwright test",
     "test:microapps": "playwright test --config playwright.microapps.config.ts",
     "test:sw": "playwright test --config playwright.sw.config.ts",
@@ -41,7 +40,7 @@
     "clean": "rm -rf apps/web/dist .turbo packages/*/.turbo apps/*/.turbo"
   },
   "devDependencies": {
-    "@briand/enclave": "workspace:*",
+    "@briand/server": "workspace:*",
     "@briand/microapp-runtime": "workspace:*",
     "@briand/modules": "workspace:*",
     "@briand/shared": "workspace:*",
