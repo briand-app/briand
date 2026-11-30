@@ -9,6 +9,7 @@ import {
   MicOff,
   Square,
   Volume2,
+  Waves,
   X,
 } from 'lucide-react';
 import { BriandMark } from './BriandMark';
@@ -16,6 +17,7 @@ import { errorText } from './error-text';
 import type { SpeechVoiceOption } from './api';
 import { VoiceCaptureError, type CapturedVoiceAudio } from './voice-capture';
 import {
+  markdownToSpeechText,
   SpeechChunker,
   SpeechPlayer,
   splitSpeechChunks,
@@ -87,13 +89,14 @@ export function VoiceModeOverlay({
   onClose,
 }: VoiceModeOverlayProps) {
   const [phase, setPhase] = useState<VoiceModePhase>('starting');
-  const [statusLabel, setStatusLabel] = useState('Starting microphone…');
+  const [statusLabel, setStatusLabel] = useState('Starting…');
+  const [detailLabel, setDetailLabel] = useState('');
   const [muted, setMuted] = useState(false);
   const [handsFree, setHandsFree] = useState(true);
   const [showCaptions, setShowCaptions] = useState(true);
   const [userCaption, setUserCaption] = useState('');
   const [assistantCaption, setAssistantCaption] = useState('');
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ text: string; tone: 'hint' | 'error' } | null>(null);
   const [waitingNotice, setWaitingNotice] = useState<{ kind: 'permission' | 'review' | 'configuration'; detail?: string } | null>(null);
 
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -131,10 +134,11 @@ export function VoiceModeOverlay({
   onStopTurnRef.current = onStopTurn;
   onCloseRef.current = onClose;
 
-  const updatePhase = useCallback((next: VoiceModePhase, label?: string) => {
+  const updatePhase = useCallback((next: VoiceModePhase, label?: string, detail = '') => {
     phaseRef.current = next;
     setPhase(next);
     if (label !== undefined) setStatusLabel(label);
+    setDetailLabel(detail);
   }, []);
 
   const resumeListening = useCallback(() => {
@@ -146,11 +150,11 @@ export function VoiceModeOverlay({
     }
     if (mutedRef.current) {
       monitor.setMode('paused');
-      updatePhase('paused', 'Microphone muted');
+      updatePhase('paused', 'Muted');
       return;
     }
     monitor.setMode('listening');
-    updatePhase('listening', handsFreeRef.current ? 'Listening…' : 'Tap send when finished');
+    updatePhase('listening', 'Listening…');
   }, [updatePhase]);
 
   const interruptAssistant = useCallback(() => {
@@ -175,7 +179,7 @@ export function VoiceModeOverlay({
   const handleUtterance = useCallback(async (audio: CapturedVoiceAudio) => {
     if (!openRef.current) return;
     const token = ++turnTokenRef.current;
-    setNotice('');
+    setNotice(null);
     setWaitingNotice(null);
     monitorRef.current?.setMode('paused');
     updatePhase('transcribing', 'Transcribing…');
@@ -187,7 +191,7 @@ export function VoiceModeOverlay({
       transcript = (await onTranscribeRef.current(audio, controller.signal)).trim();
     } catch (error) {
       if (controller.signal.aborted || token !== turnTokenRef.current) return;
-      setNotice(errorText(error));
+      setNotice({ text: errorText(error), tone: 'error' });
       resumeListening();
       return;
     } finally {
@@ -196,7 +200,7 @@ export function VoiceModeOverlay({
 
     if (!openRef.current || token !== turnTokenRef.current) return;
     if (!transcript) {
-      setNotice('Didn’t catch that — try speaking again.');
+      setNotice({ text: 'Didn’t catch that — try speaking again.', tone: 'hint' });
       resumeListening();
       return;
     }
@@ -226,7 +230,7 @@ export function VoiceModeOverlay({
         player.enqueue(piece);
       }
       if (phaseRef.current === 'thinking') {
-        setStatusLabel('Preparing voice…');
+        setDetailLabel('Preparing voice…');
       }
     };
 
@@ -235,7 +239,7 @@ export function VoiceModeOverlay({
         onStatus: label => {
           if (token !== turnTokenRef.current) return;
           if (phaseRef.current === 'thinking' && !spokenAnyChunk) {
-            setStatusLabel(label || 'Thinking…');
+            setDetailLabel(label && label !== 'Thinking' && label !== 'Thinking…' ? label : '');
           }
         },
         onDelta: delta => {
@@ -289,7 +293,7 @@ export function VoiceModeOverlay({
           settled = true;
           turnActiveRef.current = false;
           playerRef.current?.stop();
-          setNotice(message);
+          setNotice({ text: message, tone: 'error' });
           resumeListening();
         },
       });
@@ -305,7 +309,7 @@ export function VoiceModeOverlay({
       if (token !== turnTokenRef.current) return;
       turnActiveRef.current = false;
       playerRef.current?.stop();
-      setNotice(errorText(error));
+      setNotice({ text: errorText(error), tone: 'error' });
       resumeListening();
     }
   }, [resumeListening, updatePhase]);
@@ -315,7 +319,7 @@ export function VoiceModeOverlay({
     const bootSeq = ++monitorBootSeqRef.current;
     monitorRef.current?.dispose();
     monitorRef.current = null;
-    updatePhase('starting', 'Starting microphone…');
+    updatePhase('starting', 'Starting…', 'Connecting microphone');
 
     void startVoiceMonitor({
       handsFree: handsFreeRef.current,
@@ -325,11 +329,12 @@ export function VoiceModeOverlay({
       },
       onSpeechStart: () => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current || phaseRef.current !== 'listening') return;
+        setNotice(prev => (prev?.tone === 'hint' ? null : prev));
         updatePhase('hearing', 'Hearing you…');
       },
       onSpeechDiscard: () => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current || phaseRef.current !== 'hearing') return;
-        updatePhase('listening', handsFreeRef.current ? 'Listening…' : 'Tap send when finished');
+        updatePhase('listening', 'Listening…');
       },
       onUtterance: audio => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
@@ -343,18 +348,24 @@ export function VoiceModeOverlay({
       },
       onError: error => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
-        setNotice(error.message);
+        setNotice({
+          text: error.message,
+          tone: error.code === 'empty-audio' ? 'hint' : 'error',
+        });
         if (error.code === 'empty-audio' && (phaseRef.current === 'listening' || phaseRef.current === 'hearing')) {
           resumeListening();
         } else {
-          updatePhase('paused', 'Microphone paused');
+          updatePhase('paused', 'Paused');
         }
       },
       onTrackEnded: () => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
         monitorRef.current?.dispose();
         monitorRef.current = null;
-        setNotice('Microphone disconnected. Check your audio input and tap the mic to reconnect.');
+        setNotice({
+          text: 'Microphone disconnected. Check your audio input and tap the mic to reconnect.',
+          tone: 'error',
+        });
         updatePhase('paused', 'Microphone disconnected');
       },
     }).then(
@@ -366,16 +377,16 @@ export function VoiceModeOverlay({
         monitorRef.current = monitor;
         if (mutedRef.current) {
           monitor.setMode('paused');
-          updatePhase('paused', 'Microphone muted');
+          updatePhase('paused', 'Muted');
         } else {
           monitor.setMode('listening');
-          updatePhase('listening', handsFreeRef.current ? 'Listening…' : 'Tap send when finished');
+          updatePhase('listening', 'Listening…');
         }
       },
       error => {
         if (!openRef.current || bootSeq !== monitorBootSeqRef.current) return;
         const msg = error instanceof VoiceCaptureError ? error.message : errorText(error);
-        setNotice(msg);
+        setNotice({ text: msg, tone: 'error' });
         updatePhase('paused', 'Microphone unavailable');
       },
     );
@@ -386,7 +397,7 @@ export function VoiceModeOverlay({
     if (!open) return;
 
     let cancelled = false;
-    setNotice('');
+    setNotice(null);
     setWaitingNotice(null);
     setUserCaption('');
     setAssistantCaption('');
@@ -409,12 +420,12 @@ export function VoiceModeOverlay({
       onError: error => {
         if (cancelled) return;
         ttsFailedTokenRef.current = turnTokenRef.current;
-        setNotice(errorText(error));
+        setNotice({ text: errorText(error), tone: 'error' });
         if (!turnActiveRef.current && (phaseRef.current === 'speaking' || phaseRef.current === 'thinking')) {
           resumeListening();
         } else if (turnActiveRef.current && phaseRef.current === 'speaking') {
           monitorRef.current?.setMode('paused');
-          updatePhase('thinking', 'Finishing response…');
+          updatePhase('thinking', 'Thinking…', 'Finishing response…');
         }
       },
     });
@@ -460,14 +471,17 @@ export function VoiceModeOverlay({
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     let rafId = 0;
     let smoothed = 0;
-    const tick = () => {
-      const target = reducedMotion
-        ? 0
-        : phaseRef.current === 'speaking'
-          ? (playerRef.current?.getOutputLevel() ?? 0.25)
-          : phaseRef.current === 'listening' || phaseRef.current === 'hearing'
-            ? micLevelRef.current
-            : 0;
+    const tick = (now: number) => {
+      let target = 0;
+      if (!reducedMotion) {
+        if (phaseRef.current === 'speaking') {
+          const outLevel = playerRef.current?.getOutputLevel() ?? 0;
+          // Gentle organic pulse when HTMLAudioElement fallback is active or between chunks
+          target = outLevel > 0.02 ? outLevel : 0.18 + Math.sin(now * 0.008) * 0.08;
+        } else if (phaseRef.current === 'listening' || phaseRef.current === 'hearing') {
+          target = micLevelRef.current;
+        }
+      }
       smoothed = smoothed * 0.72 + target * 0.28;
       if (orbRef.current) {
         orbRef.current.style.setProperty('--voice-level', smoothed.toFixed(3));
@@ -477,6 +491,15 @@ export function VoiceModeOverlay({
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, [open]);
+
+  // Auto-dismiss transient hint pills so the stage stays calm
+  useEffect(() => {
+    if (!notice || notice.tone !== 'hint') return;
+    const timer = window.setTimeout(() => {
+      setNotice(prev => (prev === notice ? null : prev));
+    }, 3200);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   // Initial focus inside dialog and focus restoration on close
   useEffect(() => {
@@ -516,7 +539,7 @@ export function VoiceModeOverlay({
     mutedRef.current = next;
     monitorRef.current?.setMuted(next);
     if (next && (phaseRef.current === 'listening' || phaseRef.current === 'hearing')) {
-      updatePhase('paused', 'Microphone muted');
+      updatePhase('paused', 'Muted');
     } else if (!next && phaseRef.current === 'paused') {
       resumeListening();
     }
@@ -527,8 +550,16 @@ export function VoiceModeOverlay({
     setHandsFree(next);
     handsFreeRef.current = next;
     monitorRef.current?.setHandsFree(next);
-    if (phaseRef.current === 'listening') {
-      setStatusLabel(next ? 'Listening…' : 'Tap send when finished');
+  };
+
+  const handleVoiceSelect = (voiceId: string) => {
+    onSelectVoice(voiceId);
+    const chosen = voices.find(v => v.id === voiceId);
+    if (chosen) {
+      setNotice({
+        text: `Voice: ${chosen.label}${chosen.tone ? ` · ${chosen.tone}` : ''}`,
+        tone: 'hint',
+      });
     }
   };
 
@@ -549,7 +580,7 @@ export function VoiceModeOverlay({
       monitorRef.current?.setMuted(false);
     }
     setWaitingNotice(null);
-    setNotice('');
+    setNotice(null);
     if (!monitorRef.current) {
       bootMonitor();
       return;
@@ -562,6 +593,32 @@ export function VoiceModeOverlay({
       event.preventDefault();
       event.stopPropagation();
       onCloseRef.current();
+      return;
+    }
+    const targetTag = (event.target as HTMLElement | null)?.tagName;
+    if (
+      event.key === ' ' &&
+      targetTag !== 'BUTTON' &&
+      targetTag !== 'SELECT' &&
+      targetTag !== 'INPUT' &&
+      targetTag !== 'TEXTAREA' &&
+      targetTag !== 'A'
+    ) {
+      event.preventDefault();
+      handlePrimaryAction();
+      return;
+    }
+    if (
+      (event.key === 'm' || event.key === 'M') &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      targetTag !== 'SELECT' &&
+      targetTag !== 'INPUT' &&
+      targetTag !== 'TEXTAREA'
+    ) {
+      event.preventDefault();
+      toggleMute();
       return;
     }
     if (event.key !== 'Tab') return;
@@ -590,28 +647,44 @@ export function VoiceModeOverlay({
   const isListening = phase === 'listening' || phase === 'hearing';
   const isBusy = phase === 'transcribing' || phase === 'thinking';
   const isSpeaking = phase === 'speaking';
+  const spokenAssistantCaption = assistantCaption
+    ? markdownToSpeechText(assistantCaption, { fallbackForCodeOnly: false })
+    : '';
 
   const hintText = isListening
     ? handsFree
-      ? 'Speak naturally — Briand responds when you pause, or tap send.'
-      : 'Speak and tap Send when you’re done.'
+      ? 'Just speak — Briand answers when you pause.'
+      : 'Speak, then tap Send when you’re done.'
     : isSpeaking
       ? handsFree
-        ? 'Speak or tap Stop to interrupt.'
-        : 'Tap Stop to interrupt and speak.'
+        ? 'Speak or tap Briand to interrupt.'
+        : 'Tap Briand or Stop to interrupt.'
       : isBusy
-        ? 'Working with your Briand workspace…'
+        ? 'Tap to cancel.'
         : phase === 'waiting'
-          ? 'Open the chat to confirm this action.'
+          ? 'Open chat to confirm this step.'
           : muted
-            ? 'Unmute or tap the mic to resume.'
-            : 'Tap the mic to speak.';
+            ? 'Unmute or tap Briand to resume.'
+            : 'Tap Briand to reconnect.';
 
   const primaryLabel = isListening
     ? 'Send spoken turn'
     : isSpeaking || isBusy
       ? 'Interrupt Briand'
       : 'Resume listening';
+
+  const orbActionLabel = isListening
+    ? 'Tap Briand to send now'
+    : isSpeaking || isBusy
+      ? 'Tap Briand to interrupt'
+      : 'Tap Briand to resume';
+
+  const primaryToneClass =
+    phase === 'listening' && handsFree
+      ? 'is-passive'
+      : phase === 'paused' && muted
+        ? 'is-muted-resume'
+        : '';
 
   return (
     <div
@@ -623,27 +696,23 @@ export function VoiceModeOverlay({
       <div
         ref={sheetRef}
         tabIndex={-1}
-        className={`voice-mode-sheet phase-${phase}`}
+        className={`voice-mode-sheet phase-${phase}${muted ? ' is-muted' : ''}`}
         onKeyDown={handleDialogKeyDown}
       >
         <header className="voice-mode-header">
           <div className="voice-mode-header-left">
-            <span className="voice-mode-badge">
-              <AudioLines size={14} aria-hidden="true" />
-              <span>Voice mode</span>
-            </span>
             {voices.length > 0 && (
               <label className="voice-picker-pill">
-                <Volume2 size={13} aria-hidden="true" />
+                <Volume2 size={14} aria-hidden="true" />
                 <span className="sr-only">Briand voice</span>
                 <select
                   aria-label="Briand voice"
                   value={selectedVoice || voices[0]?.id || ''}
-                  onChange={e => onSelectVoice(e.target.value)}
+                  onChange={e => handleVoiceSelect(e.target.value)}
                 >
                   {voices.map(v => (
                     <option key={v.id} value={v.id}>
-                      {v.label}{v.accent ? ` (${v.accent})` : ''}
+                      {v.label}{v.accent ? ` · ${v.accent}` : ''}
                     </option>
                   ))}
                 </select>
@@ -656,11 +725,12 @@ export function VoiceModeOverlay({
               className={`voice-mode-chip${handsFree ? ' is-active' : ''}`}
               aria-label={handsFree ? 'Hands-free mode (switch to tap to send)' : 'Tap-to-send mode (switch to hands-free)'}
               aria-pressed={handsFree}
-              title={handsFree ? 'Switch to tap-to-send' : 'Switch to hands-free listening'}
+              title={handsFree ? 'Hands-free listening · click for tap-to-send' : 'Tap-to-send · click for hands-free'}
               onClick={toggleHandsFree}
             >
-              <Hand size={14} aria-hidden="true" />
-              <span>{handsFree ? 'Hands-free' : 'Tap to send'}</span>
+              {handsFree ? <Waves size={14} aria-hidden="true" /> : <Hand size={14} aria-hidden="true" />}
+              <span className="voice-mode-chip-full">{handsFree ? 'Hands-free' : 'Tap to send'}</span>
+              <span className="voice-mode-chip-short" aria-hidden="true">{handsFree ? 'Auto' : 'Manual'}</span>
             </button>
             <button
               type="button"
@@ -672,34 +742,41 @@ export function VoiceModeOverlay({
             >
               <Captions size={17} />
             </button>
-            <button
-              type="button"
-              className="icon-button voice-mode-icon-btn"
-              aria-label="Close voice mode"
-              title="Close (Esc)"
-              onClick={onClose}
-            >
-              <X size={18} />
-            </button>
           </div>
         </header>
 
         <div className="voice-mode-stage">
-          <div ref={orbRef} className={`voice-orb phase-${phase}`}>
-            <span className="voice-orb-halo outer" aria-hidden="true" />
-            <span className="voice-orb-halo inner" aria-hidden="true" />
-            <div className="voice-orb-core">
+          <div ref={orbRef} className={`voice-orb phase-${phase}${muted ? ' is-muted' : ''}`}>
+            <span className="voice-orb-breathe" aria-hidden="true">
+              <span className="voice-orb-halo outer" />
+              <span className="voice-orb-halo inner" />
+              <span className="voice-orb-aurora" />
+            </span>
+            <button
+              type="button"
+              className="voice-orb-core"
+              aria-label={orbActionLabel}
+              onClick={handlePrimaryAction}
+            >
               <BriandMark
-                size={88}
+                size={94}
+                className={phase !== 'paused' ? 'lively' : ''}
                 mood={isSpeaking ? 'happy' : phase === 'paused' ? 'sleepy' : 'bright'}
-                thinking={isBusy}
+                thinking={isBusy || phase === 'starting'}
               />
-            </div>
+            </button>
           </div>
 
           <div className="voice-mode-status" role="status" aria-live="polite">
             <h2>{statusLabel}</h2>
-            <p>{hintText}</p>
+            {detailLabel ? (
+              <p className="voice-mode-detail">
+                <span className="voice-mode-detail-dot" aria-hidden="true" />
+                {detailLabel}
+              </p>
+            ) : (
+              <p>{hintText}</p>
+            )}
           </div>
 
           {waitingNotice && (
@@ -717,25 +794,27 @@ export function VoiceModeOverlay({
           )}
 
           {notice && (
-            <div className="voice-mode-notice" role="alert">
-              <span>{notice}</span>
-              <button type="button" className="icon-button" aria-label="Dismiss notice" onClick={() => setNotice('')}>
+            <div
+              className={`voice-mode-notice${notice.tone === 'hint' ? ' is-hint' : ' is-error'}`}
+              role={notice.tone === 'hint' ? 'status' : 'alert'}
+            >
+              <span>{notice.text}</span>
+              <button type="button" className="icon-button" aria-label="Dismiss notice" onClick={() => setNotice(null)}>
                 <X size={14} />
               </button>
             </div>
           )}
 
-          {showCaptions && (userCaption || assistantCaption) && (
-            <div ref={captionsRef} className="voice-mode-captions">
+          {showCaptions && (
+            <div
+              ref={captionsRef}
+              className={`voice-mode-captions${userCaption || spokenAssistantCaption ? ' has-text' : ''}`}
+            >
               {userCaption && (
-                <p className="voice-caption-user">
-                  <strong>You</strong> {userCaption}
-                </p>
+                <p className="voice-caption-user">{userCaption}</p>
               )}
-              {assistantCaption && (
-                <p className="voice-caption-assistant">
-                  <strong>Briand</strong> {assistantCaption}
-                </p>
+              {spokenAssistantCaption && (
+                <p className="voice-caption-assistant">{spokenAssistantCaption}</p>
               )}
             </div>
           )}
@@ -747,7 +826,7 @@ export function VoiceModeOverlay({
             className={`voice-ctl-secondary${muted ? ' is-muted' : ''}`}
             aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
             aria-pressed={muted}
-            title={muted ? 'Unmute' : 'Mute'}
+            title={muted ? 'Unmute (M)' : 'Mute (M)'}
             onClick={toggleMute}
           >
             {muted ? <MicOff size={20} /> : <Mic size={20} />}
@@ -755,17 +834,17 @@ export function VoiceModeOverlay({
 
           <button
             type="button"
-            className={`voice-ctl-primary phase-${phase}`}
+            className={`voice-ctl-primary phase-${phase} ${primaryToneClass}`}
             aria-label={primaryLabel}
             title={primaryLabel}
             onClick={handlePrimaryAction}
           >
             {isListening ? (
-              <ArrowUp size={24} />
+              <ArrowUp size={23} />
             ) : isSpeaking || isBusy ? (
-              <Square size={18} fill="currentColor" />
+              <Square size={17} fill="currentColor" />
             ) : (
-              <Mic size={24} />
+              <Mic size={23} />
             )}
           </button>
 
@@ -773,7 +852,7 @@ export function VoiceModeOverlay({
             type="button"
             className="voice-ctl-end"
             aria-label="End voice session"
-            title="End voice session"
+            title="Back to chat (Esc)"
             onClick={onClose}
           >
             <X size={20} />

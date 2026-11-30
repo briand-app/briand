@@ -321,9 +321,10 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
   await expect(readBtn).toBeVisible();
   await readBtn.click();
 
-  // Wait until actually speaking ("Stop") and verify cleaned markdown payload
+  // Wait until actually speaking ("Stop") and verify active message highlight + cleaned markdown payload
   const stopBtn = page.getByRole('button', { name: 'Stop reading aloud', exact: true });
   await expect(stopBtn).toContainText('Stop');
+  await expect(page.locator('.message-assistant.is-reading')).toHaveCount(1);
   await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(1);
   const speakReq = mock.requests.find(r => r.path === '/api/inference/speak');
   expect(speakReq!.body.voice).toBe('en_paul_neutral');
@@ -360,8 +361,14 @@ test('Conversational Voice Mode records, submits voiceMode=true turn, speaks rep
   const mock = await setupVoiceAssistantFixture(page, { playbackMs: 300 });
   await page.goto('/');
 
-  // Voice Mode trigger sits next to Mic when draft is empty
+  // Empty draft swaps disabled Send arrow for primary Voice Mode trigger; typing swaps back to Send
   const voiceModeBtn = page.getByRole('button', { name: 'Start voice mode', exact: true });
+  await expect(voiceModeBtn).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Send message', exact: true })).toHaveCount(0);
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Draft');
+  await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeVisible();
+  await expect(voiceModeBtn).toHaveCount(0);
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('');
   await expect(voiceModeBtn).toBeVisible();
   await voiceModeBtn.click();
 
@@ -376,9 +383,11 @@ test('Conversational Voice Mode records, submits voiceMode=true turn, speaks rep
   await page.waitForTimeout(300);
   await dialog.getByRole('button', { name: 'Send spoken turn', exact: true }).click();
 
-  // Captions show user transcript and Briand reply; assistant.turn received voiceMode: true
+  // Captions show clean spoken text (no raw markdown) and assistant.turn received voiceMode: true
   await expect(dialog.locator('.voice-caption-user')).toContainText('What is on my schedule tomorrow?');
   await expect(dialog.locator('.voice-caption-assistant')).toContainText('design sync');
+  await expect(dialog.locator('.voice-caption-assistant')).not.toContainText('**');
+  await expect(dialog.locator('.voice-caption-assistant')).not.toContainText('https://');
 
   await expect.poll(() => mock.requests.filter(r => r.path === '/api/background/jobs' && r.method === 'POST').length).toBeGreaterThanOrEqual(1);
   const jobSubmit = mock.requests.find(r => r.path === '/api/background/jobs' && r.method === 'POST');

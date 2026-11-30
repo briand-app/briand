@@ -780,6 +780,20 @@ export default function App() {
     };
   }, []);
 
+  // Escape stops Read Aloud when no modal, dictation, or inline editor is open
+  useEffect(() => {
+    if (readingState === 'idle') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (voiceModeOpenRef.current || voice.phase !== 'idle' || editingMessageId) return;
+      if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      event.preventDefault();
+      stopReadAloudRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editingMessageId, readingState, voice.phase]);
+
   const toggleReadAloud = useCallback((messageId: string, content: string) => {
     if (readingMessageId === messageId && readingState !== 'idle') {
       stopReadAloud();
@@ -2576,8 +2590,19 @@ export default function App() {
     const isEditingThis = !isAssistant && editingMessageId === m.id;
     const isLastUser = !isAssistant && m.id === lastUserMessageId;
     const isLastAssistant = isAssistant && m.id === lastAssistantMessageId;
-    return <article key={m.id} className={`message message-${m.role}`}>
-      {isAssistant && <div className="message-avatar"><BriandMark thinking={busy && !m.content} /></div>}
+    const isThisReading = isAssistant && readingMessageId === m.id && readingState !== 'idle';
+    const isThisBuffering = isThisReading && readingState === 'buffering';
+    const isThisSpeaking = isThisReading && readingState === 'speaking';
+    return <article key={m.id} className={`message message-${m.role}${isThisReading ? ' is-reading' : ''}${isThisSpeaking ? ' is-speaking' : ''}`}>
+      {isAssistant && (
+        <div className="message-avatar">
+          <BriandMark
+            mood={isThisSpeaking ? 'happy' : 'bright'}
+            className={isThisSpeaking ? 'lively' : ''}
+            thinking={busy && !m.content}
+          />
+        </div>
+      )}
       <div className="message-body">
         {isAssistant && <div className="message-author">Briand <span>{time}</span></div>}
         {m.reasoning && <details className="reasoning">
@@ -2630,29 +2655,30 @@ export default function App() {
               <button className="text-button" onClick={() => openSavedModule(m.savedModules![0])}><Database size={14} /> View saved records</button>
             )}
             <CopyButton text={m.content} label="Copy response" />
-            {dataConnected && status?.ttsReady && !m.id.startsWith('stream-') && (() => {
-              const isThisReading = readingMessageId === m.id && readingState !== 'idle';
-              const isThisBuffering = readingMessageId === m.id && readingState === 'buffering';
-              return (
-                <button
-                  type="button"
-                  className={`text-button ${isThisReading ? 'is-active' : ''}`}
-                  aria-label={isThisReading ? 'Stop reading aloud' : 'Read aloud'}
-                  aria-pressed={isThisReading}
-                  title={isThisReading ? 'Stop reading' : 'Read aloud'}
-                  onClick={() => toggleReadAloud(m.id, m.content)}
-                >
-                  {isThisBuffering ? (
-                    <LoaderCircle size={14} className="spin" />
-                  ) : isThisReading ? (
-                    <Square size={12} fill="currentColor" />
-                  ) : (
-                    <Volume2 size={14} />
-                  )}
-                  <span>{isThisBuffering ? 'Loading…' : isThisReading ? 'Stop' : 'Read aloud'}</span>
-                </button>
-              );
-            })()}
+            {dataConnected && status?.ttsReady && !m.id.startsWith('stream-') && (
+              <button
+                type="button"
+                className={`text-button voice-read-button${isThisReading ? ' is-active' : ''}`}
+                aria-label={isThisReading ? 'Stop reading aloud' : 'Read aloud'}
+                aria-pressed={isThisReading}
+                title={isThisReading ? 'Stop reading (Esc)' : 'Read aloud'}
+                onClick={() => toggleReadAloud(m.id, m.content)}
+              >
+                {isThisBuffering ? (
+                  <LoaderCircle size={14} className="spin" />
+                ) : isThisSpeaking ? (
+                  <>
+                    <Square size={11} fill="currentColor" />
+                    <span className="voice-mini-bars" aria-hidden="true"><i /><i /><i /></span>
+                  </>
+                ) : isThisReading ? (
+                  <Square size={11} fill="currentColor" />
+                ) : (
+                  <Volume2 size={14} />
+                )}
+                <span>{isThisBuffering ? 'Loading…' : isThisReading ? 'Stop' : 'Read aloud'}</span>
+              </button>
+            )}
             {browser.did && current && <>
               <button
                 type="button"
@@ -3198,16 +3224,15 @@ export default function App() {
                             onStart={() => void voice.start()}
                           />
                         )}
-                        {dataConnected && status?.speechReady && status?.ttsReady && isVoiceCaptureSupported() && !(busy || conversationWork.length > 0) && !draft.trim() && !draftAttachments.length && (
+                        {(busy || conversationWork.length > 0) ? <button type="button" className="send-button stop" disabled={stopping} aria-label="Stop response" title="Stop response"
+                          onClick={() => void stopTurn()}>
+                          <Square size={14} fill="currentColor" />
+                        </button> : (dataConnected && !needsRenewal && status?.speechReady && status?.ttsReady && isVoiceCaptureSupported() && !draft.trim() && !draftAttachments.length) ? (
                           <VoiceModeButton
                             disabled={loadingChat || enablingAttachments || !!removingAttachment}
                             onStart={openVoiceMode}
                           />
-                        )}
-                        {(busy || conversationWork.length > 0) ? <button type="button" className="send-button stop" disabled={stopping} aria-label="Stop response" title="Stop response"
-                          onClick={() => void stopTurn()}>
-                          <Square size={14} fill="currentColor" />
-                        </button> : <button className="send-button" type="submit"
+                        ) : <button className="send-button" type="submit"
                           disabled={(!draft.trim() && !draftAttachments.length) || loadingChat || enablingAttachments || !!removingAttachment || (dataConnected && !!draftAttachments.length && !attachmentsAllowed)}
                           aria-label={needsRenewal ? 'Renew wallet access to send' : 'Send message'}>
                           <ArrowUp size={19} />
