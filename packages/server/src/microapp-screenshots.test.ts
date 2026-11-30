@@ -31,9 +31,9 @@ function createMapTabsBuildPackage(): AppBuildPackage {
       dataSources: [
         {
           id: 'tiles',
-          label: 'OpenStreetMap Tiles',
+          label: 'Esri ArcGIS World Topo Tiles',
           purpose: 'display interactive map tiles',
-          url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+          url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
           format: 'text',
         },
       ],
@@ -53,7 +53,7 @@ export default function App() {
   useEffect(() => {
     if (tab !== 'map' || !mapEl.current) return;
     const map = L.map(mapEl.current).setView([28.5383, -81.3792], 12);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18 }).addTo(map);
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }).addTo(map);
     L.circleMarker([28.5383, -81.3792], { radius: 8 }).addTo(map);
     return () => { map.remove(); };
   }, [tab]);

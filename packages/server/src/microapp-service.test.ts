@@ -6,6 +6,7 @@ import express from 'express';
 import { executeConnectApproval } from '@enbox/agent';
 import { normalizeModuleRequests } from '@enbox/auth';
 import { findModule, moduleDirectory } from '@briand/shared/module-directory';
+import { describeServicePurpose, PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle, APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, PersonalAppsProtocol, WorkspaceProtocol } from '@briand/shared/workspace-protocol';
 import { AppCacheProtocol } from '@briand/shared/briand-protocol';
@@ -83,18 +84,31 @@ test('generation instructions teach full-viewport standalone dapp craft without 
   assert.match(APP_REPAIR_INSTRUCTIONS, /user best practices for UX and UI/i);
 });
 
-test('generation and repair instructions expose normal web APIs, leaflet, lucide-react, and curated keyless services while banning script execution primitives', () => {
+test('generation and repair instructions expose normal web APIs, leaflet, lucide-react, and curated keyless services while banning script execution primitives and API-key map tiles', () => {
   assert.match(APP_GENERATION_INSTRUCTIONS, /\bleaflet\b/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /\blucide-react\b/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /\bfetch\b/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /\blocalStorage\b/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /server\.arcgisonline\.com/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /tile\.openstreetmap\.fr\/hot/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /NEVER use CARTO/i);
   assert.match(APP_GENERATION_INSTRUCTIONS, /photon\.komoot\.io/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /api\.open-meteo\.com/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /\bdangerouslySetInnerHTML\b/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /<script>/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /\bleaflet\b/);
+  assert.match(APP_REPAIR_INSTRUCTIONS, /basemaps\.cartocdn\.com/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /\bfetch\(\)/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /<script>/);
+
+  const mapServices = PUBLIC_KEYLESS_SERVICES.filter(entry => entry.category === 'maps');
+  assert.ok(mapServices.some(entry => entry.id === 'esri-topo-tiles' && entry.url.includes('{z}/{y}/{x}')));
+  assert.ok(mapServices.some(entry => entry.id === 'osm-hot-tiles' && entry.url.includes('tile.openstreetmap.fr/hot')));
+  assert.ok(!PUBLIC_KEYLESS_SERVICES.some(entry => entry.url.includes('basemaps.cartocdn.com')));
+  assert.ok(!PUBLIC_KEYLESS_SERVICES.some(entry => entry.url.includes('tile.openstreetmap.org')));
+  assert.match(describeServicePurpose('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'), /basemap tiles/i);
+  assert.match(describeServicePurpose('https://a.tile.openstreetmap.fr/hot/10/280/425.png'), /basemap tiles/i);
+  assert.match(describeServicePurpose('https://tile.openstreetmap.org/10/280/425.png'), /basemap tiles/i);
 });
 
 test('a module selection is sufficient to build an app and a blank revision preserves its purpose', () => {

@@ -13,28 +13,28 @@ export interface PublicServiceEntry {
 
 export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
   {
-    id: 'carto-tiles',
+    id: 'esri-topo-tiles',
     category: 'maps',
-    name: 'CARTO Basemap Raster Tiles',
+    name: 'Esri ArcGIS World Topo & Street Raster Tiles',
     purpose: 'Load interactive street and basemap tiles',
-    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-    probeUrl: 'https://a.basemaps.cartocdn.com/rastertiles/voyager/10/280/425.png',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+    probeUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/10/425/280',
     format: 'tile',
     browserCors: true,
-    shape: '256x256 PNG tiles (variants: rastertiles/voyager, light_all, dark_all)',
-    notes: 'Attribution: © OpenStreetMap contributors © CARTO. Match dark_all in dark theme and voyager or light_all in light theme.',
+    shape: '256x256 JPEG tiles (note {z}/{y}/{x} order; variants: World_Topo_Map, World_Street_Map, World_Imagery)',
+    notes: 'Attribution: Tiles © Esri. Works without an API key or Referer header (even in privacy-hardened browsers). IMPORTANT: Esri uses {z}/{y}/{x} (row before column), NOT {z}/{x}/{y}. For dark mode, keep crisp street labels by applying a CSS filter to .leaflet-tile-pane only.',
   },
   {
-    id: 'osm-tiles',
+    id: 'osm-hot-tiles',
     category: 'maps',
-    name: 'OpenStreetMap Raster Tiles',
+    name: 'OpenStreetMap Humanitarian (HOT) Raster Tiles',
     purpose: 'Load OpenStreetMap street and basemap tiles',
-    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-    probeUrl: 'https://tile.openstreetmap.org/10/280/425.png',
+    url: 'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png',
+    probeUrl: 'https://a.tile.openstreetmap.fr/hot/10/280/425.png',
     format: 'tile',
     browserCors: true,
-    shape: '256x256 PNG tiles',
-    notes: 'Attribution: © OpenStreetMap contributors.',
+    shape: '256x256 PNG tiles (standard {z}/{x}/{y} order, subdomains a/b/c)',
+    notes: 'Attribution: © OpenStreetMap contributors, Tiles style by Humanitarian OpenStreetMap Team. Works without an API key or Referer header (unlike tile.openstreetmap.org, which blocks requests when browsers omit Referer).',
   },
   {
     id: 'photon-geocode',
@@ -194,6 +194,9 @@ export function describeServicePurpose(urlOrHost: string, explicitPurpose?: stri
       /* ignore */
     }
   }
+  if (host === 'tile.openstreetmap.org' || host.endsWith('.tile.openstreetmap.org')) {
+    return 'Load OpenStreetMap street and basemap tiles';
+  }
   if (typeof label === 'string' && label.trim()) {
     return label.trim().slice(0, 200);
   }
@@ -205,7 +208,7 @@ export function publicServicesPromptReference(): string {
     entry => `- ${entry.id} (${entry.category}, ${entry.format}): ${entry.url}\n  Purpose: ${entry.purpose} | Shape: ${entry.shape} | Notes: ${entry.notes}`,
   );
   return [
-    'Curated free keyless HTTPS services (verified browser CORS, zero API key; call directly with fetch() or load tiles in Leaflet — avoid Nominatim due to strict 1 req/s shared rate limits):',
+    'Curated free keyless HTTPS services (verified browser CORS, zero API key; call directly with fetch() or load tiles in Leaflet — NEVER use CARTO basemaps.cartocdn.com, Stadia, Mapbox, MapTiler, Thunderforest, Google Maps, or Wikimedia tiles, which require API keys or block requests; avoid Nominatim due to strict 1 req/s shared rate limits):',
     ...lines,
   ].join('\n');
 }

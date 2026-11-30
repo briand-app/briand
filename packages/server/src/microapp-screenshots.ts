@@ -193,15 +193,21 @@ async function startDistServer(distDir: string): Promise<{ server: Server; baseU
 function isMapTileRequest(parsed: URL): boolean {
   const host = parsed.hostname.toLowerCase();
   if (
+    host === 'server.arcgisonline.com' ||
+    host.endsWith('.arcgisonline.com') ||
     host === 'tile.openstreetmap.org' ||
     host.endsWith('.tile.openstreetmap.org') ||
-    host.endsWith('.basemaps.cartocdn.com') ||
+    host.endsWith('.tile.openstreetmap.fr') ||
+    host === 'tile.openstreetmap.de' ||
     host.endsWith('.tile.opentopomap.org') ||
     /\.tile\./i.test(host)
   ) {
     return true;
   }
-  return /\/\d+\/\d+\/\d+(?:@\d+x)?\.(?:png|jpg|jpeg|webp)(?:\?|$)/i.test(parsed.pathname);
+  return (
+    /\/MapServer\/tile\/\d+\/\d+\/\d+(?:\?|$)/i.test(parsed.pathname) ||
+    /\/\d+\/\d+\/\d+(?:@\d+x)?\.(?:png|jpg|jpeg|webp)(?:\?|$)/i.test(parsed.pathname)
+  );
 }
 
 async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> {
