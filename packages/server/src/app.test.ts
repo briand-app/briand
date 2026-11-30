@@ -344,3 +344,67 @@ test('server/app sets preview CSP and SAMEORIGIN only on /assets/microapp-previe
   assert.match(rootCsp,/frame-ancestors 'none'/);
  }finally{await h.close();}
 });
+
+test('serves admin UI static JS/CSS assets from adminHtmlPath directory and 404s missing assets instead of HTML',async()=>{
+ const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+ const { tmpdir } = await import('node:os');
+ const { join } = await import('node:path');
+ const root=mkdtempSync(join(tmpdir(),'briand-admin-static-'));
+ const adminDist=join(root,'admin-dist');
+ const webDist=join(root,'web-dist');
+ mkdirSync(join(adminDist,'assets'),{recursive:true});
+ mkdirSync(join(webDist,'assets'),{recursive:true});
+ writeFileSync(join(adminDist,'admin.html'),'<!doctype html><title>Admin</title>');
+ writeFileSync(join(adminDist,'assets','admin-test.js'),'console.log("admin");');
+ writeFileSync(join(adminDist,'assets','admin-test.css'),'body{color:#fff}');
+ writeFileSync(join(webDist,'index.html'),'<!doctype html><title>Web</title>');
+ writeFileSync(join(webDist,'assets','web-test.js'),'console.log("web");');
+
+ const auth=new InferenceAuth({audience:'https://admin.briand.app'});
+ const app=createApp({
+  auth,
+  origin:'https://briand.app',
+  production:true,
+  oauthMasterKey:'a'.repeat(32),
+  adminHost:'admin.briand.app',
+  adminHtmlPath:join(adminDist,'admin.html'),
+  webDistDir:webDist,
+ });
+ const server=app.listen(0,'127.0.0.1');
+ await new Promise<void>(resolve=>server.once('listening',resolve));
+ const base=`http://127.0.0.1:${(server.address() as {port:number}).port}`;
+ try{
+  const adminHeaders={'x-forwarded-host':'admin.briand.app'};
+  const htmlRes=await fetch(`${base}/`,{headers:adminHeaders});
+  assert.equal(htmlRes.status,200);
+  assert.match(htmlRes.headers.get('content-type')||'',/text\/html/);
+  assert.match(await htmlRes.text(),/<title>Admin<\/title>/);
+
+  const jsRes=await fetch(`${base}/assets/admin-test.js`,{headers:adminHeaders});
+  assert.equal(jsRes.status,200);
+  assert.match(jsRes.headers.get('content-type')||'',/javascript/);
+  assert.equal(await jsRes.text(),'console.log("admin");');
+
+  const cssRes=await fetch(`${base}/assets/admin-test.css`,{headers:adminHeaders});
+  assert.equal(cssRes.status,200);
+  assert.match(cssRes.headers.get('content-type')||'',/text\/css/);
+  assert.equal(await cssRes.text(),'body{color:#fff}');
+
+  // Missing asset must 404 rather than return admin.html as text/html
+  const missingRes=await fetch(`${base}/assets/admin-missing.js`,{headers:adminHeaders});
+  assert.equal(missingRes.status,404);
+  assert.doesNotMatch(missingRes.headers.get('content-type')||'',/text\/html/);
+
+  // Non-admin host (/admin path) can still load admin assets while keeping web assets primary
+  const fallbackJs=await fetch(`${base}/assets/admin-test.js`);
+  assert.equal(fallbackJs.status,200);
+  assert.match(fallbackJs.headers.get('content-type')||'',/javascript/);
+  const webJs=await fetch(`${base}/assets/web-test.js`);
+  assert.equal(webJs.status,200);
+  assert.match(webJs.headers.get('content-type')||'',/javascript/);
+ }finally{
+  app.locals.closeInference();
+  await new Promise<void>((resolve,reject)=>server.close(err=>err?reject(err):resolve()));
+  rmSync(root,{recursive:true,force:true});
+ }
+});

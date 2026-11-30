@@ -1,5 +1,5 @@
 import express, {type Request,type Response,type NextFunction} from 'express';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
@@ -471,23 +471,29 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  app.use(['/api/auth/connect','/api/chat','/api/conversations','/api/memories','/api/protocols','/api/assistant/protocols'],(_req,_res,next)=>next(new TurnError(410,'Data and wallet permissions now stay in your browser. Update the app to use the inference-only API.')));
  app.use((req,_res,next)=>{const p=req.path.toLowerCase();if(p==='/api'||p.startsWith('/api/'))return next(new TurnError(404,'Endpoint not found.'));next();});
  const normalizedAdminHost=adminHost?.trim().toLowerCase();
- if(adminHtmlPath){
-  app.get(['/admin','/admin/{*path}'],(_req,res)=>{res.setHeader('Cache-Control','no-store');res.sendFile(resolve(adminHtmlPath));});
+ const resolvedAdminHtmlPath=adminHtmlPath?resolve(adminHtmlPath):undefined;
+ const adminStatic=resolvedAdminHtmlPath?express.static(dirname(resolvedAdminHtmlPath),{index:false}):undefined;
+ const webStatic=express.static(resolve(webDistDir));
+ const isAdminHostReq=(req:Request)=>{
+  if(!normalizedAdminHost)return false;
+  const forwardedHost=req.get('x-forwarded-host')?.split(',')[0]?.trim()?.toLowerCase();
+  const host=(forwardedHost||req.hostname||'').toLowerCase();
+  return host===normalizedAdminHost;
+ };
+ if(resolvedAdminHtmlPath){
+  app.get(['/admin','/admin/{*path}'],(_req,res)=>{res.setHeader('Cache-Control','no-store');res.sendFile(resolvedAdminHtmlPath);});
  }
  app.get('/',(req,res,next)=>{
-  if(normalizedAdminHost&&adminHtmlPath){
-   const forwardedHost=req.get('x-forwarded-host')?.split(',')[0]?.trim()?.toLowerCase();
-   const host=(forwardedHost||req.hostname||'').toLowerCase();
-   if(host===normalizedAdminHost){res.setHeader('Cache-Control','no-store');return res.sendFile(resolve(adminHtmlPath));}
-  }
+  if(resolvedAdminHtmlPath&&isAdminHostReq(req)){res.setHeader('Cache-Control','no-store');return res.sendFile(resolvedAdminHtmlPath);}
   next();
  });
- app.use(express.static(resolve(webDistDir)));app.get('/{*path}',(req,res)=>{
-  if(normalizedAdminHost&&adminHtmlPath){
-   const forwardedHost=req.get('x-forwarded-host')?.split(',')[0]?.trim()?.toLowerCase();
-   const host=(forwardedHost||req.hostname||'').toLowerCase();
-   if(host===normalizedAdminHost){res.setHeader('Cache-Control','no-store');return res.sendFile(resolve(adminHtmlPath));}
-  }
+ app.use((req,res,next)=>{
+  if(adminStatic&&isAdminHostReq(req))return adminStatic(req,res,next);
+  return webStatic(req,res,err=>{if(err)return next(err);if(adminStatic)return adminStatic(req,res,next);next();});
+ });
+ app.get('/assets/{*path}',(_req,res)=>{res.status(404).type('text/plain').send('Asset not found.');});
+ app.get('/{*path}',(req,res)=>{
+  if(resolvedAdminHtmlPath&&isAdminHostReq(req)){res.setHeader('Cache-Control','no-store');return res.sendFile(resolvedAdminHtmlPath);}
   res.sendFile(resolve(webDistDir,'index.html'));
  });
  app.use((error:any,_req:Request,res:Response,_next:NextFunction)=>{if(res.headersSent)return res.end();const status=Number(error.status)||500;if(status>=500)console.warn(JSON.stringify({event:'request_failed',method:_req.method,route:`${_req.baseUrl}${_req.route?.path??''}`,status,code:typeof error?.code==='string'?error.code:error instanceof Error?error.name:'unknown'}));res.status(status>=400&&status<=599?status:500).json({error:errorMessage(error,expandedSecrets),...(typeof error?.code==='string'?{code:error.code}:{})});});
