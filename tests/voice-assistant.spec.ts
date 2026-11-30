@@ -2,6 +2,12 @@ import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import { mockBackgroundApi } from './background-api-mock';
 import { SpeechChunker, markdownToSpeechText, splitSpeechChunks } from '../apps/web/src/voice-speech';
+import {
+  AckPhrasePicker,
+  classifyStatusLabel,
+  classifyTranscriptIntent,
+  TurnAcknowledgementCoordinator,
+} from '../apps/web/src/voice-acknowledgement';
 
 /** Build a real short 0.1s 16kHz mono WAV payload so Web Audio decodeAudioData / playback works cleanly. */
 function makeSyntheticWavBytes(): Buffer {
@@ -839,4 +845,187 @@ test('Voice Mode streams live user caption while speaking and hands off directly
   const jobSubmit = requests.find(r => r.path === '/api/background/jobs' && r.method === 'POST');
   expect(jobSubmit!.body.input.text).toBe('How warm is Miami right now?');
   expect(jobSubmit!.body.input.voiceMode).toBe(true);
+});
+
+test('VoiceAcknowledgementCoordinator skips fast turns, speaks varied context-aware cues, ignores plumbing, and caps follow-ups', async () => {
+  // Status classification ignores internal plumbing and extracts trusted collection labels
+  expect(classifyStatusLabel('Preparing request')).toBeNull();
+  expect(classifyStatusLabel('Running safety checks')).toBeNull();
+  expect(classifyStatusLabel('Thinking…')).toBeNull();
+  expect(classifyStatusLabel('Searching the web')).toEqual({ category: 'web' });
+  expect(classifyStatusLabel('Checking Calendar')).toEqual({ category: 'records', collection: 'Calendar' });
+  expect(classifyStatusLabel('Saving to Stock Watchlists')).toEqual({ category: 'saving', collection: 'Stock Watchlists' });
+  expect(classifyStatusLabel('Analyzing results')).toEqual({ category: 'wrapping_up' });
+
+  // Intent classification distinguishes live web, personal records, brainstorming, and quick trivia
+  expect(classifyTranscriptIntent("What's the weather in Miami?").category).toBe('web');
+  expect(classifyTranscriptIntent('What is on my calendar tomorrow?').category).toBe('records');
+  expect(classifyTranscriptIntent("I'm going to Miami BitDevs tonight, what are some good topics I can think about?").category).toBe('thinking');
+  expect(classifyTranscriptIntent('What is the capital of France?').delayMs).toBeGreaterThanOrEqual(2000);
+
+  // Picker never repeats the same phrase back-to-back
+  const picker = new AckPhrasePicker(0);
+  const firstWeb = picker.pick('web');
+  const secondWeb = picker.pick('web');
+  expect(firstWeb).not.toBe(secondWeb);
+  expect(picker.pick('records', 'Calendar')).toContain('Calendar');
+
+  // Coordinator stays completely silent when stopped before onset (fast turn)
+  const fastSpoken: string[] = [];
+  const fastCoord = new TurnAcknowledgementCoordinator({
+    picker: new AckPhrasePicker(0),
+    onSpeak: p => fastSpoken.push(p),
+  });
+  fastCoord.start("What's the weather in Miami?");
+  fastCoord.stop();
+  await new Promise(r => setTimeout(r, 900));
+  expect(fastSpoken).toEqual([]);
+
+  // Coordinator narrates live tool steps cleanly and enforces maxCuesPerTurn + spacing
+  const liveSpoken: string[] = [];
+  const liveCoord = new TurnAcknowledgementCoordinator({
+    picker: new AckPhrasePicker(0),
+    onSpeak: p => liveSpoken.push(p),
+    statusDebounceMs: 30,
+    followUpSpacingMs: 80,
+    maxCuesPerTurn: 2,
+  });
+  liveCoord.start('Check my schedule');
+  liveCoord.onStatus('Preparing request'); // ignored plumbing
+  liveCoord.onStatus('Checking Calendar');
+  await new Promise(r => setTimeout(r, 50));
+  expect(liveSpoken.length).toBe(1);
+  expect(liveSpoken[0]).toContain('Calendar');
+
+  // Too soon -> suppressed by spacing
+  liveCoord.onStatus('Analyzing results');
+  await new Promise(r => setTimeout(r, 40));
+  expect(liveSpoken.length).toBe(1);
+
+  // After spacing window -> one calm wrap-up cue, then hard-capped at 2
+  await new Promise(r => setTimeout(r, 60));
+  liveCoord.onStatus('Analyzing results');
+  await new Promise(r => setTimeout(r, 50));
+  expect(liveSpoken.length).toBe(2);
+
+  liveCoord.onStatus('Searching the web');
+  await new Promise(r => setTimeout(r, 50));
+  expect(liveSpoken.length).toBe(2);
+  liveCoord.stop();
+});
+
+test('Voice Mode speaks an ephemeral acknowledgement during slow thinking without polluting captions or saved chat', async ({ page }) => {
+  await installMockAudioAndMic(page, { playbackMs: 120 });
+  await mockBrowserData(page, { connected: true });
+
+  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
+  const speakBodies: Array<{ text: string; voice: string }> = [];
+  const wavPayload = makeSyntheticWavBytes();
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>(resolve => { releaseTurn = resolve; });
+
+  await page.route(
+    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const method = request.method();
+      const body = request.postData() ? request.postDataJSON() : undefined;
+      const json = (data: unknown, status = 200) =>
+        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+
+      if (path === '/api/status') {
+        return json({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+          speechReady: true,
+          ttsReady: true,
+          ttsDefaultVoice: 'en_paul_neutral',
+          ttsVoices: VOICES,
+        });
+      }
+      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/inference/transcribe') {
+        return json({
+          text: "I'm going to Miami BitDevs tonight, what are some good topics I can think about?",
+          model: 'mistralai/voxtral-mini-transcribe-3-0',
+          durationSeconds: 2.0,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 20, cost: 0.0001 },
+        });
+      }
+      if (path === '/api/inference/speak') {
+        speakBodies.push({ text: body.text, voice: body.voice });
+        return route.fulfill({ status: 200, contentType: 'audio/mpeg', body: wavPayload });
+      }
+      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
+      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
+      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
+      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+      if (recordPath) {
+        const [, type, id] = recordPath;
+        const collection = records[type];
+        if (method === 'GET') return json({ records: collection });
+        if (method === 'POST') {
+          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
+          collection.push(record);
+          return json({ record });
+        }
+        if (method === 'PATCH') {
+          const record = collection.find(item => item.id === id);
+          Object.assign(record, body.changes);
+          return json({ record });
+        }
+      }
+      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
+      if (history) {
+        const [, id, kind] = history;
+        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+      }
+      return json({ error: `Unexpected endpoint ${path}` }, 500);
+    },
+  );
+
+  await mockBackgroundApi(page, records, {
+    answer: 'You could discuss silent payments, covenants, and Lightning liquidity.',
+  });
+  await page.route('**/api/background/jobs', async route => {
+    if (route.request().method() === 'POST') {
+      await turnGate;
+    }
+    await route.fallback();
+  });
+  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
+  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Start voice mode', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Briand voice mode' });
+  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible();
+
+  await page.waitForTimeout(250);
+  await dialog.getByRole('button', { name: 'Send spoken turn', exact: true }).click();
+  await expect(dialog.getByRole('heading', { name: 'Thinking…' })).toBeVisible();
+
+  // Wait for the spoken acknowledgement during thinking
+  await expect.poll(() => speakBodies.length, { timeout: 3000 }).toBeGreaterThanOrEqual(1);
+  const ackPhrase = speakBodies[0].text;
+  // Spoken acknowledgement stays in the muted detail line — NEVER in the assistant answer caption
+  await expect(dialog.locator('.voice-mode-detail')).toContainText(ackPhrase);
+  await expect(dialog.locator('.voice-caption-assistant')).toHaveCount(0);
+
+  // Release the real turn -> Briand speaks the actual answer cleanly and returns to Listening…
+  releaseTurn();
+  await expect(dialog.locator('.voice-caption-assistant')).toContainText('silent payments, covenants', { timeout: 5000 });
+  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible({ timeout: 5000 });
+  expect(speakBodies.some(b => b.text.includes('silent payments'))).toBe(true);
+
+  // Close Voice Mode and verify the saved chat message contains ONLY the real answer (never the ephemeral ack!)
+  await dialog.getByRole('button', { name: 'End voice session', exact: true }).click();
+  await expect(page.locator('.message-assistant')).toContainText('silent payments, covenants');
+  await expect(page.locator('.message-assistant')).not.toContainText(ackPhrase);
 });

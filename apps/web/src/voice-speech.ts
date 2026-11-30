@@ -262,22 +262,29 @@ export class SpeechChunker {
 }
 
 export type SpeechPlayerState = 'idle' | 'buffering' | 'speaking';
+export type SpeechChunkKind = 'ack' | 'answer';
 
 export interface SpeechPlayerOptions {
-  synthesize: (text: string, signal: AbortSignal) => Promise<{ audio: ArrayBuffer; contentType: string }>;
-  onStateChange?: (state: SpeechPlayerState) => void;
-  onError?: (error: unknown) => void;
+  synthesize: (
+    text: string,
+    signal: AbortSignal,
+    kind: SpeechChunkKind,
+  ) => Promise<{ audio: ArrayBuffer; contentType: string }>;
+  onStateChange?: (state: SpeechPlayerState, kind: SpeechChunkKind) => void;
+  onError?: (error: unknown, kind: SpeechChunkKind) => void;
   onComplete?: () => void;
 }
 
 interface QueuedChunk {
   text: string;
+  kind: SpeechChunkKind;
+  dropped?: boolean;
   controller?: AbortController;
   promise?: Promise<{ audio: ArrayBuffer; contentType: string }>;
 }
 
 /** Ordered, 1-ahead-prefetched streaming audio queue with iOS/mobile AudioContext
- * unlock, live output level metering, and instant barge-in cancellation. */
+ * unlock, live output level metering, ack/answer handoff, and instant barge-in cancellation. */
 export class SpeechPlayer {
   private ctx?: AudioContext;
   private analyser?: AnalyserNode;
@@ -289,6 +296,7 @@ export class SpeechPlayer {
   private draining = false;
   private queueFinished = false;
   private state: SpeechPlayerState = 'idle';
+  private stateKind: SpeechChunkKind = 'answer';
 
   constructor(private readonly options: SpeechPlayerOptions) {}
 
@@ -296,14 +304,19 @@ export class SpeechPlayer {
     return this.state;
   }
 
+  getStateKind(): SpeechChunkKind {
+    return this.stateKind;
+  }
+
   getAudioContext(): AudioContext | undefined {
     return this.ctx && this.ctx.state !== 'closed' ? this.ctx : undefined;
   }
 
-  private setState(next: SpeechPlayerState): void {
-    if (this.state === next) return;
+  private setState(next: SpeechPlayerState, kind: SpeechChunkKind = this.stateKind): void {
+    if (this.state === next && this.stateKind === kind) return;
     this.state = next;
-    this.options.onStateChange?.(next);
+    this.stateKind = kind;
+    this.options.onStateChange?.(next, kind);
   }
 
   /** Call synchronously inside a user tap/click so iOS Safari and mobile Chrome
@@ -353,21 +366,38 @@ export class SpeechPlayer {
     }
   }
 
-  enqueue(text: string): void {
+  enqueue(text: string, kind: SpeechChunkKind = 'answer'): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    this.queueFinished = false;
-    this.queue.push({ text: trimmed });
+    if (kind === 'answer') this.queueFinished = false;
+    this.queue.push({ text: trimmed, kind });
     this.prefetchAhead();
     if (!this.draining) {
       void this.drain();
     }
   }
 
+  /** Cancel any queued acknowledgements that haven't started playing yet,
+   * while allowing an already-playing short acknowledgement to finish cleanly
+   * as answer chunk #1 prefetches in parallel for a gapless handoff. */
+  dropPendingAcks(): void {
+    let i = 0;
+    while (i < this.queue.length) {
+      const item = this.queue[i];
+      if (item.kind === 'ack') {
+        item.dropped = true;
+        item.controller?.abort();
+        this.queue.splice(i, 1);
+      } else {
+        i++;
+      }
+    }
+  }
+
   finishQueue(): void {
     this.queueFinished = true;
     if (!this.draining && this.queue.length === 0) {
-      this.setState('idle');
+      this.setState('idle', 'answer');
       this.options.onComplete?.();
     }
   }
@@ -380,14 +410,19 @@ export class SpeechPlayer {
       if (!item.promise) {
         const controller = new AbortController();
         item.controller = controller;
-        item.promise = this.options.synthesize(item.text, controller.signal);
-        // Prevent unhandled rejections if stop() cancels before drain awaits
+        item.promise = this.options.synthesize(item.text, controller.signal, item.kind);
+        // Prevent unhandled rejections if stop() or dropPendingAcks() cancels before drain awaits
         void item.promise.catch(() => {});
       }
     }
   }
 
-  private async playBuffer(audio: ArrayBuffer, contentType: string, gen: number): Promise<void> {
+  private async playBuffer(
+    audio: ArrayBuffer,
+    contentType: string,
+    gen: number,
+    kind: SpeechChunkKind,
+  ): Promise<void> {
     if (gen !== this.generation) return;
 
     if (this.ctx && this.ctx.state !== 'closed' && typeof this.ctx.decodeAudioData === 'function') {
@@ -430,7 +465,7 @@ export class SpeechPlayer {
               finish();
             },
           };
-          this.setState('speaking');
+          this.setState('speaking', kind);
           source.onended = finish;
           try {
             source.start(0);
@@ -487,7 +522,7 @@ export class SpeechPlayer {
         cleanup();
         reject(new Error('Could not play voice audio in this browser.'));
       };
-      this.setState('speaking');
+      this.setState('speaking', kind);
       void el.play().catch(err => {
         cleanup();
         reject(err);
@@ -499,30 +534,41 @@ export class SpeechPlayer {
     if (this.draining) return;
     this.draining = true;
     const gen = this.generation;
+    let lastKind: SpeechChunkKind = 'answer';
     try {
       while (gen === this.generation && this.queue.length > 0) {
         this.prefetchAhead();
         const item = this.queue[0];
-        if (this.state === 'idle') this.setState('buffering');
+        lastKind = item.kind;
+        if (this.state === 'idle') this.setState('buffering', item.kind);
         let result: { audio: ArrayBuffer; contentType: string };
         try {
           result = await item.promise!;
         } catch (error) {
           if (gen !== this.generation) return;
+          if (item.dropped) continue;
+          if (item.kind === 'ack') {
+            const idx = this.queue.indexOf(item);
+            if (idx >= 0) this.queue.splice(idx, 1);
+            continue;
+          }
           this.stop();
-          this.options.onError?.(error);
+          this.options.onError?.(error, item.kind);
           return;
         }
         if (gen !== this.generation) return;
-        this.queue.shift();
+        if (item.dropped) continue;
+        const idx = this.queue.indexOf(item);
+        if (idx >= 0) this.queue.splice(idx, 1);
         // Immediately kick prefetch for the next chunk while this chunk plays
         this.prefetchAhead();
         try {
-          await this.playBuffer(result.audio, result.contentType, gen);
+          await this.playBuffer(result.audio, result.contentType, gen, item.kind);
         } catch (error) {
           if (gen !== this.generation) return;
+          if (item.kind === 'ack') continue;
           this.stop();
-          this.options.onError?.(error);
+          this.options.onError?.(error, item.kind);
           return;
         }
       }
@@ -532,7 +578,7 @@ export class SpeechPlayer {
           void this.drain();
           return;
         }
-        this.setState('idle');
+        this.setState('idle', lastKind);
         if (this.queueFinished) {
           this.queueFinished = false;
           this.options.onComplete?.();
@@ -551,6 +597,7 @@ export class SpeechPlayer {
     this.draining = false;
     const pending = this.queue.splice(0);
     for (const item of pending) {
+      item.dropped = true;
       item.controller?.abort();
     }
     if (this.activeSource) {
@@ -563,7 +610,7 @@ export class SpeechPlayer {
       this.activeHtmlAudio = undefined;
       current.abort();
     }
-    this.setState('idle');
+    this.setState('idle', 'answer');
   }
 
   dispose(): void {
