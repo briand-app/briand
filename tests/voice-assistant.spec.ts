@@ -1,0 +1,392 @@
+import { test, expect, type Page } from '@playwright/test';
+import { mockBrowserData } from './browser-data-mock';
+import { mockBackgroundApi } from './background-api-mock';
+
+/** Build a real short 0.1s 16kHz mono WAV payload so Web Audio decodeAudioData / playback works cleanly. */
+function makeSyntheticWavBytes(): Buffer {
+  const sampleRate = 16000;
+  const count = 1600;
+  const dataBytes = count * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < count; i++) {
+    const sample = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.25;
+    buf.writeInt16LE(Math.round(sample * 0x7fff), 44 + i * 2);
+  }
+  return buf;
+}
+
+async function installMockAudioAndMic(page: Page, options: { playbackMs?: number } = {}) {
+  const { playbackMs = 150 } = options;
+  await page.addInitScript(
+    ({ playDelayMs }) => {
+      const stoppedTracks: string[] = [];
+      const playedSources: number[] = [];
+      let stoppedPlaybackCount = 0;
+      (window as any).__voiceAssistantTest = {
+        stoppedTracks,
+        playedSources,
+        get stoppedPlaybackCount() {
+          return stoppedPlaybackCount;
+        },
+      };
+
+      function makeSyntheticWav(): Uint8Array {
+        const sampleRate = 16000;
+        const count = 6400;
+        const dataBytes = count * 2;
+        const buf = new ArrayBuffer(44 + dataBytes);
+        const view = new DataView(buf);
+        const write = (off: number, s: string) => {
+          for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+        };
+        write(0, 'RIFF');
+        view.setUint32(4, 36 + dataBytes, true);
+        write(8, 'WAVE');
+        write(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        write(36, 'data');
+        view.setUint32(40, dataBytes, true);
+        for (let i = 0; i < count; i++) {
+          const sample = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.35;
+          view.setInt16(44 + i * 2, Math.round(sample * 0x7fff), true);
+        }
+        return new Uint8Array(buf);
+      }
+
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: {
+          getUserMedia: async () => {
+            const track = {
+              kind: 'audio',
+              enabled: true,
+              readyState: 'live',
+              onended: null as (() => void) | null,
+              stop() {
+                if (this.readyState !== 'ended') {
+                  this.readyState = 'ended';
+                  stoppedTracks.push('stopped');
+                }
+              },
+            };
+            return {
+              getTracks: () => [track],
+              getAudioTracks: () => [track],
+            };
+          },
+        },
+      });
+
+      class MockMediaRecorder extends EventTarget {
+        static isTypeSupported(mime: string) {
+          return mime.includes('webm') || mime.includes('wav');
+        }
+        state: 'inactive' | 'recording' = 'inactive';
+        mimeType = 'audio/wav';
+        ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+        start() {
+          this.state = 'recording';
+        }
+        stop() {
+          if (this.state === 'inactive') return;
+          this.state = 'inactive';
+          const wav = makeSyntheticWav();
+          const blob = new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' });
+          this.ondataavailable?.({ data: blob });
+          this.dispatchEvent(new Event('stop'));
+        }
+      }
+      (window as any).MediaRecorder = MockMediaRecorder;
+
+      class MockAudioContext {
+        state = 'running';
+        sampleRate = 16000;
+        destination = {};
+        resume() {
+          return Promise.resolve();
+        }
+        close() {
+          return Promise.resolve();
+        }
+        createBuffer(_ch: number, len: number, sr: number) {
+          return { duration: len / sr, length: len, numberOfChannels: 1, sampleRate: sr, getChannelData: () => new Float32Array(len) };
+        }
+        createBufferSource() {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const node = {
+            buffer: null as any,
+            onended: null as (() => void) | null,
+            connect() {},
+            start() {
+              const dur = node.buffer?.length <= 1 ? 1 : playDelayMs;
+              if (dur > 1) playedSources.push(Date.now());
+              timer = setTimeout(() => {
+                node.onended?.();
+              }, dur);
+            },
+            stop() {
+              if (timer) clearTimeout(timer);
+              stoppedPlaybackCount++;
+            },
+          };
+          return node;
+        }
+        createMediaStreamSource() {
+          return { connect() {} };
+        }
+        createAnalyser() {
+          return {
+            fftSize: 256,
+            frequencyBinCount: 128,
+            smoothingTimeConstant: 0.6,
+            connect() {},
+            getByteTimeDomainData(arr: Uint8Array) {
+              // Quiet baseline so hands-free VAD does not auto-fire unexpectedly during deterministic tests
+              arr.fill(128);
+            },
+            getByteFrequencyData(arr: Uint8Array) {
+              arr.fill(0);
+            },
+          };
+        }
+        decodeAudioData(buf: ArrayBuffer) {
+          // Return decoded buffer for TTS playback (audio/mpeg or audio/wav);
+          // also provide non-silent samples for captured mic WAV (> 2000 bytes).
+          const isCaptured = buf.byteLength > 4000;
+          const len = isCaptured ? 6400 : 1600;
+          const samples = new Float32Array(len);
+          for (let i = 0; i < len; i++) samples[i] = Math.sin(i * 0.1) * 0.35;
+          return Promise.resolve({
+            duration: len / 16000,
+            length: len,
+            numberOfChannels: 1,
+            sampleRate: 16000,
+            getChannelData: () => samples,
+          });
+        }
+      }
+      (window as any).AudioContext = MockAudioContext;
+    },
+    { playDelayMs: playbackMs },
+  );
+}
+
+const VOICES = [
+  { id: 'en_paul_neutral', label: 'Paul', tone: 'Warm, natural', accent: 'US' },
+  { id: 'gb_jane_neutral', label: 'Jane', tone: 'Clear, warm', accent: 'UK' },
+];
+
+async function setupVoiceAssistantFixture(
+  page: Page,
+  options: {
+    speechReady?: boolean;
+    ttsReady?: boolean;
+    transcript?: string;
+    answer?: string;
+    playbackMs?: number;
+  } = {},
+) {
+  const {
+    speechReady = true,
+    ttsReady = true,
+    transcript = 'What is on my schedule tomorrow?',
+    answer = 'You have a **design sync** at 10 AM and [lunch notes](https://example.com/lunch).',
+    playbackMs = 150,
+  } = options;
+
+  await installMockAudioAndMic(page, { playbackMs });
+  await mockBrowserData(page, { connected: true });
+
+  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
+  const requests: Array<{ path: string; method: string; body: any }> = [];
+  const wavPayload = makeSyntheticWavBytes();
+
+  await page.route(
+    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const method = request.method();
+      const body = request.postData() ? request.postDataJSON() : undefined;
+      requests.push({ path, method, body });
+      const json = (data: unknown, status = 200) =>
+        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+
+      if (path === '/api/status') {
+        return json({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+          speechReady,
+          ttsReady,
+          ...(ttsReady ? { ttsDefaultVoice: 'en_paul_neutral', ttsVoices: VOICES } : {}),
+        });
+      }
+      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/account/overview') {
+        return json({
+          accountId: 'did:jwk:user',
+          mintUrl: 'https://mint.enbox.id',
+          walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
+          entitlements: null,
+          llmUsage: { totalSpentMicros: 0, periodSpentMicros: 0, periodInputTokens: 0, periodOutputTokens: 0, periodCalls: 0, from: null, to: null, byPurpose: [] },
+          workspace: { provisioned: true, provider: 'local', status: 'running', region: 'local', tier: null, vcpus: null, memoryMb: null, volumeGb: null, activeComputeSeconds: 0, activeHours: 0, activeStartedAt: null, updatedAt: null },
+          storage: { dwnNodes: [] },
+        });
+      }
+      if (path === '/api/inference/transcribe') {
+        return json({
+          text: transcript,
+          model: 'mistralai/voxtral-mini-transcribe-3-0',
+          durationSeconds: 1.4,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 20, cost: 0.0001 },
+        });
+      }
+      if (path === '/api/inference/speak') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'audio/mpeg',
+          body: wavPayload,
+        });
+      }
+      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
+      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
+      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
+      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+      if (recordPath) {
+        const [, type, id] = recordPath;
+        const collection = records[type];
+        if (method === 'GET') return json({ records: collection });
+        if (method === 'POST') {
+          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
+          collection.push(record);
+          return json({ record });
+        }
+        if (method === 'PATCH') {
+          const record = collection.find(item => item.id === id);
+          Object.assign(record, body.changes);
+          return json({ record });
+        }
+      }
+      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
+      if (history) {
+        const [, id, kind] = history;
+        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+      }
+      return json({ error: `Unexpected endpoint ${path}` }, 500);
+    },
+  );
+
+  await mockBackgroundApi(page, records, { requests, answer });
+  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
+  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
+
+  return { records, requests };
+}
+
+test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and respects Settings voice choice', async ({ page }) => {
+  const mock = await setupVoiceAssistantFixture(page, { playbackMs: 600 });
+  await page.goto('/');
+
+  // Send a normal chat message first
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Check my schedule');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message-assistant')).toContainText('design sync');
+
+  const readBtn = page.getByRole('button', { name: 'Read aloud', exact: true });
+  await expect(readBtn).toBeVisible();
+  await readBtn.click();
+
+  // Transitions to Stop while playing, then sends cleaned markdown text (no ** or raw https URL)
+  const stopBtn = page.getByRole('button', { name: 'Stop reading aloud', exact: true });
+  await expect(stopBtn).toBeVisible();
+  const speakReq = mock.requests.find(r => r.path === '/api/inference/speak');
+  expect(speakReq).toBeDefined();
+  expect(speakReq!.body.voice).toBe('en_paul_neutral');
+  expect(speakReq!.body.text).toContain('design sync');
+  expect(speakReq!.body.text).toContain('lunch notes');
+  expect(speakReq!.body.text).not.toContain('**');
+  expect(speakReq!.body.text).not.toContain('https://');
+
+  await stopBtn.click();
+  await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedPlaybackCount)).toBeGreaterThanOrEqual(1);
+});
+
+test('Conversational Voice Mode records, submits voiceMode=true turn, speaks reply, switches voices, and releases mic on close', async ({ page }) => {
+  const mock = await setupVoiceAssistantFixture(page, { playbackMs: 300 });
+  await page.goto('/');
+
+  // Voice Mode trigger sits next to Mic when draft is empty
+  const voiceModeBtn = page.getByRole('button', { name: 'Start voice mode', exact: true });
+  await expect(voiceModeBtn).toBeVisible();
+  await voiceModeBtn.click();
+
+  const dialog = page.getByRole('dialog', { name: 'Briand voice mode' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible();
+
+  // Switch voice to Jane right inside Voice Mode
+  await dialog.getByLabel('Briand voice').selectOption('gb_jane_neutral');
+
+  // Commit spoken turn manually via primary Send button
+  await page.waitForTimeout(300);
+  await dialog.getByRole('button', { name: 'Send spoken turn', exact: true }).click();
+
+  // Captions show user transcript and Briand reply; assistant.turn received voiceMode: true
+  await expect(dialog.locator('.voice-caption-user')).toContainText('What is on my schedule tomorrow?');
+  await expect(dialog.locator('.voice-caption-assistant')).toContainText('design sync');
+
+  const jobSubmit = mock.requests.find(r => r.path === '/api/background/jobs' && r.method === 'POST');
+  expect(jobSubmit).toBeDefined();
+  expect(jobSubmit!.body.input.voiceMode).toBe(true);
+
+  const speakReq = mock.requests.find(r => r.path === '/api/inference/speak');
+  expect(speakReq).toBeDefined();
+  expect(speakReq!.body.voice).toBe('gb_jane_neutral');
+
+  // After playback completes, returns to Listening… cleanly
+  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible({ timeout: 5000 });
+
+  // Closing releases mic tracks and leaves the persisted spoken turn visible in chat
+  await dialog.getByRole('button', { name: 'End voice session', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedTracks.length)).toBeGreaterThanOrEqual(1);
+  await expect(page.locator('.message-assistant')).toContainText('design sync');
+});
+
+test('hides Voice Mode trigger and Read Aloud when ttsReady is false', async ({ page }) => {
+  await setupVoiceAssistantFixture(page, { speechReady: true, ttsReady: false });
+  await page.goto('/');
+
+  await expect(page.getByRole('button', { name: 'Dictate message', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Start voice mode', exact: true })).toHaveCount(0);
+
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Hello');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message-assistant')).toContainText('design sync');
+  await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toHaveCount(0);
+});

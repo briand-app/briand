@@ -18,6 +18,7 @@ import { UsageMeter } from './usage-meter.js';
 import { AttachmentAnalyzer } from './media-analysis.js';
 import { OpenRouterImageGenerator } from './image-generation.js';
 import { OpenRouterSpeechTranscriber } from './speech-transcription.js';
+import { OpenRouterSpeechSynthesizer } from './speech-synthesis.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import type { MachineProvisioner } from './machine-provisioner.js';
@@ -257,6 +258,15 @@ export async function startGateway(
         protectedValues,
       })
     : undefined;
+  const speechSynthesizer = cfg.apiKey
+    ? new OpenRouterSpeechSynthesizer({
+        apiKey: cfg.apiKey,
+        model: cfg.ttsModel,
+        ...(cfg.ttsVoice ? { defaultVoice: cfg.ttsVoice } : {}),
+        fetch: usageMeter.fetch,
+        protectedValues,
+      })
+    : undefined;
   let machineProvisioner: MachineProvisioner | undefined = deps.machineProvisioner;
   let machineProvider: 'cloudflare' | 'local' = machineProvisioner ? 'cloudflare' : 'local';
   if (!machineProvisioner && cfg.cfWorkersControlUrl) {
@@ -408,6 +418,7 @@ export async function startGateway(
     attachmentAnalyzer,
     imageGenerator,
     speechTranscriber,
+    speechSynthesizer,
     appPublisher,
     dataSources,
     oauthIssuer,

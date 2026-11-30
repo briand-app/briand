@@ -67,6 +67,8 @@ export interface BackgroundChatInput {
   attachments?: AttachmentRef[];
   /** Optional allowlisted app-builder A/B variant selected by browser flag. */
   appModelVariant?: string;
+  /** True when the turn comes from live voice mode so replies are concise and natural aloud. */
+  voiceMode?: boolean;
 }
 interface ChatCheckpoint {
   conversation?: { id: string; data: Record<string, unknown> };
@@ -163,10 +165,11 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
 export function validateBackgroundChat(value: unknown): BackgroundChatInput {
   if (!isRecord(value) || typeof value.text !== 'string' || value.text.length > 32000 || typeof value.conversationKey !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(value.conversationKey) || (value.conversationId !== undefined && (typeof value.conversationId !== 'string' || value.conversationId.length > 256))) throw new JobExecutionError('INVALID_CHAT', 'Provide a message and a stable conversation key.', false);
   if (value.appModelVariant !== undefined && (typeof value.appModelVariant !== 'string' || !APP_MODEL_VARIANT_ID_PATTERN.test(value.appModelVariant))) throw new JobExecutionError('INVALID_APP_VARIANT', 'Choose a supported app builder variant.', false);
+  if (value.voiceMode !== undefined && typeof value.voiceMode !== 'boolean') throw new JobExecutionError('INVALID_CHAT', 'Voice mode must be a boolean.', false);
   const attachments = sanitizeAttachmentRefs(value.attachments).map(({ analysis: _analysis, pendingSync: _pending, ...ref }) => ref);
   if (!value.text.trim() && !attachments.length) throw new JobExecutionError('EMPTY_CHAT', 'Enter a message or attach a file.', false);
   const timeZone = knownTimeZone(value.timeZone);
-  return { text: value.text, conversationKey: value.conversationKey, ...(value.conversationId ? { conversationId: value.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(timeZone ? { timeZone } : {}), ...(value.appModelVariant ? { appModelVariant: value.appModelVariant } : {}) };
+  return { text: value.text, conversationKey: value.conversationKey, ...(value.conversationId ? { conversationId: value.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(timeZone ? { timeZone } : {}), ...(value.appModelVariant ? { appModelVariant: value.appModelVariant } : {}), ...(value.voiceMode ? { voiceMode: true } : {}) };
 }
 
 /** Tool-generated publication flags only act on an affirmative request in
@@ -1370,7 +1373,7 @@ export class BackgroundChatService {
         const finishing = saved.length > 0 && typeof state.draft?.content === 'string' && state.draft.content.trim().length > 0;
         if (finishing) messages.push({ role: 'assistant', content: state.draft!.content },
           { role: 'user', content: 'Those records are now settled, as the outcomes above say. Finish your reply to my request from what you already found: say what was saved. Do not look anything up again.' });
-        const answer = await inference.run({ execution: 'background', ...(finishing ? { research: false } : {}), ...(input.timeZone ? { userTimeZone: input.timeZone } : {}), recordResults: saved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>, messages, memories: recalled, ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}), tools, signal: context.signal, onEvent: event => {
+        const answer = await inference.run({ execution: 'background', ...(finishing ? { research: false } : {}), ...(input.timeZone ? { userTimeZone: input.timeZone } : {}), ...(input.voiceMode ? { voiceMode: true } : {}), recordResults: saved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>, messages, memories: recalled, ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}), tools, signal: context.signal, onEvent: event => {
           context.assertActive();
           if (event.type === 'tool') {
             const label = toolLabel(event.tool);

@@ -78,9 +78,19 @@ export interface ModelRouting {
   webSearch: string;
 }
 
+export interface SpeechVoiceOption {
+  id: string;
+  label: string;
+  tone?: string;
+  accent?: string;
+}
+
 export interface Status {
   inferenceReady: boolean;
   speechReady?: boolean;
+  ttsReady?: boolean;
+  ttsDefaultVoice?: string;
+  ttsVoices?: SpeechVoiceOption[];
   version?: string;
   authenticated?: boolean;
   principal?: string;
@@ -338,6 +348,42 @@ export async function transcribeSpeech(
     signal,
     timeoutMs: 35_000,
   });
+}
+
+export async function synthesizeSpeech(
+  body: { text: string; voice?: string; format?: 'mp3' | 'pcm'; speed?: number },
+  signal?: AbortSignal,
+): Promise<{ audio: ArrayBuffer; contentType: string }> {
+  const deadline = AbortSignal.timeout(35_000);
+  const combinedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  let response: Response;
+  try {
+    response = await fetch(apiUrl('/inference/speak'), {
+      method: 'POST',
+      credentials: apiCredentials(),
+      headers: mergeHeaders(),
+      body: JSON.stringify(body),
+      signal: combinedSignal,
+    });
+  } catch (error) {
+    if (deadline.aborted && !signal?.aborted) {
+      throw new ApiError('Voice playback timed out. Try again.', 504);
+    }
+    throw error;
+  }
+  if (response.status === 401) clearInferenceSessionToken();
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new ApiError(
+      typeof data.error === 'string' ? data.error : `Voice playback failed (${response.status}).`,
+      response.status,
+      [],
+      typeof data.code === 'string' ? data.code : undefined,
+    );
+  }
+  const contentType = response.headers.get('content-type') || 'audio/mpeg';
+  const audio = await response.arrayBuffer();
+  return { audio, contentType };
 }
 
 export async function submitFeedback(bundle: SharedFeedbackBundle): Promise<{

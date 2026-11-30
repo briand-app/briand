@@ -8,6 +8,7 @@ import { UsageLedger } from './usage-ledger.js';
 import { UsageMeter } from './usage-meter.js';
 import { EntitlementLedger } from './entitlement-ledger.js';
 import type { SpeechTranscriptionInput, SpeechTranscriptionResult } from './speech-transcription.js';
+import type { SpeechSynthesisInput, SpeechSynthesisResult, SpeechVoiceOption } from './speech-synthesis.js';
 
 function makeWavBase64(sampleCount = 160): string {
   const dataBytes = sampleCount * 2;
@@ -36,8 +37,15 @@ const sampleResult: SpeechTranscriptionResult = {
   usage: { promptTokens: 0, completionTokens: 0, totalTokens: 34, cost: 0.0002 },
 };
 
+const sampleVoices: readonly SpeechVoiceOption[] = [
+  { id: 'en_paul_neutral', label: 'Paul', tone: 'Warm, natural', accent: 'US' },
+  { id: 'gb_jane_neutral', label: 'Jane', tone: 'Clear, warm', accent: 'UK' },
+];
+const sampleAudio = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x10, 0x20, 0x30]);
+
 async function harness(options: {
   transcribe?: (input: SpeechTranscriptionInput, ctx: { signal: AbortSignal }) => Promise<SpeechTranscriptionResult>;
+  synthesize?: (input: SpeechSynthesisInput, ctx: { signal: AbortSignal }) => Promise<SpeechSynthesisResult>;
   usageLedger?: UsageLedger;
   entitlementLedger?: EntitlementLedger;
 } = {}) {
@@ -48,6 +56,14 @@ async function harness(options: {
     usageLedger: options.usageLedger,
     entitlementLedger: options.entitlementLedger,
     speechTranscriber: options.transcribe ? { transcribe: options.transcribe } : undefined,
+    speechSynthesizer: options.synthesize
+      ? {
+          model: 'mistralai/voxtral-mini-tts-3-0',
+          defaultVoice: 'en_paul_neutral',
+          voices: sampleVoices,
+          synthesize: options.synthesize,
+        }
+      : undefined,
   });
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
@@ -270,5 +286,111 @@ test('speech calls record purpose=speech usage and cost without persisting audio
     await h.close();
     await meter.close();
     ledger.close();
+  }
+});
+
+test('speak endpoint enforces auth, exact fields, entitlements, exposes tts status, and streams audio', async () => {
+  const usageLedger = new UsageLedger({ path: ':memory:' });
+  const entitlementLedger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+  const received: SpeechSynthesisInput[] = [];
+  const h = await harness({
+    usageLedger,
+    entitlementLedger,
+    synthesize: async input => {
+      received.push(input);
+      return {
+        model: 'mistralai/voxtral-mini-tts-3-0',
+        voice: input.voice ?? 'en_paul_neutral',
+        contentType: 'audio/mpeg',
+        audio: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sampleAudio.subarray(0, 4));
+            controller.enqueue(sampleAudio.subarray(4));
+            controller.close();
+          },
+        }),
+      };
+    },
+  });
+  try {
+    const browser = await h.browser();
+    const status = await (await browser.request('/api/status')).json();
+    assert.equal(status.ttsReady, true);
+    assert.equal(status.ttsDefaultVoice, 'en_paul_neutral');
+    assert.equal(status.ttsVoices.length, 2);
+
+    assert.equal((await browser.request('/api/inference/speak', { text: 'Hello' })).status, 401);
+    await browser.login();
+    assert.equal(
+      (await browser.request('/api/inference/speak', { text: 'Hello' }, { 'X-Enbox-Owner': 'did:jwk:other' })).status,
+      401,
+    );
+
+    // No credits yet -> 402
+    assert.equal((await browser.request('/api/inference/speak', { text: 'Hello' })).status, 402);
+
+    entitlementLedger.adminAdjustAccount(browser.owner, { llmUsdCents: 50, notes: 'test' });
+    for (const bad of [{ text: '' }, { text: 'Hello', model: 'bad' }, { text: 'Hello', speed: 9 }]) {
+      assert.equal((await browser.request('/api/inference/speak', bad)).status, 400);
+    }
+    assert.equal(received.length, 0);
+
+    const ok = await browser.request('/api/inference/speak', { text: 'Hello from Briand.', voice: 'gb_jane_neutral' });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('content-type'), 'audio/mpeg');
+    assert.match(ok.headers.get('cache-control') || '', /no-store/);
+    assert.deepEqual(Buffer.from(await ok.arrayBuffer()), sampleAudio);
+    assert.deepEqual(received, [{ text: 'Hello from Briand.', voice: 'gb_jane_neutral' }]);
+  } finally {
+    await h.close();
+    entitlementLedger.close();
+    usageLedger.close();
+  }
+});
+
+test('speak endpoint returns 503 when unconfigured and bounds concurrency to 2 per account', async () => {
+  const unconfigured = await harness();
+  try {
+    const browser = await unconfigured.browser();
+    const status = await (await browser.request('/api/status')).json();
+    assert.equal(status.ttsReady, false);
+    await browser.login();
+    assert.equal((await browser.request('/api/inference/speak', { text: 'Hi' })).status, 503);
+  } finally {
+    await unconfigured.close();
+  }
+
+  const releases: Array<() => void> = [];
+  const h = await harness({
+    synthesize: async () => {
+      await new Promise<void>(resolve => releases.push(resolve));
+      return {
+        model: 'mistralai/voxtral-mini-tts-3-0',
+        voice: 'en_paul_neutral',
+        contentType: 'audio/mpeg',
+        audio: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sampleAudio);
+            controller.close();
+          },
+        }),
+      };
+    },
+  });
+  try {
+    const browser = await h.browser();
+    await browser.login();
+    const first = browser.request('/api/inference/speak', { text: 'First sentence.' });
+    const second = browser.request('/api/inference/speak', { text: 'Second sentence.' });
+    await until(() => releases.length === 2);
+    // 3rd concurrent clip for same account is rejected with 429
+    assert.equal((await browser.request('/api/inference/speak', { text: 'Third sentence.' })).status, 429);
+    for (const release of releases) release();
+    assert.equal((await first).status, 200);
+    assert.equal((await second).status, 200);
+    assert.equal(await h.app.locals.waitForIdle(1000), true);
+  } finally {
+    for (const release of releases) release();
+    await h.close();
   }
 });

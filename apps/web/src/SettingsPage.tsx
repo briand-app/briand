@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Coins,
@@ -13,7 +13,9 @@ import {
   RefreshCw,
   Server,
   Sparkles,
+  Square,
   User,
+  Volume2,
   Wallet,
 } from 'lucide-react';
 import {
@@ -23,7 +25,9 @@ import {
   type AccountEntitlementOverview,
   type AccountOverviewResponse,
   type ModelRouting,
+  type SpeechVoiceOption,
 } from './api';
+import { SpeechPlayer } from './voice-speech';
 import { browserBackground } from './background-client';
 import { browserData } from './enbox-client';
 import { DEFAULT_WALLET_URL } from './wallet-config';
@@ -81,15 +85,22 @@ function grantDescription(grant: NonNullable<AccountEntitlementOverview['grants'
 export default function SettingsPage({
   connected, needsRenewal, ownerDid, delegateDid, grantExpiresAt, model, models, busy,
   profile, avatarUrl, heroUrl, onEditProfile,
+  ttsReady, ttsVoices, ttsVoice, onSelectTtsVoice, onPreviewTtsVoice,
   onConnect, onRenew, onDisconnect,
 }: {
   connected: boolean; needsRenewal: boolean; ownerDid?: string; delegateDid?: string; grantExpiresAt?: string; model?: string; models?: Partial<ModelRouting>; busy: boolean;
   profile?: UserProfile | null; avatarUrl?: string; heroUrl?: string; onEditProfile?(): void;
+  ttsReady?: boolean; ttsVoices?: readonly SpeechVoiceOption[]; ttsVoice?: string;
+  onSelectTtsVoice?(voiceId: string): void;
+  onPreviewTtsVoice?(voiceId: string, signal: AbortSignal): Promise<{ audio: ArrayBuffer; contentType: string }>;
   onConnect(): void; onRenew(): void; onDisconnect(): void;
 }) {
   const [stopping, setStopping] = useState(false);
   const [stopMessage, setStopMessage] = useState('');
   const [stopError, setStopError] = useState('');
+  const [previewingVoice, setPreviewingVoice] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const previewPlayerRef = useRef<SpeechPlayer | null>(null);
   const [overview, setOverview] = useState<AccountOverviewResponse | null>(null);
   const [fallbackEntitlements, setFallbackEntitlements] = useState<AccountEntitlementOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
@@ -144,6 +155,40 @@ export default function SettingsPage({
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    return () => {
+      previewPlayerRef.current?.dispose();
+      previewPlayerRef.current = null;
+    };
+  }, []);
+
+  async function toggleVoicePreview() {
+    if (!onPreviewTtsVoice) return;
+    if (previewingVoice && previewPlayerRef.current) {
+      previewPlayerRef.current.stop();
+      setPreviewingVoice(false);
+      return;
+    }
+    setPreviewError('');
+    previewPlayerRef.current?.dispose();
+    const selected = ttsVoice || ttsVoices?.[0]?.id || '';
+    const player = new SpeechPlayer({
+      synthesize: (_text, signal) => onPreviewTtsVoice(selected, signal),
+      onStateChange: state => {
+        if (state === 'idle') setPreviewingVoice(false);
+      },
+      onError: err => {
+        setPreviewingVoice(false);
+        setPreviewError(errorText(err));
+      },
+    });
+    previewPlayerRef.current = player;
+    setPreviewingVoice(true);
+    player.unlock();
+    player.enqueue('preview');
+    player.finishQueue();
+  }
 
   async function stopBackground() {
     setStopping(true); setStopMessage(''); setStopError('');
@@ -518,6 +563,40 @@ export default function SettingsPage({
       </div>
       <div className="settings-body">
         <p>Routine saves follow each collection’s preference; sensitive changes always ask first.</p>
+        {connected && ttsReady && ttsVoices && ttsVoices.length > 0 && onSelectTtsVoice && (
+          <div className="field" style={{ marginTop: 14 }}>
+            <label htmlFor="settings-briand-voice">Briand voice</label>
+            <div className="settings-voice-row">
+              <select
+                id="settings-briand-voice"
+                value={ttsVoice || ttsVoices[0]?.id || ''}
+                onChange={event => {
+                  previewPlayerRef.current?.stop();
+                  setPreviewingVoice(false);
+                  onSelectTtsVoice(event.target.value);
+                }}
+              >
+                {ttsVoices.map(v => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}{v.tone ? ` — ${v.tone}` : ''}{v.accent ? ` (${v.accent})` : ''}
+                  </option>
+                ))}
+              </select>
+              {onPreviewTtsVoice && (
+                <button
+                  type="button"
+                  className="button secondary small"
+                  onClick={() => void toggleVoicePreview()}
+                >
+                  {previewingVoice ? <Square size={12} fill="currentColor" /> : <Volume2 size={14} />}
+                  {previewingVoice ? 'Stop' : 'Preview'}
+                </button>
+              )}
+            </div>
+            <p className="field-hint">Used for Read Aloud and Voice Mode. Saved in this browser.</p>
+            {previewError && <p className="inline-error">{previewError}</p>}
+          </div>
+        )}
         {(model || (models && MODEL_ROLE_LABELS.some(([key]) => models[key]))) && (
           <details className="settings-details">
             <summary>Model details</summary>
