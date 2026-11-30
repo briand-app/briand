@@ -117,24 +117,12 @@ export interface PreparedRecord {
   immutable: boolean; encrypted: boolean;
 }
 
+import { canonicalJsonStringify } from '@enbox/common';
+
 export const isRecord = (value: unknown): value is Record<string, any> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 
-export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
-  if (isRecord(value)) {
-    return (
-      '{' +
-      Object.keys(value)
-        .filter(key => value[key] !== undefined)
-        .sort()
-        .map(key => JSON.stringify(key) + ':' + canonicalJson(value[key]))
-        .join(',') +
-      '}'
-    );
-  }
-  return JSON.stringify(value);
-}
+export const canonicalJson = canonicalJsonStringify;
 
 /** Preserve the broker's schema field order before computing its envelope digest. */
 export function orderBySchema(schema: JsonSchema | undefined, value: unknown): any {

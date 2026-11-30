@@ -55,6 +55,7 @@ import {
   transcribeSpeech,
   type Activity,
   type Conversation,
+  type ConversationDraftIds,
   type Memory,
   type Message,
   type ProtocolAction,
@@ -113,7 +114,6 @@ import { browserAttachments } from './attachment-store';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { sanitizeAttachmentRefs, validateAttachmentBatch, type AttachmentRef } from '@briand/shared/attachments';
-import type { ConversationDraftIds } from './conversation-records';
 import { browserConversationCrdt } from './conversation-crdt';
 import { CopyButton, EmptyState, Modal, PanelFallback, errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode } from './ui';
 import { OnboardingFlow } from './OnboardingFlow';

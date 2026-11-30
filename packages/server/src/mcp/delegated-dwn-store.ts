@@ -15,6 +15,7 @@ import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory'
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
 import { isRecord, orderBySchema, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { iterateRecordPage } from '@briand/shared/typed-module';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../protocols.js';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
@@ -837,70 +838,55 @@ export interface EnclaveDelegatedReadExecutor {
 
 export async function queryMemoriesFromEnbox(enbox: Enbox): Promise<MemoryRecord[]> {
   const collected: MemoryRecord[] = [];
-  let page = await enbox
+  const page = await enbox
     .using(AssistantProtocol)
     .records.query('memory', { from: enbox.connectedDid, pagination: { limit: 100 } });
-  while (page) {
-    for (const record of page.records) {
-      const val = (await record.value()) as Omit<MemoryRecord, 'id'>;
-      collected.push(normalizeMemoryRecord({ ...val, id: record.id }));
-    }
+  for await (const record of iterateRecordPage(page)) {
+    const val = (await record.value()) as Omit<MemoryRecord, 'id'>;
+    collected.push(normalizeMemoryRecord({ ...val, id: record.id }));
     if (collected.length >= 1000) break;
-    const next = await page.next();
-    if (!next) break;
-    page = next;
   }
   return collected;
 }
 
 export async function queryPurgedDigestsFromEnbox(enbox: Enbox): Promise<string[]> {
   const digests = new Set<string>();
-  let page = await enbox
+  const page = await enbox
     .using(DataProtocol)
     .records.query('purge', { from: enbox.connectedDid, pagination: { limit: 100 } });
-  while (page) {
-    for (const record of page.records) {
-      const tombstone = await record.value();
-      if (typeof tombstone?.targetDigest === 'string' && tombstone.targetDigest) {
-        digests.add(tombstone.targetDigest);
-      }
-      if (Array.isArray(tombstone?.cascadedDigests)) {
-        for (const cd of tombstone.cascadedDigests) {
-          if (typeof cd === 'string' && cd) digests.add(cd);
-        }
+  for await (const record of iterateRecordPage(page)) {
+    const tombstone = await record.value();
+    if (typeof tombstone?.targetDigest === 'string' && tombstone.targetDigest) {
+      digests.add(tombstone.targetDigest);
+    }
+    if (Array.isArray(tombstone?.cascadedDigests)) {
+      for (const cd of tombstone.cascadedDigests) {
+        if (typeof cd === 'string' && cd) digests.add(cd);
       }
     }
     if (digests.size >= 5000) break;
-    const next = await page.next();
-    if (!next) break;
-    page = next;
   }
   return [...digests];
 }
 
 export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRecord[]> {
   const out: McpSessionRecord[] = [];
-  let page = await enbox
+  const page = await enbox
     .using(AssistantProtocol)
     .records.query('conversation', { from: enbox.connectedDid, pagination: { limit: 50 } });
-  while (page) {
-    for (const record of page.records) {
-      const val = (await record.value()) as {
-        title?: string;
-        summary?: string;
-        updatedAt?: string;
-      };
-      out.push({
-        id: record.id,
-        title: String(val.title || 'Conversation'),
-        summary: String(val.summary || ''),
-        updatedAt: String(val.updatedAt || record.timestamp || new Date().toISOString()),
-      });
-    }
+  for await (const record of iterateRecordPage(page)) {
+    const val = (await record.value()) as {
+      title?: string;
+      summary?: string;
+      updatedAt?: string;
+    };
+    out.push({
+      id: record.id,
+      title: String(val.title || 'Conversation'),
+      summary: String(val.summary || ''),
+      updatedAt: String(val.updatedAt || record.timestamp || new Date().toISOString()),
+    });
     if (out.length >= 200) break;
-    const next = await page.next();
-    if (!next) break;
-    page = next;
   }
   return out;
 }
@@ -915,23 +901,20 @@ export async function resolveCatalogBundleFromEnbox(
   if (!allowDataCatalog) return undefined;
 
   try {
-    let page = await enbox.using(DataProtocol).records.query('catalog', {
+    const page = await enbox.using(DataProtocol).records.query('catalog', {
       from: enbox.connectedDid,
       pagination: { limit: 50 },
     });
     let inspected = 0;
-    do {
-      for (const rec of page.records) {
-        if (++inspected > 1000) return undefined;
-        const meta = (await rec.value()) as BrowserMetadata;
-        // Current browser catalog stores one bundle per hashed key. Read the
-        // earlier imports-array representation too during migration.
-        const candidates = Array.isArray(meta?.value) ? meta.value : [meta?.value];
-        const found = candidates.find(b => isRecord(b) && b.definition?.module === protocol && isRecord(b.schemas));
-        if (found) return found as ProtocolBundle;
-      }
-      const next = await page.next(); if (!next) break; page = next;
-    } while (page);
+    for await (const rec of iterateRecordPage(page)) {
+      if (++inspected > 1000) return undefined;
+      const meta = (await rec.value()) as BrowserMetadata;
+      // Current browser catalog stores one bundle per hashed key. Read the
+      // earlier imports-array representation too during migration.
+      const candidates = Array.isArray(meta?.value) ? meta.value : [meta?.value];
+      const found = candidates.find(b => isRecord(b) && b.definition?.module === protocol && isRecord(b.schemas));
+      if (found) return found as ProtocolBundle;
+    }
   } catch {
     // Ignore if catalog imports not present
   }

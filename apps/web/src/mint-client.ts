@@ -1,6 +1,7 @@
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import type { AccountEntitlementOverview } from '@briand/shared/account-overview';
 import type { RedeemEntitlementsResponse } from './api';
+import { withBrowserLock } from './browser-lock';
 import { DEFAULT_WALLET_URL } from './wallet-config';
 
 const rawMintEnv =
@@ -116,23 +117,7 @@ const ONBOARDING_STORAGE_SPLIT_KEY = 'briand:onboarding-storage-split:v1';
 const CONFIG_CACHE_TTL_MS = 300_000;
 export const STARTER_STORAGE_BLOCKS_MAX = 10;
 
-const fallbackMintLocks = new Map<string, Promise<unknown>>();
-async function withMintStorageLock<T>(lockName: string, fn: () => Promise<T>): Promise<T> {
-  if (typeof navigator !== 'undefined' && navigator.locks) {
-    return navigator.locks.request(lockName, fn);
-  }
-  const prev = fallbackMintLocks.get(lockName) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
-  const tracked = next.catch(() => {});
-  fallbackMintLocks.set(lockName, tracked);
-  try {
-    return await next;
-  } finally {
-    if (fallbackMintLocks.get(lockName) === tracked) {
-      fallbackMintLocks.delete(lockName);
-    }
-  }
-}
+const withMintStorageLock = withBrowserLock;
 
 const cachedConfigs = new Map<string, { config: MintConfigDocument; fetchedAt: number }>();
 

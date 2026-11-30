@@ -6,11 +6,10 @@ import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { approveJobAccess, cancelJob, jobPermission } from './job-access';
 import { isTerminalJob } from '@briand/shared/background-jobs';
 import { sanitizeAttachmentRefs, type AttachmentRef } from '@briand/shared/attachments';
-import { ApiError, type Conversation, type Message, type Run } from './api';
+import { ApiError, type Conversation, type ConversationDraftIds, type Message, type Run } from './api';
 import { errorText } from './error-text';
 import { retrySignInNow } from './inference-auth';
 import type { PendingAttachment } from './attachment-analysis';
-import type { ConversationDraftIds } from './conversation-records';
 import { turnStep } from './job-progress';
 import { getActiveAppModelVariant } from './app-ab';
 

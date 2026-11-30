@@ -2,6 +2,7 @@ import type {FileEnvelopeData} from '@enbox/api';
 import {AttachmentProtocol} from '@briand/shared/attachment-protocol';
 import {attachmentFilename,attachmentMimeType,isTextAttachment,MAX_ATTACHMENT_BYTES,validAttachmentId,type AttachmentRef} from '@briand/shared/attachments';
 import {browserData,BrowserDataClient,BrowserDataError} from './enbox-client';
+import {withBrowserLock} from './browser-lock';
 
 export interface AttachmentProgress {stage:'saving'|'saved';loaded?:number;total?:number}
 interface UploadReceipt {recordId?:string;sha256:string;size:number;filename:string;mimeType:string;state:'saving'|'saved'|'deleted'}
@@ -38,7 +39,6 @@ export async function inspectAttachmentMimeType(blob:Blob,filename=''):Promise<s
 /** Browser-owned immutable files. The inference server never receives this
  * service, an Enbox facade, a DWN endpoint, or permission to retrieve a file. */
 export class BrowserAttachmentStore {
- private operations=new Map<string,Promise<unknown>>();
  constructor(private readonly data:BrowserDataClient=browserData){}
  authorized(owner:string){return this.data.attachmentsAuthorized(owner);}
  async ensureAccess(owner:string):Promise<void> {
@@ -60,10 +60,8 @@ export class BrowserAttachmentStore {
   await this.data.localAccess(owner);signal?.throwIfAborted();return api;
  }
  private async fence(owner:string,signal?:AbortSignal){await this.data.localAccess(owner);signal?.throwIfAborted();}
- private async locked<T>(owner:string,key:string,operation:()=>Promise<T>):Promise<T>{
-  if(typeof navigator!=='undefined'&&navigator.locks)return navigator.locks.request('enbox-attachment:'+owner+':'+key,operation);
-  const name=owner+':'+key;const previous=this.operations.get(name)??Promise.resolve();const next=previous.catch(()=>{}).then(operation);this.operations.set(name,next);
-  try{return await next;}finally{if(this.operations.get(name)===next)this.operations.delete(name);}
+ private locked<T>(owner:string,key:string,operation:()=>Promise<T>):Promise<T>{
+  return withBrowserLock('enbox-attachment:'+owner+':'+key,operation);
  }
  async saveDraft(owner:string,uploadId:string,file:File,options:{signal?:AbortSignal;onProgress?:(progress:AttachmentProgress)=>void}={}):Promise<AttachmentRef> {
   if(!validUploadId(uploadId))throw new BrowserDataError('The upload needs a stable browser-generated identifier.');
