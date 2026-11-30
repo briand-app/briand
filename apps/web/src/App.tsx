@@ -43,6 +43,7 @@ import {
   ThumbsUp,
   Trash2,
   TrendingUp,
+  Volume2,
   Wallet,
   X,
   Zap,
@@ -52,6 +53,7 @@ import {
   API_BASE,
   ApiError,
   clearInferenceSessionToken,
+  synthesizeSpeech,
   transcribeSpeech,
   type Activity,
   type Conversation,
@@ -108,7 +110,21 @@ import {
   VoiceDictationButton,
   VoiceDictationNotice,
 } from './VoiceDictation';
-import type { CapturedVoiceAudio } from './voice-capture';
+import {
+  VoiceModeButton,
+  VoiceModeOverlay,
+  type VoiceTurnCallbacks,
+} from './VoiceModeOverlay';
+import {
+  getStoredVoiceId,
+  primeSpeechAudio,
+  setStoredVoiceId,
+  SpeechPlayer,
+  splitSpeechChunks,
+  subscribeVoicePreference,
+  type SpeechPlayerState,
+} from './voice-speech';
+import { isVoiceCaptureSupported, type CapturedVoiceAudio } from './voice-capture';
 import MessageAttachments from './MessageAttachments';
 import { browserAttachments } from './attachment-store';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
@@ -453,6 +469,7 @@ export default function App() {
     setFocusedJobId(undefined);
   }, [workspaceView]);
   function openActivity(jobId?: string) {
+    stopReadAloudRef.current();
     const url = new URL(window.location.href);
     url.searchParams.set('view', 'activity');
     url.searchParams.delete('module');
@@ -466,6 +483,7 @@ export default function App() {
   }
   function navigate(view: PrimaryView) {
     if (view === 'activity') { openActivity(); return; }
+    if (view !== 'chat') stopReadAloudRef.current();
     setDetailsOpen(false);
     setSidebar(false);
     setWorkspaceView(view);
@@ -486,6 +504,7 @@ export default function App() {
   }, []);
 
   function openSavedModule(module: string) {
+    stopReadAloudRef.current();
     const url = new URL(window.location.href);
     url.searchParams.set('view', 'data');
     url.searchParams.set('module', module);
@@ -633,6 +652,7 @@ export default function App() {
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const handleVoiceBeforeStart = useCallback(() => {
+    stopReadAloudRef.current();
     const el = composer.current;
     const currentText = draftRef.current;
     if (!el) {
@@ -704,6 +724,112 @@ export default function App() {
   });
   const voiceCancelRef = useRef(voice.cancel);
   voiceCancelRef.current = voice.cancel;
+
+  const preferredVoiceId = useSyncExternalStore(subscribeVoicePreference, getStoredVoiceId, () => '');
+  const activeTtsVoice = useMemo(() => {
+    const available = status?.ttsVoices ?? [];
+    if (preferredVoiceId && (!available.length || available.some(v => v.id === preferredVoiceId))) {
+      return preferredVoiceId;
+    }
+    return status?.ttsDefaultVoice || available[0]?.id || '';
+  }, [preferredVoiceId, status?.ttsDefaultVoice, status?.ttsVoices]);
+  const activeTtsVoiceRef = useRef(activeTtsVoice);
+  activeTtsVoiceRef.current = activeTtsVoice;
+  const [voiceModeOpen, setVoiceModeOpen] = useState(false);
+  const voiceModeOpenRef = useRef(voiceModeOpen);
+  voiceModeOpenRef.current = voiceModeOpen;
+  const [readingMessageId, setReadingMessageId] = useState<string | null>(null);
+  const [readingState, setReadingState] = useState<SpeechPlayerState>('idle');
+  const readAloudPlayerRef = useRef<SpeechPlayer | null>(null);
+
+  const handleVoiceSynthesize = useCallback(async (spokenText: string, voiceId: string, signal: AbortSignal) => {
+    const owner = browserData.getSnapshot().did;
+    if (!owner) throw new Error('Connect your wallet before using voice playback.');
+    const enbox = await browserData.localAccess(owner);
+    retrySignInNow();
+    await ensureInferenceSession(enbox);
+    if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+    const payload = { text: spokenText, ...(voiceId ? { voice: voiceId } : {}) };
+    try {
+      return await synthesizeSpeech(payload, signal);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && !signal.aborted) {
+        clearInferenceSessionToken();
+        retrySignInNow();
+        await ensureInferenceSession(enbox);
+        if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+        return await synthesizeSpeech(payload, signal);
+      }
+      throw err;
+    }
+  }, []);
+
+  const stopReadAloud = useCallback(() => {
+    readAloudPlayerRef.current?.stop();
+    setReadingMessageId(null);
+    setReadingState('idle');
+  }, []);
+
+  const stopReadAloudRef = useRef(stopReadAloud);
+  stopReadAloudRef.current = stopReadAloud;
+
+  useEffect(() => {
+    return () => {
+      readAloudPlayerRef.current?.dispose();
+      readAloudPlayerRef.current = null;
+    };
+  }, []);
+
+  // Escape stops Read Aloud when no modal, dictation, or inline editor is open
+  useEffect(() => {
+    if (readingState === 'idle') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (voiceModeOpenRef.current || voice.phase !== 'idle' || editingMessageId) return;
+      if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      event.preventDefault();
+      stopReadAloudRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editingMessageId, readingState, voice.phase]);
+
+  const toggleReadAloud = useCallback((messageId: string, content: string) => {
+    if (readingMessageId === messageId && readingState !== 'idle') {
+      stopReadAloud();
+      return;
+    }
+    const chunks = splitSpeechChunks(content);
+    if (!chunks.length) return;
+    if (!readAloudPlayerRef.current) {
+      readAloudPlayerRef.current = new SpeechPlayer({
+        synthesize: (chunk, signal) => handleVoiceSynthesize(chunk, activeTtsVoiceRef.current, signal),
+        onStateChange: state => {
+          setReadingState(state);
+          if (state === 'idle') setReadingMessageId(null);
+        },
+        onError: err => {
+          setReadingMessageId(null);
+          setReadingState('idle');
+          setError(errorText(err));
+        },
+      });
+    } else {
+      readAloudPlayerRef.current.stop();
+    }
+    readAloudPlayerRef.current.unlock();
+    setReadingMessageId(messageId);
+    setReadingState('buffering');
+    for (const chunk of chunks) readAloudPlayerRef.current.enqueue(chunk);
+    readAloudPlayerRef.current.finishQueue();
+  }, [handleVoiceSynthesize, readingMessageId, readingState, stopReadAloud]);
+
+  const openVoiceMode = useCallback(() => {
+    if (voice.phase !== 'idle') voice.cancel();
+    stopReadAloud();
+    primeSpeechAudio();
+    setVoiceModeOpen(true);
+  }, [stopReadAloud, voice]);
   // A click anywhere in the chat pane puts the cursor in the composer, unless it hit a
   // control or ended a text selection. Touch devices are skipped: a tap would open the keyboard.
   const focusComposerFromPane = useCallback((event: { target: EventTarget | null }) => {
@@ -1136,6 +1262,8 @@ export default function App() {
     dataGeneration.current++;
     controller.current?.abort();
     voiceCancelRef.current();
+    stopReadAloudRef.current();
+    setVoiceModeOpen(false);
     outgoingDraft.current = undefined;
     setSelected(null);
     setMessages([]);
@@ -1339,6 +1467,7 @@ export default function App() {
       return;
     }
     if (busy) controller.current?.abort();
+    stopReadAloudRef.current();
     if (id !== selected) outgoingDraft.current = undefined;
     const generation = ++selectionGeneration.current;
     const owner = browserData.getSnapshot().did;
@@ -1675,7 +1804,12 @@ export default function App() {
     }
   }
 
-  async function send(event?: FormEvent, customMessage?: string, preservedAttachments?: AttachmentRef[]) {
+  async function send(
+    event?: FormEvent,
+    customMessage?: string,
+    preservedAttachments?: AttachmentRef[],
+    voiceHooks?: VoiceTurnCallbacks & { voiceMode?: boolean },
+  ) {
     event?.preventDefault();
     const rawDraft = customMessage !== undefined ? customMessage : draft;
     const carriedAttachments = customMessage !== undefined ? sanitizeAttachmentRefs(preservedAttachments) : [];
@@ -1686,9 +1820,12 @@ export default function App() {
       loadingChat ||
       enablingAttachments ||
       removingAttachment
-    )
+    ) {
+      if (voiceHooks) voiceHooks.onError('Briand is still busy — try again in a moment.');
       return;
+    }
     if (!status?.connected || needsRenewal) {
+      if (voiceHooks) voiceHooks.onError('Connect your wallet before using voice mode.');
       void startConnection();
       return;
     }
@@ -1699,7 +1836,10 @@ export default function App() {
     const typedDraft = rawDraft;
     const content = rawDraft.trim();
     const turnOwner = browserData.getSnapshot().did;
-    if (!turnOwner) return;
+    if (!turnOwner) {
+      if (voiceHooks) voiceHooks.onError('Connect your wallet before using voice mode.');
+      return;
+    }
     const turnGeneration = selectionGeneration.current;
     const isCurrentTurn = () => selectionGeneration.current === turnGeneration && browserData.getSnapshot().did === turnOwner;
     let id = selected;
@@ -1769,6 +1909,7 @@ export default function App() {
     controller.current = abort;
     retrySignInNow();
     try {
+      let voiceWaitInfo: { kind: 'permission' | 'review' | 'configuration'; detail?: string } | undefined;
       const reply = await runBackgroundAssistant({
         logicalIds,
         conversationId: id,
@@ -1778,6 +1919,7 @@ export default function App() {
         ...(carriedAttachments.length ? { savedAttachments: carriedAttachments } : {}),
         message: content,
         coordinate: false,
+        ...(voiceHooks?.voiceMode ? { voiceMode: true } : {}),
         signal: abort.signal,
         onEvent: event => {
           if (browserData.getSnapshot().did !== turnOwner) {
@@ -1789,7 +1931,10 @@ export default function App() {
             if (controller.current === abort) activeJobId.current = event.job.id;
           }
           if (event.type === 'status' && sameView) {
-            if (typeof event.status === 'string') setTurnStatus(event.status);
+            if (typeof event.status === 'string') {
+              setTurnStatus(event.status);
+              voiceHooks?.onStatus(event.status);
+            }
             if (Array.isArray(event.steps)) setTurnSteps(event.steps as JobProgressStep[]);
           }
           if (event.type === 'conversation') {
@@ -1850,14 +1995,17 @@ export default function App() {
               }
             }
           }
-          if (event.type === 'delta' && sameView)
+          if (event.type === 'delta' && sameView) {
+            const deltaText = String(event.content || '');
+            if (deltaText) voiceHooks?.onDelta(deltaText);
             setMessages(previous =>
               previous.map(message =>
                 message.id === placeholder
-                  ? { ...message, content: message.content + String(event.content || '') }
+                  ? { ...message, content: message.content + deltaText }
                   : message,
               ),
             );
+          }
           if (event.type === 'reasoning' && sameView)
             setMessages(previous =>
               previous.map(message =>
@@ -1866,15 +2014,23 @@ export default function App() {
                   : message,
               ),
             );
-          if (event.type === 'activity' && sameView)
+          if (event.type === 'activity' && sameView) {
+            const incoming = event.activity as Activity;
+            if (incoming.label === 'Wallet permission needed') {
+              voiceWaitInfo = { kind: 'permission', detail: incoming.detail };
+            } else if (incoming.label === 'Review needed') {
+              voiceWaitInfo = { kind: 'review', detail: incoming.detail };
+            } else if (incoming.label === 'Service setup needed') {
+              voiceWaitInfo = { kind: 'configuration', detail: incoming.detail };
+            }
             setActivities(previous => {
-              const incoming = event.activity as Activity;
               if (incoming.id) {
                 const idx = previous.findIndex(item => item.id === incoming.id);
                 if (idx >= 0) return previous.map((item, i) => (i === idx ? incoming : item));
               }
               return [...previous, incoming];
             });
+          }
           if (event.type === 'action' && sameView)
             setMessages(previous =>
               previous.map(message =>
@@ -1887,18 +2043,27 @@ export default function App() {
               ),
             );
           if (event.type === 'done' && sameView) {
+            const finalMessage = event.message as Message;
             setMessages(previous =>
               previous.map(message =>
-                message.id === placeholder ? (event.message as Message) : message,
+                message.id === placeholder ? finalMessage : message,
               ),
             );
             setRuns(previous => [...previous, event.run as Run]);
+            voiceHooks?.onDone(finalMessage.content || '');
           }
         },
       });
       if (!reply && isCurrentTurn()) {
         setMessages(previous => previous.filter(message => message.id !== placeholder || message.content));
         backgroundWork.reload();
+        if (voiceHooks) {
+          if (voiceWaitInfo) {
+            voiceHooks.onWaiting(voiceWaitInfo.kind, voiceWaitInfo.detail);
+          } else {
+            voiceHooks.onError('Lost live connection — Briand is still working in the background.');
+          }
+        }
       }
     } catch (error) {
       if (!isCurrentTurn()) return;
@@ -1922,6 +2087,7 @@ export default function App() {
         const failureCode = abort.signal.aborted ? undefined : errorCodeOf(error);
         setError(failureMessage);
         setErrorCode(failureCode);
+        voiceHooks?.onError(failureMessage);
         setFailedTurn({
           text: content,
           messageId: submittedUserMessageId ?? optimisticUserId,
@@ -1957,7 +2123,7 @@ export default function App() {
       void refreshData().catch(err => {
         if (browserData.getSnapshot().did === turnOwner) setAppError(err);
       });
-      if (isCurrentTurn() && conversationView.current.workspaceView === 'chat') {
+      if (!voiceHooks && !voiceModeOpenRef.current && isCurrentTurn() && conversationView.current.workspaceView === 'chat') {
         composer.current?.focus();
       }
     }
@@ -2354,6 +2520,8 @@ export default function App() {
       setInviteApplyError('');
       setDisconnectWarning(null);
       setDisconnecting(false);
+      stopReadAloud();
+      setVoiceModeOpen(false);
       clearAppError();
     }
   }
@@ -2422,8 +2590,19 @@ export default function App() {
     const isEditingThis = !isAssistant && editingMessageId === m.id;
     const isLastUser = !isAssistant && m.id === lastUserMessageId;
     const isLastAssistant = isAssistant && m.id === lastAssistantMessageId;
-    return <article key={m.id} className={`message message-${m.role}`}>
-      {isAssistant && <div className="message-avatar"><BriandMark thinking={busy && !m.content} /></div>}
+    const isThisReading = isAssistant && readingMessageId === m.id && readingState !== 'idle';
+    const isThisBuffering = isThisReading && readingState === 'buffering';
+    const isThisSpeaking = isThisReading && readingState === 'speaking';
+    return <article key={m.id} className={`message message-${m.role}${isThisReading ? ' is-reading' : ''}${isThisSpeaking ? ' is-speaking' : ''}`}>
+      {isAssistant && (
+        <div className="message-avatar">
+          <BriandMark
+            mood={isThisSpeaking ? 'happy' : 'bright'}
+            className={isThisSpeaking ? 'lively' : ''}
+            thinking={busy && !m.content}
+          />
+        </div>
+      )}
       <div className="message-body">
         {isAssistant && <div className="message-author">Briand <span>{time}</span></div>}
         {m.reasoning && <details className="reasoning">
@@ -2476,6 +2655,30 @@ export default function App() {
               <button className="text-button" onClick={() => openSavedModule(m.savedModules![0])}><Database size={14} /> View saved records</button>
             )}
             <CopyButton text={m.content} label="Copy response" />
+            {dataConnected && status?.ttsReady && !m.id.startsWith('stream-') && (
+              <button
+                type="button"
+                className={`text-button voice-read-button${isThisReading ? ' is-active' : ''}`}
+                aria-label={isThisReading ? 'Stop reading aloud' : 'Read aloud'}
+                aria-pressed={isThisReading}
+                title={isThisReading ? 'Stop reading (Esc)' : 'Read aloud'}
+                onClick={() => toggleReadAloud(m.id, m.content)}
+              >
+                {isThisBuffering ? (
+                  <LoaderCircle size={14} className="spin" />
+                ) : isThisSpeaking ? (
+                  <>
+                    <Square size={11} fill="currentColor" />
+                    <span className="voice-mini-bars" aria-hidden="true"><i /><i /><i /></span>
+                  </>
+                ) : isThisReading ? (
+                  <Square size={11} fill="currentColor" />
+                ) : (
+                  <Volume2 size={14} />
+                )}
+                <span>{isThisBuffering ? 'Loading…' : isThisReading ? 'Stop' : 'Read aloud'}</span>
+              </button>
+            )}
             {browser.did && current && <>
               <button
                 type="button"
@@ -2695,6 +2898,9 @@ export default function App() {
             <SettingsPage connected={!!status?.connected} needsRenewal={needsRenewal} ownerDid={browser.did} delegateDid={browser.delegateDid}
               grantExpiresAt={status?.grantExpiresAt} model={status?.model} models={status?.models} busy={busy}
               profile={userProfile} avatarUrl={profileAvatarUrl} heroUrl={profileHeroUrl}
+              ttsReady={status?.ttsReady} ttsVoices={status?.ttsVoices} ttsVoice={activeTtsVoice}
+              onSelectTtsVoice={setStoredVoiceId}
+              onPreviewTtsVoice={status?.ttsReady ? (voiceId, signal) => { stopReadAloudRef.current(); return handleVoiceSynthesize('Hi, I’m Briand — ready whenever you want to talk.', voiceId, signal); } : undefined}
               onEditProfile={() => setProfileWizardMode('edit')}
               onConnect={() => void startConnection()} onRenew={() => void renewBrowser()} onDisconnect={() => void disconnect()} />
           </Suspense>}
@@ -3021,7 +3227,12 @@ export default function App() {
                         {(busy || conversationWork.length > 0) ? <button type="button" className="send-button stop" disabled={stopping} aria-label="Stop response" title="Stop response"
                           onClick={() => void stopTurn()}>
                           <Square size={14} fill="currentColor" />
-                        </button> : <button className="send-button" type="submit"
+                        </button> : (dataConnected && !needsRenewal && status?.speechReady && status?.ttsReady && isVoiceCaptureSupported() && !draft.trim() && !draftAttachments.length) ? (
+                          <VoiceModeButton
+                            disabled={loadingChat || enablingAttachments || !!removingAttachment}
+                            onStart={openVoiceMode}
+                          />
+                        ) : <button className="send-button" type="submit"
                           disabled={(!draft.trim() && !draftAttachments.length) || loadingChat || enablingAttachments || !!removingAttachment || (dataConnected && !!draftAttachments.length && !attachmentsAllowed)}
                           aria-label={needsRenewal ? 'Renew wallet access to send' : 'Send message'}>
                           <ArrowUp size={19} />
@@ -3049,6 +3260,22 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {voiceModeOpen && (
+        <VoiceModeOverlay
+          open={voiceModeOpen}
+          voices={status?.ttsVoices ?? []}
+          selectedVoice={activeTtsVoice}
+          onSelectVoice={setStoredVoiceId}
+          onTranscribe={handleVoiceTranscribe}
+          onSynthesize={handleVoiceSynthesize}
+          onRunTurn={(transcript, callbacks) =>
+            send(undefined, transcript, undefined, { ...callbacks, voiceMode: true })
+          }
+          onStopTurn={stopTurn}
+          onClose={() => setVoiceModeOpen(false)}
+        />
+      )}
 
       {feedbackModal && browser.did && (feedbackModal.conversation || current || feedbackModal.failure) && (
         <FeedbackDialog

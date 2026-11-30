@@ -18,6 +18,7 @@ import { UsageMeter } from './usage-meter.js';
 import { AttachmentAnalyzer } from './media-analysis.js';
 import { OpenRouterImageGenerator } from './image-generation.js';
 import { OpenRouterSpeechTranscriber } from './speech-transcription.js';
+import { OpenRouterSpeechSynthesizer } from './speech-synthesis.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import type { MachineProvisioner } from './machine-provisioner.js';
@@ -161,7 +162,11 @@ export async function startGateway(
     beforeDispatch: async scope => {
       if (!scope.accountId || scope.accountId.startsWith('system:')) return;
       const spentMicros = usageLedger.accountSpentMicros(scope.accountId);
-      const reservation = entitlementLedger.reserveLlm(scope.accountId, spentMicros);
+      const reservation = entitlementLedger.reserveLlm(
+        scope.accountId,
+        spentMicros,
+        scope.purpose === 'speech' ? 2_000 : undefined,
+      );
       try {
         if (resolveInferenceApiKey) {
           const apiKey = await resolveInferenceApiKey(scope.accountId, cfg.apiKey);
@@ -253,6 +258,15 @@ export async function startGateway(
     ? new OpenRouterSpeechTranscriber({
         apiKey: cfg.apiKey,
         model: cfg.speechModel,
+        fetch: usageMeter.fetch,
+        protectedValues,
+      })
+    : undefined;
+  const speechSynthesizer = cfg.apiKey
+    ? new OpenRouterSpeechSynthesizer({
+        apiKey: cfg.apiKey,
+        model: cfg.ttsModel,
+        ...(cfg.ttsVoice ? { defaultVoice: cfg.ttsVoice } : {}),
         fetch: usageMeter.fetch,
         protectedValues,
       })
@@ -408,6 +422,7 @@ export async function startGateway(
     attachmentAnalyzer,
     imageGenerator,
     speechTranscriber,
+    speechSynthesizer,
     appPublisher,
     dataSources,
     oauthIssuer,

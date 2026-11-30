@@ -14,6 +14,7 @@ import { withUsageScope } from './usage-meter.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
 import type { ImageGenerator } from './image-generation.js';
 import type { SpeechAudioFormat, SpeechTranscriptionProvider } from './speech-transcription.js';
+import { SpeechSynthesisError, type SpeechOutputFormat, type SpeechSynthesisProvider } from './speech-synthesis.js';
 import { LocalCodeSandboxRunner, type CodeSandboxRunner } from './code-sandbox.js';
 import { createWebFetchTool } from './web-fetch.js';
 import type { SafetyChecker } from './safety-classifier.js';
@@ -37,7 +38,7 @@ import { buildAccountOverview } from './account-overview.js';
 import { FeedbackValidationError, type FeedbackStore } from './feedback-store.js';
 import { OnboardingHandoffError, OnboardingStorageHandoffStore } from './onboarding-handoff.js';
 
-export interface AppOptions { auth:InferenceAuth; inference?:InferenceProvider; safety?:SafetyChecker; protectedValues?:string[]; origin?:string; production?:boolean; turns?:InferenceTurns; searchTools?:()=>readonly InferenceTool[]; webFetchTool?:()=>InferenceTool; codeSandbox?:CodeSandboxRunner; usageLedger?:UsageLedger; attachmentAnalyzer?:Pick<AttachmentAnalyzer,'analyze'>; imageGenerator?:Pick<ImageGenerator,'model'|'generate'>; speechTranscriber?:Pick<SpeechTranscriptionProvider,'transcribe'>; fleetLedger?:FleetLedger; coordinator?:CloudCoordinator; machineProvisioner?:MachineProvisioner; oauthIssuer?:OAuthIssuer; oauthMasterKey?:string; oauthDbPath?:string; publicIssuerUrl?:string; walletConnectUrl?:string; walletOrigins?:readonly string[]; defaultDwnEndpoints?:readonly string[]; didResolver?:ConnectAuthenticationResolver; didDhtNetwork?:DidDhtNetworkConfig; dwnRpcClient?:EnboxRpc; appPublisher?:AppPublisher; dataSources?:AppDataSources; appModelVariants?:readonly AppModelVariant[]; entitlementLedger?:EntitlementLedger; blindTokenVerifier?:BriandBlindTokenVerifier; feedbackStore?:FeedbackStore; adminRouter?:express.Router; adminOrigins?:readonly string[]; adminHost?:string; adminHtmlPath?:string; webDistDir?:string; provider?:'cloudflare'|'local'; mintUrl?:string; dwnEastUrl?:string; dwnWestUrl?:string; dwnEastAdminToken?:string; dwnWestAdminToken?:string; onStateDirty?:()=>void; onStateFlush?:()=>Promise<void> }
+export interface AppOptions { auth:InferenceAuth; inference?:InferenceProvider; safety?:SafetyChecker; protectedValues?:string[]; origin?:string; production?:boolean; turns?:InferenceTurns; searchTools?:()=>readonly InferenceTool[]; webFetchTool?:()=>InferenceTool; codeSandbox?:CodeSandboxRunner; usageLedger?:UsageLedger; attachmentAnalyzer?:Pick<AttachmentAnalyzer,'analyze'>; imageGenerator?:Pick<ImageGenerator,'model'|'generate'>; speechTranscriber?:Pick<SpeechTranscriptionProvider,'transcribe'>; speechSynthesizer?:Pick<SpeechSynthesisProvider,'model'|'defaultVoice'|'voices'|'synthesize'>; fleetLedger?:FleetLedger; coordinator?:CloudCoordinator; machineProvisioner?:MachineProvisioner; oauthIssuer?:OAuthIssuer; oauthMasterKey?:string; oauthDbPath?:string; publicIssuerUrl?:string; walletConnectUrl?:string; walletOrigins?:readonly string[]; defaultDwnEndpoints?:readonly string[]; didResolver?:ConnectAuthenticationResolver; didDhtNetwork?:DidDhtNetworkConfig; dwnRpcClient?:EnboxRpc; appPublisher?:AppPublisher; dataSources?:AppDataSources; appModelVariants?:readonly AppModelVariant[]; entitlementLedger?:EntitlementLedger; blindTokenVerifier?:BriandBlindTokenVerifier; feedbackStore?:FeedbackStore; adminRouter?:express.Router; adminOrigins?:readonly string[]; adminHost?:string; adminHtmlPath?:string; webDistDir?:string; provider?:'cloudflare'|'local'; mintUrl?:string; dwnEastUrl?:string; dwnWestUrl?:string; dwnEastAdminToken?:string; dwnWestAdminToken?:string; onStateDirty?:()=>void; onStateFlush?:()=>Promise<void> }
 const text=(value:unknown,label:string,max=32000)=>{if(typeof value!=='string'||!value.trim()||value.length>max)throw new TurnError(400,`${label} must contain 1–${max} characters.`);return value;};
 const exact=(value:Record<string,unknown>,keys:string[])=>{if(Object.keys(value).some(key=>!keys.includes(key)))throw new TurnError(400,'Unsupported request fields.');};
 function contextInput(value:Record<string,unknown>):{messages:ChatMessage[];memories:MemoryContext[];coordinate:boolean}{
@@ -86,7 +87,7 @@ const errorMessage=(error:unknown,expandedSecrets:readonly string[]=[])=>error i
 
 /** No DWN, wallet delegate, filesystem persistence or user-record API lives here.
  * The browser supplies bounded untrusted context and owns every data operation. */
-export function createApp({auth,inference,safety,protectedValues,origin,production=false,turns=new InferenceTurns(),searchTools,webFetchTool,codeSandbox,usageLedger,attachmentAnalyzer,imageGenerator,speechTranscriber,fleetLedger,coordinator:passedCoordinator,machineProvisioner,oauthIssuer,oauthMasterKey,oauthDbPath,publicIssuerUrl,walletConnectUrl,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,appPublisher,dataSources,appModelVariants,entitlementLedger,blindTokenVerifier,feedbackStore,adminRouter,adminOrigins,adminHost,adminHtmlPath,webDistDir=resolve('apps/web/dist'),provider,mintUrl,dwnEastUrl,dwnWestUrl,dwnEastAdminToken,dwnWestAdminToken,onStateDirty,onStateFlush}:AppOptions){
+export function createApp({auth,inference,safety,protectedValues,origin,production=false,turns=new InferenceTurns(),searchTools,webFetchTool,codeSandbox,usageLedger,attachmentAnalyzer,imageGenerator,speechTranscriber,speechSynthesizer,fleetLedger,coordinator:passedCoordinator,machineProvisioner,oauthIssuer,oauthMasterKey,oauthDbPath,publicIssuerUrl,walletConnectUrl,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,appPublisher,dataSources,appModelVariants,entitlementLedger,blindTokenVerifier,feedbackStore,adminRouter,adminOrigins,adminHost,adminHtmlPath,webDistDir=resolve('apps/web/dist'),provider,mintUrl,dwnEastUrl,dwnWestUrl,dwnEastAdminToken,dwnWestAdminToken,onStateDirty,onStateFlush}:AppOptions){
  const management = new WorkspaceManagementVerifier({ rpc: dwnRpcClient, didResolver, didDhtNetwork, defaultDwnEndpoints, production });
  auth.configureManagementVerifier((owner, grantId) => management.check(owner, grantId));
  const app=express();app.disable('x-powered-by');app.enable('case sensitive routing');
@@ -96,6 +97,8 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  const pending=new Set<string>();
  const mediaPending=new Map<string,AbortController>();
  const speechPending=new Map<string,AbortController>();
+ const ttsPending=new Map<string,Set<AbortController>>();
+ const ttsPendingCount=()=>{let total=0;for(const controllers of ttsPending.values())total+=controllers.size;return total;};
  const limits=new Map<string,{count:number;until:number}>();
  const configuredOrigins=(origin||'').split(',').map(item=>item.trim()).filter(Boolean).map(item=>new URL(item).origin);
  const allowEnboxPagesPreview=configuredOrigins.includes('https://enbox.pages.dev');
@@ -156,8 +159,8 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  ];
  // Called first on shutdown: open streams would otherwise hold the server's drain open.
  app.locals.closeChanges=()=>{changes.close();for(const stop of stopChanges.splice(0))stop();};
- app.locals.waitForIdle=async(timeoutMs:number)=>{const deadline=Date.now()+timeoutMs;while((turns.size||pending.size||mediaPending.size||speechPending.size)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,25));return !turns.size&&!pending.size&&!mediaPending.size&&!speechPending.size;};
- app.locals.closeInference=()=>{app.locals.closeChanges();turns.closeAll();for(const controller of mediaPending.values())controller.abort();for(const controller of speechPending.values())controller.abort();if(!ownedOAuthIssuer)activeOAuthIssuer.sealer.setEnclaveSessionBridge?.(undefined);void mcpRegistry?.close();void management.close();void coordinator.close();ownedFleetLedger?.close();ownedOAuthIssuer?.close();};
+ app.locals.waitForIdle=async(timeoutMs:number)=>{const deadline=Date.now()+timeoutMs;while((turns.size||pending.size||mediaPending.size||speechPending.size||ttsPendingCount())&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,25));return !turns.size&&!pending.size&&!mediaPending.size&&!speechPending.size&&!ttsPendingCount();};
+ app.locals.closeInference=()=>{app.locals.closeChanges();turns.closeAll();for(const controller of mediaPending.values())controller.abort();for(const controller of speechPending.values())controller.abort();for(const controllers of ttsPending.values())for(const controller of controllers)controller.abort();if(!ownedOAuthIssuer)activeOAuthIssuer.sealer.setEnclaveSessionBridge?.(undefined);void mcpRegistry?.close();void management.close();void coordinator.close();ownedFleetLedger?.close();ownedOAuthIssuer?.close();};
  app.use((req,res,next)=>{
   const pathLower=req.path.toLowerCase();
   const isStateMutation=(['POST','PATCH','PUT','DELETE'].includes(req.method)&&(pathLower.startsWith('/api/')||pathLower.startsWith('/oauth/')||pathLower.startsWith('/mcp')||pathLower.startsWith('/wallet/connect/')))||(req.method==='GET'&&pathLower==='/oauth/authorize');
@@ -269,6 +272,101 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   const result=await withUsageScope({accountId:res.locals.speechOwner as string,operationId:randomUUID(),purpose:'speech'},()=>speechTranscriber!.transcribe(input,{signal:controller.signal}));
   res.json(result);
  });
+ // Admit authenticated text-to-speech synthesis and stream audio bytes straight through.
+ // Up to 2 concurrent chunks per account allow zero-gap prefetch while chunk N plays.
+ app.post('/api/inference/speak',(req,res,next)=>{
+  const owner=auth.account(req);if(!owner)return next(new TurnError(401,'Authenticate this browser before using voice playback.'));
+  if(!speechSynthesizer)return next(new TurnError(503,'Voice playback is not configured.'));
+  if(entitlementLedger){
+   const spentMicros=usageLedger?.accountSpentMicros(owner)??0;
+   try{entitlementLedger.assertLlmAllowed(owner,spentMicros);}catch(err){if(err instanceof EntitlementError)return res.status(err.status).json({error:err.message,code:err.code});return next(err);}
+  }
+  const accountSet=ttsPending.get(owner);
+  if((accountSet?.size??0)>=2){res.setHeader('Retry-After','1');return next(new TurnError(429,'Too many voice clips are synthesizing at once.'));}
+  if(ttsPendingCount()>=8)return next(new TurnError(503,'Voice synthesis is busy. Please retry shortly.'));
+  const controller=new AbortController();
+  const bucket=accountSet??new Set<AbortController>();
+  bucket.add(controller);
+  ttsPending.set(owner,bucket);
+  res.locals.ttsOwner=owner;
+  res.locals.ttsController=controller;
+  const release=()=>{
+   const set=ttsPending.get(owner);
+   if(!set)return;
+   set.delete(controller);
+   if(set.size===0)ttsPending.delete(owner);
+  };
+  res.once('finish',release);
+  res.once('close',()=>{if(!res.writableEnded)controller.abort();release();});
+  next();
+ },express.json({limit:'32kb'}),async(req,res)=>{
+  if(!object(req.body))throw new TurnError(400,'The speech request must be an object.');
+  exact(req.body,['text','voice','format','speed']);
+  const spokenText=text(req.body.text,'Speech text',4000);
+  const voice=req.body.voice===undefined?undefined:text(req.body.voice,'Voice',64);
+  const rawFormat=req.body.format===undefined?undefined:text(req.body.format,'Audio format',16);
+  if(rawFormat!==undefined&&rawFormat!=='mp3'&&rawFormat!=='pcm')throw new TurnError(400,'Unsupported audio format.');
+  const format=rawFormat as SpeechOutputFormat|undefined;
+  let speed:number|undefined;
+  if(req.body.speed!==undefined){
+   if(typeof req.body.speed!=='number'||!Number.isFinite(req.body.speed)||req.body.speed<0.25||req.body.speed>4)throw new TurnError(400,'Speech speed must be between 0.25 and 4.');
+   speed=req.body.speed;
+  }
+  const controller=res.locals.ttsController as AbortController;
+  const result=await withUsageScope({accountId:res.locals.ttsOwner as string,operationId:randomUUID(),purpose:'speech'},()=>speechSynthesizer!.synthesize({text:spokenText,...(voice?{voice}:{}),...(format?{format}:{}),...(speed!==undefined?{speed}:{})},{signal:controller.signal}));
+  const reader=result.audio.getReader();
+  let wroteAudio=false;
+  try{
+   while(true){
+    const part=await reader.read();
+    if(part.done)break;
+    if(!part.value||part.value.byteLength===0)continue;
+    if(res.destroyed||res.writableEnded||controller.signal.aborted)break;
+    if(!wroteAudio){
+     wroteAudio=true;
+     res.status(200);
+     res.setHeader('Content-Type',result.contentType);
+     res.setHeader('Cache-Control','no-store');
+     res.setHeader('X-Content-Type-Options','nosniff');
+     res.setHeader('X-Accel-Buffering','no');
+    }
+    if(!res.write(Buffer.from(part.value))){
+     if(res.destroyed||res.writableEnded||controller.signal.aborted){
+      if(!res.destroyed&&!res.writableEnded)res.destroy();
+      break;
+     }
+     await new Promise<void>(resolve=>{
+      const onDone=()=>{
+       res.off('drain',onDone);
+       res.off('close',onDone);
+       res.off('error',onDone);
+       controller.signal.removeEventListener('abort',onDone);
+       resolve();
+      };
+      res.once('drain',onDone);
+      res.once('close',onDone);
+      res.once('error',onDone);
+      controller.signal.addEventListener('abort',onDone,{once:true});
+     });
+     if(controller.signal.aborted&&!res.destroyed&&!res.writableEnded){
+      res.destroy();
+      break;
+     }
+    }
+   }
+   if(!wroteAudio){
+    if(controller.signal.aborted)return;
+    throw new SpeechSynthesisError('unavailable');
+   }
+   if(!res.destroyed&&!res.writableEnded)res.end();
+  }catch(error){
+   if(!res.headersSent)throw error;
+   res.destroy();
+  }finally{
+   void reader.cancel().catch(()=>{});
+   try{reader.releaseLock();}catch{}
+  }
+ });
  const feedbackLimits=new Map<string,{count:number;until:number}>();
  // Dedicated 10 MB JSON limit for owner-approved conversation + trace feedback bundles.
  app.post('/api/feedback',(req,res,next)=>{
@@ -307,7 +405,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  });
  const principal=(req:Request)=>{const identity=auth.principal(req);if(!identity)throw new TurnError(401,'Authenticate this browser before requesting inference.');return identity;};
  const account=(req:Request)=>{const owner=auth.account(req);if(!owner)throw new TurnError(401,'Verify this browser’s account before requesting inference.');return owner;};
- app.get('/api/status',(req,res)=>res.json({...auth.status(req),version:process.env.ENBOX_BUILD_SHA||'dev',inferenceReady:!!inference,attachmentAnalysisReady:!!attachmentAnalyzer,speechReady:!!speechTranscriber,webSearchReady:!!searchTools,usageReady:!!usageLedger,model:inference?.model,...(inference?.models?{models:inference.models}:{}),...(appModelVariants?.length?{appModelVariants}:{}),storage:'personal-dwn',serverDwnAccess:false,gatewayDwnKeys:false,backgroundJobsReady:true,backgroundAccess:'separate-wallet-delegation',appPublishingReady:appPublisher?.configured===true}));
+ app.get('/api/status',(req,res)=>res.json({...auth.status(req),version:process.env.ENBOX_BUILD_SHA||'dev',inferenceReady:!!inference,attachmentAnalysisReady:!!attachmentAnalyzer,speechReady:!!speechTranscriber,ttsReady:!!speechSynthesizer,...(speechSynthesizer?{ttsDefaultVoice:speechSynthesizer.defaultVoice,ttsVoices:speechSynthesizer.voices}:{}),webSearchReady:!!searchTools,usageReady:!!usageLedger,model:inference?.model,...(inference?.models?{models:inference.models}:{}),...(appModelVariants?.length?{appModelVariants}:{}),storage:'personal-dwn',serverDwnAccess:false,gatewayDwnKeys:false,backgroundJobsReady:true,backgroundAccess:'separate-wallet-delegation',appPublishingReady:appPublisher?.configured===true}));
  app.get('/api/usage',(req,res)=>{
   const accountId=account(req);if(!usageLedger)throw new TurnError(503,'Usage tracking is not configured.');
   if(Object.keys(req.query).some(key=>!['from','to','limit','cursor'].includes(key)))throw new TurnError(400,'Unsupported usage query fields.');

@@ -109,7 +109,7 @@ function detectFormatFromBytes(bytes: Uint8Array, fallback: SpeechAudioFormat): 
   return fallback;
 }
 
-function formatFromMimeType(mimeType: string): SpeechAudioFormat {
+export function formatFromMimeType(mimeType: string): SpeechAudioFormat {
   const lower = mimeType.toLowerCase();
   if (lower.includes('wav')) return 'wav';
   if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) return 'mp4';
@@ -118,7 +118,7 @@ function formatFromMimeType(mimeType: string): SpeechAudioFormat {
   return 'webm';
 }
 
-function chooseRecorderMimeType(): string | undefined {
+export function chooseRecorderMimeType(): string | undefined {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
     return undefined;
   }
@@ -198,7 +198,7 @@ async function resampleTo16kMono(audioBuffer: AudioBuffer): Promise<Float32Array
   return resampleLinear(mixToMono(audioBuffer), audioBuffer.sampleRate, TARGET_SAMPLE_RATE);
 }
 
-function getAudioContextConstructor(): typeof AudioContext | undefined {
+export function getAudioContextConstructor(): typeof AudioContext | undefined {
   if (typeof window === 'undefined') return undefined;
   return (
     window.AudioContext ??
@@ -206,7 +206,7 @@ function getAudioContextConstructor(): typeof AudioContext | undefined {
   );
 }
 
-async function normalizeAudioBlob(
+export async function normalizeAudioBlob(
   blob: Blob,
   fallbackFormat: SpeechAudioFormat,
   elapsedMs: number,
@@ -268,7 +268,7 @@ async function normalizeAudioBlob(
   };
 }
 
-function mapGetUserMediaError(error: unknown): VoiceCaptureError {
+export function mapGetUserMediaError(error: unknown): VoiceCaptureError {
   if (error instanceof VoiceCaptureError) return error;
   const name = error instanceof Error ? error.name : '';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {

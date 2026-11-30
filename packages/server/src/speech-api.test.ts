@@ -8,6 +8,13 @@ import { UsageLedger } from './usage-ledger.js';
 import { UsageMeter } from './usage-meter.js';
 import { EntitlementLedger } from './entitlement-ledger.js';
 import type { SpeechTranscriptionInput, SpeechTranscriptionResult } from './speech-transcription.js';
+import {
+  OpenRouterSpeechSynthesizer,
+  SpeechSynthesisError,
+  type SpeechSynthesisInput,
+  type SpeechSynthesisResult,
+  type SpeechVoiceOption,
+} from './speech-synthesis.js';
 
 function makeWavBase64(sampleCount = 160): string {
   const dataBytes = sampleCount * 2;
@@ -36,8 +43,15 @@ const sampleResult: SpeechTranscriptionResult = {
   usage: { promptTokens: 0, completionTokens: 0, totalTokens: 34, cost: 0.0002 },
 };
 
+const sampleVoices: readonly SpeechVoiceOption[] = [
+  { id: 'en_paul_neutral', label: 'Paul', tone: 'Warm, natural', accent: 'US' },
+  { id: 'gb_jane_neutral', label: 'Jane', tone: 'Clear, warm', accent: 'UK' },
+];
+const sampleAudio = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x10, 0x20, 0x30]);
+
 async function harness(options: {
   transcribe?: (input: SpeechTranscriptionInput, ctx: { signal: AbortSignal }) => Promise<SpeechTranscriptionResult>;
+  synthesize?: (input: SpeechSynthesisInput, ctx: { signal: AbortSignal }) => Promise<SpeechSynthesisResult>;
   usageLedger?: UsageLedger;
   entitlementLedger?: EntitlementLedger;
 } = {}) {
@@ -48,6 +62,14 @@ async function harness(options: {
     usageLedger: options.usageLedger,
     entitlementLedger: options.entitlementLedger,
     speechTranscriber: options.transcribe ? { transcribe: options.transcribe } : undefined,
+    speechSynthesizer: options.synthesize
+      ? {
+          model: 'mistralai/voxtral-mini-tts-3-0',
+          defaultVoice: 'en_paul_neutral',
+          voices: sampleVoices,
+          synthesize: options.synthesize,
+        }
+      : undefined,
   });
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
@@ -270,5 +292,206 @@ test('speech calls record purpose=speech usage and cost without persisting audio
     await h.close();
     await meter.close();
     ledger.close();
+  }
+});
+
+test('speak endpoint enforces auth, exact fields, entitlements, exposes tts status, and streams audio', async () => {
+  const usageLedger = new UsageLedger({ path: ':memory:' });
+  const entitlementLedger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+  const received: SpeechSynthesisInput[] = [];
+  const h = await harness({
+    usageLedger,
+    entitlementLedger,
+    synthesize: async input => {
+      received.push(input);
+      return {
+        model: 'mistralai/voxtral-mini-tts-3-0',
+        voice: input.voice ?? 'en_paul_neutral',
+        contentType: 'audio/mpeg',
+        audio: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sampleAudio.subarray(0, 4));
+            controller.enqueue(sampleAudio.subarray(4));
+            controller.close();
+          },
+        }),
+      };
+    },
+  });
+  try {
+    const browser = await h.browser();
+    const status = await (await browser.request('/api/status')).json();
+    assert.equal(status.ttsReady, true);
+    assert.equal(status.ttsDefaultVoice, 'en_paul_neutral');
+    assert.equal(status.ttsVoices.length, 2);
+
+    assert.equal((await browser.request('/api/inference/speak', { text: 'Hello' })).status, 401);
+    await browser.login();
+    assert.equal(
+      (await browser.request('/api/inference/speak', { text: 'Hello' }, { 'X-Enbox-Owner': 'did:jwk:other' })).status,
+      401,
+    );
+
+    // No credits yet -> 402
+    assert.equal((await browser.request('/api/inference/speak', { text: 'Hello' })).status, 402);
+
+    entitlementLedger.adminAdjustAccount(browser.owner, { llmUsdCents: 50, notes: 'test' });
+    for (const bad of [{ text: '' }, { text: 'Hello', model: 'bad' }, { text: 'Hello', speed: 9 }, { text: 'Hello', format: 'wav' }]) {
+      assert.equal((await browser.request('/api/inference/speak', bad)).status, 400);
+    }
+    assert.equal(received.length, 0);
+
+    const ok = await browser.request('/api/inference/speak', { text: 'Hello from Briand.', voice: 'gb_jane_neutral' });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('content-type'), 'audio/mpeg');
+    assert.match(ok.headers.get('cache-control') || '', /no-store/);
+    assert.deepEqual(Buffer.from(await ok.arrayBuffer()), sampleAudio);
+    assert.deepEqual(received, [{ text: 'Hello from Briand.', voice: 'gb_jane_neutral' }]);
+  } finally {
+    await h.close();
+    entitlementLedger.close();
+    usageLedger.close();
+  }
+});
+
+test('speak endpoint returns 503 when unconfigured and bounds concurrency to 2 per account', async () => {
+  const unconfigured = await harness();
+  try {
+    const browser = await unconfigured.browser();
+    const status = await (await browser.request('/api/status')).json();
+    assert.equal(status.ttsReady, false);
+    await browser.login();
+    assert.equal((await browser.request('/api/inference/speak', { text: 'Hi' })).status, 503);
+  } finally {
+    await unconfigured.close();
+  }
+
+  const releases: Array<() => void> = [];
+  const h = await harness({
+    synthesize: async () => {
+      await new Promise<void>(resolve => releases.push(resolve));
+      return {
+        model: 'mistralai/voxtral-mini-tts-3-0',
+        voice: 'en_paul_neutral',
+        contentType: 'audio/mpeg',
+        audio: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sampleAudio);
+            controller.close();
+          },
+        }),
+      };
+    },
+  });
+  try {
+    const browser = await h.browser();
+    await browser.login();
+    const first = browser.request('/api/inference/speak', { text: 'First sentence.' });
+    const second = browser.request('/api/inference/speak', { text: 'Second sentence.' });
+    await until(() => releases.length === 2);
+    // 3rd concurrent clip for same account is rejected with 429 and Retry-After
+    const capped = await browser.request('/api/inference/speak', { text: 'Third sentence.' });
+    assert.equal(capped.status, 429);
+    assert.equal(capped.headers.get('retry-after'), '1');
+
+    // Fill remaining 6 global slots across 3 more accounts -> 9th request rejected with 503
+    const others = await Promise.all([h.browser(), h.browser(), h.browser(), h.browser()]);
+    await Promise.all(others.map(b => b.login()));
+    const moreReqs = [
+      others[0].request('/api/inference/speak', { text: 'A1' }),
+      others[0].request('/api/inference/speak', { text: 'A2' }),
+      others[1].request('/api/inference/speak', { text: 'B1' }),
+      others[1].request('/api/inference/speak', { text: 'B2' }),
+      others[2].request('/api/inference/speak', { text: 'C1' }),
+      others[2].request('/api/inference/speak', { text: 'C2' }),
+    ];
+    await until(() => releases.length === 8);
+    assert.equal((await others[3].request('/api/inference/speak', { text: 'Overflow' })).status, 503);
+
+    for (const release of releases) release();
+    for (const pending of [first, second, ...moreReqs]) assert.equal((await pending).status, 200);
+    assert.equal(await h.app.locals.waitForIdle(1000), true);
+  } finally {
+    for (const release of releases) release();
+    await h.close();
+  }
+});
+
+test('speak endpoint returns JSON 503 on pre-first-chunk errors or empty audio and wires cleanly with OpenRouterSpeechSynthesizer + UsageMeter', async () => {
+  const failing = await harness({
+    synthesize: async input => ({
+      model: 'mistralai/voxtral-mini-tts-3-0',
+      voice: 'en_paul_neutral',
+      contentType: 'audio/mpeg',
+      audio:
+        input.text === 'empty'
+          ? new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.close();
+              },
+            })
+          : new ReadableStream<Uint8Array>({
+              pull() {
+                throw new SpeechSynthesisError('unavailable');
+              },
+            }),
+    }),
+  });
+  try {
+    const browser = await failing.browser();
+    await browser.login();
+
+    const errRes = await browser.request('/api/inference/speak', { text: 'boom' });
+    assert.equal(errRes.status, 503);
+    assert.match(errRes.headers.get('content-type') || '', /application\/json/);
+    const errBody = await errRes.json();
+    assert.equal(errBody.code, 'unavailable');
+
+    const emptyRes = await browser.request('/api/inference/speak', { text: 'empty' });
+    assert.equal(emptyRes.status, 503);
+    assert.match(emptyRes.headers.get('content-type') || '', /application\/json/);
+  } finally {
+    await failing.close();
+  }
+
+  // End-to-end route -> OpenRouterSpeechSynthesizer -> UsageMeter -> UsageLedger
+  const usageLedger = new UsageLedger({ path: ':memory:' });
+  const meter = new UsageMeter({
+    ledger: usageLedger,
+    apiKey: 'synthetic-key-1234567890',
+    fetch: async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sampleAudio);
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'audio/mpeg', 'x-generation-id': 'gen-tts-e2e-1' } },
+      ),
+  });
+  const synth = new OpenRouterSpeechSynthesizer({ apiKey: 'synthetic-key-1234567890', fetch: meter.fetch });
+  const e2e = await harness({
+    usageLedger,
+    synthesize: (input, ctx) => synth.synthesize(input, ctx),
+  });
+  try {
+    const browser = await e2e.browser();
+    await browser.login();
+    const res = await browser.request('/api/inference/speak', { text: 'Private spoken reply.' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), sampleAudio);
+    await meter.drain();
+
+    const rows = usageLedger.list(browser.owner).entries;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].purpose, 'speech');
+    assert.equal(rows[0].status, 'completed');
+    assert.equal(rows[0].generationId, 'gen-tts-e2e-1');
+    assert.equal(JSON.stringify(rows).includes('Private spoken reply.'), false);
+  } finally {
+    await e2e.close();
+    await meter.close();
+    usageLedger.close();
   }
 });

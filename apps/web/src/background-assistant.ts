@@ -22,6 +22,7 @@ export interface AssistantTurnInput {
   logicalIds?: ConversationDraftIds;
   message: string;
   coordinate: boolean;
+  voiceMode?: boolean;
   signal: AbortSignal;
   onEvent: (event: Record<string, unknown>) => void;
 }
@@ -82,7 +83,7 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
   const conversationKey = input.conversation?.logicalId ?? input.logicalIds?.conversation ?? crypto.randomUUID();
   input.onEvent({ type: 'status', status: 'Sending to Briand…', steps: [] });
   const appModelVariant = getActiveAppModelVariant();
-  let job = await browserBackground.submit('assistant.turn', { text: input.message, conversationKey, ...(timeZone() ? { timeZone: timeZone() } : {}), ...(input.conversationId ? { conversationId: input.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(appModelVariant ? { appModelVariant } : {}) }, requestId);
+  let job = await browserBackground.submit('assistant.turn', { text: input.message, conversationKey, ...(timeZone() ? { timeZone: timeZone() } : {}), ...(input.conversationId ? { conversationId: input.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(appModelVariant ? { appModelVariant } : {}), ...(input.voiceMode ? { voiceMode: true } : {}) }, requestId);
   if (input.signal.aborted) {
     void cancelJob(job.id).catch(() => {});
     input.signal.throwIfAborted();
