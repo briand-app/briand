@@ -15,7 +15,9 @@ interface MountedApp {
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const appRoot = element<HTMLDivElement>('app');
 const status = element('runtime-status');
-const demo = new URLSearchParams(location.search).get('demo') === '1';
+const urlParams = new URLSearchParams(location.search);
+const demo = urlParams.get('demo') === '1';
+const demoSplash = demo && urlParams.get('splash') === '1';
 const pendingWrites = new Map<string, { payload: string; result: Promise<unknown> }>();
 const accessCache = new Map<string, number>();
 const accessInFlight = new Map<string, Promise<void>>();
@@ -77,6 +79,18 @@ const placeStatus = (target: 'welcome' | 'dock') => {
 };
 const externalHosts = () => manifest ? [...new Set(manifest.dataSources.map(source => new URL(source.url.replace(/\{[^}]+\}/g, 'example')).hostname))] : [];
 const buildWalletState = () => {
+  if (demoSplash) {
+    return {
+      connected: false,
+      connecting: false,
+      reapprovalRequired: false,
+      demo: false,
+      status: 'Connect your wallet to use this app with your own data.',
+      appName: manifest?.name ?? '',
+      appDescription: manifest?.description ?? '',
+      externalHosts: externalHosts(),
+    };
+  }
   const phaseBusy = Boolean(snapshot && (snapshot.phase === 'connecting' || snapshot.phase === 'disconnecting' || snapshot.phase === 'initializing'));
   return {
     connected: demo || Boolean(enbox),
@@ -549,7 +563,7 @@ function mount() {
   appRoot.replaceChildren();
   sourceLinks.clear();
   element('runtime-news').replaceChildren();
-  const activeView = demo || Boolean(enbox);
+  const activeView = (demo && !demoSplash) || Boolean(enbox);
   if (!activeView && customWalletUi === false) {
     showFallbackWelcome();
     return;
@@ -583,7 +597,7 @@ function mount() {
     request: <T>(method: string, args: Record<string, unknown>) => rpc(method, args ?? {}) as Promise<T>,
     onRendered(visible: boolean, handlesWallet: boolean) {
       if (mountedGeneration !== epoch) return;
-      const currentActive = demo || Boolean(enbox);
+      const currentActive = (demo && !demoSplash) || Boolean(enbox);
       if (!currentActive) {
         if (handlesWallet) {
           customWalletUi = true;
@@ -766,8 +780,8 @@ async function start() {
   applyTheme(resolveTheme());
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyTheme(resolveTheme()));
   if (demo) {
-    placeStatus('dock');
-    setStatus('Sample data preview', 'idle');
+    placeStatus(demoSplash ? 'welcome' : 'dock');
+    setStatus(demoSplash ? 'Connect your wallet to use this app with your own data.' : 'Sample data preview', 'idle');
     mount();
   } else {
     const key = `briand-app:${manifest.appId}:password`;

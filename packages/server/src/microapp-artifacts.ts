@@ -31,6 +31,36 @@ export const appVersionId = (input: AppBuildPackage, runtimeFingerprint: string,
 // Private imports may contain personal examples and untrusted validation rules.
 const catalogByModule = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle]));
 const exampleEngines = new WeakMap<object, Map<boolean, Ajv | Ajv2020>>();
+const SAMPLE_DEMO_LOCATIONS = [
+  'Downtown Arts District, 200 E Flagler St, Miami, FL',
+  'Waterfront Pavilion, 1901 Convention Center Dr, Miami Beach, FL',
+  'Wynwood Walls Plaza, 2516 NW 2nd Ave, Miami, FL',
+] as const;
+
+function shiftIsoCalendarString(value: string, dayOffset: number): string | undefined {
+  if (dayOffset === 0) return value;
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (dateOnly) {
+    const dt = new Date(Date.UTC(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]) + dayOffset));
+    if (Number.isNaN(dt.getTime())) return undefined;
+    return dt.toISOString().slice(0, 10);
+  }
+  const dateTime = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(.*)$/.exec(value);
+  if (dateTime) {
+    const dt = new Date(Date.UTC(
+      Number(dateTime[1]),
+      Number(dateTime[2]) - 1,
+      Number(dateTime[3]) + dayOffset,
+      (Number(dateTime[4]) + dayOffset * 2) % 24,
+      Number(dateTime[5]),
+      Number(dateTime[6]),
+    ));
+    if (Number.isNaN(dt.getTime())) return undefined;
+    return `${dt.toISOString().slice(0, 19)}${dateTime[7] || 'Z'}`;
+  }
+  return undefined;
+}
+
 function exampleRows(module: AppBuildPackage['modules'][number], schemaUri?: string): Record<string, unknown>[] | undefined {
   if (module.source !== 'catalog' || !schemaUri) return;
   const bundle = catalogByModule.get(module.definition.module);
@@ -67,26 +97,49 @@ function exampleRows(module: AppBuildPackage['modules'][number], schemaUri?: str
     if (label && i > 0) variant[label] += ' ' + (i + 1);
     if (typeof variant.symbol === 'string') variant.symbol = `DEMO${i + 1}`;
     if (isRecord(variant.instrument) && typeof variant.instrument.symbol === 'string') variant.instrument.symbol = `DEMO${i + 1}`;
-    return validate(variant) ? variant : row;
+    // Stagger dates and venues across demo items so calendars, schedules, and maps show realistic spread.
+    if (i > 0) {
+      for (const [key, value] of Object.entries(variant)) {
+        if (typeof value !== 'string') continue;
+        if (/^(?:starts|ends|due|occurred|scheduled|published|start|end|date)/i.test(key) || /(?:At|On|Date)$/.test(key)) {
+          const shifted = shiftIsoCalendarString(value, i);
+          if (shifted) variant[key] = shifted;
+        } else if (/^(?:location|venue|placeName)$/i.test(key)) {
+          variant[key] = SAMPLE_DEMO_LOCATIONS[i % SAMPLE_DEMO_LOCATIONS.length];
+        }
+      }
+    }
+    if (validate(variant)) return variant;
+    // If staggered date/location fields broke a strict rule, still preserve distinct titles/symbols.
+    const fallback = structuredClone(row);
+    if (label && i > 0) fallback[label] += ' ' + (i + 1);
+    if (typeof fallback.symbol === 'string') fallback.symbol = `DEMO${i + 1}`;
+    if (isRecord(fallback.instrument) && typeof fallback.instrument.symbol === 'string') fallback.instrument.symbol = `DEMO${i + 1}`;
+    return validate(fallback) ? fallback : row;
   });
 }
 
-function fixtureValue(schema: any, field = 'value', depth = 0): unknown {
+function fixtureValue(schema: any, field = 'value', depth = 0, rowIndex = 0): unknown {
   if (!schema || depth > 8) return null;
   if (schema.const !== undefined) return schema.const;
-  if (Array.isArray(schema.enum)) return schema.enum[0];
-  if (schema.anyOf || schema.oneOf) return fixtureValue((schema.anyOf ?? schema.oneOf)[0], field, depth + 1);
-  if (schema.type === 'object' || schema.properties) return Object.fromEntries(Object.entries(schema.properties ?? {}).filter(([key]) => (schema.required ?? []).includes(key) || !/password|secret|license|passport|number|address/i.test(key)).slice(0, 16).map(([key, value]) => [key, fixtureValue(value, key, depth + 1)]));
-  if (schema.type === 'array') return [fixtureValue(schema.items, field, depth + 1)];
-  if (schema.type === 'boolean') return false;
-  if (schema.type === 'number' || schema.type === 'integer') return Math.max(schema.minimum ?? 0, 3);
-  if (schema.format === 'date' || /date$/i.test(field)) return '2026-01-02';
-  if (schema.format === 'date-time') return '2026-01-02T12:00:00Z';
-  if (schema.format === 'email') return 'example@example.com';
-  if (schema.format === 'uri' || /url|website/i.test(field)) return 'https://example.com';
-  if (/symbol|ticker/i.test(field)) return 'DEMO';
+  if (Array.isArray(schema.enum) && schema.enum.length) return schema.enum[rowIndex % schema.enum.length];
+  if (schema.anyOf || schema.oneOf) return fixtureValue((schema.anyOf ?? schema.oneOf)[0], field, depth + 1, rowIndex);
+  if (schema.type === 'object' || schema.properties) return Object.fromEntries(Object.entries(schema.properties ?? {}).filter(([key]) => (schema.required ?? []).includes(key) || !/password|secret|license|passport|number|address/i.test(key)).slice(0, 16).map(([key, value]) => [key, fixtureValue(value, key, depth + 1, rowIndex)]));
+  if (schema.type === 'array') return [fixtureValue(schema.items, field, depth + 1, rowIndex)];
+  if (schema.type === 'boolean') return rowIndex % 2 === 1;
+  if (schema.type === 'number' || schema.type === 'integer') {
+    const base = Math.max(schema.minimum ?? 0, 3);
+    const candidate = base + rowIndex * 2;
+    return typeof schema.maximum === 'number' ? Math.min(candidate, schema.maximum) : candidate;
+  }
+  if (schema.format === 'date' || /date$/i.test(field)) return shiftIsoCalendarString('2026-06-10', rowIndex) ?? '2026-06-10';
+  if (schema.format === 'date-time') return shiftIsoCalendarString('2026-06-10T10:00:00Z', rowIndex) ?? '2026-06-10T10:00:00Z';
+  if (schema.format === 'email') return `sample${rowIndex + 1}@example.com`;
+  if (schema.format === 'uri' || /url|website/i.test(field)) return `https://example.com/item-${rowIndex + 1}`;
+  if (/symbol|ticker/i.test(field)) return `DEMO${rowIndex + 1}`;
   if (/currency|country/i.test(field)) return field.toLowerCase().includes('country') ? 'US' : 'USD';
-  const value = `Example ${field}`;
+  if (/location|venue/i.test(field)) return SAMPLE_DEMO_LOCATIONS[rowIndex % SAMPLE_DEMO_LOCATIONS.length].slice(0, Math.max(1, schema.maxLength ?? 100));
+  const value = `Sample ${field} ${rowIndex + 1}`;
   return value.slice(0, Math.max(1, schema.maxLength ?? 100));
 }
 function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
@@ -113,12 +166,12 @@ function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
     if (!parentsAndSelf.length) return [key, []];
     const schema = path.schemaUri ? module.schemas[path.schemaUri] : undefined;
     const examples = exampleRows(module, path.schemaUri);
-    const data = examples ? undefined : fixtureValue(schema);
     return [key, Array.from({ length: 3 }, (_, i) => {
       const parts = parentsAndSelf.map(prefix => `${prefix}-${i + 1}`);
+      const synthetic = examples ? undefined : fixtureValue(schema, 'value', 0, i);
       return { id: parts.at(-1), contextId: parts.join('/'), ...(parts.length > 1 ? { parentContextId: parts.slice(0,-1).join('/') } : {}),
-        data: examples?.[i] ?? (isRecord(data) ? { ...data, ...('symbol' in data ? { symbol: `DEMO${i + 1}` } : {}), ...('title' in data ? { title: `Example item ${i + 1}` } : {}) } : {}),
-        dataCid: 'demo', createdAt: '2026-01-02T12:00:00Z', updatedAt: '2026-01-02T12:00:00Z' };
+        data: examples?.[i] ?? (isRecord(synthetic) ? { ...synthetic, ...('symbol' in synthetic ? { symbol: `DEMO${i + 1}` } : {}), ...('title' in synthetic ? { title: `Sample item ${i + 1}` } : {}) } : {}),
+        dataCid: 'demo', createdAt: shiftIsoCalendarString('2026-06-10T10:00:00Z', i) ?? '2026-06-10T10:00:00Z', updatedAt: shiftIsoCalendarString('2026-06-10T10:00:00Z', i) ?? '2026-06-10T10:00:00Z' };
     })];
   }));
 }

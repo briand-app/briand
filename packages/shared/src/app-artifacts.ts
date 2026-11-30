@@ -19,6 +19,7 @@ export interface AppPreviewScreenshot {
   caption: string;
   width: number;
   height: number;
+  viewport?: 'desktop' | 'mobile';
   mimeType: 'image/jpeg';
   data: string;
 }

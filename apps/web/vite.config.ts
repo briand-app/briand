@@ -3,10 +3,9 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import { devServiceWorker } from './scripts/dev-service-worker.ts';
-import { microappPreviewRuntime } from './scripts/microapp-preview-runtime.ts';
 
 export default defineConfig({
-  plugins: [react(), devServiceWorker(), microappPreviewRuntime(), VitePWA({
+  plugins: [react(), devServiceWorker(), VitePWA({
     strategies: 'injectManifest',
     srcDir: 'src',
     filename: 'sw.ts',
@@ -31,7 +30,7 @@ export default defineConfig({
       // The browser Enbox SDK intentionally makes the application chunk larger
       // than Workbox's default 2 MiB limit. It must be part of the offline shell.
       maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-      globPatterns: ['index.html', 'theme.js', 'pcm-capture-worklet.js', 'microapp-renderer.js', 'assets/microapp-preview.html', 'assets/**/*.{js,css,woff2}', 'favicon.svg', 'manifest.webmanifest'],
+      globPatterns: ['index.html', 'theme.js', 'pcm-capture-worklet.js', 'assets/**/*.{js,css,woff2}', 'favicon.svg', 'manifest.webmanifest'],
       globIgnores: ['**/_worker.js', '**/_routes.json', '**/sw.js', '**/dev-sw.js', '**/api/**', '**/auth/**', '**/dwn/**', '**/*.map'],
     },
     devOptions: { enabled: false },

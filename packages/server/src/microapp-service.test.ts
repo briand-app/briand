@@ -81,6 +81,8 @@ test('generation instructions teach full-viewport standalone dapp craft without 
   assert.match(APP_GENERATION_INSTRUCTIONS, /user best practices for UX and UI/i);
   assert.match(APP_GENERATION_INSTRUCTIONS, /progressive disclosure/i);
   assert.match(APP_GENERATION_INSTRUCTIONS, /focus-visible/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /390×844/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /preview screenshots/i);
   assert.match(APP_REPAIR_INSTRUCTIONS, /user best practices for UX and UI/i);
 });
 

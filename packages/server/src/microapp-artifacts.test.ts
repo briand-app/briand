@@ -86,6 +86,26 @@ test('Goals and Bookmarks preview usable authored records with valid combination
     for (const [bundle, path, rows] of [[goals,'goal',goalRows],[bookmarks,'bookmark',bookmarkRows]] as const) {
       for (const row of rows) assert.equal((await validateImportedSchema(bundle.schemas[bundle.definition.types[path].schema!],bundle.schemas,row)).valid, true);
     }
+
+    // Events fixtures stagger dates and venues across demo records so calendar and map previews show realistic spread.
+    const events = findModule('events')!.bundle;
+    const eventsInput = sampleAppPackage();
+    eventsInput.modules = [{ ...events, paths: protocolPaths(events) }];
+    eventsInput.manifest.bindings = [{
+      module: events.definition.module,
+      fingerprint: createHash('sha256').update(moduleFingerprintSource(events)).digest('hex'),
+      paths: ['event'],
+      permissions: ['read'],
+    }];
+    eventsInput.source.tsx = `import React from 'react';import {useRecords} from './bridge';export default function App(){const ev=useRecords('${events.definition.module}','event');return <main>{ev.records.length}</main>}`;
+    const eventsArtifact = await store.build(eventsInput);
+    const eventsFixtures = JSON.parse(Buffer.from(eventsArtifact.files.find(f => f.path === 'fixtures.json')!.data, 'base64').toString('utf8'));
+    const eventRows = eventsFixtures[events.definition.module + '#event'].map((row: any) => row.data);
+    assert.equal(eventRows.length, 3);
+    assert.equal(new Set(eventRows.map((row: any) => row.startsAt ?? row.startsOn)).size, 3);
+    for (const row of eventRows) {
+      assert.equal((await validateImportedSchema(events.schemas[events.definition.types.event.schema!], events.schemas, row)).valid, true);
+    }
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 

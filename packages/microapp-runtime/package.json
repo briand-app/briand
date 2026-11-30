@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "AGPL-3.0",
-  "description": "Maintained standalone micro-dapp shell, worker/iframe bridge, and schema validator for Briand.",
+  "description": "Maintained standalone micro-dapp shell, bridge, and schema validator for Briand.",
   "exports": {
     ".": "./src/index.ts",
     "./bridge": "./template/src/bridge.ts",
@@ -12,8 +12,7 @@
     "./preview-records": "./template/src/preview-records.ts",
     "./preview-records.js": "./template/src/preview-records.ts",
     "./record-normalize": "./template/src/record-normalize.ts",
-    "./record-normalize.js": "./template/src/record-normalize.ts",
-    "./preview-frame": "./template/src/preview-frame.ts"
+    "./record-normalize.js": "./template/src/record-normalize.ts"
   },
   "dependencies": {
     "esbuild": "0.28.2"
