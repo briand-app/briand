@@ -48,15 +48,15 @@ export interface VoiceMonitorController {
   dispose: () => void;
 }
 
-const DEFAULT_SILENCE_HANGOVER_MS = 1_100;
-const DEFAULT_MIN_SPEECH_MS = 300;
+const DEFAULT_SILENCE_HANGOVER_MS = 1_500;
+const DEFAULT_MIN_SPEECH_MS = 350;
 const DEFAULT_MAX_TURN_MS = 45_000;
 const MANUAL_MAX_TURN_MS = 90_000;
 const IDLE_RECORDER_ROTATE_MS = 5_000;
 const STOP_RECORDER_TIMEOUT_MS = 2_500;
 const BARGE_IN_GRACE_MS = 350;
 const BARGE_IN_HOLD_MS = 240;
-const SPEECH_ONSET_HOLD_MS = 160;
+const SPEECH_ONSET_HOLD_MS = 140;
 
 /** Zero-dependency, CSP-clean Web Audio adaptive VAD + turn recorder built on
  * the browser's native WebRTC AEC / NS / AGC pipeline. */
@@ -109,7 +109,7 @@ export async function startVoiceMonitor(
   let committing = false;
 
   // VAD tracking state
-  let noiseFloor = 0.008;
+  let noiseFloor = 0.005;
   let speechCandidateSince = 0;
   let speechDetected = false;
   let speechStartedAt = 0;
@@ -122,7 +122,8 @@ export async function startVoiceMonitor(
   let pcmTap: PcmTapHandle | null = null;
   let livePcmActive = false;
   let currentSpeechFrame = false;
-  const PRE_SPEECH_MAX_SAMPLES = Math.round(STREAM_SAMPLE_RATE * 0.45);
+  // Keep 1.0 s of pre-speech audio so quiet opening words ("I'm going to...") are never clipped
+  const PRE_SPEECH_MAX_SAMPLES = Math.round(STREAM_SAMPLE_RATE * 1.0);
   let preSpeechChunks: Float32Array[] = [];
   let preSpeechSamples = 0;
 
@@ -438,14 +439,16 @@ export async function startVoiceMonitor(
               void commitSegment(true);
             }
 
-            const speechThreshold = Math.max(0.022, noiseFloor * 2.4);
-            const isSpeechFrame = effectiveRms >= speechThreshold && speechBandActive;
-            currentSpeechFrame = isSpeechFrame;
+            const onsetThreshold = Math.max(0.012, noiseFloor * 2.5);
+            const sustainThreshold = Math.max(0.007, noiseFloor * 1.7);
+            const isSpeechOnset = effectiveRms >= onsetThreshold && speechBandActive;
+            const isSpeechSustain = effectiveRms >= sustainThreshold;
+            currentSpeechFrame = speechDetected ? isSpeechSustain : isSpeechOnset;
 
             if (!speechDetected) {
               // Slowly track ambient noise floor while waiting for user speech
-              if (!isSpeechFrame) {
-                noiseFloor = noiseFloor * 0.97 + Math.min(0.03, effectiveRms) * 0.03;
+              if (!isSpeechOnset) {
+                noiseFloor = noiseFloor * 0.97 + Math.min(0.025, effectiveRms) * 0.03;
                 speechCandidateSince = 0;
                 if (handsFree && now - segmentStartedAt >= IDLE_RECORDER_ROTATE_MS) {
                   startRecorderSegment();
@@ -468,10 +471,10 @@ export async function startVoiceMonitor(
                 }
               }
             } else if (handsFree) {
-              if (isSpeechFrame) {
+              if (isSpeechSustain) {
                 lastVoiceAt = now;
               }
-              liveTranscriber?.tick(isSpeechFrame, now);
+              liveTranscriber?.tick(isSpeechSustain, now);
               const spokenDuration = now - speechStartedAt;
               const silentDuration = now - lastVoiceAt;
               if (

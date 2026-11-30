@@ -6,33 +6,84 @@ import {
 
 export const STREAM_SAMPLE_RATE = 16_000;
 const SILENCE_PEAK_THRESHOLD = 0.0025;
-const MIN_WINDOW_SAMPLES = Math.round(STREAM_SAMPLE_RATE * 0.45);
-const DEFAULT_CHUNK_INTERVAL_MS = 900;
-const DEFAULT_CLAUSE_PAUSE_MS = 450;
-const DEFAULT_MAX_WINDOW_MS = 7_000;
+const MIN_WINDOW_SAMPLES = Math.round(STREAM_SAMPLE_RATE * 0.5);
+const DEFAULT_CHUNK_INTERVAL_MS = 1_200;
+const DEFAULT_PAUSE_REFINE_MS = 500;
+const DEFAULT_MAX_WINDOW_MS = 20_000;
 const MAX_TOTAL_STREAM_SAMPLES = STREAM_SAMPLE_RATE * 125;
 
-/** Anti-aliased boxcar decimation from native AudioContext rate (typically 48/44.1 kHz) to 16 kHz mono. */
+/** Stateful anti-aliased downsampler that preserves fractional sample phase across
+ * arbitrary AudioWorklet / ScriptProcessor chunk boundaries (critical for 44.1 kHz mics). */
+export class PcmResampler {
+  private readonly ratio: number;
+  private carry = new Float32Array(0);
+
+  constructor(
+    private readonly sourceSampleRate: number,
+    private readonly targetSampleRate = STREAM_SAMPLE_RATE,
+  ) {
+    this.ratio = sourceSampleRate > 0 ? sourceSampleRate / targetSampleRate : 1;
+  }
+
+  push(samples: Float32Array): Float32Array {
+    if (!samples.length) return new Float32Array(0);
+    if (this.sourceSampleRate <= 0 || this.sourceSampleRate === this.targetSampleRate) {
+      return new Float32Array(samples);
+    }
+
+    const input = this.carry.length ? new Float32Array(this.carry.length + samples.length) : samples;
+    if (this.carry.length) {
+      input.set(this.carry, 0);
+      input.set(samples, this.carry.length);
+    }
+
+    const outLength = Math.floor(input.length / this.ratio);
+    if (outLength <= 0) {
+      this.carry = new Float32Array(input);
+      return new Float32Array(0);
+    }
+
+    const out = new Float32Array(outLength);
+    // Exact fractional-edge boxcar integration (zero jitter at 44.1 kHz -> 16 kHz)
+    for (let i = 0; i < outLength; i++) {
+      const startF = i * this.ratio;
+      const endF = (i + 1) * this.ratio;
+      const startIdx = Math.floor(startF);
+      const endIdx = Math.min(input.length - 1, Math.floor(endF));
+
+      if (startIdx === endIdx) {
+        out[i] = input[startIdx];
+        continue;
+      }
+
+      let acc = input[startIdx] * (1 - (startF - startIdx));
+      for (let j = startIdx + 1; j < endIdx; j++) {
+        acc += input[j];
+      }
+      const tailFrac = endF - endIdx;
+      if (tailFrac > 0 && endIdx < input.length) {
+        acc += input[endIdx] * tailFrac;
+      }
+      out[i] = acc / this.ratio;
+    }
+
+    const consumed = Math.floor(outLength * this.ratio);
+    this.carry = consumed < input.length ? input.slice(consumed) : new Float32Array(0);
+    return out;
+  }
+
+  reset(): void {
+    this.carry = new Float32Array(0);
+  }
+}
+
+/** Stateless convenience wrapper for downsampling a single buffer to 16 kHz mono. */
 export function downsampleTo16k(
   samples: Float32Array,
   sourceSampleRate: number,
   targetSampleRate = STREAM_SAMPLE_RATE,
 ): Float32Array {
-  if (!samples.length) return new Float32Array(0);
-  if (sourceSampleRate <= 0 || sourceSampleRate === targetSampleRate) {
-    return new Float32Array(samples);
-  }
-  const ratio = sourceSampleRate / targetSampleRate;
-  const outLength = Math.max(1, Math.floor(samples.length / ratio));
-  const out = new Float32Array(outLength);
-  for (let i = 0; i < outLength; i++) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-    let sum = 0;
-    for (let j = start; j < end; j++) sum += samples[j];
-    out[i] = sum / (end - start);
-  }
-  return out;
+  return new PcmResampler(sourceSampleRate, targetSampleRate).push(samples);
 }
 
 function normalizeWord(word: string): string {
@@ -62,7 +113,6 @@ export function joinTranscriptParts(prefix: string, next: string): string {
       }
     }
     if (matches) {
-      // Keep the newer segment's rendering of the overlap words so boundary punctuation stays natural
       const head = leftWords.slice(0, leftWords.length - k).join(' ');
       return head ? `${head} ${right}` : right;
     }
@@ -84,40 +134,51 @@ export async function attachPcmTap(
   onPcm16k: (samples: Float32Array) => void,
 ): Promise<PcmTapHandle | null> {
   const sampleRate = ctx.sampleRate || 48_000;
+  const resampler = new PcmResampler(sampleRate, STREAM_SAMPLE_RATE);
   let disposed = false;
 
   // Path 1: Modern AudioWorklet loaded from static same-origin /pcm-capture-worklet.js
   if (
     typeof AudioWorkletNode !== 'undefined' &&
     ctx.audioWorklet &&
-    typeof ctx.audioWorklet.addModule === 'function'
+    typeof ctx.audioWorklet.addModule === 'function' &&
+    typeof ctx.createGain === 'function'
   ) {
     try {
       await ctx.audioWorklet.addModule('/pcm-capture-worklet.js');
       if (disposed) return null;
       const workletNode = new AudioWorkletNode(ctx, 'briand-pcm-capture', {
         numberOfInputs: 1,
-        numberOfOutputs: 0,
+        numberOfOutputs: 1,
         channelCount: 1,
       });
+      const silencer = ctx.createGain();
+      silencer.gain.value = 0;
       workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
         if (disposed) return;
         const raw = event.data;
         if (raw && raw.length > 0) {
-          onPcm16k(downsampleTo16k(raw, sampleRate));
+          const down = resampler.push(raw);
+          if (down.length > 0) onPcm16k(down);
         }
       };
       source.connect(workletNode);
+      workletNode.connect(silencer);
+      silencer.connect(ctx.destination);
       return {
         dispose() {
           if (disposed) return;
           disposed = true;
           workletNode.port.onmessage = null;
+          resampler.reset();
           try {
             source.disconnect(workletNode);
           } catch {}
           try {
             workletNode.disconnect();
+          } catch {}
+          try {
+            silencer.disconnect();
           } catch {}
         },
       };
@@ -139,7 +200,8 @@ export async function attachPcmTap(
         if (disposed) return;
         const input = event.inputBuffer?.getChannelData?.(0);
         if (input && input.length > 0) {
-          onPcm16k(downsampleTo16k(input, sampleRate));
+          const down = resampler.push(input);
+          if (down.length > 0) onPcm16k(down);
         }
       };
       source.connect(processor);
@@ -150,6 +212,7 @@ export async function attachPcmTap(
           if (disposed) return;
           disposed = true;
           processor.onaudioprocess = null;
+          resampler.reset();
           try {
             source.disconnect(processor);
           } catch {}
@@ -178,19 +241,20 @@ export type StreamTranscribeFn = (
 export interface LiveSpeechTranscriberOptions {
   transcribe: StreamTranscribeFn;
   onPartial: (fullText: string) => void;
-  /** Interval between incremental STT requests while speaking (default 900 ms). */
+  /** Interval between incremental STT requests while speaking (default 1200 ms). */
   chunkIntervalMs?: number;
-  /** Brief breath pause that commits the active clause to bound latency & cost (default 450 ms). */
+  /** Brief breath pause that triggers a full-window refinement without freezing/pruning audio (default 500 ms). */
   clausePauseMs?: number;
-  /** Maximum active sliding window before rolling a prefix commit (default 7000 ms). */
+  /** Maximum active window before committing a long-monologue prefix (default 20000 ms). */
   maxWindowMs?: number;
 }
 
-/** Sliding-window incremental 16 kHz WAV streamer for HTTP STT backends (e.g. OpenRouter Voxtral).
- * Streams live words into the UI as the user talks and returns in ~0 ms on pause when caught up. */
+/** Full-context sliding-window 16 kHz WAV streamer for HTTP STT backends (e.g. OpenRouter Voxtral).
+ * Keeps full utterance audio from sample 0 up to 20s so every live update self-corrects cleanly
+ * with full acoustic & linguistic context, only rolling a prefix on long monologues (>20s). */
 export class LiveSpeechTranscriber {
   private readonly chunkIntervalMs: number;
-  private readonly clausePauseMs: number;
+  private readonly pauseRefineMs: number;
   private readonly maxWindowSamples: number;
 
   private chunks: Array<{ start: number; data: Float32Array }> = [];
@@ -215,7 +279,7 @@ export class LiveSpeechTranscriber {
 
   constructor(private readonly options: LiveSpeechTranscriberOptions) {
     this.chunkIntervalMs = options.chunkIntervalMs ?? DEFAULT_CHUNK_INTERVAL_MS;
-    this.clausePauseMs = options.clausePauseMs ?? DEFAULT_CLAUSE_PAUSE_MS;
+    this.pauseRefineMs = options.clausePauseMs ?? DEFAULT_PAUSE_REFINE_MS;
     this.maxWindowSamples = Math.round(((options.maxWindowMs ?? DEFAULT_MAX_WINDOW_MS) / 1000) * STREAM_SAMPLE_RATE);
   }
 
@@ -248,7 +312,7 @@ export class LiveSpeechTranscriber {
     this.maybeDispatchPartial(nowMs);
   }
 
-  /** Periodic tick (e.g. from VAD rAF or timer) so clause-pause commits fire even between PCM blocks. */
+  /** Periodic tick (e.g. from VAD rAF) so brief-pause refinements fire promptly. */
   tick(isSpeech: boolean, nowMs = Date.now()): void {
     if (this.disposed || this.finalizing) return;
     this.activeSpeech = isSpeech;
@@ -292,7 +356,7 @@ export class LiveSpeechTranscriber {
 
   private encodeSlice(fromSample: number, toSample: number): CapturedVoiceAudio | null {
     const pcm = this.sliceWindow(fromSample, toSample);
-    if (pcm.length < Math.round(STREAM_SAMPLE_RATE * 0.2)) return null;
+    if (pcm.length < Math.round(STREAM_SAMPLE_RATE * 0.25)) return null;
     let peak = 0;
     for (let i = 0; i < pcm.length; i++) {
       const abs = Math.abs(pcm[i]);
@@ -318,7 +382,7 @@ export class LiveSpeechTranscriber {
     const pauseReady =
       !this.activeSpeech &&
       this.lastVoiceAtMs > 0 &&
-      nowMs - this.lastVoiceAtMs >= this.clausePauseMs;
+      nowMs - this.lastVoiceAtMs >= this.pauseRefineMs;
     const intervalReady =
       this.lastRequestAtMs === 0 || nowMs - this.lastRequestAtMs >= this.chunkIntervalMs;
     if (!pauseReady && !intervalReady) return;
@@ -346,17 +410,13 @@ export class LiveSpeechTranscriber {
           const combined = this.currentText;
           this.options.onPartial(combined);
 
-          // Commit completed clauses on brief breath pauses or when hitting max window
-          const atPause =
-            !this.activeSpeech &&
-            this.lastVoiceAtMs > 0 &&
-            Date.now() - this.lastVoiceAtMs >= this.clausePauseMs;
+          // Only freeze & roll the window on genuinely long monologues (>maxWindowMs, default 20s)
+          // so short/medium prompts always retain full acoustic context from sample 0 and self-correct.
           const atWindowCap = reqEnd - reqStart >= this.maxWindowSamples;
-          if (atPause || atWindowCap) {
+          if (atWindowCap) {
             this.committedText = combined;
             this.liveWindowText = '';
-            // Keep a short overlap (100 ms on silence, 300 ms on continuous roll) so zero syllables drop
-            const overlap = atPause ? Math.round(STREAM_SAMPLE_RATE * 0.1) : Math.round(STREAM_SAMPLE_RATE * 0.3);
+            const overlap = Math.round(STREAM_SAMPLE_RATE * 0.4);
             this.windowStartSample = Math.max(this.windowStartSample, reqEnd - overlap);
             this.pruneBefore(this.windowStartSample);
           }
@@ -374,16 +434,15 @@ export class LiveSpeechTranscriber {
   }
 
   /** Finalize the current utterance on pause or manual finish.
-   * Returns in ~0 ms if streaming partials already transcribed through the end of speech,
-   * otherwise flushes only the remaining active window. */
+   * Returns in ~0 ms if a full-context partial already transcribed through the end of speech,
+   * otherwise flushes the active full-context window cleanly. */
   async finalize(externalSignal?: AbortSignal): Promise<string> {
     if (this.disposed) return '';
     this.finalizing = true;
     const gen = this.generation;
     const endSample = this.totalSamples;
-    const tailTolerance = Math.round(STREAM_SAMPLE_RATE * 0.18);
+    const tailTolerance = Math.round(STREAM_SAMPLE_RATE * 0.15);
 
-    // If an in-flight partial already covers up to the end of detected speech, simply await it!
     if (this.inFlight && this.inFlight.gen === gen) {
       if (this.inFlight.endSample >= this.lastVoiceSample - tailTolerance) {
         await this.inFlight.promise;
@@ -397,7 +456,6 @@ export class LiveSpeechTranscriber {
       return '';
     }
 
-    // Fast path: already transcribed through the end of speech!
     if (
       this.lastTranscribedEndSample >= this.lastVoiceSample - tailTolerance &&
       this.currentText.length > 0
@@ -405,7 +463,6 @@ export class LiveSpeechTranscriber {
       return this.currentText;
     }
 
-    // Flush ONLY the active tail window (typically 1-4 seconds)
     const flushFrom = this.windowStartSample;
     const flushTo = Math.min(endSample, flushFrom + this.maxWindowSamples * 2);
     const captured = this.encodeSlice(flushFrom, flushTo);

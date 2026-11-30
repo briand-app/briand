@@ -5,6 +5,7 @@ import {
   downsampleTo16k,
   joinTranscriptParts,
   LiveSpeechTranscriber,
+  PcmResampler,
 } from '../apps/web/src/voice-pcm-stream';
 
 async function installMockMic(
@@ -317,12 +318,22 @@ test('hides microphone button when speechReady is false on the server', async ({
   await expect(page.getByRole('button', { name: 'Dictate message', exact: true })).toHaveCount(0);
 });
 
-test('LiveSpeechTranscriber downsamples, deduplicates overlaps, streams partials, and finalizes in 0ms when caught up', async () => {
-  // Boxcar decimation 48 kHz -> 16 kHz reduces length by 3x cleanly
-  const src = new Float32Array(4800).fill(0.5);
-  const down = downsampleTo16k(src, 48_000);
-  expect(down.length).toBe(1600);
-  expect(down[0]).toBeCloseTo(0.5, 4);
+test('LiveSpeechTranscriber downsamples cleanly at 44.1/48kHz, self-corrects early partials from sample 0, and finalizes in 0ms when caught up', async () => {
+  // Exact fractional decimation at 48 kHz and stateful 44.1 kHz across chunk boundaries
+  const src48 = new Float32Array(4800).fill(0.5);
+  const down48 = downsampleTo16k(src48, 48_000);
+  expect(down48.length).toBe(1600);
+  expect(down48[0]).toBeCloseTo(0.5, 4);
+
+  const resampler44 = new PcmResampler(44_100, 16_000);
+  let total44 = 0;
+  for (let i = 0; i < 10; i++) {
+    const out = resampler44.push(new Float32Array(2048).fill(0.25));
+    total44 += out.length;
+    if (out.length) expect(out[0]).toBeCloseTo(0.25, 4);
+  }
+  expect(total44).toBeGreaterThanOrEqual(7420);
+  expect(total44).toBeLessThanOrEqual(7440);
 
   // Overlap deduplication removes boundary duplicates and stray partial periods
   expect(
@@ -333,16 +344,20 @@ test('LiveSpeechTranscriber downsamples, deduplicates overlaps, streams partials
   ).toBe('What is the weather in Miami today and tomorrow?');
   expect(joinTranscriptParts('Hello world', 'how are you?')).toBe('Hello world how are you?');
 
-  // LiveSpeechTranscriber emits live partials and hits the 0ms fast path on finalize when caught up
+  // LiveSpeechTranscriber keeps full audio from sample 0 (even after a brief 500ms breath pause!)
+  // so an early garbled partial self-corrects completely instead of freezing a bad prefix.
   const partials: string[] = [];
   const calls: Array<{ durationMs: number; replace?: boolean }> = [];
-  const replies = ['What is the weather', 'What is the weather in Miami today?'];
+  const replies = [
+    'When the man',
+    "I'm going to Miami BitDevs tonight, what are some good topics?",
+  ];
   const streamer = new LiveSpeechTranscriber({
     chunkIntervalMs: 500,
     clausePauseMs: 300,
     transcribe: async (audio, _signal, opts) => {
       calls.push({ durationMs: audio.durationMs, replace: opts?.replace });
-      return replies.shift() ?? 'What is the weather in Miami today?';
+      return replies.shift() ?? "I'm going to Miami BitDevs tonight, what are some good topics?";
     },
     onPartial: text => partials.push(text),
   });
@@ -353,22 +368,24 @@ test('LiveSpeechTranscriber downsamples, deduplicates overlaps, streams partials
     return out;
   };
 
-  // Push 600 ms of speech -> triggers first partial
+  // Push 600 ms of speech -> early garbled partial arrives
   streamer.pushSamples(makeSpeech(600), true, 1000);
   await new Promise(r => setTimeout(r, 20));
-  expect(partials).toEqual(['What is the weather']);
+  expect(partials).toEqual(['When the man']);
   expect(calls.length).toBe(1);
   expect(calls[0].replace).toBe(true);
 
-  // Push another 500 ms of speech at t=1600ms -> triggers second partial
-  streamer.pushSamples(makeSpeech(500), true, 1600);
+  // Brief 400ms breath pause + second clause -> full audio from sample 0 is sent and self-corrects!
+  streamer.tick(false, 1400);
+  streamer.pushSamples(makeSpeech(700), true, 1700);
   await new Promise(r => setTimeout(r, 20));
-  expect(partials.at(-1)).toBe('What is the weather in Miami today?');
+  expect(partials.at(-1)).toBe("I'm going to Miami BitDevs tonight, what are some good topics?");
   expect(calls.length).toBe(2);
+  expect(calls[1].durationMs).toBeGreaterThanOrEqual(1200);
 
-  // Finalize after speech already caught up -> 0 extra STT calls!
+  // Finalize after speech already caught up -> 0 extra STT calls and clean self-corrected text!
   const finalText = await streamer.finalize();
-  expect(finalText).toBe('What is the weather in Miami today?');
+  expect(finalText).toBe("I'm going to Miami BitDevs tonight, what are some good topics?");
   expect(calls.length).toBe(2);
   streamer.dispose();
 });

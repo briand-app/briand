@@ -1,5 +1,6 @@
 // Minimal same-origin AudioWorkletProcessor that forwards mono PCM frames
 // to the main thread for live speech-to-text streaming (CSP script-src 'self').
+// Outputs silence so connecting to a zero-gain sink keeps Chrome/Safari pumping steadily.
 class BriandPcmCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -7,8 +8,13 @@ class BriandPcmCaptureProcessor extends AudioWorkletProcessor {
     this._offset = 0;
   }
 
-  process(inputs) {
+  process(inputs, outputs) {
     const input = inputs[0];
+    if (outputs[0]) {
+      for (let ch = 0; ch < outputs[0].length; ch++) {
+        outputs[0][ch].fill(0);
+      }
+    }
     if (!input || !input.length) return true;
     const channel = input[0];
     if (!channel || !channel.length) return true;

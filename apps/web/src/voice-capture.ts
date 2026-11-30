@@ -1,4 +1,4 @@
-import { attachPcmTap, STREAM_SAMPLE_RATE, type PcmTapHandle } from './voice-pcm-stream';
+import { attachPcmTap, type PcmTapHandle } from './voice-pcm-stream';
 
 export type SpeechAudioFormat = 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3';
 
@@ -345,27 +345,24 @@ export async function startVoiceCapture(
   let peakRms = 0;
   let sawAnalyserFrames = false;
 
-  // Adaptive VAD state for live PCM streaming & pause-to-submit
-  const silenceHangoverMs = options.silenceHangoverMs ?? 1_300;
-  const minSpeechMs = options.minSpeechMs ?? 300;
-  const SPEECH_ONSET_HOLD_MS = 140;
-  const PRE_SPEECH_MAX_SAMPLES = Math.round(STREAM_SAMPLE_RATE * 0.45);
-  let noiseFloor = 0.008;
+  // Adaptive dual-threshold hysteresis VAD for live PCM streaming & pause-to-submit.
+  // Recording PCM from sample 0 guarantees opening syllables are never clipped;
+  // a lower sustain threshold prevents soft syllables / sibilants from tripping pause mid-sentence.
+  const silenceHangoverMs = options.silenceHangoverMs ?? 2_000;
+  const minSpeechMs = options.minSpeechMs ?? 350;
+  const SPEECH_ONSET_HOLD_MS = 120;
+  let noiseFloor = 0.005;
   let speechCandidateSince = 0;
   let speechDetected = false;
   let speechStartedAt = 0;
   let lastVoiceAt = 0;
   let currentSpeechFrame = false;
   let pauseTriggered = false;
-  let preSpeechChunks: Float32Array[] = [];
-  let preSpeechSamples = 0;
 
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
     livePcmActive = false;
-    preSpeechChunks = [];
-    preSpeechSamples = 0;
     if (pcmTap) {
       pcmTap.dispose();
       pcmTap = null;
@@ -419,16 +416,9 @@ export async function startVoiceCapture(
       if (options.onPcm16k) {
         void attachPcmTap(ctx, source, pcm16k => {
           if (cleanedUp || stopped || cancelled) return;
-          if (!speechDetected) {
-            preSpeechChunks.push(pcm16k);
-            preSpeechSamples += pcm16k.length;
-            while (preSpeechSamples > PRE_SPEECH_MAX_SAMPLES && preSpeechChunks.length > 1) {
-              const dropped = preSpeechChunks.shift()!;
-              preSpeechSamples -= dropped.length;
-            }
-          } else {
-            options.onPcm16k?.(pcm16k, currentSpeechFrame);
-          }
+          // Push continuous PCM from t=0 so opening syllables are never clipped;
+          // isSpeech gates when LiveSpeechTranscriber actually dispatches STT requests.
+          options.onPcm16k?.(pcm16k, speechDetected && currentSpeechFrame);
         }).then(handle => {
           if (cleanedUp || stopped || cancelled) {
             handle?.dispose();
@@ -473,14 +463,18 @@ export async function startVoiceCapture(
           }
         }
 
-        const speechThreshold = Math.max(0.022, noiseFloor * 2.4);
-        const isSpeechFrame = rms >= speechThreshold && speechBandActive;
-        currentSpeechFrame = isSpeechFrame;
+        // Dual-threshold hysteresis: higher threshold + speech-band check to start speaking,
+        // lower sustain threshold without high-band rejection so soft words & sibilants stay alive.
+        const onsetThreshold = Math.max(0.012, noiseFloor * 2.5);
+        const sustainThreshold = Math.max(0.007, noiseFloor * 1.7);
+        const isSpeechOnset = rms >= onsetThreshold && speechBandActive;
+        const isSpeechSustain = rms >= sustainThreshold;
+        currentSpeechFrame = speechDetected ? isSpeechSustain : isSpeechOnset;
 
         if (!stopped && !cancelled && !pauseTriggered) {
           if (!speechDetected) {
-            if (!isSpeechFrame) {
-              noiseFloor = noiseFloor * 0.97 + Math.min(0.03, rms) * 0.03;
+            if (!isSpeechOnset) {
+              noiseFloor = noiseFloor * 0.97 + Math.min(0.025, rms) * 0.03;
               speechCandidateSince = 0;
             } else if (speechCandidateSince === 0) {
               speechCandidateSince = now;
@@ -488,21 +482,14 @@ export async function startVoiceCapture(
               speechDetected = true;
               speechStartedAt = speechCandidateSince;
               lastVoiceAt = now;
-              // Flush rolling pre-speech buffer so initial syllables are never clipped
-              if (options.onPcm16k && preSpeechChunks.length) {
-                for (const buffered of preSpeechChunks) {
-                  options.onPcm16k(buffered, true);
-                }
-                preSpeechChunks = [];
-                preSpeechSamples = 0;
-              }
+              options.onVadTick?.(true);
               options.onSpeechStart?.();
             }
           } else {
-            if (isSpeechFrame) {
+            if (isSpeechSustain) {
               lastVoiceAt = now;
             }
-            options.onVadTick?.(isSpeechFrame);
+            options.onVadTick?.(isSpeechSustain);
             if (
               options.onSilencePause &&
               now - speechStartedAt >= minSpeechMs &&
