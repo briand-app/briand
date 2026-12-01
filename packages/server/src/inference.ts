@@ -152,8 +152,11 @@ export interface InferenceResult {
   rounds?: InferenceRoundTrace[]; systemPrompt?: string;
 }
 interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
+type ProviderContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
 interface ProviderMessage {
-  role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null;
+  role: 'system' | 'user' | 'assistant' | 'tool'; content: string | ProviderContentPart[] | null;
   tool_calls?: ToolCall[]; tool_call_id?: string; reasoning_details?: unknown[];
 }
 export interface InferenceRequest {
@@ -181,17 +184,25 @@ export interface InferenceRequest {
   /** Trusted server hook; every specialist invocation must pass before inference. */
   beforeAgent?: (task: { role: string; task: string }, context: { signal: AbortSignal }) => Promise<void>;
 }
+export const DEFAULT_APP_VISUAL_QA_MODEL = 'google/gemini-3.1-flash-lite';
+
 export interface ModelRouting {
   chat: string;
   catalog: string;
   appPlanning: string;
   appCode: string;
+  appVisualQa?: string | null;
   specialist: string;
   webSearch: string;
 }
+export interface GenerationImageInput {
+  label?: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  data: string;
+}
 export interface GenerationRequest {
   /** Trusted server-selected output category; never accepted from inference API callers. */
-  purpose?: 'memory' | 'capture' | 'app-code';
+  purpose?: 'memory' | 'capture' | 'app-code' | 'app-visual-qa';
   /** Server-only per-call model override; public inference APIs reject unexpected fields. */
   modelOverride?: string;
   /** Server-only reasoning effort hint. */
@@ -199,7 +210,10 @@ export interface GenerationRequest {
   /** Trusted application-owned instructions. Never interpolate retrieved/user data here. */
   system: string;
   /** Untrusted source material supplied as a user message, never a privileged role. */
-  prompt: string; signal?: AbortSignal; maxTokens?: number;
+  prompt: string;
+  /** Optional server-supplied multimodal images (e.g., synthetic demo-mode app screenshots). */
+  images?: readonly GenerationImageInput[];
+  signal?: AbortSignal; maxTokens?: number;
 }
 export interface GenerationResult {
   content: string; reasoningDetails: unknown[]; usage: Usage;
@@ -341,6 +355,7 @@ export class OpenRouterClient implements InferenceProvider {
       catalog: options.models?.catalog || options.model,
       appPlanning: options.models?.appPlanning || options.model,
       appCode: options.models?.appCode || options.model,
+      appVisualQa: options.models?.appVisualQa !== undefined ? options.models.appVisualQa : DEFAULT_APP_VISUAL_QA_MODEL,
       specialist: options.models?.specialist || options.model,
       webSearch: options.models?.webSearch || options.model,
     };
@@ -713,21 +728,54 @@ export class OpenRouterClient implements InferenceProvider {
   /** A bounded, non-tool model call for memory extraction and other internal tasks. */
   async generate(input: GenerationRequest): Promise<GenerationResult> {
     if (typeof input.system !== 'string' || typeof input.prompt !== 'string') throw new InferenceError('Generation instructions and source data must be text.', 400);
-    const model = input.modelOverride || (input.purpose === 'app-code' ? this.models.appCode : input.purpose === 'capture' ? this.models.catalog : this.models.chat);
-    const maxTokens = input.purpose === 'app-code' ? Math.min(input.maxTokens ?? 16000, 32000)
-      : input.purpose === 'capture' ? Math.min(input.maxTokens ?? 4096, 8192) : Math.min(input.maxTokens ?? 2048, 4096);
-    const completion = await this.complete([{ role: 'system', content: input.system + '\n' + CONTEXT_BOUNDARY }, { role: 'user', content: input.prompt }],
-      { signal: input.signal, maxTokens, purpose: input.purpose === 'app-code' ? 'answer' : 'memory',
-        jsonObject: input.purpose === 'app-code' || input.purpose === 'capture' || input.purpose === 'memory',
-        disableReasoning: input.purpose === 'app-code',
-        excludeReasoning: false,
-        reasoningEffort: input.reasoningEffort, model });
+    const model = input.modelOverride || (
+      input.purpose === 'app-code'
+        ? this.models.appCode
+        : input.purpose === 'app-visual-qa'
+          ? (this.models.appVisualQa || DEFAULT_APP_VISUAL_QA_MODEL)
+          : input.purpose === 'capture'
+            ? this.models.catalog
+            : this.models.chat
+    );
+    const maxTokens = input.purpose === 'app-code'
+      ? Math.min(input.maxTokens ?? 16000, 32000)
+      : input.purpose === 'app-visual-qa'
+        ? Math.min(input.maxTokens ?? 1500, 3000)
+        : input.purpose === 'capture'
+          ? Math.min(input.maxTokens ?? 4096, 8192)
+          : Math.min(input.maxTokens ?? 2048, 4096);
+    let userContent: string | ProviderContentPart[] = input.prompt;
+    if (input.images?.length) {
+      const parts: ProviderContentPart[] = [{ type: 'text', text: input.prompt }];
+      for (const img of input.images.slice(0, 6)) {
+        if (!['image/jpeg', 'image/png', 'image/webp'].includes(img.mimeType) || typeof img.data !== 'string' || !img.data) continue;
+        if (typeof img.label === 'string' && img.label.trim()) {
+          parts.push({ type: 'text', text: img.label.trim().slice(0, 200) });
+        }
+        parts.push({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.data}` } });
+      }
+      if (parts.length > 1) userContent = parts;
+    }
+    const completion = await this.complete(
+      [{ role: 'system', content: input.system + '\n' + CONTEXT_BOUNDARY }, { role: 'user', content: userContent }],
+      {
+        signal: input.signal,
+        maxTokens,
+        purpose: input.purpose === 'app-code' || input.purpose === 'app-visual-qa' ? 'answer' : 'memory',
+        jsonObject: input.purpose === 'app-code' || input.purpose === 'app-visual-qa' || input.purpose === 'capture' || input.purpose === 'memory',
+        disableReasoning: input.purpose === 'app-code' || input.purpose === 'app-visual-qa',
+        excludeReasoning: input.purpose === 'app-visual-qa',
+        ...(input.purpose === 'app-visual-qa' ? { temperature: 0 } : {}),
+        reasoningEffort: input.reasoningEffort,
+        model,
+      },
+    );
     return { ...completion, model };
   }
 
   private async complete(messages: ProviderMessage[], options: {
     signal?: AbortSignal; maxTokens: number; tools?: FunctionToolDefinition[];purpose?:'answer'|'specialist'|'memory';
-    jsonObject?: boolean; disableReasoning?: boolean; excludeReasoning?: boolean; reasoningEffort?: 'low' | 'medium' | 'high'; model?: string;
+    jsonObject?: boolean; disableReasoning?: boolean; excludeReasoning?: boolean; reasoningEffort?: 'low' | 'medium' | 'high'; temperature?: number; model?: string;
     onDelta?: (content: string) => void; onReasoning?: (content: string) => void;
   }): Promise<Completion> {
     if (!this.options.apiKey) throw new InferenceError('OpenRouter is not configured on the server.', 503, 'INFERENCE_UNCONFIGURED');
@@ -742,6 +790,7 @@ export class OpenRouterClient implements InferenceProvider {
       (this.options.fetch ?? fetch)(`${this.options.baseUrl ?? 'https://openrouter.ai/api/v1'}/chat/completions`, {
         method: 'POST', signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.options.apiKey}`, 'X-Title': 'Briand', 'x-enbox-usage-purpose': options.purpose ?? 'answer' },
         body: JSON.stringify({ model, messages, stream: true, stream_options: { include_usage: true }, max_tokens: options.maxTokens,
+          ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
           reasoning, ...(withJsonObject ? { response_format: { type: 'json_object' } } : {}), ...(options.tools?.length ? { tools: options.tools, tool_choice: 'auto' } : {}) }),
       });
     let response: Response;

@@ -1,5 +1,6 @@
 import { dirname, resolve } from 'node:path';
 import { resolveAppModelVariants } from '@briand/shared/app-model-variants';
+import { DEFAULT_APP_VISUAL_QA_MODEL } from './inference.js';
 
 /**
  * Pure Gateway configuration loader. Kept free of side effects (no dotenv) so tests and
@@ -14,6 +15,10 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     catalog: env.OPENROUTER_CATALOG_MODEL || defaultModel,
     appPlanning: env.OPENROUTER_APP_PLANNING_MODEL || appFallback,
     appCode: env.OPENROUTER_APP_CODE_MODEL || appFallback,
+    appVisualQa:
+      env.ENBOX_APP_VISUAL_QA === 'off'
+        ? null
+        : (env.OPENROUTER_APP_VISUAL_QA_MODEL || DEFAULT_APP_VISUAL_QA_MODEL),
     specialist: env.OPENROUTER_SPECIALIST_MODEL || defaultModel,
     webSearch: env.OPENROUTER_SEARCH_MODEL || defaultModel,
   };
