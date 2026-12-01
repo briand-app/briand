@@ -21,7 +21,7 @@ import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner, type JobExecutionContext } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
-import { MicroAppArtifactStore } from './microapp-artifacts.js';
+import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import type { InferenceProvider, InferenceResult } from './inference.js';
@@ -105,6 +105,7 @@ test('generation and repair instructions expose normal web APIs, leaflet, lucide
   assert.match(APP_REPAIR_INSTRUCTIONS, /\bleaflet\b/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /basemaps\.cartocdn\.com/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /forStorage=false/);
+  assert.match(APP_REPAIR_INSTRUCTIONS, /headless browser runtime verification/i);
   assert.match(APP_REPAIR_INSTRUCTIONS, /\bfetch\(\)/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /<script>/);
 
@@ -1037,5 +1038,82 @@ test('interactive planning pauses with structured questions, prevents post-answe
     assert.deepEqual(revPlan.previousApp?.addedModules, [STOCKS]);
     assert.equal(revPlan.previousApp?.modules?.[0]?.module, TASKS);
     assert.ok(genPayloads[1].previousSource?.tsx, 'Revision generation receives previous app TSX/CSS.');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUCTIONS and succeeds on self-healed rebuild', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'runtime-repair-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'runtime-repair-jobs.sqlite'), secret: 'runtime-repair-test-secret-minimum-32-b' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'runtime-repair-lots'), useBwrap: false });
+  const artifacts = new MicroAppArtifactStore({ rootDir: join(f.dir, 'runtime-repair-artifacts'), sandbox });
+
+  let buildCalls = 0;
+  let genCount = 0;
+  const seenRepairPrompts: any[] = [];
+  const inference: InferenceProvider = {
+    model: 'test-runtime-repair',
+    run: async () => reply(JSON.stringify({
+      name: 'Events Map',
+      description: 'Browse upcoming events.',
+      dataSources: [],
+      workflow: { outcome: 'View upcoming events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+    })),
+    generate: async input => {
+      genCount++;
+      const payload = JSON.parse(input.prompt);
+      if (genCount > 1) {
+        assert.equal(input.system, APP_REPAIR_INSTRUCTIONS);
+        seenRepairPrompts.push(payload);
+      }
+      return reply(JSON.stringify({
+        tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main><h1>${genCount === 1 ? 'Broken' : 'Healed'}</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+        css: 'main{padding:16px}',
+      }));
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        buildCalls++;
+        if (buildCalls === 1) {
+          throw new MicroAppBuildError(
+            'The built app failed headless runtime verification in demo mode.\n1. [RUNAWAY_FETCH_LOOP] photon.komoot.io requested 8 times.',
+            'APP_RUNTIME_INVALID',
+            422,
+          );
+        }
+        return artifacts.build(req.package);
+      }
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'runtime-repair-1');
+    await until(ledger, owner, job.id, 'succeeded');
+
+    assert.equal(buildCalls, 2);
+    assert.equal(genCount, 2);
+    assert.equal(seenRepairPrompts.length, 1);
+    assert.match(seenRepairPrompts[0].repairDiagnostics, /\[RUNAWAY_FETCH_LOOP\]/);
+    const traces = await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'trace');
+    const buildTrace = traces.find(row => row.data.traceId === job.id)?.data as any;
+    assert.equal(buildTrace.codeAttempts?.length, 2);
+    assert.equal(buildTrace.codeAttempts[0].buildCheck?.code, 'APP_RUNTIME_INVALID');
+    assert.equal(buildTrace.codeAttempts[1].kind, 'source_repair');
+    assert.equal(buildTrace.codeAttempts[1].buildCheck?.ok, true);
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });

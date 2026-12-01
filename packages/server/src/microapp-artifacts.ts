@@ -12,7 +12,7 @@ import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
 import { WorkerSandboxManager } from './worker-sandbox.js';
-import { captureAppPreviews, sanitizePreviewScreenshots } from './microapp-screenshots.js';
+import { captureAppPreviewsWithReport, formatRuntimeIssuesForRepair, sanitizePreviewScreenshots } from './microapp-screenshots.js';
 
 export class MicroAppBuildError extends Error {
   constructor(message: string, readonly code: string, readonly status = 422) { super(message); }
@@ -201,6 +201,8 @@ export class MicroAppArtifactStore {
     remoteBuilderUrl?: string;
     remoteBuilderFetch?: typeof fetch;
     capturePreviews?: boolean;
+    /** When capturePreviews is enabled, reject builds that fail headless runtime checks (default: true). */
+    verifyRuntime?: boolean;
   }) {}
   async build(input: AppBuildPackage): Promise<AppArtifact> {
     if (!isRecord(input) || !isRecord(input.manifest) || !identifier(input.manifest.appId) || input.manifest.runtimeVersion !== 1 || !Array.isArray(input.modules) || !input.modules.length || !isRecord(input.source) || typeof input.source.tsx !== 'string' || input.source.tsx.length > 128_000 || typeof input.source.css !== 'string' || input.source.css.length > 60_000 || Buffer.byteLength(JSON.stringify(input)) > MAX_APP_BUILD_BYTES) throw new MicroAppBuildError('Invalid or oversized app source package.', 'INVALID_APP_PACKAGE');
@@ -365,9 +367,20 @@ export class MicroAppArtifactStore {
       const sourceArchive = gzipSync(Buffer.from(JSON.stringify(sourceFiles))).toString('base64');
       if (sourceArchive.length > 400_000) throw new MicroAppBuildError('The app source archive exceeds DWN storage limits.', 'APP_SOURCE_TOO_LARGE');
       const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
-      const previews = this.options.capturePreviews
-        ? sanitizePreviewScreenshots(await captureAppPreviews(join(workDir, 'dist'), { manifest: input.manifest }).catch(() => []))
-        : [];
+      let previews: AppArtifact['previews'] = [];
+      if (this.options.capturePreviews) {
+        const report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
+          manifest: input.manifest,
+          requireWalletUi: input.requireWalletUi,
+        }).catch(() => undefined);
+        if (report) {
+          const blocking = report.issues.filter(issue => issue.severity === 'error');
+          if (this.options.verifyRuntime !== false && blocking.length > 0) {
+            throw new MicroAppBuildError(formatRuntimeIssuesForRepair(blocking), 'APP_RUNTIME_INVALID', 422);
+          }
+          previews = sanitizePreviewScreenshots(report.previews);
+        }
+      }
       const artifact: AppArtifact = {
         appId: input.manifest.appId,
         versionId,
