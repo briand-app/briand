@@ -88,9 +88,27 @@ const MIME_BY_EXT: Record<string, string> = {
   '.mjs': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
 };
+
+/** Runs an async cleanup step with a hard upper bound so hung browser/socket teardowns never wedge CI or builders. */
+export async function closeWithTimeout(task: () => Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const settled = await Promise.race([
+      task().then(() => true, () => true),
+      new Promise<boolean>(resolveTimeout => {
+        handle = setTimeout(() => resolveTimeout(false), timeoutMs);
+        handle.unref?.();
+      }),
+    ]);
+    return settled;
+  } finally {
+    if (handle) clearTimeout(handle);
+  }
+}
 
 const OFFLINE_TILE_SVG = [
   '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">',
@@ -214,16 +232,16 @@ async function startDistServer(distDir: string): Promise<{ server: Server; baseU
       const pathname = decodeURIComponent(reqUrl.pathname === '/' ? '/index.html' : reqUrl.pathname);
       const targetPath = resolve(root, `.${pathname}`);
       if (targetPath !== root && !targetPath.startsWith(`${root}${sep}`)) {
-        res.writeHead(404);
+        res.writeHead(404, { Connection: 'close' });
         res.end();
         return;
       }
       const data = await readFile(targetPath);
       const contentType = MIME_BY_EXT[extname(targetPath).toLowerCase()] ?? 'application/octet-stream';
-      res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
+      res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store', Connection: 'close' });
       res.end(data);
     } catch {
-      res.writeHead(404);
+      res.writeHead(404, { Connection: 'close' });
       res.end();
     }
   });
@@ -932,10 +950,27 @@ export async function captureAppPreviewsWithReport(
     };
   } finally {
     clearTimeout(timer);
-    await context?.close().catch(() => {});
-    await browser?.close().catch(() => {});
+    if (context) {
+      await closeWithTimeout(() => context!.close(), 5_000);
+    }
+    if (browser) {
+      const closed = await closeWithTimeout(() => browser!.close(), 5_000);
+      if (!closed) {
+        try {
+          (browser as unknown as { process?: () => { kill?: (sig: string) => void } | null }).process?.()?.kill?.('SIGKILL');
+        } catch {
+          // Process may have already exited.
+        }
+      }
+    }
     if (server) {
-      await new Promise<void>(resolveClose => server!.close(() => resolveClose()));
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+      server.unref();
+      await closeWithTimeout(
+        () => new Promise<void>(resolveClose => server!.close(() => resolveClose())),
+        2_000,
+      );
     }
   }
 }
