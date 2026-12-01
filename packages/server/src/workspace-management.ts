@@ -9,6 +9,8 @@ export class WorkspacePermissionCheckError extends Error {
   constructor(public code: string, message: string, public endpointStatuses?: readonly (number | 'unreachable')[]) { super(message); }
 }
 
+const TENANT_INACTIVE_PATTERN = /\b(?:not an active tenant|tenant\b[^.\n]*\bsuspended)\b/i;
+
 /** Revocations are public permission records. This verifier reads only their
  * existence and requires no gateway DWN identity, private key or user delegate. */
 export class WorkspaceManagementVerifier {
@@ -48,15 +50,30 @@ export class WorkspaceManagementVerifier {
         const result = await this.rpc.sendDwnRequest({ dwnUrl, targetDid: ownerDid, message, signal: AbortSignal.timeout(8000) });
         const stream = (result as any).entry?.data;
         if (stream && typeof stream.cancel === 'function') await stream.cancel().catch(() => {});
-        return result.status.code;
+        return { code: result.status.code, detail: typeof result.status.detail === 'string' ? result.status.detail : '' };
       }));
-      if (results.some(result => result.status === 'fulfilled' && result.value === 200)) return false;
-      if (results.every(result => result.status === 'fulfilled' && result.value === 404)) return true;
+      if (results.some(result => result.status === 'fulfilled' && result.value.code === 200)) return false;
+      if (results.every(result => result.status === 'fulfilled' && result.value.code === 404)) return true;
+      const endpointStatuses = results.map(result => result.status === 'fulfilled' ? result.value.code : 'unreachable' as const);
+      if (
+        results.length > 0 &&
+        results.every(result =>
+          result.status === 'fulfilled' &&
+          (result.value.code === 401 || result.value.code === 403) &&
+          TENANT_INACTIVE_PATTERN.test(result.value.detail),
+        )
+      ) {
+        throw new WorkspacePermissionCheckError(
+          'WORKSPACE_TENANT_INACTIVE',
+          'Your Enbox Node for this identity is not active. Activate storage in Enbox Wallet or sign in with an active identity.',
+          endpointStatuses,
+        );
+      }
       if (attempt < this.retryDelaysMs.length) {
         await new Promise(resolve => setTimeout(resolve, this.retryDelaysMs[attempt]));
         continue;
       }
-      throw new WorkspacePermissionCheckError('WORKSPACE_DWN_UNAVAILABLE', 'Your wallet’s data server could not confirm permission status. Retry when it is reachable.', results.map(result => result.status === 'fulfilled' ? result.value : 'unreachable'));
+      throw new WorkspacePermissionCheckError('WORKSPACE_DWN_UNAVAILABLE', 'Your wallet’s data server could not confirm permission status. Retry when it is reachable.', endpointStatuses);
     }
   }
   async close(): Promise<void> { if (!this.options.rpc) await this.rpc.close(); }

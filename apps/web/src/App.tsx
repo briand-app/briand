@@ -66,7 +66,7 @@ import {
 } from './api';
 import MemoryPanel from './MemoryPanel';
 import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
-import { browserData, browserProtocols } from './enbox-client';
+import { browserData, browserProtocols, DEFAULT_WALLET_URL } from './enbox-client';
 import {
   clearPendingRecordWorkflow,
   loadPendingRecordWorkflow,
@@ -131,7 +131,7 @@ import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { sanitizeAttachmentRefs, validateAttachmentBatch, type AttachmentRef } from '@briand/shared/attachments';
 import { browserConversationCrdt } from './conversation-crdt';
-import { CopyButton, EmptyState, Modal, PanelFallback, errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode } from './ui';
+import { CopyButton, EmptyState, Modal, PanelFallback, errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from './ui';
 import { OnboardingFlow } from './OnboardingFlow';
 import { MessageActions, MessageSources, actionRecords } from './MessageActions';
 import ResponseDetails from './ResponseDetails';
@@ -900,6 +900,7 @@ export default function App() {
   };
   const needsRenewal = status?.connection === 'expired' || status?.connection === 'revoked';
   const definitionOutdated = status?.connection === 'definition-outdated';
+  const tenantInactive = status?.connection === 'tenant-inactive';
 
   useEffect(() => {
     const blob = userProfile?.avatarBlob;
@@ -925,7 +926,7 @@ export default function App() {
 
   useEffect(() => {
     const owner = browser.did;
-    if (!owner || !dataConnected || needsRenewal) {
+    if (!owner || !dataConnected || needsRenewal || tenantInactive) {
       if (!owner) {
         setUserProfile(null);
         setProfileWizardMode(null);
@@ -938,7 +939,7 @@ export default function App() {
       setUserProfile(prev => profile ?? prev);
       setProfileSyncCurrent(current);
     });
-  }, [browser.did, dataConnected, needsRenewal, protocolRevision]);
+  }, [browser.did, dataConnected, needsRenewal, tenantInactive, protocolRevision]);
 
   useEffect(() => {
     const owner = browser.did;
@@ -947,6 +948,7 @@ export default function App() {
       !owner ||
       needsRenewal ||
       definitionOutdated ||
+      tenantInactive ||
       !profileSyncCurrent ||
       !userProfile?.isNewlyCreated ||
       focusedJobId ||
@@ -1186,8 +1188,9 @@ export default function App() {
     backgroundWork.jobs.filter(job => job.status === 'waiting_permission' || job.status === 'waiting_review').length;
 
   const refreshData = useCallback(async () => {
-    const owner = browserData.getSnapshot().did;
-    if (!owner) return;
+    const snap = browserData.getSnapshot();
+    const owner = snap.did;
+    if (!owner || snap.connection === 'tenant-inactive') return;
     const generation = ++dataGeneration.current;
     setLoadingData(true);
     try {
@@ -1246,7 +1249,7 @@ export default function App() {
     void browserData
       .initialize()
       .then(async s => {
-          if (s.phase === 'connected') {
+          if (s.phase === 'connected' && s.connection !== 'tenant-inactive') {
             void (s.did ? applyOnboardingInvite(s.did) : Promise.resolve(true))
               .then(ok => {
                 if (ok && browserData.getSnapshot().did === s.did) {
@@ -1345,7 +1348,7 @@ export default function App() {
   useEffect(() => {
     const owner = browser.did;
     if (!owner) return;
-    if (browser.connection === 'expired' || browser.connection === 'revoked') {
+    if (browser.connection === 'expired' || browser.connection === 'revoked' || browser.connection === 'tenant-inactive') {
       setDetailsOpen(false);
       void restrictBrowserIndex(owner).catch(() => {});
       return;
@@ -1727,7 +1730,7 @@ export default function App() {
     const owner = browser.did;
     let live = true;
     setAttachmentsAllowed(false);
-    if (owner && browser.phase === 'connected' && !needsRenewal)
+    if (owner && browser.phase === 'connected' && !needsRenewal && !tenantInactive)
       void browserAttachments
         .authorized(owner)
         .then(allowed => {
@@ -1737,7 +1740,7 @@ export default function App() {
     return () => {
       live = false;
     };
-  }, [browser.did, browser.phase, browser.connection, browser.delegateDid, needsRenewal]);
+  }, [browser.did, browser.phase, browser.connection, browser.delegateDid, needsRenewal, tenantInactive]);
 
   function addFiles(files: File[]) {
     if (busy || removingAttachment) {
@@ -2565,17 +2568,18 @@ export default function App() {
 
   // Wallet data is readable: connected and the grant has not lapsed.
   // The wallet is connected and its grant is current, so data can be read.
-  const dataReady = dataConnected && !needsRenewal;
+  const dataReady = dataConnected && !needsRenewal && !tenantInactive;
   const walletState = browser.phase === 'initializing'
     ? 'Checking session…'
     : !status?.connected
       ? (browser.phase === 'connecting' ? 'Opening wallet…' : 'Wallet not connected')
-      : needsRenewal || definitionOutdated ? 'Wallet access needed'
-        : backgroundConnection.phase === 'ready'
-          ? (userProfile?.data.displayName?.trim() || 'Wallet connected')
-          : backgroundConnection.phase === 'connecting' ? describeBackgroundStage(backgroundConnection.stage).short
-            : backgroundConnection.phase === 'error' ? 'Wallet needs attention' : 'Wallet settings';
-  const walletWarning = needsRenewal || definitionOutdated || backgroundConnection.phase === 'error';
+      : tenantInactive ? 'Enbox Node inactive'
+        : needsRenewal || definitionOutdated ? 'Wallet access needed'
+          : backgroundConnection.phase === 'ready'
+            ? (userProfile?.data.displayName?.trim() || 'Wallet connected')
+            : backgroundConnection.phase === 'connecting' ? describeBackgroundStage(backgroundConnection.stage).short
+              : backgroundConnection.phase === 'error' ? 'Wallet needs attention' : 'Wallet settings';
+  const walletWarning = tenantInactive || needsRenewal || definitionOutdated || backgroundConnection.phase === 'error';
 
   const canManageChatTurns = !busy && !conversationWork.length && !conversationWaits.length;
   const lastUserMessageId = [...shownMessages].reverse().find(message => message.role === 'user')?.id;
@@ -2836,6 +2840,14 @@ export default function App() {
           {appUpdate.error && <span className="inline-error">{appUpdate.error}</span>}
         </div>}
 
+        {tenantInactive && <div className="error-banner page-banner" role="alert">
+          <span>This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet or disconnect and sign in with an active identity.</span>
+          <div>
+            <a href={DEFAULT_WALLET_URL} target="_blank" rel="noreferrer">Open Enbox Wallet</a>
+            <button onClick={() => void disconnect()}>Disconnect <ArrowRight size={14} /></button>
+          </div>
+        </div>}
+
         {definitionOutdated && <div className="notice-banner renewal-banner page-banner" role="status">
           <span>New capabilities are ready. Update your wallet permissions to use them.</span>
           <button onClick={() => void renewBrowser()}>Update permissions <ArrowRight size={14} /></button>
@@ -2849,6 +2861,8 @@ export default function App() {
         {workspaceView !== 'chat' && error && <div className="error-banner page-banner" role="alert">
           <span>{error}</span>
           <div>
+            {status?.connected && isTenantInactiveError(error, errorCode) && <button onClick={() => void disconnect()}>Disconnect</button>}
+            {status?.connected && isRenewalRequiredError(error, errorCode) && <button onClick={() => void renewBrowser()}>Renew access</button>}
             {isEntitlementErrorCode(errorCode) && <button onClick={() => navigate('settings')}>Open Plan &amp; Credits</button>}
             {!status?.connected && <button onClick={() => void startConnection()}>Connect</button>}
             <button aria-label="Dismiss error" onClick={clearAppError}><X size={15} /></button>
@@ -2932,7 +2946,7 @@ export default function App() {
             </section>)}
 
           {workspaceView === 'settings' && <Suspense fallback={<PanelFallback label="Loading settings…" />}>
-            <SettingsPage connected={!!status?.connected} needsRenewal={needsRenewal} ownerDid={browser.did} delegateDid={browser.delegateDid}
+            <SettingsPage connected={!!status?.connected} needsRenewal={needsRenewal} tenantInactive={tenantInactive} ownerDid={browser.did} delegateDid={browser.delegateDid}
               grantExpiresAt={status?.grantExpiresAt} model={status?.model} models={status?.models} busy={busy}
               profile={userProfile} avatarUrl={profileAvatarUrl} heroUrl={profileHeroUrl}
               ttsReady={status?.ttsReady} ttsVoices={status?.ttsVoices} ttsVoice={activeTtsVoice}
@@ -3024,6 +3038,8 @@ export default function App() {
                         })
                         .catch(err => setAppError(err));
                     }}
+                    onRenewWallet={() => void renewBrowser()}
+                    onDisconnect={() => void disconnect()}
                     onOpenSettings={() => navigate('settings')}
                     onDismissReady={() => {
                       setJustConnected(false);
@@ -3186,6 +3202,8 @@ export default function App() {
               {error && !(failedTurn?.reason === 'failed' && shownMessages.length > 0) && <div className="error-banner" role="alert">
                 <span>{error}</span>
                 <div>
+                  {isTenantInactiveError(error, errorCode) && <button onClick={() => void disconnect()}>Disconnect</button>}
+                  {isRenewalRequiredError(error, errorCode) && <button onClick={() => void renewBrowser()}>Renew access</button>}
                   {isEntitlementErrorCode(errorCode) && <button onClick={() => navigate('settings')}>Open Plan &amp; Credits</button>}
                   {browser.did && <button type="button" onClick={() => setFeedbackModal({
                     rating: 'down',

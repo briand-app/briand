@@ -204,4 +204,65 @@ test('retries transient DID resolution and DWN read errors once-to-twice, but ne
   } finally {
     await revokedVerifier.close();
   }
+
+  // 4. All DWN endpoints confirming inactive or suspended tenant fail immediately with WORKSPACE_TENANT_INACTIVE (no retries).
+  let inactiveCalls = 0;
+  const inactiveVerifier = new WorkspaceManagementVerifier({
+    retryDelaysMs: [10, 20],
+    didResolver: {
+      resolve: async () => ({
+        didDocument: {
+          id: 'did:dht:inactive',
+          service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: ['https://east.dwn.test', 'https://west.dwn.test'] }],
+        },
+      }),
+    } as any,
+    rpc: {
+      sendDwnRequest: async () => {
+        inactiveCalls++;
+        return { status: { code: 401, detail: 'DID did:dht:inactive is not an active tenant.' } };
+      },
+    } as any,
+  });
+  try {
+    await assert.rejects(
+      inactiveVerifier.check('did:dht:inactive', grant),
+      error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_TENANT_INACTIVE',
+    );
+    assert.equal(inactiveCalls, 2, 'Expected a single attempt across both DWN endpoints with zero retries.');
+  } finally {
+    await inactiveVerifier.close();
+  }
+
+  // 5. Partial tenant-inactive + unreachable endpoint stays closed as WORKSPACE_DWN_UNAVAILABLE after retries.
+  let mixedCalls = 0;
+  const mixedVerifier = new WorkspaceManagementVerifier({
+    retryDelaysMs: [10],
+    didResolver: {
+      resolve: async () => ({
+        didDocument: {
+          id: 'did:dht:mixed',
+          service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: ['https://east.dwn.test', 'https://west.dwn.test'] }],
+        },
+      }),
+    } as any,
+    rpc: {
+      sendDwnRequest: async ({ dwnUrl }: { dwnUrl: string }) => {
+        mixedCalls++;
+        if (dwnUrl === 'https://east.dwn.test') {
+          return { status: { code: 401, detail: 'DID did:dht:mixed is not an active tenant.' } };
+        }
+        throw new Error('Transient timeout');
+      },
+    } as any,
+  });
+  try {
+    await assert.rejects(
+      mixedVerifier.check('did:dht:mixed', grant),
+      error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_DWN_UNAVAILABLE',
+    );
+    assert.equal(mixedCalls, 4, 'Expected 2 endpoints x 2 attempts when one endpoint is unreachable.');
+  } finally {
+    await mixedVerifier.close();
+  }
 });

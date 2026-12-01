@@ -301,7 +301,7 @@ code { font-family: var(--mono); font-size: .88em; }
 .notice-banner, .inline-notice { background: var(--accent-softer); border-color: var(--accent-soft); color: var(--accent-ink); }
 .inline-error, .inline-notice { display: block; margin: 12px 0 0; }
 .error-banner > div { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
-.error-banner button, .renewal-banner button { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
+.error-banner button, .error-banner a, .renewal-banner button, .renewal-banner a { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; color: inherit; }
 .error-banner button[aria-label] { text-decoration: none; }
 .page-banner { margin: 16px 24px 0; }
 .app-update-banner {

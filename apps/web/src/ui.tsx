@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import { BriandMark, type BriandMood } from './BriandMark';
-export { errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode } from './error-text';
+export { errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from './error-text';
 
 /** A stable colour (`hue-0`…`hue-7` in styles.css) for a module or app, so it is recognisable across pages. */
 export function hueClass(key: string): string {

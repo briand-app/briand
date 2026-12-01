@@ -17,6 +17,7 @@ import {
   loadPendingRecordWorkflow,
   savePendingRecordWorkflow,
 } from '@briand/web/record-workflow';
+import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/protocol';
 import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { DataProtocol } from '@briand/shared/data-protocol';
@@ -457,6 +458,134 @@ test('list, describe, and appModules discover published modules installed on the
     const choices = await h.service.appModules();
     assert.equal(choices.find(item => item.protocol === placesBundle.definition.module)?.installed, true);
     assert.equal(choices.find(item => item.protocol === bookmarks.protocol)?.installed, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized grants, and definition mismatches accurately, and refreshes expiring core access alongside incremental additions', async () => {
+  const h = await harness();
+  try {
+    const ownerDid = h.api.connectedDid;
+    const delegateDid = ownerDid;
+    const makeClient = (options: {
+      hostedStatus: { code: number; detail?: string; modules?: Array<{ definition: unknown }> };
+      hasBriandGrant: boolean;
+    }) => {
+      const fakeEnbox = {
+        connectedDid: ownerDid,
+        delegateDid,
+        agent: {
+          permissions: {
+            getPermissionForRequest: async () => {
+              if (!options.hasBriandGrant) {
+                const err = new Error('Not found');
+                err.name = 'PermissionGrantNotFoundError';
+                throw err;
+              }
+              return { grant: { id: 'grant-1' } };
+            },
+            isGrantRevoked: async () => false,
+          },
+        },
+        dwn: {
+          modules: {
+            query: async (params: { from?: string }) => {
+              if (params.from) {
+                return {
+                  status: { code: options.hostedStatus.code, detail: options.hostedStatus.detail ?? '' },
+                  modules: options.hostedStatus.modules ?? [],
+                };
+              }
+              return {
+                status: { code: 200, detail: 'OK' },
+                modules: [{ definition: BriandProtocol.definition }],
+              };
+            },
+          },
+        },
+      };
+      const client = new BrowserDataClient();
+      return { client, fakeEnbox };
+    };
+
+    // 1. Hosted DWN returning 401 "not an active tenant" -> 'tenant-inactive' (never 'definition-outdated').
+    {
+      const { client, fakeEnbox } = makeClient({
+        hostedStatus: { code: 401, detail: `DID ${ownerDid} is not an active tenant.` },
+        hasBriandGrant: true,
+      });
+      assert.equal(await (client as any).coreAccessStatus(fakeEnbox, []), 'tenant-inactive');
+    }
+
+    // 2. Hosted DWN returning 401 Unauthorized (non-tenant error) or missing local core grant -> 'expired' (never 'definition-outdated').
+    {
+      const { client, fakeEnbox } = makeClient({
+        hostedStatus: { code: 401, detail: 'Unauthorized' },
+        hasBriandGrant: true,
+      });
+      assert.equal(await (client as any).coreAccessStatus(fakeEnbox, []), 'expired');
+    }
+    {
+      const { client, fakeEnbox } = makeClient({
+        hostedStatus: { code: 200, modules: [{ definition: BriandProtocol.definition }] },
+        hasBriandGrant: false,
+      });
+      assert.equal(await (client as any).coreAccessStatus(fakeEnbox, []), 'expired');
+    }
+
+    // 3. Hosted DWN returning 200 with missing or different authored protocol definition -> 'definition-outdated'.
+    {
+      const { client, fakeEnbox } = makeClient({
+        hostedStatus: { code: 200, modules: [] },
+        hasBriandGrant: true,
+      });
+      assert.equal(await (client as any).coreAccessStatus(fakeEnbox, []), 'definition-outdated');
+    }
+    {
+      const { client, fakeEnbox } = makeClient({
+        hostedStatus: { code: 200, modules: [{ definition: BriandProtocol.definition }] },
+        hasBriandGrant: true,
+      });
+      assert.equal(await (client as any).coreAccessStatus(fakeEnbox, []), 'ok');
+    }
+
+    // 4. Incremental connect(additions) while previous.connection === 'expiring-soon' proactively includes BRIAND_PROTOCOL_URI.
+    const watchlistBundle = await h.service.bundle('https://enbox.id/modules/stock-watchlists/v2');
+    const requestedModules: string[][] = [];
+    const mockSession = {
+      did: ownerDid,
+      delegateDid,
+      agent: h.api.agent,
+      identity: { did: { uri: ownerDid }, name: 'Test' },
+    };
+    const mockAuth = {
+      session: mockSession,
+      agent: h.api.agent,
+      getConnectionStatus: async () => ({ state: 'active' as const }),
+      refresh: async (opts: { modules: Array<{ definition: { module: string }; permissions: ModuleAccess[] }> }) => {
+        requestedModules.push(opts.modules.map(item => item.definition.module));
+        throw new Error('Inspect incremental refresh payload');
+      },
+      connect: async () => mockSession,
+    };
+    const expiringClient = new BrowserDataClient({ createAuth: async () => mockAuth as any });
+    (expiringClient as any).enbox = h.api;
+    (expiringClient as any).snapshot = {
+      phase: 'connected',
+      did: ownerDid,
+      delegateDid,
+      connection: 'expiring-soon',
+    };
+    (expiringClient as any).initialized = Promise.resolve((expiringClient as any).snapshot);
+
+    await assert.rejects(
+      expiringClient.connect([watchlistBundle], false, 'read'),
+      /Inspect incremental refresh payload/,
+    );
+    assert.equal(requestedModules.length, 1);
+    assert.ok(requestedModules[0]!.includes(BRIAND_PROTOCOL_URI), 'Expected expiring core Briand access to be renewed alongside the new collection.');
+    assert.ok(requestedModules[0]!.includes(watchlistBundle.definition.module), 'Expected the newly requested collection to be included.');
   } finally {
     await h.close();
   }

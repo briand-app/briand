@@ -105,7 +105,7 @@ export interface Status {
   userDid?: string;
   delegateDid?: string;
   grantExpiresAt?: string;
-  connection?: 'active' | 'expiring-soon' | 'definition-outdated' | 'expired' | 'revoked';
+  connection?: 'active' | 'expiring-soon' | 'definition-outdated' | 'expired' | 'revoked' | 'tenant-inactive';
 }
 export interface Conversation { id: string; logicalId?:string; title: string; createdAt: string; updatedAt: string }
 export interface Message { id: string; logicalId?:string; conversationId?:string; role: 'user' | 'assistant'; content: string; createdAt: string; reasoning?: string; runId?: string; actions?: ProtocolAction[]; attachments?:AttachmentRef[]; sources?: WebSource[]; savedModules?: string[]; appBuildJobIds?: string[]; appPublishJobIds?: string[]; pendingSync?: boolean; interrupted?: boolean }
