@@ -1,6 +1,5 @@
 {
   "redirectUris": [
-    "https://briand.app/",
-    "https://briand.pages.dev/"
+    "https://briand.app/"
   ]
 }

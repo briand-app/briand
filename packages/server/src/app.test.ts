@@ -147,7 +147,7 @@ test('memory is a fixed inference task, not server storage or an arbitrary syste
  }finally{await h.close();}
 });
 
-test('strict CORS allows configured APP_ORIGIN and *.enbox.pages.dev and *.briand.pages.dev preflight while rejecting unapproved Origins with 403',async()=>{
+test('strict CORS allows configured APP_ORIGIN and *.enbox.pages.dev preflight while rejecting *.briand.pages.dev and unapproved Origins with 403',async()=>{
  const h=await harness({
   origin:'https://briand.app, https://briand.pages.dev, https://enbox.id, https://enbox.pages.dev',
   production:true,
@@ -161,8 +161,8 @@ test('strict CORS allows configured APP_ORIGIN and *.enbox.pages.dev and *.brian
   assert.equal(health.headers.get('access-control-allow-origin'),null);
   assert.equal(health.headers.get('strict-transport-security'),'max-age=31536000; includeSubDomains');
 
-  // Approved APP_ORIGIN and Cloudflare Pages preview origins pass OPTIONS preflight with 204 and /api/auth/challenge.
-  for(const approved of ['https://briand.app','https://briand.pages.dev','https://preview-42.briand.pages.dev','https://enbox.id','https://enbox.pages.dev','https://preview-42.enbox.pages.dev']){
+  // Approved APP_ORIGIN and enbox Pages preview origins pass OPTIONS preflight with 204 and /api/auth/challenge.
+  for(const approved of ['https://briand.app','https://briand.pages.dev','https://enbox.id','https://enbox.pages.dev','https://preview-42.enbox.pages.dev']){
    const preflight=await fetch(h.url+'/api/inference',{
     method:'OPTIONS',
     headers:{
@@ -187,8 +187,8 @@ test('strict CORS allows configured APP_ORIGIN and *.enbox.pages.dev and *.brian
    assert.equal((await chal.json()).audience,approved);
   }
 
-  // Unapproved Origins are rejected with 403 across OPTIONS, GET /api/*, POST /api/*, and /healthz.
-  for(const disallowed of ['https://evil.example','https://evil-enbox.pages.dev','https://evil-briand.pages.dev','http://preview.briand.pages.dev','http://preview.enbox.pages.dev','http://localhost:5173']){
+  // Unapproved Origins (including legacy *.briand.pages.dev immutable deployments) are rejected with 403.
+  for(const disallowed of ['https://preview-42.briand.pages.dev','https://evil.example','https://evil-enbox.pages.dev','https://evil-briand.pages.dev','http://preview.briand.pages.dev','http://preview.enbox.pages.dev','http://localhost:5173']){
    const badPreflight=await fetch(h.url+'/api/inference',{method:'OPTIONS',headers:{origin:disallowed}});
    assert.equal(badPreflight.status,403);
    assert.equal(badPreflight.headers.get('access-control-allow-origin'),null);
