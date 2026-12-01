@@ -431,6 +431,7 @@ export async function startGateway(
     walletConnectUrl: cfg.walletConnectUrl,
     walletOrigins,
     appModelVariants: cfg.appModelVariants,
+    appVisualQaModel: cfg.appVisualQaModel,
   });
 
   const server = await new Promise<Server>((resolveListen, rejectListen) => {

@@ -106,6 +106,7 @@ test('generation and repair instructions expose normal web APIs, leaflet, lucide
   assert.match(APP_REPAIR_INSTRUCTIONS, /basemaps\.cartocdn\.com/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /forStorage=false/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /headless browser runtime verification/i);
+  assert.match(APP_REPAIR_INSTRUCTIONS, /\[VISUAL_CONTRAST\]/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /\bfetch\(\)/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /<script>/);
 
@@ -1138,5 +1139,121 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUC
     assert.equal(buildTrace.codeAttempts[0].buildCheck?.code, 'APP_RUNTIME_INVALID');
     assert.equal(buildTrace.codeAttempts[1].kind, 'source_repair');
     assert.equal(buildTrace.codeAttempts[1].buildCheck?.ok, true);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('MicroAppService runs multimodal visual QA on preview screenshots, self-heals once, caps visual repairs at 1, and records visualQa usage in build trace', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'visual-qa-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'visual-qa-jobs.sqlite'), secret: 'visual-qa-test-secret-minimum-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'visual-qa-lots'), useBwrap: false });
+  const artifacts = new MicroAppArtifactStore({ rootDir: join(f.dir, 'visual-qa-artifacts'), sandbox });
+
+  const samplePreviews = [
+    { id: 'desktop-overview', caption: 'Desktop Overview', mimeType: 'image/jpeg' as const, width: 1280, height: 800, viewport: 'desktop' as const, data: Buffer.from('desktop-shot').toString('base64') },
+    { id: 'desktop-dark', caption: 'Dark Mode', mimeType: 'image/jpeg' as const, width: 1280, height: 800, viewport: 'desktop' as const, data: Buffer.from('dark-shot').toString('base64') },
+  ];
+
+  let codeCalls = 0;
+  let visualQaCalls = 0;
+  let buildCalls = 0;
+  const seenVisualQaModels: string[] = [];
+  const seenVisualQaImageCounts: number[] = [];
+  const seenRepairPrompts: any[] = [];
+  const inference: InferenceProvider = {
+    model: 'test-visual-qa-builder',
+    run: async () => reply(JSON.stringify({
+      name: 'Events Board',
+      description: 'Browse upcoming events.',
+      dataSources: [],
+      workflow: { outcome: 'View upcoming events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+    })),
+    generate: async input => {
+      if (input.purpose === 'app-visual-qa') {
+        visualQaCalls++;
+        seenVisualQaModels.push(input.modelOverride ?? '');
+        seenVisualQaImageCounts.push(input.images?.length ?? 0);
+        return {
+          content: JSON.stringify({
+            pass: false,
+            summary: 'Dark mode buttons have unreadable contrast.',
+            issues: [
+              { severity: 'blocking', screenshotId: 'desktop-dark', category: 'contrast', message: 'Primary button text is dark charcoal on a dark navy surface in dark mode.' },
+            ],
+          }),
+          model: input.modelOverride || 'google/gemini-3.1-flash-lite',
+          reasoningDetails: [],
+          toolCalls: [],
+          usage: { promptTokens: 100, completionTokens: 30, totalTokens: 130, cost: 0.002 },
+          finishReason: 'stop',
+        };
+      }
+      codeCalls++;
+      const payload = JSON.parse(input.prompt);
+      if (payload.repairSource) {
+        assert.equal(input.system, APP_REPAIR_INSTRUCTIONS);
+        seenRepairPrompts.push(payload);
+      }
+      return reply(JSON.stringify({
+        tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main><h1>${codeCalls === 1 ? 'Low Contrast' : 'High Contrast'}</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+        css: codeCalls === 1 ? 'main{color:#111;background:#121}' : 'main{color:#f5f5f5;background:#121}',
+      }));
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        buildCalls++;
+        const built = await artifacts.build(req.package);
+        return { ...built, previews: samplePreviews };
+      }
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference, appVisualQaModel: 'google/gemini-3.1-flash-lite' });
+  try {
+    workspace.start();
+    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'visual-qa-build-1');
+    await until(ledger, owner, job.id, 'succeeded');
+
+    assert.equal(buildCalls, 2, 'Visual QA blocking defect triggers one rebuild');
+    assert.equal(codeCalls, 2, 'Generator ran initial pass + one visual repair pass');
+    assert.equal(visualQaCalls, 1, 'MAX_VISUAL_REPAIRS caps visual QA retries at 1');
+    assert.deepEqual(seenVisualQaModels, ['google/gemini-3.1-flash-lite']);
+    assert.deepEqual(seenVisualQaImageCounts, [2]);
+    assert.equal(seenRepairPrompts.length, 1);
+    assert.match(seenRepairPrompts[0].repairDiagnostics, /\[VISUAL_CONTRAST\] \(desktop-dark\)/);
+
+    const traces = await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'trace');
+    const buildTrace = traces.find(row => row.data.traceId === job.id)?.data as any;
+    assert.equal(buildTrace.codeAttempts?.length, 2);
+    assert.equal(buildTrace.codeAttempts[0].buildCheck?.code, 'APP_VISUAL_QA_FAILED');
+    assert.equal(buildTrace.codeAttempts[0].visualQa?.pass, false);
+    assert.equal(buildTrace.codeAttempts[0].visualQa?.issues?.[0]?.category, 'contrast');
+    assert.equal(buildTrace.codeAttempts[1].kind, 'source_repair');
+    assert.equal(buildTrace.codeAttempts[1].buildCheck?.ok, true);
+    // 10 (plan) + 10 (code 1) + 130 (visual QA) + 10 (code 2) = 160 total tokens
+    assert.equal(buildTrace.usage?.totalTokens, 160);
+    assert.equal(buildTrace.usage?.cost, 0.002);
+
+    // Explicitly disabling visual QA (appVisualQaModel: '') skips screenshot critique completely.
+    visualQaCalls = 0;
+    const workspaceDisabled = new BackgroundWorkspace(coordinator, { inference, appVisualQaModel: '' });
+    workspaceDisabled.start();
+    const jobDisabled = workspaceDisabled.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'visual-qa-disabled-1');
+    await until(ledger, owner, jobDisabled.id, 'succeeded');
+    assert.equal(visualQaCalls, 0, 'Disabled appVisualQaModel skips visual QA even when previews exist');
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });

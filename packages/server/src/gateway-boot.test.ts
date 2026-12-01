@@ -372,5 +372,9 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'qwen4,inkling-small,bogus' }).appModelVariants.map(v => v.id),
       ['qwen4', 'inkling-small'],
     );
+    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model' }).appVisualQaModel, 'google/gemini-3.1-flash-lite');
+    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_ATTACHMENT_MODEL: 'vision-fallback' }).appVisualQaModel, 'vision-fallback');
+    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_ATTACHMENT_MODEL: 'vision-fallback', OPENROUTER_APP_VISUAL_QA_MODEL: 'custom-vqa' }).appVisualQaModel, 'custom-vqa');
+    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_VISUAL_QA: 'off' }).appVisualQaModel, '');
   });
 });
