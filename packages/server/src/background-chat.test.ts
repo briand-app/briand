@@ -1111,3 +1111,97 @@ test('simple general turns skip memory/message scans on new chats, pass disableR
     assert.equal(queriedPathsBeforeInference.some(p => p.includes(':message:')), false, 'new conversation should skip message scan');
   } finally { releaseAssistantWrite(); await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });
+
+test('background chat exposes geocode_places tool and resolves public venues into places/v1 coordinates and addresses', async () => {
+  const f = await createBackgroundDwnHarness();
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'geocode-chat-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'geocode-chat-jobs.sqlite'), secret: 'geocode-chat-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const fetchCalls: string[] = [];
+  const geocodeFetch: typeof fetch = async input => {
+    const url = new URL(String(input));
+    fetchCalls.push(url.searchParams.get('q') ?? '');
+    return Response.json({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [-80.1361, 25.7949] },
+          properties: {
+            name: 'Miami Beach Convention Center',
+            housenumber: '1901',
+            street: 'Convention Center Drive',
+            city: 'Miami Beach',
+            state: 'Florida',
+            postcode: '33139',
+            country: 'United States',
+            countrycode: 'US',
+          },
+        },
+      ],
+    });
+  };
+  let toolOutput: Record<string, unknown> | undefined;
+  const inference: InferenceProvider = {
+    model: 'geocode-tool-test',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
+    run: async input => {
+      const geocodeTool = input.tools?.find(item => item.definition.function.name === 'geocode_places');
+      assert.ok(geocodeTool, 'geocode_places tool should be registered on background turns');
+      input.onEvent?.({ type: 'tool', tool: { id: 'geo-1', name: 'geocode_places', status: 'running', arguments: { queries: ['Miami Beach Convention Center, Miami Beach, FL'] } } });
+      const { result } = await geocodeTool.execute(
+        { queries: ['Miami Beach Convention Center, Miami Beach, FL'] },
+        { signal: input.signal ?? new AbortController().signal, callId: 'geo-1' },
+      );
+      input.onEvent?.({ type: 'tool', tool: { id: 'geo-1', name: 'geocode_places', status: 'completed', arguments: {} } });
+      toolOutput = result as Record<string, unknown>;
+      return {
+        content: 'Located Miami Beach Convention Center.',
+        model: 'geocode-tool-test',
+        reasoningDetails: [],
+        usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+        subagents: [],
+        durationMs: 5,
+        generationIds: ['gen-geo-1'],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+      };
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
+      dwn.execute(op, options?.assertActive),
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference, geocodeFetch });
+  try {
+    workspace.start();
+    const job = workspace.submit(
+      f.owner.did.uri,
+      'assistant.turn',
+      { text: 'Save Miami Beach Convention Center to my places.', conversationKey: 'geocode-chat-conv-1' },
+      'geocode-turn-1',
+    );
+    const deadline = Date.now() + 15_000;
+    while (ledger.get(f.owner.did.uri, job.id).status !== 'succeeded') {
+      const snap = ledger.get(f.owner.did.uri, job.id);
+      if (snap.status === 'failed' || Date.now() > deadline) assert.fail(`Unexpected status ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.equal(toolOutput?.status, 'ok');
+    assert.equal(toolOutput?.matchedCount, 1);
+    const items = toolOutput?.results as Array<{ matched: boolean; coordinates?: { latitude: number; longitude: number }; address?: { countryCode?: string } }>;
+    assert.deepEqual(items[0]?.coordinates, { latitude: 25.7949, longitude: -80.1361 });
+    assert.equal(items[0]?.address?.countryCode, 'US');
+    assert.equal(fetchCalls.length, 1);
+    const steps = (ledger.get(f.owner.did.uri, job.id).progress?.steps ?? []) as Array<{ label: string }>;
+    assert.ok(steps.some(step => step.label === 'Locating venues'), `Expected Locating venues step in ${JSON.stringify(steps)}`);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});

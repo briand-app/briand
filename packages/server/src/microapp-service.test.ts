@@ -94,23 +94,32 @@ test('generation and repair instructions expose normal web APIs, leaflet, lucide
   assert.match(APP_GENERATION_INSTRUCTIONS, /server\.arcgisonline\.com/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /tile\.openstreetmap\.fr\/hot/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /NEVER use CARTO/i);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /geocode\.arcgis\.com/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /forStorage=false/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /attemptedRef/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /https:\/\/enbox\.id\/modules\/places\/v1/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /photon\.komoot\.io/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /api\.open-meteo\.com/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /\bdangerouslySetInnerHTML\b/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /<script>/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /\bleaflet\b/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /basemaps\.cartocdn\.com/);
+  assert.match(APP_REPAIR_INSTRUCTIONS, /forStorage=false/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /\bfetch\(\)/);
   assert.match(APP_REPAIR_INSTRUCTIONS, /<script>/);
 
   const mapServices = PUBLIC_KEYLESS_SERVICES.filter(entry => entry.category === 'maps');
   assert.ok(mapServices.some(entry => entry.id === 'esri-topo-tiles' && entry.url.includes('{z}/{y}/{x}')));
   assert.ok(mapServices.some(entry => entry.id === 'osm-hot-tiles' && entry.url.includes('tile.openstreetmap.fr/hot')));
+  const geocodeServices = PUBLIC_KEYLESS_SERVICES.filter(entry => entry.category === 'geocoding');
+  assert.ok(geocodeServices.some(entry => entry.id === 'arcgis-geocode' && entry.url.includes('forStorage=false')));
+  assert.ok(geocodeServices.some(entry => entry.id === 'photon-geocode'));
   assert.ok(!PUBLIC_KEYLESS_SERVICES.some(entry => entry.url.includes('basemaps.cartocdn.com')));
   assert.ok(!PUBLIC_KEYLESS_SERVICES.some(entry => entry.url.includes('tile.openstreetmap.org')));
   assert.match(describeServicePurpose('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'), /basemap tiles/i);
   assert.match(describeServicePurpose('https://a.tile.openstreetmap.fr/hot/10/280/425.png'), /basemap tiles/i);
   assert.match(describeServicePurpose('https://tile.openstreetmap.org/10/280/425.png'), /basemap tiles/i);
+  assert.match(describeServicePurpose('https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami&f=json&forStorage=false'), /map coordinates/i);
 });
 
 test('a module selection is sufficient to build an app and a blank revision preserves its purpose', () => {

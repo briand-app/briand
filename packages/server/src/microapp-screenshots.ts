@@ -231,6 +231,23 @@ async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> 
   }
 
   const host = parsed.hostname.toLowerCase();
+  if (host === 'geocode.arcgis.com') {
+    const pts = pickDemoGeoPoints(parsed.searchParams.get('SingleLine') ?? parsed.searchParams.get('singleLine') ?? '');
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: cors,
+      body: JSON.stringify({
+        spatialReference: { wkid: 4326, latestWkid: 4326 },
+        candidates: pts.map(p => ({
+          address: `${p.name}, ${p.city}, ${p.state}`,
+          location: { x: p.lon, y: p.lat },
+          score: 100,
+        })),
+      }),
+    });
+    return;
+  }
   if (host === 'photon.komoot.io') {
     const pts = pickDemoGeoPoints(parsed.searchParams.get('q') ?? '');
     await route.fulfill({

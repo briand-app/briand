@@ -377,14 +377,14 @@ test('build.mjs rejects API-key-required or blocked map tile hosts and swapped E
       },
     });
 
-    // Keyless Esri {z}/{y}/{x}, OSM HOT {z}/{x}/{y}, and normal Google Maps external deep links build cleanly.
+    // Keyless Esri {z}/{y}/{x}, OSM HOT {z}/{x}/{y}, ArcGIS forStorage=false geocoder, and normal Google Maps external deep links build cleanly.
     await store.build(withTile(
       `'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'`,
-      `<a href="https://www.google.com/maps/search/?api=1&query=Miami">Open in Maps</a>`,
+      `<a href="https://www.google.com/maps/search/?api=1&query=Miami" data-geo="https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami&f=json&maxLocations=1&forStorage=false">Open in Maps</a>`,
     ));
     await store.build(withTile(`'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png'`));
 
-    // Rejects CARTO (both string and template literal), Stadia, Mapbox, MapTiler, Thunderforest, Google tile/API hosts, Wikimedia, and swapped Esri {z}/{x}/{y}.
+    // Rejects CARTO (both string and template literal), Stadia, Mapbox, MapTiler, Thunderforest, Google tile/API hosts, Wikimedia, swapped Esri {z}/{x}/{y}, and ArcGIS forStorage=true.
     const rejectedCases: Array<[string, RegExp]> = [
       [`'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png'`, /CARTO basemap tiles.*require an API key/],
       ['`https://{s}.basemaps.cartocdn.com/${"dark_all"}/{z}/{x}/{y}{r}.png`', /CARTO basemap tiles.*require an API key/],
@@ -396,6 +396,7 @@ test('build.mjs rejects API-key-required or blocked map tile hosts and swapped E
       [`'https://maps.googleapis.com/maps/api/staticmap?center=Miami'`, /Google Maps API\/tile endpoints/],
       [`'https://maps.wikimedia.org/osm-intl/{z}/{x}/{y}.png'`, /Wikimedia map tiles/],
       [`'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{x}/{y}'`, /\{z\}\/\{y\}\/\{x\}/],
+      [`'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami&f=json&forStorage=true'`, /forStorage=false/],
     ];
     for (const [expr, expected] of rejectedCases) {
       await assert.rejects(store.build(withTile(expr)), expected, `Expected ${expr} to be rejected`);
