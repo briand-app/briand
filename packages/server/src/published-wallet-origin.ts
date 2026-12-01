@@ -9,7 +9,7 @@ import { JobExecutionError } from './background-job-runner.js';
 
 export const walletReferrerPolicy = 'strict-origin';
 export const hostedAppFiles = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css'] as const;
-export const pwaAppFiles = ['manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'] as const;
+export const brandingAppFiles = ['icon.svg', 'icon-192.png'] as const;
 const securityError = () => new JobExecutionError('UNRECOGNIZED_HOSTED_ARTIFACT', 'The public files do not reproduce the recorded release artifact.', false);
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -40,7 +40,7 @@ export function releaseDigest(files: PublicReleaseFile[]): string {
 }
 
 export const hasBrowserWorker = (index: Buffer): boolean => index.toString('utf8').includes('<html lang="en" data-enbox-runtime="sw-v1">');
-export const hasPwaAssets = (index: Buffer): boolean => index.toString('utf8').includes('href="./manifest.webmanifest"');
+export const hasBrandingAssets = (index: Buffer): boolean => index.toString('utf8').includes('href="./icon.svg"');
 
 /** Rebuild only the maintained shell. User code, validators, styles, and
  * schemas stay byte-identical. No owner delegate or source archive is needed. */
@@ -61,14 +61,14 @@ export async function upgradeHostedShell(files: PublicReleaseFile[]): Promise<Pu
     const { buildHostShell } = await import(new URL('build-host.mjs', root).href);
     await buildHostShell({ directory, templateRoot: fileURLToPath(root) });
     const upgraded = [];
-    for (const name of [...hostedAppFiles, ...pwaAppFiles, 'sw.js', '_headers']) {
+    for (const name of [...hostedAppFiles, ...brandingAppFiles, 'sw.js', '_headers']) {
       upgraded.push(userAssets.includes(name) ? byName.get(name)! : releaseFile(name, await readFile(join(directory, name))));
     }
     return upgraded;
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-export async function fetchReleaseFile(client: typeof fetch, origin: string, path: typeof hostedAppFiles[number] | typeof pwaAppFiles[number] | 'sw.js', signal?: AbortSignal) {
+export async function fetchReleaseFile(client: typeof fetch, origin: string, path: typeof hostedAppFiles[number] | typeof brandingAppFiles[number] | 'sw.js', signal?: AbortSignal) {
   const url = new URL(path === 'index.html' ? '/' : '/' + path, origin);
   const response = await client(url, { redirect:'error', credentials:'omit', cache:'no-store',
     signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000) });
@@ -104,8 +104,8 @@ export async function verifiedPublicRelease(client: typeof fetch, origin: string
     total += fetched.file.size;
     if (total > 20 * 1024 * 1024) throw securityError();
   }
-  if (hasPwaAssets(files[0].data)) {
-    for (const path of pwaAppFiles) {
+  if (hasBrandingAssets(files[0].data)) {
+    for (const path of brandingAppFiles) {
       const fetched = await fetchReleaseFile(client, origin, path, signal);
       files.push(fetched.file);
       total += fetched.file.size;

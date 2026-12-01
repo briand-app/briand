@@ -17,13 +17,13 @@ import { captureAppPreviewsWithReport, formatRuntimeIssuesForRepair, sanitizePre
 export class MicroAppBuildError extends Error {
   constructor(message: string, readonly code: string, readonly status = 422) { super(message); }
 }
-const publicAssets = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
+const publicAssets = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'icon.svg', 'icon-192.png'];
 const distFiles = [...publicAssets, 'sw.js', '_headers'];
 const legacyAppDistFiles = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'sw.js', '_headers'];
 const legacySwPublicAssets = ['index.html', 'host.js', 'frame.js', 'worker.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css'];
 const legacySwDistFiles = [...legacySwPublicAssets, 'sw.js', '_headers'];
 const legacyDistFiles = [...legacySwPublicAssets, '_headers'];
-const templateFiles = ['build.mjs', 'build-host.mjs', 'pwa-assets.mjs', 'serve.mjs', 'src/assets.d.ts', 'src/bridge.ts', 'src/app-entry.tsx', 'src/host.ts', 'src/preview-records.ts', 'src/record-normalize.ts', 'src/bootstrap.ts', 'src/sw.ts', 'src/validator.ts'];
+const templateFiles = ['build.mjs', 'build-host.mjs', 'app-branding.mjs', 'serve.mjs', 'src/assets.d.ts', 'src/bridge.ts', 'src/app-entry.tsx', 'src/host.ts', 'src/preview-records.ts', 'src/record-normalize.ts', 'src/bootstrap.ts', 'src/sw.ts', 'src/validator.ts'];
 const sha = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const identifier = (value: string) => /^[a-z0-9][a-z0-9-]{8,79}$/.test(value);
 export const appVersionId = (input: AppBuildPackage, runtimeFingerprint: string, fixtureDigest: string) => `v-${sha(canonicalJson({ input, runtimeFingerprint, fixtureDigest })).slice(0, 40)}`;
@@ -408,9 +408,9 @@ export class MicroAppArtifactStore {
     let artifact: AppArtifact;
     try { artifact = JSON.parse(await readFile(join(this.options.rootDir, appId, versionId, 'artifact.json'), 'utf8')); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new MicroAppBuildError('App artifact not found.', 'APP_ARTIFACT_NOT_FOUND', 404); throw error; }
-    // Older signed receipts predate PWA assets or used frame.js + worker.js (with or without sw.js).
+    // Older signed receipts predate generated app icons or used frame.js + worker.js (with or without sw.js).
     const storedPaths = new Set(artifact.files.map(file => file.path));
-    const expectedFiles = storedPaths.has('manifest.webmanifest')
+    const expectedFiles = storedPaths.has('icon.svg')
       ? distFiles
       : storedPaths.has('app.js')
         ? legacyAppDistFiles

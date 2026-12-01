@@ -145,7 +145,7 @@ export function extractAppPalette(cssText, seed) {
   const hash = createHash('sha256').update(String(seed || 'personal-app')).digest();
   const fallbackAccent = FALLBACK_ACCENTS[hash[0] % FALLBACK_ACCENTS.length];
   let accent = extractCssVar(lightCss, ['accent', 'primary', 'brand', 'accent-primary']) ?? fallbackAccent;
-  // Avoid near-white or near-black accents as home-screen icon backgrounds.
+  // Avoid near-white or near-black accents as icon backgrounds.
   const accentLum = relativeLuminance(accent);
   if (accentLum > 0.85 || accentLum < 0.015) accent = fallbackAccent;
 
@@ -159,19 +159,6 @@ export function extractAppPalette(cssText, seed) {
     lightBg,
     darkBg,
   };
-}
-
-export function appShortName(name) {
-  const clean = String(name || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return 'Personal app';
-  if (clean.length <= 12) return clean;
-  const words = clean.split(' ');
-  let out = words[0];
-  for (let i = 1; i < words.length; i++) {
-    if ((out + ' ' + words[i]).length <= 12) out += ' ' + words[i];
-    else break;
-  }
-  return out.length <= 12 ? out : out.slice(0, 12).trim();
 }
 
 export function appInitials(name) {
@@ -210,7 +197,6 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
   const rows = 7;
   const gapCols = 1;
   const totalCols = glyphs.length * colsPerGlyph + (glyphs.length - 1) * gapCols;
-  // Keep monogram comfortably within the maskable safe circle (inner ~56% width/height).
   const cell = Math.max(4, Math.floor((size * 0.5) / Math.max(totalCols, rows)));
   const gridW = totalCols * cell;
   const gridH = rows * cell;
@@ -218,7 +204,6 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
   const oy = Math.floor((size - gridH) / 2);
   const corner = Math.max(1, Math.floor(cell * 0.22));
 
-  // Build RGBA scanlines with filter byte 0 per row.
   const stride = 1 + size * 4;
   const raw = Buffer.alloc(stride * size);
   const denom = Math.max(1, (size - 1) * 2);
@@ -227,7 +212,7 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
     const rowOffset = y * stride;
     raw[rowOffset] = 0;
     for (let x = 0; x < size; x++) {
-      // Smooth diagonal gradient + soft top-left sheen (full-bleed for iOS & Android maskable icons).
+      // Smooth full-bleed diagonal gradient + soft sheen (iOS masks apple-touch-icon automatically).
       const t = (x + y) / denom;
       const dx = (x - size * 0.28) / size;
       const dy = (y - size * 0.22) / size;
@@ -236,7 +221,6 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
       let g = g1 + (g2 - g1) * t + sheen;
       let b = b1 + (b2 - b1) * t + sheen;
 
-      // Subtle inner frame highlight.
       const inset = Math.round(size * 0.055);
       const border = Math.max(1, Math.round(size * 0.01));
       if (
@@ -248,7 +232,6 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
         b += (255 - b) * 0.14;
       }
 
-      // Crisp centered geometric bitmap monogram.
       const gx = x - ox;
       const gy = y - oy;
       if (gx >= 0 && gx < gridW && gy >= 0 && gy < gridH) {
@@ -260,7 +243,6 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
         const glyphIdx = Math.floor(col / unit);
         const glyphCol = col % unit;
         if (glyphCol < colsPerGlyph && glyphs[glyphIdx]?.[row]?.[glyphCol] === '1') {
-          // Softly round exposed outer pixel corners so glyphs look modern instead of jagged.
           const filled = (dr, dc) => {
             const nr = row + dr;
             const nc = glyphCol + dc;
@@ -304,43 +286,15 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
   ]);
 }
 
-export function generatePwaAssets({ manifest, css }) {
+export function generateAppBranding({ manifest, css }) {
   const name = typeof manifest?.name === 'string' && manifest.name.trim() ? manifest.name.trim().slice(0, 80) : 'Personal app';
-  const description = typeof manifest?.description === 'string' && manifest.description.trim()
-    ? manifest.description.trim().slice(0, 300)
-    : 'A personal Enbox app built with Briand.';
-  const shortName = appShortName(name);
   const initials = appInitials(name);
   const palette = extractAppPalette(css, manifest?.appId || name);
 
-  const webManifest = JSON.stringify(
-    {
-      name,
-      short_name: shortName,
-      description,
-      start_url: './',
-      scope: './',
-      display: 'standalone',
-      background_color: palette.lightBg,
-      theme_color: palette.accent,
-      icons: [
-        { src: './icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
-        { src: './icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
-        { src: './icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
-      ],
-    },
-    null,
-    2,
-  );
-
   return {
     name,
-    shortName,
-    description,
     palette,
-    webManifest,
     iconSvg: buildSvgIcon({ initials, accent: palette.accent, accentDark: palette.accentDark, ink: palette.ink }),
     icon192Png: buildPngIcon({ size: 192, initials, accent: palette.accent, accentDark: palette.accentDark, ink: palette.ink }),
-    icon512Png: buildPngIcon({ size: 512, initials, accent: palette.accent, accentDark: palette.accentDark, ink: palette.ink }),
   };
 }
