@@ -26,6 +26,30 @@ export function isEntitlementErrorCode(code?: string): boolean {
   return code === 'LLM_CREDITS_REQUIRED' || code === 'VM_SEAT_REQUIRED';
 }
 
+const TENANT_INACTIVE_PATTERN =
+  /\b(?:not an active tenant|tenant\b[^.\n]*\bsuspended|enbox node for this identity is not active|enbox node isn['’]t active)\b/i;
+
+const RENEWAL_REQUIRED_PATTERN =
+  /\b(?:renew your wallet access|renew this browser|renew the browser wallet|wallet authorization needs renewing|wallet access was revoked|workspace permission (?:was revoked|expired)|reconnect your enbox wallet|browser session expired|wallet access isn['’]t active)\b/i;
+
+function errorMessageOf(errorOrMessage: unknown): string {
+  if (typeof errorOrMessage === 'string') return errorOrMessage;
+  return errorOrMessage instanceof Error ? errorOrMessage.message : '';
+}
+
+export function isTenantInactiveError(errorOrMessage: unknown, code?: string): boolean {
+  const resolvedCode = code ?? errorCodeOf(errorOrMessage);
+  if (resolvedCode === 'WORKSPACE_TENANT_INACTIVE') return true;
+  return TENANT_INACTIVE_PATTERN.test(errorMessageOf(errorOrMessage));
+}
+
+export function isRenewalRequiredError(errorOrMessage: unknown, code?: string): boolean {
+  if (isTenantInactiveError(errorOrMessage, code)) return false;
+  const resolvedCode = code ?? errorCodeOf(errorOrMessage);
+  if (resolvedCode === 'WORKSPACE_MANAGEMENT_REVOKED' || resolvedCode === 'BACKGROUND_PERMISSION_REQUIRED') return true;
+  return RENEWAL_REQUIRED_PATTERN.test(errorMessageOf(errorOrMessage));
+}
+
 const TRANSIENT_WORKSPACE_ERROR_CODES = new Set([
   'SERVICE_WAKING',
   'WORKSPACE_IDENTITY_UNAVAILABLE',
@@ -37,7 +61,14 @@ const TRANSIENT_WORKSPACE_ERROR_CODES = new Set([
 export function isTransientWorkspaceConnectError(error: unknown): boolean {
   if (isConnectCancelledError(error)) return false;
   const code = errorCodeOf(error);
-  if (isEntitlementErrorCode(code) || code === 'ACCOUNT_SUSPENDED') return false;
+  if (
+    isEntitlementErrorCode(code) ||
+    code === 'ACCOUNT_SUSPENDED' ||
+    isTenantInactiveError(error, code) ||
+    code === 'WORKSPACE_MANAGEMENT_REVOKED'
+  ) {
+    return false;
+  }
   if (error instanceof ApiError) {
     if ([400, 401, 402, 403, 404, 409, 422].includes(error.status)) return false;
     return [502, 503, 504].includes(error.status) || TRANSIENT_WORKSPACE_ERROR_CODES.has(error.code ?? '');
@@ -67,6 +98,12 @@ export function errorText(error: unknown): string {
   }
   if (code === 'ACCOUNT_SUSPENDED') {
     return 'This account is currently paused. Contact support if you think this is a mistake.';
+  }
+  if (isTenantInactiveError(error, code)) {
+    return 'This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet (Credits & Storage) or disconnect and sign in with an active identity.';
+  }
+  if (code === 'WORKSPACE_MANAGEMENT_REVOKED') {
+    return 'Your wallet access was revoked or expired. Renew wallet access to continue.';
   }
   if (code === 'DWN_STORAGE_FULL' || status === 507 || status === 402) {
     return 'Your Enbox Node storage is full. Add more storage in Enbox Wallet and try again.';

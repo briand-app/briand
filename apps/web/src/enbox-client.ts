@@ -34,8 +34,14 @@ import { BROWSER_DWN_PACE, mapWithConcurrency, paceBrowserRpcClient } from './dw
 
 export interface BrowserSnapshot {
   phase: 'initializing' | 'disconnected' | 'connecting' | 'connected' | 'error';
-  did?: string; delegateDid?: string; connection?: 'active' | 'expiring-soon' | 'definition-outdated' | 'expired' | 'revoked' | 'none';
+  did?: string; delegateDid?: string; connection?: 'active' | 'expiring-soon' | 'definition-outdated' | 'expired' | 'revoked' | 'tenant-inactive' | 'none';
   expiresAt?: string; error?: string; pendingSync?: number;
+}
+export type CoreDefinitionStatus = 'match' | 'outdated' | 'tenant-inactive' | 'unauthorized';
+export type CoreAccessStatus = 'ok' | 'expired' | 'definition-outdated' | 'tenant-inactive';
+
+export function isTenantInactiveStatusDetail(detail: unknown): boolean {
+  return typeof detail === 'string' && /\b(?:not an active tenant|tenant\b[^.\n]*\bsuspended)\b/i.test(detail);
 }
 export { DEFAULT_WALLET_URL };
 
@@ -236,44 +242,55 @@ export class BrowserDataClient {
       return false;
     }
   }
-  private async definitionMatches(api: Enbox, expectedDefinition: Record<string, unknown>, checkHosted = false): Promise<boolean> {
+  private async inspectDefinition(api: Enbox, expectedDefinition: Record<string, unknown>, checkHosted = false): Promise<CoreDefinitionStatus> {
     const uri = String(expectedDefinition.module || '');
-    let localMatched = false;
+    let localStatus: 'match' | 'outdated' | 'missing' = 'missing';
     try {
       const localFound = await api.dwn.modules.query({ filter: { module: uri } });
       if (localFound.status.code === 200 && localFound.modules?.length) {
-        if (!authoredModuleDefinitionsEqual(expectedDefinition as any, localFound.modules[0].definition as any)) return false;
-        localMatched = true;
+        localStatus = authoredModuleDefinitionsEqual(expectedDefinition as any, localFound.modules[0].definition as any)
+          ? 'match'
+          : 'outdated';
       }
     } catch {
       // Fall through to hosted DWN inspection.
     }
     try {
       const hostedFound = await api.dwn.modules.query({ from: api.connectedDid, filter: { module: uri } });
-      if (hostedFound.status.code === 401 || hostedFound.status.code === 403) return false;
+      if (hostedFound.status.code === 401 || hostedFound.status.code === 403) {
+        return isTenantInactiveStatusDetail(hostedFound.status.detail) ? 'tenant-inactive' : 'unauthorized';
+      }
       if (hostedFound.status.code === 200) {
-        if (!hostedFound.modules?.length) return false;
-        return authoredModuleDefinitionsEqual(expectedDefinition as any, hostedFound.modules[0].definition as any);
+        if (localStatus === 'outdated' || !hostedFound.modules?.length) return 'outdated';
+        return authoredModuleDefinitionsEqual(expectedDefinition as any, hostedFound.modules[0].definition as any)
+          ? 'match'
+          : 'outdated';
       }
     } catch {
       if (checkHosted) throw new BrowserDataError('Couldn’t reach your Enbox Node right now. Please retry.', 503);
-      return localMatched;
+      return localStatus === 'match' ? 'match' : 'outdated';
     }
     if (checkHosted) throw new BrowserDataError('Couldn’t reach your Enbox Node right now. Please retry.', 503);
-    return localMatched;
+    return localStatus === 'match' ? 'match' : 'outdated';
   }
-  private async definitionsUpToDate(api: Enbox, bundles: ApprovedBundle[]): Promise<boolean> {
+  private async coreAccessStatus(api: Enbox, bundles: ApprovedBundle[]): Promise<CoreAccessStatus> {
     // An optional module can expire independently. A missing optional grant
     // should surface when that module is used, without blocking ordinary chat.
     const application = this.manifest(bundles);
     const required = new Set([BRIAND_PROTOCOL_URI]);
     const checks = await Promise.all(application.modules.filter(entry => required.has(entry.module.definition.module)).map(async entry => {
+      const defStatus = await this.inspectDefinition(api, entry.module.definition);
+      if (defStatus === 'tenant-inactive') return 'tenant-inactive' as const;
       for (const permission of entry.permissions) {
-        if (!await this.hasPermission(api, entry.module.definition.module, permission, false)) return false;
+        if (!await this.hasPermission(api, entry.module.definition.module, permission, false)) return 'expired' as const;
       }
-      return this.definitionMatches(api, entry.module.definition);
+      if (defStatus === 'unauthorized') return 'expired' as const;
+      return defStatus === 'match' ? 'ok' as const : 'definition-outdated' as const;
     }));
-    return checks.every(Boolean);
+    if (checks.includes('tenant-inactive')) return 'tenant-inactive';
+    if (checks.includes('expired')) return 'expired';
+    if (checks.includes('definition-outdated')) return 'definition-outdated';
+    return 'ok';
   }
   private approvalKeys=new Map<string,Promise<string>>();
   private approvalKey(did:string):Promise<string> {
@@ -340,7 +357,12 @@ export class BrowserDataClient {
         if (['active', 'expiring-soon'].includes(status.state)) {
           await this.syncRemoteGrants({ api: this.enbox, force: true }).catch(() => {});
           const bundles = await this.approvedBundles();
-          if (!(await this.definitionsUpToDate(this.enbox, bundles))) {
+          const coreStatus = await this.coreAccessStatus(this.enbox, bundles);
+          if (coreStatus === 'tenant-inactive') {
+            connection = 'tenant-inactive';
+          } else if (coreStatus === 'expired') {
+            connection = 'expired';
+          } else if (coreStatus === 'definition-outdated') {
             connection = 'definition-outdated';
           }
         }
@@ -396,17 +418,30 @@ export class BrowserDataClient {
           && ['active','expiring-soon','definition-outdated'].includes(previous.connection||'')
         );
         if(canIncrementalRefresh&&this.enbox&&auth.session){
+          const includeCore = !additions.length || previous.connection === 'expiring-soon' || previous.connection === 'definition-outdated';
           const candidateEntries = additions.length
-            ? fullApplication.modules.filter(entry => requestedUris.has(entry.module.definition.module))
+            ? fullApplication.modules.filter(entry =>
+                requestedUris.has(entry.module.definition.module) ||
+                (includeCore && entry.module.definition.module === BRIAND_PROTOCOL_URI),
+              )
             : fullApplication.modules.filter(entry => entry.module.definition.module === BRIAND_PROTOCOL_URI);
           const api = this.enbox;
           const missingEntries = (await Promise.all(candidateEntries.map(async entry => {
-            const permissions = requestedUris.has(entry.module.definition.module) ? accessPermissions[requestedAccess(access, entry.module.definition.module)] : entry.permissions;
+            const moduleUri = entry.module.definition.module;
+            const permissions = requestedUris.has(moduleUri) ? accessPermissions[requestedAccess(access, moduleUri)] : entry.permissions;
+            // Proactively refresh core Briand permissions alongside a newly requested collection when expiring soon.
+            if (moduleUri === BRIAND_PROTOCOL_URI && previous.connection === 'expiring-soon') {
+              return { module: entry.module, permissions };
+            }
             const missing = (await Promise.all(permissions.map(async permission =>
-              await this.hasPermission(api, entry.module.definition.module, permission, true) ? undefined : permission
+              await this.hasPermission(api, moduleUri, permission, true) ? undefined : permission
             ))).filter((value): value is ModuleAccess => value !== undefined);
             if (missing.length) return { module: entry.module, permissions: missing };
-            if (!await this.definitionMatches(api, entry.module.definition, true)) return { module: entry.module, permissions };
+            const defStatus = await this.inspectDefinition(api, entry.module.definition, true);
+            if (defStatus === 'tenant-inactive') {
+              throw new BrowserDataError('Your Enbox Node for this identity is not active. Activate storage in Enbox Wallet or sign in with an active identity.', 403);
+            }
+            if (defStatus !== 'match') return { module: entry.module, permissions };
             return undefined;
           }))).filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
           if(missingEntries.length===0){
@@ -427,7 +462,7 @@ export class BrowserDataClient {
           // Tell Briand's approval dialog what is new, and whether this renews access too.
           const asked=new Set(targetApplication.modules.map(entry=>entry.module.definition.module));
           describeNextApproval({
-            renewing:!canIncrementalRefresh||!additions.length,
+            renewing:!canIncrementalRefresh||!additions.length||asked.has(BRIAND_PROTOCOL_URI),
             added:[...requestedUris].filter(uri=>asked.has(uri)&&(canIncrementalRefresh||!approvedBefore.has(uri))),
           });
         }

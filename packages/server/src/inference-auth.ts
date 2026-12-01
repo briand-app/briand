@@ -22,7 +22,7 @@ function managementCheckFailure(error: unknown): InferenceAuthenticationError {
   if (error instanceof WorkspacePermissionCheckError) {
     // Operational diagnostics omit identity, grants, request contents and keys.
     console.warn(JSON.stringify({ event: 'workspace_permission_check_failed', code: error.code, endpointStatuses: error.endpointStatuses }));
-    return new InferenceAuthenticationError(error.message, 503, error.code);
+    return new InferenceAuthenticationError(error.message, error.code === 'WORKSPACE_TENANT_INACTIVE' ? 403 : 503, error.code);
   }
   console.warn(JSON.stringify({ event: 'workspace_permission_check_failed', code: 'WORKSPACE_AUTH_UNAVAILABLE' }));
   return new InferenceAuthenticationError('Workspace permission could not be checked against your DWN. Retry when it is reachable.', 503, 'WORKSPACE_AUTH_UNAVAILABLE');
@@ -253,8 +253,8 @@ export class InferenceAuth {
     try { valid = await this.managementVerifier(session.ownerDid, session.managementGrantId); }
     catch (error) {
       // The DWN could not confirm either way. A recent confirmation keeps reads working
-      // through a brief outage; a confirmed revocation still ends the session below.
-      if (read && age < MANAGEMENT_READ_GRACE_MS && error instanceof WorkspacePermissionCheckError) return session.ownerDid;
+      // through a brief outage; a confirmed revocation or inactive tenant still ends access below.
+      if (read && age < MANAGEMENT_READ_GRACE_MS && error instanceof WorkspacePermissionCheckError && error.code !== 'WORKSPACE_TENANT_INACTIVE') return session.ownerDid;
       throw managementCheckFailure(error);
     }
     if (!valid || this.activeSession(req) !== session) {

@@ -83,12 +83,12 @@ function grantDescription(grant: NonNullable<AccountEntitlementOverview['grants'
 }
 
 export default function SettingsPage({
-  connected, needsRenewal, ownerDid, delegateDid, grantExpiresAt, model, models, busy,
+  connected, needsRenewal, tenantInactive = false, ownerDid, delegateDid, grantExpiresAt, model, models, busy,
   profile, avatarUrl, heroUrl, onEditProfile,
   ttsReady, ttsVoices, ttsVoice, onSelectTtsVoice, onPreviewTtsVoice,
   onConnect, onRenew, onDisconnect,
 }: {
-  connected: boolean; needsRenewal: boolean; ownerDid?: string; delegateDid?: string; grantExpiresAt?: string; model?: string; models?: Partial<ModelRouting>; busy: boolean;
+  connected: boolean; needsRenewal: boolean; tenantInactive?: boolean; ownerDid?: string; delegateDid?: string; grantExpiresAt?: string; model?: string; models?: Partial<ModelRouting>; busy: boolean;
   profile?: UserProfile | null; avatarUrl?: string; heroUrl?: string; onEditProfile?(): void;
   ttsReady?: boolean; ttsVoices?: readonly SpeechVoiceOption[]; ttsVoice?: string;
   onSelectTtsVoice?(voiceId: string): void;
@@ -108,7 +108,7 @@ export default function SettingsPage({
   const ab = useAppAb();
 
   const loadOverview = useCallback(async () => {
-    if (!connected || !ownerDid || needsRenewal) {
+    if (!connected || !ownerDid || needsRenewal || tenantInactive) {
       setOverview(null);
       setFallbackEntitlements(null);
       setOverviewError('');
@@ -150,7 +150,7 @@ export default function SettingsPage({
         setLoadingOverview(false);
       }
     }
-  }, [connected, ownerDid, needsRenewal]);
+  }, [connected, ownerDid, needsRenewal, tenantInactive]);
 
   useEffect(() => {
     void loadOverview();
@@ -296,21 +296,38 @@ export default function SettingsPage({
         <p>Your wallet controls who can access your Enbox Node.</p>
       </div>
       <div className="settings-body">
-        <span className={`pill ${!connected ? 'muted' : needsRenewal ? 'warn' : 'success'}`}>
-          {!connected ? 'Not connected' : needsRenewal ? 'Access needs renewing' : 'Connected'}
+        <span className={`pill ${!connected ? 'muted' : tenantInactive ? 'danger' : needsRenewal ? 'warn' : 'success'}`}>
+          {!connected ? 'Not connected' : tenantInactive ? 'Enbox Node inactive' : needsRenewal ? 'Access needs renewing' : 'Connected'}
         </span>
-        <p className="settings-note">Your Briand workspace and connected tools can read and update the collections you approve, including while this tab is closed.</p>
-        {grantExpiresAt && <p className="field-hint">Current approval expires {new Date(grantExpiresAt).toLocaleString()}.</p>}
+        <p className="settings-note">
+          {tenantInactive
+            ? 'This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet (Credits & Storage) or disconnect and sign in with an active identity.'
+            : 'Your Briand workspace and connected tools can read and update the collections you approve, including while this tab is closed.'}
+        </p>
+        {grantExpiresAt && !tenantInactive && <p className="field-hint">Current approval expires {new Date(grantExpiresAt).toLocaleString()}.</p>}
         <div className="settings-buttons">
-          <button className={`button ${!connected || needsRenewal ? 'primary' : 'secondary'}`} disabled={busy} onClick={() => connected ? onRenew() : onConnect()}>
-            {connected ? 'Renew wallet access' : 'Connect wallet'} <ArrowRight size={15} />
-          </button>
-          {connected && <button className="button secondary" disabled={busy} onClick={onDisconnect}>Disconnect</button>}
+          {tenantInactive ? (
+            <>
+              <button className="button primary" disabled={busy} onClick={onDisconnect}>
+                Disconnect &amp; switch wallet <ArrowRight size={15} />
+              </button>
+              <a className="button secondary" href={DEFAULT_WALLET_URL} target="_blank" rel="noreferrer">
+                Open Enbox Wallet <ExternalLink size={14} />
+              </a>
+            </>
+          ) : (
+            <>
+              <button className={`button ${!connected || needsRenewal ? 'primary' : 'secondary'}`} disabled={busy} onClick={() => connected ? onRenew() : onConnect()}>
+                {connected ? 'Renew wallet access' : 'Connect wallet'} <ArrowRight size={15} />
+              </button>
+              {connected && <button className="button secondary" disabled={busy} onClick={onDisconnect}>Disconnect</button>}
+            </>
+          )}
         </div>
       </div>
     </div>
 
-    {connected && ownerDid && !needsRenewal && (
+    {connected && ownerDid && !needsRenewal && !tenantInactive && (
       <div className="settings-section settings-section-grid">
         <div className="settings-section-label">
           <h2><Coins size={17} /> Plan &amp; Credits</h2>

@@ -9,7 +9,8 @@ import {
   setPendingInviteCode,
   type InvitePreview,
 } from './mint-client';
-import { errorText, isEntitlementErrorCode } from './ui';
+import { errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from './ui';
+import { DEFAULT_WALLET_URL } from './wallet-config';
 
 export interface OnboardingFlowProps {
   initializing: boolean;
@@ -37,6 +38,8 @@ export interface OnboardingFlowProps {
   onRetryInvite?(): void;
   onDismissInviteError?(): void;
   onRetryWorkspace(): void;
+  onRenewWallet?(): void;
+  onDisconnect?(): void;
   onOpenSettings?(): void;
   onDismissReady(): void;
 }
@@ -67,6 +70,8 @@ export function OnboardingFlow({
   onRetryInvite,
   onDismissInviteError,
   onRetryWorkspace,
+  onRenewWallet,
+  onDisconnect,
   onOpenSettings,
   onDismissReady,
 }: OnboardingFlowProps) {
@@ -409,17 +414,39 @@ export function OnboardingFlow({
   }
 
   if (workspacePhase === 'error') {
-    const showPlanCta = isEntitlementErrorCode(workspaceErrorCode) && !!onOpenSettings;
+    const tenantInactive = isTenantInactiveError(workspaceError, workspaceErrorCode);
+    const renewalRequired = isRenewalRequiredError(workspaceError, workspaceErrorCode);
+    const showPlanCta = !tenantInactive && !renewalRequired && isEntitlementErrorCode(workspaceErrorCode) && !!onOpenSettings;
     const formattedWorkspaceError = workspaceError
-      ? errorText(new ApiError(workspaceError, 500, [], workspaceErrorCode))
+      ? errorText(new ApiError(workspaceError, tenantInactive ? 403 : 500, [], workspaceErrorCode))
       : 'Check your connection and try again.';
+    const heading = tenantInactive
+      ? 'This identity’s Enbox Node isn’t active'
+      : renewalRequired
+        ? 'Wallet access needs renewing'
+        : 'Couldn’t finish setting up your workspace';
     return (
       <section className="onboarding-card is-error" role="alert">
         <div className="onboarding-error-body">
-          <strong>Couldn’t finish setting up your workspace</strong>
+          <strong>{heading}</strong>
           <p>{formattedWorkspaceError}</p>
         </div>
         <div className="onboarding-error-actions">
+          {tenantInactive && onDisconnect && (
+            <button type="button" className="button primary" onClick={onDisconnect}>
+              Disconnect &amp; switch wallet
+            </button>
+          )}
+          {tenantInactive && (
+            <a className="button secondary" href={DEFAULT_WALLET_URL} target="_blank" rel="noreferrer">
+              Open Enbox Wallet
+            </a>
+          )}
+          {renewalRequired && onRenewWallet && (
+            <button type="button" className="button primary" onClick={onRenewWallet}>
+              Renew wallet access
+            </button>
+          )}
           {showPlanCta && (
             <button type="button" className="button primary" onClick={onOpenSettings}>
               Open Plan &amp; Credits

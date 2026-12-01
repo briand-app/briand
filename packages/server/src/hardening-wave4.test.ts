@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import { ApiError } from '@briand/web/api';
-import { errorCodeOf, errorText, isEntitlementErrorCode, isTransientWorkspaceConnectError } from '@briand/web/error-text';
+import { errorCodeOf, errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError, isTransientWorkspaceConnectError } from '@briand/web/error-text';
 import { BrowserDataClient } from '@briand/web/enbox-client';
 import {
   claimInviteAndSplitForWallet,
@@ -206,9 +206,31 @@ describe('Wave 4 consumer hardening', () => {
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Forbidden', 403)), false);
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Conflict', 409)), false);
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Suspended', 403, [], 'ACCOUNT_SUSPENDED')), false);
+    assert.equal(isTransientWorkspaceConnectError(new ApiError('Inactive node', 403, [], 'WORKSPACE_TENANT_INACTIVE')), false);
+    assert.equal(isTransientWorkspaceConnectError(new Error('DID did:dht:abc is not an active tenant.')), false);
+    assert.equal(isTransientWorkspaceConnectError(new ApiError('Revoked', 401, [], 'WORKSPACE_MANAGEMENT_REVOKED')), false);
     const cancelled = new Error('User cancelled connect');
     cancelled.name = 'ConnectDeniedError';
     assert.equal(isTransientWorkspaceConnectError(cancelled), false);
+
+    // Inactive/suspended tenant vs wallet renewal error classification and copy.
+    const inactiveErr = new Error('DID did:dht:abc is not an active tenant.');
+    const suspendedErr = new Error('Tenant did:dht:abc is suspended.');
+    const inactiveApiErr = new ApiError('Enbox Node inactive', 403, [], 'WORKSPACE_TENANT_INACTIVE');
+    assert.equal(isTenantInactiveError(inactiveErr), true);
+    assert.equal(isTenantInactiveError(suspendedErr), true);
+    assert.equal(isTenantInactiveError(inactiveApiErr), true);
+    assert.equal(isRenewalRequiredError(inactiveErr), false);
+    assert.equal(isRenewalRequiredError(inactiveApiErr), false);
+    assert.match(errorText(inactiveErr), /Enbox Node isn’t active.*Credits & Storage/i);
+    assert.match(errorText(suspendedErr), /Enbox Node isn’t active/i);
+
+    const renewErr = new Error('Renew your wallet access to enable workspace controls.');
+    const revokedApiErr = new ApiError('Revoked', 401, [], 'WORKSPACE_MANAGEMENT_REVOKED');
+    assert.equal(isRenewalRequiredError(renewErr), true);
+    assert.equal(isRenewalRequiredError(revokedApiErr), true);
+    assert.equal(isTenantInactiveError(renewErr), false);
+    assert.match(errorText(revokedApiErr), /Renew wallet access/i);
   });
 
   it('preserves conversationCrdt when offline disconnect fails pending check, allows force disconnect, and reads local records offline', async () => {
