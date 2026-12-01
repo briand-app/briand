@@ -92,6 +92,38 @@ const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
 };
 
+/** Runs an async cleanup step with a hard upper bound so hung browser/socket teardowns never wedge CI or builders. */
+export async function closeWithTimeout(task: () => Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const settled = await Promise.race([
+      Promise.resolve().then(task).then(() => true, () => true),
+      new Promise<boolean>(resolveTimeout => {
+        handle = setTimeout(() => resolveTimeout(false), timeoutMs);
+        handle.unref?.();
+      }),
+    ]);
+    return settled;
+  } finally {
+    if (handle) clearTimeout(handle);
+  }
+}
+
+async function forceCloseBrowser(browser: Browser, graceMs: number): Promise<void> {
+  const closed = await closeWithTimeout(() => browser.close(), graceMs);
+  try {
+    const proc = (browser as unknown as {
+      process?: () => { exitCode?: number | null; signalCode?: string | null; kill?: (sig: string) => void } | null;
+    }).process?.();
+    const stillAlive = proc != null && proc.exitCode === null && proc.signalCode === null;
+    if (!closed || stillAlive) {
+      proc?.kill?.('SIGKILL');
+    }
+  } catch {
+    // Process may have already exited.
+  }
+}
+
 const OFFLINE_TILE_SVG = [
   '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">',
   '<rect width="256" height="256" fill="#f2efe8"/>',
@@ -214,16 +246,16 @@ async function startDistServer(distDir: string): Promise<{ server: Server; baseU
       const pathname = decodeURIComponent(reqUrl.pathname === '/' ? '/index.html' : reqUrl.pathname);
       const targetPath = resolve(root, `.${pathname}`);
       if (targetPath !== root && !targetPath.startsWith(`${root}${sep}`)) {
-        res.writeHead(404);
+        res.writeHead(404, { Connection: 'close' });
         res.end();
         return;
       }
       const data = await readFile(targetPath);
       const contentType = MIME_BY_EXT[extname(targetPath).toLowerCase()] ?? 'application/octet-stream';
-      res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
+      res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store', Connection: 'close' });
       res.end(data);
     } catch {
-      res.writeHead(404);
+      res.writeHead(404, { Connection: 'close' });
       res.end();
     }
   });
@@ -611,9 +643,13 @@ export async function captureAppPreviewsWithReport(
 
   const timer = setTimeout(() => {
     timedOut = true;
-    void context?.close().catch(() => {});
-    void browser?.close().catch(() => {});
+    if (browser) {
+      void forceCloseBrowser(browser, 2_000);
+    } else if (context) {
+      void closeWithTimeout(() => context!.close(), 2_000);
+    }
   }, timeoutMs);
+  timer.unref?.();
 
   try {
     const started = await startDistServer(distDir);
@@ -622,6 +658,7 @@ export async function captureAppPreviewsWithReport(
     const executablePath = resolveChromiumExecutable();
     browser = await chromium.launch({
       headless: true,
+      timeout: Math.min(30_000, timeoutMs),
       ...(executablePath ? { executablePath } : {}),
       args: CHROMIUM_ARGS,
     });
@@ -932,10 +969,26 @@ export async function captureAppPreviewsWithReport(
     };
   } finally {
     clearTimeout(timer);
-    await context?.close().catch(() => {});
-    await browser?.close().catch(() => {});
+    if (context) {
+      await closeWithTimeout(() => context!.close(), 5_000);
+    }
+    if (browser) {
+      await forceCloseBrowser(browser, 5_000);
+    }
     if (server) {
-      await new Promise<void>(resolveClose => server!.close(() => resolveClose()));
+      await closeWithTimeout(
+        () => new Promise<void>(resolveClose => {
+          try {
+            server!.close(() => resolveClose());
+          } catch {
+            resolveClose();
+          }
+          server!.closeIdleConnections?.();
+          server!.closeAllConnections?.();
+          server!.unref();
+        }),
+        2_000,
+      );
     }
   }
 }

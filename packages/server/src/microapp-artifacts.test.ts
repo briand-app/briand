@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, inflateSync } from 'node:zlib';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { findModule, moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
@@ -14,6 +14,7 @@ import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
+import { releaseDigest, releaseFile, upgradeHostedShell, verifiedPublicRelease } from './published-wallet-origin.js';
 
 export function sampleAppPackage(): AppBuildPackage {
   const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
@@ -228,7 +229,8 @@ test('micro-app builds are real static bundles with portable source and immutabl
     // Past versions remain readable for preview, export and rollback. The
     // original ten file paths/digests are retained without adding a fake sw.js.
     const legacyVersion = 'v-' + 'b'.repeat(40);
-    const files = artifact.files.flatMap(file => file.path === 'sw.js' ? [] : file.path === 'app.js' ? [{ ...file, path: 'frame.js' }, { ...file, path: 'worker.js' }] : [file]);
+    const brandingOnly = new Set(['icon.svg', 'icon-192.png']);
+    const files = artifact.files.flatMap(file => (file.path === 'sw.js' || brandingOnly.has(file.path)) ? [] : file.path === 'app.js' ? [{ ...file, path: 'frame.js' }, { ...file, path: 'worker.js' }] : [file]);
     const digest = createHash('sha256').update(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))).digest('hex');
     const legacyDir = join(dir, 'artifacts', artifact.appId, legacyVersion);
     await mkdir(legacyDir);
@@ -438,5 +440,146 @@ test('MicroAppArtifactStore remoteBuilderUrl retries once on transient 503 and r
   } finally {
     await rm(localDir, { recursive: true, force: true });
     await rm(remoteCacheDir, { recursive: true, force: true });
+  }
+});
+
+test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG icons without standalone PWA mode, and stay readable for legacy artifacts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-branded-artifact-'));
+  const store = new MicroAppArtifactStore({
+    rootDir: join(dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+  });
+  try {
+    const pkg = sampleAppPackage();
+    pkg.manifest = {
+      ...pkg.manifest,
+      appId: 'app-branded-1234',
+      name: `Mom's <Recipes> & "Map"`,
+      description: 'Track weekend family recipes & venues.',
+    };
+    pkg.source = {
+      ...pkg.source,
+      css: [
+        '/* --bg: #000000; --accent: #ff00ff; */',
+        '.quote::before { content: "/* keep"; }',
+        '.toast { --bg: #dc2626; --accent: #dc2626; }',
+        '@media not (prefers-color-scheme: dark) { :root { --ground: #faf6ef; --accent: #10b981; } }',
+        ':root[data-theme=dark] { --bg: #14171f; --accent: #34d399; }',
+        '.quote::after { content: "*/"; }',
+        'main { padding: 16px; }',
+      ].join('\n'),
+    };
+
+    const artifact = await store.build(pkg);
+    const byPath = new Map(artifact.files.map(file => [file.path, Buffer.from(file.data, 'base64')]));
+
+    const indexHtml = byPath.get('index.html')!.toString('utf8');
+    assert.match(indexHtml, /<title>Mom&#39;s &lt;Recipes&gt; &amp; &quot;Map&quot;<\/title>/);
+    assert.match(indexHtml, /<meta name="viewport" content="width=device-width,initial-scale=1">/);
+    assert.doesNotMatch(indexHtml, /viewport-fit=cover/);
+    assert.match(indexHtml, /<link rel="icon" type="image\/svg\+xml" href="\.\/icon\.svg">/);
+    assert.match(indexHtml, /<link rel="apple-touch-icon" sizes="192x192" href="\.\/icon-192\.png">/);
+    assert.match(indexHtml, /<meta name="theme-color" content="#faf6ef" media="\(prefers-color-scheme: light\)">/);
+    assert.match(indexHtml, /<meta name="theme-color" content="#14171f" media="\(prefers-color-scheme: dark\)">/);
+    assert.match(indexHtml, /calc\(14px \+ env\(safe-area-inset-bottom,0px\)\)/);
+    // Keep microapps opening in the real browser (no standalone PWA chrome removal or split iOS storage).
+    assert.doesNotMatch(indexHtml, /apple-mobile-web-app-capable|rel="manifest"/);
+    assert.equal(byPath.has('manifest.webmanifest'), false);
+    assert.equal(byPath.has('icon-512.png'), false);
+
+    // Host bundle passes the branded app icon to BrowserConnectHandler (avoiding 404 /favicon.ico).
+    const hostJs = byPath.get('host.js')!.toString('utf8');
+    assert.match(hostJs, /\.\/icon\.svg/);
+
+    const svg = byPath.get('icon.svg')!.toString('utf8');
+    assert.match(svg, /^<svg /);
+    assert.match(svg, /#10b981/);
+    // Mid-bright emerald (#10b981) uses dark ink (#111827) for WCAG AA large-text contrast.
+    assert.match(svg, /fill="#111827"/);
+    assert.match(svg, />MR</);
+    assert.doesNotMatch(svg, /<script/i);
+
+    // Verify real PNG magic signature, IHDR dimensions, and zlib IDAT payload for 192x192 apple-touch-icon.
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const png = byPath.get('icon-192.png')!;
+    assert.ok(png.subarray(0, 8).equals(pngSig), 'icon-192.png must start with valid PNG signature');
+    assert.equal(png.subarray(12, 16).toString('ascii'), 'IHDR');
+    assert.equal(png.readUInt32BE(16), 192);
+    assert.equal(png.readUInt32BE(20), 192);
+    const idatLen = png.readUInt32BE(33);
+    assert.equal(png.subarray(37, 41).toString('ascii'), 'IDAT');
+    const rawPixels = inflateSync(png.subarray(41, 41 + idatLen));
+    assert.equal(rawPixels.length, 192 * (1 + 192 * 4));
+
+    // Service worker precaches the generated app icons.
+    const sw = byPath.get('sw.js')!.toString('utf8');
+    assert.match(sw, /icon\.svg/);
+    assert.match(sw, /icon-192\.png/);
+
+    // upgradeHostedShell rebuilds legacy shell with icon.svg + icon-192.png and preserves user assets byte-for-byte.
+    const legacyShellInput = artifact.files
+      .filter(file => !['sw.js', 'icon.svg', 'icon-192.png'].includes(file.path))
+      .map(file => releaseFile(
+        file.path,
+        file.path === 'index.html'
+          ? Buffer.from('<!doctype html><script src="./host.js" defer></script>')
+          : Buffer.from(file.data, 'base64'),
+      ));
+    const upgraded = await upgradeHostedShell(legacyShellInput);
+    assert.ok(upgraded.some(file => file.path === 'icon.svg'));
+    assert.ok(upgraded.some(file => file.path === 'icon-192.png'));
+    assert.deepEqual(upgraded.find(file => file.path === 'app.js')!.data, byPath.get('app.js'));
+
+    // verifiedPublicRelease reproduces the exact digest for branded releases with icon.svg + icon-192.png.
+    const headersText = byPath.get('_headers')!.toString('utf8');
+    const cspLine = headersText.split('\n').find(line => /Content-Security-Policy:/i.test(line))!;
+    const csp = cspLine.slice(cspLine.indexOf(':') + 1).trim();
+    const expectedDigest = releaseDigest(artifact.files.map(file => releaseFile(file.path, Buffer.from(file.data, 'base64'))));
+    const mockFetch: typeof fetch = async input => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      const filePath = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+      const data = byPath.get(filePath);
+      if (!data) return new Response('Not found', { status: 404 });
+      const headers = new Headers({
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'strict-origin',
+        'content-security-policy': csp,
+        'content-type': filePath.endsWith('.js')
+          ? 'application/javascript'
+          : filePath.endsWith('.svg')
+            ? 'image/svg+xml'
+            : filePath.endsWith('.png')
+              ? 'image/png'
+              : 'text/html',
+      });
+      return new Response(new Uint8Array(data), { status: 200, headers });
+    };
+    const verified = await verifiedPublicRelease(mockFetch, 'https://moms-recipes.on.briand.app', expectedDigest);
+    assert.equal(verified.effectiveDigest, expectedDigest);
+    assert.ok(verified.files.some(file => file.path === 'icon.svg'));
+    assert.ok(verified.files.some(file => file.path === 'icon-192.png'));
+
+    // Backward compatibility: pre-icon 10-file artifacts stored on disk still pass store.read() integrity checks.
+    const legacyAppId = 'app-legacy-pre-icon';
+    const legacyVersionId = `v-${'9'.repeat(40)}`;
+    const legacyFiles = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'sw.js', '_headers']
+      .map(name => {
+        const data = Buffer.from(`legacy-${name}`);
+        return { path: name, sha256: createHash('sha256').update(data).digest('hex'), size: data.length, data: data.toString('base64') };
+      });
+    const legacyArtifact = {
+      appId: legacyAppId,
+      versionId: legacyVersionId,
+      digest: createHash('sha256').update(canonicalJson(legacyFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))).digest('hex'),
+      files: legacyFiles,
+      sourceArchive: 'legacy',
+    };
+    const legacyDir = join(dir, 'artifacts', legacyAppId, legacyVersionId);
+    await mkdir(legacyDir, { recursive: true });
+    await writeFile(join(legacyDir, 'artifact.json'), JSON.stringify(legacyArtifact));
+    const readLegacy = await store.read(legacyAppId, legacyVersionId);
+    assert.equal(readLegacy.digest, legacyArtifact.digest);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

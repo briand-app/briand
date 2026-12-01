@@ -10,7 +10,7 @@ import { protocolPaths } from '@briand/shared/record-schema';
 import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { extractFixtureDisplayTokens } from './microapp-intent-checks.js';
-import { DESKTOP_VIEWPORT, formatRuntimeIssuesForRepair, MOBILE_VIEWPORT, sanitizePreviewScreenshots } from './microapp-screenshots.js';
+import { closeWithTimeout, DESKTOP_VIEWPORT, formatRuntimeIssuesForRepair, MOBILE_VIEWPORT, sanitizePreviewScreenshots } from './microapp-screenshots.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
 function createMapTabsBuildPackage(): AppBuildPackage {
@@ -561,4 +561,15 @@ export default function App() {
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }
+});
+
+test('closeWithTimeout bounds hung teardown promises and swallows sync and async cleanup errors without hanging', async () => {
+  assert.equal(await closeWithTimeout(async () => {}, 100), true);
+  assert.equal(await closeWithTimeout(async () => { throw new Error('already closed'); }, 100), true);
+  assert.equal(await closeWithTimeout(() => { throw new Error('sync throw'); }, 100), true);
+  const started = Date.now();
+  const settled = await closeWithTimeout(() => new Promise(() => {}), 30);
+  const elapsed = Date.now() - started;
+  assert.equal(settled, false);
+  assert.ok(elapsed < 500, `Expected bounded teardown timeout, got ${elapsed}ms`);
 });
