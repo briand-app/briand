@@ -228,7 +228,8 @@ test('micro-app builds are real static bundles with portable source and immutabl
     // Past versions remain readable for preview, export and rollback. The
     // original ten file paths/digests are retained without adding a fake sw.js.
     const legacyVersion = 'v-' + 'b'.repeat(40);
-    const files = artifact.files.flatMap(file => file.path === 'sw.js' ? [] : file.path === 'app.js' ? [{ ...file, path: 'frame.js' }, { ...file, path: 'worker.js' }] : [file]);
+    const pwaOnly = new Set(['manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png']);
+    const files = artifact.files.flatMap(file => (file.path === 'sw.js' || pwaOnly.has(file.path)) ? [] : file.path === 'app.js' ? [{ ...file, path: 'frame.js' }, { ...file, path: 'worker.js' }] : [file]);
     const digest = createHash('sha256').update(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))).digest('hex');
     const legacyDir = join(dir, 'artifacts', artifact.appId, legacyVersion);
     await mkdir(legacyDir);
@@ -438,5 +439,100 @@ test('MicroAppArtifactStore remoteBuilderUrl retries once on transient 503 and r
   } finally {
     await rm(localDir, { recursive: true, force: true });
     await rm(remoteCacheDir, { recursive: true, force: true });
+  }
+});
+
+test('microapp builds emit installable PWA manifest, valid PNG/SVG icons, safe mobile meta tags, and stay readable for pre-PWA artifacts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-pwa-artifact-'));
+  const store = new MicroAppArtifactStore({
+    rootDir: join(dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+  });
+  try {
+    const pkg = sampleAppPackage();
+    pkg.manifest = {
+      ...pkg.manifest,
+      appId: 'app-pwa-polish-123',
+      name: 'Miami <Events> & "Map"',
+      description: 'Track weekend art shows & venues.',
+    };
+    pkg.source = {
+      ...pkg.source,
+      css: ':root { --bg: #faf6ef; --accent: #c2553a; }\n@media (prefers-color-scheme: dark) { :root { --bg: #14171f; --accent: #f08a6c; } }\nmain { padding: 16px; }',
+    };
+
+    const artifact = await store.build(pkg);
+    const byPath = new Map(artifact.files.map(file => [file.path, Buffer.from(file.data, 'base64')]));
+
+    const indexHtml = byPath.get('index.html')!.toString('utf8');
+    assert.match(indexHtml, /<title>Miami &lt;Events&gt; &amp; &quot;Map&quot;<\/title>/);
+    assert.match(indexHtml, /viewport-fit=cover/);
+    assert.match(indexHtml, /<link rel="manifest" href="\.\/manifest\.webmanifest">/);
+    assert.match(indexHtml, /<link rel="icon" type="image\/svg\+xml" href="\.\/icon\.svg">/);
+    assert.match(indexHtml, /<link rel="apple-touch-icon" sizes="192x192" href="\.\/icon-192\.png">/);
+    assert.match(indexHtml, /<meta name="apple-mobile-web-app-capable" content="yes">/);
+    assert.match(indexHtml, /<meta name="theme-color" content="#faf6ef" media="\(prefers-color-scheme: light\)">/);
+    assert.match(indexHtml, /<meta name="theme-color" content="#14171f" media="\(prefers-color-scheme: dark\)">/);
+    assert.match(indexHtml, /env\(safe-area-inset-bottom\)/);
+
+    const webManifest = JSON.parse(byPath.get('manifest.webmanifest')!.toString('utf8'));
+    assert.equal(webManifest.name, 'Miami <Events> & "Map"');
+    assert.equal(webManifest.display, 'standalone');
+    assert.equal(webManifest.start_url, './');
+    assert.equal(webManifest.scope, './');
+    assert.equal(webManifest.background_color, '#faf6ef');
+    assert.equal(webManifest.theme_color, '#c2553a');
+    assert.deepEqual(
+      webManifest.icons.map((i: any) => [i.src, i.sizes, i.type]),
+      [
+        ['./icon.svg', 'any', 'image/svg+xml'],
+        ['./icon-192.png', '192x192', 'image/png'],
+        ['./icon-512.png', '512x512', 'image/png'],
+      ],
+    );
+
+    const svg = byPath.get('icon.svg')!.toString('utf8');
+    assert.match(svg, /^<svg /);
+    assert.match(svg, /#c2553a/);
+    assert.match(svg, />ME</);
+    assert.doesNotMatch(svg, /<script/i);
+
+    // Verify real PNG magic signature and IHDR dimensions for both 192x192 and 512x512 icons.
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    for (const [name, expectedSize] of [['icon-192.png', 192], ['icon-512.png', 512]] as const) {
+      const png = byPath.get(name)!;
+      assert.ok(png.subarray(0, 8).equals(pngSig), `${name} must start with valid PNG signature`);
+      assert.equal(png.subarray(12, 16).toString('ascii'), 'IHDR');
+      assert.equal(png.readUInt32BE(16), expectedSize);
+      assert.equal(png.readUInt32BE(20), expectedSize);
+    }
+
+    // Service worker precaches the PWA assets for offline home-screen launch.
+    const sw = byPath.get('sw.js')!.toString('utf8');
+    assert.match(sw, /manifest\.webmanifest/);
+    assert.match(sw, /icon-192\.png/);
+
+    // Backward compatibility: pre-PWA 10-file artifacts stored on disk still pass store.read() integrity checks.
+    const legacyAppId = 'app-legacy-pre-pwa';
+    const legacyVersionId = `v-${'9'.repeat(40)}`;
+    const legacyFiles = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'sw.js', '_headers']
+      .map(name => {
+        const data = Buffer.from(`legacy-${name}`);
+        return { path: name, sha256: createHash('sha256').update(data).digest('hex'), size: data.length, data: data.toString('base64') };
+      });
+    const legacyArtifact = {
+      appId: legacyAppId,
+      versionId: legacyVersionId,
+      digest: createHash('sha256').update(canonicalJson(legacyFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))).digest('hex'),
+      files: legacyFiles,
+      sourceArchive: 'legacy',
+    };
+    const legacyDir = join(dir, 'artifacts', legacyAppId, legacyVersionId);
+    await mkdir(legacyDir, { recursive: true });
+    await writeFile(join(legacyDir, 'artifact.json'), JSON.stringify(legacyArtifact));
+    const readLegacy = await store.read(legacyAppId, legacyVersionId);
+    assert.equal(readLegacy.digest, legacyArtifact.digest);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

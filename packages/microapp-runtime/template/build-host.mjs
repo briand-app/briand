@@ -2,8 +2,12 @@ import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { escapeHtml, generatePwaAssets } from './pwa-assets.mjs';
 
-const page = `<!doctype html><html lang="en" data-enbox-runtime="sw-v1"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Personal app</title><style>
+function renderShellHtml({ name, shortName, palette }) {
+  const safeName = escapeHtml(name);
+  const safeShortName = escapeHtml(shortName);
+  return `<!doctype html><html lang="en" data-enbox-runtime="sw-v1"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>${safeName}</title><meta name="theme-color" content="${palette.lightBg}" media="(prefers-color-scheme: light)"><meta name="theme-color" content="${palette.darkBg}" media="(prefers-color-scheme: dark)"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><meta name="apple-mobile-web-app-title" content="${safeShortName}"><link rel="manifest" href="./manifest.webmanifest"><link rel="icon" type="image/svg+xml" href="./icon.svg"><link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png"><style>
 :root{color-scheme:light;--rt-ground:#f5f6f8;--rt-surface:#ffffff;--rt-surface-subtle:#eef0f4;--rt-ink:#111827;--rt-ink-muted:#6b7280;--rt-border:#e5e7eb;--rt-accent:#2563eb;--rt-accent-hover:#1d4ed8;--rt-accent-ink:#ffffff;--rt-warn-bg:#fef3c7;--rt-warn-border:#f59e0b;--rt-warn-ink:#92400e;--rt-err-bg:#fee2e2;--rt-err-border:#fca5a5;--rt-err-ink:#991b1b;--rt-dot-idle:#9ca3af;--rt-dot-live:#16a34a;--rt-dot-sync:#d97706;--rt-dot-err:#dc2626;--rt-shadow:17,24,39}
 @media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--rt-ground:#111318;--rt-surface:#181b22;--rt-surface-subtle:#1f242d;--rt-ink:#f3f4f6;--rt-ink-muted:#9ca3af;--rt-border:#2d3340;--rt-accent:#60a5fa;--rt-accent-hover:#93c5fd;--rt-accent-ink:#0b1120;--rt-warn-bg:#2d2210;--rt-warn-border:#92400e;--rt-warn-ink:#fbbf24;--rt-err-bg:#2c1519;--rt-err-border:#991b1b;--rt-err-ink:#f87171;--rt-dot-idle:#6b7280;--rt-dot-live:#4ade80;--rt-dot-sync:#fbbf24;--rt-dot-err:#f87171;--rt-shadow:0,0,0}}
 :root[data-theme="dark"]{color-scheme:dark;--rt-ground:#111318;--rt-surface:#181b22;--rt-surface-subtle:#1f242d;--rt-ink:#f3f4f6;--rt-ink-muted:#9ca3af;--rt-border:#2d3340;--rt-accent:#60a5fa;--rt-accent-hover:#93c5fd;--rt-accent-ink:#0b1120;--rt-warn-bg:#2d2210;--rt-warn-border:#92400e;--rt-warn-ink:#fbbf24;--rt-err-bg:#2c1519;--rt-err-border:#991b1b;--rt-err-ink:#f87171;--rt-dot-idle:#6b7280;--rt-dot-live:#4ade80;--rt-dot-sync:#fbbf24;--rt-dot-err:#f87171;--rt-shadow:0,0,0}
@@ -33,7 +37,7 @@ input,select,textarea,button{font:inherit;color:inherit}
 #runtime-connect:hover:not(:disabled){background:var(--rt-accent-hover);border-color:var(--rt-accent-hover)}
 #runtime-welcome .btn-subtle{width:100%;background:transparent;color:var(--rt-ink-muted)}
 #runtime-welcome .welcome-sources{margin:0;font-size:12px;line-height:1.45;color:var(--rt-ink-muted)}
-#runtime-dock{position:fixed;right:14px;bottom:14px;z-index:40;display:flex;flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 28px)}
+#runtime-dock{position:fixed;right:14px;bottom:max(14px,env(safe-area-inset-bottom));z-index:40;display:flex;flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 28px)}
 #runtime-dock .dock-pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 4px 16px -4px rgba(var(--rt-shadow),.2);font-size:12px;color:var(--rt-ink-muted);max-width:100%}
 #runtime-dock .dock-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #runtime-dock .status-dot{width:8px;height:8px;border-radius:999px;flex:0 0 auto;background:var(--rt-dot-idle)}
@@ -50,22 +54,34 @@ input,select,textarea,button{font:inherit;color:inherit}
 #runtime-dock .dock-actions button{flex:1 1 auto;padding:6px 10px;font-size:12px;border-radius:8px}
 #runtime-dock .btn-danger{color:var(--rt-err-ink);border-color:var(--rt-err-border)}
 #runtime-dock .btn-danger:hover:not(:disabled){background:var(--rt-err-bg)}
-#runtime-news{position:fixed;right:14px;bottom:56px;z-index:45;display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:999px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 8px 24px -8px rgba(var(--rt-shadow),.25);font-size:12.5px}
+#runtime-news{position:fixed;right:14px;bottom:calc(56px + env(safe-area-inset-bottom));z-index:45;display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:999px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 8px 24px -8px rgba(var(--rt-shadow),.25);font-size:12.5px}
 #runtime-news:empty{display:none}
 #runtime-news a{color:var(--rt-accent);font-weight:600;text-decoration:none}
 #runtime-news a:hover{text-decoration:underline}
 #runtime-news .news-dismiss{padding:0 4px;border:0;background:transparent;color:var(--rt-ink-muted);font-size:16px;line-height:1}
 @media(prefers-reduced-motion:reduce){*,::before,::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
-</style><link rel="stylesheet" href="./styles.css"><script type="module" src="./host.js"></script></head><body class="is-disconnected"><main id="runtime-welcome" hidden><section class="welcome-card" aria-labelledby="runtime-name"><div class="welcome-head"><h1 id="runtime-name">Personal app</h1><p id="runtime-description" hidden></p></div><div id="runtime-welcome-status" class="welcome-status"><span id="runtime-status" role="status">Loading app…</span></div><div class="welcome-actions"><button id="runtime-connect" type="button" disabled>Connect wallet</button><button id="runtime-welcome-disconnect" type="button" class="btn-subtle" hidden>Sign out</button></div><p id="runtime-welcome-sources" class="welcome-sources" hidden></p></section></main><div id="runtime-news" role="region" aria-label="External source link"></div><div id="app" hidden aria-busy="false"></div><aside id="runtime-dock" hidden aria-label="App and wallet controls"><div id="runtime-dock-menu" class="dock-menu" hidden><div class="dock-head"><strong id="runtime-dock-name">Personal app</strong><span id="runtime-dock-mode" class="dock-mode"></span></div><div id="runtime-did-row" class="dock-did-row" hidden><code id="runtime-did"></code><button id="runtime-copy-did" type="button" class="dock-mini-btn">Copy ID</button></div><p id="runtime-dock-sources" class="dock-sources" hidden></p><div class="dock-actions"><button id="runtime-theme" type="button">Theme</button><button id="runtime-refresh" type="button">Refresh</button><button id="runtime-disconnect" type="button" class="btn-danger" hidden>Disconnect</button></div></div><button id="runtime-dock-toggle" type="button" class="dock-pill" aria-expanded="false" aria-controls="runtime-dock-menu"><span id="runtime-dot" class="status-dot" data-state="idle" aria-hidden="true"></span><span id="runtime-dock-status" class="dock-status"></span></button></aside></body></html>`;
-const assets = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css'];
+</style><link rel="stylesheet" href="./styles.css"><script type="module" src="./host.js"></script></head><body class="is-disconnected"><main id="runtime-welcome" hidden><section class="welcome-card" aria-labelledby="runtime-name"><div class="welcome-head"><h1 id="runtime-name">${safeName}</h1><p id="runtime-description" hidden></p></div><div id="runtime-welcome-status" class="welcome-status"><span id="runtime-status" role="status">Loading app…</span></div><div class="welcome-actions"><button id="runtime-connect" type="button" disabled>Connect wallet</button><button id="runtime-welcome-disconnect" type="button" class="btn-subtle" hidden>Sign out</button></div><p id="runtime-welcome-sources" class="welcome-sources" hidden></p></section></main><div id="runtime-news" role="region" aria-label="External source link"></div><div id="app" hidden aria-busy="false"></div><aside id="runtime-dock" hidden aria-label="App and wallet controls"><div id="runtime-dock-menu" class="dock-menu" hidden><div class="dock-head"><strong id="runtime-dock-name">${safeName}</strong><span id="runtime-dock-mode" class="dock-mode"></span></div><div id="runtime-did-row" class="dock-did-row" hidden><code id="runtime-did"></code><button id="runtime-copy-did" type="button" class="dock-mini-btn">Copy ID</button></div><p id="runtime-dock-sources" class="dock-sources" hidden></p><div class="dock-actions"><button id="runtime-theme" type="button">Theme</button><button id="runtime-refresh" type="button">Refresh</button><button id="runtime-disconnect" type="button" class="btn-danger" hidden>Disconnect</button></div></div><button id="runtime-dock-toggle" type="button" class="dock-pill" aria-expanded="false" aria-controls="runtime-dock-menu"><span id="runtime-dot" class="status-dot" data-state="idle" aria-hidden="true"></span><span id="runtime-dock-status" class="dock-status"></span></button></aside></body></html>`;
+}
+
+const assets = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 
 // Used by clean app exports and hosting repairs. Only trusted template entries
 // are bundled here; generated code and app data files are opaque static bytes.
 export async function buildHostShell({ directory, templateRoot }) {
   const options = { bundle: true, platform: 'browser', target: 'es2022', minify: true,
     conditions: ['browser'], define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'warning' };
+  let manifest = {};
+  try { manifest = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8')); } catch { /* default metadata */ }
+  let css = '';
+  try { css = await readFile(join(directory, 'styles.css'), 'utf8'); } catch { /* optional styles */ }
+  const pwa = generatePwaAssets({ manifest, css });
+
   await build({ ...options, entryPoints: [join(templateRoot, 'src/bootstrap.ts')], outfile: join(directory, 'host.js'), format: 'esm' });
-  await writeFile(join(directory, 'index.html'), page);
+  await writeFile(join(directory, 'index.html'), renderShellHtml(pwa));
+  await writeFile(join(directory, 'manifest.webmanifest'), pwa.webManifest);
+  await writeFile(join(directory, 'icon.svg'), pwa.iconSvg);
+  await writeFile(join(directory, 'icon-192.png'), pwa.icon192Png);
+  await writeFile(join(directory, 'icon-512.png'), pwa.icon512Png);
   // The wallet popup pins its opener using document.referrer. Send only the origin.
   await writeFile(join(directory, '_headers'), `/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin\n  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: wss:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; frame-src 'self' https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'\n`);
   // Stable filenames support existing links. A new app version gets its own

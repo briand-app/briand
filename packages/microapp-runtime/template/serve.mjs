@@ -9,7 +9,7 @@ const server = createServer(async (request, response) => {
     const path = resolve(root, '.' + decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname));
     if (!path.startsWith(root + sep)) { response.writeHead(404); response.end(); return; }
     for (const line of headers.split('\n').slice(1)) { const colon = line.indexOf(':'); if (colon > 0) response.setHeader(line.slice(0, colon).trim(), line.slice(colon + 1).trim()); }
-    response.setHeader('Content-Type', path.endsWith('.js') ? 'application/javascript' : path.endsWith('.css') ? 'text/css' : path.endsWith('.json') ? 'application/json' : 'text/html');
+    response.setHeader('Content-Type', path.endsWith('.js') ? 'application/javascript' : path.endsWith('.css') ? 'text/css' : path.endsWith('.webmanifest') ? 'application/manifest+json; charset=utf-8' : path.endsWith('.json') ? 'application/json' : path.endsWith('.svg') ? 'image/svg+xml' : path.endsWith('.png') ? 'image/png' : 'text/html');
     response.end(await readFile(path));
   } catch { response.writeHead(404); response.end(); }
 });

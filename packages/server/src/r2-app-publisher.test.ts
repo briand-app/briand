@@ -325,3 +325,59 @@ test('R2AppPublisher migrates legacy PagesAppPublisher app_publications schema a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('R2AppPublisher uploads PWA manifest.webmanifest and PNG/SVG icons with exact MIME types', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'r2-pub-pwa-'));
+  let uploadedBody: any;
+  const mockFetch: typeof fetch = async (input, init) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'HEAD') return new Response(null, { status: 404 });
+    if (method === 'PUT') {
+      uploadedBody = JSON.parse(String(init?.body ?? '{}'));
+      return Response.json({ ok: true, deploymentId: 'dep-pwa-1', publishedAt: uploadedBody.publishedAt });
+    }
+    return new Response(null, { status: 404 });
+  };
+  const publisher = new R2AppPublisher({
+    path: join(dir, 'pub.sqlite'),
+    hostApiUrl: 'http://apps-host.briand.internal',
+    publicDomain: 'on.briand.app',
+    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
+    fetch: mockFetch,
+  });
+  try {
+    const rawFiles = [
+      { path: 'index.html', buf: Buffer.from('<!doctype html><html><link rel="manifest" href="./manifest.webmanifest"></html>') },
+      { path: 'host.js', buf: Buffer.from('console.log("host");') },
+      { path: 'sw.js', buf: Buffer.from('self.addEventListener("fetch", () => {});') },
+      { path: 'manifest.json', buf: Buffer.from(JSON.stringify({ runtimeVersion: 1, appId: 'app-pwa-mime123' })) },
+      { path: 'manifest.webmanifest', buf: Buffer.from(JSON.stringify({ name: 'Demo', display: 'standalone' })) },
+      { path: 'icon.svg', buf: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>') },
+      { path: 'icon-192.png', buf: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+      { path: 'icon-512.png', buf: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+      { path: '_headers', buf: Buffer.from("/*\n  Content-Security-Policy: default-src 'self'\n") },
+    ];
+    const files = rawFiles.map(({ path, buf }) => ({
+      path,
+      sha256: sha(buf),
+      size: buf.length,
+      data: buf.toString('base64'),
+    }));
+    const artifact: AppArtifact = {
+      appId: 'app-pwa-mime123',
+      versionId: `v-${'b'.repeat(40)}`,
+      digest: sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+      files,
+      sourceArchive: Buffer.from('zip').toString('base64'),
+    };
+    await publisher.publish('did:dht:alice', artifact, 'req-pwa-mime');
+    const contentTypes = new Map(uploadedBody.files.map((f: any) => [f.path, f.contentType]));
+    assert.equal(contentTypes.get('manifest.webmanifest'), 'application/manifest+json; charset=utf-8');
+    assert.equal(contentTypes.get('icon.svg'), 'image/svg+xml');
+    assert.equal(contentTypes.get('icon-192.png'), 'image/png');
+    assert.equal(contentTypes.get('icon-512.png'), 'image/png');
+  } finally {
+    publisher.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
