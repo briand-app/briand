@@ -636,6 +636,7 @@ export async function captureAppPreviewsWithReport(
       caption: string,
       viewport: 'desktop' | 'mobile',
       dims: { width: number; height: number },
+      shotOptions?: { allowDuplicate?: boolean },
     ): Promise<boolean> => {
       if (timedOut || shots.length >= maxScreenshots) return false;
       try {
@@ -647,7 +648,7 @@ export async function captureAppPreviewsWithReport(
         if (totalBytes + buf.byteLength > MAX_PREVIEW_BYTES_TOTAL) return false;
 
         const digest = createHash('sha256').update(buf).digest('hex');
-        if (seenHashes.has(digest)) return false;
+        if (!shotOptions?.allowDuplicate && seenHashes.has(digest)) return false;
 
         seenHashes.add(digest);
         totalBytes += buf.byteLength;
@@ -847,14 +848,19 @@ export async function captureAppPreviewsWithReport(
       });
     }
 
-    // 4. Desktop dark mode (sample data).
+    // 4. Desktop dark mode overview (sample data). Always return to overview if secondary
+    // tabs were clicked, and allow duplicate pixels so apps that forgot dark mode still get captured.
     if (shots.length < maxScreenshots && !timedOut) {
       await page.emulateMedia({ colorScheme: 'dark' }).catch(() => {});
+      if (interactiveCaptured > 0) {
+        await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => {});
+        await waitForAppSettled(page, 450);
+      }
       await page.evaluate(() => {
         document.documentElement.dataset.theme = 'dark';
       }).catch(() => {});
       await page.waitForTimeout(300);
-      await takeShot(page, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT);
+      await takeShot(page, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT, { allowDuplicate: true });
     }
 
     // 5. Connect / Welcome splash screen (when the app renders a distinct splash).

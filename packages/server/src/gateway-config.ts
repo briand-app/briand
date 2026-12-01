@@ -1,5 +1,6 @@
 import { dirname, resolve } from 'node:path';
 import { resolveAppModelVariants } from '@briand/shared/app-model-variants';
+import { DEFAULT_APP_VISUAL_QA_MODEL } from './inference.js';
 
 /**
  * Pure Gateway configuration loader. Kept free of side effects (no dotenv) so tests and
@@ -14,6 +15,10 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     catalog: env.OPENROUTER_CATALOG_MODEL || defaultModel,
     appPlanning: env.OPENROUTER_APP_PLANNING_MODEL || appFallback,
     appCode: env.OPENROUTER_APP_CODE_MODEL || appFallback,
+    appVisualQa:
+      env.ENBOX_APP_VISUAL_QA === 'off'
+        ? null
+        : (env.OPENROUTER_APP_VISUAL_QA_MODEL || DEFAULT_APP_VISUAL_QA_MODEL),
     specialist: env.OPENROUTER_SPECIALIST_MODEL || defaultModel,
     webSearch: env.OPENROUTER_SEARCH_MODEL || defaultModel,
   };
@@ -41,10 +46,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     appModelVariants: resolveAppModelVariants(env.ENBOX_APP_AB_VARIANTS),
     webSearch: env.ENBOX_WEB_SEARCH !== 'off',
     attachmentModel: env.ENBOX_ATTACHMENT_MODEL || 'google/gemini-3.1-flash-lite',
-    appVisualQaModel:
-      env.ENBOX_APP_VISUAL_QA === 'off'
-        ? ''
-        : (env.OPENROUTER_APP_VISUAL_QA_MODEL || env.ENBOX_ATTACHMENT_MODEL || 'google/gemini-3.1-flash-lite'),
     imageModel: env.ENBOX_IMAGE_MODEL || 'google/gemini-3.1-flash-image',
     speechModel: env.ENBOX_SPEECH_MODEL || 'mistralai/voxtral-mini-transcribe-3-0',
     ttsModel: env.ENBOX_TTS_MODEL || 'mistralai/voxtral-mini-tts-3-0',

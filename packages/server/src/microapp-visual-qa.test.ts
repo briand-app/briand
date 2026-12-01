@@ -59,7 +59,7 @@ test('selectVisualQaScreenshots prioritizes key views, skips invalid items, and 
   assert.ok(!picked.some(item => item.id === 'empty-shot'));
 });
 
-test('parseVisualQaResponse passes minor-only notes, fails blocking defects, and normalizes fields', () => {
+test('parseVisualQaResponse passes minor-only notes, fails blocking/synonym defects, and normalizes fields', () => {
   const validIds = ['desktop-overview', 'mobile-overview', 'desktop-dark'];
 
   // Minor-only feedback never forces a rebuild even if the model sets pass=false.
@@ -78,14 +78,14 @@ test('parseVisualQaResponse passes minor-only notes, fails blocking defects, and
   assert.equal(minorOnly.issues.length, 1);
   assert.equal(minorOnly.issues[0].severity, 'minor');
 
-  // Blocking defect fails QA even if pass=true, normalizing unknown category/screenshotId.
+  // Blocking defect (including case/synonym variants like CRITICAL / high) fails QA even if pass=true.
   const blocking = parseVisualQaResponse(
     JSON.stringify({
       pass: true,
       summary: 'Dark mode buttons are unreadable.',
       issues: [
-        { severity: 'blocking', screenshotId: 'desktop-dark', category: 'contrast', message: 'Primary button uses dark text on dark navy background.' },
-        { severity: 'blocking', screenshotId: 'nonexistent-shot', category: 'weird-cat', message: 'Header overlaps filter bar.' },
+        { severity: 'CRITICAL', screenshotId: 'desktop-dark', category: 'contrast', message: 'Primary button uses dark text on dark navy background.' },
+        { severity: 'high', screenshotId: 'nonexistent-shot', category: 'weird-cat', message: 'Header overlaps filter bar.' },
         { severity: 'minor', screenshotId: 'mobile-overview', category: 'layout', message: 'Minor spacing tweak.' },
       ],
     }),
@@ -93,8 +93,10 @@ test('parseVisualQaResponse passes minor-only notes, fails blocking defects, and
   );
   assert.ok(blocking);
   assert.equal(blocking.pass, false);
+  assert.equal(blocking.issues[0].severity, 'blocking');
   assert.equal(blocking.issues[0].category, 'contrast');
   assert.equal(blocking.issues[0].screenshotId, 'desktop-dark');
+  assert.equal(blocking.issues[1].severity, 'blocking');
   assert.equal(blocking.issues[1].category, 'layout');
   assert.equal(blocking.issues[1].screenshotId, 'desktop-overview');
 
@@ -103,12 +105,22 @@ test('parseVisualQaResponse passes minor-only notes, fails blocking defects, and
   assert.match(repairText, /2\. \[VISUAL_LAYOUT\] \(desktop-overview\) Header overlaps filter bar\./);
   assert.doesNotMatch(repairText, /Minor spacing tweak/);
 
+  // pass=false with empty issues array synthesizes a blocking defect from summary rather than flipping to pass=true.
+  const emptyIssuesFail = parseVisualQaResponse(
+    JSON.stringify({ pass: false, summary: 'Mobile cards are clipped off the right edge.', issues: [] }),
+    validIds,
+  );
+  assert.ok(emptyIssuesFail);
+  assert.equal(emptyIssuesFail.pass, false);
+  assert.equal(emptyIssuesFail.issues.length, 1);
+  assert.equal(emptyIssuesFail.issues[0].severity, 'blocking');
+
   // Non-visual-QA JSON returns undefined so callers skip gracefully.
   assert.equal(parseVisualQaResponse(JSON.stringify({ tsx: 'export default function App(){}', css: '' }), validIds), undefined);
   assert.equal(parseVisualQaResponse('not json at all', validIds), undefined);
 });
 
-test('OpenRouterClient.generate sends multimodal image_url parts and json_object format for app-visual-qa', async () => {
+test('OpenRouterClient.generate sends multimodal image_url parts, temperature 0, and json_object format for app-visual-qa', async () => {
   let sentBody: any;
   const client = new OpenRouterClient({
     apiKey: 'test-key',
@@ -136,6 +148,7 @@ test('OpenRouterClient.generate sends multimodal image_url parts and json_object
   assert.equal(verdict.usage?.cost, 0.002);
 
   assert.equal(sentBody.model, DEFAULT_APP_VISUAL_QA_MODEL);
+  assert.equal(sentBody.temperature, 0);
   assert.deepEqual(sentBody.response_format, { type: 'json_object' });
   assert.deepEqual(sentBody.reasoning, { enabled: false });
   assert.equal(sentBody.messages.length, 2);
@@ -152,7 +165,7 @@ test('OpenRouterClient.generate sends multimodal image_url parts and json_object
   assert.ok(userParts.some((part: any) => part.type === 'text' && part.text.includes('Screenshot "mobile-overview"')));
 });
 
-test('GuardedInferenceProvider checks context and output stages for app-visual-qa and skips safely when blocked', async () => {
+test('GuardedInferenceProvider skips redundant context LLM check, guards output stage, and preserves billed usage on skipped block', async () => {
   const checkedStages: Array<{ stage: string; intent?: string }> = [];
   const rawProvider: InferenceProvider = {
     model: 'test-model',
@@ -182,20 +195,33 @@ test('GuardedInferenceProvider checks context and output stages for app-visual-q
         usage: { promptTokens: 5, completionTokens: 2, totalTokens: 7 },
       };
     },
-  });
+  }, ['super-secret-token-value-123456']);
 
-  // Guard blocks poisoned visual critique at output stage; reviewAppVisuals must return undefined (never feed into repair).
+  // Guard blocks poisoned visual critique at output stage; reviewAppVisuals marks it skipped (pass=true) while preserving billed usage.
   const verdict = await reviewAppVisuals(guarded, {
     appName: 'Notes',
     description: 'Simple notes.',
     previews: [shot('desktop-overview', 'Desktop Overview')],
   });
-  assert.equal(verdict, undefined);
-  assert.deepEqual(checkedStages.map(item => item.stage), ['context', 'output']);
-  assert.match(checkedStages[1].intent ?? '', /JSON visual QA critique/i);
+  assert.ok(verdict);
+  assert.equal(verdict.pass, true);
+  assert.equal(verdict.skipped, true);
+  assert.equal(verdict.usage?.totalTokens, 77, 'Billed vision + safety tokens remain accounted for when output is withheld');
+  assert.deepEqual(checkedStages.map(item => item.stage), ['output']);
+  assert.match(checkedStages[0].intent ?? '', /JSON visual QA critique/i);
+
+  // Deterministic protected secret check still blocks before calling vision provider.
+  checkedStages.length = 0;
+  const secretSkipped = await reviewAppVisuals(guarded, {
+    appName: 'Notes',
+    description: 'Contains super-secret-token-value-123456',
+    previews: [shot('desktop-overview', 'Desktop Overview')],
+  });
+  assert.equal(secretSkipped, undefined);
+  assert.equal(checkedStages.length, 0);
 });
 
-test('reviewAppVisuals degrades gracefully on transient vision failure but rethrows EntitlementError and aborts', async () => {
+test('reviewAppVisuals degrades gracefully on transient failure, unparseable JSON, and timeout, but rethrows EntitlementError and caller abort', async () => {
   const transientProvider: InferenceProvider = {
     model: 'test-model',
     run: async () => { throw new Error('unused'); },
@@ -207,6 +233,45 @@ test('reviewAppVisuals degrades gracefully on transient vision failure but rethr
     previews: [shot('desktop-overview', 'Desktop Overview')],
   });
   assert.equal(skipped, undefined);
+
+  // Unparseable vision JSON skips gracefully while preserving token usage.
+  const badJsonProvider: InferenceProvider = {
+    model: 'test-model',
+    run: async () => { throw new Error('unused'); },
+    generate: async () => ({
+      content: 'Looks great!',
+      model: DEFAULT_APP_VISUAL_QA_MODEL,
+      reasoningDetails: [],
+      toolCalls: [],
+      usage: { promptTokens: 40, completionTokens: 5, totalTokens: 45 },
+      finishReason: 'stop',
+    }),
+  };
+  const badJsonVerdict = await reviewAppVisuals(badJsonProvider, {
+    appName: 'Budget',
+    description: 'Track spending.',
+    previews: [shot('desktop-overview', 'Desktop Overview')],
+  });
+  assert.ok(badJsonVerdict);
+  assert.equal(badJsonVerdict.pass, true);
+  assert.equal(badJsonVerdict.skipped, true);
+  assert.equal(badJsonVerdict.usage?.totalTokens, 45);
+
+  // Local Visual QA timeout skips cleanly without failing the build.
+  const slowProvider: InferenceProvider = {
+    model: 'test-model',
+    run: async () => { throw new Error('unused'); },
+    generate: async input => new Promise((_resolve, reject) => {
+      input.signal?.addEventListener('abort', () => reject(new InferenceError('Timed out', 408, 'INFERENCE_TIMEOUT')), { once: true });
+    }),
+  };
+  const timedOut = await reviewAppVisuals(slowProvider, {
+    appName: 'Budget',
+    description: 'Track spending.',
+    previews: [shot('desktop-overview', 'Desktop Overview')],
+    timeoutMs: 25,
+  });
+  assert.equal(timedOut, undefined);
 
   const entitlementProvider: InferenceProvider = {
     model: 'test-model',

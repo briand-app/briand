@@ -3,16 +3,19 @@ import { isRecord } from '@briand/shared/record-schema';
 import type { AppVisualQaIssueTrace, AppVisualQaTrace, TraceUsage } from '@briand/shared/traces';
 import { parseGeneratedJson } from './capture-service.js';
 import { EntitlementError } from './entitlement-ledger.js';
-import type { InferenceProvider } from './inference.js';
+import { DEFAULT_APP_VISUAL_QA_MODEL, InferenceError, type InferenceProvider } from './inference.js';
 
-export const DEFAULT_APP_VISUAL_QA_MODEL = 'google/gemini-3.1-flash-lite';
+export { DEFAULT_APP_VISUAL_QA_MODEL };
 export const MAX_VISUAL_QA_IMAGES = 6;
 export const MAX_VISUAL_QA_ISSUES = 8;
+export const VISUAL_QA_TIMEOUT_MS = 30_000;
 const MAX_VISUAL_QA_BASE64_BYTES = 2_400_000;
 
 export type AppVisualIssueCategory = AppVisualQaIssueTrace['category'];
 export type AppVisualIssue = AppVisualQaIssueTrace;
 export type AppVisualQaVerdict = AppVisualQaTrace;
+
+const BLOCKING_SEVERITIES = new Set(['blocking', 'critical', 'high', 'severe', 'error']);
 
 const VALID_CATEGORIES = new Set<AppVisualIssueCategory>([
   'contrast',
@@ -95,7 +98,8 @@ export function parseVisualQaResponse(
       if (!isRecord(raw)) continue;
       const message = typeof raw.message === 'string' ? raw.message.replace(/\s+/g, ' ').trim().slice(0, 320) : '';
       if (!message) continue;
-      const severity = raw.severity === 'blocking' ? 'blocking' : 'minor';
+      const rawSeverity = typeof raw.severity === 'string' ? raw.severity.trim().toLowerCase() : '';
+      const severity = BLOCKING_SEVERITIES.has(rawSeverity) ? 'blocking' : 'minor';
       const rawCat = typeof raw.category === 'string' ? raw.category.trim().toLowerCase() : 'layout';
       const category: AppVisualIssueCategory = VALID_CATEGORIES.has(rawCat as AppVisualIssueCategory)
         ? (rawCat as AppVisualIssueCategory)
@@ -106,9 +110,14 @@ export function parseVisualQaResponse(
     }
   }
 
+  const rawSummary = typeof parsed.summary === 'string' ? parsed.summary.replace(/\s+/g, ' ').trim().slice(0, 240) : '';
+  if (parsed.pass === false && issues.length === 0 && rawSummary) {
+    issues.push({ severity: 'blocking', screenshotId: fallbackId, category: 'layout', message: rawSummary });
+  }
+
   const hasBlocking = issues.some(item => item.severity === 'blocking');
-  const summary = typeof parsed.summary === 'string' && parsed.summary.trim()
-    ? parsed.summary.replace(/\s+/g, ' ').trim().slice(0, 240)
+  const summary = rawSummary
+    ? rawSummary
     : hasBlocking
       ? `Found ${issues.filter(item => item.severity === 'blocking').length} blocking visual defect(s).`
       : 'Visual review passed.';
@@ -140,6 +149,7 @@ export async function reviewAppVisuals(
     request?: string;
     previews: readonly AppPreviewScreenshot[];
     model?: string;
+    timeoutMs?: number;
     signal?: AbortSignal;
   },
 ): Promise<AppVisualQaVerdict | undefined> {
@@ -160,6 +170,9 @@ export async function reviewAppVisuals(
     })),
   });
 
+  const timeoutSignal = AbortSignal.timeout(input.timeoutMs ?? VISUAL_QA_TIMEOUT_MS);
+  const callSignal = input.signal ? AbortSignal.any([input.signal, timeoutSignal]) : timeoutSignal;
+
   try {
     const response = await inference.generate({
       purpose: 'app-visual-qa',
@@ -172,29 +185,53 @@ export async function reviewAppVisuals(
         data: shot.data,
       })),
       maxTokens: 1500,
-      signal: input.signal,
+      signal: callSignal,
     });
-    const parsed = parseVisualQaResponse(response.content, selected.map(shot => shot.id));
-    if (!parsed) return undefined;
+    const durationMs = Math.max(0, Date.now() - startedAt);
     const usage: TraceUsage | undefined = response.usage;
+    const parsed = parseVisualQaResponse(response.content, selected.map(shot => shot.id));
+    if (!parsed) {
+      return {
+        pass: true,
+        skipped: true,
+        summary: 'Visual review skipped (unstructured vision response).',
+        issues: [],
+        ...(response.model ? { model: response.model } : {}),
+        durationMs,
+        ...(usage ? { usage } : {}),
+      };
+    }
     return {
       pass: parsed.pass,
       summary: parsed.summary,
       issues: parsed.issues,
       ...(response.model ? { model: response.model } : {}),
-      durationMs: Math.max(0, Date.now() - startedAt),
+      durationMs,
       ...(usage ? { usage } : {}),
     };
   } catch (error) {
     if (error instanceof EntitlementError || input.signal?.aborted) throw error;
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const code = timeoutSignal.aborted
+      ? 'VISUAL_QA_TIMEOUT'
+      : typeof (error as { code?: unknown })?.code === 'string'
+        ? (error as { code: string }).code
+        : 'VISUAL_QA_UNAVAILABLE';
     // Visual QA is an enhancement layer: transient vision model/provider failures
-    // must never discard an already compiled and Playwright-verified app.
-    console.warn(
-      JSON.stringify({
-        event: 'app_visual_qa_skipped',
-        code: typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : 'VISUAL_QA_UNAVAILABLE',
-      }),
-    );
+    // or timeouts must never discard an already compiled and Playwright-verified app.
+    console.warn(JSON.stringify({ event: 'app_visual_qa_skipped', code }));
+    const partial = error instanceof InferenceError ? error.partialCompletion : undefined;
+    if (partial?.usage && partial.usage.totalTokens > 0) {
+      return {
+        pass: true,
+        skipped: true,
+        summary: `Visual review skipped (${code}).`,
+        issues: [],
+        ...(partial.model ? { model: partial.model } : {}),
+        durationMs,
+        usage: partial.usage,
+      };
+    }
     return undefined;
   }
 }

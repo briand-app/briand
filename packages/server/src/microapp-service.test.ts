@@ -1222,7 +1222,7 @@ test('MicroAppService runs multimodal visual QA on preview screenshots, self-hea
     },
   } as unknown as CloudCoordinator;
 
-  const workspace = new BackgroundWorkspace(coordinator, { inference, appVisualQaModel: 'google/gemini-3.1-flash-lite' });
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
   try {
     workspace.start();
     const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'visual-qa-build-1');
@@ -1248,12 +1248,108 @@ test('MicroAppService runs multimodal visual QA on preview screenshots, self-hea
     assert.equal(buildTrace.usage?.totalTokens, 160);
     assert.equal(buildTrace.usage?.cost, 0.002);
 
-    // Explicitly disabling visual QA (appVisualQaModel: '') skips screenshot critique completely.
+    // Explicitly disabling visual QA (models.appVisualQa: null) skips screenshot critique completely.
     visualQaCalls = 0;
-    const workspaceDisabled = new BackgroundWorkspace(coordinator, { inference, appVisualQaModel: '' });
+    const disabledInference: InferenceProvider = {
+      ...inference,
+      models: {
+        chat: 'test-visual-qa-builder',
+        catalog: 'test-visual-qa-builder',
+        appPlanning: 'test-visual-qa-builder',
+        appCode: 'test-visual-qa-builder',
+        appVisualQa: null,
+        specialist: 'test-visual-qa-builder',
+        webSearch: 'test-visual-qa-builder',
+      },
+    };
+    const workspaceDisabled = new BackgroundWorkspace(coordinator, { inference: disabledInference });
     workspaceDisabled.start();
     const jobDisabled = workspaceDisabled.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'visual-qa-disabled-1');
     await until(ledger, owner, jobDisabled.id, 'succeeded');
-    assert.equal(visualQaCalls, 0, 'Disabled appVisualQaModel skips visual QA even when previews exist');
+    assert.equal(visualQaCalls, 0, 'Disabled models.appVisualQa skips visual QA even when previews exist');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('MicroAppService falls back to the last Playwright-verified artifact if visual polish breaks the build', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'visual-fallback-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'visual-fallback-jobs.sqlite'), secret: 'visual-fallback-test-secret-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'visual-fallback-lots'), useBwrap: false });
+  const artifacts = new MicroAppArtifactStore({ rootDir: join(f.dir, 'visual-fallback-artifacts'), sandbox });
+
+  const samplePreviews = [
+    { id: 'desktop-dark', caption: 'Dark Mode', mimeType: 'image/jpeg' as const, width: 1280, height: 800, viewport: 'desktop' as const, data: Buffer.from('dark-shot').toString('base64') },
+  ];
+
+  let codeCalls = 0;
+  let firstVersionId = '';
+  const inference: InferenceProvider = {
+    model: 'test-visual-fallback',
+    run: async () => reply(JSON.stringify({
+      name: 'Events Safe',
+      description: 'Browse upcoming events.',
+      dataSources: [],
+      workflow: { outcome: 'View upcoming events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+    })),
+    generate: async input => {
+      if (input.purpose === 'app-visual-qa') {
+        return {
+          content: JSON.stringify({
+            pass: false,
+            summary: 'Dark mode button contrast issue.',
+            issues: [{ severity: 'blocking', screenshotId: 'desktop-dark', category: 'contrast', message: 'Low contrast button.' }],
+          }),
+          model: 'google/gemini-3.1-flash-lite',
+          reasoningDetails: [],
+          toolCalls: [],
+          usage: { promptTokens: 50, completionTokens: 15, totalTokens: 65 },
+          finishReason: 'stop',
+        };
+      }
+      codeCalls++;
+      if (codeCalls === 1) {
+        return reply(JSON.stringify({
+          tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main><h1>Working v1</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+          css: 'main{padding:16px}',
+        }));
+      }
+      // Every visual repair attempt outputs broken TSX that fails compilation.
+      return reply(JSON.stringify({
+        tsx: `import React from 'react'; export default function App() { const x: number = "broken"; return <main>{x}</main>; }`,
+        css: 'main{padding:16px}',
+      }));
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        const built = await artifacts.build(req.package);
+        if (!firstVersionId) firstVersionId = built.versionId;
+        return { ...built, previews: samplePreviews };
+      }
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'visual-fallback-1');
+    await until(ledger, owner, job.id, 'succeeded');
+
+    const result = ledger.get(owner, job.id).result as { versionId: string };
+    assert.ok(firstVersionId);
+    assert.equal(result.versionId, firstVersionId, 'Must ship the original verified artifact rather than failing after broken visual polish');
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });

@@ -152,6 +152,7 @@ export interface AppVisualQaIssueTrace {
 
 export interface AppVisualQaTrace {
   pass: boolean;
+  skipped?: boolean;
   summary: string;
   model?: string;
   durationMs: number;

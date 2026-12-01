@@ -184,11 +184,14 @@ export interface InferenceRequest {
   /** Trusted server hook; every specialist invocation must pass before inference. */
   beforeAgent?: (task: { role: string; task: string }, context: { signal: AbortSignal }) => Promise<void>;
 }
+export const DEFAULT_APP_VISUAL_QA_MODEL = 'google/gemini-3.1-flash-lite';
+
 export interface ModelRouting {
   chat: string;
   catalog: string;
   appPlanning: string;
   appCode: string;
+  appVisualQa?: string | null;
   specialist: string;
   webSearch: string;
 }
@@ -352,6 +355,7 @@ export class OpenRouterClient implements InferenceProvider {
       catalog: options.models?.catalog || options.model,
       appPlanning: options.models?.appPlanning || options.model,
       appCode: options.models?.appCode || options.model,
+      appVisualQa: options.models?.appVisualQa !== undefined ? options.models.appVisualQa : DEFAULT_APP_VISUAL_QA_MODEL,
       specialist: options.models?.specialist || options.model,
       webSearch: options.models?.webSearch || options.model,
     };
@@ -728,7 +732,7 @@ export class OpenRouterClient implements InferenceProvider {
       input.purpose === 'app-code'
         ? this.models.appCode
         : input.purpose === 'app-visual-qa'
-          ? 'google/gemini-3.1-flash-lite'
+          ? (this.models.appVisualQa || DEFAULT_APP_VISUAL_QA_MODEL)
           : input.purpose === 'capture'
             ? this.models.catalog
             : this.models.chat
@@ -760,7 +764,8 @@ export class OpenRouterClient implements InferenceProvider {
         purpose: input.purpose === 'app-code' || input.purpose === 'app-visual-qa' ? 'answer' : 'memory',
         jsonObject: input.purpose === 'app-code' || input.purpose === 'app-visual-qa' || input.purpose === 'capture' || input.purpose === 'memory',
         disableReasoning: input.purpose === 'app-code' || input.purpose === 'app-visual-qa',
-        excludeReasoning: false,
+        excludeReasoning: input.purpose === 'app-visual-qa',
+        ...(input.purpose === 'app-visual-qa' ? { temperature: 0 } : {}),
         reasoningEffort: input.reasoningEffort,
         model,
       },
@@ -770,7 +775,7 @@ export class OpenRouterClient implements InferenceProvider {
 
   private async complete(messages: ProviderMessage[], options: {
     signal?: AbortSignal; maxTokens: number; tools?: FunctionToolDefinition[];purpose?:'answer'|'specialist'|'memory';
-    jsonObject?: boolean; disableReasoning?: boolean; excludeReasoning?: boolean; reasoningEffort?: 'low' | 'medium' | 'high'; model?: string;
+    jsonObject?: boolean; disableReasoning?: boolean; excludeReasoning?: boolean; reasoningEffort?: 'low' | 'medium' | 'high'; temperature?: number; model?: string;
     onDelta?: (content: string) => void; onReasoning?: (content: string) => void;
   }): Promise<Completion> {
     if (!this.options.apiKey) throw new InferenceError('OpenRouter is not configured on the server.', 503, 'INFERENCE_UNCONFIGURED');
@@ -785,6 +790,7 @@ export class OpenRouterClient implements InferenceProvider {
       (this.options.fetch ?? fetch)(`${this.options.baseUrl ?? 'https://openrouter.ai/api/v1'}/chat/completions`, {
         method: 'POST', signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.options.apiKey}`, 'X-Title': 'Briand', 'x-enbox-usage-purpose': options.purpose ?? 'answer' },
         body: JSON.stringify({ model, messages, stream: true, stream_options: { include_usage: true }, max_tokens: options.maxTokens,
+          ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
           reasoning, ...(withJsonObject ? { response_format: { type: 'json_object' } } : {}), ...(options.tools?.length ? { tools: options.tools, tool_choice: 'auto' } : {}) }),
       });
     let response: Response;

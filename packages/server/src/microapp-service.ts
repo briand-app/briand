@@ -139,7 +139,7 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
   return { request, modules: [...new Set(value.modules)] as string[], ...(value.appId ? { appId: value.appId } : {}), ...(typeof value.suggestionId === 'string' ? { suggestionId: value.suggestionId.slice(0, 160) } : {}), publish: value.publish === true, ...(value.interactive === true ? { interactive: true } : {}), ...(value.writeModules !== undefined ? { writeModules: [...new Set(value.writeModules)] as string[] } : {}), ...(context ? { context } : {}), ...(value.clarifications ? { clarifications: value.clarifications } : {}), ...(value.modelVariant ? { modelVariant: value.modelVariant } : {}), ...(acceptRecordedApprovals && Array.isArray(value.approvedSourceBindings) ? { approvedSourceBindings: value.approvedSourceBindings.filter((key: unknown) => typeof key === 'string') } : {}) };
 }
 export class MicroAppService {
-  constructor(private readonly workspace: BackgroundWorkspace, private readonly options: { publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; searchTools?: () => readonly InferenceTool[]; appModelVariants?: readonly AppModelVariant[]; visualQaModel?: string } = {}) {}
+  constructor(private readonly workspace: BackgroundWorkspace, private readonly options: { publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; searchTools?: () => readonly InferenceTool[]; appModelVariants?: readonly AppModelVariant[] } = {}) {}
   resolveVariant(id?: string): AppModelVariant | undefined {
     return id ? this.options.appModelVariants?.find(variant => variant.id === id) : undefined;
   }
@@ -504,6 +504,16 @@ export class MicroAppService {
       let artifact: AppArtifact | undefined;
       if (state.artifact) artifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'read', appId: state.appId, versionId: state.artifact.versionId }, context.signal);
       let errors = state.repairDiagnostics ?? '';
+      // Keep the last compiled + Playwright-verified candidate so a failed visual polish never destroys a working app.
+      let lastVerified: { artifact: AppArtifact; source: { tsx: string; css: string } } | undefined;
+      const fallbackToVerified = (reason: string): AppArtifact | undefined => {
+        if (!lastVerified) return undefined;
+        state.source = lastVerified.source;
+        state.repairSource = undefined;
+        state.repairDiagnostics = undefined;
+        note('visual_repair_fallback', { reason });
+        return lastVerified.artifact;
+      };
       while (!artifact) {
         let pendingCodeAttempt: AppCodeAttemptTrace | undefined;
         if (!state.source) {
@@ -552,6 +562,10 @@ export class MicroAppService {
                 ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
               },
             });
+            if (!(error instanceof EntitlementError) && !context.signal.aborted) {
+              const restored = fallbackToVerified('GENERATION_FAILED');
+              if (restored) { artifact = restored; break; }
+            }
             throw error;
           }
           const truncated = generation.finishReason === 'length';
@@ -577,6 +591,8 @@ export class MicroAppService {
             if ((state.formatRepairs ?? 0) >= MAX_FORMAT_REPAIRS) {
               pendingCodeAttempt.buildCheck = { ok: false, code: formatCode, diagnostics: 'Format repair budget exhausted.' };
               state.codeAttempts!.push(pendingCodeAttempt);
+              const restored = fallbackToVerified(formatCode);
+              if (restored) { artifact = restored; break; }
               state.exhausted = true; context.checkpoint('build_failed', state); note('failed', { kind: 'format' });
               throw new JobExecutionError('INVALID_APP_SOURCE', 'Briand could not finish writing this app. Try again, or ask for something simpler.', false);
             }
@@ -627,6 +643,8 @@ export class MicroAppService {
             problems: (errors.match(/App\.tsx line \d+:|^\d+\.\s+\[[A-Z_]+\]/gm) ?? []).length,
           });
           if ((state.repairs ?? 0) >= MAX_SOURCE_REPAIRS) {
+            const restored = fallbackToVerified(buildCode);
+            if (restored) { artifact = restored; break; }
             state.exhausted = true; state.repairDiagnostics = errors; state.repairSource = state.source; state.source = undefined;
             context.checkpoint('build_failed', state); note('failed', { kind: repairKind });
             throw new JobExecutionError('APP_BUILD_INVALID', 'Briand wrote this app but could not get it working after several fixes. Try again, or simplify what you asked for.', false);
@@ -638,9 +656,10 @@ export class MicroAppService {
           continue;
         }
         let visualQa: AppVisualQaVerdict | undefined;
+        const configuredVisualQaModel = this.workspace.inference!.models?.appVisualQa;
         if (
           artifact.previews?.length &&
-          this.options.visualQaModel !== '' &&
+          configuredVisualQaModel !== null &&
           (state.visualRepairs ?? 0) < MAX_VISUAL_REPAIRS &&
           (state.repairs ?? 0) < MAX_SOURCE_REPAIRS
         ) {
@@ -651,7 +670,7 @@ export class MicroAppService {
               description: state.manifest.description,
               request: input.request,
               previews: artifact.previews,
-              model: this.options.visualQaModel || DEFAULT_APP_VISUAL_QA_MODEL,
+              model: configuredVisualQaModel || DEFAULT_APP_VISUAL_QA_MODEL,
               signal: context.signal,
             });
           } catch (error) {
@@ -662,10 +681,14 @@ export class MicroAppService {
             throw error;
           }
         }
+        const attachVisualQa = (verdict: AppVisualQaVerdict) => {
+          const target = pendingCodeAttempt ?? (state.codeAttempts!.length ? state.codeAttempts![state.codeAttempts!.length - 1] : undefined);
+          if (target && !target.visualQa) target.visualQa = verdict;
+        };
         if (visualQa && !visualQa.pass) {
           errors = formatVisualIssuesForRepair(visualQa.issues);
+          attachVisualQa(visualQa);
           if (pendingCodeAttempt) {
-            pendingCodeAttempt.visualQa = visualQa;
             pendingCodeAttempt.buildCheck = { ok: false, code: 'APP_VISUAL_QA_FAILED', diagnostics: errors };
             state.codeAttempts!.push(pendingCodeAttempt);
           }
@@ -674,17 +697,18 @@ export class MicroAppService {
             attempt: (state.repairs ?? 0) + 1,
             problems: visualQa.issues.filter(item => item.severity === 'blocking').length,
           });
+          lastVerified = { artifact, source: state.source! };
           state.repairDiagnostics = errors;
           state.repairSource = state.source;
           state.repairs = (state.repairs ?? 0) + 1;
           state.visualRepairs = (state.visualRepairs ?? 0) + 1;
           state.source = undefined;
           artifact = undefined;
-          context.checkpoint('repairing_source', state);
+          context.checkpoint('polishing_app_visuals', state);
           continue;
         }
+        if (visualQa) attachVisualQa(visualQa);
         if (pendingCodeAttempt) {
-          if (visualQa) pendingCodeAttempt.visualQa = visualQa;
           pendingCodeAttempt.buildCheck = { ok: true };
           state.codeAttempts!.push(pendingCodeAttempt);
         }
