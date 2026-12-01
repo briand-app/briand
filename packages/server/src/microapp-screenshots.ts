@@ -3,11 +3,21 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { extname, resolve, sep } from 'node:path';
+import { extname, join, resolve, sep } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright-core';
-import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
+import {
+  sanitizeAppVerificationChecks,
+  type AppPreviewScreenshot,
+  type AppRuntimeCheck,
+  type AppRuntimeCheckResult,
+} from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
+import {
+  collectWorkspaceSnapshot,
+  extractFixtureDisplayTokens,
+  runAppIntentChecks,
+} from './microapp-intent-checks.js';
 
 export const MAX_PREVIEW_SCREENSHOTS = 6;
 export const MAX_PREVIEW_BYTES_EACH = 400_000;
@@ -20,10 +30,13 @@ export type AppRuntimeIssueCode =
   | 'PAGE_ERROR'
   | 'CONSOLE_ERROR'
   | 'BLANK_RENDER'
+  | 'MISSING_DEMO_DATA'
+  | 'EMPTY_MAP'
   | 'RUNAWAY_FETCH_LOOP'
   | 'COLLAPSED_MAP'
   | 'MOBILE_OVERFLOW'
-  | 'BROKEN_SPLASH';
+  | 'BROKEN_SPLASH'
+  | 'INTENT_CHECK_FAILED';
 
 export interface AppRuntimeIssue {
   severity: 'error' | 'warning';
@@ -34,6 +47,7 @@ export interface AppRuntimeIssue {
 export interface AppPreviewCaptureReport {
   previews: AppPreviewScreenshot[];
   issues: AppRuntimeIssue[];
+  checks: AppRuntimeCheckResult[];
   timedOut: boolean;
 }
 
@@ -550,9 +564,17 @@ async function waitForAppSettled(page: Page, settleMs = 550): Promise<void> {
 
 export async function captureAppPreviewsWithReport(
   distDir: string,
-  options?: { manifest?: PersonalAppManifest; requireWalletUi?: boolean; timeoutMs?: number; maxScreenshots?: number },
+  options?: {
+    manifest?: PersonalAppManifest;
+    requireWalletUi?: boolean;
+    verificationChecks?: readonly AppRuntimeCheck[];
+    timeoutMs?: number;
+    maxScreenshots?: number;
+  },
 ): Promise<AppPreviewCaptureReport> {
-  const timeoutMs = Math.max(5_000, options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const verificationChecks = sanitizeAppVerificationChecks(options?.verificationChecks);
+  const defaultTimeout = verificationChecks.length > 0 ? 55_000 : DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Math.max(5_000, options?.timeoutMs ?? defaultTimeout);
   const maxScreenshots = Math.max(1, Math.min(MAX_PREVIEW_SCREENSHOTS, options?.maxScreenshots ?? MAX_PREVIEW_SCREENSHOTS));
 
   let timedOut = false;
@@ -561,6 +583,7 @@ export async function captureAppPreviewsWithReport(
   let context: BrowserContext | undefined;
   const shots: AppPreviewScreenshot[] = [];
   const issues: AppRuntimeIssue[] = [];
+  let checkResults: AppRuntimeCheckResult[] = [];
   const seenIssueKeys = new Set<string>();
   const addIssue = (issue: AppRuntimeIssue) => {
     const key = `${issue.code}:${issue.message}`;
@@ -572,6 +595,19 @@ export async function captureAppPreviewsWithReport(
     countsByUrl: new Map(),
     totalNonTileApiRequests: 0,
   };
+  let uncaughtErrorCount = 0;
+  let latestUncaughtError: string | undefined;
+
+  let demoDisplayTokens: string[] = [];
+  let demoRecordCount = 0;
+  try {
+    const parsedFixtures: unknown = JSON.parse(await readFile(join(distDir, 'fixtures.json'), 'utf8'));
+    const extracted = extractFixtureDisplayTokens(parsedFixtures);
+    demoDisplayTokens = extracted.tokens;
+    demoRecordCount = extracted.recordCount;
+  } catch {
+    // Missing or unreadable fixtures.json simply skips automatic demo-data grounding checks.
+  }
 
   const timer = setTimeout(() => {
     timedOut = true;
@@ -589,7 +625,7 @@ export async function captureAppPreviewsWithReport(
       ...(executablePath ? { executablePath } : {}),
       args: CHROMIUM_ARGS,
     });
-    if (timedOut) return { previews: sanitizePreviewScreenshots(shots), issues, timedOut };
+    if (timedOut) return { previews: sanitizePreviewScreenshots(shots), issues, checks: checkResults, timedOut };
 
     const seenHashes = new Set<string>();
     let totalBytes = 0;
@@ -642,6 +678,8 @@ export async function captureAppPreviewsWithReport(
     page.on('pageerror', err => {
       const msg = (err?.message || String(err)).replace(/\s+/g, ' ').trim().slice(0, 400);
       if (msg) {
+        uncaughtErrorCount += 1;
+        latestUncaughtError = msg;
         addIssue({
           severity: 'error',
           code: 'PAGE_ERROR',
@@ -653,6 +691,8 @@ export async function captureAppPreviewsWithReport(
       if (msg.type() !== 'error') return;
       const text = msg.text().replace(/\s+/g, ' ').trim().slice(0, 400);
       if (!text || !FATAL_CONSOLE_ERROR_PATTERN.test(text)) return;
+      uncaughtErrorCount += 1;
+      latestUncaughtError = text;
       addIssue({
         severity: 'error',
         code: 'CONSOLE_ERROR',
@@ -663,7 +703,26 @@ export async function captureAppPreviewsWithReport(
 
     await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
     await waitForAppSettled(page, 600);
-    if (timedOut) return { previews: sanitizePreviewScreenshots(shots), issues, timedOut };
+    if (timedOut) return { previews: sanitizePreviewScreenshots(shots), issues, checks: checkResults, timedOut };
+
+    const renderedWorkspaceTexts: string[] = [];
+    const inspectMapMarkers = async (viewLabel: string) => {
+      const snap = await collectWorkspaceSnapshot(page).catch(() => undefined);
+      if (!snap) return;
+      if (snap.text) renderedWorkspaceTexts.push(snap.text);
+      if (snap.nonCollapsedMaps > 0 && snap.markerCount === 0 && demoRecordCount > 0 && !timedOut) {
+        await page.waitForTimeout(650);
+        const retrySnap = await collectWorkspaceSnapshot(page).catch(() => undefined);
+        if (retrySnap?.text) renderedWorkspaceTexts.push(retrySnap.text);
+        if (retrySnap && retrySnap.nonCollapsedMaps > 0 && retrySnap.markerCount === 0) {
+          addIssue({
+            severity: 'error',
+            code: 'EMPTY_MAP',
+            message: `Leaflet map on ${viewLabel} rendered 0 markers or overlay features despite ${demoRecordCount} demo record(s). Plot saved coordinates (or offline-safe geocoded pins) onto the Leaflet map using L.divIcon or L.circleMarker and verify [lat, lng] coordinate order.`,
+          });
+        }
+      }
+    };
 
     const desktopHealth = await inspectDomHealth(page).catch(() => undefined);
     if (desktopHealth?.runtimeError) {
@@ -685,6 +744,9 @@ export async function captureAppPreviewsWithReport(
         code: 'COLLAPSED_MAP',
         message: `Leaflet map container (.leaflet-container) rendered with collapsed dimensions (${collapsed.width}x${collapsed.height}px) on desktop overview. Give the map container an explicit non-zero height (e.g. min-height: 420px; height: 100%) and call map.invalidateSize().`,
       });
+    }
+    if (!desktopHealth?.runtimeError && !desktopHealth?.blank) {
+      await inspectMapMarkers('desktop overview');
     }
 
     // 1. Desktop overview (sample data).
@@ -740,6 +802,9 @@ export async function captureAppPreviewsWithReport(
           message: `Leaflet map container (.leaflet-container) rendered with collapsed dimensions (${collapsed.width}x${collapsed.height}px) after switching to "${next.label}". Mount the map inside a dedicated child component with an explicit non-zero height and call map.invalidateSize().`,
         });
       }
+      if (!tabHealth?.runtimeError && !tabHealth?.blank) {
+        await inspectMapMarkers(`"${next.label}" view`);
+      }
       const captured = await takeShot(
         page,
         `desktop-${slugId(next.label, `view-${step + 1}`)}`,
@@ -748,6 +813,20 @@ export async function captureAppPreviewsWithReport(
         DESKTOP_VIEWPORT,
       );
       if (captured) interactiveCaptured += 1;
+    }
+
+    // Automatic sample-data grounding: confirm at least one real fixture value rendered across overview or secondary tabs.
+    const hasCrashOrBlank = issues.some(item => item.code === 'PAGE_ERROR' || item.code === 'BLANK_RENDER');
+    if (!hasCrashOrBlank && !timedOut && demoDisplayTokens.length > 0 && renderedWorkspaceTexts.length > 0) {
+      const corpusLower = renderedWorkspaceTexts.join(' ').toLowerCase();
+      const matchedAnyFixture = demoDisplayTokens.some(token => corpusLower.includes(token.toLowerCase()));
+      if (!matchedAnyFixture) {
+        addIssue({
+          severity: 'error',
+          code: 'MISSING_DEMO_DATA',
+          message: `App did not render any sample records from demo fixtures (expected at least one of: ${demoDisplayTokens.slice(0, 4).map(t => `"${t}"`).join(', ')}) on desktop overview or secondary views. Ensure useRecords()/useChildRecords() results display immediately on first load without hidden default date/status filters or mismatched schema field names.`,
+        });
+      }
     }
 
     // Check for runaway repeated external fetches (e.g. infinite geocoding useEffect retry loop).
@@ -811,15 +890,38 @@ export async function captureAppPreviewsWithReport(
       }
     }
 
+    // 6. App-specific declarative intent checks (run after clean preview screenshots so write checks stay isolated).
+    if (verificationChecks.length > 0 && !timedOut && !hasCrashOrBlank) {
+      await page.emulateMedia({ colorScheme: 'light' }).catch(() => {});
+      await page.setViewportSize(DESKTOP_VIEWPORT).catch(() => {});
+      checkResults = await runAppIntentChecks(page, started.baseUrl, verificationChecks, {
+        isTimedOut: () => timedOut,
+        waitForSettled: waitForAppSettled,
+        getUncaughtErrorCount: () => uncaughtErrorCount,
+        getLatestUncaughtError: () => latestUncaughtError,
+      });
+      for (const result of checkResults) {
+        if (!result.passed) {
+          addIssue({
+            severity: 'error',
+            code: 'INTENT_CHECK_FAILED',
+            message: `Intent check "${result.id}" (${result.description}) failed: ${result.detail ?? 'assertion failed'}`,
+          });
+        }
+      }
+    }
+
     return {
       previews: sanitizePreviewScreenshots(shots),
       issues,
+      checks: checkResults,
       timedOut,
     };
   } catch {
     return {
       previews: sanitizePreviewScreenshots(shots),
       issues,
+      checks: checkResults,
       timedOut,
     };
   } finally {
@@ -834,7 +936,13 @@ export async function captureAppPreviewsWithReport(
 
 export async function captureAppPreviews(
   distDir: string,
-  options?: { manifest?: PersonalAppManifest; requireWalletUi?: boolean; timeoutMs?: number; maxScreenshots?: number },
+  options?: {
+    manifest?: PersonalAppManifest;
+    requireWalletUi?: boolean;
+    verificationChecks?: readonly AppRuntimeCheck[];
+    timeoutMs?: number;
+    maxScreenshots?: number;
+  },
 ): Promise<AppPreviewScreenshot[]> {
   const report = await captureAppPreviewsWithReport(distDir, options);
   return report.previews;

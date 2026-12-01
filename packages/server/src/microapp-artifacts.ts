@@ -6,7 +6,7 @@ import { gzipSync } from 'node:zlib';
 import Ajv from 'ajv';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-import { MAX_APP_BUILD_BYTES, type AppArtifact, type AppBuildPackage } from '@briand/shared/app-artifacts';
+import { MAX_APP_BUILD_BYTES, sanitizeAppVerificationChecks, type AppArtifact, type AppBuildPackage } from '@briand/shared/app-artifacts';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
@@ -208,14 +208,20 @@ export class MicroAppArtifactStore {
     if (!isRecord(input) || !isRecord(input.manifest) || !identifier(input.manifest.appId) || input.manifest.runtimeVersion !== 1 || !Array.isArray(input.modules) || !input.modules.length || !isRecord(input.source) || typeof input.source.tsx !== 'string' || input.source.tsx.length > 128_000 || typeof input.source.css !== 'string' || input.source.css.length > 60_000 || Buffer.byteLength(JSON.stringify(input)) > MAX_APP_BUILD_BYTES) throw new MicroAppBuildError('Invalid or oversized app source package.', 'INVALID_APP_PACKAGE');
     const unsafeCss = /expression\s*\(|(?<![\w-])behavior\s*:|url\s*\(\s*["']?\s*javascript:/i.exec(input.source.css);
     if (unsafeCss) throw new MicroAppBuildError(`App styles cannot use ${unsafeCss[0].replace(/\s+/g, '')}.`, 'APP_EXTERNAL_CSS');
-    input = { ...input, modules: input.modules.map(module => ({
-      ...module,
-      // The host and validator both resolve schemas by URI from module.schemas.
-      paths: module.paths.map(({ schema: _inlineSchema, ...path }) => {
-        const parent = appPathParent(module, path.path);
-        return parent ? { ...path, parentModule: parent.module, parentPath: parent.path } : path;
-      }),
-    })) };
+    const { verificationChecks: rawChecks, ...restInput } = input;
+    const sanitizedChecks = sanitizeAppVerificationChecks(rawChecks);
+    input = {
+      ...restInput,
+      ...(sanitizedChecks.length ? { verificationChecks: sanitizedChecks } : {}),
+      modules: input.modules.map(module => ({
+        ...module,
+        // The host and validator both resolve schemas by URI from module.schemas.
+        paths: module.paths.map(({ schema: _inlineSchema, ...path }) => {
+          const parent = appPathParent(module, path.path);
+          return parent ? { ...path, parentModule: parent.module, parentPath: parent.path } : path;
+        }),
+      })),
+    };
     this.fingerprint ??= (async () => {
       const templateDir = this.options.templateDir ?? MICROAPP_TEMPLATE_DIR;
       const texts = await Promise.all(templateFiles.map(name => readFile(join(templateDir, name), 'utf8')));
@@ -372,6 +378,7 @@ export class MicroAppArtifactStore {
         const report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
           manifest: input.manifest,
           requireWalletUi: input.requireWalletUi,
+          ...(input.verificationChecks?.length ? { verificationChecks: input.verificationChecks } : {}),
         }).catch(() => undefined);
         if (report) {
           const blocking = report.issues.filter(issue => issue.severity === 'error');

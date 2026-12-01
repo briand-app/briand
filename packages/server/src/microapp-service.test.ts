@@ -1058,6 +1058,8 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUC
 
   let buildCalls = 0;
   let genCount = 0;
+  const seenBuildPackages: any[] = [];
+  const seenGenPrompts: any[] = [];
   const seenRepairPrompts: any[] = [];
   const inference: InferenceProvider = {
     model: 'test-runtime-repair',
@@ -1065,11 +1067,26 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUC
       name: 'Events Map',
       description: 'Browse upcoming events.',
       dataSources: [],
+      verificationChecks: [
+        {
+          id: 'open-map-pins',
+          description: 'Switch to Map view and verify event pins render',
+          steps: [{ action: 'click', target: 'Map', role: 'tab' }],
+          expect: [{ kind: 'map_markers', minCount: 1 }, { kind: 'no_alert_error' }],
+        },
+        {
+          id: 'secret-leak-dropped',
+          description: 'Should be dropped by credential filter',
+          steps: [{ action: 'fill', target: 'Note', value: 'sk-ant-api03-secretvalue12345678901234567890' }],
+          expect: [{ kind: 'no_alert_error' }],
+        },
+      ],
       workflow: { outcome: 'View upcoming events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
     })),
     generate: async input => {
       genCount++;
       const payload = JSON.parse(input.prompt);
+      seenGenPrompts.push(payload);
       if (genCount > 1) {
         assert.equal(input.system, APP_REPAIR_INSTRUCTIONS);
         seenRepairPrompts.push(payload);
@@ -1087,9 +1104,10 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUC
     appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
       if (req.operation === 'build') {
         buildCalls++;
+        seenBuildPackages.push(req.package);
         if (buildCalls === 1) {
           throw new MicroAppBuildError(
-            'The built app failed headless runtime verification in demo mode.\n1. [RUNAWAY_FETCH_LOOP] photon.komoot.io requested 8 times.',
+            'The built app failed headless runtime verification in demo mode.\n1. [INTENT_CHECK_FAILED] Intent check "open-map-pins" failed: Expected at least 1 map marker.\n2. [RUNAWAY_FETCH_LOOP] photon.komoot.io requested 8 times.',
             'APP_RUNTIME_INVALID',
             422,
           );
@@ -1107,7 +1125,12 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUC
 
     assert.equal(buildCalls, 2);
     assert.equal(genCount, 2);
+    assert.equal(seenGenPrompts[0].verificationChecks?.length, 1, 'Initial generation receives sanitized verificationChecks with leaked credentials stripped.');
+    assert.equal(seenGenPrompts[0].verificationChecks[0].id, 'open-map-pins');
+    assert.equal(seenBuildPackages[0].verificationChecks?.length, 1, 'Build package carries planned verificationChecks to the builder.');
     assert.equal(seenRepairPrompts.length, 1);
+    assert.equal(seenRepairPrompts[0].verificationChecks?.length, 1, 'Repair prompt retains planned verificationChecks.');
+    assert.match(seenRepairPrompts[0].repairDiagnostics, /\[INTENT_CHECK_FAILED\]/);
     assert.match(seenRepairPrompts[0].repairDiagnostics, /\[RUNAWAY_FETCH_LOOP\]/);
     const traces = await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'trace');
     const buildTrace = traces.find(row => row.data.traceId === job.id)?.data as any;
