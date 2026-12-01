@@ -8,8 +8,8 @@ import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
-import { MicroAppArtifactStore } from './microapp-artifacts.js';
-import { DESKTOP_VIEWPORT, MOBILE_VIEWPORT, sanitizePreviewScreenshots } from './microapp-screenshots.js';
+import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
+import { DESKTOP_VIEWPORT, formatRuntimeIssuesForRepair, MOBILE_VIEWPORT, sanitizePreviewScreenshots } from './microapp-screenshots.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
 function createMapTabsBuildPackage(): AppBuildPackage {
@@ -165,6 +165,120 @@ test('MicroAppArtifactStore captures desktop, mobile, interactive view, dark mod
     const persisted = await shotStore.read(withShots.appId, withShots.versionId);
     assert.equal(persisted.previews?.length, withShots.previews!.length);
     assert.equal(persisted.digest, plain.digest);
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('formatRuntimeIssuesForRepair highlights blocking runtime diagnostics cleanly', () => {
+  const formatted = formatRuntimeIssuesForRepair([
+    { severity: 'error', code: 'PAGE_ERROR', message: 'Uncaught TypeError: Cannot read properties of undefined' },
+    { severity: 'error', code: 'RUNAWAY_FETCH_LOOP', message: 'Runaway network loop detected: https://photon.komoot.io/api/?q=Miami was requested 9 times' },
+  ]);
+  assert.match(formatted, /failed headless runtime verification/i);
+  assert.match(formatted, /1\. \[PAGE_ERROR\]/);
+  assert.match(formatted, /2\. \[RUNAWAY_FETCH_LOOP\]/);
+});
+
+test('MicroAppArtifactStore rejects apps with runaway fetch loops, collapsed Leaflet maps, or severe mobile overflow during headless verification', async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'briand-runtime-checks-'));
+  try {
+    const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'lots'), useBwrap: false });
+    const store = new MicroAppArtifactStore({ rootDir: join(baseDir, 'shots'), sandbox, capturePreviews: true });
+    const base = createMapTabsBuildPackage();
+
+    // 1. Runaway fetch loop + collapsed 0px Leaflet map + severe mobile horizontal overflow.
+    const buggyLayoutAndLoop: AppBuildPackage = {
+      ...base,
+      manifest: { ...base.manifest, appId: 'app-runtime-defect-loop' },
+      source: {
+        tsx: `import { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { useWallet } from './bridge';
+
+export default function App() {
+  const wallet = useWallet();
+  const [busy, setBusy] = useState(false);
+  const mapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!wallet.demo) return;
+    if (busy) return;
+    setBusy(true);
+    fetch('https://photon.komoot.io/api/?q=Looping+Venue+Miami&limit=1')
+      .catch(() => {})
+      .finally(() => { setTimeout(() => setBusy(false), 30); });
+  }, [wallet.demo, busy]);
+
+  useEffect(() => {
+    if (!mapRef.current) return;
+    const map = L.map(mapRef.current).setView([25.7743, -80.1918], 12);
+    return () => { map.remove(); };
+  }, []);
+
+  if (!wallet.connected && !wallet.demo) {
+    return <main><button type="button" onClick={() => wallet.connect()}>Connect</button></main>;
+  }
+  return (
+    <main className="wide-shell">
+      <h1>Broken Map & Loop</h1>
+      <div ref={mapRef} className="collapsed-map" />
+      <div className="too-wide">Wide overflowing content</div>
+    </main>
+  );
+}
+`,
+        css: `
+.wide-shell { font-family: system-ui, sans-serif; padding: 16px; }
+.collapsed-map { width: 100%; height: 0px; }
+.too-wide { width: 920px; }
+`,
+      },
+    };
+
+    await assert.rejects(
+      store.build(buggyLayoutAndLoop),
+      (err: unknown) => {
+        assert.ok(err instanceof MicroAppBuildError, `Expected MicroAppBuildError, got ${String(err)}`);
+        assert.equal(err.code, 'APP_RUNTIME_INVALID');
+        assert.equal(err.status, 422);
+        assert.match(err.message, /\[RUNAWAY_FETCH_LOOP\]/);
+        assert.match(err.message, /\[COLLAPSED_MAP\]/);
+        assert.match(err.message, /\[MOBILE_OVERFLOW\]/);
+        return true;
+      },
+    );
+
+    // 2. Uncaught runtime crash + blank render.
+    const crashingApp: AppBuildPackage = {
+      ...base,
+      manifest: { ...base.manifest, appId: 'app-runtime-defect-crash' },
+      source: {
+        tsx: `import { useWallet } from './bridge';
+export default function App() {
+  const wallet = useWallet();
+  if (!wallet.connected && !wallet.demo) {
+    return <main><button type="button" onClick={() => wallet.connect()}>Connect</button></main>;
+  }
+  const missing: { nested?: { title: string } } = {};
+  return <main>{missing.nested!.title}</main>;
+}
+`,
+        css: 'main { padding: 16px; }',
+      },
+    };
+
+    await assert.rejects(
+      store.build(crashingApp),
+      (err: unknown) => {
+        assert.ok(err instanceof MicroAppBuildError, `Expected MicroAppBuildError, got ${String(err)}`);
+        assert.equal(err.code, 'APP_RUNTIME_INVALID');
+        assert.equal(err.status, 422);
+        assert.match(err.message, /\[PAGE_ERROR\]/);
+        return true;
+      },
+    );
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }

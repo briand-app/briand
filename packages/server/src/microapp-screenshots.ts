@@ -16,6 +16,42 @@ export const MAX_PREVIEW_BYTES_TOTAL = 2_400_000;
 export const DESKTOP_VIEWPORT = { width: 1280, height: 800 } as const;
 export const MOBILE_VIEWPORT = { width: 390, height: 844 } as const;
 
+export type AppRuntimeIssueCode =
+  | 'PAGE_ERROR'
+  | 'CONSOLE_ERROR'
+  | 'BLANK_RENDER'
+  | 'RUNAWAY_FETCH_LOOP'
+  | 'COLLAPSED_MAP'
+  | 'MOBILE_OVERFLOW'
+  | 'BROKEN_SPLASH';
+
+export interface AppRuntimeIssue {
+  severity: 'error' | 'warning';
+  code: AppRuntimeIssueCode;
+  message: string;
+}
+
+export interface AppPreviewCaptureReport {
+  previews: AppPreviewScreenshot[];
+  issues: AppRuntimeIssue[];
+  timedOut: boolean;
+}
+
+const RUNAWAY_SAME_URL_THRESHOLD = 6;
+const RUNAWAY_TOTAL_API_THRESHOLD = 40;
+const MOBILE_OVERFLOW_TOLERANCE_PX = 48;
+const FATAL_CONSOLE_ERROR_PATTERN =
+  /\b(?:maximum update depth exceeded|too many re-renders|invalid hook call|uncaught|typeerror|referenceerror|rangeerror|syntaxerror|objects are not valid as a react child|map container is already initialized|map container not found)\b/i;
+
+export function formatRuntimeIssuesForRepair(issues: readonly AppRuntimeIssue[]): string {
+  const blocking = issues.filter(item => item.severity === 'error');
+  const list = blocking.length ? blocking : issues;
+  return [
+    'The built app failed headless runtime verification in demo mode. Fix every runtime issue below while preserving working features:',
+    ...list.slice(0, 12).map((issue, idx) => `${idx + 1}. [${issue.code}] ${issue.message}`),
+  ].join('\n');
+}
+
 const DEFAULT_TIMEOUT_MS = 45_000;
 const CHROMIUM_ARGS = [
   '--no-sandbox',
@@ -377,20 +413,130 @@ function slugId(label: string, fallback: string): string {
   return cleaned || fallback;
 }
 
-async function attachOfflineRoutes(page: Page, baseUrl: string): Promise<void> {
-  await page.route('https://**', route => void fulfillOfflineRoute(route, route.request().url()));
-  await page.route('http://**', route => {
-    const url = route.request().url();
-    if (url.startsWith(`${baseUrl}/`) || url === baseUrl) {
-      return void route.continue();
+interface ExternalRequestTracker {
+  countsByUrl: Map<string, number>;
+  totalNonTileApiRequests: number;
+}
+
+function recordExternalRequest(tracker: ExternalRequestTracker, rawUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return;
+  }
+  if (isMapTileRequest(parsed)) return;
+  const key = `${parsed.origin}${parsed.pathname}${parsed.search}`.slice(0, 300);
+  tracker.totalNonTileApiRequests += 1;
+  tracker.countsByUrl.set(key, (tracker.countsByUrl.get(key) ?? 0) + 1);
+}
+
+async function attachOfflineRoutes(
+  context: BrowserContext,
+  baseUrl: string,
+  tracker: ExternalRequestTracker,
+): Promise<void> {
+  const localOrigin = new URL(baseUrl).origin;
+  await context.route(
+    url => url.protocol === 'https:' || (url.protocol === 'http:' && url.origin !== localOrigin),
+    route => {
+      const url = route.request().url();
+      recordExternalRequest(tracker, url);
+      if (url.startsWith('https://')) {
+        void fulfillOfflineRoute(route, url);
+      } else {
+        void route.abort();
+      }
+    },
+  );
+}
+
+async function inspectDomHealth(
+  page: Page,
+  options: { checkMobileOverflow?: boolean; allowWelcome?: boolean } = {},
+): Promise<{
+  blank: boolean;
+  runtimeError?: string;
+  collapsedMaps: Array<{ width: number; height: number }>;
+  mobileOverflowPx: number;
+  scrollWidth: number;
+  innerWidth: number;
+  hasVisibleButton: boolean;
+}> {
+  return page.evaluate(({ checkOverflow, allowWelcome }) => {
+    const dot = document.getElementById('runtime-dot');
+    const welcomeStatus = document.getElementById('runtime-welcome-status');
+    const isRuntimeError = dot?.dataset.state === 'error' || welcomeStatus?.dataset.tone === 'error';
+    const rawRuntimeError = isRuntimeError
+      ? (
+        document.getElementById('runtime-status')?.textContent ||
+        document.getElementById('runtime-dock-status')?.textContent ||
+        document.querySelector('#app [role="alert"]')?.textContent ||
+        'The app could not render.'
+      ).replace(/\s+/g, ' ').trim().slice(0, 400)
+      : undefined;
+
+    const app = document.getElementById('app');
+    const welcome = document.getElementById('runtime-welcome');
+    const visibleRoot =
+      app && !app.hidden
+        ? app
+        : allowWelcome && welcome && !welcome.hidden
+          ? welcome
+          : null;
+
+    let blank = true;
+    let hasVisibleButton = false;
+    if (visibleRoot) {
+      const rect = visibleRoot.getBoundingClientRect();
+      const textLen = (visibleRoot.innerText || visibleRoot.textContent || '').trim().length;
+      const mediaCount = visibleRoot.querySelectorAll('svg, canvas, img, .leaflet-container').length;
+      blank = rect.height < 24 || (textLen === 0 && mediaCount === 0);
+
+      for (const btn of Array.from(visibleRoot.querySelectorAll<HTMLElement>('button, [role="button"]'))) {
+        if (btn.closest('#runtime-dock') || btn.closest('[hidden]')) continue;
+        const style = getComputedStyle(btn);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+        const bRect = btn.getBoundingClientRect();
+        if (bRect.width >= 16 && bRect.height >= 16) {
+          hasVisibleButton = true;
+          break;
+        }
+      }
     }
-    return void route.abort();
-  });
+
+    const collapsedMaps: Array<{ width: number; height: number }> = [];
+    for (const mapEl of Array.from(document.querySelectorAll<HTMLElement>('.leaflet-container'))) {
+      if (mapEl.closest('[hidden]')) continue;
+      const style = getComputedStyle(mapEl);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const mRect = mapEl.getBoundingClientRect();
+      if (mRect.width < 80 || mRect.height < 80) {
+        collapsedMaps.push({ width: Math.round(mRect.width), height: Math.round(mRect.height) });
+      }
+    }
+
+    const scrollWidth = Math.round(document.documentElement.scrollWidth);
+    const innerWidth = Math.round(window.innerWidth);
+    const mobileOverflowPx = checkOverflow ? Math.max(0, scrollWidth - innerWidth) : 0;
+
+    return {
+      blank,
+      ...(rawRuntimeError ? { runtimeError: rawRuntimeError } : {}),
+      collapsedMaps,
+      mobileOverflowPx,
+      scrollWidth,
+      innerWidth,
+      hasVisibleButton,
+    };
+  }, { checkOverflow: Boolean(options.checkMobileOverflow), allowWelcome: Boolean(options.allowWelcome) });
 }
 
 async function waitForAppSettled(page: Page, settleMs = 550): Promise<void> {
   await page.waitForFunction(
     () => {
+      if (document.getElementById('runtime-dot')?.dataset.state === 'error') return true;
+      if (document.getElementById('runtime-welcome-status')?.dataset.tone === 'error') return true;
       const app = document.getElementById('app');
       if (app && !app.hidden && (app.children.length > 0 || (app.textContent?.trim().length ?? 0) > 0)) return true;
       const welcome = document.getElementById('runtime-welcome');
@@ -402,10 +548,10 @@ async function waitForAppSettled(page: Page, settleMs = 550): Promise<void> {
   await page.waitForTimeout(settleMs);
 }
 
-export async function captureAppPreviews(
+export async function captureAppPreviewsWithReport(
   distDir: string,
-  options?: { manifest?: PersonalAppManifest; timeoutMs?: number; maxScreenshots?: number },
-): Promise<AppPreviewScreenshot[]> {
+  options?: { manifest?: PersonalAppManifest; requireWalletUi?: boolean; timeoutMs?: number; maxScreenshots?: number },
+): Promise<AppPreviewCaptureReport> {
   const timeoutMs = Math.max(5_000, options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const maxScreenshots = Math.max(1, Math.min(MAX_PREVIEW_SCREENSHOTS, options?.maxScreenshots ?? MAX_PREVIEW_SCREENSHOTS));
 
@@ -414,6 +560,18 @@ export async function captureAppPreviews(
   let browser: Browser | undefined;
   let context: BrowserContext | undefined;
   const shots: AppPreviewScreenshot[] = [];
+  const issues: AppRuntimeIssue[] = [];
+  const seenIssueKeys = new Set<string>();
+  const addIssue = (issue: AppRuntimeIssue) => {
+    const key = `${issue.code}:${issue.message}`;
+    if (seenIssueKeys.has(key) || issues.length >= 16) return;
+    seenIssueKeys.add(key);
+    issues.push(issue);
+  };
+  const requestTracker: ExternalRequestTracker = {
+    countsByUrl: new Map(),
+    totalNonTileApiRequests: 0,
+  };
 
   const timer = setTimeout(() => {
     timedOut = true;
@@ -431,7 +589,7 @@ export async function captureAppPreviews(
       ...(executablePath ? { executablePath } : {}),
       args: CHROMIUM_ARGS,
     });
-    if (timedOut) return sanitizePreviewScreenshots(shots);
+    if (timedOut) return { previews: sanitizePreviewScreenshots(shots), issues, timedOut };
 
     const seenHashes = new Set<string>();
     let totalBytes = 0;
@@ -481,11 +639,53 @@ export async function captureAppPreviews(
     });
     const page = await context.newPage();
     page.setDefaultTimeout(15_000);
-    await attachOfflineRoutes(page, started.baseUrl);
+    page.on('pageerror', err => {
+      const msg = (err?.message || String(err)).replace(/\s+/g, ' ').trim().slice(0, 400);
+      if (msg) {
+        addIssue({
+          severity: 'error',
+          code: 'PAGE_ERROR',
+          message: `Uncaught runtime exception: ${msg}`,
+        });
+      }
+    });
+    page.on('console', msg => {
+      if (msg.type() !== 'error') return;
+      const text = msg.text().replace(/\s+/g, ' ').trim().slice(0, 400);
+      if (!text || !FATAL_CONSOLE_ERROR_PATTERN.test(text)) return;
+      addIssue({
+        severity: 'error',
+        code: 'CONSOLE_ERROR',
+        message: `Console error during render: ${text}`,
+      });
+    });
+    await attachOfflineRoutes(context, started.baseUrl, requestTracker);
 
     await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
     await waitForAppSettled(page, 600);
-    if (timedOut) return sanitizePreviewScreenshots(shots);
+    if (timedOut) return { previews: sanitizePreviewScreenshots(shots), issues, timedOut };
+
+    const desktopHealth = await inspectDomHealth(page).catch(() => undefined);
+    if (desktopHealth?.runtimeError) {
+      addIssue({
+        severity: 'error',
+        code: 'PAGE_ERROR',
+        message: `Uncaught runtime error during render: ${desktopHealth.runtimeError}`,
+      });
+    } else if (desktopHealth?.blank) {
+      addIssue({
+        severity: 'error',
+        code: 'BLANK_RENDER',
+        message: 'App rendered blank in desktop demo mode (/?demo=1). Ensure your default export mounts visible workspace content when wallet.demo is true.',
+      });
+    }
+    for (const collapsed of desktopHealth?.collapsedMaps ?? []) {
+      addIssue({
+        severity: 'error',
+        code: 'COLLAPSED_MAP',
+        message: `Leaflet map container (.leaflet-container) rendered with collapsed dimensions (${collapsed.width}x${collapsed.height}px) on desktop overview. Give the map container an explicit non-zero height (e.g. min-height: 420px; height: 100%) and call map.invalidateSize().`,
+      });
+    }
 
     // 1. Desktop overview (sample data).
     await takeShot(page, 'desktop-overview', 'Desktop · Overview (sample data)', 'desktop', DESKTOP_VIEWPORT);
@@ -494,6 +694,21 @@ export async function captureAppPreviews(
     if (shots.length < maxScreenshots && !timedOut) {
       await page.setViewportSize(MOBILE_VIEWPORT).catch(() => {});
       await page.waitForTimeout(300);
+      const mobileHealth = await inspectDomHealth(page, { checkMobileOverflow: true }).catch(() => undefined);
+      if (mobileHealth?.runtimeError) {
+        addIssue({
+          severity: 'error',
+          code: 'PAGE_ERROR',
+          message: `Uncaught runtime error during mobile render: ${mobileHealth.runtimeError}`,
+        });
+      }
+      if (mobileHealth && mobileHealth.mobileOverflowPx > MOBILE_OVERFLOW_TOLERANCE_PX) {
+        addIssue({
+          severity: 'error',
+          code: 'MOBILE_OVERFLOW',
+          message: `Mobile layout (${MOBILE_VIEWPORT.width}x${MOBILE_VIEWPORT.height}) overflows horizontally by ${mobileHealth.mobileOverflowPx}px (scrollWidth ${mobileHealth.scrollWidth}px vs viewport ${mobileHealth.innerWidth}px). Collapse multi-column layouts below 768px and set min-width: 0 on flex/grid children.`,
+        });
+      }
       await takeShot(page, 'mobile-overview', 'Mobile · Overview (sample data)', 'mobile', MOBILE_VIEWPORT);
       await page.setViewportSize(DESKTOP_VIEWPORT).catch(() => {});
       await page.waitForTimeout(250);
@@ -510,6 +725,21 @@ export async function captureAppPreviews(
       seenLabels.add(next.label.toLowerCase());
       await page.mouse.click(next.x, next.y).catch(() => {});
       await page.waitForTimeout(450);
+      const tabHealth = await inspectDomHealth(page).catch(() => undefined);
+      if (tabHealth?.runtimeError) {
+        addIssue({
+          severity: 'error',
+          code: 'PAGE_ERROR',
+          message: `Uncaught runtime error after switching to "${next.label}": ${tabHealth.runtimeError}`,
+        });
+      }
+      for (const collapsed of tabHealth?.collapsedMaps ?? []) {
+        addIssue({
+          severity: 'error',
+          code: 'COLLAPSED_MAP',
+          message: `Leaflet map container (.leaflet-container) rendered with collapsed dimensions (${collapsed.width}x${collapsed.height}px) after switching to "${next.label}". Mount the map inside a dedicated child component with an explicit non-zero height and call map.invalidateSize().`,
+        });
+      }
       const captured = await takeShot(
         page,
         `desktop-${slugId(next.label, `view-${step + 1}`)}`,
@@ -518,6 +748,24 @@ export async function captureAppPreviews(
         DESKTOP_VIEWPORT,
       );
       if (captured) interactiveCaptured += 1;
+    }
+
+    // Check for runaway repeated external fetches (e.g. infinite geocoding useEffect retry loop).
+    for (const [urlKey, count] of requestTracker.countsByUrl.entries()) {
+      if (count >= RUNAWAY_SAME_URL_THRESHOLD) {
+        addIssue({
+          severity: 'error',
+          code: 'RUNAWAY_FETCH_LOOP',
+          message: `Runaway network loop detected: ${urlKey} was requested ${count} times during demo preview. Guard auto-fetch/geocoding effects with an attemptedRef = useRef<Set<string>>(new Set()), remove busy/failed state from useEffect dependencies, and never auto-retry failed requests.`,
+        });
+      }
+    }
+    if (requestTracker.totalNonTileApiRequests >= RUNAWAY_TOTAL_API_THRESHOLD) {
+      addIssue({
+        severity: 'error',
+        code: 'RUNAWAY_FETCH_LOOP',
+        message: `Runaway API request storm detected: ${requestTracker.totalNonTileApiRequests} external non-tile requests were issued during a single demo preview. Deduplicate queries, guard effects with a useRef Set, and pace batch requests.`,
+      });
     }
 
     // 4. Desktop dark mode (sample data).
@@ -540,6 +788,22 @@ export async function captureAppPreviews(
         await page.goto(`${started.baseUrl}/?demo=1&splash=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
         await waitForAppSettled(page, 450);
         if (!timedOut) {
+          if (options?.requireWalletUi) {
+            const splashHealth = await inspectDomHealth(page, { allowWelcome: true }).catch(() => undefined);
+            if (splashHealth?.runtimeError) {
+              addIssue({
+                severity: 'error',
+                code: 'PAGE_ERROR',
+                message: `Uncaught runtime error on connect screen: ${splashHealth.runtimeError}`,
+              });
+            } else if (splashHealth && (splashHealth.blank || !splashHealth.hasVisibleButton)) {
+              addIssue({
+                severity: 'error',
+                code: 'BROKEN_SPLASH',
+                message: 'Disconnected connect screen (/?demo=1&splash=1) rendered without a visible Connect button. Render an app-themed splash screen with a visible button calling wallet.connect() when !wallet.connected && !wallet.demo.',
+              });
+            }
+          }
           await takeShot(page, 'connect-screen', 'Connect screen', 'desktop', DESKTOP_VIEWPORT);
         }
       } catch {
@@ -547,9 +811,17 @@ export async function captureAppPreviews(
       }
     }
 
-    return sanitizePreviewScreenshots(shots);
+    return {
+      previews: sanitizePreviewScreenshots(shots),
+      issues,
+      timedOut,
+    };
   } catch {
-    return sanitizePreviewScreenshots(shots);
+    return {
+      previews: sanitizePreviewScreenshots(shots),
+      issues,
+      timedOut,
+    };
   } finally {
     clearTimeout(timer);
     await context?.close().catch(() => {});
@@ -558,4 +830,12 @@ export async function captureAppPreviews(
       await new Promise<void>(resolveClose => server!.close(() => resolveClose()));
     }
   }
+}
+
+export async function captureAppPreviews(
+  distDir: string,
+  options?: { manifest?: PersonalAppManifest; requireWalletUi?: boolean; timeoutMs?: number; maxScreenshots?: number },
+): Promise<AppPreviewScreenshot[]> {
+  const report = await captureAppPreviewsWithReport(distDir, options);
+  return report.previews;
 }
