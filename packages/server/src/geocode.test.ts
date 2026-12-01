@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { findModule } from '@briand/shared/module-directory';
 import { validateImportedSchema } from './schema-validation.js';
-import { buildGeocodeQueries, clearGeocodeCache, geocodePublicPlaces } from './geocode.js';
+import { MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES, validateCaptureInput } from './capture-service.js';
+import { buildGeocodeQueries, clearGeocodeCache, geocodePublicPlaces, MAX_GEOCODE_QUERIES } from './geocode.js';
 
 test('buildGeocodeQueries prioritizes concise street+locality queries, strips noise, and never degenerates to bare city/ZIP', () => {
   const messy = buildGeocodeQueries('Art Deco Welcome Center (Oceanfront Pavilion), 1001 Ocean Dr, Miami Beach, FL 33139');
@@ -144,4 +145,103 @@ test('geocodePublicPlaces rejects credentials and short-circuits cleanly on HTTP
   });
   assert.equal(recovered[0]!.matched, true);
   assert.deepEqual(recovered[0]!.coordinates, { latitude: 25.7949, longitude: -80.1361 });
+});
+
+test('parallel geocodePublicPlaces calls serialize across the shared transport and deduplicate in-flight venues', async () => {
+  clearGeocodeCache();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const requestedQueries: string[] = [];
+
+  const sharedFetch: typeof fetch = async input => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    const q = new URL(String(input)).searchParams.get('q') ?? '';
+    requestedQueries.push(q);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    inFlight--;
+    return Response.json({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [-80.1361, 25.7949] },
+          properties: { name: q, city: 'Miami Beach', state: 'Florida', countrycode: 'US' },
+        },
+      ],
+    });
+  };
+
+  const [batchA, batchB] = await Promise.all([
+    geocodePublicPlaces(
+      ['1901 Convention Center Dr, Miami Beach, FL', '1103 Biscayne Blvd, Miami, FL'],
+      { fetch: sharedFetch, pauseMs: 15 },
+    ),
+    geocodePublicPlaces(
+      ['1901 Convention Center Dr, Miami Beach, FL', '2217 NW 5th Ave, Miami, FL'],
+      { fetch: sharedFetch, pauseMs: 15 },
+    ),
+  ]);
+
+  assert.equal(maxInFlight, 1, 'Parallel geocode calls on the same transport must never overlap');
+  assert.equal(requestedQueries.filter(q => q.includes('1901 Convention Center Dr')).length, 1, 'Overlapping in-flight venue must only hit network once');
+  assert.equal(requestedQueries.length, 3);
+  assert.ok(batchA.every(item => item.matched));
+  assert.ok(batchB.every(item => item.matched));
+});
+
+test('large batches up to 50 venues and parent+50 child capture candidates are supported cleanly', async () => {
+  clearGeocodeCache();
+  assert.equal(MAX_GEOCODE_QUERIES, 50);
+  assert.equal(MAX_CAPTURE_BATCH_RECORDS, 50);
+
+  const venues = Array.from({ length: 35 }, (_, idx) => `${100 + idx} Ocean Drive, Miami Beach, FL 33139`);
+  const batchFetch: typeof fetch = async input => {
+    const q = new URL(String(input)).searchParams.get('q') ?? '';
+    return Response.json({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [-80.13, 25.78] },
+          properties: { street: q.split(',')[0], city: 'Miami Beach', state: 'Florida', countrycode: 'US' },
+        },
+      ],
+    });
+  };
+  const geoResults = await geocodePublicPlaces(venues, { fetch: batchFetch, pauseMs: 0 });
+  assert.equal(geoResults.length, 35);
+  assert.ok(geoResults.every(item => item.matched));
+
+  const parentPlusFiftyChildren = [
+    { key: 'trip-root', module: 'https://enbox.id/modules/trips/v1', path: 'trip', data: { name: 'Miami Art Week' } },
+    ...Array.from({ length: 50 }, (_, idx) => ({
+      module: 'https://enbox.id/modules/trips/v1',
+      path: 'trip/item',
+      parentKey: 'trip-root',
+      data: { name: `Stop ${idx + 1}` },
+    })),
+  ];
+  const validated = validateCaptureInput({
+    source: 'site',
+    sourceId: 'large-itinerary',
+    text: 'Save my 50-stop trip itinerary',
+    candidates: parentPlusFiftyChildren,
+  });
+  assert.equal(validated.candidates?.length, 51);
+
+  assert.throws(
+    () =>
+      validateCaptureInput({
+        source: 'site',
+        sourceId: 'too-many',
+        text: 'Too many records',
+        candidates: Array.from({ length: MAX_CAPTURE_CANDIDATES + 1 }, (_, idx) => ({
+          module: 'https://enbox.id/modules/events/v1',
+          path: 'event',
+          data: { title: `Event ${idx + 1}` },
+        })),
+      }),
+    new RegExp(`at most ${MAX_CAPTURE_CANDIDATES} candidate records`),
+  );
 });

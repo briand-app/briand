@@ -2,7 +2,7 @@ import { detectCredentialLeak } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 
 export const PHOTON_GEOCODE_URL = 'https://photon.komoot.io/api/';
-export const MAX_GEOCODE_QUERIES = 20;
+export const MAX_GEOCODE_QUERIES = 50;
 export const MAX_GEOCODE_QUERY_CHARS = 256;
 export const GEOCODE_ATTRIBUTION = '© OpenStreetMap contributors (ODbL) via Photon';
 
@@ -54,6 +54,80 @@ interface CacheEntry {
 }
 
 const geocodeCache = new Map<string, CacheEntry>();
+
+interface TransportQueueState {
+  tail: Promise<void>;
+  lastCompletedAt: number;
+  inFlight: Map<string, Promise<Omit<GeocodePlaceResult, 'query'>>>;
+}
+
+/**
+ * Per-transport serialized queue + in-flight deduplication so parallel geocode_places tool calls
+ * (or concurrent user turns) sharing the same fetch transport never burst Photon concurrently
+ * or issue duplicate network lookups for the same venue.
+ */
+const transportQueues = new WeakMap<typeof fetch, TransportQueueState>();
+
+function getTransportState(fetchImpl: typeof fetch): TransportQueueState {
+  let state = transportQueues.get(fetchImpl);
+  if (!state) {
+    state = { tail: Promise.resolve(), lastCompletedAt: 0, inFlight: new Map() };
+    transportQueues.set(fetchImpl, state);
+  }
+  return state;
+}
+
+function enqueueTransportRequest<T>(
+  fetchImpl: typeof fetch,
+  pauseMs: number,
+  signal: AbortSignal | undefined,
+  work: () => Promise<T>,
+): Promise<T> {
+  const state = getTransportState(fetchImpl);
+  const prev = state.tail;
+  let release!: () => void;
+  state.tail = new Promise<void>(resolve => {
+    release = resolve;
+  });
+
+  return (async () => {
+    try {
+      await prev;
+      signal?.throwIfAborted();
+      if (pauseMs > 0 && state.lastCompletedAt > 0) {
+        const waitMs = state.lastCompletedAt + pauseMs - Date.now();
+        if (waitMs > 0) await sleep(waitMs, signal);
+      }
+      signal?.throwIfAborted();
+      try {
+        return await work();
+      } finally {
+        state.lastCompletedAt = Date.now();
+      }
+    } finally {
+      release();
+    }
+  })();
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 
 export function clearGeocodeCache(): void {
   geocodeCache.clear();
@@ -398,13 +472,44 @@ export async function geocodePublicPlaces(
   let rateLimitedError: RateLimitError | undefined;
   const getRateLimitedError = (): RateLimitError | undefined => rateLimitedError;
 
+  const transportState = getTransportState(fetchImpl);
+
   const worker = async () => {
-    let madeNetworkCall = false;
     while (true) {
       signal?.throwIfAborted();
       const idx = cursor++;
       if (idx >= queue.length) return;
       const [key, group] = queue[idx]!;
+
+      // Another concurrent geocodePublicPlaces() call may have populated the cache or started this lookup.
+      if (!options.bypassCache) {
+        const freshlyCached = getCached(key);
+        if (freshlyCached) {
+          for (const resultIndex of group.indices) {
+            results[resultIndex] = {
+              query: queries[resultIndex]!.trim().slice(0, MAX_GEOCODE_QUERY_CHARS),
+              ...structuredClone(freshlyCached),
+            };
+          }
+          continue;
+        }
+        const sharedInFlight = transportState.inFlight.get(key);
+        if (sharedInFlight) {
+          try {
+            const sharedOutcome = await awaitWithSignal(sharedInFlight, signal);
+            for (const resultIndex of group.indices) {
+              results[resultIndex] = {
+                query: queries[resultIndex]!.trim().slice(0, MAX_GEOCODE_QUERY_CHARS),
+                ...structuredClone(sharedOutcome),
+              };
+            }
+            continue;
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            // If the leader aborted or failed unexpectedly, fall through and run our own lookup.
+          }
+        }
+      }
 
       const existingRateLimit = getRateLimitedError();
       if (existingRateLimit) {
@@ -415,50 +520,70 @@ export async function geocodePublicPlaces(
         continue;
       }
 
-      const candidates = buildGeocodeQueries(group.sampleQuery);
-      let outcome: Omit<GeocodePlaceResult, 'query'> = { matched: false };
-      let transientError = false;
+      const runLookup = async (): Promise<Omit<GeocodePlaceResult, 'query'>> => {
+        const candidates = buildGeocodeQueries(group.sampleQuery);
+        let outcome: Omit<GeocodePlaceResult, 'query'> = { matched: false };
+        let transientError = false;
 
-      for (const candidate of candidates) {
-        const activeRateLimit = getRateLimitedError();
-        if (activeRateLimit) {
-          outcome = { matched: false, error: activeRateLimit.message };
-          transientError = true;
-          break;
-        }
-        if (madeNetworkCall && pauseMs > 0) {
-          await sleep(pauseMs, signal);
-        }
-        madeNetworkCall = true;
-        try {
-          const hit = await queryPhotonOnce(candidate, fetchImpl, timeoutMs, pauseMs > 0 ? RATE_LIMIT_RETRY_DELAY_MS : 0, signal);
-          if (hit) {
-            outcome = {
-              matched: true,
-              matchedQuery: candidate,
-              ...hit,
-            };
-            break;
+        for (const candidate of candidates) {
+          if (!options.bypassCache) {
+            const midCallCached = getCached(key);
+            if (midCallCached) {
+              return structuredClone(midCallCached);
+            }
           }
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          if (error instanceof RateLimitError) {
-            rateLimitedError = error;
-            outcome = { matched: false, error: error.message };
+          const activeRateLimit = getRateLimitedError();
+          if (activeRateLimit) {
+            outcome = { matched: false, error: activeRateLimit.message };
             transientError = true;
             break;
           }
-          outcome = {
-            matched: false,
-            error: error instanceof Error ? error.message : 'Geocoding lookup failed.',
-          };
-          transientError = true;
-          break;
+          try {
+            const hit = await enqueueTransportRequest(fetchImpl, pauseMs, signal, () =>
+              queryPhotonOnce(candidate, fetchImpl, timeoutMs, pauseMs > 0 ? RATE_LIMIT_RETRY_DELAY_MS : 0, signal),
+            );
+            if (hit) {
+              outcome = {
+                matched: true,
+                matchedQuery: candidate,
+                ...hit,
+              };
+              break;
+            }
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            if (error instanceof RateLimitError) {
+              rateLimitedError = error;
+              outcome = { matched: false, error: error.message };
+              transientError = true;
+              break;
+            }
+            outcome = {
+              matched: false,
+              error: error instanceof Error ? error.message : 'Geocoding lookup failed.',
+            };
+            transientError = true;
+            break;
+          }
         }
-      }
 
-      if (!transientError && !options.bypassCache) {
-        setCached(key, outcome);
+        if (!transientError && !options.bypassCache) {
+          setCached(key, outcome);
+        }
+        return outcome;
+      };
+
+      const lookupPromise = runLookup();
+      if (!options.bypassCache) {
+        transportState.inFlight.set(key, lookupPromise);
+      }
+      let outcome: Omit<GeocodePlaceResult, 'query'>;
+      try {
+        outcome = await lookupPromise;
+      } finally {
+        if (transportState.inFlight.get(key) === lookupPromise) {
+          transportState.inFlight.delete(key);
+        }
       }
       for (const resultIndex of group.indices) {
         results[resultIndex] = {

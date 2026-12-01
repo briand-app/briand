@@ -44,7 +44,7 @@ import { canonicalJson, isRecord, validRecordParent, type ProtocolBundle } from 
 import { watchlistCandidates } from '../record-requests.js';
 import { validateImportedSchema } from '../schema-validation.js';
 import { recordShape, requestHeadline, requestItems, schemaProblems, statusSentence } from './presentation.js';
-import type { CaptureInput } from '../capture-service.js';
+import { MAX_CAPTURE_BATCH_RECORDS, type CaptureInput } from '../capture-service.js';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 
 export interface McpModuleRecord {
@@ -606,7 +606,7 @@ const TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         items: {
-          type: 'array', minItems: 1, maxItems: 20, description: 'The records to save, each with its collection.',
+          type: 'array', minItems: 1, maxItems: MAX_CAPTURE_BATCH_RECORDS, description: 'The records to save, each with its collection.',
           items: {
             type: 'object',
             properties: {
@@ -624,7 +624,7 @@ const TOOL_DEFINITIONS = [
         protocol: { type: 'string', maxLength: 1024, description: 'Older form: one collection for data or records.' },
         path: { type: 'string', maxLength: 256 },
         data: { type: 'object', additionalProperties: true },
-        records: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'object', additionalProperties: true } },
+        records: { type: 'array', minItems: 1, maxItems: MAX_CAPTURE_BATCH_RECORDS, items: { type: 'object', additionalProperties: true } },
         parentContextId: { type: 'string', maxLength: 600, description: 'Older form: parent record for nested records. For a ticker list, omit to use the sole watchlist or create one.' },
         confidence: { type: 'number', minimum: 0, maximum: 1 },
         ambiguous: { type: 'boolean' },
@@ -654,7 +654,7 @@ const TOOL_DEFINITIONS = [
         sourceText: { type: 'string', maxLength: 64000, description: 'Verbatim user evidence for initial records.' },
         records: {
           type: 'array',
-          maxItems: 20,
+          maxItems: MAX_CAPTURE_BATCH_RECORDS,
           description: 'Optional initial records to stage into the module immediately.',
           items: {
             type: 'object',
@@ -1321,7 +1321,7 @@ export class MemoryMcpServer {
     } else {
       if (!protocol) throw new MemoryMcpError('Name the collection: pass protocol, or put each record in items with its protocol.', 400, 'DIRECTORY_MODULE_REQUIRED');
       const list = args.records === undefined && args.data !== undefined ? [args.data] : args.records;
-      if (!Array.isArray(list) || (args.data !== undefined && args.records !== undefined)) throw new MemoryMcpError('Provide one record or a list of up to twenty records.', 400);
+      if (!Array.isArray(list) || (args.data !== undefined && args.records !== undefined)) throw new MemoryMcpError(`Provide one record or a list of up to ${MAX_CAPTURE_BATCH_RECORDS} records.`, 400);
       rows = list.map(row => {
         if (!isRecord(row)) throw new MemoryMcpError('Each record must be an object.', 400);
         const wrapped = install && isRecord(row.data);
@@ -1329,7 +1329,7 @@ export class MemoryMcpServer {
           data: wrapped ? row.data as Record<string, unknown> : row, parentContextId: wrapped ? row.parentContextId ?? args.parentContextId : args.parentContextId };
       });
     }
-    if (rows.length < 1 || rows.length > 20) throw new MemoryMcpError('Send between one and twenty records.', 400);
+    if (rows.length < 1 || rows.length > MAX_CAPTURE_BATCH_RECORDS) throw new MemoryMcpError(`Send between one and ${MAX_CAPTURE_BATCH_RECORDS} records.`, 400);
     if (sourceText.length > 64000 || Buffer.byteLength(JSON.stringify(rows)) > 256000) throw new MemoryMcpError('The record request is too large.', 400);
     if (detectCredentialLeak(JSON.stringify(rows)).leaked || detectCredentialLeak(sourceText).leaked) throw new MemoryMcpError('Authentication secrets cannot be saved in module records.', 400, 'CREDENTIAL_BLOCKED');
     // A plain ticker list keeps chat's interpretation: it picks (or creates) the watchlist itself
@@ -1965,7 +1965,7 @@ export class MemoryMcpServer {
         if (!paths.length) return { status: 'specialized_workflow', protocol: uri, workflow: bundle.workflow };
         const resolvedUri = bundle.definition.module;
         const stagedDraftIds: string[] = [];
-        const rawRecords = Array.isArray(args.records) ? args.records.slice(0, 20) : [];
+        const rawRecords = Array.isArray(args.records) ? args.records.slice(0, MAX_CAPTURE_BATCH_RECORDS) : [];
         const baseKey =
           typeof args.idempotencyKey === 'string' && args.idempotencyKey.trim()
             ? args.idempotencyKey.trim()
