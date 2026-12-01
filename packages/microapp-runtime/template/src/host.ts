@@ -117,9 +117,24 @@ function resolveTheme(): ThemeMode {
   } catch {}
   return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
+let themeColorPalette: { light: string; dark: string } | undefined;
+function syncThemeColorMeta(theme: ThemeMode) {
+  const metas = [...document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')];
+  if (!metas.length) return;
+  if (!themeColorPalette) {
+    const light = metas.find(meta => meta.media.includes('light'))?.content || '#f5f6f8';
+    const dark = metas.find(meta => meta.media.includes('dark'))?.content || '#111318';
+    themeColorPalette = { light, dark };
+  }
+  const [primary, ...extras] = metas;
+  for (const extra of extras) extra.remove();
+  primary.removeAttribute('media');
+  primary.setAttribute('content', themeColorPalette[theme]);
+}
 function applyTheme(theme: ThemeMode) {
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
+  syncThemeColorMeta(theme);
   const button = document.getElementById('runtime-theme');
   if (button) button.textContent = theme === 'dark' ? 'Light mode' : 'Dark mode';
 }

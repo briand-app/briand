@@ -631,6 +631,7 @@ export async function captureAppPreviewsWithReport(
     void context?.close().catch(() => {});
     void browser?.close().catch(() => {});
   }, timeoutMs);
+  timer.unref?.();
 
   try {
     const started = await startDistServer(distDir);
@@ -639,6 +640,7 @@ export async function captureAppPreviewsWithReport(
     const executablePath = resolveChromiumExecutable();
     browser = await chromium.launch({
       headless: true,
+      timeout: Math.min(30_000, timeoutMs),
       ...(executablePath ? { executablePath } : {}),
       args: CHROMIUM_ARGS,
     });
@@ -963,11 +965,17 @@ export async function captureAppPreviewsWithReport(
       }
     }
     if (server) {
-      server.closeIdleConnections?.();
-      server.closeAllConnections?.();
-      server.unref();
       await closeWithTimeout(
-        () => new Promise<void>(resolveClose => server!.close(() => resolveClose())),
+        () => new Promise<void>(resolveClose => {
+          try {
+            server!.close(() => resolveClose());
+          } catch {
+            resolveClose();
+          }
+          server!.closeIdleConnections?.();
+          server!.closeAllConnections?.();
+          server!.unref();
+        }),
         2_000,
       );
     }

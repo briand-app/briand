@@ -14,6 +14,7 @@ import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
+import { releaseDigest, releaseFile, verifiedPublicRelease } from './published-wallet-origin.js';
 
 export function sampleAppPackage(): AppBuildPackage {
   const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
@@ -453,25 +454,34 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
     pkg.manifest = {
       ...pkg.manifest,
       appId: 'app-branded-1234',
-      name: 'Miami <Events> & "Map"',
-      description: 'Track weekend art shows & venues.',
+      name: `Mom's <Recipes> & "Map"`,
+      description: 'Track weekend family recipes & venues.',
     };
     pkg.source = {
       ...pkg.source,
-      css: ':root { --bg: #faf6ef; --accent: #c2553a; }\n@media (prefers-color-scheme: dark) { :root { --bg: #14171f; --accent: #f08a6c; } }\nmain { padding: 16px; }',
+      css: [
+        '/* --bg: #000000; --accent: #ff00ff; */',
+        '@media (prefers-color-scheme: dark) {',
+        '  .leaflet-tile-pane { filter: invert(1); }',
+        '  :root:not([data-theme="light"]) { --bg: #14171f; --accent: #f08a6c; }',
+        '}',
+        ':root:not([data-theme="dark"]) { --bg: #faf6ef; --accent: #c2553a; }',
+        'main { padding: 16px; }',
+      ].join('\n'),
     };
 
     const artifact = await store.build(pkg);
     const byPath = new Map(artifact.files.map(file => [file.path, Buffer.from(file.data, 'base64')]));
 
     const indexHtml = byPath.get('index.html')!.toString('utf8');
-    assert.match(indexHtml, /<title>Miami &lt;Events&gt; &amp; &quot;Map&quot;<\/title>/);
-    assert.match(indexHtml, /viewport-fit=cover/);
+    assert.match(indexHtml, /<title>Mom&#39;s &lt;Recipes&gt; &amp; &quot;Map&quot;<\/title>/);
+    assert.match(indexHtml, /<meta name="viewport" content="width=device-width,initial-scale=1">/);
+    assert.doesNotMatch(indexHtml, /viewport-fit=cover/);
     assert.match(indexHtml, /<link rel="icon" type="image\/svg\+xml" href="\.\/icon\.svg">/);
     assert.match(indexHtml, /<link rel="apple-touch-icon" sizes="192x192" href="\.\/icon-192\.png">/);
     assert.match(indexHtml, /<meta name="theme-color" content="#faf6ef" media="\(prefers-color-scheme: light\)">/);
     assert.match(indexHtml, /<meta name="theme-color" content="#14171f" media="\(prefers-color-scheme: dark\)">/);
-    assert.match(indexHtml, /env\(safe-area-inset-bottom\)/);
+    assert.match(indexHtml, /calc\(14px \+ env\(safe-area-inset-bottom\)\)/);
     // Keep microapps opening in the real browser (no standalone PWA chrome removal or split iOS storage).
     assert.doesNotMatch(indexHtml, /apple-mobile-web-app-capable|rel="manifest"/);
     assert.equal(byPath.has('manifest.webmanifest'), false);
@@ -480,7 +490,7 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
     const svg = byPath.get('icon.svg')!.toString('utf8');
     assert.match(svg, /^<svg /);
     assert.match(svg, /#c2553a/);
-    assert.match(svg, />ME</);
+    assert.match(svg, />MR</);
     assert.doesNotMatch(svg, /<script/i);
 
     // Verify real PNG magic signature and IHDR dimensions for 192x192 apple-touch-icon.
@@ -495,6 +505,35 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
     const sw = byPath.get('sw.js')!.toString('utf8');
     assert.match(sw, /icon\.svg/);
     assert.match(sw, /icon-192\.png/);
+
+    // verifiedPublicRelease reproduces the exact digest for branded releases with icon.svg + icon-192.png.
+    const headersText = byPath.get('_headers')!.toString('utf8');
+    const cspLine = headersText.split('\n').find(line => /Content-Security-Policy:/i.test(line))!;
+    const csp = cspLine.slice(cspLine.indexOf(':') + 1).trim();
+    const expectedDigest = releaseDigest(artifact.files.map(file => releaseFile(file.path, Buffer.from(file.data, 'base64'))));
+    const mockFetch: typeof fetch = async input => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      const filePath = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+      const data = byPath.get(filePath);
+      if (!data) return new Response('Not found', { status: 404 });
+      const headers = new Headers({
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'strict-origin',
+        'content-security-policy': csp,
+        'content-type': filePath.endsWith('.js')
+          ? 'application/javascript'
+          : filePath.endsWith('.svg')
+            ? 'image/svg+xml'
+            : filePath.endsWith('.png')
+              ? 'image/png'
+              : 'text/html',
+      });
+      return new Response(new Uint8Array(data), { status: 200, headers });
+    };
+    const verified = await verifiedPublicRelease(mockFetch, 'https://moms-recipes.on.briand.app', expectedDigest);
+    assert.equal(verified.effectiveDigest, expectedDigest);
+    assert.ok(verified.files.some(file => file.path === 'icon.svg'));
+    assert.ok(verified.files.some(file => file.path === 'icon-192.png'));
 
     // Backward compatibility: pre-icon 10-file artifacts stored on disk still pass store.read() integrity checks.
     const legacyAppId = 'app-legacy-pre-icon';

@@ -130,17 +130,68 @@ function contrastInk(bgHex) {
 function extractCssVar(cssText, names) {
   if (!cssText) return undefined;
   for (const name of names) {
-    const match = new RegExp(`--${name}\\s*:\\s*(#[0-9a-fA-F]{3,6})\\b`).exec(cssText);
-    const hex = normalizeHex(match?.[1]);
-    if (hex) return hex;
+    const pattern = new RegExp(`(?<![\\w-])--${name}\\s*:\\s*(#[0-9a-fA-F]{3,8})(?![0-9a-fA-F])`, 'g');
+    let match;
+    while ((match = pattern.exec(cssText)) !== null) {
+      const hex = normalizeHex(match[1]);
+      if (hex) return hex;
+    }
   }
   return undefined;
 }
 
+function findMatchingBrace(text, openIndex) {
+  let depth = 0;
+  let quote = '';
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length - 1;
+}
+
+function splitThemeCss(cssText) {
+  const cleaned = String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const darkRanges = [];
+  const darkParts = [];
+  const darkMatcher = /@media[^{]*prefers-color-scheme\s*:\s*dark[^{]*\{|[^{};]*data-theme\s*=\s*["']dark["'][^{};]*\{/gi;
+  let match;
+  while ((match = darkMatcher.exec(cleaned)) !== null) {
+    if (!/^@media/i.test(match[0]) && /:not\s*\(\s*\[?\s*data-theme\s*=\s*["']dark["']\s*\]?\s*\)/i.test(match[0])) {
+      continue;
+    }
+    const start = match.index;
+    const openBrace = match.index + match[0].length - 1;
+    const closeBrace = findMatchingBrace(cleaned, openBrace);
+    darkRanges.push([start, closeBrace + 1]);
+    darkParts.push(cleaned.slice(openBrace + 1, closeBrace));
+    darkMatcher.lastIndex = closeBrace + 1;
+  }
+  if (!darkRanges.length) return { lightCss: cleaned, darkCss: '' };
+  let lightCss = '';
+  let cursor = 0;
+  for (const [start, end] of darkRanges) {
+    if (start > cursor) lightCss += cleaned.slice(cursor, start) + '\n';
+    cursor = Math.max(cursor, end);
+  }
+  if (cursor < cleaned.length) lightCss += cleaned.slice(cursor);
+  return { lightCss, darkCss: darkParts.join('\n') };
+}
+
 export function extractAppPalette(cssText, seed) {
-  const darkBlockMatch = /(?:prefers-color-scheme\s*:\s*dark|data-theme\s*=\s*["']dark["'])[\s\S]*?\{([\s\S]*?)\}/i.exec(cssText || '');
-  const darkCss = darkBlockMatch?.[1] ?? '';
-  const lightCss = darkBlockMatch ? (cssText || '').slice(0, darkBlockMatch.index) : (cssText || '');
+  const { lightCss, darkCss } = splitThemeCss(cssText);
 
   const hash = createHash('sha256').update(String(seed || 'personal-app')).digest();
   const fallbackAccent = FALLBACK_ACCENTS[hash[0] % FALLBACK_ACCENTS.length];
@@ -165,6 +216,7 @@ export function appInitials(name) {
   const words = String(name || '')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’]/g, '')
     .toUpperCase()
     .match(/[A-Z0-9]+/g);
   if (!words || !words.length) return 'B';
@@ -220,17 +272,6 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
       let r = r1 + (r2 - r1) * t + sheen;
       let g = g1 + (g2 - g1) * t + sheen;
       let b = b1 + (b2 - b1) * t + sheen;
-
-      const inset = Math.round(size * 0.055);
-      const border = Math.max(1, Math.round(size * 0.01));
-      if (
-        (x >= inset && x < size - inset && y >= inset && y < size - inset) &&
-        (x < inset + border || x >= size - inset - border || y < inset + border || y >= size - inset - border)
-      ) {
-        r += (255 - r) * 0.14;
-        g += (255 - g) * 0.14;
-        b += (255 - b) * 0.14;
-      }
 
       const gx = x - ox;
       const gy = y - oy;
