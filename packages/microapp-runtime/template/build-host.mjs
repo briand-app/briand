@@ -36,7 +36,7 @@ input,select,textarea,button{font:inherit;color:inherit}
 #runtime-connect:hover:not(:disabled){background:var(--rt-accent-hover);border-color:var(--rt-accent-hover)}
 #runtime-welcome .btn-subtle{width:100%;background:transparent;color:var(--rt-ink-muted)}
 #runtime-welcome .welcome-sources{margin:0;font-size:12px;line-height:1.45;color:var(--rt-ink-muted)}
-#runtime-dock{position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom));z-index:40;display:flex;flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 28px)}
+#runtime-dock{position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom,0px));z-index:40;display:flex;flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 28px)}
 #runtime-dock .dock-pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 4px 16px -4px rgba(var(--rt-shadow),.2);font-size:12px;color:var(--rt-ink-muted);max-width:100%}
 #runtime-dock .dock-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #runtime-dock .status-dot{width:8px;height:8px;border-radius:999px;flex:0 0 auto;background:var(--rt-dot-idle)}
@@ -53,7 +53,7 @@ input,select,textarea,button{font:inherit;color:inherit}
 #runtime-dock .dock-actions button{flex:1 1 auto;padding:6px 10px;font-size:12px;border-radius:8px}
 #runtime-dock .btn-danger{color:var(--rt-err-ink);border-color:var(--rt-err-border)}
 #runtime-dock .btn-danger:hover:not(:disabled){background:var(--rt-err-bg)}
-#runtime-news{position:fixed;right:14px;bottom:calc(56px + env(safe-area-inset-bottom));z-index:45;display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:999px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 8px 24px -8px rgba(var(--rt-shadow),.25);font-size:12.5px}
+#runtime-news{position:fixed;right:14px;bottom:calc(56px + env(safe-area-inset-bottom,0px));z-index:45;display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:999px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 8px 24px -8px rgba(var(--rt-shadow),.25);font-size:12.5px}
 #runtime-news:empty{display:none}
 #runtime-news a{color:var(--rt-accent);font-weight:600;text-decoration:none}
 #runtime-news a:hover{text-decoration:underline}

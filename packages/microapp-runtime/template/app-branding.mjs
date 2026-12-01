@@ -124,7 +124,8 @@ function relativeLuminance(hex) {
 }
 
 function contrastInk(bgHex) {
-  return relativeLuminance(bgHex) > 0.42 ? '#111827' : '#ffffff';
+  // WCAG AA large-text (3:1) crossover against white is ~0.30 relative luminance.
+  return relativeLuminance(bgHex) > 0.30 ? '#111827' : '#ffffff';
 }
 
 function extractCssVar(cssText, names) {
@@ -138,6 +139,35 @@ function extractCssVar(cssText, names) {
     }
   }
   return undefined;
+}
+
+function stripCssComments(text) {
+  const input = String(text || '');
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < input.length) {
+        out += input[++i];
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+    } else if (ch === '/' && input[i + 1] === '*') {
+      const end = input.indexOf('*/', i + 2);
+      if (end < 0) break;
+      i = end + 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 function findMatchingBrace(text, openIndex) {
@@ -159,25 +189,28 @@ function findMatchingBrace(text, openIndex) {
       if (depth === 0) return i;
     }
   }
-  return text.length - 1;
+  return text.length;
 }
 
 function splitThemeCss(cssText) {
-  const cleaned = String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const cleaned = stripCssComments(cssText);
   const darkRanges = [];
   const darkParts = [];
-  const darkMatcher = /@media[^{]*prefers-color-scheme\s*:\s*dark[^{]*\{|[^{};]*data-theme\s*=\s*["']dark["'][^{};]*\{/gi;
+  const darkMatcher = /@media[^{]*prefers-color-scheme\s*:\s*dark[^{]*\{|[^{};]*data-theme\s*=\s*(?:["']dark["']|dark\b)[^{};]*\{/gi;
   let match;
   while ((match = darkMatcher.exec(cleaned)) !== null) {
-    if (!/^@media/i.test(match[0]) && /:not\s*\(\s*\[?\s*data-theme\s*=\s*["']dark["']\s*\]?\s*\)/i.test(match[0])) {
+    const prelude = match[0];
+    if (/^@media\s+not\b/i.test(prelude)) continue;
+    if (!/^@media/i.test(prelude) && /:not\s*\([^)]*data-theme\s*=\s*(?:["']dark["']|dark\b)[^)]*\)/i.test(prelude)) {
       continue;
     }
     const start = match.index;
-    const openBrace = match.index + match[0].length - 1;
+    const openBrace = match.index + prelude.length - 1;
     const closeBrace = findMatchingBrace(cleaned, openBrace);
-    darkRanges.push([start, closeBrace + 1]);
-    darkParts.push(cleaned.slice(openBrace + 1, closeBrace));
-    darkMatcher.lastIndex = closeBrace + 1;
+    const blockEnd = Math.min(cleaned.length, closeBrace + 1);
+    darkRanges.push([start, blockEnd]);
+    darkParts.push(cleaned.slice(start, blockEnd));
+    darkMatcher.lastIndex = blockEnd;
   }
   if (!darkRanges.length) return { lightCss: cleaned, darkCss: '' };
   let lightCss = '';
@@ -190,18 +223,47 @@ function splitThemeCss(cssText) {
   return { lightCss, darkCss: darkParts.join('\n') };
 }
 
+const ROOT_SELECTOR = /^(?:(?::root|html|body)(?:\[[^\]]*\]|:not\([^)]*\))*|\[data-theme\s*=\s*(?:["'](?:dark|light)["']|(?:dark|light))\])$/i;
+
+function extractRootCss(cssText) {
+  const out = [];
+  let i = 0;
+  while (i < cssText.length) {
+    const openBrace = cssText.indexOf('{', i);
+    if (openBrace < 0) break;
+    const closeBrace = findMatchingBrace(cssText, openBrace);
+    const rawHeader = cssText.slice(i, openBrace);
+    const semi = rawHeader.lastIndexOf(';');
+    const header = (semi >= 0 ? rawHeader.slice(semi + 1) : rawHeader).trim();
+    const body = cssText.slice(openBrace + 1, closeBrace);
+    if (/^@(?:media|supports|layer)\b/i.test(header)) {
+      out.push(extractRootCss(body));
+    } else if (!header.startsWith('@')) {
+      const selectors = header.split(',').map(part => part.trim()).filter(Boolean);
+      if (selectors.some(sel => ROOT_SELECTOR.test(sel))) {
+        out.push(body);
+      }
+    }
+    i = closeBrace + 1;
+  }
+  return out.join('\n');
+}
+
 export function extractAppPalette(cssText, seed) {
   const { lightCss, darkCss } = splitThemeCss(cssText);
+  const lightRootCss = extractRootCss(lightCss);
+  const darkRootCss = extractRootCss(darkCss);
+  const pickVar = (primary, fallback, names) => extractCssVar(primary, names) ?? extractCssVar(fallback, names);
 
   const hash = createHash('sha256').update(String(seed || 'personal-app')).digest();
   const fallbackAccent = FALLBACK_ACCENTS[hash[0] % FALLBACK_ACCENTS.length];
-  let accent = extractCssVar(lightCss, ['accent', 'primary', 'brand', 'accent-primary']) ?? fallbackAccent;
+  let accent = pickVar(lightRootCss, lightCss, ['accent', 'primary', 'brand', 'accent-primary']) ?? fallbackAccent;
   // Avoid near-white or near-black accents as icon backgrounds.
   const accentLum = relativeLuminance(accent);
   if (accentLum > 0.85 || accentLum < 0.015) accent = fallbackAccent;
 
-  const lightBg = extractCssVar(lightCss, ['bg', 'background', 'ground', 'surface']) ?? '#f5f6f8';
-  const darkBg = extractCssVar(darkCss, ['bg', 'background', 'ground', 'surface']) ?? '#111318';
+  const lightBg = pickVar(lightRootCss, lightCss, ['bg', 'background', 'ground', 'surface']) ?? '#f5f6f8';
+  const darkBg = pickVar(darkRootCss, darkCss, ['bg', 'background', 'ground', 'surface']) ?? '#111318';
 
   return {
     accent,
@@ -226,15 +288,19 @@ export function appInitials(name) {
 
 export function buildSvgIcon({ initials, accent, accentDark, ink }) {
   const safeInitials = escapeHtml(initials);
+  const safeAccent = escapeHtml(accent);
+  const safeAccentDark = escapeHtml(accentDark);
+  const safeInk = escapeHtml(ink);
   const fontSize = initials.length > 1 ? 210 : 250;
+  const tracking = initials.length > 1 ? ' letter-spacing="-6"' : '';
   return [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">',
     '<defs>',
-    `<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${accent}"/><stop offset="100%" stop-color="${accentDark}"/></linearGradient>`,
+    `<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${safeAccent}"/><stop offset="100%" stop-color="${safeAccentDark}"/></linearGradient>`,
     '</defs>',
     '<rect width="512" height="512" rx="112" fill="url(#bg)"/>',
     '<rect x="14" y="14" width="484" height="484" rx="98" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="6"/>',
-    `<text x="256" y="256" dy="0.35em" text-anchor="middle" fill="${ink}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="${fontSize}" font-weight="700" letter-spacing="-6">${safeInitials}</text>`,
+    `<text x="256" y="256" dy="0.35em" text-anchor="middle" fill="${safeInk}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="${fontSize}" font-weight="700"${tracking}>${safeInitials}</text>`,
     '</svg>',
   ].join('');
 }

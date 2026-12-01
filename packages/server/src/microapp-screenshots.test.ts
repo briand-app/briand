@@ -563,9 +563,10 @@ export default function App() {
   }
 });
 
-test('closeWithTimeout bounds hung teardown promises and swallows cleanup errors without hanging', async () => {
+test('closeWithTimeout bounds hung teardown promises and swallows sync and async cleanup errors without hanging', async () => {
   assert.equal(await closeWithTimeout(async () => {}, 100), true);
   assert.equal(await closeWithTimeout(async () => { throw new Error('already closed'); }, 100), true);
+  assert.equal(await closeWithTimeout(() => { throw new Error('sync throw'); }, 100), true);
   const started = Date.now();
   const settled = await closeWithTimeout(() => new Promise(() => {}), 30);
   const elapsed = Date.now() - started;

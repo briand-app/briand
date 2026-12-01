@@ -122,14 +122,15 @@ function syncThemeColorMeta(theme: ThemeMode) {
   const metas = [...document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')];
   if (!metas.length) return;
   if (!themeColorPalette) {
-    const light = metas.find(meta => meta.media.includes('light'))?.content || '#f5f6f8';
-    const dark = metas.find(meta => meta.media.includes('dark'))?.content || '#111318';
+    const fallback = metas[0]?.content;
+    const light = metas.find(meta => meta.media.includes('light'))?.content || fallback || '#f5f6f8';
+    const dark = metas.find(meta => meta.media.includes('dark'))?.content || fallback || '#111318';
     themeColorPalette = { light, dark };
   }
   const [primary, ...extras] = metas;
-  for (const extra of extras) extra.remove();
   primary.removeAttribute('media');
   primary.setAttribute('content', themeColorPalette[theme]);
+  for (const extra of extras) extra.remove();
 }
 function applyTheme(theme: ThemeMode) {
   document.documentElement.dataset.theme = theme;
@@ -803,7 +804,7 @@ async function start() {
     let password = localStorage.getItem(key); if (!password) { password = [...crypto.getRandomValues(new Uint8Array(48))].map(value => value.toString(16).padStart(2, '0')).join(''); localStorage.setItem(key, password); }
     const bindings = manifest.bindings.map(binding => ({ module: typed(bundles.find(bundle => bundle.definition.module === binding.module)!), permissions: binding.permissions }));
     if (manifest.cache) { const bundle = bundles.find(bundle => bundle.definition.module === manifest.cache!.module); if (bundle) bindings.push({ module: typed(bundle), permissions: ['read'] }); }
-    const wallet = BrowserConnectHandler({ appName: manifest.name, walletUrl: 'https://wallet.enbox.id', relayWalletPath: '/connect/app' });
+    const wallet = BrowserConnectHandler({ appName: manifest.name, appIcon: new URL('./icon.svg', location.href).href, walletUrl: 'https://wallet.enbox.id', relayWalletPath: '/connect/app' });
     appRuntime = createApplication({
       stores: {},
       modules: bindings as any,

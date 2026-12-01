@@ -97,7 +97,7 @@ export async function closeWithTimeout(task: () => Promise<unknown>, timeoutMs: 
   let handle: ReturnType<typeof setTimeout> | undefined;
   try {
     const settled = await Promise.race([
-      task().then(() => true, () => true),
+      Promise.resolve().then(task).then(() => true, () => true),
       new Promise<boolean>(resolveTimeout => {
         handle = setTimeout(() => resolveTimeout(false), timeoutMs);
         handle.unref?.();
@@ -106,6 +106,21 @@ export async function closeWithTimeout(task: () => Promise<unknown>, timeoutMs: 
     return settled;
   } finally {
     if (handle) clearTimeout(handle);
+  }
+}
+
+async function forceCloseBrowser(browser: Browser, graceMs: number): Promise<void> {
+  const closed = await closeWithTimeout(() => browser.close(), graceMs);
+  try {
+    const proc = (browser as unknown as {
+      process?: () => { exitCode?: number | null; signalCode?: string | null; kill?: (sig: string) => void } | null;
+    }).process?.();
+    const stillAlive = proc != null && proc.exitCode === null && proc.signalCode === null;
+    if (!closed || stillAlive) {
+      proc?.kill?.('SIGKILL');
+    }
+  } catch {
+    // Process may have already exited.
   }
 }
 
@@ -628,8 +643,11 @@ export async function captureAppPreviewsWithReport(
 
   const timer = setTimeout(() => {
     timedOut = true;
-    void context?.close().catch(() => {});
-    void browser?.close().catch(() => {});
+    if (browser) {
+      void forceCloseBrowser(browser, 2_000);
+    } else if (context) {
+      void closeWithTimeout(() => context!.close(), 2_000);
+    }
   }, timeoutMs);
   timer.unref?.();
 
@@ -955,14 +973,7 @@ export async function captureAppPreviewsWithReport(
       await closeWithTimeout(() => context!.close(), 5_000);
     }
     if (browser) {
-      const closed = await closeWithTimeout(() => browser!.close(), 5_000);
-      if (!closed) {
-        try {
-          (browser as unknown as { process?: () => { kill?: (sig: string) => void } | null }).process?.()?.kill?.('SIGKILL');
-        } catch {
-          // Process may have already exited.
-        }
-      }
+      await forceCloseBrowser(browser, 5_000);
     }
     if (server) {
       await closeWithTimeout(

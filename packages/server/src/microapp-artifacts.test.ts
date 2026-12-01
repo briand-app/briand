@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, inflateSync } from 'node:zlib';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { findModule, moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
@@ -14,7 +14,7 @@ import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
-import { releaseDigest, releaseFile, verifiedPublicRelease } from './published-wallet-origin.js';
+import { releaseDigest, releaseFile, upgradeHostedShell, verifiedPublicRelease } from './published-wallet-origin.js';
 
 export function sampleAppPackage(): AppBuildPackage {
   const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
@@ -461,11 +461,11 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
       ...pkg.source,
       css: [
         '/* --bg: #000000; --accent: #ff00ff; */',
-        '@media (prefers-color-scheme: dark) {',
-        '  .leaflet-tile-pane { filter: invert(1); }',
-        '  :root:not([data-theme="light"]) { --bg: #14171f; --accent: #f08a6c; }',
-        '}',
-        ':root:not([data-theme="dark"]) { --bg: #faf6ef; --accent: #c2553a; }',
+        '.quote::before { content: "/* keep"; }',
+        '.toast { --bg: #dc2626; --accent: #dc2626; }',
+        '@media not (prefers-color-scheme: dark) { :root { --ground: #faf6ef; --accent: #10b981; } }',
+        ':root[data-theme=dark] { --bg: #14171f; --accent: #34d399; }',
+        '.quote::after { content: "*/"; }',
         'main { padding: 16px; }',
       ].join('\n'),
     };
@@ -481,30 +481,54 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
     assert.match(indexHtml, /<link rel="apple-touch-icon" sizes="192x192" href="\.\/icon-192\.png">/);
     assert.match(indexHtml, /<meta name="theme-color" content="#faf6ef" media="\(prefers-color-scheme: light\)">/);
     assert.match(indexHtml, /<meta name="theme-color" content="#14171f" media="\(prefers-color-scheme: dark\)">/);
-    assert.match(indexHtml, /calc\(14px \+ env\(safe-area-inset-bottom\)\)/);
+    assert.match(indexHtml, /calc\(14px \+ env\(safe-area-inset-bottom,0px\)\)/);
     // Keep microapps opening in the real browser (no standalone PWA chrome removal or split iOS storage).
     assert.doesNotMatch(indexHtml, /apple-mobile-web-app-capable|rel="manifest"/);
     assert.equal(byPath.has('manifest.webmanifest'), false);
     assert.equal(byPath.has('icon-512.png'), false);
 
+    // Host bundle passes the branded app icon to BrowserConnectHandler (avoiding 404 /favicon.ico).
+    const hostJs = byPath.get('host.js')!.toString('utf8');
+    assert.match(hostJs, /\.\/icon\.svg/);
+
     const svg = byPath.get('icon.svg')!.toString('utf8');
     assert.match(svg, /^<svg /);
-    assert.match(svg, /#c2553a/);
+    assert.match(svg, /#10b981/);
+    // Mid-bright emerald (#10b981) uses dark ink (#111827) for WCAG AA large-text contrast.
+    assert.match(svg, /fill="#111827"/);
     assert.match(svg, />MR</);
     assert.doesNotMatch(svg, /<script/i);
 
-    // Verify real PNG magic signature and IHDR dimensions for 192x192 apple-touch-icon.
+    // Verify real PNG magic signature, IHDR dimensions, and zlib IDAT payload for 192x192 apple-touch-icon.
     const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     const png = byPath.get('icon-192.png')!;
     assert.ok(png.subarray(0, 8).equals(pngSig), 'icon-192.png must start with valid PNG signature');
     assert.equal(png.subarray(12, 16).toString('ascii'), 'IHDR');
     assert.equal(png.readUInt32BE(16), 192);
     assert.equal(png.readUInt32BE(20), 192);
+    const idatLen = png.readUInt32BE(33);
+    assert.equal(png.subarray(37, 41).toString('ascii'), 'IDAT');
+    const rawPixels = inflateSync(png.subarray(41, 41 + idatLen));
+    assert.equal(rawPixels.length, 192 * (1 + 192 * 4));
 
     // Service worker precaches the generated app icons.
     const sw = byPath.get('sw.js')!.toString('utf8');
     assert.match(sw, /icon\.svg/);
     assert.match(sw, /icon-192\.png/);
+
+    // upgradeHostedShell rebuilds legacy shell with icon.svg + icon-192.png and preserves user assets byte-for-byte.
+    const legacyShellInput = artifact.files
+      .filter(file => !['sw.js', 'icon.svg', 'icon-192.png'].includes(file.path))
+      .map(file => releaseFile(
+        file.path,
+        file.path === 'index.html'
+          ? Buffer.from('<!doctype html><script src="./host.js" defer></script>')
+          : Buffer.from(file.data, 'base64'),
+      ));
+    const upgraded = await upgradeHostedShell(legacyShellInput);
+    assert.ok(upgraded.some(file => file.path === 'icon.svg'));
+    assert.ok(upgraded.some(file => file.path === 'icon-192.png'));
+    assert.deepEqual(upgraded.find(file => file.path === 'app.js')!.data, byPath.get('app.js'));
 
     // verifiedPublicRelease reproduces the exact digest for branded releases with icon.svg + icon-192.png.
     const headersText = byPath.get('_headers')!.toString('utf8');
