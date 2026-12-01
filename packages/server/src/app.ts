@@ -102,13 +102,11 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  const limits=new Map<string,{count:number;until:number}>();
  const configuredOrigins=(origin||'').split(',').map(item=>item.trim()).filter(Boolean).map(item=>new URL(item).origin);
  const allowEnboxPagesPreview=configuredOrigins.includes('https://enbox.pages.dev');
- const allowBriandPagesPreview=configuredOrigins.includes('https://briand.pages.dev');
  const isAllowedOrigin=(candidate:string):boolean=>{
   let parsed:URL;try{parsed=new URL(candidate);}catch{return false;}
   if(parsed.origin!==candidate)return false;
   if(configuredOrigins.includes(candidate))return true;
   if(allowEnboxPagesPreview&&parsed.protocol==='https:'&&parsed.port===''&&/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.enbox\.pages\.dev$/i.test(parsed.hostname))return true;
-  if(allowBriandPagesPreview&&parsed.protocol==='https:'&&parsed.port===''&&/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.briand\.pages\.dev$/i.test(parsed.hostname))return true;
   if(!production&&parsed.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(parsed.hostname))return true;
   return false;
  };
