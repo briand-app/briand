@@ -1,9 +1,9 @@
 # Briand module directory
 
-The browser, model tools, and connectors use the same package directory. Refresh the local JSON snapshots from the built or installed canonical Enbox modules package with `node scripts/refresh-module-directory.mjs /path/to/enbox/packages/modules`. Both files are served locally, including when offline. Current upstream commit: [7603f759](https://github.com/enboxorg/enbox/tree/7603f759/packages/modules) on branch `feat/briand-catalog-ux` (not yet pushed). Verify without writing with `node scripts/refresh-module-directory.mjs --check /path/to/enbox/packages/modules`.
+The browser, model tools, and connectors use the same package directory. Refresh the local JSON snapshots from the built or installed canonical Enbox modules package with `node scripts/refresh-module-directory.mjs /path/to/enbox/packages/modules`. Both files are served locally, including when offline. Current upstream commit: [34beee78](https://github.com/enboxorg/enbox/tree/34beee78/packages/modules) on branch `docs/personal-module-catalog` (PR #1845). Verify without writing with `node scripts/refresh-module-directory.mjs --check /path/to/enbox/packages/modules`.
 
-- `index.json` SHA-256: `ef231ed0689b21453f3762501a316e96a2ec545058522a9c6fb5ab60ef342334`
-- `chat-index.json` SHA-256: `0e9b3ed36da12b868669404c4780f253d5e329bdae5750173b53317572b2b6bf`
+- `index.json` SHA-256: `0361e5f9426a2d18b0b7b4b96d836bc30b067848aa739e350049ce7cd9888d4a`
+- `chat-index.json` SHA-256: `a6240118f2ac87ddfe6692c974eed18302d06d36a946139fb082610352a3d04e`
 
 
 **Experiment rollout.** Profile uses the released `@enbox/modules` DWN definition at its existing URI. Briand requests it on first connect. The web wallet checks its pinned definitions even for fresh identities. Briand presents the released Preferences and Connect definitions until the wallet ships their authored versions. Their additional experimental paths stay in the authored package for that upgrade. Test the other experimental modules with a fresh identity and new wallet-approved installs and grants. Use a fresh identity for the NotesD cutover too, with new notebooks and sharing state.
@@ -19,21 +19,25 @@ Each entry is a `ProtocolBundle` from `shared/record-schema.ts`:
   "id": "stable_catalog_id_v1",
   "label": "Human-readable name",
   "description": "What belongs in this module, and what does not.",
-  "definition": {
-    "module": "https://your-domain.example/modules/name/v1",
-    "published": false,
-    "types": {},
-    "structure": {}
-  },
-  "schemas": {},
-  "capture": {
-    "keywords": ["recognition hints"],
-    "identityFields": {"recordPath": ["stableIdentityField"]},
-    "sensitive": false,
-    "sensitiveFields": ["privateField"],
-    "publicLookupFields": ["publicIdentifier"],
-    "appViews": ["table", "cards"]
-  }
+    "definition": {
+      "module": "https://your-domain.example/modules/name/v1",
+      "published": false,
+      "metadata": {
+        "title": "Human-readable name",
+        "description": "What belongs in this module, and what does not.",
+        "agentGuidance": "Declarative domain conventions for AI agents and app builders."
+      },
+      "types": {},
+      "structure": {}
+    },
+    "schemas": {},
+    "capture": {
+      "keywords": ["recognition hints"],
+      "identityFields": {"recordPath": ["stableIdentityField"]},
+      "sensitive": false,
+      "sensitiveFields": ["privateField"],
+      "publicLookupFields": ["publicIdentifier"]
+    }
 }
 ```
 

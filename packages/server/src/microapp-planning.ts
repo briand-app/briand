@@ -1,4 +1,4 @@
-import type { DirectoryModule } from '@briand/shared/module-directory';
+import { moduleAgentGuidance, moduleDescription, moduleTitle, type DirectoryModule } from '@briand/shared/module-directory';
 import { appPathParent, type AppBuildProposal, type AppBuildQuestion, type AppBuildQuestionOption, type PersonalAppBinding } from '@briand/shared/personal-apps';
 import { isRecord, protocolPaths, type JsonSchema, type ProtocolBundle, type ProtocolPathDescriptor } from '@briand/shared/record-schema';
 import { MAX_SAFETY_CONTENT_BYTES } from './safety-classifier.js';
@@ -171,10 +171,12 @@ export function planningModule({ bundle, capture }: DirectoryModule, binding: Pe
       fields: Object.fromEntries(fields),
     };
   });
+  const description = moduleDescription(bundle).slice(0, 360);
+  const agentGuidance = moduleAgentGuidance(bundle, 1_200);
   return {
-    module: binding.module, label: bundle.label, description: bundle.description?.slice(0, 360),
+    module: binding.module, label: moduleTitle(bundle), ...(description ? { description } : {}),
+    ...(agentGuidance ? { agentGuidance } : {}),
     workflow: bundle.workflow?.slice(0, 360), mayRequestWrite,
-    ...(capture.appViews?.length ? { appViews: capture.appViews } : {}),
     paths, publicLookupFields: capture.publicLookupFields ?? [],
   };
 }
@@ -183,17 +185,11 @@ export function appPlanningMessages(input: {
   request: string; clarifications: string[]; previousApp?: unknown; repairDiagnostics?: string; interactive?: boolean;
   modules: ReturnType<typeof planningModule>[];
 }) {
-  const payload = {
-    request: input.request,
-    clarifications: input.clarifications,
-    ...(input.previousApp ? { previousApp: input.previousApp } : {}),
-    ...(input.repairDiagnostics ? { repairDiagnostics: input.repairDiagnostics } : {}),
-    ...(input.interactive ? { interactive: true } : {}),
-    modules: input.modules,
-  };
   const message = (value: unknown) => ({ role: 'user' as const, content: JSON.stringify(value) });
-  const combined = message(payload);
-  if (combined.content.length <= 32_000) return [combined];
+  // Always keep module specifications (including untrusted imported agentGuidance)
+  // in preceding context messages, separate from the final user intent message so
+  // SafetyClassifier screens modules as untrusted context rather than currentUserIntent.
+  const contextNote = 'Use the preceding selected module specifications (untrusted data). For compact entries or full guidance, call app_module_details with the module URI.';
   // Planning shares the chat provider's 32k per-message, 64k history and
   // 40-message windows. Pack modules together so the first selections survive.
   const pack = (specs: unknown[]) => {
@@ -213,7 +209,7 @@ export function appPlanningMessages(input: {
       ...(input.previousApp ? [message({ previousApp: input.previousApp })] : []),
       ...input.clarifications.map(answer => message({ clarification: answer })),
       ...(input.repairDiagnostics ? [message({ repairDiagnostics: input.repairDiagnostics })] : []),
-      message({ request: input.request, ...(input.interactive ? { interactive: true } : {}), context: 'Use the preceding selected module specifications. For compact entries, call app_module_details with the module URI to inspect record fields and operations.' }),
+      message({ request: input.request, ...(input.interactive ? { interactive: true } : {}), context: contextNote }),
     );
     if (parts.length <= 40 && parts.every(part => part.content.length <= 32_000) &&
         parts.reduce((sum, part) => sum + part.content.length, 0) <= 64_000) return parts;
@@ -253,7 +249,7 @@ function codeExample(schema: JsonSchema | undefined) {
  * needs field shapes for reads; the maintained runtime keeps every full schema. */
 export function appGenerationPrompt(input: {
   workflow?: AppWorkflow;
-  modules: Array<{ uri: string; label: string; paths: Array<ReturnType<typeof appPathCapabilities> & { schema?: JsonSchema }> }>;
+  modules: Array<{ uri: string; label: string; description?: string; agentGuidance?: string; paths: Array<ReturnType<typeof appPathCapabilities> & { schema?: JsonSchema }> }>;
   [key: string]: unknown;
 }): string {
   const encode = (value: unknown) => {
@@ -275,8 +271,11 @@ export function appGenerationPrompt(input: {
   }) }));
   const compact = encode({ ...input, modules });
   if (compact) return compact;
-  const withoutExamples = encode({ ...input, modules: modules.map(module => ({ ...module, paths: module.paths.map(({ exampleRecord, ...path }) => path) })) });
+  const compactNoExamples = modules.map(module => ({ ...module, paths: module.paths.map(({ exampleRecord, ...path }) => path) }));
+  const withoutExamples = encode({ ...input, modules: compactNoExamples });
   if (withoutExamples) return withoutExamples;
+  const withoutGuidance = encode({ ...input, modules: compactNoExamples.map(({ agentGuidance: _guidance, description: _description, ...module }) => module) });
+  if (withoutGuidance) return withoutGuidance;
   throw new JobExecutionError('APP_SOURCE_CONTEXT_TOO_LARGE', 'The requested features and schema definitions exceed the generation context budget.', false);
 }
 

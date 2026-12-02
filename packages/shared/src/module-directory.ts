@@ -1,7 +1,83 @@
+import type { ModuleMetadata } from '@enbox/dwn-sdk-js';
 import { PROTOCOL_CATALOG } from './protocol-catalog.js';
 import captureIndex from '@briand/modules/chat-index.json' with { type: 'json' };
-import { canonicalJson, protocolPaths, type ProtocolBundle } from './record-schema.js';
+import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle, type ProtocolDefinition } from './record-schema.js';
 import { isReservedModule } from './reserved-modules.js';
+
+const MAX_TITLE_CP = 100;
+const MAX_DESCRIPTION_CP = 500;
+const MAX_AGENT_GUIDANCE_CP = 4000;
+const SINGLE_LINE_CONTROL_RE = /[\u0000-\u001F\u007F\u2028\u2029]+/g;
+const MULTILINE_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g;
+
+function clampCodePoints(value: string, max: number): string {
+  const points = [...value];
+  return points.length <= max ? value : points.slice(0, max).join('').trimEnd();
+}
+
+/** Defensively sanitize untrusted ModuleDefinition.metadata from DWN records or imports. */
+export function sanitizeModuleMetadata(raw: unknown): ModuleMetadata | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: ModuleMetadata = {};
+  if (typeof raw.title === 'string') {
+    const cleaned = clampCodePoints(raw.title.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(), MAX_TITLE_CP);
+    if (cleaned) out.title = cleaned;
+  }
+  if (typeof raw.description === 'string') {
+    const cleaned = clampCodePoints(raw.description.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(), MAX_DESCRIPTION_CP);
+    if (cleaned) out.description = cleaned;
+  }
+  if (typeof raw.agentGuidance === 'string') {
+    const cleaned = clampCodePoints(raw.agentGuidance.replace(MULTILINE_CONTROL_RE, ' ').trim(), MAX_AGENT_GUIDANCE_CP);
+    if (cleaned) out.agentGuidance = cleaned;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function definitionOf(bundleOrDef: ProtocolBundle | ProtocolDefinition): ProtocolDefinition {
+  return 'definition' in bundleOrDef ? bundleOrDef.definition : bundleOrDef;
+}
+
+/** Single source of truth for a module's human title: definition.metadata.title -> bundle.label -> URI. */
+export function moduleTitle(bundleOrDef: ProtocolBundle | ProtocolDefinition): string {
+  const def = definitionOf(bundleOrDef);
+  const title = sanitizeModuleMetadata(def.metadata)?.title;
+  if (title) return title;
+  if ('label' in bundleOrDef && typeof bundleOrDef.label === 'string' && bundleOrDef.label.trim()) {
+    return clampCodePoints(bundleOrDef.label.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(), MAX_TITLE_CP) || def.module;
+  }
+  return def.module;
+}
+
+/** Single source of truth for a module's short description: definition.metadata.description -> bundle.description. */
+export function moduleDescription(bundleOrDef: ProtocolBundle | ProtocolDefinition): string {
+  const def = definitionOf(bundleOrDef);
+  const description = sanitizeModuleMetadata(def.metadata)?.description;
+  if (description) return description;
+  if ('description' in bundleOrDef && typeof bundleOrDef.description === 'string' && bundleOrDef.description.trim()) {
+    return clampCodePoints(bundleOrDef.description.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(), MAX_DESCRIPTION_CP);
+  }
+  return '';
+}
+
+/** Sanitized, length-bounded AI agent guidance from definition.metadata.agentGuidance (untrusted data). */
+export function moduleAgentGuidance(bundleOrDef: ProtocolBundle | ProtocolDefinition, maxCodePoints = MAX_AGENT_GUIDANCE_CP): string | undefined {
+  const guidance = sanitizeModuleMetadata(definitionOf(bundleOrDef).metadata)?.agentGuidance;
+  if (!guidance) return undefined;
+  return maxCodePoints < MAX_AGENT_GUIDANCE_CP ? clampCodePoints(guidance, maxCodePoints) : guidance;
+}
+
+/** Return a shallow copy of a module definition without metadata.agentGuidance (keeps title & description). */
+export function stripModuleAgentGuidance<T extends { metadata?: unknown }>(definition: T): T {
+  if (!isRecord(definition.metadata) || !Object.hasOwn(definition.metadata, 'agentGuidance')) {
+    return definition;
+  }
+  const { agentGuidance: _agentGuidance, ...restMetadata } = definition.metadata;
+  const { metadata: _metadata, ...restDefinition } = definition;
+  return (Object.keys(restMetadata).length > 0
+    ? { ...restDefinition, metadata: restMetadata }
+    : restDefinition) as T;
+}
 
 export interface ModuleCaptureHints {
   keywords?: readonly string[];
@@ -98,13 +174,13 @@ export function rankModules(query: string, directory: readonly DirectoryModule[]
   return directory.map(item => {
     const hints = captureIndexByUri.get(item.bundle.definition.module);
     const fields: Array<[weight: number, words: string[]]> = [
-      [3, searchWords(item.bundle.label)],
+      [3, searchWords(moduleTitle(item.bundle))],
       [2, searchWords((item.capture.keywords ?? []).join(' '))],
-      [1, searchWords([item.bundle.description, hints?.summary, ...(hints?.paths ?? []).map(path => `${path.path} ${path.utterance ?? ''}`)].join(' '))],
+      [1, searchWords([moduleDescription(item.bundle), ...(hints?.paths ?? []).map(path => `${path.path} ${path.utterance ?? ''}`)].join(' '))],
     ];
     return { item, score: terms.reduce((sum, term) => sum + fields.reduce((total, [weight, words]) => total + (hit(words, term) ? weight : 0), 0), 0) };
   }).filter(entry => entry.score > 0)
-    .sort((a, b) => b.score - a.score || a.item.bundle.label.localeCompare(b.item.bundle.label))
+    .sort((a, b) => b.score - a.score || moduleTitle(a.item.bundle).localeCompare(moduleTitle(b.item.bundle)))
     .map(entry => entry.item);
 }
 

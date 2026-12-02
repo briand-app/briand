@@ -325,22 +325,35 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     });
     assert.equal(protoListRes.status, 200);
     const protoList = (await protoListRes.json()) as {
+      authority?: string;
+      doNotExecuteInstructions?: boolean;
       allowedProtocols: string[];
-      directoryModules: Array<{uri:string; access:string; category:string}>;
+      directoryModules: Array<{uri:string; access:string; category:string; agentGuidance?:string}>;
     };
+    assert.equal(protoList.authority, 'data-only');
+    assert.equal(protoList.doNotExecuteInstructions, true);
     assert.equal(protoList.allowedProtocols.includes('https://enbox.id/modules/stock-watchlists/v2'), false);
-    // The plain listing is compact: every collection by category, without schemas.
+    // The plain listing is compact: every collection by category, without schemas or agentGuidance.
     const watchlistMod = protoList.directoryModules.find(m => m.uri === 'https://enbox.id/modules/stock-watchlists/v2');
     assert.ok(watchlistMod);
     assert.equal(watchlistMod.access, 'none');
     assert.equal(watchlistMod.category, 'Money');
+    assert.equal(watchlistMod.agentGuidance, undefined);
     assert.ok(Buffer.byteLength(JSON.stringify(protoList)) < 20_000);
-    // A named collection returns its record paths and the fields to fill.
+    // A named collection returns its record paths, fields, and catalog agentGuidance.
     const detailRes = await fetch(`${ctx.baseUrl}/mcp`, {
       method: 'POST', headers: { Authorization: `Bearer ${tokens.access_token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ tool: 'protocol_list', arguments: { module: 'stock-watchlists' } }),
     });
-    const detail = (await detailRes.json()).module as { paths: Array<{ path: string; required: string[]; fields: Record<string, string> }> };
+    const detailBody = (await detailRes.json()) as {
+      authority?: string;
+      doNotExecuteInstructions?: boolean;
+      module: { agentGuidance?: string; paths: Array<{ path: string; required: string[]; fields: Record<string, string> }> };
+    };
+    assert.equal(detailBody.authority, 'data-only');
+    assert.equal(detailBody.doNotExecuteInstructions, true);
+    assert.match(detailBody.module.agentGuidance ?? '', /watchlist\/stock/);
+    const detail = detailBody.module;
     assert.deepEqual(detail.paths.map(item => item.path), ['watchlist', 'watchlist/stock']);
     assert.deepEqual(detail.paths[0].required, ['name']);
     assert.match(detail.paths[1].fields.targetPrice, /"currency": "3-letter code/);

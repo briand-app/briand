@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Wallet } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { findDirectoryBundle } from './browser-protocols';
+import { moduleTitle } from '@briand/shared/module-directory';
 import { approveJobAccess, cancelJob, jobPermission, needsRenewal, renewJobAccess, type JobPermission } from './job-access';
 import type { ApprovalReason } from './wallet-approval';
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
@@ -14,7 +15,10 @@ export function JobAccessCard({ permission, busy, onApprove, onDecline }: {
   onDecline(): void;
 }) {
   const requester = permission.connectorName || 'Briand';
-  const names = permission.modules.map(uri => findDirectoryBundle(uri)?.label || internalWorkspaceBundle(uri)?.label || uri);
+  const names = permission.modules.map(uri => {
+    const bundle = findDirectoryBundle(uri);
+    return (bundle ? moduleTitle(bundle) : undefined) || internalWorkspaceBundle(uri)?.label || uri;
+  });
   const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0];
   const savingApp = permission.access === 'write' && permission.modules.length === 1 && permission.modules[0] === APPS_PROTOCOL_URI;
   const cachingApp = permission.modules.length === 1 && permission.modules[0] === APP_CACHE_PROTOCOL_URI;

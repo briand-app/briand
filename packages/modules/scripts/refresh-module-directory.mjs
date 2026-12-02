@@ -2,7 +2,7 @@
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
+import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
 import { ProfileDefinition } from '@enbox/modules';
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -13,10 +13,10 @@ const source = await readFile(join(root, 'directory/briand.json'));
 const index = await readFile(join(root, 'src/generated/chat-index.json'));
 const modules = JSON.parse(index).modules;
 const bundles = JSON.parse(source);
-// Profile is shared with the released web wallet at a fixed URI. Check the
-// release we consume before either directory file is overwritten.
+// Profile is shared with the released web wallet at a fixed URI. Check policy
+// compatibility against the release we consume before overwriting snapshots.
 const profile = bundles.find(bundle => bundle.definition.module === ProfileDefinition.module);
-if (!isDeepStrictEqual(profile?.definition, ProfileDefinition)) {
+if (!profile?.definition || !authoredModuleDefinitionsEqual(profile.definition, ProfileDefinition)) {
   throw new Error('The directory Profile definition differs from the released Enbox Profile. Update the source package before refreshing.');
 }
 const byUri = new Map(modules.map(entry => [entry.module, entry]));

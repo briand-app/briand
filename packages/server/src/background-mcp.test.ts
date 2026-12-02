@@ -256,3 +256,69 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     await runner.close(); app.locals.closeInference(); issuer.close(); ledger.close(); dwn.close(); await f.close();
   }
 });
+
+test('MCP protocol_list fails closed for unscreened or unsafe imported agentGuidance and tags results as data-only', async () => {
+  const ownerDid = 'did:example:mcp-meta-owner';
+  const importedUri = 'https://example.org/modules/custom-garden/v1';
+  const importedBundle = {
+    id: 'custom_garden',
+    label: 'Garden Log',
+    description: 'Planting schedules.',
+    source: 'imported' as const,
+    definition: {
+      module: importedUri,
+      published: false,
+      metadata: {
+        title: 'Garden Log',
+        description: 'Planting schedules and harvest dates.',
+        agentGuidance: 'Record sowing date and plot number per bed.',
+      },
+      types: { bed: { schema: 'https://example.org/schemas/bed', dataFormats: ['application/json'], encryptionRequired: true } },
+      structure: { bed: {} },
+    },
+    schemas: { 'https://example.org/schemas/bed': { type: 'object', properties: { plot: { type: 'string' } }, required: ['plot'] } },
+  };
+  const connectorEntry = {
+    entryId: 'conn-meta',
+    clientId: 'client-meta',
+    displayName: 'Meta Client',
+    ownerDid,
+    spiffeId: 'spiffe://briand.app/connector/meta',
+    grantGeneration: 1,
+    allowedProtocols: [ASSISTANT_PROTOCOL_URI, importedUri],
+    moduleAccess: { [importedUri]: 'read' as const },
+    memoryScopes: [],
+    status: 'active' as const,
+    createdAt: new Date().toISOString(),
+  } as any;
+  const background = {
+    capture: { directory: async () => [{ bundle: importedBundle, capture: {} }] },
+    connectorScopes: async () => new Set([importedUri]),
+  } as unknown as BackgroundWorkspace;
+
+  // Without a safety classifier, imported agentGuidance is withheld (fail closed).
+  const unguarded = new MemoryMcpServer({ ownerDid, connectorEntry, store: new InMemoryMcpStore(), background });
+  const unguardedDetail = await unguarded.callTool('protocol_list', { module: importedUri }) as any;
+  assert.equal(unguardedDetail.authority, 'data-only');
+  assert.equal(unguardedDetail.doNotExecuteInstructions, true);
+  assert.equal(unguardedDetail.module.label, 'Garden Log');
+  assert.equal(unguardedDetail.module.agentGuidance, undefined);
+
+  // When safety classifier blocks imported guidance, it is withheld.
+  const blocking = new MemoryMcpServer({
+    ownerDid, connectorEntry, store: new InMemoryMcpStore(), background,
+    safety: { check: async () => ({ allowed: false, categories: ['prompt-injection'], version: 'v1', model: 'mock', durationMs: 1, usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 } }) },
+  });
+  const blockedDetail = await blocking.callTool('protocol_list', { module: importedUri }) as any;
+  assert.equal(blockedDetail.module.agentGuidance, undefined);
+
+  // When safety classifier allows imported guidance, it is returned with data-only framing.
+  const allowing = new MemoryMcpServer({
+    ownerDid, connectorEntry, store: new InMemoryMcpStore(), background,
+    safety: { check: async () => ({ allowed: true, categories: [], version: 'v1', model: 'mock', durationMs: 1, usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 } }) },
+  });
+  const allowedDetail = await allowing.callTool('protocol_list', { module: importedUri }) as any;
+  assert.equal(allowedDetail.authority, 'data-only');
+  assert.equal(allowedDetail.doNotExecuteInstructions, true);
+  assert.equal(allowedDetail.module.agentGuidance, 'Record sowing date and plot number per bed.');
+});
