@@ -1,5 +1,6 @@
 import type { ConnectHandler } from '@enbox/auth';
 import { getPendingRedirectConnectType } from '@enbox/browser';
+import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
 
 /**
  * Secondary approvals: the wallet requests Briand makes after the first connect, to use another
@@ -42,16 +43,22 @@ export function secondaryApprovals(initial: ConnectHandler, wallet: WalletSettin
       const next = scope;
       scope = undefined;
       const handoff = starterHandoffToken;
+      // Keep Connect permission JWE payloads compact: wallets display title/description, not agentGuidance.
+      const permissionRequests = params.permissionRequests.map(request => ({
+        ...request,
+        moduleDefinition: stripModuleAgentGuidance(request.moduleDefinition),
+      }));
+      const nextParams = { ...params, permissionRequests };
       const isRefresh = params.requestType === 'refresh' && Boolean(params.delegatePortableDid);
       const pendingRedirect = getPendingRedirectConnectType();
       if (pendingRedirect === (isRefresh ? 'refresh' : 'connect')) {
-        return initial.requestAccess(params);
+        return initial.requestAccess(nextParams);
       }
-      if (!isRefresh && !handoff) return initial.requestAccess(params);
+      if (!isRefresh && !handoff) return initial.requestAccess(nextParams);
       const { requestWalletApproval } = await import('./WalletApprovalDialog');
       return requestWalletApproval({
         ...wallet,
-        permissionRequests: params.permissionRequests,
+        permissionRequests,
         delegatePortableDid: params.delegatePortableDid,
         expectedProviderDid: params.expectedProviderDid,
         requestType: isRefresh ? 'refresh' : undefined,

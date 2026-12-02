@@ -2,18 +2,24 @@ import type { Enbox, Record as DwnRecord } from '@enbox/api';
 import { DwnInterface } from '@enbox/agent';
 import { sha256Hex as browserHash } from '@briand/shared/capability-contract';
 import { updateRemoteRecord } from '@briand/shared/remote-records';
-import { DateSort, ModulesQuery, Time, type ModuleDefinition } from '@enbox/dwn-sdk-js';
+import { authoredModuleDefinitionsEqual, DateSort, ModulesQuery, Time, type ModuleDefinition } from '@enbox/dwn-sdk-js';
 import { DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { moduleDirectory } from '@briand/shared/module-directory';
+import {
+  MAX_DIRECTORY_MODULES,
+  moduleDescription,
+  moduleDirectory,
+  moduleTitle,
+  sanitizeModuleMetadata,
+  validateCaptureHints,
+  type ModuleCaptureHints,
+} from '@briand/shared/module-directory';
 import { appModuleParentOptions } from '@briand/shared/personal-apps';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { createTypedProtocol, findDirectoryBundle, iterateRecordPage } from '@briand/shared/typed-module';
 import {
-  findStarterModulePack,
   PREFERENCES_PROTOCOL_URI,
   PROFILE_PROTOCOL_URI,
-  starterPackToBundle,
 } from '@briand/shared/starter-protocols';
 import {
   canonicalJson as browserCanonical,
@@ -32,7 +38,6 @@ import {
   type ProtocolSummary,
 } from '@briand/shared/record-schema';
 import { validateBrowserSchema, type SchemaValidator } from './browser-schema-validation';
-import { MAX_DIRECTORY_MODULES, validateCaptureHints, type ModuleCaptureHints } from '@briand/shared/module-directory';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { withBrowserLock } from './browser-lock';
 import { mapWithConcurrency } from './dwn-client-pacing';
@@ -277,7 +282,7 @@ export class BrowserProtocolService {
   async list(): Promise<ProtocolSummary[]> {
     let api: Enbox;
     try { api = await this.options.getEnbox(); } catch {
-      return this.mergeDirectoryBundles().map(bundle => ({ id: bundle.id, label: bundle.label, description: bundle.description, workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol: bundle.definition.module, source: bundle.source, authorized: false, installed: null, paths: protocolPaths(bundle).map(path => path.path) }));
+      return this.mergeDirectoryBundles().map(bundle => ({ id: bundle.id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol: bundle.definition.module, source: bundle.source, authorized: false, installed: null, paths: protocolPaths(bundle).map(path => path.path) }));
     }
     if (this.listInFlight?.api === api) return this.listInFlight.promise;
     const promise = (async () => {
@@ -293,7 +298,7 @@ export class BrowserProtocolService {
           this.installation(api, protocol, authorized, bundle.definition.published === true, publishedInstalled),
           authorized ? this.lastWrite(api, protocol) : undefined,
         ]);
-        return { id: bundle.id, label: bundle.label, description: bundle.description, workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol, source: bundle.source,
+        return { id: bundle.id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol, source: bundle.source,
           authorized, installed, ...(lastWrite ? { lastWrite } : {}), paths: protocolPaths(bundle).map(path => path.path) };
       });
     })();
@@ -318,7 +323,7 @@ export class BrowserProtocolService {
       : null;
     const installed = await this.installation(api, protocol, authorized, bundle.definition.published === true, publishedInstalled);
     const writable = authorized && await this.authorized(api, protocol, 'write');
-    return { id, label: bundle.label, description: bundle.description, workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol, source: bundle.source,
+    return { id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol, source: bundle.source,
       authorized, writable, installed, definition: bundle.definition, schemas: bundle.schemas, paths: protocolPaths(bundle) };
   }
   async authorize(id: string, access: ModuleAccess = 'write'): Promise<void> { await this.options.authorizeProtocol(await this.bundle(id), access); }
@@ -356,15 +361,22 @@ export class BrowserProtocolService {
       if (!/^https?:\/\//.test(uri) || (typeof schema !== 'boolean' && !isObject(schema))) throw new BrowserProtocolError('Schema keys must be HTTP(S) identifiers.');
       await this.validate(schema, schemas, undefined, true);
     }
+    const meta = sanitizeModuleMetadata(definition.metadata);
+    const explicitLabel = typeof input.label === 'string' ? input.label.trim().slice(0, 100) : '';
+    const explicitDescription = typeof input.description === 'string' ? input.description.trim().slice(0, 500) : '';
     const bundle: ProtocolBundle = { id: 'custom_' + (await browserHash(definition.module)).slice(0, 20),
-      label: typeof input.label === 'string' ? input.label.trim().slice(0, 100) || definition.module : definition.module,
-      description: typeof input.description === 'string' ? input.description.trim().slice(0, 500) : 'Imported protocol definition.', definition, schemas, source: 'imported', ...(input.capture ? { capture: validateCaptureHints(input.capture) } : {}) };
+      label: explicitLabel || meta?.title || definition.module,
+      description: explicitDescription || meta?.description || 'Imported protocol definition.', definition, schemas, source: 'imported', ...(input.capture ? { capture: validateCaptureHints(input.capture) } : {}) };
     try { browserTypedProtocol(bundle); } catch { throw new BrowserProtocolError('Cross-protocol attachment structures require a dedicated application.'); }
     const all = [...PROTOCOL_CATALOG, ...await this.imports(api)];
     const existing = all.find(item => item.definition.module === definition.module);
     if (existing) {
-      if (browserCanonical(existing.definition) !== browserCanonical(definition) || browserCanonical(existing.schemas) !== browserCanonical(schemas)) throw new BrowserProtocolError('This URI already identifies a different definition. Use a versioned URI.', 409);
-      if (existing.source === 'imported' && browserCanonical(existing.capture ?? null) !== browserCanonical(bundle.capture ?? null)) await this.putMetadata('catalog', 'import:' + definition.module, { ...existing, capture: bundle.capture }, api);
+      if (!authoredModuleDefinitionsEqual(existing.definition, definition) || browserCanonical(existing.schemas) !== browserCanonical(schemas)) throw new BrowserProtocolError('This URI already identifies a different definition. Use a versioned URI.', 409);
+      if (existing.source === 'imported') {
+        const updated: ProtocolBundle = { ...existing, definition, label: bundle.label, description: bundle.description, ...(bundle.capture ? { capture: bundle.capture } : {}) };
+        if (!bundle.capture) delete updated.capture;
+        if (browserCanonical(existing) !== browserCanonical(updated)) await this.putMetadata('catalog', 'import:' + definition.module, updated, api);
+      }
       return this.describe(existing.id);
     }
     if (all.filter(item => item.source === 'imported').length >= MAX_DIRECTORY_MODULES) throw new BrowserProtocolError(`This workspace already contains ${MAX_DIRECTORY_MODULES} imported modules.`);

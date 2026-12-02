@@ -59,9 +59,9 @@ import {
   type ModuleDefinition,
 } from '@enbox/dwn-sdk-js';
 import { DATA_PROTOCOL_URI, DataProtocol } from '@briand/shared/data-protocol';
+import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
-import { STARTER_MODULE_PACKS } from '@briand/shared/starter-protocols';
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 
 export const CONNECT_VERIFICATION_ATTEMPTS = 5;
@@ -241,7 +241,7 @@ export function buildReadOnlyPermissionRequest(
   definition: ModuleDefinition,
 ): ConnectPermissionRequest {
   return {
-    moduleDefinition: definition,
+    moduleDefinition: stripModuleAgentGuidance(definition),
     permissionScopes: [
       {
         module: definition.module,

@@ -12,8 +12,10 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { moduleTitle } from '@briand/shared/module-directory';
 import { STARTER_MODULE_PACKS } from '@briand/shared/starter-protocols';
 import { formatWorkerReportText } from '@briand/shared/worker-triggers';
+import { findDirectoryBundle } from './browser-protocols';
 import {
   confirmPreparedConnectorDraft,
   confirmStagedConnectorMemory,
@@ -49,6 +51,8 @@ export interface InboxPanelProps {
 }
 
 function formatProtocolLabel(protocolUri: string): string {
+  const bundle = findDirectoryBundle(protocolUri);
+  if (bundle) return moduleTitle(bundle);
   const starter = STARTER_MODULE_PACKS.find(pack => pack.moduleUri === protocolUri);
   if (starter) return starter.label;
   try {

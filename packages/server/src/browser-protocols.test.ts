@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { Enbox } from '@enbox/api';
+import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
 import { ProfileDefinition } from '@enbox/modules';
 import { EnboxUserAgent, createGrantKeyRecordsForGrants } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
@@ -373,7 +374,7 @@ test('a fresh connection grants only Briand and Profile as core modules, and ren
     await assert.rejects(initial.connect(), /Wallet closed for inspection/);
     assert.equal(requests[0].length, 2, 'Initial connect requests only Briand and Profile');
     const profile = requests[0].find(entry => entry.definition.module === ProfileDefinition.module);
-    assert.deepEqual(profile?.definition, ProfileDefinition, 'The first wallet request must carry the released Profile definition.');
+    assert.ok(profile?.definition && authoredModuleDefinitionsEqual(profile.definition as any, ProfileDefinition), 'The first wallet request must match the released Profile policy definition.');
     assert.deepEqual(requests[0].find(entry => entry.definition.module === APPS_PROTOCOL_URI)?.permissions, ['read', 'write', 'delete'], 'Briand core module grants read/write/delete');
     await h.approveMethods(internalWorkspaceBundle(APPS_PROTOCOL_URI)!, ['read']);
     const owner = h.api.connectedDid;
@@ -586,6 +587,49 @@ test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized gr
     assert.equal(requestedModules.length, 1);
     assert.ok(requestedModules[0]!.includes(BRIAND_PROTOCOL_URI), 'Expected expiring core Briand access to be renewed alongside the new collection.');
     assert.ok(requestedModules[0]!.includes(watchlistBundle.definition.module), 'Expected the newly requested collection to be included.');
+  } finally {
+    await h.close();
+  }
+});
+
+test('importing a bare ModuleDefinition uses definition.metadata defaults and accepts metadata-only re-imports without 409', async () => {
+  const h = await harness();
+  try {
+    const uri = 'https://example.org/modules/book-club/v1';
+    const schemaUri = 'https://example.org/modules/book-club/v1/schemas/pick';
+    const schemas = {
+      [schemaUri]: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'], additionalProperties: false },
+    };
+    const definitionV1 = {
+      module: uri,
+      published: false,
+      metadata: {
+        title: 'Book Club',
+        description: 'Monthly club picks and meeting notes.',
+        agentGuidance: 'Store one pick record per meeting.',
+      },
+      types: { pick: { schema: schemaUri, dataFormats: ['application/json'], encryptionRequired: true } },
+      structure: { pick: {} },
+    };
+    const first = await h.service.import({ definition: definitionV1, schemas });
+    assert.equal(first.label, 'Book Club');
+    assert.equal(first.description, 'Monthly club picks and meeting notes.');
+    assert.equal(first.definition.metadata?.agentGuidance, 'Store one pick record per meeting.');
+
+    // Re-importing the exact same policy with updated metadata updates in place instead of throwing 409.
+    const definitionV2 = {
+      ...definitionV1,
+      metadata: {
+        title: 'Reading Club',
+        description: 'Updated club reading list.',
+        agentGuidance: 'Store one pick record per monthly session.',
+      },
+    };
+    const updated = await h.service.import({ definition: definitionV2, schemas });
+    assert.equal(updated.id, first.id);
+    assert.equal(updated.label, 'Reading Club');
+    assert.equal(updated.description, 'Updated club reading list.');
+    assert.equal(updated.definition.metadata?.agentGuidance, 'Store one pick record per monthly session.');
   } finally {
     await h.close();
   }

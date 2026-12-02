@@ -9,8 +9,6 @@ const DETERMINISTIC_ACK_TOOLS = new Set([
   'enbox_prepare_record',
   'enbox_create_module',
   'enbox_request_access',
-  'enbox_protocols',
-  'enbox_describe_protocol',
   'decision_save',
   'fleet_spawn_worker',
   'fleet_create_schedule',

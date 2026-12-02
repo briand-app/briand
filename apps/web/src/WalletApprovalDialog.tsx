@@ -7,6 +7,8 @@ import { QRCodeSVG } from 'qrcode.react';
 import type { PortableDid } from '@enbox/dids';
 import { BriandMark } from './BriandMark';
 import { findDirectoryBundle } from './browser-protocols';
+import { moduleDescription, moduleTitle } from '@briand/shared/module-directory';
+import { isReservedModule } from '@briand/shared/reserved-modules';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { InitialTile } from './ui';
 import type { ApprovalReason } from './wallet-approval';
@@ -108,9 +110,18 @@ export function describeRequest(request: Pick<WalletApprovalRequest, 'permission
       ...(methods.has('Write') ? ['save' as const] : []),
       ...(methods.has('Delete') ? ['remove' as const] : []),
     ];
-    const bundle = internalWorkspaceBundle(uri) ? undefined : findDirectoryBundle(uri);
-    if (!bundle) { workspace = [...new Set([...workspace, ...access])]; continue; }
-    collections.push({ uri, label: bundle.label, description: bundle.description, access, isNew: request.added.includes(uri) });
+    if (internalWorkspaceBundle(uri) || isReservedModule(uri)) {
+      workspace = [...new Set([...workspace, ...access])];
+      continue;
+    }
+    const bundle = findDirectoryBundle(uri);
+    collections.push({
+      uri,
+      label: bundle ? moduleTitle(bundle) : moduleTitle(permission.moduleDefinition),
+      description: bundle ? moduleDescription(bundle) : moduleDescription(permission.moduleDefinition),
+      access,
+      isNew: request.added.includes(uri),
+    });
   }
   collections.sort((a, b) => Number(b.isNew) - Number(a.isNew));
   return { collections, workspace };

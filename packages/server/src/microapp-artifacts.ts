@@ -8,6 +8,7 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { MAX_APP_BUILD_BYTES, sanitizeAppVerificationChecks, type AppArtifact, type AppBuildPackage } from '@briand/shared/app-artifacts';
 import { appPathParent } from '@briand/shared/personal-apps';
+import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
@@ -191,17 +192,6 @@ function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
 
 /** Only maintained build scripts execute, inside the existing air-gapped
  * per-account sandbox. The model supplies bounded TSX and CSS, never commands. */
-function stripModuleAgentGuidance<T extends { metadata?: unknown }>(definition: T): T {
-  if (!isRecord(definition.metadata) || !Object.hasOwn(definition.metadata, 'agentGuidance')) {
-    return definition;
-  }
-  const { agentGuidance: _agentGuidance, ...restMetadata } = definition.metadata;
-  const { metadata: _metadata, ...restDefinition } = definition;
-  return (Object.keys(restMetadata).length > 0
-    ? { ...restDefinition, metadata: restMetadata }
-    : restDefinition) as T;
-}
-
 export class MicroAppArtifactStore {
   private readonly active = new Map<string, Promise<AppArtifact>>();
   private fingerprint?: Promise<string>;

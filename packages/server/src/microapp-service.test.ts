@@ -38,6 +38,18 @@ import { appGenerationPrompt, appPathCapabilities, appPlanningMessages, planning
 import { appBindingPaths, appModuleParentOptions, reachableAppPaths } from '@briand/shared/personal-apps';
 
 const reply = (content: string): InferenceResult => ({ content, model: 'test-app-builder', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, durationMs: 10, subagents: [], generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] });
+const parsePlanningPayload = (messages: ReadonlyArray<{ content: string }>) => {
+  const parts = messages.map(m => JSON.parse(m.content));
+  const last = parts.at(-1) ?? {};
+  return {
+    modules: parts.flatMap(part => part.modules ?? []),
+    clarifications: parts.flatMap(part => part.clarification !== undefined ? [part.clarification] : []),
+    previousApp: parts.find(part => part.previousApp !== undefined)?.previousApp,
+    repairDiagnostics: parts.find(part => part.repairDiagnostics !== undefined)?.repairDiagnostics,
+    request: last.request,
+    interactive: last.interactive,
+  };
+};
 async function until(ledger: BackgroundJobLedger, owner: string, id: string, status: string, timeout = 30_000) {
   const deadline = Date.now() + timeout;
   while (ledger.get(owner, id).status !== status) {
@@ -97,7 +109,11 @@ test('generation and repair instructions expose normal web APIs, leaflet, lucide
   assert.match(APP_GENERATION_INSTRUCTIONS, /geocode\.arcgis\.com/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /forStorage=false/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /attemptedRef/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /https:\/\/enbox\.id\/modules\/places\/v1/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /Stored coordinates FIRST[\s\S]*agentGuidance/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /module metadata\/agentGuidance/);
+  for (const id of ['places', 'events', 'trips']) {
+    assert.match(findModule(id)!.bundle.definition.metadata?.agentGuidance ?? '', /https:\/\/enbox\.id\/modules\/places\/v1/);
+  }
   assert.match(APP_GENERATION_INSTRUCTIONS, /photon\.komoot\.io/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /api\.open-meteo\.com/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /\bdangerouslySetInnerHTML\b/);
@@ -295,11 +311,14 @@ test('the agent builds and publishes from schemas, keeps private values out of a
     model: 'test-app-builder',
     run: async input => {
       assert.equal(input.execution, 'app-planning');
-      const payload = JSON.parse(input.messages[0].content);
+      assert.ok(input.messages.length >= 2, 'Module specifications must be separated from the final user intent message.');
+      assert.equal(JSON.parse(input.messages.at(-1)!.content).modules, undefined, 'Final intent message must not embed module definitions.');
+      const payload = parsePlanningPayload(input.messages);
       assert.equal(JSON.stringify(payload).includes('PRIVATE_RECORD_CANARY'), false);
       if (payload.modules.length === 2) {
         assert.deepEqual(payload.modules.map((item: { module: string }) => item.module), combinedModules);
         assert.ok(input.messages[0].content.length <= 32_000, 'The real app planner must accept multiple canonical schemas together.');
+        assert.ok(payload.modules.every((item: { agentGuidance?: string }) => Boolean(item.agentGuidance)), 'Selected catalog modules include bounded agentGuidance.');
         assert.ok(payload.request === reviewRequest || payload.request === '' || payload.request === validateAppBuild({ modules: combinedModules, appId: 'app-existing123' }).request);
       }
       if (payload.request === reviewRequest && !payload.clarifications.length) return reply(JSON.stringify({ question: 'Should this task app use a board or a chronological list?' }));
@@ -943,7 +962,7 @@ test('interactive planning pauses with structured questions, prevents post-answe
   const inference: InferenceProvider = {
     model: 'test-app-builder',
     run: async input => {
-      const payload = JSON.parse(input.messages[0].content);
+      const payload = parsePlanningPayload(input.messages);
       planPayloads.push(payload);
       planCall++;
       // Call 1 (interactive build): emit proposal + structured questions.

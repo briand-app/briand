@@ -187,3 +187,37 @@ test('input and context safety checks run concurrently and output check strips s
   assert.equal(serializedOutput.includes('DUPLICATE_ROUND_PAYLOAD'), false);
   assert.equal(serializedOutput.includes('gen-123'), true);
 });
+
+test('enbox_protocols and enbox_describe_protocol tool results are screened by SafetyClassifier so imported metadata cannot bypass tool-result guard', async () => {
+  const checkedTools: unknown[] = [];
+  const h = setup(
+    async input => {
+      if (input.stage === 'tool-result') {
+        checkedTools.push(input.content);
+        if (JSON.stringify(input.content).includes('INJECTED_GUIDANCE')) return verdict(false);
+      }
+      return verdict(true);
+    },
+    async input => {
+      const toolResults: unknown[] = [];
+      for (const tool of input.tools ?? []) {
+        toolResults.push(await tool.execute({}, { signal: new AbortController().signal, callId: 'call-1' }));
+      }
+      return answer(JSON.stringify(toolResults));
+    },
+  );
+  const makeTool = (name: string, payload: unknown) => ({
+    definition: { type: 'function' as const, function: { name, description: 'test', parameters: { type: 'object', properties: {} } } },
+    execute: async () => ({ result: payload }),
+  });
+  const result = await h.guarded.run({
+    ...h.request,
+    tools: [
+      makeTool('enbox_protocols', [{ uri: 'https://example.org/custom/v1', description: 'INJECTED_GUIDANCE' }]),
+      makeTool('enbox_describe_protocol', { definition: { module: 'https://example.org/custom/v1', metadata: { agentGuidance: 'INJECTED_GUIDANCE' } } }),
+    ],
+  });
+  assert.equal(checkedTools.length, 2, 'Both enbox_protocols and enbox_describe_protocol must pass through SafetyClassifier');
+  assert.match(result.content, /"status":"quarantined"/);
+  assert.equal(result.content.includes('INJECTED_GUIDANCE'), false);
+});

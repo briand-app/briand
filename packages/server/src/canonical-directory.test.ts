@@ -2,15 +2,29 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { join } from 'node:path';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { captureDescriptors, captureIndexByUri, isPlatformModule, moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
-import { protocolPaths } from '@briand/shared/record-schema';
+import {
+  captureDescriptors,
+  captureIndexByUri,
+  isPlatformModule,
+  moduleAgentGuidance,
+  moduleDescription,
+  moduleDirectory,
+  moduleFingerprintSource,
+  moduleTitle,
+  rankModules,
+  sanitizeModuleMetadata,
+  stripModuleAgentGuidance,
+} from '@briand/shared/module-directory';
+import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from './protocols.js';
 import { BrowserProtocolService, browserTypedProtocol } from '@briand/web/browser-protocols';
+import { secondaryApprovals } from '@briand/web/wallet-approval';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { ConnectDefinition, PreferencesDefinition, ProfileDefinition } from '@enbox/modules';
 import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
 import { chatModuleDirectory } from './background-chat.js';
+import { buildReadOnlyPermissionRequest } from './wallet-oauth/wallet-transactions.js';
 
 test('chat sees the complete catalog in one call within the inference tool budget and requests schemas by path', () => {
   const directory = moduleDirectory();
@@ -102,4 +116,89 @@ test('the outbox replays an acknowledged-lost canonical context write and confir
     const records = (await store.execute({operation:'query',module:bundle.definition.module,path:'watchlist'})).records!;
     assert.deepEqual(records.map(row => [row.id,row.data.name]),[[confirmed.recordId,'Research']]);
   } finally {store.close(); await f.close();}
+});
+
+test('module metadata helpers sanitize untrusted inputs, wire detail guidance without bloating list budgets, and strip agentGuidance on connect requests', async () => {
+  const sanitized = sanitizeModuleMetadata({
+    title: '  My\n\u0000Title\u2028  ',
+    description: 'Line1\r\nLine2\u0007',
+    agentGuidance: 'Keep\tindents\nand\u0000strip\u007fcontrols',
+  });
+  assert.deepEqual(sanitized, {
+    title: 'My Title',
+    description: 'Line1 Line2',
+    agentGuidance: 'Keep\tindents\nand strip controls',
+  });
+  assert.equal(sanitizeModuleMetadata({ title: '   ', description: 42 }), undefined);
+
+  const importedBundle: ProtocolBundle = {
+    id: 'custom_imported_meta',
+    label: 'Fallback Label',
+    description: 'Fallback Description',
+    source: 'imported',
+    definition: {
+      module: 'https://example.org/modules/wine-cellar/v1',
+      published: false,
+      metadata: {
+        title: 'Wine Cellar',
+        description: 'Cellar bottles and tasting notes.',
+        agentGuidance: 'Group bottles by vintage and varietal. expenses budgets transactions bills',
+      },
+      types: { bottle: { schema: 'https://example.org/schemas/bottle', dataFormats: ['application/json'], encryptionRequired: true } },
+      structure: { bottle: {} },
+    },
+    schemas: { 'https://example.org/schemas/bottle': { type: 'object', properties: { name: { type: 'string' } } } },
+  };
+  assert.equal(moduleTitle(importedBundle), 'Wine Cellar');
+  assert.equal(moduleDescription(importedBundle), 'Cellar bottles and tasting notes.');
+  assert.match(moduleAgentGuidance(importedBundle, 40) ?? '', /^Group bottles by vintage/);
+
+  // Every canonical module defines metadata, and detail view returns agentGuidance while list/query omit it.
+  const directory = moduleDirectory([importedBundle]);
+  for (const bundle of PROTOCOL_CATALOG) {
+    assert.ok(moduleAgentGuidance(bundle), `Expected catalog module ${bundle.id} to carry definition.metadata.agentGuidance`);
+  }
+  const listed = chatModuleDirectory(directory, [], {});
+  assert.ok('modules' in listed);
+  assert.ok(listed.modules.every(row => !('agentGuidance' in row)), 'Listing must omit agentGuidance');
+  const queried = chatModuleDirectory(directory, [], { query: 'wine cellar' });
+  assert.ok('modules' in queried);
+  assert.equal(queried.modules[0].label, 'Wine Cellar');
+  assert.ok(queried.modules.every(row => !('agentGuidance' in row)), 'Query results must omit agentGuidance');
+
+  // Keyword stuffing inside agentGuidance must not affect rankModules.
+  const stuffed = rankModules('expenses budgets transactions', [{ bundle: importedBundle, capture: {} }]);
+  assert.deepEqual(stuffed, []);
+
+  // Single-module detail returns agentGuidance and flags imported modules as data-only.
+  const importedDetail = chatModuleDirectory(directory, [], { module: importedBundle.definition.module }) as Record<string, unknown>;
+  assert.equal(importedDetail.authority, 'data-only');
+  assert.equal(importedDetail.doNotExecuteInstructions, true);
+  assert.equal(importedDetail.label, 'Wine Cellar');
+  assert.match(String(importedDetail.agentGuidance), /vintage/);
+
+  // Connect permission builders strip agentGuidance while preserving title and description.
+  const readOnlyReq = buildReadOnlyPermissionRequest(importedBundle.definition);
+  assert.deepEqual(readOnlyReq.moduleDefinition.metadata, {
+    title: 'Wine Cellar',
+    description: 'Cellar bottles and tasting notes.',
+  });
+  let forwardedMeta: unknown;
+  const wrapped = secondaryApprovals(
+    {
+      requestAccess: async params => {
+        forwardedMeta = params.permissionRequests[0]?.moduleDefinition.metadata;
+        return undefined;
+      },
+    },
+    { appName: 'Briand', appIcon: '', walletUrl: 'https://wallet.enbox.id', relayWalletPath: '/connect' },
+  );
+  await wrapped.requestAccess({
+    permissionRequests: [{ moduleDefinition: importedBundle.definition, permissionScopes: [] }],
+  } as any);
+  assert.deepEqual(forwardedMeta, {
+    title: 'Wine Cellar',
+    description: 'Cellar bottles and tasting notes.',
+  });
+  assert.equal(stripModuleAgentGuidance({ module: 'https://example.org/x', published: false, metadata: { agentGuidance: 'only' }, types: {}, structure: {} }).metadata, undefined);
 });
