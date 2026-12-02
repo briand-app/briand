@@ -77,9 +77,10 @@ export function findModule(id: string, imported: readonly ProtocolBundle[] = [])
   return moduleDirectory(imported).find(item => item.bundle.id === id || item.bundle.definition.module === id);
 }
 
-/** Canonical source used for schema fingerprints in both browser and server. */
+/** Canonical source used for schema fingerprints in both browser and server (excludes non-normative top-level metadata). */
 export function moduleFingerprintSource(bundle: ProtocolBundle): string {
-  return canonicalJson({ directoryVersion: 2, capturePaths: bundle.capturePaths ?? null, workflow: bundle.workflow ?? null, definition: bundle.definition, schemas: bundle.schemas, capture: bundle.capture ?? null });
+  const { metadata: _metadata, ...policyDefinition } = bundle.definition;
+  return canonicalJson({ directoryVersion: 2, capturePaths: bundle.capturePaths ?? null, workflow: bundle.workflow ?? null, definition: policyDefinition, schemas: bundle.schemas, capture: bundle.capture ?? null });
 }
 
 const IGNORED_WORDS = new Set(['the', 'and', 'for', 'with', 'my', 'our', 'your', 'this', 'that', 'these', 'those', 'keep', 'track', 'save', 'add',
