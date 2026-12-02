@@ -31,7 +31,7 @@
         "@enbox/agent": "0.8.56",
         "@enbox/api": "0.6.100",
         "@enbox/auth": "0.6.104",
-        "@enbox/browser": "0.3.94",
+        "@enbox/browser": "0.3.95",
         "@enbox/common": "0.1.9",
         "@enbox/connect": "0.1.31",
         "@enbox/crdt": "0.3.1",
@@ -39,7 +39,7 @@
         "@enbox/dids": "0.1.16",
         "@enbox/dwn-clients": "0.4.42",
         "@enbox/dwn-sdk-js": "0.4.34",
-        "@enbox/modules": "0.2.127",
+        "@enbox/modules": "0.2.128",
         "@fontsource-variable/dm-sans": "^5.3.0",
         "@fontsource-variable/fraunces": "^5.3.0",
         "ajv": "^8.20.0",
@@ -84,7 +84,7 @@
       "name": "@briand/modules",
       "version": "0.1.0",
       "dependencies": {
-        "@enbox/modules": "0.2.127",
+        "@enbox/modules": "0.2.128",
       },
     },
     "packages/server": {
@@ -101,7 +101,7 @@
         "@enbox/agent": "0.8.56",
         "@enbox/api": "0.6.100",
         "@enbox/auth": "0.6.104",
-        "@enbox/browser": "0.3.94",
+        "@enbox/browser": "0.3.95",
         "@enbox/common": "0.1.9",
         "@enbox/connect": "0.1.31",
         "@enbox/crdt": "0.3.1",
@@ -109,7 +109,7 @@
         "@enbox/dids": "0.1.16",
         "@enbox/dwn-clients": "0.4.42",
         "@enbox/dwn-sdk-js": "0.4.34",
-        "@enbox/modules": "0.2.127",
+        "@enbox/modules": "0.2.128",
         "@modelcontextprotocol/sdk": "^1.32.2",
         "ajv": "^8.20.0",
         "ajv-formats": "^3.0.1",
@@ -143,7 +143,7 @@
         "@enbox/dids": "0.1.16",
         "@enbox/dwn-clients": "0.4.42",
         "@enbox/dwn-sdk-js": "0.4.34",
-        "@enbox/modules": "0.2.127",
+        "@enbox/modules": "0.2.128",
         "ajv": "^8.20.0",
         "ajv-formats": "^3.0.1",
         "yjs": "13.6.31",
@@ -369,7 +369,7 @@
 
     "@enbox/auth": ["@enbox/auth@0.6.104", "", { "dependencies": { "@enbox/agent": "0.8.56", "@enbox/common": "0.1.9", "@enbox/connect": "0.1.31", "@enbox/crypto": "0.1.13", "@enbox/dids": "0.1.16", "@enbox/dwn-clients": "0.4.42", "@enbox/dwn-sdk-js": "0.4.34", "level": "8.0.1" } }, "sha512-OobGSHlgmwN9GgI64gSroCo3EUjZC3h6eXJ66BpY8/JMAphxlPoDtyGVcLXFBdaxuQOYOREkbRwKSeDeiRYFEg=="],
 
-    "@enbox/browser": ["@enbox/browser@0.3.94", "", { "dependencies": { "@enbox/agent": "0.8.56", "@enbox/api": "0.6.100", "@enbox/auth": "0.6.104", "@enbox/common": "0.1.9", "@enbox/connect": "0.1.31", "@enbox/crypto": "0.1.13", "@enbox/dids": "0.1.16", "@enbox/dwn-sdk-js": "0.4.34", "@enbox/modules": "0.2.127" } }, "sha512-U5UwVv3I2nnW+3mqDkrdOR/THX0XyooB5DHohm5k4XBXdps3ywQMGCoHKxW3dqMbL/L7k62aTZQ2zrMZ2o6bgA=="],
+    "@enbox/browser": ["@enbox/browser@0.3.95", "", { "dependencies": { "@enbox/agent": "0.8.56", "@enbox/api": "0.6.100", "@enbox/auth": "0.6.104", "@enbox/common": "0.1.9", "@enbox/connect": "0.1.31", "@enbox/crypto": "0.1.13", "@enbox/dids": "0.1.16", "@enbox/dwn-sdk-js": "0.4.34", "@enbox/modules": "0.2.128" } }, "sha512-PM2CmWwVzE2VlJGXSnwHzioZUnrBfGcj6Bn6WzdvJNo9HHFKM2rwBf3WJATTlRRo6QgyVKQ9yukU5bAXzZeREg=="],
 
     "@enbox/common": ["@enbox/common@0.1.9", "", { "dependencies": { "multiformats": "14.0.3" }, "peerDependencies": { "abstract-level": "1.0.4", "level": "8.0.1" }, "optionalPeers": ["abstract-level", "level"] }, "sha512-yIKqCGNHWp32rwqePkPujJOzt8dsP6CWY0L6vEAYZt3/AyD5v9GfKbyURILnCktXsk4fPar6K9JqXF2cmK8W4A=="],
 
@@ -385,7 +385,7 @@
 
     "@enbox/dwn-sdk-js": ["@enbox/dwn-sdk-js@0.4.34", "", { "dependencies": { "@enbox/common": "0.1.9", "@enbox/crypto": "0.1.13", "@enbox/dids": "0.1.16", "@ipld/dag-cbor": "10.0.1", "@noble/curves": "2.2.0", "ajv": "8.18.0", "ipfs-unixfs-importer": "17.0.1", "multiformats": "14.0.3" }, "peerDependencies": { "abstract-level": "1.0.4", "interface-blockstore": "7.0.1", "interface-store": "8.0.0", "ipfs-unixfs-exporter": "16.0.2", "level": "8.0.1" }, "optionalPeers": ["abstract-level", "interface-blockstore", "interface-store", "ipfs-unixfs-exporter", "level"] }, "sha512-oYEfX+Ih+xdriofcgAKb92DL1UgEHJdQj1iIReHAA+EGw1Wrbqr7YKPvgxExqaxYeg8fmtDN2GDWUvsBU9qIHQ=="],
 
-    "@enbox/modules": ["@enbox/modules@0.2.127", "", { "dependencies": { "@enbox/api": "0.6.100", "@enbox/dwn-sdk-js": "0.4.34" } }, "sha512-H2h6/gDMvx2aOKzGlN0wk70qPwu8B/eXbnTstkFcxeaspDbqZUwJXR5C1SnbHSaFpDZ+3EsOylAV/Gf2tgrvow=="],
+    "@enbox/modules": ["@enbox/modules@0.2.128", "", { "dependencies": { "@enbox/api": "0.6.100", "@enbox/dwn-sdk-js": "0.4.34" } }, "sha512-tjcbtm0+EpMDU+bL06pAZTcftq/QVIyVd7mxdOWAL5cQHNi8DlI4QaO8gsdGXt76HEqRTnenYb55B/k9c168LQ=="],
 
     "@esbuild/aix-ppc64": ["@esbuild/aix-ppc64@0.28.2", "", { "os": "aix", "cpu": "ppc64" }, "sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ=="],
 
