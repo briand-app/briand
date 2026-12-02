@@ -792,7 +792,7 @@ export class BackgroundChatService {
         const allMemories = memoryRows.map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord));
         const suppressed = new Set(purgeRows.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])]).filter((value): value is string => typeof value === 'string'));
         const memories = await filterPurgedMemories(allMemories, suppressed);
-        const recalledUserMemories = recallMemories(input.text, memories, 8).map(memory => ({ id: memory.id, content: memory.content, kind: memory.kind, originClass: memory.originClass, status: memory.status }));
+        const recalledUserMemories = recallMemories(input.text, memories, 8, { confirmedOnly: true }).map(memory => ({ id: memory.id, content: memory.content, kind: memory.kind, originClass: memory.originClass, status: memory.status }));
         state.recalledMemories = recalledUserMemories;
         const recalled: MemoryContext[] = [...recalledUserMemories];
         const saved = Object.values(state.saves ?? {}).flatMap(save => (save.outcome?.result as { records?: unknown[] })?.records ?? []);

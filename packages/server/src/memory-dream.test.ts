@@ -7,7 +7,10 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import {
   detectCredentialLeak,
+  isActiveMemory,
+  recallMemories,
   recallMemoriesDetailed,
+  resolveMemorySet,
   type MemoryRecord,
 } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
@@ -369,6 +372,19 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     assert.equal(restored.status, 'confirmed');
     assert.equal(restored.archiveReason, undefined);
 
+    // 6b. Restoring a reconciled memory unlinks supersedesId on the successor so resolveMemorySet keeps it active!
+    const restoredReconciled = await workspace.memoryDream.restoreMemory(owner, outdatedTaskMem.recordId!);
+    assert.equal(restoredReconciled.status, 'confirmed');
+    const postRestoreMems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
+      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    const resolvedPostRestore = resolveMemorySet(postRestoreMems);
+    const activeRestored = resolvedPostRestore.find(m => m.id === outdatedTaskMem.recordId)!;
+    const unlinkedSuccessor = resolvedPostRestore.find(m => m.id === reconciledNew.id)!;
+    assert.equal(activeRestored.status, 'confirmed', 'restored reconciled memory stays confirmed after resolveMemorySet');
+    assert.equal(isActiveMemory(activeRestored), true);
+    assert.equal(unlinkedSuccessor.supersedesId, undefined, 'successor supersedesId link removed on restore');
+    assert.equal(unlinkedSuccessor.status, 'superseded', 'dream-generated successor archived cleanly on restore');
+
     // 7. MemDream lexical self-probing enriched keywords and FIXED the lexical blind spot!
     const enrichedBlind = allMems.find(m => m.id === blindMem.recordId)!;
     assert.ok(enrichedBlind.keywords?.includes('nut allergy'));
@@ -522,6 +538,297 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
     assert.equal(overview.config.intervalHours, 24);
     assert.equal(overview.journals.length, 1);
     assert.equal(overview.journals[0].actions.every(a => a.applied === false), true);
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/recall isolation, merge constraint guard, 21-chat watermark catchup, and existing-session schedule backfill', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'dream-reg-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
+  });
+  const nowMs = Date.now() - 10 * 60_000;
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'dream-reg-jobs.sqlite'),
+    secret: 'dream-reg-secret-key-at-least-32-bytes',
+  });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) => dwn.execute(req, opts?.assertActive),
+  } as unknown as CloudCoordinator;
+
+  const baseIso = new Date(nowMs - 60 * 60_000).toISOString();
+  const ruleMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'reg-rule-1',
+    data: {
+      content: 'Never spend more than $500 per night on hotels',
+      category: 'project',
+      kind: 'constraint',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'travel:hotel-cap',
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    },
+  });
+  const dupNote = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'reg-dup-1',
+    data: {
+      content: 'Hotel budget note for upcoming travel',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    },
+  });
+  const blindMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'reg-blind-1',
+    data: {
+      content: 'FORGOTTEN_PRIVATE_CANARY_TEXT severe reaction to legumes like peanuts',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    },
+  });
+
+  // Seed 21 conversations (c-01 oldest .. c-21 newest) to verify multi-batch scheduled catchup!
+  const convIds: string[] = [];
+  for (let i = 1; i <= 21; i++) {
+    const ts = new Date(nowMs - (30 - i) * 60_000).toISOString();
+    const conv = await dwn.execute({
+      operation: 'commit',
+      module: ASSISTANT_PROTOCOL_URI,
+      path: 'conversation',
+      operationId: `reg-conv-${i}`,
+      data: { title: `Chat #${String(i).padStart(2, '0')}`, createdAt: ts, updatedAt: ts },
+    });
+    convIds.push(conv.recordId!);
+    await dwn.execute({
+      operation: 'commit',
+      module: ASSISTANT_PROTOCOL_URI,
+      path: 'message',
+      operationId: `reg-msg-${i}`,
+      data: { conversationId: conv.recordId!, role: 'user', content: `Short note from chat ${i}`, createdAt: ts },
+    });
+  }
+
+  let phaseMode: 'review' | 'auto-merge' | 'backlog' = 'review';
+  const scannedConvIdsByRun: string[][] = [];
+  let currentRunScanned: string[] = [];
+
+  const inference: InferenceProvider = {
+    model: 'dream-reg-model',
+    generate: async req => {
+      if (req.system.includes('episodic-to-semantic')) {
+        const parsed = JSON.parse(req.prompt) as { conversation: { id: string } };
+        currentRunScanned.push(parsed.conversation.id);
+        if (phaseMode === 'review' && currentRunScanned.length === 1) {
+          return {
+            content: JSON.stringify({
+              candidates: [
+                {
+                  content: 'Unapproved suggestion about preferring aisle seats in economy',
+                  category: 'preference',
+                  kind: 'preference',
+                  confidence: 0.95,
+                  sourceMessageIds: [],
+                },
+              ],
+            }),
+            reasoningDetails: [],
+            usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+            finishReason: 'stop',
+          };
+        }
+        return { content: '{"candidates":[]}', reasoningDetails: [], usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 }, finishReason: 'stop' };
+      }
+
+      if (phaseMode === 'review') {
+        return {
+          content: JSON.stringify({
+            merges: [],
+            reconciliations: [],
+            archivals: [],
+            conflicts: [],
+            probes: [
+              {
+                memoryId: blindMem.recordId,
+                query: 'nut allergy food restrictions',
+                keywords: ['nut allergy', 'food restrictions'],
+              },
+            ],
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+          finishReason: 'stop',
+        };
+      }
+
+      if (phaseMode === 'auto-merge') {
+        return {
+          content: JSON.stringify({
+            merges: [
+              {
+                keepId: ruleMem.recordId,
+                mergeIds: [dupNote.recordId],
+                mergedContent: 'Never spend more than $2,000 per night on hotels',
+                reason: 'Attempted to rewrite confirmed $500 rule to $2,000 via merge.',
+              },
+            ],
+            reconciliations: [],
+            archivals: [],
+            conflicts: [],
+            probes: [],
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+          finishReason: 'stop',
+        };
+      }
+
+      return {
+        content: '{"merges":[],"reconciliations":[],"archivals":[],"conflicts":[],"probes":[]}',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+        finishReason: 'stop',
+      };
+    },
+    run: async req => {
+      // Verify chat inference NEVER receives unreviewed memories!
+      assert.equal(
+        (req.memories ?? []).some(m => m.status === 'unreviewed' || m.content.includes('aisle seats')),
+        false,
+        'unapproved review-mode suggestions must not leak into chat replies',
+      );
+      return {
+        content: 'Checked your travel preferences.',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+        subagents: [],
+        model: 'dream-reg-model',
+        durationMs: 5,
+        generationIds: [],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+      };
+    },
+  };
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+
+    // Finding 6: Existing connected user with NO schedule row gets default schedule automatically via getOverview()
+    assert.equal(ledger.listSchedules(owner).length, 0, 'starts with no schedule row');
+    const initialOverview = await workspace.memoryDream.getOverview(owner);
+    assert.equal(initialOverview.backgroundConnected, true);
+    assert.ok(initialOverview.schedule, 'existing connected session receives default schedule');
+    assert.equal(initialOverview.schedule?.enabled, true);
+    assert.equal(ledger.listSchedules(owner).length, 1);
+
+    // Explicitly disabling must be respected and NOT re-enabled by subsequent overview checks
+    await workspace.memoryDream.updateSchedule(owner, { enabled: false });
+    const disabledOverview = await workspace.memoryDream.getOverview(owner);
+    assert.equal(disabledOverview.schedule?.enabled, false, 'explicit disabled preference preserved');
+
+    // Finding 5: Scheduled runs with 21 eligible chats process 20 oldest first, then remaining 21st on run 2!
+    phaseMode = 'backlog';
+    ledger.recordOwnerActivity(owner, nowMs);
+    currentRunScanned = [];
+    const sched1 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-1');
+    await until(() => ledger.get(owner, sched1.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, sched1.id)));
+    scannedConvIdsByRun.push([...currentRunScanned]);
+    assert.equal(scannedConvIdsByRun[0].length, 20, 'first scheduled run scans 20 oldest chats');
+    assert.equal(scannedConvIdsByRun[0].includes(convIds[20]), false, 'newest 21st chat remains in backlog');
+
+    // Next scheduled run picks up the 21st chat WITHOUT requiring brand-new user activity!
+    currentRunScanned = [];
+    const sched2 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-2');
+    await until(() => ledger.get(owner, sched2.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, sched2.id)));
+    scannedConvIdsByRun.push([...currentRunScanned]);
+    assert.deepEqual(scannedConvIdsByRun[1], [convIds[20]], 'second scheduled run catches up the remaining 21st chat');
+
+    // Third scheduled run with no new activity skips at $0
+    currentRunScanned = [];
+    const sched3 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-3');
+    await until(() => ledger.get(owner, sched3.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, sched3.id)));
+    assert.equal((ledger.get(owner, sched3.id).result as { skipReason?: string }).skipReason, 'no_new_activity');
+
+    // Finding 2: Review mode NEVER mutates existing memory keywords AND unreviewed suggestions do NOT affect chat replies
+    phaseMode = 'review';
+    currentRunScanned = [];
+    const reviewJob = workspace.memoryDream.runNow(owner, 'reg-review-1', 'review');
+    await until(() => ledger.get(owner, reviewJob.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, reviewJob.id)));
+    const memsAfterReview = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
+      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    const blindAfterReview = memsAfterReview.find(m => m.id === blindMem.recordId)!;
+    assert.equal(blindAfterReview.keywords, undefined, 'review mode does not auto-write keywords onto existing memories');
+    const unrevSuggestion = memsAfterReview.find(m => m.content.includes('aisle seats'))!;
+    assert.ok(unrevSuggestion);
+    assert.equal(unrevSuggestion.status, 'unreviewed');
+    assert.equal(
+      recallMemories('aisle seats economy', memsAfterReview, 8, { confirmedOnly: true }).length,
+      0,
+      'confirmedOnly recall excludes unreviewed suggestions',
+    );
+    const chatTurn = workspace.submit(owner, 'assistant.turn', { text: 'What are my aisle seats preferences?', conversationKey: 'reg-chat-turn-0001' }, 'reg-chat-1');
+    await until(() => ledger.get(owner, chatTurn.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, chatTurn.id)));
+
+    // Finding 3: Auto-mode duplicate merge CANNOT rewrite confirmed user constraint ($500 -> $2,000)
+    phaseMode = 'auto-merge';
+    currentRunScanned = [];
+    const mergeJob = workspace.memoryDream.runNow(owner, 'reg-merge-1', 'auto');
+    await until(() => ledger.get(owner, mergeJob.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, mergeJob.id)));
+    const memsAfterMerge = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
+      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    const ruleAfterMerge = memsAfterMerge.find(m => m.id === ruleMem.recordId)!;
+    const dupAfterMerge = memsAfterMerge.find(m => m.id === dupNote.recordId)!;
+    assert.equal(ruleAfterMerge.content, 'Never spend more than $500 per night on hotels', 'confirmed rule preserved verbatim');
+    assert.equal(dupAfterMerge.status, 'confirmed', 'duplicate not archived when merge was staged for review');
+
+    // Finding 1: Permanently deleting a memory scrubs its full text from Dream Journal immediately!
+    const preDeleteOverview = await workspace.memoryDream.getOverview(owner);
+    assert.equal(
+      JSON.stringify(preDeleteOverview.journals).includes('FORGOTTEN_PRIVATE_CANARY_TEXT'),
+      true,
+      'journal initially contains staged review-mode probe text before deletion',
+    );
+    // Permanently delete via the owner wallet (matching browser executeCleanForget), then confirm storage + journal are clean!
+    await f.ownerEnbox.dwn.records.delete({ from: owner, recordId: blindMem.recordId!, prune: true });
+    await f.ownerEnbox.dwn.records.delete({ recordId: blindMem.recordId!, prune: true }).catch(() => undefined);
+    const remainingMems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!;
+    assert.equal(remainingMems.some(r => r.id === blindMem.recordId), false, 'memory is gone from DWN storage');
+    const postDeleteOverview = await workspace.memoryDream.getOverview(owner);
+    assert.equal(
+      JSON.stringify(postDeleteOverview.journals).includes('FORGOTTEN_PRIVATE_CANARY_TEXT'),
+      false,
+      'permanently deleted memory text must not remain visible in Dream Journal',
+    );
   } finally {
     await runner.close();
     ledger.close();

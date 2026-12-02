@@ -90,7 +90,14 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     res.json(result);
   });
   router.get('/session', async (req, res) => {
-    try { res.json(await workspace.data(owner(req), { operation: 'status' })); }
+    const id = owner(req);
+    try {
+      const status = await workspace.data(id, { operation: 'status' });
+      if (status?.ready) {
+        try { workspace.memoryDream.ensureDefaultSchedule(id); } catch { /* Best-effort schedule backfill for existing sessions. */ }
+      }
+      res.json(status);
+    }
     catch (error) {
       // A valid Briand login can have no worker copy yet. New clients represent
       // that setup state explicitly; preserve the older client's 401 contract.

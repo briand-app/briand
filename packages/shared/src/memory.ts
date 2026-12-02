@@ -44,6 +44,8 @@ export interface MemoryDreamState {
   schemaVersion: 1;
   config: MemoryDreamConfig;
   watermarkAt?: string;
+  /** Conversation IDs already scanned at the exact `watermarkAt` timestamp (handles timestamp ties). */
+  watermarkSeenIds?: string[];
   lastDreamAt?: string;
   lastTraceId?: string;
   lastStatus?: 'completed' | 'skipped' | 'waiting_permission' | 'failed';
@@ -494,21 +496,31 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
   query: string,
   memories: readonly T[],
   limit = 8,
-  options?: { alreadyResolved?: boolean },
+  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean },
 ): RecallMemoriesResult<T> {
   const boundedLimit = Math.max(0, Math.min(limit, 20));
   if (boundedLimit === 0) {
     return { memories: [], conflict: false, conflicts: [] };
   }
-  const resolved = options?.alreadyResolved
-    ? (memories as readonly NormalizedMemoryRecord<T>[])
-    : resolveMemorySet(memories);
+  const sourceMemories =
+    options?.confirmedOnly && !options.alreadyResolved
+      ? memories.filter(item => isMemoryRecord(item) && normalizeMemoryRecord(item).status === 'confirmed')
+      : memories;
+  const resolvedBase = options?.alreadyResolved
+    ? (sourceMemories as readonly NormalizedMemoryRecord<T>[])
+    : resolveMemorySet(sourceMemories);
+  const resolved = options?.confirmedOnly
+    ? resolvedBase.filter(memory => memory.status === 'confirmed')
+    : resolvedBase;
   const terms = new Set(words(query));
   const generalRecall = /\b(remember|know)\b.{0,30}\b(me|myself|about me)\b/i.test(query);
 
   const scored = resolved
     .map((memory, index) => {
       if (!isActiveMemory(memory)) {
+        return { memory, score: 0, index };
+      }
+      if (options?.confirmedOnly && memory.status !== 'confirmed') {
         return { memory, score: 0, index };
       }
       if (detectCredentialLeak(memory.content).leaked) {
@@ -581,8 +593,13 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
 }
 
 /** Lexical recall keeps the source records, rather than creating unsupported summaries. */
-export function recallMemories<T extends MemoryRecord>(query: string, memories: T[], limit = 8): T[] {
-  return recallMemoriesDetailed(query, memories, limit).memories;
+export function recallMemories<T extends MemoryRecord>(
+  query: string,
+  memories: T[],
+  limit = 8,
+  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean },
+): T[] {
+  return recallMemoriesDetailed(query, memories, limit, options).memories;
 }
 
 export function parseMemoryCandidates(output: string, existing: MemoryRecord[]): MemoryCandidate[] {
