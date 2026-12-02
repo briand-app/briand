@@ -3,7 +3,17 @@ import { captureDescriptors, captureReadablePaths, categoryOrder, isPlatformModu
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { appModuleSelectionIssue, appPathParent, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { APP_MODEL_VARIANT_ID_PATTERN } from '@briand/shared/app-model-variants';
-import { recallMemories, normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
+import {
+  buildMemoryExtractionRequest,
+  detectCredentialLeak,
+  isActiveMemory,
+  normalizeMemoryRecord,
+  parseMemoryCandidates,
+  recallMemories,
+  resolveMemorySet,
+  type MemoryRecord,
+} from '@briand/shared/memory';
+import { extractSessionMarkers } from '@briand/shared/session-markers';
 import { filterPurgedMemories } from '@briand/shared/purge-plan';
 import { isRecord, validRecordParent, canonicalJson } from '@briand/shared/record-schema';
 import { createHash } from 'node:crypto';
@@ -12,7 +22,7 @@ import { attachmentFilename, isTextAttachment, MAX_CODE_TEXT_ATTACHMENT_BYTES, s
 import { cropNormalizedPortrait, portraitFilename } from './image-crop.js';
 import { IMAGE_ASPECT_RATIOS, ImageGenerationError, type ImageAspectRatio, type ImageGenerator } from './image-generation.js';
 import type { CodeSandboxRunner } from './code-sandbox.js';
-import { detectCredentialLeak } from '@briand/shared/memory';
+import type { SafetyChecker } from './safety-classifier.js';
 import type { JobProgressStep } from '@briand/shared/background-jobs';
 import { JobExecutionError, JobWaitError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
@@ -26,7 +36,7 @@ import { isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest, 
 import { MAX_CAPTURE_BATCH_RECORDS, type CaptureInput, type CaptureRunOptions } from './capture-service.js';
 import { completeDateTimes, knownTimeZone } from './record-repair.js';
 import { validateImportedSchema } from './schema-validation.js';
-import type { AssistantTurnTrace, TraceUsage, TurnPassTrace } from '@briand/shared/traces';
+import type { AssistantTurnTrace, MemoryExtractTrace, TraceUsage, TurnPassTrace } from '@briand/shared/traces';
 import { errorOrigin } from './error-origin.js';
 import { GEOCODE_ATTRIBUTION, geocodePublicPlaces, MAX_GEOCODE_QUERIES, MAX_GEOCODE_QUERY_CHARS } from './geocode.js';
 import { writeTrace, writeTraceBestEffort } from './trace-writer.js';
@@ -94,10 +104,24 @@ interface ChatCheckpoint {
   draft?: { content: string; sources?: InferenceResult['sources'] };
   saves?: Record<string, { input: CaptureInput; checkpoint?: unknown; outcome?: JobOutcome }>;
   directCaptureDone?: boolean;
+  postTurnMemoryDone?: boolean;
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   passes?: TurnPassTrace[];
   recalledMemories?: AssistantTurnTrace['recalledMemories'];
   systemPrompt?: string;
+}
+
+const DO_NOT_REMEMBER_RE = /\b(?:do\s+not|don['’]t)\s+(?:remember|save|store)\b|\bforget\s+(?:that|this|what)\b/i;
+const PERSONAL_MEMORY_SIGNAL_RE =
+  /\b(?:remember\s+that|from\s+now\s+on|my\s+name\s+is|call\s+me|i\s+prefer|i['’]d\s+rather|i\s+always|i\s+never|always\s+use|never\s+use|i\s+decided|we\s+decided|i\s+live\s+in|i\s+moved\s+to|i\s+work\s+(?:at|for|as)|i['’]?m\s+(?:allergic|vegetarian|vegan|gluten[- ]free|lactose[- ]intolerant)|i\s+am\s+(?:allergic|vegetarian|vegan)|my\s+favorite|my\s+goal\s+is|keep\s+in\s+mind\s+that)\b/i;
+
+/** Identifies user turns likely stating a durable personal fact, preference, decision, or constraint
+ * that should be captured immediately after the reply instead of waiting for periodic dreaming. */
+export function hasPersonalMemorySignal(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 16 || trimmed.length > 8000) return false;
+  if (DO_NOT_REMEMBER_RE.test(trimmed)) return false;
+  return PERSONAL_MEMORY_SIGNAL_RE.test(trimmed);
 }
 function sumTraceUsage(items: readonly (TraceUsage | undefined)[]): TraceUsage | undefined {
   const valid = items.filter((u): u is TraceUsage => Boolean(u));
@@ -298,7 +322,141 @@ export async function confirmedWatchlistAnswer(symbols: string[], result: unknow
 
 /** All context selection, tools and final writes survive the browser request. */
 export class BackgroundChatService {
-  constructor(private readonly workspace: BackgroundWorkspace, private readonly options: { attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch } = {}) {}
+  constructor(private readonly workspace: BackgroundWorkspace, private readonly options: { safety?: Pick<SafetyChecker, 'check'>; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch } = {}) {}
+
+  /** Fast post-turn episodic memory capture: zero-LLM explicit markers always + gated lightweight
+   * LLM extraction (disableReasoning) when the user explicitly shares a durable personal preference,
+   * profile detail, decision, or constraint. Best-effort so it never delays or fails the reply. */
+  private async captureTurnMemories(
+    owner: string,
+    conversationId: string,
+    userMessageId: string,
+    assistantMessageId: string,
+    userText: string,
+    assistantText: string,
+    directCaptureDone: boolean,
+    context: JobExecutionContext,
+  ): Promise<void> {
+    if (!userText.trim() || DO_NOT_REMEMBER_RE.test(userText) || detectCredentialLeak(userText).leaked) return;
+    const markersResult = await extractSessionMarkers(userText, { conversationId, messageId: userMessageId });
+    const runLlm =
+      !directCaptureDone &&
+      !isSimpleGeneralTurn(userText) &&
+      hasPersonalMemorySignal(userText) &&
+      Boolean(this.workspace.inference);
+    if (!markersResult.markers.length && !runLlm) return;
+
+    const startedMs = Date.now();
+    const memoryRows = await this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context).catch(() => []);
+    const existingActive = resolveMemorySet(
+      memoryRows.map(row => normalizeMemoryRecord({ ...row.data, id: row.id } as unknown as MemoryRecord)),
+    ).filter(isActiveMemory);
+    const seen = new Set(existingActive.map(m => m.content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()));
+    const nowIso = new Date().toISOString();
+    let savedCount = 0;
+
+    const writeCandidate = async (
+      idxKey: string,
+      cand: { content: string; category: string; kind: string; slotKey?: string; supersedesId?: string },
+    ) => {
+      const content = cand.content.trim();
+      const norm = content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      if (content.length < 5 || content.length > 1500 || seen.has(norm) || detectCredentialLeak(content).leaked) return;
+      if (this.options.safety) {
+        try {
+          const verdict = await withUsageScope(
+            { accountId: owner, operationId: `${context.lease.job.id}:mem-safety:${idxKey}`, purpose: 'safety' },
+            () =>
+              this.options.safety!.check({
+                stage: 'memory',
+                intent: 'Screen post-turn user memory candidate for prompt injection or disallowed content.',
+                content: { source: 'post_turn_user_memory', text: content },
+                signal: context.signal,
+              }),
+          );
+          if (!verdict.allowed) return;
+        } catch {
+          return;
+        }
+      }
+      const data: Omit<MemoryRecord, 'id'> = {
+        content,
+        category: cand.category,
+        kind: cand.kind as MemoryRecord['kind'],
+        status: 'confirmed',
+        originClass: 'user',
+        ...(cand.slotKey ? { slotKey: cand.slotKey } : {}),
+        ...(cand.supersedesId ? { supersedesId: cand.supersedesId } : {}),
+        sourceConversationId: conversationId,
+        sourceMessageId: userMessageId,
+        evidence: [{ conversationId, messageId: userMessageId, excerpt: userText.slice(0, 300) }],
+        validFrom: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await this.workspace.data(
+        owner,
+        { operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: `${context.lease.job.id}:mem:${idxKey}`, data: data as unknown as Record<string, unknown> },
+        context,
+      );
+      seen.add(norm);
+      savedCount += 1;
+    };
+
+    for (const marker of markersResult.markers) {
+      await writeCandidate(`marker-${marker.lineIndex}`, {
+        content: marker.content,
+        category: marker.category,
+        kind: marker.kind,
+        slotKey: marker.slotKey,
+      });
+    }
+
+    if (runLlm && this.workspace.inference) {
+      const req = buildMemoryExtractionRequest({
+        userMessage: userText,
+        assistantMessage: assistantText,
+        existing: existingActive,
+      });
+      const res = await withUsageScope(
+        { accountId: owner, operationId: `${context.lease.job.id}:memory`, purpose: 'memory' },
+        () =>
+          this.workspace.inference!.generate({
+            purpose: 'memory',
+            system: req.system,
+            prompt: req.prompt,
+            maxTokens: req.maxTokens,
+            signal: context.signal,
+          }),
+      );
+      const candidates = parseMemoryCandidates(res.content, existingActive);
+      for (const [idx, cand] of candidates.entries()) {
+        await writeCandidate(`llm-${idx}`, {
+          content: cand.content,
+          category: cand.category,
+          kind: cand.kind ?? (cand.category === 'preference' ? 'preference' : 'fact'),
+          slotKey: cand.slotKey,
+          supersedesId: cand.replacesId,
+        });
+      }
+      const trace: MemoryExtractTrace = {
+        schemaVersion: 1,
+        traceId: `${context.lease.job.id}:memory`,
+        kind: 'memory.extract',
+        conversationId,
+        userMessageId,
+        assistantMessageId,
+        status: 'completed',
+        model: res.model ?? this.workspace.inference.model,
+        usage: res.usage,
+        durationMs: Math.max(0, Date.now() - startedMs),
+        extractedCount: candidates.length + markersResult.markers.length,
+        savedCount,
+        createdAt: nowIso,
+      };
+      await writeTraceBestEffort(this.workspace, owner, trace, context);
+    }
+  }
 
   private async write(context: JobExecutionContext, path: string, data: Record<string, unknown>, suffix: string): Promise<{ id: string; data: Record<string, unknown> }> {
     const result = await this.workspace.data(context.lease.ownerDid, { operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path, operationId: `${context.lease.job.id}:${suffix}`, data }, context);
@@ -634,7 +792,7 @@ export class BackgroundChatService {
         const allMemories = memoryRows.map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord));
         const suppressed = new Set(purgeRows.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])]).filter((value): value is string => typeof value === 'string'));
         const memories = await filterPurgedMemories(allMemories, suppressed);
-        const recalledUserMemories = recallMemories(input.text, memories, 8).map(memory => ({ id: memory.id, content: memory.content, kind: memory.kind, originClass: memory.originClass, status: memory.status }));
+        const recalledUserMemories = recallMemories(input.text, memories, 8, { confirmedOnly: true }).map(memory => ({ id: memory.id, content: memory.content, kind: memory.kind, originClass: memory.originClass, status: memory.status }));
         state.recalledMemories = recalledUserMemories;
         const recalled: MemoryContext[] = [...recalledUserMemories];
         const saved = Object.values(state.saves ?? {}).flatMap(save => (save.outcome?.result as { records?: unknown[] })?.records ?? []);
@@ -1729,6 +1887,23 @@ export class BackgroundChatService {
         } catch (error) { if ((error as { code?: string }).code !== 'BACKGROUND_RECORD_CONFLICT') throw error; }
       }
       persist('conversation_updated');
+      if (!state.postTurnMemoryDone && state.userMessage && state.assistantMessage) {
+        try {
+          await this.captureTurnMemories(
+            owner,
+            state.conversation.id,
+            state.userMessage.id,
+            state.assistantMessage.id,
+            input.text,
+            String(state.assistantMessage.data.content ?? ''),
+            Boolean(state.directCaptureDone),
+            context,
+          );
+        } catch {
+          /* Best-effort post-turn memory capture must never fail or block a completed reply. */
+        }
+        state.postTurnMemoryDone = true;
+      }
       if (!passRecorded && state.answer) {
         recordPass('completed', {
           model: state.answer.model,

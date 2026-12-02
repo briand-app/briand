@@ -8,6 +8,7 @@ import {
   HardDrive,
   LoaderCircle,
   Lock,
+  Moon,
   Palette,
   PauseCircle,
   RefreshCw,
@@ -28,7 +29,9 @@ import {
   type SpeechVoiceOption,
 } from './api';
 import { SpeechPlayer, type SpeechPlayerState } from './voice-speech';
-import { browserBackground } from './background-client';
+import { browserBackground, backgroundApi } from './background-client';
+import type { MemoryDreamConfig, MemoryDreamMode } from '@briand/shared/memory';
+import type { BackgroundSchedule } from '@briand/shared/background-jobs';
 import { browserData } from './enbox-client';
 import { DEFAULT_WALLET_URL } from './wallet-config';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
@@ -105,6 +108,12 @@ export default function SettingsPage({
   const [fallbackEntitlements, setFallbackEntitlements] = useState<AccountEntitlementOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [overviewError, setOverviewError] = useState('');
+  const [dreamConfig, setDreamConfig] = useState<MemoryDreamConfig>({ enabled: true, intervalHours: 12, mode: 'auto' });
+  const [dreamSchedule, setDreamSchedule] = useState<BackgroundSchedule | null>(null);
+  const [dreamSaving, setDreamSaving] = useState(false);
+  const [dreamRunning, setDreamRunning] = useState(false);
+  const [dreamNotice, setDreamNotice] = useState('');
+  const [dreamError, setDreamError] = useState('');
   const ab = useAppAb();
 
   const loadOverview = useCallback(async () => {
@@ -155,6 +164,56 @@ export default function SettingsPage({
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
+    let active = true;
+    void backgroundApi<{ schedule: BackgroundSchedule | null; config: MemoryDreamConfig }>('/memory/dream')
+      .then(res => {
+        if (!active) return;
+        if (res.config) setDreamConfig(res.config);
+        setDreamSchedule(res.schedule ?? null);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [connected, ownerDid, needsRenewal, tenantInactive]);
+
+  async function saveDreamSettings(next: MemoryDreamConfig) {
+    setDreamConfig(next);
+    setDreamSaving(true);
+    setDreamNotice('');
+    setDreamError('');
+    try {
+      const res = await backgroundApi<{ schedule: BackgroundSchedule; config: MemoryDreamConfig }>('/memory/dream/schedule', {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      });
+      setDreamConfig(res.config);
+      setDreamSchedule(res.schedule);
+      setDreamNotice(res.config.enabled ? `Memory consolidation scheduled every ${res.config.intervalHours}h.` : 'Automatic memory consolidation paused.');
+    } catch (error) {
+      setDreamError(errorText(error));
+    } finally {
+      setDreamSaving(false);
+    }
+  }
+
+  async function runDreamNow() {
+    setDreamRunning(true);
+    setDreamNotice('');
+    setDreamError('');
+    try {
+      await backgroundApi('/memory/dream/run', {
+        method: 'POST',
+        body: JSON.stringify({ requestId: `settings-${Date.now()}`, mode: dreamConfig.mode }),
+      });
+      setDreamNotice('Memory consolidation started. Check Your memory → Dream journal for the summary.');
+    } catch (error) {
+      setDreamError(errorText(error));
+    } finally {
+      setDreamRunning(false);
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -460,6 +519,62 @@ export default function SettingsPage({
           </button>
           {stopMessage && <p className="inline-notice" role="status">{stopMessage}</p>}
           {stopError && <p className="inline-error" role="alert">{stopError}</p>}
+        </div>
+      </div>
+    )}
+
+    {connected && !needsRenewal && (
+      <div className="settings-section settings-section-grid" data-testid="settings-memory-dreaming">
+        <div className="settings-section-label">
+          <h2><Moon size={17} /> Memory Dreaming</h2>
+          <p>Periodically reconciles conversations, memories, and authorized records to deduplicate, archive expired facts, and sharpen recall — skipped automatically at zero cost when idle.</p>
+        </div>
+        <div className="settings-body">
+          <label className="settings-toggle-row">
+            <input
+              type="checkbox"
+              checked={dreamConfig.enabled}
+              disabled={dreamSaving}
+              onChange={event => void saveDreamSettings({ ...dreamConfig, enabled: event.target.checked })}
+            />
+            <span>Enable periodic memory consolidation</span>
+          </label>
+          <div className="dream-settings-grid">
+            <label className="field">
+              <span>Cadence</span>
+              <select
+                value={String(dreamConfig.intervalHours)}
+                disabled={dreamSaving || !dreamConfig.enabled}
+                onChange={event => void saveDreamSettings({ ...dreamConfig, intervalHours: Number(event.target.value) })}
+              >
+                <option value="6">Every 6 hours</option>
+                <option value="12">Every 12 hours (Default)</option>
+                <option value="24">Every 24 hours</option>
+                <option value="168">Weekly</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>Update policy</span>
+              <select
+                value={dreamConfig.mode}
+                disabled={dreamSaving}
+                onChange={event => void saveDreamSettings({ ...dreamConfig, mode: event.target.value as MemoryDreamMode })}
+              >
+                <option value="auto">Auto-apply safe updates (with Undo)</option>
+                <option value="review">Review everything first</option>
+              </select>
+            </label>
+          </div>
+          {dreamSchedule?.enabled && (
+            <p className="field-hint">Next scheduled run: {new Date(dreamSchedule.nextRunAt).toLocaleString()}</p>
+          )}
+          <div className="settings-buttons">
+            <button type="button" className="button secondary" disabled={dreamRunning || dreamSaving} onClick={() => void runDreamNow()}>
+              {dreamRunning ? <LoaderCircle size={14} className="spin" /> : <Moon size={14} />} Run consolidation now
+            </button>
+          </div>
+          {dreamNotice && <p className="inline-notice" role="status">{dreamNotice}</p>}
+          {dreamError && <p className="inline-error" role="alert">{dreamError}</p>}
         </div>
       </div>
     )}

@@ -1,27 +1,46 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Check,
+  ChevronDown,
   Clock,
   EyeOff,
+  LoaderCircle,
   MessageCircle,
+  Moon,
   Pencil,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Wallet,
 } from 'lucide-react';
 import type { Conversation, Memory } from './api';
-import { detectSlotConflicts, isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
-import { EmptyState, PageHeader, PanelFallback } from './ui';
+import type { BackgroundJob, BackgroundSchedule } from '@briand/shared/background-jobs';
+import { detectSlotConflicts, isActiveMemory, resolveMemorySet, type MemoryDreamConfig, type MemoryDreamState } from '@briand/shared/memory';
+import type { MemoryDreamActionRecord, MemoryDreamTrace } from '@briand/shared/traces';
+import { backgroundApi } from './background-client';
+import { watchChanges } from './change-stream';
+import { EmptyState, PageHeader, PanelFallback, errorText } from './ui';
 
 export type MemoryFilterTab = 'all' | 'decisions' | 'preferences' | 'review';
+
+interface DreamOverviewResponse {
+  schedule: BackgroundSchedule | null;
+  config: MemoryDreamConfig;
+  state: MemoryDreamState | null;
+  activeJob: BackgroundJob | null;
+  journals: MemoryDreamTrace[];
+  backgroundConnected: boolean;
+}
 
 export interface MemoryPanelProps {
   memories: Memory[];
   conversations: Conversation[];
   connected: boolean;
+  ownerDid?: string;
   loading?: boolean;
   busy: boolean;
   memoryBusy: boolean;
@@ -31,6 +50,43 @@ export interface MemoryPanelProps {
   onHide: (memory: Memory) => void;
   onForget: (memory: Memory) => void;
   onOpenConversation: (conversationId: string) => void;
+  onMemoriesChanged?: () => void;
+}
+
+function formatRelativeTime(iso?: string): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffMin = Math.round((Date.now() - ts) / 60_000);
+  if (diffMin < 1) return 'just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 48) return `${diffHr}h ago`;
+  return `${Math.round(diffHr / 24)}d ago`;
+}
+
+function formatUpcomingTime(iso?: string): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffMin = Math.round((ts - Date.now()) / 60_000);
+  if (diffMin <= 1) return 'soon';
+  if (diffMin < 60) return `in ${diffMin}m`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 48) return `in ${diffHr}h`;
+  return `in ${Math.round(diffHr / 24)}d`;
+}
+
+function actionLabel(type: MemoryDreamActionRecord['type']): string {
+  switch (type) {
+    case 'added': return 'Added';
+    case 'merged': return 'Merged';
+    case 'reconciled': return 'Updated';
+    case 'archived': return 'Archived';
+    case 'enriched': return 'Indexed';
+    case 'flagged_conflict': return 'Conflict';
+    case 'staged_review': return 'Needs review';
+  }
 }
 
 function niceDate(date: string) {
@@ -75,6 +131,7 @@ export default function MemoryPanel({
   memories,
   conversations,
   connected,
+  ownerDid,
   loading = false,
   busy,
   memoryBusy,
@@ -84,10 +141,72 @@ export default function MemoryPanel({
   onHide,
   onForget,
   onOpenConversation,
+  onMemoriesChanged,
 }: MemoryPanelProps) {
   const [filter, setFilter] = useState<MemoryFilterTab>('all');
   const [query, setQuery] = useState('');
   const [showHistory, setShowHistory] = useState(false);
+  const [dream, setDream] = useState<DreamOverviewResponse | null>(null);
+  const [dreamBusy, setDreamBusy] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [dreamError, setDreamError] = useState('');
+  const [showJournal, setShowJournal] = useState(false);
+
+  const loadDream = useCallback(async () => {
+    if (!connected || !ownerDid) { setDream(null); return; }
+    try {
+      const overview = await backgroundApi<DreamOverviewResponse>('/memory/dream');
+      setDream(overview);
+      setDreamError('');
+    } catch {
+      /* Gateway background session may not be active yet. */
+    }
+  }, [connected, ownerDid]);
+
+  useEffect(() => {
+    void loadDream();
+  }, [loadDream]);
+
+  useEffect(() => {
+    if (!connected || !ownerDid) return undefined;
+    return watchChanges(ownerDid, 'jobs', () => {
+      void loadDream();
+      if (dream?.activeJob) onMemoriesChanged?.();
+    });
+  }, [connected, ownerDid, loadDream, dream?.activeJob, onMemoriesChanged]);
+
+  async function handleRunDreamNow() {
+    setDreamBusy(true);
+    setDreamError('');
+    try {
+      const { job } = await backgroundApi<{ job: BackgroundJob }>('/memory/dream/run', {
+        method: 'POST',
+        body: JSON.stringify({ requestId: `manual-${Date.now()}` }),
+      });
+      setDream(prev => (prev ? { ...prev, activeJob: job } : prev));
+    } catch (err) {
+      setDreamError(errorText(err));
+    } finally {
+      setDreamBusy(false);
+    }
+  }
+
+  async function handleRestoreMemory(memoryId: string) {
+    setRestoringId(memoryId);
+    setDreamError('');
+    try {
+      await backgroundApi('/memory/dream/restore', {
+        method: 'POST',
+        body: JSON.stringify({ memoryId }),
+      });
+      onMemoriesChanged?.();
+      void loadDream();
+    } catch (err) {
+      setDreamError(errorText(err));
+    } finally {
+      setRestoringId(null);
+    }
+  }
 
   const normalized = useMemo(() => resolveMemorySet(memories), [memories]);
   const activeMemories = useMemo(() => normalized.filter(isActiveMemory), [normalized]);
@@ -131,7 +250,105 @@ export default function MemoryPanel({
       </EmptyState>
     ) : loading && !activeMemories.length && !supersededMemories.length ? (
       <PanelFallback label="Loading your memories…" />
-    ) : (activeMemories.length > 0 || supersededMemories.length > 0) ? <>
+    ) : (activeMemories.length > 0 || supersededMemories.length > 0 || Boolean(dream)) ? <>
+      {connected && dream && (() => {
+        const running = Boolean(dream.activeJob && ['queued', 'running'].includes(dream.activeJob.status));
+        const lastRun = dream.state?.lastDreamAt ?? dream.journals[0]?.createdAt;
+        const nextRun = dream.schedule?.enabled ? dream.schedule.nextRunAt : undefined;
+        return <div className="dream-strip" data-testid="memory-dream-strip">
+          <div className="dream-strip-main">
+            <div className="dream-strip-copy">
+              <span className="dream-strip-title">
+                <Moon size={14} aria-hidden="true" />
+                <strong>Memory consolidation</strong>
+                {running && <span className="pill muted"><LoaderCircle size={11} className="spin" /> Running</span>}
+                {!running && !dream.config.enabled && <span className="pill muted">Paused</span>}
+              </span>
+              <span className="dream-strip-meta">
+                {lastRun ? `Last consolidated ${formatRelativeTime(lastRun)}` : `Every ${dream.config.intervalHours}h`}
+                {nextRun ? ` · Next ${formatUpcomingTime(nextRun)}` : ''}
+                {dream.state?.lastSummary ? ` · ${dream.state.lastSummary}` : ''}
+              </span>
+            </div>
+            <div className="dream-strip-actions">
+              {dream.journals.length > 0 && (
+                <button
+                  type="button"
+                  className="button secondary small"
+                  aria-expanded={showJournal}
+                  onClick={() => setShowJournal(prev => !prev)}
+                >
+                  <Sparkles size={13} /> Dream journal ({dream.journals.length})
+                  <ChevronDown size={13} className={showJournal ? 'rotated' : ''} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={dreamBusy || running}
+                onClick={() => void handleRunDreamNow()}
+              >
+                {dreamBusy || running ? <LoaderCircle size={13} className="spin" /> : <Moon size={13} />}
+                {running ? 'Consolidating…' : 'Run now'}
+              </button>
+            </div>
+          </div>
+          {dreamError && <p className="inline-error" role="alert">{dreamError}</p>}
+          {showJournal && dream.journals.length > 0 && (
+            <div className="dream-journal" aria-label="Dream journal">
+              {dream.journals.slice(0, 6).map(entry => (
+                <article className="dream-entry" key={entry.traceId}>
+                  <div className="dream-entry-head">
+                    <strong>{entry.summary}</strong>
+                    <time>{formatRelativeTime(entry.createdAt)}</time>
+                  </div>
+                  <p className="dream-entry-stats">
+                    {entry.conversationsScanned} chat{entry.conversationsScanned === 1 ? '' : 's'} · {entry.memoriesScanned} memor{entry.memoriesScanned === 1 ? 'y' : 'ies'}
+                    {entry.recordsScanned > 0 ? ` · ${entry.recordsScanned} records` : ''}
+                    {entry.probesRun > 0 ? ` · ${entry.probesRun} recall probe${entry.probesRun === 1 ? '' : 's'}` : ''}
+                  </p>
+                  {entry.actions.length > 0 && (
+                    <ul className="dream-action-list">
+                      {entry.actions.slice(0, 10).map((action, idx) => {
+                        const restorableId =
+                          action.applied && action.type === 'archived' && action.memoryId
+                            ? action.memoryId
+                            : action.applied && (action.type === 'merged' || action.type === 'reconciled') && action.supersededMemoryIds?.[0]
+                              ? action.supersededMemoryIds[0]
+                              : undefined;
+                        return (
+                          <li className="dream-action-row" key={`${entry.traceId}-${idx}`}>
+                            <span className={`dream-badge dream-badge-${action.type}`}>{actionLabel(action.type)}</span>
+                            <div className="dream-action-body">
+                              {action.previousContent && action.content && action.previousContent !== action.content ? (
+                                <span className="dream-diff"><s>{action.previousContent}</s> → {action.content}</span>
+                              ) : (
+                                <span>{action.content ?? action.previousContent ?? action.reason}</span>
+                              )}
+                              <small>{action.reason}</small>
+                            </div>
+                            {restorableId && (
+                              <button
+                                type="button"
+                                className="button secondary small"
+                                disabled={restoringId === restorableId}
+                                onClick={() => void handleRestoreMemory(restorableId)}
+                              >
+                                {restoringId === restorableId ? <LoaderCircle size={12} className="spin" /> : <RotateCcw size={12} />} Restore
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </div>;
+      })()}
+
       <div className="memory-toolbar">
         <label className="memory-search">
           <Search size={16} aria-hidden="true" />
@@ -191,11 +408,18 @@ export default function MemoryPanel({
         {showHistory && <div className="memory-history-list" aria-label="Past versions">
           {supersededMemories.map(past => <article className="memory-card memory-card-past" key={past.id}>
             <div className="memory-meta">
-              <span className="memory-kind-pill">Past version</span>
+              <span className="memory-kind-pill">
+                {past.archiveReason === 'expired' ? 'Archived · Expired' : past.archiveReason === 'merged' ? 'Archived · Merged' : past.archiveReason === 'reconciled' ? 'Updated' : 'Past version'}
+              </span>
               <time>{past.effectiveUntil ? `Updated ${niceDate(past.effectiveUntil)}` : niceDate(past.updatedAt)}</time>
             </div>
             <p>{past.content}</p>
             <div className="memory-footer"><div className="memory-actions">
+              {connected && ownerDid && (
+                <button type="button" onClick={() => void handleRestoreMemory(past.id)} disabled={disabled || restoringId === past.id}>
+                  {restoringId === past.id ? <LoaderCircle size={13} className="spin" /> : <RotateCcw size={14} />} Restore
+                </button>
+              )}
               <button type="button" onClick={() => onForget(past)} disabled={disabled}><Trash2 size={14} /> Forget</button>
             </div></div>
           </article>)}
