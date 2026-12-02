@@ -221,3 +221,37 @@ test('enbox_protocols and enbox_describe_protocol tool results are screened by S
   assert.match(result.content, /"status":"quarantined"/);
   assert.equal(result.content.includes('INJECTED_GUIDANCE'), false);
 });
+
+test('deterministic background ack tools skip redundant tool-result classifier calls while module_records and module_directory stay screened', async () => {
+  const checkedToolResults: unknown[] = [];
+  const h = setup(
+    async input => {
+      if (input.stage === 'tool-result') checkedToolResults.push(input.content);
+      return verdict(true);
+    },
+    async input => {
+      for (const tool of input.tools ?? []) {
+        await tool.execute({}, { signal: new AbortController().signal, callId: `call-${tool.definition.function.name}` });
+      }
+      return answer('Done.');
+    },
+  );
+  const makeTool = (name: string, payload: unknown) => ({
+    definition: { type: 'function' as const, function: { name, description: 'test', parameters: { type: 'object', properties: {} } } },
+    execute: async () => ({ result: payload }),
+  });
+  await h.guarded.run({
+    ...h.request,
+    tools: [
+      makeTool('records_save', { records: [{ recordId: 'r-1', status: 'saved' }] }),
+      makeTool('records_update', { records: [{ recordId: 'r-1', status: 'saved' }] }),
+      makeTool('records_delete', { records: [{ recordId: 'r-1', status: 'deleted' }] }),
+      makeTool('apps_list', { apps: [] }),
+      makeTool('app_build', { status: 'queued', jobId: 'job-1' }),
+      makeTool('app_publish', { status: 'queued', jobId: 'job-2' }),
+      makeTool('module_records', { records: [{ id: 'r-1', data: { note: 'user text' } }] }),
+      makeTool('module_directory', { modules: [{ label: 'Custom' }] }),
+    ],
+  });
+  assert.equal(checkedToolResults.length, 2, 'Only module_records and module_directory should trigger tool-result safety calls');
+});

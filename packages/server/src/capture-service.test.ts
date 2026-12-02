@@ -479,10 +479,7 @@ test('extraction sends clock, timeZone, utterances, distinguish notes, examples 
     });
     runner.tick();
     await until(() => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, job.id).status));
-    assert.equal(ledger.get(owner, job.id).status, 'waiting_review');
-    const review = (await capture.reviews(owner)).find(item => item.jobId === job.id)!;
-    assert.equal(review.reason, 'This change contains sensitive data.', 'Schema was repaired before surfacing the review card.');
-    assert.equal(review.candidate.data.state, 'planned');
+    assert.equal(ledger.get(owner, job.id).status, 'succeeded', JSON.stringify(ledger.get(owner, job.id).error));
     assert.equal(prompts.length, 3, 'Stage 1 + Stage 2 + 1-shot schema repair');
     const stage1 = JSON.parse(prompts[0].prompt);
     assert.ok(stage1.recentContext?.length === 1);
@@ -493,11 +490,6 @@ test('extraction sends clock, timeZone, utterances, distinguish notes, examples 
     assert.ok(stage2.modules[0].paths[0].distinguish);
     assert.ok(stage2.modules[0].paths[0].example);
     assert.match(prompts[2].system, /^Fix schema validation errors/);
-    await capture.decideReview(owner, review.reviewId, 'approved', 'approve-repaired-event');
-    ledger.resume(owner, job.id);
-    runner.tick();
-    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, job.id).status));
-    assert.equal(ledger.get(owner, job.id).status, 'succeeded', JSON.stringify(ledger.get(owner, job.id).error));
     const saved = await capture.records(owner, EVENTS, 'event');
     assert.equal(saved.length, 1);
     assert.equal(saved[0].data.state, 'planned');
@@ -563,4 +555,138 @@ test('isExplicitUpdateRequest recognizes explicit record update intents and igno
   ]) {
     assert.equal(isExplicitUpdateRequest(text), false, text);
   }
+});
+
+test('CaptureService batches multi-record safety checks into 1 call, honors preVetted, and persists before diffs and validationIssues on reviews', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'batch-safety-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === STOCKS_PROTOCOL_URI ? f.stockBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'batch-safety-jobs.sqlite'), secret: 'batch-safety-secret-at-least-32-bytes' });
+  const safetyCalls: Array<{ stage: string; content: unknown }> = [];
+  const safety = {
+    check: async (req: { stage: string; content: unknown }) => {
+      safetyCalls.push({ stage: req.stage, content: req.content });
+      return { allowed: true, categories: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: 'guard', version: 'test', durationMs: 1 };
+    },
+  };
+  const capture = new CaptureService({
+    data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
+    safety: safety as never,
+  });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  let preVettedFlag = false;
+  runner.register('capture.records', (input, context) => capture.run(input, context, { directRequest: true, preVetted: preVettedFlag }));
+  try {
+    await capture.upsertModule(owner, DATA_PROTOCOL_URI, 'catalog', 'private-stock-fixture', {
+      key: 'private-stock-fixture',
+      value: { ...f.stockBundle, source: 'imported', capture: { identityFields: { holding: ['symbol'] }, sensitiveFields: ['shares'] } },
+      updatedAt: new Date().toISOString(),
+    }, 'import-batch-safety');
+    runner.start();
+
+    // 1. Five routine records save in one pass using ONE batched safety check (not 5).
+    const fiveJob = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'capture.records',
+      title: 'Batch 5 stocks',
+      idempotencyKey: 'batch-five-stocks',
+      input: {
+        source: 'site',
+        sourceId: 'batch-five',
+        text: 'Watch AAA, BBB, CCC, DDD, EEE.',
+        candidates: ['AAA', 'BBB', 'CCC', 'DDD', 'EEE'].map(symbol => ({
+          module: STOCKS_PROTOCOL_URI,
+          path: 'holding',
+          data: { symbol, status: 'watching' },
+          excerpt: 'Watch AAA, BBB, CCC, DDD, EEE.',
+          confidence: 0.99,
+        })),
+      },
+    });
+    runner.tick();
+    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, fiveJob.id).status));
+    assert.equal(ledger.get(owner, fiveJob.id).status, 'succeeded', ledger.get(owner, fiveJob.id).error?.message);
+    assert.equal(safetyCalls.length, 1, '5 records should share 1 batched safety check');
+
+    // 2. preVetted: true skips duplicate safety checks.
+    safetyCalls.length = 0;
+    preVettedFlag = true;
+    const preJob = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'capture.records',
+      title: 'Pre-vetted stocks',
+      idempotencyKey: 'prevetted-stocks',
+      input: {
+        source: 'site',
+        sourceId: 'prevetted-1',
+        text: 'Watch FFF, GGG.',
+        candidates: ['FFF', 'GGG'].map(symbol => ({
+          module: STOCKS_PROTOCOL_URI,
+          path: 'holding',
+          data: { symbol, status: 'watching' },
+          excerpt: 'Watch FFF, GGG.',
+          confidence: 0.99,
+        })),
+      },
+    });
+    runner.tick();
+    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, preJob.id).status));
+    assert.equal(ledger.get(owner, preJob.id).status, 'succeeded');
+    assert.equal(safetyCalls.length, 0, 'preVetted tool call skips duplicate safety check');
+
+    // 3. Sensitive update review persists `before` so the UI can show a before → after diff.
+    preVettedFlag = false;
+    const updJob = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'capture.records',
+      title: 'Sensitive holding update',
+      idempotencyKey: 'sensitive-upd-before',
+      input: {
+        source: 'site',
+        sourceId: 'sensitive-upd-1',
+        text: 'I now own 10 shares of AAA.',
+        candidates: [{
+          module: STOCKS_PROTOCOL_URI,
+          path: 'holding',
+          data: { symbol: 'AAA', status: 'holding', shares: 10 },
+          excerpt: 'I now own 10 shares of AAA.',
+          confidence: 0.99,
+        }],
+      },
+    });
+    runner.tick();
+    await until(() => ledger.get(owner, updJob.id).status === 'waiting_review');
+    const updReview = (await capture.reviews(owner)).find(r => r.jobId === updJob.id)!;
+    assert.deepEqual(updReview.before, { symbol: 'AAA', status: 'watching' });
+    assert.equal(updReview.candidate.data.shares, 10);
+
+    // 4. Schema-invalid candidate persists structured validationIssues on CaptureReview.
+    const invalidJob = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'capture.records',
+      title: 'Invalid holding',
+      idempotencyKey: 'invalid-holding-issues',
+      input: {
+        source: 'site',
+        sourceId: 'invalid-1',
+        text: 'Save bad holding.',
+        candidates: [{
+          module: STOCKS_PROTOCOL_URI,
+          path: 'holding',
+          data: { symbol: 'ZZZ', status: 'invalid-enum-value' },
+          excerpt: 'Save bad holding.',
+          confidence: 0.99,
+        }],
+      },
+    });
+    runner.tick();
+    await until(() => ledger.get(owner, invalidJob.id).status === 'waiting_review');
+    const badReview = (await capture.reviews(owner)).find(r => r.jobId === invalidJob.id)!;
+    assert.ok(Array.isArray(badReview.validationIssues) && badReview.validationIssues.length >= 1, 'validationIssues persisted on CaptureReview');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });

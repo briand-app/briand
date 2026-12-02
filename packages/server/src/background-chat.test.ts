@@ -1109,6 +1109,7 @@ test('simple general turns skip memory/message scans on new chats, pass disableR
     assert.equal(queriedPathsBeforeInference.some(p => p.includes(':memory:')), false, 'simple general turn should skip memory scan');
     assert.equal(queriedPathsBeforeInference.some(p => p.includes(':purge:')), false, 'simple general turn should skip purge scan');
     assert.equal(queriedPathsBeforeInference.some(p => p.includes(':message:')), false, 'new conversation should skip message scan');
+    assert.equal(ledger.list(f.owner.did.uri, { kind: 'capture.records' }).length, 0, 'simple general turn should not enqueue passive capture.records');
   } finally { releaseAssistantWrite(); await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });
 

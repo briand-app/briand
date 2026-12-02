@@ -448,7 +448,9 @@ export class OpenRouterClient implements InferenceProvider {
       + (externalTools.has('generate_image') ? 'When the user asks you to generate, draw, create, or illustrate an image (rather than a data chart or interactive web app), call generate_image with a vivid descriptive prompt (and optional aspectRatio or referenceAttachmentId if editing an image attached in this conversation). Successful generated images are automatically saved encrypted in the user’s wallet and attached directly to your reply; never invent image URLs or emit Markdown image syntax. ' : '')
       + (externalTools.has('fleet_run_worker') ? FLEET_INSTRUCTIONS : '')
       + (input.execution === 'background' ? '' : ENBOX_KNOWLEDGE) + CONTEXT_BOUNDARY
-      + 'The app automatically saves the conversation and extracts useful durable memories after the response. You may mention relevant remembered context naturally, and you may confirm saving the user’s profile when profile_save succeeds or saving an explicit decision/constraint when decision_save succeeds, and confirm module records only when records_save or the supplied verified-save results prove completion; otherwise do not claim a specific record was saved or deleted. '
+      + (input.execution === 'background'
+        ? 'The app automatically saves this conversation. You may mention relevant remembered context naturally, and confirm collection saves, updates, or deletions only when records_save, records_update, records_delete, or the supplied verified-save results prove completion; otherwise do not claim a specific record was saved, updated, or deleted. '
+        : 'The app automatically saves the conversation and extracts useful durable memories after the response. You may mention relevant remembered context naturally, and you may confirm saving the user’s profile when profile_save succeeds or saving an explicit decision/constraint when decision_save succeeds, and confirm module records only when records_save or the supplied verified-save results prove completion; otherwise do not claim a specific record was saved or deleted. ')
       + 'Recalled memories may be stale facts; prioritize corrections in the current conversation. '
       + (input.voiceMode
         ? 'The user is speaking with you in live voice mode and will hear your reply read aloud. Write naturally for speech: be concise and conversational (typically 1–4 short sentences unless they ask for detail), avoid markdown headings, bullet lists, tables, raw URLs, code syntax, or special symbols that sound awkward aloud, and phrase figures clearly. All your tools, memory recall, DWN saves, and review cards still work normally—if you put a review card, permission prompt, chart, or app preview on screen, mention it briefly so the user knows to look. '
@@ -763,7 +765,7 @@ export class OpenRouterClient implements InferenceProvider {
         maxTokens,
         purpose: input.purpose === 'app-code' || input.purpose === 'app-visual-qa' ? 'answer' : 'memory',
         jsonObject: input.purpose === 'app-code' || input.purpose === 'app-visual-qa' || input.purpose === 'capture' || input.purpose === 'memory',
-        disableReasoning: input.purpose === 'app-code' || input.purpose === 'app-visual-qa',
+        disableReasoning: input.purpose === 'app-code' || input.purpose === 'app-visual-qa' || input.purpose === 'capture' || input.purpose === 'memory',
         excludeReasoning: input.purpose === 'app-visual-qa',
         ...(input.purpose === 'app-visual-qa' ? { temperature: 0 } : {}),
         reasoningEffort: input.reasoningEffort,

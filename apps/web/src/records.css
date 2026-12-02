@@ -14,9 +14,85 @@
   box-shadow: var(--shadow); overflow: hidden; margin-bottom: 14px;
 }
 .review-request-head { display: flex; gap: 12px; align-items: flex-start; padding: 16px 18px 12px; }
-.review-request-head > div { min-width: 0; }
+.review-request-head > div { min-width: 0; flex: 1; }
 .review-request-head h3 { margin: 1px 0 3px; font-size: 15.5px; font-weight: 650; text-wrap: balance; }
 .review-request-head p { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--ink-2); }
+.review-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.review-badge {
+  font-size: 11.5px; font-weight: 600; line-height: 18px; padding: 1px 8px; border-radius: 999px;
+  background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line);
+}
+.review-badge.is-warn { background: var(--amber-soft); color: var(--amber-deep); border-color: var(--warn-line); }
+.review-badge.is-danger { background: rgba(200, 69, 44, .1); color: var(--danger); border-color: rgba(200, 69, 44, .28); }
+.review-badge.is-accent { background: var(--accent-softer); color: var(--accent-ink); border-color: var(--accent-line); }
+.review-wizard-banner {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 18px;
+  border-top: 1px solid var(--line); background: var(--surface-2);
+}
+.review-wizard-summary {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  font-size: 13px; color: var(--ink-2);
+}
+.review-wizard-summary strong { color: var(--ink); font-weight: 650; }
+.review-stepper-head h4 { margin: 0; font-size: 13px; font-weight: 650; color: var(--ink); }
+.review-step-dot {
+  width: 8px; height: 8px; padding: 0; border: 0; border-radius: 999px; cursor: pointer;
+  background: var(--line-strong); transition: width .15s, background .15s;
+}
+.review-step-dot.is-current { width: 20px; background: var(--accent); }
+.review-step-dot.is-done { background: var(--success); }
+.review-step-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12.5px; color: var(--ink-3);
+}
+.review-step-toolbar-actions { display: inline-flex; align-items: center; gap: 10px; }
+.review-step-toolbar-actions .text-button { font-size: 12.5px; padding: 0; }
+.review-expand-row {
+  padding: 8px 18px; border-top: 1px solid var(--line); background: var(--surface);
+}
+.review-expand-row .text-button { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; }
+.review-expand-row svg.is-rotated { transform: rotate(180deg); }
+.review-more-fields { font-size: 12px; padding: 0 4px; color: var(--accent-ink); }
+.review-diffs { display: inline-flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.review-diff {
+  font-size: 12.5px; line-height: 20px; padding: 0 8px; border-radius: 99px;
+  background: var(--surface-2); color: var(--ink-2); max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.review-diff em { font-style: normal; color: var(--ink-3); }
+.review-diff del { color: var(--danger); text-decoration: line-through; opacity: .85; }
+.review-diff ins { color: var(--success-ink, var(--accent-ink)); text-decoration: none; font-weight: 550; }
+.review-issues {
+  list-style: none; margin: 0; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px;
+  border-radius: var(--radius-sm); background: var(--amber-soft); border: 1px solid var(--warn-line);
+  color: var(--warn-ink, var(--amber-deep)); font-size: 12.5px;
+}
+.review-issues li { display: flex; align-items: flex-start; gap: 6px; line-height: 1.4; }
+.review-issues svg { flex-shrink: 0; margin-top: 2px; }
+.review-footer-meta { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.review-wallet-hint {
+  margin: 0; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2);
+}
+.pill.danger { background: rgba(200, 69, 44, .12); color: var(--danger); }
+
+/* Inline post-save receipt strip beneath assistant replies */
+.inline-save-receipt {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  margin-top: 8px; padding: 6px 10px; border-radius: var(--radius);
+  border: 1px solid var(--line); background: var(--surface-2); font-size: 12.5px; color: var(--ink-2);
+}
+.inline-save-receipt.is-undone { opacity: .75; }
+.inline-save-receipt-label { display: inline-flex; align-items: center; gap: 5px; font-weight: 550; color: var(--ink); }
+.inline-save-receipt-label svg { color: var(--success, var(--accent)); flex-shrink: 0; }
+.inline-save-receipt-pills { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.inline-save-pill {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink);
+  font: inherit; font-size: 12px; font-weight: 550; cursor: pointer; transition: border-color .15s, background .15s;
+}
+.inline-save-pill:hover { border-color: var(--accent); background: var(--accent-softer); color: var(--accent-ink); }
+.inline-save-undo { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; font-size: 12px; padding: 2px 6px; }
+.inline-save-error { flex-basis: 100%; font-size: 12px; color: var(--danger); }
 .review-source {
   margin: 0 18px 12px; padding: 8px 12px; border-left: 3px solid var(--accent-soft);
   background: var(--accent-softer); border-radius: 0 var(--radius-sm) var(--radius-sm) 0;

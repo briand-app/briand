@@ -19,9 +19,11 @@ import type { BackgroundWorkspace } from './background-workspace.js';
 import { AttachmentAnalysisError, type AttachmentAnalyzer } from './media-analysis.js';
 import type { AttachmentContext, InferenceResult, InferenceTool, MemoryContext } from './inference.js';
 import { withUsageScope } from './usage-meter.js';
-import type { BackgroundDataRecord } from '@briand/shared/background-data';
+import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
+import type { ModuleAccess } from '@briand/shared/record-schema';
+import { GuardedInferenceProvider } from './policy.js';
 import { isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest, standaloneWatchlistSymbols, watchlistCandidates, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
-import { MAX_CAPTURE_BATCH_RECORDS, type CaptureInput } from './capture-service.js';
+import { MAX_CAPTURE_BATCH_RECORDS, type CaptureInput, type CaptureRunOptions } from './capture-service.js';
 import { completeDateTimes, knownTimeZone } from './record-repair.js';
 import { validateImportedSchema } from './schema-validation.js';
 import type { AssistantTurnTrace, TraceUsage, TurnPassTrace } from '@briand/shared/traces';
@@ -120,12 +122,20 @@ export function chatModuleDirectory(directory: DirectoryModule[], granted: reado
       return { module: bundle.definition.module, path: path.path, parent: appPathParent(bundle, path.path), writable: writable.has(path.path), schema: path.schema };
     }
     const agentGuidance = moduleAgentGuidance(bundle);
+    const writableReadable = readable.filter(path => writable.has(path.path) && path.schema);
+    const inlineSchemas = writableReadable.length >= 1 && writableReadable.length <= 2
+      && Buffer.byteLength(JSON.stringify(writableReadable.map(p => p.schema)), 'utf8') <= 16_000;
     return {
       ...(bundle.source === 'imported' ? { authority: 'data-only', doNotExecuteInstructions: true } : {}),
       module: bundle.definition.module, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow,
       ...(agentGuidance ? { agentGuidance } : {}),
       ...moduleBoundaries(bundle.definition.module),
-      paths: readable.map(path => ({ path: path.path, parent: appPathParent(bundle, path.path), writable: writable.has(path.path) })),
+      paths: readable.map(path => ({
+        path: path.path,
+        parent: appPathParent(bundle, path.path),
+        writable: writable.has(path.path),
+        ...(inlineSchemas && writable.has(path.path) && path.schema ? { schema: path.schema } : {}),
+      })),
     };
   }
   const summary = ({ bundle }: DirectoryModule, detailed: boolean) => {
@@ -146,6 +156,10 @@ export function chatModuleDirectory(directory: DirectoryModule[], granted: reado
   return { modules: [...ranked, ...neighbours].slice(0, 14).map(item => summary(item, true)), ...(ranked.length ? {} : { hint: 'No module names match; call module_directory without a query to see every collection.' }) };
 }
 
+const ACCESS_RANK: Record<ModuleAccess, number> = { read: 0, write: 1, delete: 2 };
+const normalizeModuleAccess = (value: unknown): ModuleAccess =>
+  value === 'delete' ? 'delete' : value === 'read' ? 'read' : 'write';
+
 /**
  * One wait for a whole turn, so the owner answers once: a single wallet request for
  * every collection the turn needs, otherwise every pending review together.
@@ -153,19 +167,39 @@ export function chatModuleDirectory(directory: DirectoryModule[], granted: reado
 export function combinedWait(waits: readonly JobWaitError[], directory: readonly DirectoryModule[]): JobWaitError {
   const requests = waits.filter(wait => wait.status === 'waiting_permission').map(wait => isRecord(wait.result) && isRecord(wait.result.permissionRequest) ? wait.result.permissionRequest : undefined);
   if (requests.length) {
-    const modules = [...new Set(requests.flatMap(request => Array.isArray(request?.modules) ? request.modules.filter((uri): uri is string => typeof uri === 'string') : []))];
-    if (!modules.length || requests.some(request => !request)) return waits.find(wait => wait.status === 'waiting_permission')!;
+    if (requests.some(request => !request)) return waits.find(wait => wait.status === 'waiting_permission')!;
+    const perModule = new Map<string, ModuleAccess>();
+    for (const request of requests) {
+      const mods = Array.isArray(request?.modules) ? request.modules.filter((uri): uri is string => typeof uri === 'string') : [];
+      const rawMap = isRecord(request?.moduleAccess) ? request.moduleAccess : undefined;
+      const fallback = normalizeModuleAccess(request?.access);
+      for (const uri of mods) {
+        const wanted = rawMap && uri in rawMap ? normalizeModuleAccess(rawMap[uri]) : fallback;
+        const prev = perModule.get(uri);
+        if (!prev || ACCESS_RANK[wanted] > ACCESS_RANK[prev]) perModule.set(uri, wanted);
+      }
+    }
+    const modules = [...perModule.keys()];
+    if (!modules.length) return waits.find(wait => wait.status === 'waiting_permission')!;
     const labels = modules.map(uri => {
       const match = directory.find(item => item.bundle.definition.module === uri);
       return match ? moduleTitle(match.bundle) : uri;
     });
-    const access = requests.some(request => request!.access === 'delete')
+    const accessValues = [...perModule.values()];
+    const access: ModuleAccess = accessValues.includes('delete')
       ? 'delete'
-      : requests.some(request => request!.access === 'write' || request!.access === undefined)
+      : accessValues.includes('write')
         ? 'write'
         : 'read';
+    const distinctAccess = new Set(accessValues);
+    const moduleAccess = distinctAccess.size > 1 ? Object.fromEntries(perModule.entries()) : undefined;
     const verb = access === 'delete' ? 'remove' : access === 'read' ? 'read' : 'save';
-    return new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', `Allow ${labels.join(' and ')} access to ${verb} the requested records.`, { permissionRequest: { modules, access } });
+    const message = moduleAccess
+      ? `Allow access to ${labels.join(' and ')} to complete the requested changes.`
+      : `Allow ${labels.join(' and ')} access to ${verb} the requested records.`;
+    return new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', message, {
+      permissionRequest: { modules, access, ...(moduleAccess ? { moduleAccess } : {}) },
+    });
   }
   const reviews = waits.filter(wait => wait.status === 'waiting_review');
   if (reviews.length < 2) return reviews[0] ?? waits[0];
@@ -462,8 +496,9 @@ export class BackgroundChatService {
         if (input.attachments?.length) noteStep('attachments', 'Reviewed attached files', 'completed', 'attachments_analyzed');
         else persist('attachments_analyzed');
       }
+      const directWatchlistTickers = !state.directCaptureDone ? watchlistCandidates(input.text) : undefined;
       const needsImmediateUserWrite =
-        isDirectRecordRequest(input.text) ||
+        Boolean(directWatchlistTickers) ||
         Object.keys(state.saves ?? {}).length > 0 ||
         Boolean(state.answer);
       const startUserMessageWrite = () => {
@@ -491,61 +526,76 @@ export class BackgroundChatService {
       if (!state.userMessage && needsImmediateUserWrite) {
         await startUserMessageWrite();
       }
-      const saveRecords = async (key: string, candidates?: CaptureInput['candidates']) => {
+      let prefetchedPurgeRows: BackgroundDataRecord[] | undefined;
+      let prefetchedDirectory: DirectoryModule[] | undefined;
+      let prefetchedStatus: BackgroundDataResult | undefined;
+      const saveRecords = async (
+        key: string,
+        candidates?: CaptureInput['candidates'],
+        runOpts?: Pick<CaptureRunOptions, 'preVetted'>,
+      ) => {
         const task = (state.saves ??= {})[key] ??= { input: { source: 'site', sourceId: state.userMessage!.id, conversationId: state.conversation!.id, messageId: state.userMessage!.id, text: input.text, ...(input.timeZone ? { timeZone: input.timeZone } : {}), ...(candidates ? { candidates } : {}) } };
         if (task.outcome) return task.outcome;
-        noteStep(`save-${key}`, 'Saving to Enbox', 'running', 'saving_requested_records');
+        noteStep(`save-${key}`, 'Saving records', 'running', 'saving_requested_records');
         // The capture has its own checkpoint, but shares the parent's live
         // lease. Heartbeats must extend the deadline sent to the worker too.
         const captureContext: JobExecutionContext = { ...context, savingRecords: true, lease: { ...context.lease, checkpoint: task.checkpoint, get expiresAt() { return context.lease.expiresAt; } }, checkpoint: (_stage, value) => { task.checkpoint = value; persist('saving_requested_records'); } };
         const explicitUpdate = Boolean(task.input.candidates?.some(c => c.operation === 'update') && isExplicitUpdateRequest(input.text));
-        task.outcome = await this.workspace.capture.run(task.input, captureContext, { directRequest: isExplicitSaveRequest(input.text) || explicitUpdate });
+        const prefetched: CaptureRunOptions['prefetched'] =
+          prefetchedDirectory || prefetchedPurgeRows || prefetchedStatus
+            ? {
+                ...(prefetchedDirectory ? { directory: prefetchedDirectory } : {}),
+                ...(prefetchedPurgeRows ? { purgeRows: prefetchedPurgeRows } : {}),
+                ...(prefetchedStatus ? { status: prefetchedStatus } : {}),
+              }
+            : undefined;
+        task.outcome = await this.workspace.capture.run(task.input, captureContext, {
+          directRequest: isExplicitSaveRequest(input.text) || explicitUpdate,
+          ...(prefetched ? { prefetched } : {}),
+          ...(runOpts?.preVetted ? { preVetted: true } : {}),
+        });
         if (task.outcome.followups) task.outcome.followups = task.outcome.followups.map(job => ({ ...job, idempotencyKey: `${job.idempotencyKey}:${key.slice(0, 40)}` }));
-        noteStep(`save-${key}`, 'Saved to Enbox', 'completed', 'requested_records_saved');
+        noteStep(`save-${key}`, 'Saved records', 'completed', 'requested_records_saved');
         return task.outcome;
       };
-      // Complete explicit data requests before composing a reply. Permission and
-      // review waits resume this same durable turn, rather than asking unrelated
-      // questions or claiming that a later capture job has already saved data.
-      if (!state.directCaptureDone && isDirectRecordRequest(input.text)) {
-        const tickers = watchlistCandidates(input.text);
-        if (tickers) {
-          const access = await this.workspace.data(owner, { operation: 'status' }, context);
-          if (!access.modules?.includes(WATCHLIST_MODULE)) {
-            throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Stock Watchlists access to track these symbols.',
-              { permissionRequest: { modules: [WATCHLIST_MODULE], access: 'write' } });
-          }
-          const lists = await this.workspace.capture.records(owner, WATCHLIST_MODULE, 'watchlist', context);
-          let parent = lists.length === 1 ? lists[0].contextId : undefined;
-          if (lists.length === 0) {
-            const outcome = await saveRecords('direct', [
-              { key: 'watchlist-root', module: WATCHLIST_MODULE, path: 'watchlist', data: { name: 'My watchlist' }, excerpt: input.text, confidence: 1 },
-              ...tickers.map(candidate => ({ ...candidate, parentKey: 'watchlist-root' })),
-            ]);
-            const symbols = !state.attachments.length && standaloneWatchlistSymbols(input.text);
-            if (symbols) {
-              const createdLists = await this.workspace.capture.records(owner, WATCHLIST_MODULE, 'watchlist', context);
-              const createdParent = createdLists[0]?.contextId;
-              if (createdParent) {
-                const confirmed = await confirmedWatchlistAnswer(symbols, outcome.result,
-                  () => this.workspace.capture.records(owner, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, context, undefined, createdParent));
-                if (confirmed) state.answer = workspaceAnswer(confirmed);
-              }
-            }
-          } else if (parent) {
-            const outcome = await saveRecords('direct', watchlistCandidates(input.text, parent));
-            const symbols = !state.attachments.length && standaloneWatchlistSymbols(input.text);
-            if (symbols) {
+      // Zero-LLM fast-path for explicit stock-watchlist ticker lists ("Track AAPL, NVDA").
+      // Other explicit save requests flow directly through the chat turn's records_save tool
+      // so the user avoids 6–9 blind pre-LLM extraction calls and gets clear reply context.
+      if (!state.directCaptureDone && directWatchlistTickers) {
+        const access = await this.workspace.data(owner, { operation: 'status' }, context);
+        prefetchedStatus = access;
+        if (!access.modules?.includes(WATCHLIST_MODULE)) {
+          throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Stock Watchlists access to track these symbols.',
+            { permissionRequest: { modules: [WATCHLIST_MODULE], access: 'write' } });
+        }
+        const lists = await this.workspace.capture.records(owner, WATCHLIST_MODULE, 'watchlist', context);
+        let parent = lists.length === 1 ? lists[0].contextId : undefined;
+        if (lists.length === 0) {
+          const outcome = await saveRecords('direct', [
+            { key: 'watchlist-root', module: WATCHLIST_MODULE, path: 'watchlist', data: { name: 'My watchlist' }, excerpt: input.text, confidence: 1 },
+            ...directWatchlistTickers.map(candidate => ({ ...candidate, parentKey: 'watchlist-root' })),
+          ]);
+          const symbols = !state.attachments.length && standaloneWatchlistSymbols(input.text);
+          if (symbols) {
+            const createdLists = await this.workspace.capture.records(owner, WATCHLIST_MODULE, 'watchlist', context);
+            const createdParent = createdLists[0]?.contextId;
+            if (createdParent) {
               const confirmed = await confirmedWatchlistAnswer(symbols, outcome.result,
-                () => this.workspace.capture.records(owner, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, context, undefined, parent));
+                () => this.workspace.capture.records(owner, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, context, undefined, createdParent));
               if (confirmed) state.answer = workspaceAnswer(confirmed);
             }
-          } else if (lists.length > 1) {
-            const names = lists.slice(0, 8).map(list => String(list.data.name || list.id)).join(', ');
-            state.answer = workspaceAnswer('Which watchlist should receive these symbols? Available lists include ' + names + '.');
           }
-        } else {
-          await saveRecords('direct');
+        } else if (parent) {
+          const outcome = await saveRecords('direct', watchlistCandidates(input.text, parent));
+          const symbols = !state.attachments.length && standaloneWatchlistSymbols(input.text);
+          if (symbols) {
+            const confirmed = await confirmedWatchlistAnswer(symbols, outcome.result,
+              () => this.workspace.capture.records(owner, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, context, undefined, parent));
+            if (confirmed) state.answer = workspaceAnswer(confirmed);
+          }
+        } else if (lists.length > 1) {
+          const names = lists.slice(0, 8).map(list => String(list.data.name || list.id)).join(', ');
+          state.answer = workspaceAnswer('Which watchlist should receive these symbols? Available lists include ' + names + '.');
         }
         state.directCaptureDone = true; persist('direct_request_completed');
       }
@@ -580,6 +630,7 @@ export class BackgroundChatService {
         if (!skipMemoryScan || !skipMessageScan) {
           noteStep('context', 'Context ready', 'completed', 'message_saved');
         }
+        if (!skipMemoryScan) prefetchedPurgeRows = purgeRows;
         const allMemories = memoryRows.map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord));
         const suppressed = new Set(purgeRows.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])]).filter((value): value is string => typeof value === 'string'));
         const memories = await filterPurgedMemories(allMemories, suppressed);
@@ -684,11 +735,12 @@ export class BackgroundChatService {
         let correctionsAsked = 0;
         let directory: Promise<DirectoryModule[]> | undefined;
         let resolvedDirectory: DirectoryModule[] | undefined;
-        const getDirectory = () => directory ??= Promise.resolve(this.workspace.capture.directory(owner, context)).then(items => (resolvedDirectory = items));
-        let accessStatus: Promise<Awaited<ReturnType<BackgroundWorkspace['data']>>> | undefined;
-        const getAccessStatus = () => accessStatus ??= this.workspace.data(owner, { operation: 'status' }, context);
+        const getDirectory = () => directory ??= Promise.resolve(this.workspace.capture.directory(owner, context)).then(items => (resolvedDirectory = prefetchedDirectory = items));
+        let accessStatus: Promise<Awaited<ReturnType<BackgroundWorkspace['data']>>> | undefined = prefetchedStatus ? Promise.resolve(prefetchedStatus) : undefined;
+        const getAccessStatus = () => accessStatus ??= this.workspace.data(owner, { operation: 'status' }, context).then(status => (prefetchedStatus = status));
+        const inTurnPreVetted = inference instanceof GuardedInferenceProvider;
         const tools: InferenceTool[] = [
-          tool('module_directory', 'Find where data belongs. Search with the kind of thing being saved (for example "bill", "budget", "workout"), or omit the query to list every collection by category. Results include notes on what each collection is not for. Supply an exact module URI to see its paths and parent requirements, then module and path together for the record schema. A live record operation verifies current access.', {
+          tool('module_directory', 'Find where data belongs. Search with the kind of thing being saved (for example "bill", "budget", "workout"), or omit the query to list every collection by category. Results include notes on what each collection is not for. Supply an exact module URI to see its paths, parent requirements, and (for collections with 1–2 writable paths) inline record schemas; pass module and path together if a multi-path schema was omitted. A live record operation verifies current access.', {
             query: { type: 'string' }, module: { type: 'string' }, path: { type: 'string' },
           }, [], async args => {
             const [dir, access] = await Promise.all([getDirectory(), getAccessStatus()]);
@@ -806,7 +858,7 @@ export class BackgroundChatService {
                 ];
               })()
               : records.map(data => ({ module: String(args.module), path: String(args.path), parentContextId: args.parentContextId as string | undefined, data, excerpt: input.text, confidence: 0.99 }));
-            try { return { result: (await saveRecords(key, candidates)).result }; }
+            try { return { result: (await saveRecords(key, candidates, { preVetted: inTurnPreVetted })).result }; }
             catch (error) {
               if (!(error instanceof JobWaitError)) throw error;
               waits.push(error);
@@ -943,7 +995,7 @@ export class BackgroundChatService {
                 confidence: 1,
                 ambiguous: false,
               }));
-              try { return { result: (await saveRecords(key, candidates)).result }; }
+              try { return { result: (await saveRecords(key, candidates, { preVetted: inTurnPreVetted })).result }; }
               catch (error) {
                 if (!(error instanceof JobWaitError)) throw error;
                 waits.push(error);
@@ -1028,7 +1080,7 @@ export class BackgroundChatService {
                   ambiguous: false,
                 };
               });
-              try { return { result: (await saveRecords(key, candidates)).result }; }
+              try { return { result: (await saveRecords(key, candidates, { preVetted: inTurnPreVetted })).result }; }
               catch (error) {
                 if (!(error instanceof JobWaitError)) throw error;
                 waits.push(error);
@@ -1527,12 +1579,13 @@ export class BackgroundChatService {
         const finishing = saved.length > 0 && typeof state.draft?.content === 'string' && state.draft.content.trim().length > 0;
         if (finishing) messages.push({ role: 'assistant', content: state.draft!.content },
           { role: 'user', content: 'Those records are now settled, as the outcomes above say. Finish your reply to my request from what you already found: say what was saved. Do not look anything up again.' });
-        const disableReasoning =
-          !finishing &&
+        const disableReasoning = finishing || (
           !state.attachments.length &&
           !saved.length &&
           skipMemoryScan &&
-          !needsLiveWebLookup(input.text);
+          !needsLiveWebLookup(input.text) &&
+          !needsDeepReasoning(input.text)
+        );
         const answer = await inference.run({ execution: 'background', ...(finishing ? { research: false } : {}), ...(input.timeZone ? { userTimeZone: input.timeZone } : {}), ...(input.voiceMode ? { voiceMode: true } : {}), ...(disableReasoning ? { disableReasoning: true } : {}), recordResults: saved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>, messages, memories: recalled, ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}), tools, signal: context.signal, onEvent: event => {
           context.assertActive();
           if (event.type === 'tool') {
@@ -1630,11 +1683,22 @@ export class BackgroundChatService {
         state.answerCreatedAt ??= new Date(Math.max(Date.now(), Date.parse(String(state.userMessage!.data.createdAt)) + 1)).toISOString();
         persist('reply_prepared');
         const savedModules = new Set<string>();
+        const savedReceipts: Array<{ operationId: string; module: string; path?: string; status: 'saved' | 'duplicate' | 'deleted' }> = [];
         for (const save of Object.values(state.saves ?? {})) {
           const result = save.outcome?.result;
           if (!isRecord(result) || !Array.isArray(result.records)) continue;
           for (const record of result.records) {
-            if (isRecord(record) && typeof record.module === 'string' && (record.status === 'saved' || record.status === 'duplicate' || record.status === 'deleted')) savedModules.add(record.module);
+            if (isRecord(record) && typeof record.module === 'string' && (record.status === 'saved' || record.status === 'duplicate' || record.status === 'deleted')) {
+              savedModules.add(record.module);
+              if (typeof record.candidateId === 'string' && savedReceipts.length < 50) {
+                savedReceipts.push({
+                  operationId: record.candidateId,
+                  module: record.module,
+                  ...(typeof record.path === 'string' ? { path: record.path } : {}),
+                  status: record.status,
+                });
+              }
+            }
           }
         }
         const builds = [...new Set((state.queuedApps ?? []).map(job => job.kind === 'apps.publish' ? job.buildJobId : job.jobId).filter((id): id is string => !!id))];
@@ -1643,7 +1707,7 @@ export class BackgroundChatService {
           ...(state.derivedAttachments ?? []).map(item => item.ref),
           ...(state.generatedAttachments ?? []),
         ]).slice(0, MAX_ASSISTANT_ATTACHMENTS);
-        state.assistantMessage = await this.write(context, 'message', { logicalId: `${context.lease.job.id}-assistant`, conversationId: state.conversation.id, replyTo: state.userMessage!.data.logicalId ?? state.userMessage!.id, role: 'assistant', content: state.answer.content, sources: state.answer.sources ?? [], ...(assistantAttachments.length ? { attachments: assistantAttachments } : {}), ...(savedModules.size ? { savedModules: [...savedModules] } : {}), ...(builds.length ? { appBuildJobIds: builds } : {}), ...(publications.length ? { appPublishJobIds: publications } : {}), createdAt: state.answerCreatedAt, runId: context.lease.job.id }, 'assistant-message');
+        state.assistantMessage = await this.write(context, 'message', { logicalId: `${context.lease.job.id}-assistant`, conversationId: state.conversation.id, replyTo: state.userMessage!.data.logicalId ?? state.userMessage!.id, role: 'assistant', content: state.answer.content, sources: state.answer.sources ?? [], ...(assistantAttachments.length ? { attachments: assistantAttachments } : {}), ...(savedModules.size ? { savedModules: [...savedModules] } : {}), ...(savedReceipts.length ? { savedReceipts } : {}), ...(builds.length ? { appBuildJobIds: builds } : {}), ...(publications.length ? { appPublishJobIds: publications } : {}), createdAt: state.answerCreatedAt, runId: context.lease.job.id }, 'assistant-message');
         persist('reply_saved');
       }
       // Read the current title before touching activity metadata so a browser
@@ -1702,13 +1766,14 @@ export class BackgroundChatService {
           }
         : { ...(fullTrace as unknown as Record<string, unknown>) };
       const attachmentText = state.attachments.filter(ref => ref.analysis?.status === 'ready').map(ref => ref.analysis?.text ?? '').join('\n');
+      const shouldRunPassiveCapture = Boolean(attachmentText)
+        || (!state.directCaptureDone && !Object.keys(state.saves ?? {}).length && !isSimpleGeneralTurn(input.text));
       return {
         result: { conversation: { ...state.conversation.data, id: state.conversation.id }, userMessage: { ...state.userMessage!.data, id: state.userMessage!.id }, assistantMessage: { ...state.assistantMessage.data, id: state.assistantMessage.id }, run: { ...compactRun, id: written.id }, appJobs: state.queuedApps ?? [] },
         followups: [
           ...Object.values(state.saves ?? {}).flatMap(save => save.outcome?.followups ?? []),
-          // A turn that saved what the user asked for has handled this message; organizing it again
-          // would file the same facts a second time, in a different shape.
-          ...((!state.directCaptureDone && !Object.keys(state.saves ?? {}).length) || attachmentText ? [{ kind: 'capture.records' as const, title: 'Organize conversation data', idempotencyKey: `capture:${state.userMessage!.id}`, input: { source: attachmentText ? 'attachment' : 'site', sourceId: state.userMessage!.id, conversationId: state.conversation.id, messageId: state.userMessage!.id, ...(input.timeZone ? { timeZone: input.timeZone } : {}), ...(state.recentContext?.length ? { recentContext: state.recentContext } : {}), text: `${input.text}${attachmentText ? `\n\nUser-owned uploaded document observations:\n${attachmentText}` : ''}`.slice(0, 64_000) } }] : []),
+          // Skip passive extraction on chitchat / general-knowledge turns and on turns that already saved records.
+          ...(shouldRunPassiveCapture ? [{ kind: 'capture.records' as const, title: 'Organize conversation data', idempotencyKey: `capture:${state.userMessage!.id}`, input: { source: attachmentText ? 'attachment' : 'site', sourceId: state.userMessage!.id, conversationId: state.conversation.id, messageId: state.userMessage!.id, ...(input.timeZone ? { timeZone: input.timeZone } : {}), ...(state.recentContext?.length ? { recentContext: state.recentContext } : {}), text: `${input.text}${attachmentText ? `\n\nUser-owned uploaded document observations:\n${attachmentText}` : ''}`.slice(0, 64_000) } }] : []),
         ],
       };
       } catch (error) {

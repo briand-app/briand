@@ -15,24 +15,38 @@ export function JobAccessCard({ permission, busy, onApprove, onDecline }: {
   onDecline(): void;
 }) {
   const requester = permission.connectorName || 'Briand';
-  const names = permission.modules.map(uri => {
+  const nameOf = (uri: string) => {
     const bundle = findDirectoryBundle(uri);
     return (bundle ? moduleTitle(bundle) : undefined) || internalWorkspaceBundle(uri)?.label || uri;
-  });
-  const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0];
+  };
+  const joinList = (items: string[]) => items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}` : (items[0] ?? '');
+  const names = permission.modules.map(nameOf);
+  const list = joinList(names);
   const savingApp = permission.access === 'write' && permission.modules.length === 1 && permission.modules[0] === APPS_PROTOCOL_URI;
   const cachingApp = permission.modules.length === 1 && permission.modules[0] === APP_CACHE_PROTOCOL_URI;
-  const purpose = { read: 'read', write: 'read and save', delete: 'read, save and remove' }[permission.access];
+  const verbFor = (level: 'read' | 'write' | 'delete') => ({ read: 'read', write: 'read and save', delete: 'read, save and remove' }[level]);
+  const description = (() => {
+    if (savingApp) return `${requester} needs wallet permission to save this app.`;
+    if (cachingApp) return `${requester} needs wallet permission to cache refreshed data for this app.`;
+    if (permission.moduleAccess) {
+      const parts = (['delete', 'write', 'read'] as const)
+        .map(level => {
+          const mods = permission.modules.filter(uri => (permission.moduleAccess?.[uri] ?? permission.access) === level);
+          return mods.length ? `${verbFor(level)} ${joinList(mods.map(nameOf))}` : '';
+        })
+        .filter(Boolean);
+      return `${requester} needs wallet permission to ${joinList(parts)}.`;
+    }
+    return `${requester} needs wallet permission to ${verbFor(permission.access)} ${list}.`;
+  })();
   return <article className="background-job access-request" aria-label={`Access request from ${requester}`}>
     <div className="job-state-icon"><Wallet size={18} /></div>
     <div className="job-description">
-      <h3>{savingApp ? 'Save this app to your Enbox Node' : cachingApp ? 'Cache outside data for this app' : `Allow access to ${list}`}</h3>
-      <p>{savingApp ? `${requester} needs permission to save this app in your Enbox Node.`
-        : cachingApp ? `${requester} needs permission to cache refreshed data for this app.`
-        : `${requester} needs permission to ${purpose} records in ${list}. Your wallet will ask you to confirm.`}</p>
+      <h3>{savingApp ? 'Save this app to your wallet' : cachingApp ? 'Cache outside data for this app' : `Allow access to ${list}`}</h3>
+      <p>{description}</p>
       <div className="review-actions">
         <button className="button primary" disabled={busy} onClick={onApprove}>{busy ? 'Waiting for your wallet…' : 'Allow access'}</button>
-        <button className="button secondary" disabled={busy} onClick={onDecline}>Decline</button>
+        <button className="button secondary" disabled={busy} onClick={onDecline}>Cancel</button>
       </div>
     </div>
   </article>;

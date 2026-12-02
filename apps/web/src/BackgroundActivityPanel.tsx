@@ -46,7 +46,12 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
   // A save waiting on its records shows once, as those records under "Needs your review".
   const waiting = (job: BackgroundJob) => (job.status === 'waiting_permission' || job.status === 'waiting_review') && !reviews.some(review => review.jobId === job.id);
   const actionable = jobId ? [] : jobs.filter(waiting);
-  const recent = jobId ? jobs : jobs.filter(job => job.status !== 'waiting_permission' && job.status !== 'waiting_review');
+  const isPlumbingJob = (job: BackgroundJob) =>
+    ['assistant.turn', 'capture.records', 'apps.suggest'].includes(job.kind)
+    && (job.status === 'succeeded' || job.status === 'cancelled');
+  const recentAll = jobId ? jobs : jobs.filter(job => job.status !== 'waiting_permission' && job.status !== 'waiting_review');
+  const recentVisible = jobId ? recentAll : recentAll.filter(job => !isPlumbingJob(job));
+  const activityLogJobs = jobId ? [] : recentAll.filter(isPlumbingJob);
 
   function renderJob(job: BackgroundJob) {
       // An app waiting on you gets the same card as in its chat: its question, sharing choice or wallet step.
@@ -75,22 +80,23 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
   if (!connected) return <section className="background-page"><div className="background-empty"><BriandMark className="lively" size={84}/><h2>{jobId ? 'Review this request' : 'Inbox'}</h2><p>{jobId ? 'Connect the wallet used for this request.' : 'Connect your wallet to see approvals and progress on your requests.'}</p><button className="button primary" onClick={onConnect}>Connect wallet</button></div></section>;
   const isInitialLoading = (loadingJobs || loadingReviews) && !jobs.length && !reviews.length && !jobError && !reviewError;
   // "Caught up" only when nothing anywhere on this page is waiting for you.
-  const showEmpty = !isInitialLoading && !jobs.length && !jobError && (!!jobId || !reviews.length && !memories.length && !legacyOpen);
-  return <section className="background-page" aria-label="Background activity"><header className="background-heading"><div>{jobId && <button className="background-back" onClick={onBack}><ArrowLeft size={15}/> All activity</button>}<h1>{jobId ? 'Your request' : 'Inbox'}</h1>{!jobId && <p>Approvals, items to review, and work running in the background.</p>}</div></header>
+  const showEmpty = !isInitialLoading && !actionable.length && !recentVisible.length && !jobError && (!!jobId || !reviews.length && !memories.length && !legacyOpen);
+  return <section className="background-page" aria-label="Background activity"><header className="background-heading"><div>{jobId && <button className="background-back" onClick={onBack}><ArrowLeft size={15}/> All activity</button>}<h1>{jobId ? 'Your request' : 'Inbox'}</h1>{!jobId && <p>Approvals, items to review, and active background work.</p>}</div></header>
     {(error || jobError || reviewError) && <p className="background-error" role="alert">{error || jobError || reviewError}</p>}
     {isInitialLoading && <div className="background-empty" role="status"><BriandMark thinking size={72}/><p>{jobId ? 'Loading request…' : 'Loading your inbox…'}</p></div>}
     {(reviews.length > 0 || !jobId && memories.length > 0) && <section className="review-section"><h2>Needs your review</h2>{reviewRequests(reviews).map(group => <ReviewRequest key={group[0].jobId} reviews={group} onDecided={decided}/>)}{!jobId && memories.map(memory => <article className="capture-review-card" key={memory.id}><div><span className="background-status">Suggested memory</span><p>{memory.content}</p></div><div className="review-actions"><button className="button primary" disabled={!!busy} onClick={() => void act(memory.id, async () => { await onConfirmMemory?.(memory); })}>Confirm</button><button className="button secondary" disabled={!!busy} onClick={() => void act(memory.id, async () => { await onDismissMemory?.(memory); })}>Dismiss</button></div></article>)}</section>}
     {!jobId && actionable.length > 0 && <section className="activity-grouping"><h2>Waiting for you</h2><div className="background-job-list">{actionable.map(renderJob)}</div></section>}
-    <section className="activity-grouping" hidden={!jobs.length && !showEmpty}>
-      {!jobId && recent.length > 0 && <h2>Recent activity</h2>}
+    <section className="activity-grouping" hidden={!recentVisible.length && !showEmpty}>
+      {!jobId && recentVisible.length > 0 && <h2>Recent activity</h2>}
       {showEmpty && <div className="background-empty">{jobId ? <BriandMark thinking size={72}/> : <BriandMark mood="happy" size={84}/>}<p role="status">{jobId ? 'Loading request…' : 'You’re all caught up. Saves, approvals, and app builds will appear here.'}</p></div>}
-      <div className="background-job-list">{recent.map(renderJob)}</div>
+      <div className="background-job-list">{recentVisible.map(renderJob)}</div>
     </section>
-    {receipts.length > 0 && <details className="legacy-review"><summary>Recently saved (undo)</summary><div className="background-job-list">{receipts.slice(0, 30).map(receipt => {
+    {receipts.length > 0 && <details className="legacy-review"><summary>Recently saved ({receipts.slice(0, 30).length})</summary><div className="background-job-list">{receipts.slice(0, 30).map(receipt => {
       const isDelete = receipt.operation === 'delete' || receipt.after === null;
       const display = isObject(receipt.after) ? receipt.after : isObject(receipt.before) ? receipt.before : undefined;
-      return <article className="background-job" key={receipt.operationId}><div className="job-description"><h3>{display ? String(display.title ?? display.name ?? display.symbol ?? display.label ?? 'Saved information') : 'Saved information'}</h3><p>{receipt.undoneAt ? 'Undone' : isDelete ? 'Deleted a record' : receipt.before ? 'Updated a record' : 'Created a record'} · {new Date(receipt.createdAt).toLocaleString()}</p></div>{!receipt.undoneAt && <button className="button secondary" disabled={!!busy} onClick={() => void act(receipt.operationId, () => browserBackground.submit('capture.undo', { operationId: receipt.operationId }, `undo:${receipt.operationId}`))}>{isDelete ? 'Restore record' : 'Undo save'}</button>}</article>;
+      return <article className="background-job" key={receipt.operationId}><div className="job-description"><h3>{display ? String(display.title ?? display.name ?? display.symbol ?? display.label ?? 'Saved item') : 'Saved item'}</h3><p>{receipt.undoneAt ? 'Undone' : isDelete ? 'Removed' : receipt.before ? 'Updated' : 'Saved'} · {new Date(receipt.createdAt).toLocaleString()}</p></div>{!receipt.undoneAt && <button className="button secondary" disabled={!!busy} onClick={() => void act(receipt.operationId, () => browserBackground.submit('capture.undo', { operationId: receipt.operationId }, `undo:${receipt.operationId}`))}>{isDelete ? 'Restore' : 'Undo'}</button>}</article>;
     })}</div></details>}
+    {!jobId && activityLogJobs.length > 0 && <details className="legacy-review"><summary>Activity log ({activityLogJobs.length})</summary><div className="background-job-list">{activityLogJobs.slice(0, 40).map(renderJob)}</div></details>}
     {!jobId && legacy && legacyOpen && <details className="legacy-review" open={legacyExpanded} onToggle={event => setLegacyExpanded(event.currentTarget.open)}><summary>From connected tools and earlier sessions</summary>{legacy}</details>}
   </section>;
 }

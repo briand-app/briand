@@ -326,8 +326,24 @@ export class BackgroundWorkspace {
     const status = await this.data(owner, { operation: 'status' });
     return status;
   }
-  async authorizeJob(owner: string, id: string, modules: string[], access: Access | 'delete') {
+  async authorizeJob(
+    owner: string,
+    id: string,
+    modules: string[],
+    access: Access | 'delete',
+    moduleAccess?: Record<string, Access | 'delete'>,
+  ) {
     const expected = JSON.stringify([...modules].sort());
+    const effectiveMap = (pending: Record<string, unknown>): Record<string, Access | 'delete'> | undefined => {
+      if (!isRecord(pending.moduleAccess)) return undefined;
+      const out: Record<string, Access | 'delete'> = {};
+      for (const uri of modules) {
+        const val = pending.moduleAccess[uri];
+        if (val !== 'read' && val !== 'write' && val !== 'delete') return undefined;
+        out[uri] = val;
+      }
+      return out;
+    };
     const waiting = () => {
       const job = this.coordinator.jobs.get(owner, id);
       const pending = isRecord(job.result) ? job.result.permissionRequest : undefined;
@@ -335,12 +351,23 @@ export class BackgroundWorkspace {
         !Array.isArray(pending.modules) || JSON.stringify([...pending.modules].sort()) !== expected) {
         throw new BackgroundJobError('This permission request has changed. Open its current status.', 'REQUEST_CHANGED', 409);
       }
-      return job;
+      const pendingMap = effectiveMap(pending);
+      if (pendingMap && moduleAccess) {
+        for (const uri of modules) {
+          if (moduleAccess[uri] !== pendingMap[uri]) {
+            throw new BackgroundJobError('This permission request has changed. Open its current status.', 'REQUEST_CHANGED', 409);
+          }
+        }
+      }
+      return { job, pendingMap };
     };
-    waiting();
-    const verified = await Promise.all(modules.map(module => this.data(owner, { operation: 'check-access', module, access })));
+    const { pendingMap } = waiting();
+    const verified = await Promise.all(modules.map(module =>
+      this.data(owner, { operation: 'check-access', module, access: pendingMap?.[module] ?? access }),
+    ));
     if (verified.some(result => !result.ready)) throw new BackgroundJobError('Wallet access is still required.', 'BACKGROUND_PERMISSION_REQUIRED', 403);
-    const job = waiting(), origin = job.origin;
+    const { job } = waiting();
+    const origin = job.origin;
     if (origin?.channel === 'mcp') {
       const appStorage = job.kind.startsWith('apps.') && modules.length === 1 && (modules[0] === APPS_PROTOCOL_URI || modules[0] === APP_CACHE_PROTOCOL_URI);
       if (access === 'delete' || (!appStorage && modules.some(isReservedModule))) throw new BackgroundJobError('This connector cannot request that permission.', 'INVALID_PERMISSION', 403);

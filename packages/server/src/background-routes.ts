@@ -60,13 +60,20 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
   });
   router.post('/jobs/:id/cancel', (req, res) => res.json({ job: workspace.coordinator.jobRunner.cancel(owner(req), string(req.params.id, 'job ID')) }));
   router.post('/jobs/:id/authorize', async (req, res) => {
-    exact(req.body, ['modules', 'access']);
-    const { modules, access } = req.body;
+    exact(req.body, ['modules', 'access', 'moduleAccess']);
+    const { modules, access, moduleAccess } = req.body;
     if (!Array.isArray(modules) || modules.length < 1 || new Set(modules).size !== modules.length ||
       modules.some(uri => typeof uri !== 'string' || uri.length > 2048 || !uri.startsWith('https://')) || !['read', 'write', 'delete'].includes(access)) {
       throw new TurnError(400, 'Choose the permissions shown on the request.');
     }
-    res.status(202).json({ job: await workspace.authorizeJob(owner(req), string(req.params.id, 'job ID'), modules, access) });
+    let parsedMap: Record<string, 'read' | 'write' | 'delete'> | undefined;
+    if (moduleAccess !== undefined) {
+      if (!isRecord(moduleAccess) || Object.keys(moduleAccess).some(uri => !modules.includes(uri) || !['read', 'write', 'delete'].includes(String(moduleAccess[uri])))) {
+        throw new TurnError(400, 'Choose the permissions shown on the request.');
+      }
+      parsedMap = moduleAccess as Record<string, 'read' | 'write' | 'delete'>;
+    }
+    res.status(202).json({ job: await workspace.authorizeJob(owner(req), string(req.params.id, 'job ID'), modules, access, parsedMap) });
   });
   router.post('/jobs/:id/answer', (req, res) => {
     exact(req.body, ['answer', 'approveSharing']);

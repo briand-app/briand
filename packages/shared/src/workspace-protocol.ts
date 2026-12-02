@@ -48,6 +48,10 @@ export interface CaptureCandidate {
   /** Defaults fill new records but never overwrite facts in an existing row. */
   defaultedFields?: string[];
 }
+export interface CaptureValidationIssue {
+  path: string;
+  message: string;
+}
 export interface CaptureReview {
   schemaVersion: 1;
   reviewId: string;
@@ -59,6 +63,10 @@ export interface CaptureReview {
   updatedAt: string;
   committedRecordId?: string;
   recordChoices?: Array<{ recordId: string; label: string }>;
+  /** Existing record fields prior to an update so the review UI can show a before → after diff. */
+  before?: Record<string, unknown>;
+  /** Field-level schema errors when a candidate needs edits before saving. */
+  validationIssues?: CaptureValidationIssue[];
 }
 export interface CaptureReceipt {
   schemaVersion: 1;

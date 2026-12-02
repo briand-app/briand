@@ -223,6 +223,8 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
     const key = (await s.runtime.getPublicKeys()).enclavePublicKeyJwk;
     await s.runtime.storeDelegatedReadSession({ contextId: BACKGROUND_CONTEXT_ID, grantGeneration: 2, allowedProtocols: s.f.allowedModules,
       envelope: await sealDelegatedSessionForMachine({ ownerDid: owner, machineId: s.runtime.machineId, contextId: BACKGROUND_CONTEXT_ID, grantGeneration: 2, sessionPayload: s.f.sessionPayload, machinePublicKeyJwk: key }) });
+    // Explicit review policy exercises the full review + finishing-turn path for calendar events.
+    await workspace.setPolicy(owner, EVENTS, 'review', 'review-events-policy');
     workspace.start();
     const job = workspace.submit(owner, 'assistant.turn', { text: 'Put these on my calendar for Monday: 9:00 standup, 13:00 lunch with Sam, 15:00 dentist. And the team offsite on Friday.', conversationKey: 'events-conversation-0001', timeZone: 'America/Los_Angeles' }, 'events-turn');
     await until(() => ['waiting_review', 'failed', 'succeeded', 'waiting_permission'].includes(ledger.get(owner, job.id).status), 'the turn to wait for review');
@@ -314,22 +316,15 @@ test('composed cross-module save creates parent in financial-accounts/v1 and hol
     });
     await workspace.authorizeJob(owner, job.id, requestedModules, 'write');
 
-    // Sensitive parent & child records pause for review, then commit cleanly in DWN.
+    // Sensitive parent & child records stage together in ONE review pause, then commit cleanly in a single resume pass.
     await until(() => ['waiting_review', 'failed', 'succeeded'].includes(ledger.get(owner, job.id).status) && ledger.get(owner, job.id).status !== 'waiting_permission', 'the account review');
     const reviewParentWait = ledger.get(owner, job.id);
     assert.equal(reviewParentWait.status, 'waiting_review', `${reviewParentWait.status}: ${reviewParentWait.error?.code} ${reviewParentWait.error?.message}`);
-    const parentReviews = (await workspace.reviews(owner)).filter(r => r.jobId === job.id);
-    assert.ok(parentReviews.length >= 1);
-    await workspace.decideReviews(owner, parentReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'approve-account');
+    const stagedReviews = (await workspace.reviews(owner)).filter(r => r.jobId === job.id);
+    assert.equal(stagedReviews.length, 3, 'parent account and both nested positions stage in one combined review pause');
+    await workspace.decideReviews(owner, stagedReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'approve-account-and-positions');
 
-    await until(() => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, job.id).status) && ledger.get(owner, job.id).stage !== 'queued', 'child review or completion', 90_000);
-    if (ledger.get(owner, job.id).status === 'waiting_review') {
-      const childReviews = (await workspace.reviews(owner)).filter(r => r.jobId === job.id);
-      assert.equal(childReviews.length, 2);
-      await workspace.decideReviews(owner, childReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'approve-positions');
-    }
-
-    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, job.id).status), 'the composed save to finish', 90_000);
+    await until(() => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, job.id).status) && ledger.get(owner, job.id).stage !== 'queued', 'the composed save to finish in one pass', 90_000);
     const done = ledger.get(owner, job.id);
     assert.equal(done.status, 'succeeded', `${done.status}: ${done.error?.code} ${done.error?.message}`);
     assert.equal(secondPass, true);
@@ -541,5 +536,53 @@ test('records_update (with removeFields + undo) and records_delete (permission +
     assert.equal(restoredAfterDelete.length, 1);
     assert.equal(restoredAfterDelete[0].data.title, 'Renew passport');
     assert.equal(restoredAfterDelete[0].data.notes, 'Bring photos');
+  } finally { await s.close(); }
+});
+
+test('explicit save to an everyday collection (Events) commits in 1 turn without review and attaches savedReceipts for inline Undo', async () => {
+  const eventsBundle = findModule('events')!.bundle;
+  const EVENTS = eventsBundle.definition.module;
+  const reply = (content: string) => ({ content, reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], model: 'scripted', durationMs: 1, generationIds: [], finishReason: 'stop' as const, toolRuns: [], actions: [] });
+  const inference: InferenceProvider = {
+    model: 'scripted',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
+    run: async input => {
+      const saveTool = input.tools!.find(item => item.definition.function.name === 'records_save')!;
+      await saveTool.execute({
+        module: EVENTS,
+        path: 'event',
+        records: [{ title: 'Team standup', startsAt: '2026-12-03T09:00:00', endsAt: '2026-12-03T09:30:00' }],
+      }, { signal: input.signal!, callId: 'ev-1' });
+      return reply('Added Team standup to your calendar.');
+    },
+  };
+  const s = await setup('everyday-events', inference);
+  const { owner, workspace, ledger } = s;
+  try {
+    await s.f.approveModule(eventsBundle, 'delete');
+    const key = (await s.runtime.getPublicKeys()).enclavePublicKeyJwk;
+    await s.runtime.storeDelegatedReadSession({
+      contextId: BACKGROUND_CONTEXT_ID,
+      grantGeneration: 2,
+      allowedProtocols: s.f.allowedModules,
+      envelope: await sealDelegatedSessionForMachine({ ownerDid: owner, machineId: s.runtime.machineId, contextId: BACKGROUND_CONTEXT_ID, grantGeneration: 2, sessionPayload: s.f.sessionPayload, machinePublicKeyJwk: key }),
+    });
+    workspace.start();
+    const job = workspace.submit(owner, 'assistant.turn', {
+      text: 'Add Team standup to my calendar for Dec 3 at 9am.',
+      conversationKey: 'everyday-events-conv-01',
+      timeZone: 'America/Los_Angeles',
+    }, 'everyday-events-turn');
+    await until(() => ['succeeded', 'failed', 'waiting_review', 'waiting_permission'].includes(ledger.get(owner, job.id).status), '1-turn everyday save');
+    const done = ledger.get(owner, job.id);
+    assert.equal(done.status, 'succeeded', `Expected 1-turn save without review, got ${done.status}: ${done.error?.message}`);
+    const assistantMsg = (done.result as { assistantMessage?: { savedModules?: string[]; savedReceipts?: Array<{ operationId: string; module: string; status: string }> } }).assistantMessage;
+    assert.deepEqual(assistantMsg?.savedModules, [EVENTS]);
+    assert.equal(assistantMsg?.savedReceipts?.length, 1);
+    assert.equal(assistantMsg?.savedReceipts?.[0]?.status, 'saved');
+    const undoJob = workspace.submit(owner, 'capture.undo', { operationId: assistantMsg!.savedReceipts![0].operationId }, 'undo-everyday-event');
+    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, undoJob.id).status), 'inline undo');
+    assert.equal(ledger.get(owner, undoJob.id).status, 'succeeded');
+    assert.deepEqual(await workspace.capture.records(owner, EVENTS, 'event'), []);
   } finally { await s.close(); }
 });

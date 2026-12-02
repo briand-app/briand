@@ -160,7 +160,7 @@ export default function DataDirectoryPanel({ connected, ownerDid, onConnect, ren
   ].filter(Boolean).join(' · ');
   const selectedWrite = modules.find(module => module.id === selected?.id)?.lastWrite;
   return <section className="background-page directory-page" aria-label="Data and module directory">
-    <header className="background-heading"><div><h1>Your data</h1><p>Your collections in your Enbox Node — watchlists, tasks, contacts, and more.</p></div><div className="directory-tools">
+    <header className="background-heading"><div><h1>Your data</h1><p>Your personal collections — watchlists, tasks, contacts, and more.</p></div><div className="directory-tools">
       <button className="button secondary" onClick={() => onEditModule?.(selected?.id)}>Edit records</button>
       <button className="text-button" disabled={!!busy} onClick={() => upload.current?.click()}><Upload size={15}/> Import definitions</button>
       <input ref={upload} hidden type="file" accept="application/json,.json" onChange={event => { const file = event.target.files?.[0]; if (file) void importFile(file); event.target.value = ''; }}/>
