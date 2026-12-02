@@ -9,6 +9,7 @@ import { AuthManager, MemoryStorage, type ConnectHandler, type ModulePermissionR
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
+import { DateSort } from '@enbox/dwn-sdk-js';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { DATA_PROTOCOL_URI, DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol';
 import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
@@ -874,7 +875,11 @@ export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRe
   const out: McpSessionRecord[] = [];
   const page = await enbox
     .using(AssistantProtocol)
-    .records.query('conversation', { from: enbox.connectedDid, pagination: { limit: 50 } });
+    .records.query('conversation', {
+      from: enbox.connectedDid,
+      dateSort: DateSort.CreatedDescending,
+      pagination: { limit: 50 },
+    });
   for await (const record of iterateRecordPage(page)) {
     const val = (await record.value()) as {
       title?: string;
@@ -889,14 +894,18 @@ export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRe
     });
     if (out.length >= 200) break;
   }
-  // Hydrate bounded recent messages so session_search can search actual conversation content
-  // even when conversations don't store a separate summary field.
+  // Hydrate bounded recent messages (newest-first, then reversed per conversation) so
+  // session_search searches recent conversation content even when conversations lack summaries.
   if (out.length) {
     try {
       const byConv = new Map<string, McpSessionMessage[]>();
       const msgPage = await enbox
         .using(AssistantProtocol)
-        .records.query('message', { from: enbox.connectedDid, pagination: { limit: 100 } });
+        .records.query('message', {
+          from: enbox.connectedDid,
+          dateSort: DateSort.CreatedDescending,
+          pagination: { limit: 100 },
+        });
       let seen = 0;
       for await (const rec of iterateRecordPage(msgPage)) {
         const val = (await rec.value()) as { conversationId?: string; role?: string; content?: string; createdAt?: string };
@@ -913,6 +922,7 @@ export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRe
       for (const session of out) {
         const msgs = byConv.get(session.id);
         if (msgs?.length) {
+          msgs.reverse();
           session.messages = msgs;
           if (!session.summary) {
             session.summary = msgs.slice(-3).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 140)}`).join(' | ').slice(0, 300);

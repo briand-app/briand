@@ -54,14 +54,41 @@ test('MCP upfront context budget, scope/background tool filtering, and zero dupl
     assert.equal('title' in tool.annotations, false, `${tool.name} does not duplicate annotations.title`);
   }
   for (const cardTool of ['record_prepare', 'module_install', 'job_status', 'job_respond', 'app_build', 'app_publish']) {
-    const def = MEMORY_MCP_TOOLS.find(t => t.name === cardTool) as { _meta?: { ui?: { resourceUri?: string } } };
-    assert.equal(def?._meta?.ui?.resourceUri, SAVE_CARD_URI, `${cardTool} advertises MCP Apps save card`);
+    const def = MEMORY_MCP_TOOLS.find(t => t.name === cardTool) as {
+      _meta?: {
+        ui?: { resourceUri?: string; visibility?: readonly string[] };
+        'openai/outputTemplate'?: string;
+        'openai/widgetAccessible'?: boolean;
+        'openai/toolInvocation/invoking'?: string;
+        'openai/toolInvocation/invoked'?: string;
+      };
+    };
+    assert.equal(def?._meta?.ui?.resourceUri, SAVE_CARD_URI, `${cardTool} advertises MCP Apps v2 card`);
+    assert.equal(def?._meta?.['openai/outputTemplate'], SAVE_CARD_URI, `${cardTool} sets OpenAI outputTemplate`);
+    assert.ok(def?._meta?.['openai/toolInvocation/invoking'], `${cardTool} sets OpenAI invoking label`);
+    assert.ok(def?._meta?.['openai/toolInvocation/invoked'], `${cardTool} sets OpenAI invoked label`);
+    if (cardTool === 'job_status' || cardTool === 'job_respond') {
+      assert.deepEqual(def?._meta?.ui?.visibility, ['model', 'app'], `${cardTool} allows widget tool calls`);
+      assert.equal(def?._meta?.['openai/widgetAccessible'], true, `${cardTool} sets openai/widgetAccessible`);
+    }
   }
 
-  const upfrontBytes = Buffer.byteLength(
+  const modelVisibleBytes = Buffer.byteLength(
+    JSON.stringify({
+      instructions: ENBOX_MCP_SERVER_INSTRUCTIONS,
+      tools: MEMORY_MCP_TOOLS.map(({ name, title, description, inputSchema }) => ({
+        name,
+        title,
+        description,
+        inputSchema,
+      })),
+    }),
+  );
+  assert.ok(modelVisibleBytes < 10_500, `model-visible schema bytes (${modelVisibleBytes}) must stay under 10.5 KB`);
+  const wireBytes = Buffer.byteLength(
     JSON.stringify({ instructions: ENBOX_MCP_SERVER_INSTRUCTIONS, tools: MEMORY_MCP_TOOLS }),
   );
-  assert.ok(upfrontBytes < 11_000, `upfront initialize + tools/list bytes (${upfrontBytes}) must stay under 11 KB`);
+  assert.ok(wireBytes < 12_500, `full wire initialize + tools/list bytes (${wireBytes}) must stay under 12.5 KB`);
 
   // Scope filtering & background capability filtering
   const memoryReadOnly = listVisibleMcpTools({ grantedScopes: ['memory:read'], background: true }).map(t => t.name);
@@ -321,14 +348,23 @@ test('MCP parity: record_prepare updates with removeFields, atomic parent creati
       items: [{
         protocol: TASKS_URI,
         path: 'task',
-        operation: 'update',
-        recordId: taskId,
+        recordId: taskId, // operation omitted — must infer 'update' from recordId
         data: { state: 'done' },
         removeFields: ['notes'],
       }],
-    });
+    }) as { jobId: string; headline?: string };
+    assert.equal(updateJob.headline, 'Update a task in Tasks');
+    await assert.rejects(
+      () =>
+        mcp.callTool('record_prepare', {
+          idempotencyKey: 'bad-create-with-record-id',
+          sourceText: 'Mark task done.',
+          items: [{ protocol: TASKS_URI, path: 'task', operation: 'create', recordId: taskId, data: { title: 'x', state: 'done' } }],
+        }),
+      /cannot combine operation "create" with recordId/,
+    );
     await until(() => ledger.get(owner, String(updateJob.jobId)).status === 'succeeded', () => JSON.stringify(ledger.get(owner, String(updateJob.jobId))));
-    const updatedTask = await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', recordId: taskId }) as {
+    const updatedTask = await mcp.callTool('record_search', { protocol: TASKS_URI, recordId: taskId }) as {
       record: { id: string; data: { title: string; state: string; notes?: string } };
     };
     assert.equal(updatedTask.record.data.title, 'File taxes', 'untouched field preserved');
@@ -537,9 +573,134 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     assert.equal(revokeModJson.connector.moduleAccess?.[TASKS_URI], undefined, 'revoked module removed from moduleAccess');
     assert.equal(revokeModJson.connector.allowedProtocols.includes(TASKS_URI), false, 'revoked module removed from allowedProtocols');
     assert.equal(revokeModJson.connector.moduleAccess?.[STOCKS_URI], 'write', 'sibling module grant preserved');
+
+    // 4. Platform optimizations: OAuth offline_access, serverInfo icons, MCP Prompts, read-only Resources, and save-card-v2
+    const asMeta = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as {
+      scopes_supported?: string[];
+    };
+    assert.ok(asMeta.scopes_supported?.includes('offline_access'), 'OAuth discovery advertises offline_access');
+    const offlineCode = await oauthIssuer.issuePreSignedConnectorAuthCode({
+      connectorToken: restrictedToken.accessToken,
+      expectedBaseResource: `${baseUrl}/mcp`,
+      clientId: 'oauth-client-1',
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+      resource: `${baseUrl}/mcp`,
+      requestedScopes: ['memory:read', 'offline_access'],
+    });
+    assert.ok(offlineCode.code, 'pre-signed OAuth accepts offline_access alongside granted data scopes');
+
+    const fullToken = await oauthIssuer.mintConnectorAccessToken({ entry, resource: `${baseUrl}/mcp` });
+    const mcpPost = async (method: string, params: Record<string, unknown> = {}, bearer = fullToken.accessToken) => {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()) as { result?: Record<string, unknown>; error?: { code: number; message: string } };
+    };
+
+    const init = await mcpPost('initialize', { protocolVersion: '2025-11-25' });
+    const serverInfo = init.result?.serverInfo as { icons?: Array<{ src: string; mimeType: string }> };
+    assert.equal(serverInfo?.icons?.[0]?.mimeType, 'image/svg+xml');
+    assert.ok(serverInfo?.icons?.[0]?.src.endsWith('/favicon.svg'));
+    assert.ok((init.result?.capabilities as Record<string, unknown>)?.prompts, 'advertises prompts capability');
+
+    const promptsList = await mcpPost('prompts/list', {}, restrictedToken.accessToken);
+    const limitedPromptNames = ((promptsList.result?.prompts as Array<{ name: string }>) ?? []).map(p => p.name);
+    assert.deepEqual(limitedPromptNames, ['recall-context'], 'prompts/list filters by grantedScopes');
+    const promptGet = await mcpPost('prompts/get', { name: 'recall-context', arguments: { topic: 'travel' } }, restrictedToken.accessToken);
+    assert.match(
+      ((promptGet.result?.messages as Array<{ content: { text: string } }>)?.[0]?.content?.text) ?? '',
+      /memory_recall.*travel/,
+    );
+    const forbiddenPrompt = await mcpPost('prompts/get', { name: 'build-app' }, restrictedToken.accessToken);
+    assert.ok(forbiddenPrompt.error, 'prompts/get rejects prompt outside grantedScopes');
+
+    const resList = await mcpPost('resources/list', {}, restrictedToken.accessToken);
+    const resUris = ((resList.result?.resources as Array<{ uri: string }>) ?? []).map(r => r.uri);
+    assert.ok(resUris.includes(SAVE_CARD_URI), 'includes MCP Apps v2 card resource');
+    assert.ok(resUris.includes('briand://memories/profile'), 'includes memory profile resource');
+    assert.ok(resUris.includes('briand://collections'), 'includes collections resource');
+    assert.equal(resUris.includes('briand://apps'), false, 'hides apps resource without apps:manage scope');
+
+    const cardRead = await mcpPost('resources/read', { uri: SAVE_CARD_URI });
+    const cardContent = (cardRead.result?.contents as Array<{ text: string; _meta?: { ui?: { csp?: { connectDomains: string[] } } } }>)?.[0];
+    assert.ok(cardContent?.text.includes('answer-form'), 'save-card-v2 renders inline builder question form');
+    assert.ok(cardContent?.text.includes('window.openai'), 'save-card-v2 includes ChatGPT window.openai bridge');
+    assert.deepEqual(cardContent?._meta?.ui?.csp?.connectDomains, [], 'declares empty CSP connectDomains');
+
+    const legacyCardRead = await mcpPost('resources/read', { uri: 'ui://briand/save-card-v1.html' });
+    assert.ok((legacyCardRead.result?.contents as Array<{ text: string }>)?.[0]?.text.includes('answer-form'), 'v1 URI remains a transparent alias');
+
+    const collectionsRead = await mcpPost('resources/read', { uri: 'briand://collections' }, restrictedToken.accessToken);
+    const collectionsJson = JSON.parse(((collectionsRead.result?.contents as Array<{ text: string }>)?.[0]?.text) ?? '{}');
+    assert.equal(collectionsJson.authority, 'data-only');
+    assert.ok(collectionsJson.categories && Object.keys(collectionsJson.categories).length > 0);
   } finally {
     await registry.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
     await f.close();
   }
+});
+
+test('MCP self-review bug fixes: record_search(recordId) without path, inferred update, atomic batch memory_propose & rate limit', async () => {
+  const ownerDid = 'did:dht:bugfix-owner-1';
+  const entry = await createDefaultLocalConnectorEntry({
+    ownerDid,
+    clientId: 'bugfix-client',
+    allowedProtocols: [ASSISTANT_PROTOCOL_URI, TASKS_URI],
+  });
+  const store = new InMemoryMcpStore({
+    moduleRecords: [
+      { id: 'task-42', protocol: TASKS_URI, path: 'task', data: { title: 'Ship v2', state: 'todo' }, updatedAt: '2026-03-01T00:00:00Z' },
+    ],
+  });
+  const mcp = new MemoryMcpServer({ ownerDid, connectorEntry: entry, store, maxWritesPerMinute: 3 });
+
+  // 1. record_search with recordId and omitted path succeeds
+  const single = (await mcp.callTool('record_search', { protocol: TASKS_URI, recordId: 'task-42' })) as {
+    record: { id: string; data: { title: string } };
+  };
+  assert.equal(single.record.id, 'task-42');
+  assert.equal(single.record.data.title, 'Ship v2');
+
+  // 2. Atomic batch memory_propose: mid-batch failure commits ZERO items
+  await assert.rejects(
+    () =>
+      mcp.callTool('memory_propose', {
+        idempotencyKey: 'atomic-batch',
+        items: [
+          { content: 'Valid first memory item for atomic test', kind: 'fact' },
+          { content: 'no', kind: 'fact' }, // invalid (< 5 chars)
+        ],
+      }),
+    /5-1500/,
+  );
+  assert.equal((await store.listMemories()).length, 0, 'mid-batch error leaves zero partial writes');
+
+  // 3. Batch memory_propose charges per-item write rate limit and returns concise resultText
+  const batchRes = await mcp.callTool('memory_propose', {
+    idempotencyKey: 'rate-batch-1',
+    items: [
+      { content: 'User prefers dark themes across IDEs', kind: 'preference' },
+      { content: 'User works in Pacific time zone', kind: 'fact' },
+    ],
+  });
+  const batchText = resultText(batchRes);
+  assert.match(batchText, /Staged 2 memories for review in Briand\./);
+  assert.doesNotMatch(batchText, /"results"/, 'batch resultText stays compact');
+
+  await assert.rejects(
+    () =>
+      mcp.callTool('memory_propose', {
+        idempotencyKey: 'rate-batch-2',
+        items: [
+          { content: 'Third item exceeds 3/min quota with fourth', kind: 'fact' },
+          { content: 'Fourth item exceeds 3/min quota', kind: 'fact' },
+        ],
+      }),
+    /rate limit/i,
+  );
 });

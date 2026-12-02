@@ -442,10 +442,17 @@ export function ConnectorPanel({
           method: 'POST',
           body: '{}',
         },
+        ownerDid,
       );
       setConnectors(prev =>
         prev.map(item => (item.entryId === entryId ? res.connector : item)),
       );
+      setConnectionBundlesByClient(prev => {
+        if (!prev[res.connector.clientId]) return prev;
+        const next = { ...prev };
+        delete next[res.connector.clientId];
+        return next;
+      });
       setActiveConnection(prev => (prev?.connector.entryId === entryId ? null : prev));
     } catch (err) {
       setError(errorText(err));
@@ -657,7 +664,7 @@ export function ConnectorPanel({
           const bundle = connectionBundlesByClient[preset.clientId];
           const isBusy = quickBusyClientId === preset.clientId;
           const justCopied = copiedKey === `quick-${preset.clientId}`;
-          const dxtUrl = bundle?.claudeDesktopBundleUrl || (bundle?.mcpUrl ? `${bundle.mcpUrl}/briand.dxt` : undefined);
+          const dxtUrl = bundle?.claudeDesktopBundleUrl || (bundle?.mcpUrl ? `${bundle.mcpUrl}/briand.mcpb` : undefined);
           return <div key={preset.clientId} className={`tool-card ${existing ? 'connected' : ''}`} data-testid={`quick-connect-${preset.clientId}`}>
             <div className="tool-card-header">
               <strong>{preset.displayName}</strong>
@@ -686,7 +693,7 @@ export function ConnectorPanel({
               </>}
             </div>
             {existing && bundle && (preset.kind === 'claude' && dxtUrl || preset.kind === 'chatgpt' || preset.kind === 'cursor' && bundle.vscodeDeepLink) && <div className="tool-card-links">
-              {preset.kind === 'claude' && dxtUrl && <a href={dxtUrl} download="briand.dxt" className="text-button"><Download size={13} /> Claude Desktop extension</a>}
+              {preset.kind === 'claude' && dxtUrl && <a href={dxtUrl} download="briand.mcpb" className="text-button"><Download size={13} /> Claude Desktop extension</a>}
               {preset.kind === 'chatgpt' && <button type="button" className="text-button" onClick={() => void copyValue('openapi-quick', bundle.openApiUrl)}>
                 {copyLabel('openapi-quick', 'Copy Custom GPT action URL')}
               </button>}
@@ -712,7 +719,7 @@ export function ConnectorPanel({
       : isChatGpt
         ? connection.chatGptWebSettingsUrl || 'https://chatgpt.com/#settings/Connectors'
         : QUICK_CONNECT_PRESETS.find(preset => preset.clientId === client)?.webSettingsUrl;
-    const dxtUrl = connection.claudeDesktopBundleUrl || `${connection.mcpUrl}/briand.dxt`;
+    const dxtUrl = connection.claudeDesktopBundleUrl || `${connection.mcpUrl}/briand.mcpb`;
     const desktopJson = JSON.stringify({ mcpServers: { briand: { url: connection.mcpUrl } } }, null, 2);
     const urlCopied = setupCopied || copiedKey === 'mcp-url' || copiedKey === `quick-${connector.clientId}`;
 
@@ -768,7 +775,7 @@ export function ConnectorPanel({
         {webTargetUrl && <a href={webTargetUrl} target="_blank" rel="noopener noreferrer" className="button secondary" onClick={() => void copyValue('mcp-url', connection.mcpUrl)}>
           <ExternalLink size={14} /> Open {connector.displayName}
         </a>}
-        {isClaude && <a href={dxtUrl} download="briand.dxt" className="button secondary"><Download size={14} /> Claude Desktop extension</a>}
+        {isClaude && <a href={dxtUrl} download="briand.mcpb" className="button secondary"><Download size={14} /> Claude Desktop extension</a>}
         {isCursor && connection.cursorDeepLink && <a href={connection.cursorDeepLink} className="button secondary"><ExternalLink size={14} /> Install in Cursor</a>}
         {isCursor && connection.vscodeDeepLink && <a href={connection.vscodeDeepLink} className="button secondary"><ExternalLink size={14} /> Install in VS Code</a>}
       </div>

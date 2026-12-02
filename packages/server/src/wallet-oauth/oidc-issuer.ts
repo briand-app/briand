@@ -631,14 +631,19 @@ export class OAuthIssuer {
       input.expectedBaseResource,
     );
     const tokenScopes = new Set(String(claims.scope || '').split(/\s+/).filter(Boolean));
-    const effectiveScopes = input.requestedScopes.filter(scope => tokenScopes.has(scope));
-    if (!effectiveScopes.length) {
+    const grantedDataScopes = input.requestedScopes.filter(
+      scope => scope !== 'offline_access' && tokenScopes.has(scope),
+    );
+    if (!grantedDataScopes.length) {
       throw new OAuthEnrollmentError(
         'Requested scopes exceed this connector token’s granted scopes.',
         403,
         'invalid_scope',
       );
     }
+    const effectiveScopes = input.requestedScopes.includes('offline_access')
+      ? [...grantedDataScopes, 'offline_access']
+      : grantedDataScopes;
     const code = `ebc_${randomBytes(24).toString('base64url')}`;
     const grantFamilyId = `gf-${randomUUID()}`;
     const nowMs = this.now();

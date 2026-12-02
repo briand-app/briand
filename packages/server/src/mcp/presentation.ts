@@ -29,17 +29,22 @@ export function requestItems(candidates: unknown): RequestItem[] {
   });
 }
 
-/** "Save 2 bills and a budget" / "Save 3 tasks to Tasks". */
+/** "Save 2 bills and a budget" / "Update a task in Tasks". */
 export function requestHeadline(candidates: unknown): string | undefined {
   if (!Array.isArray(candidates) || !candidates.length) return undefined;
   const rows = candidates.filter(isRecord);
+  if (!rows.length) return undefined;
   const modules = [...new Set(rows.map(row => String(row.module)))];
+  const allUpdates = rows.every(row => row.operation === 'update');
+  const hasUpdates = rows.some(row => row.operation === 'update');
+  const verb = allUpdates ? 'Update' : hasUpdates ? 'Save and update' : 'Save';
+  const prep = allUpdates ? ' in ' : ' to ';
   const kinds = [...new Set(rows.map(row => String(row.path)))].map(path => {
     const count = rows.filter(row => row.path === path).length, name = typeLabel(path).toLowerCase();
     return count === 1 ? `${/^[aeiou]/.test(name) ? 'an' : 'a'} ${name}` : `${count} ${plural(name)}`;
   });
   const list = kinds.length > 1 ? `${kinds.slice(0, -1).join(', ')} and ${kinds.at(-1)}` : kinds[0];
-  return `Save ${list}${modules.length === 1 ? ' to ' + labelFor(modules[0]) : ''}`;
+  return `${verb} ${list}${modules.length === 1 ? prep + labelFor(modules[0]) : ''}`;
 }
 
 /** The sentence a model needs about a background job's state. */

@@ -43,9 +43,17 @@ export const OAUTH_SUPPORTED_SCOPES = [
   'module:read',
   'module:prepare',
   'apps:manage',
+  'offline_access',
 ] as const;
 
-export const DEFAULT_OAUTH_SCOPES = [...OAUTH_SUPPORTED_SCOPES];
+export const DEFAULT_OAUTH_SCOPES = [
+  'memory:read',
+  'memory:propose',
+  'session:read',
+  'module:read',
+  'module:prepare',
+  'apps:manage',
+] as const;
 const SUPPORTED_SCOPE_SET = new Set<string>(OAUTH_SUPPORTED_SCOPES);
 
 export const ALLOWED_NATIVE_REDIRECT_SCHEMES = new Set([

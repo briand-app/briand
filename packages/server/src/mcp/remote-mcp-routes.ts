@@ -34,14 +34,11 @@ import {
 import {
   ENBOX_MCP_SERVER_INSTRUCTIONS,
   listVisibleMcpTools,
-  MEMORY_MCP_TOOLS,
   MemoryMcpError,
   MemoryMcpServer,
-  SAVE_CARD_URI,
   UI_CARD_TOOLS,
 } from './mcp-server.js';
 import { resultText } from './presentation.js';
-import { MCP_APP_MIME_TYPE, SAVE_CARD_HTML } from './save-card.js';
 import { BRIAND_MARK_SVG } from './brand.js';
 import { isRecord } from '@briand/shared/record-schema';
 
@@ -49,7 +46,15 @@ import { isRecord } from '@briand/shared/record-schema';
 const HANDSHAKE_MCP_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const STATELESS_MCP_VERSION = '2026-07-28';
 const MCP_APPS_EXTENSION = 'io.modelcontextprotocol/ui';
-const MCP_SERVER_INFO = { name: 'briand', title: 'Briand', version: '2.0.0' };
+function buildMcpServerInfo(baseUrl: string) {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  return {
+    name: 'briand',
+    title: 'Briand',
+    version: '2.0.0',
+    icons: [{ src: `${cleanBase}/favicon.svg`, mimeType: 'image/svg+xml' }],
+  };
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -290,12 +295,16 @@ function buildStoredZipArchive(files: ReadonlyArray<{ name: string; content: Buf
   return Buffer.concat([...localHeaders, ...centralHeaders, eocd]);
 }
 
-function buildClaudeDesktopBundleZip(mcpUrl: string, displayName: string): Buffer {
-  const manifest = {
-    dxt_version: '0.1',
+function buildClaudeDesktopBundleZip(
+  mcpUrl: string,
+  displayName: string,
+  ext: 'mcpb' | 'dxt',
+  tools: ReadonlyArray<{ name: string; description: string }>,
+): Buffer {
+  const baseFields = {
     name: 'briand',
     display_name: `Briand (${displayName})`,
-    version: '1.0.0',
+    version: '2.0.0',
     description:
       'Briand, your AI sidekick: your memories and collections from your own Enbox Node, in Claude Desktop.',
     author: {
@@ -313,11 +322,27 @@ function buildClaudeDesktopBundleZip(mcpUrl: string, displayName: string): Buffe
         },
       },
     },
-    tools: MEMORY_MCP_TOOLS.map(t => ({
+    tools: tools.map(t => ({
       name: t.name,
       description: t.description,
     })),
   };
+  const manifest =
+    ext === 'mcpb'
+      ? {
+          manifest_version: '0.3',
+          icon: 'icon.svg',
+          compatibility: {
+            claude_desktop: '>=0.10.0',
+            platforms: ['darwin', 'win32', 'linux'],
+            runtimes: { node: '>=18.0.0' },
+          },
+          ...baseFields,
+        }
+      : {
+          dxt_version: '0.1',
+          ...baseFields,
+        };
 
   const bridgeScript = [
     '#!/usr/bin/env node',
@@ -382,6 +407,7 @@ function buildClaudeDesktopBundleZip(mcpUrl: string, displayName: string): Buffe
   return buildStoredZipArchive([
     { name: 'manifest.json', content: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') },
     { name: 'server/index.js', content: Buffer.from(bridgeScript, 'utf8') },
+    ...(ext === 'mcpb' ? [{ name: 'icon.svg', content: Buffer.from(BRIAND_MARK_SVG, 'utf8') }] : []),
   ]);
 }
 
@@ -409,7 +435,7 @@ async function buildConnectorConnectionBundle(
     claudeCodeCommand: `claude mcp add --transport http briand ${mcpUrl}`,
     claudeWebSettingsUrl: 'https://claude.ai/settings/connectors',
     chatGptWebSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
-    claudeDesktopBundleUrl: `${mcpUrl}/briand.dxt`,
+    claudeDesktopBundleUrl: `${mcpUrl}/briand.mcpb`,
     cursorDeepLink: `cursor://anysphere.cursor-deeplink/mcp/install?name=Briand&config=${cursorConfigBase64}`,
     vscodeDeepLink: `vscode:mcp/install?${vscodePayload}`,
   };
@@ -474,6 +500,7 @@ const OAUTH_SCOPE_LABELS: Record<string, string> = {
   'module:read': 'Read approved collections',
   'module:prepare': 'Prepare saves for your approval',
   'apps:manage': 'Build and manage personal apps',
+  offline_access: 'Keep connected (refresh access)',
 };
 
 function formatOAuthScopeLabel(scope: string): string {
@@ -1523,20 +1550,26 @@ export function mountRemoteMcpAndOAuthRoutes(
     const requestedVersion = String(requestMeta['io.modelcontextprotocol/protocolVersion'] ?? req.get('mcp-protocol-version') ?? '');
     const stateless = requestedVersion === STATELESS_MCP_VERSION;
     const clientCapabilities = isRecord(requestMeta['io.modelcontextprotocol/clientCapabilities']) ? requestMeta['io.modelcontextprotocol/clientCapabilities'] : {};
+    const serverInfo = buildMcpServerInfo(baseUrl);
     const reply = (result: Record<string, unknown>) => res.json({ jsonrpc: '2.0', id: body.id ?? 1,
-      result: stateless ? { resultType: 'complete', ...result, _meta: { ...(isRecord(result._meta) ? result._meta : {}), 'io.modelcontextprotocol/serverInfo': MCP_SERVER_INFO } } : result });
-    const capabilities = { tools: { listChanged: false }, resources: {}, extensions: { [MCP_APPS_EXTENSION]: {} } };
+      result: stateless ? { resultType: 'complete', ...result, _meta: { ...(isRecord(result._meta) ? result._meta : {}), 'io.modelcontextprotocol/serverInfo': serverInfo } } : result });
+    const capabilities = {
+      tools: { listChanged: false },
+      prompts: { listChanged: false },
+      resources: {},
+      extensions: { [MCP_APPS_EXTENSION]: {} },
+    };
 
     if (isJsonRpc && method === 'initialize') {
       const asked = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
       return reply({
         protocolVersion: HANDSHAKE_MCP_VERSIONS.includes(asked) ? asked : HANDSHAKE_MCP_VERSIONS.at(-1),
-        capabilities, serverInfo: MCP_SERVER_INFO, instructions: ENBOX_MCP_SERVER_INSTRUCTIONS,
+        capabilities, serverInfo, instructions: ENBOX_MCP_SERVER_INSTRUCTIONS,
       });
     }
     if (isJsonRpc && method === 'server/discover') {
       return reply({ supportedVersions: [...HANDSHAKE_MCP_VERSIONS, STATELESS_MCP_VERSION], capabilities,
-        instructions: ENBOX_MCP_SERVER_INSTRUCTIONS, ttlMs: 3_600_000, cacheScope: 'public' });
+        serverInfo, instructions: ENBOX_MCP_SERVER_INSTRUCTIONS, ttlMs: 3_600_000, cacheScope: 'public' });
     }
 
     if (
@@ -1555,16 +1588,49 @@ export function mountRemoteMcpAndOAuthRoutes(
         ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'private' } : {}),
       });
     }
-    // The save card (MCP Apps): hosts that render it show the request and its progress inline.
+    if (method === 'prompts/list') {
+      return reply({
+        prompts: mcpServer.listPrompts({ grantedScopes }),
+        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'private' } : {}),
+      });
+    }
+    if (method === 'prompts/get') {
+      try {
+        const promptResult = mcpServer.getPrompt(
+          String(params.name || ''),
+          isRecord(params.arguments) ? params.arguments : undefined,
+          { grantedScopes },
+        );
+        return reply(promptResult);
+      } catch (error) {
+        if (error instanceof MemoryMcpError) {
+          const code = error.code === 'UNKNOWN_PROMPT' ? -32602 : -32000;
+          return res.json({ jsonrpc: '2.0', id: body.id ?? 1, error: { code, message: error.message } });
+        }
+        throw error;
+      }
+    }
+    // MCP Apps save card plus scope-filtered read-only Briand data resources.
     if (method === 'resources/list') {
-      return reply({ resources: [{ uri: SAVE_CARD_URI, name: 'briand-save-card', title: 'Briand save request', mimeType: MCP_APP_MIME_TYPE }],
-        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'public' } : {}) });
+      return reply({
+        resources: mcpServer.listResources({ grantedScopes }),
+        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'private' } : {}),
+      });
     }
     if (method === 'resources/read') {
-      if (params.uri !== SAVE_CARD_URI) {
-        return res.json({ jsonrpc: '2.0', id: body.id ?? 1, error: { code: -32602, message: 'Resource not found.' } });
+      try {
+        const resourceResult = await mcpServer.readResource(String(params.uri || ''), {
+          expectedGrantGeneration: claims.grant_generation,
+          grantedScopes,
+        });
+        return reply(resourceResult);
+      } catch (error) {
+        if (error instanceof MemoryMcpError && error.status !== 401) {
+          const code = error.code === 'RESOURCE_NOT_FOUND' ? -32602 : -32000;
+          return res.json({ jsonrpc: '2.0', id: body.id ?? 1, error: { code, message: error.message } });
+        }
+        throw error;
       }
-      return reply({ contents: [{ uri: SAVE_CARD_URI, mimeType: MCP_APP_MIME_TYPE, text: SAVE_CARD_HTML, _meta: { ui: { prefersBorder: true } } }] });
     }
 
     const toolName =
@@ -1778,10 +1844,15 @@ export function mountRemoteMcpAndOAuthRoutes(
     try {
       checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
       const token = String(req.params.connectorToken || '').trim();
-      const { connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
+      const visibleTools = listVisibleMcpTools({
+        grantedScopes,
+        background: Boolean(options.background),
+      });
       const cleanBase = baseUrl.replace(/\/+$/, '');
       const mcpUrl = `${cleanBase}/mcp/c/${token}`;
-      const zipBuf = buildClaudeDesktopBundleZip(mcpUrl, connectorEntry.displayName);
+      const zipBuf = buildClaudeDesktopBundleZip(mcpUrl, connectorEntry.displayName, ext, visibleTools);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Content-Disposition', `attachment; filename="briand.${ext}"`);
       res.setHeader('Content-Length', String(zipBuf.length));
