@@ -135,6 +135,43 @@ export function captureReadablePaths(bundle: ProtocolBundle) {
     targets.some(target => target === path.path || target.startsWith(path.path + '/')));
 }
 
+/**
+ * Catalog collections that hold genuinely sensitive personal, medical, financial,
+ * identity, credential, or private-residence records and therefore always require
+ * explicit review before saving. Everyday planning/tracking collections (such as
+ * Events, Trips, Workouts, Learning Plans, Subscriptions, Budgets, Time Entries)
+ * commit on explicit user save requests with an inline Undo receipt, while
+ * field-level `sensitiveFields` and credential/PII field heuristics still guard
+ * sensitive fields inside any collection.
+ */
+export const SENSITIVE_CATALOG_MODULE_IDS = new Set([
+  'identity-documents',
+  'online-accounts',
+  'credentials',
+  'contacts',
+  'profile',
+  'health-profile',
+  'medical-records',
+  'medications',
+  'symptoms',
+  'cycle-tracking',
+  'measurements',
+  'mood',
+  'sleep',
+  'financial-accounts',
+  'transactions',
+  'investment-holdings',
+  'insurance',
+  'debts-loans',
+  'bills',
+  'cards-passes',
+  'housing',
+  'vehicles',
+  'utilities',
+]);
+
+const SENSITIVE_URI_PATTERN = /passport|licen[cs]e|identity.document|government.id|medical|health|bank|payment|tax|insurance/i;
+
 export function moduleDirectory(imported: readonly ProtocolBundle[] = []): DirectoryModule[] {
   const merged = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle]));
   for (const bundle of imported) {
@@ -144,8 +181,14 @@ export function moduleDirectory(imported: readonly ProtocolBundle[] = []): Direc
   }
   return [...merged.values()].filter(bundle => !isReservedModule(bundle.definition.module)).map(bundle => ({
     bundle,
-    capture: { ...bundle.capture, sensitive: bundle.capture?.sensitive === true ||
-      /passport|licen[cs]e|identity.document|government.id|medical|health|bank|payment|tax|insurance/i.test(bundle.id + ' ' + bundle.definition.module) },
+    capture: {
+      ...bundle.capture,
+      sensitive:
+        (bundle.source === 'imported'
+          ? bundle.capture?.sensitive === true
+          : SENSITIVE_CATALOG_MODULE_IDS.has(bundle.id)) ||
+        SENSITIVE_URI_PATTERN.test(bundle.id + ' ' + bundle.definition.module),
+    },
   }));
 }
 

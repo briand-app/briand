@@ -595,9 +595,8 @@ test('uses low retained reasoning for always-on thinking app-code models and ret
   assert.deepEqual(fallbackRequests[1].reasoning, { effort: 'low', exclude: false });
 });
 
-test('enables json_object with reasoning kept enabled for capture and memory, forwards reasoningEffort, and falls back on 400', async () => {
+test('enables json_object with reasoning disabled for capture and memory, forwards reasoningEffort, and falls back on 400', async () => {
   const requests: any[] = [];
-  let failJsonModeOnce = true;
   const client = new OpenRouterClient({
     apiKey: 'test-key',
     model: 'deepseek/deepseek-v4.1-flash-1017',
@@ -609,8 +608,7 @@ test('enables json_object with reasoning kept enabled for capture and memory, fo
     fetch: (async (_url, init) => {
       const body = JSON.parse(String(init?.body));
       requests.push(body);
-      if (body.model === 'vendor/custom-catalog' && failJsonModeOnce && body.response_format) {
-        failJsonModeOnce = false;
+      if (body.model === 'vendor/custom-catalog' && body.response_format) {
         return new Response(JSON.stringify({ error: { message: 'json_object unsupported' } }), { status: 400 });
       }
       if (body.model === 'thinkingmachines/inkling-2-small' && body.tools) {
@@ -624,15 +622,17 @@ test('enables json_object with reasoning kept enabled for capture and memory, fo
   });
 
   await client.generate({ system: 'Extract records.', prompt: 'Save AAPL.', purpose: 'capture' });
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
   assert.deepEqual(requests[0].response_format, { type: 'json_object' });
-  assert.deepEqual(requests[0].reasoning, { effort: 'low', exclude: false });
-  assert.equal(requests[1].response_format, undefined);
+  assert.deepEqual(requests[0].reasoning, { enabled: false });
+  assert.deepEqual(requests[1].response_format, { type: 'json_object' });
   assert.deepEqual(requests[1].reasoning, { effort: 'low', exclude: false });
+  assert.equal(requests[2].response_format, undefined);
+  assert.deepEqual(requests[2].reasoning, { effort: 'low', exclude: false });
 
   await client.generate({ system: 'Extract memories.', prompt: 'I live in Seattle.', purpose: 'memory' });
   assert.deepEqual(requests.at(-1).response_format, { type: 'json_object' });
-  assert.deepEqual(requests.at(-1).reasoning, { effort: 'low', exclude: false });
+  assert.deepEqual(requests.at(-1).reasoning, { enabled: false });
 
   await client.run({ execution: 'app-planning', reasoningEffort: 'medium', messages: [{ role: 'user', content: 'Make app' }] });
   assert.deepEqual(requests.at(-1).reasoning, { effort: 'medium', exclude: false });

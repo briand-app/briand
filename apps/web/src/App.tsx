@@ -90,6 +90,7 @@ import { isRecord } from '@briand/shared/record-schema';
 import { BriandMark, BriandWordmark } from './BriandMark';
 import { AppBuildCard, CollectionApp, messageAppJobs } from './ContextApp';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
+import { InlineSaveReceipt } from './InlineSaveReceipt';
 import { turnStep } from './job-progress';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
 import { cancelJob } from './job-access';
@@ -2683,6 +2684,13 @@ export default function App() {
           onSave={action => void approveAndSaveModuleAction(action)} onEdit={editActionInData} onReview={reviewActionInData}
           onOpenInbox={() => setWorkspaceView('inbox')} />}
         {isAssistant && <MessageSources sources={m.sources} />}
+        {isAssistant && browser.did && (
+          <InlineSaveReceipt
+            savedModules={m.savedModules}
+            savedReceipts={m.savedReceipts}
+            onOpenModule={openSavedModule}
+          />
+        )}
         {isAssistant && browser.did && messageAppJobs(m).map(id => <AppBuildCard key={id} owner={browser.did!} jobId={id} jobs={backgroundWork.jobs} reload={backgroundWork.reload} />)}
         {isAssistant && browser.did && !messageAppJobs(m).length && Array.isArray(m.savedModules) && m.savedModules.length > 0 && m.savedModules.every(module => typeof module === 'string') && (
           <CollectionApp key={`${browser.did}:${m.id}`} owner={browser.did} modules={m.savedModules} messageId={m.id} conversationId={m.conversationId ?? selected ?? undefined} jobs={backgroundWork.jobs} reload={backgroundWork.reload} onStart={() => rememberConversation(m.conversationId ?? selected)} />
@@ -2692,9 +2700,6 @@ export default function App() {
           const upActive = msgFeedback.some(f => f.rating === 'up');
           const downActive = msgFeedback.some(f => f.rating === 'down');
           return <div className="message-tools">
-            {Array.isArray(m.savedModules) && m.savedModules.length === 1 && typeof m.savedModules[0] === 'string' && (
-              <button className="text-button" onClick={() => openSavedModule(m.savedModules![0])}><Database size={14} /> View saved records</button>
-            )}
             <CopyButton text={m.content} label="Copy response" />
             {dataConnected && status?.ttsReady && !m.id.startsWith('stream-') && (
               <button

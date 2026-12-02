@@ -4,6 +4,14 @@ import { SAFETY_POLICY_VERSION, SafetyClassifierError, type SafetyClassifier } f
 
 const zero = (): Usage => ({ promptTokens: 0, completionTokens: 0, totalTokens: 0 });
 const DETERMINISTIC_ACK_TOOLS = new Set([
+  // Live server-owned background ack tools (return deterministic status/IDs, never raw untrusted DWN/web text).
+  'records_save',
+  'records_update',
+  'records_delete',
+  'apps_list',
+  'app_build',
+  'app_publish',
+  // Legacy browser-mode ack tools retained for compatibility.
   'profile_save',
   'enbox_save_module_records',
   'enbox_prepare_record',

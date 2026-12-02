@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { moduleTitle } from '@briand/shared/module-directory';
+import { recordFacts, recordTitle, typeLabel } from '@briand/shared/record-display';
 import { STARTER_MODULE_PACKS } from '@briand/shared/starter-protocols';
 import { formatWorkerReportText } from '@briand/shared/worker-triggers';
 import { findDirectoryBundle } from './browser-protocols';
@@ -564,6 +565,8 @@ export function InboxPanel({
               {showDrafts &&
                 preparedDrafts.map(draft => {
                   const isItemBusy = busyKey === `draft:${draft.draftId}` || batchBusy;
+                  const title = recordTitle(draft.data) ?? typeLabel(draft.path);
+                  const facts = recordFacts(draft.data, undefined, { summary: false, limit: 8 });
                   return (
                     <article
                       key={`draft-${draft.draftId}`}
@@ -573,16 +576,28 @@ export function InboxPanel({
                       <div className="inbox-card-top">
                         <div className="inbox-badges">
                           <span className="inbox-source-pill">
-                            <FileCode2 size={11} /> Module Draft ·{' '}
-                            {formatProtocolLabel(draft.protocol)} / {draft.path}
+                            <FileCode2 size={11} /> {formatProtocolLabel(draft.protocol)} · {typeLabel(draft.path)}
                           </span>
                         </div>
                       </div>
 
-                      <h3>
-                        Prepared record for {formatProtocolLabel(draft.protocol)} ({draft.path})
-                      </h3>
-                      <pre className="inbox-card-pre">{JSON.stringify(draft.data, null, 2)}</pre>
+                      <h3>{title}</h3>
+                      {facts.length > 0 ? (
+                        <dl className="record-fields" style={{ margin: '6px 0 10px' }}>
+                          {facts.map(fact => (
+                            <div key={fact.key}>
+                              <dt>{fact.label}</dt>
+                              <dd>{fact.value}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      ) : (
+                        <p className="inbox-card-body">No displayable fields.</p>
+                      )}
+                      <details style={{ marginBottom: '10px', fontSize: '12px', color: 'var(--ink-3)' }}>
+                        <summary style={{ cursor: 'pointer' }}>Raw fields</summary>
+                        <pre className="inbox-card-pre">{JSON.stringify(draft.data, null, 2)}</pre>
+                      </details>
 
                       <div className="inbox-card-actions">
                         <button
@@ -596,7 +611,7 @@ export function InboxPanel({
                           ) : (
                             <Check size={13} />
                           )}
-                          Approve &amp; Save
+                          Save
                         </button>
                         {onOpenModule && (
                           <button
@@ -605,7 +620,7 @@ export function InboxPanel({
                             disabled={isItemBusy}
                             onClick={() => onOpenModule(draft.protocol)}
                           >
-                            <ExternalLink size={13} /> Open in Modules
+                            <ExternalLink size={13} /> Open collection
                           </button>
                         )}
                         <button

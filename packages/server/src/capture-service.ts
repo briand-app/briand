@@ -3,7 +3,7 @@ import type { BackgroundDataOperation, BackgroundDataRecord, BackgroundDataResul
 import { captureDescriptors, captureIndexByUri, captureReadablePaths, moduleAgentGuidance, moduleBoundaries, moduleDescription, moduleDirectory, moduleFingerprintSource, moduleTitle, hasSensitiveFields, searchModules, type DirectoryModule } from '@briand/shared/module-directory';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { canonicalJson, isRecord, validRecordParent, type ProtocolBundle } from '@briand/shared/record-schema';
-import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, type CaptureCandidate, type CaptureEvidence, type CapturePolicy, type CaptureReceipt, type CaptureReview } from '@briand/shared/workspace-protocol';
+import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, type CaptureCandidate, type CaptureEvidence, type CapturePolicy, type CaptureReceipt, type CaptureReview, type CaptureValidationIssue } from '@briand/shared/workspace-protocol';
 import { JobExecutionError, JobWaitError, type JobExecutionContext, type JobOutcome, describeFailure } from './background-job-runner.js';
 import type { InferenceProvider } from './inference.js';
 import type { SafetyChecker } from './safety-classifier.js';
@@ -24,6 +24,33 @@ const MAX_LISTINGS = 2_000;
 interface Listing { rows: Map<string, BackgroundDataRecord>; loadedAt: number }
 const listingId = (owner: string, module: string, path: string) => `${owner}\n${module}\n${path}`;
 const listingDigest = (listing: Listing) => [...listing.rows.values()].map(row => `${row.id}:${row.dataCid}`).sort().join(',');
+
+export interface CaptureRunOptions {
+  directRequest?: boolean;
+  /** Pre-loaded owner state from an active chat turn to avoid duplicate DWN queries. */
+  prefetched?: {
+    directory?: DirectoryModule[];
+    purgeRows?: BackgroundDataRecord[];
+    status?: BackgroundDataResult;
+  };
+  /** True only when the candidates were already vetted by GuardedInferenceProvider at tool-call time. */
+  preVetted?: boolean;
+}
+
+function toValidationIssues(errors: readonly { instancePath?: string; message?: string; keyword?: string }[]): CaptureValidationIssue[] {
+  const seen = new Set<string>();
+  const issues: CaptureValidationIssue[] = [];
+  for (const err of errors) {
+    const path = (err.instancePath ?? '').replace(/^\//, '').replace(/\//g, '.');
+    const message = err.message ?? err.keyword ?? 'Invalid value';
+    const key = `${path}:${message}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    issues.push({ path, message });
+    if (issues.length >= 8) break;
+  }
+  return issues;
+}
 
 export interface CaptureInput {
   source: CaptureEvidence['source'];
@@ -284,15 +311,29 @@ export class CaptureService {
     return moduleDirectory(imported);
   }
 
-  async upsert(owner: string, path: string, key: string, data: Record<string, unknown>, operationId: string, context?: JobExecutionContext): Promise<string> {
-    return this.upsertModule(owner, WORKSPACE_PROTOCOL_URI, path, key, data, operationId, context);
+  async upsert(
+    owner: string,
+    path: string,
+    key: string,
+    data: Record<string, unknown>,
+    operationId: string,
+    context?: JobExecutionContext,
+    known?: BackgroundDataRecord | null,
+  ): Promise<string> {
+    return this.upsertModule(owner, WORKSPACE_PROTOCOL_URI, path, key, data, operationId, context, known);
   }
-  /** `known` is the record a caller has just read by this key, which saves reading it again before the write. */
+  /**
+   * `known` is the record a caller has just read by this key (`BackgroundDataRecord`), or `null`
+   * when the caller already queried this key and confirmed no record exists yet — saving a
+   * redundant pre-write DWN query. Omit (`undefined`) to look up existing rows automatically.
+   */
   async upsertModule(owner: string, module: string, path: string, key: string, data: Record<string, unknown>, operationId: string, context?: JobExecutionContext,
-    known?: Awaited<ReturnType<CaptureService['records']>>[number]): Promise<string> {
+    known?: BackgroundDataRecord | null): Promise<string> {
     const tags = { key: hash(key) };
-    let existing = known;
-    if (!existing) {
+    let existing: BackgroundDataRecord | undefined;
+    if (known !== undefined) {
+      existing = known ?? undefined;
+    } else {
       const matches = await this.records(owner, module, path, context, tags);
       if (matches.length > 1) throw new JobExecutionError('METADATA_CONFLICT', 'Conflicting workspace records require review.', false);
       existing = matches[0];
@@ -356,7 +397,7 @@ export class CaptureService {
       const operationId = `undo:${receipt.operationId}`;
       const result = await this.options.data(owner, { operation: 'commit', module: receipt.module, path: receipt.path, operationId, ...(receipt.parentContextId ? { parentContextId: receipt.parentContextId } : {}), data: receipt.before as Record<string, unknown> }, context);
       if (!result.committed || !result.recordId) throw new JobExecutionError('UNDO_UNCONFIRMED', 'The DWN has not confirmed restoring this record.');
-      await this.upsert(owner, 'receipt', receipt.operationId, asData({ ...receipt, undoneAt: context.lease.job.createdAt }), `undo-receipt:${receipt.operationId}`, context);
+      await this.upsert(owner, 'receipt', receipt.operationId, asData({ ...receipt, undoneAt: context.lease.job.createdAt }), `undo-receipt:${receipt.operationId}`, context, receiptRecord);
       return { result: { status: 'undone', recordId: result.recordId } };
     }
     let checkpoint = context.lease.checkpoint as { expectedDataCid?: string } | undefined;
@@ -374,7 +415,7 @@ export class CaptureService {
       const result = await this.options.data(owner, { operation: 'delete', module: receipt.module, path: receipt.path, operationId, recordId: receipt.recordId, expectedDataCid: checkpoint.expectedDataCid! }, context);
       if (!result.deleted) throw new JobExecutionError('UNDO_UNCONFIRMED', 'The DWN has not confirmed this undo.');
     }
-    await this.upsert(owner, 'receipt', receipt.operationId, asData({ ...receipt, undoneAt: context.lease.job.createdAt }), `undo-receipt:${receipt.operationId}`, context);
+    await this.upsert(owner, 'receipt', receipt.operationId, asData({ ...receipt, undoneAt: context.lease.job.createdAt }), `undo-receipt:${receipt.operationId}`, context, receiptRecord);
     return { result: { status: 'undone', recordId: receipt.recordId } };
   }
 
@@ -647,7 +688,7 @@ export class CaptureService {
     });
   }
 
-  async run(raw: unknown, context: JobExecutionContext, options: { directRequest?: boolean } = {}): Promise<JobOutcome> {
+  async run(raw: unknown, context: JobExecutionContext, options: CaptureRunOptions = {}): Promise<JobOutcome> {
     if (this.options.requireSafety && !this.options.safety) throw new JobWaitError('waiting_configuration', 'SAFETY_UNAVAILABLE', 'The safety classifier must be configured before automatic capture can continue.');
     const input = validateCaptureInput(raw);
     const owner = context.lease.ownerDid;
@@ -696,13 +737,13 @@ export class CaptureService {
       };
       let checkpoint = context.lease.checkpoint as CaptureCheckpoint | undefined;
       try {
-      const purgeRows = await this.records(owner, DATA_PROTOCOL_URI, 'purge', context);
+      const purgeRows = options.prefetched?.purgeRows ?? await this.records(owner, DATA_PROTOCOL_URI, 'purge', context);
       const suppressed = new Set(purgeRows.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])]).filter((value): value is string => typeof value === 'string'));
       if ((input.conversationId && suppressed.has(await purgeTargetDigest('conversation', input.conversationId))) || (input.messageId && suppressed.has(await purgeTargetDigest('message', input.messageId)))) {
         await persistCaptureTrace('completed', { outcomes: [{ skipped: 'source-forgotten' }] });
         return { result: { records: [], skipped: 'source-forgotten' } };
       }
-      const directory = await this.directory(owner, context);
+      const directory = options.prefetched?.directory ?? await this.directory(owner, context);
       if (!checkpoint?.candidates) {
         traceMeta = {};
         const candidates = await this.extract(input, directory, context, traceMeta);
@@ -777,9 +818,22 @@ export class CaptureService {
       const waitForReview = (code: string, message: string, reviewId: string, issues?: unknown) => { reviewWaits.push({ code, message, reviewId, ...(issues ? { issues } : {}) }); };
       // Read once for the whole request. Each was a round trip to the worker for every record: saving nine
       // records asked eighteen times for two answers that do not change while it runs.
-      let policiesOnce: Promise<CapturePolicy[]> | undefined, accessOnce: Promise<BackgroundDataResult> | undefined;
+      let policiesOnce: Promise<CapturePolicy[]> | undefined;
+      let accessOnce: Promise<BackgroundDataResult> | undefined = options.prefetched?.status ? Promise.resolve(options.prefetched.status) : undefined;
       const policies = () => policiesOnce ??= this.policies(owner, context);
       const worker = () => accessOnce ??= this.options.data(owner, { operation: 'status' }, context);
+      const reviewRecordCache = new Map<string, Promise<BackgroundDataRecord | undefined>>();
+      const getReviewRecord = (reviewId: string): Promise<BackgroundDataRecord | undefined> => {
+        let cached = reviewRecordCache.get(reviewId);
+        if (!cached) {
+          cached = this.records(owner, WORKSPACE_PROTOCOL_URI, 'review', context, { key: hash(reviewId) }).then(rows => rows[0]);
+          reviewRecordCache.set(reviewId, cached);
+        }
+        return cached;
+      };
+      const isFreshReceiptWrite = context.lease.job.attempts <= 1;
+      const safetyKey = (operation: string, candidateId: string, payload: unknown) => `${operation}:${candidateId}:${hash(canonicalJson(payload))}`;
+      const safetyPrechecked = new Set<string>();
       // What is already in a collection, read once and shared by the records that could not be the same thing
       // as one another (see the lanes below). A record that follows another in its lane reads afresh.
       const collections = new Map<string, Promise<BackgroundDataRecord[]>>();
@@ -798,6 +852,62 @@ export class CaptureService {
         checking = check.catch(() => {});
         return check;
       };
+      // Batch safety checks across multi-record requests so saving 10-50 records pays 1 classifier call instead of N.
+      if (this.options.safety && !options.preVetted && activeCheckpoint.candidates.length > 1) {
+        const pendingCandidates = activeCheckpoint.candidates.filter(c => !activeCheckpoint.results.some(r => r.candidateId === c.id));
+        if (pendingCandidates.length > 1) {
+          const [policyList, accessStatus, reviewRows] = await Promise.all([
+            policies(),
+            worker(),
+            Promise.all(pendingCandidates.map(c => getReviewRecord(`capture-${c.id}`))),
+          ]);
+          const batchOps: Array<{ key: string; payload: Record<string, unknown> }> = [];
+          for (const [idx, original] of pendingCandidates.entries()) {
+            const item = directory.find(entry => entry.bundle.definition.module === original.module);
+            if (!item) continue;
+            const policy = policyList.find(p => p.module === original.module);
+            if (policy?.mode === 'disabled') continue;
+            const review = reviewRows[idx]?.data as unknown as CaptureReview | undefined;
+            if (review?.status === 'dismissed') continue;
+            const candidate = review?.status === 'approved' ? review.candidate : original;
+            if (candidate.operation === 'delete') {
+              if (review?.status !== 'approved') continue;
+              const data = activeCheckpoint.resolved[candidate.id]?.before ?? candidate.data;
+              batchOps.push({
+                key: safetyKey('delete', candidate.id, data),
+                payload: { operation: 'delete', module: candidate.module, path: candidate.path, recordId: candidate.recordId, data, source: candidate.evidence },
+              });
+              continue;
+            }
+            if (!accessStatus.modules?.includes(candidate.module)) continue;
+            const path = captureDescriptors(item.bundle).find(p => p.path === candidate.path);
+            if (!path?.schema) continue;
+            const automatic = (options.directRequest === true && (!policy || policy.mode === 'requested'))
+              || (policy?.mode === 'automatic' && policy.moduleFingerprint === hash(moduleFingerprintSource(item.bundle)));
+            const willReview = (!review || review.status === 'pending') && (
+              !automatic || candidate.ambiguous || candidate.confidence < 0.9
+              || !isExcerptSupported(input.text, candidate.evidence.excerpt)
+              || hasSensitiveFields(candidate.data, item.capture)
+            );
+            if (willReview) continue;
+            const normalizedData = completeDateTimes(candidate.data, path.schema, input.timeZone);
+            batchOps.push({
+              key: safetyKey('save', candidate.id, normalizedData),
+              payload: { module: candidate.module, path: candidate.path, data: normalizedData, source: candidate.evidence },
+            });
+          }
+          if (batchOps.length > 1) {
+            const verdict = await this.options.safety.check({
+              stage: 'tool',
+              intent: 'authorized_first_party_user_record_batch: save or remove the authenticated owner\'s supported facts in their encrypted DWN under their module consent policy.',
+              content: { operations: batchOps.map(op => op.payload) },
+              signal: context.signal,
+            });
+            if (!verdict.allowed) throw new JobExecutionError('CAPTURE_POLICY_BLOCKED', 'These records could not pass the hosted policy checks.', false);
+            for (const op of batchOps) safetyPrechecked.add(op.key);
+          }
+        }
+      }
       /** Prepares one record and saves it, or leaves it waiting with the others. `first`: nothing in its lane went before it. */
       const save = async (original: CaptureCandidate, first: boolean): Promise<void> => {
         if (activeCheckpoint.results.some(result => result.candidateId === original.id)) return;
@@ -805,10 +915,18 @@ export class CaptureService {
         if (linkParentId && !original.parentContextId) {
           const root = activeCheckpoint.results.find(result => result.candidateId === linkParentId);
           if (root?.status === 'disabled') {
+            const childReviewId = `capture-${original.id}`;
+            const existingChildReviewRecord = await getReviewRecord(childReviewId);
+            const existingChildReview = existingChildReviewRecord?.data as unknown as CaptureReview | undefined;
+            if (existingChildReview && existingChildReview.status !== 'dismissed' && existingChildReview.status !== 'committed') {
+              await this.upsert(owner, 'review', childReviewId, asData({ ...existingChildReview, status: 'dismissed', updatedAt: context.lease.job.createdAt }), `review-parent-dismissed:${original.id}`, context, existingChildReviewRecord ?? null);
+            }
             activeCheckpoint.results.push({ candidateId: original.id, module: original.module, path: original.path, status: 'disabled' });
             context.checkpoint('capturing', activeCheckpoint); return;
           }
-          // Nested records follow their parent once it has been approved and saved.
+          // When the parent is waiting for permission or review, check child permissions too;
+          // if permissions are satisfied and the parent is waiting for review, stage the child
+          // review alongside the parent so the owner confirms parent + children in one pass.
           if (!root?.recordId && (reviewWaits.length || permissionModules.size)) {
             const childItem = directory.find(entry => entry.bundle.definition.module === original.module);
             const childPolicy = childItem ? (await policies()).find(policy => policy.module === original.module) : undefined;
@@ -824,8 +942,51 @@ export class CaptureService {
               }
               if (!requesterRejected) {
                 const access = await worker();
-                if (!access.modules?.includes(original.module) && (options.directRequest || childConnector)) {
-                  addPermissionWait(original.module, original.operation === 'delete' ? 'delete' : 'write', childConnector);
+                if (!access.modules?.includes(original.module)) {
+                  if (options.directRequest || childConnector) {
+                    addPermissionWait(original.module, original.operation === 'delete' ? 'delete' : 'write', childConnector);
+                    return;
+                  }
+                }
+                if (!permissionModules.size && reviewWaits.some(wait => wait.reviewId === `capture-${linkParentId}`)) {
+                  const childReviewId = `capture-${original.id}`;
+                  const childReviewRecord = await getReviewRecord(childReviewId);
+                  const childReview = childReviewRecord?.data as unknown as CaptureReview | undefined;
+                  if (childReview?.status === 'dismissed') {
+                    activeCheckpoint.results.push({ candidateId: original.id, module: original.module, path: original.path, status: 'disabled' });
+                    context.checkpoint('capturing', activeCheckpoint);
+                    return;
+                  }
+                  if (childReview?.status === 'approved') return;
+                  const childPath = captureDescriptors(childItem.bundle).find(p => p.path === original.path);
+                  if (childPath?.supported && !childPath.role && childPath.encrypted && childPath.schema) {
+                    const normalizedChildData = completeDateTimes(original.data, childPath.schema, input.timeZone);
+                    const childValidation = await validate(childPath.schema, childItem.bundle.schemas, normalizedChildData);
+                    const childEvidenceSupported = isExcerptSupported(input.text, original.evidence.excerpt);
+                    const childAutomatic = (options.directRequest === true && (!childPolicy || childPolicy.mode === 'requested'))
+                      || (childPolicy?.mode === 'automatic' && childPolicy.moduleFingerprint === hash(moduleFingerprintSource(childItem.bundle)));
+                    const childReasons = [
+                      ...(!access.modules?.includes(original.module) ? [`Review these fields and enable wallet access to ${childItem.bundle.label} before saving.`] : []),
+                      ...(!childValidation.valid ? ['Some fields do not match the module schema.'] : []),
+                      ...(!childAutomatic ? ['Automatic saving is not enabled for this module version.'] : []),
+                      ...(original.ambiguous || original.confidence < 0.9 || !childEvidenceSupported ? ['The source or interpretation needs confirmation.'] : []),
+                      ...(hasSensitiveFields(normalizedChildData, childItem.capture) ? ['This change contains sensitive data.'] : []),
+                    ];
+                    const childIssues = !childValidation.valid ? toValidationIssues(childValidation.errors) : undefined;
+                    const childProposal: CaptureReview = {
+                      schemaVersion: 1,
+                      reviewId: childReviewId,
+                      jobId: context.lease.job.id,
+                      candidate: { ...original, parentCandidateId: linkParentId, data: normalizedChildData },
+                      reason: childReasons.length ? childReasons.join(' ') : 'Waiting for its parent record to be confirmed before saving.',
+                      ...(childIssues?.length ? { validationIssues: childIssues } : {}),
+                      status: 'pending',
+                      createdAt: context.lease.job.createdAt,
+                      updatedAt: context.lease.job.createdAt,
+                    };
+                    await this.upsert(owner, 'review', childReviewId, asData(childProposal), `review:${original.id}`, context, childReviewRecord ?? null);
+                    waitForReview('CAPTURE_REVIEW_REQUIRED', childProposal.reason, childReviewId, childIssues);
+                  }
                 }
               }
             }
@@ -842,13 +1003,15 @@ export class CaptureService {
           context.checkpoint('capturing', activeCheckpoint); return;
         }
         const reviewId = `capture-${original.id}`;
-        const reviewRecord = (await this.records(owner, WORKSPACE_PROTOCOL_URI, 'review', context, { key: hash(reviewId) }))[0];
+        const reviewRecord = await getReviewRecord(reviewId);
         const review = reviewRecord?.data as unknown as CaptureReview | undefined;
         if (review?.status === 'dismissed') {
           activeCheckpoint.results.push({ candidateId: original.id, module: original.module, status: 'disabled' });
           context.checkpoint('capturing', activeCheckpoint); return;
         }
-        const candidate = review?.status === 'approved' ? review.candidate : original;
+        const candidate = review?.status === 'approved'
+          ? { ...review.candidate, ...(original.parentContextId && !review.candidate.parentContextId ? { parentContextId: original.parentContextId } : {}) }
+          : original;
         if (candidate.operation === 'delete') {
           const deletePath = captureDescriptors(item.bundle).find(p => p.path === candidate.path)
             ?? captureReadablePaths(item.bundle).find(p => p.path === candidate.path);
@@ -870,7 +1033,7 @@ export class CaptureService {
             const existing = await collection(candidate, first);
             const target = existing.find(record => record.id === candidate.recordId);
             if (!target) {
-              if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: candidate.recordId, updatedAt: context.lease.job.createdAt }), `review-delete-missing:${candidate.id}`, context);
+              if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: candidate.recordId, updatedAt: context.lease.job.createdAt }), `review-delete-missing:${candidate.id}`, context, reviewRecord ?? null);
               activeCheckpoint.results.push({ candidateId: candidate.id, module: candidate.module, path: candidate.path, recordId: candidate.recordId, status: 'deleted' });
               context.checkpoint('capturing', activeCheckpoint);
               return;
@@ -897,11 +1060,11 @@ export class CaptureService {
               createdAt: context.lease.job.createdAt,
               updatedAt: context.lease.job.createdAt,
             };
-            await this.upsert(owner, 'review', reviewId, asData(proposal), `review-delete:${candidate.id}:${hash(resolved.expectedDataCid ?? '').slice(0, 12)}`, context);
+            await this.upsert(owner, 'review', reviewId, asData(proposal), `review-delete:${candidate.id}:${hash(resolved.expectedDataCid ?? '').slice(0, 12)}`, context, reviewRecord ?? null);
             waitForReview('CAPTURE_DELETE_CONFIRMATION', proposal.reason, reviewId);
             return;
           }
-          if (this.options.safety) {
+          if (this.options.safety && !options.preVetted && !safetyPrechecked.has(safetyKey('delete', candidate.id, resolved.before))) {
             const verdict = await this.options.safety.check({
               stage: 'tool',
               intent: 'authorized_first_party_user_record_delete: remove the authenticated owner\'s confirmed record from their encrypted DWN.',
@@ -935,7 +1098,7 @@ export class CaptureService {
               createdAt: context.lease.job.createdAt,
               updatedAt: context.lease.job.createdAt,
             };
-            await this.upsert(owner, 'review', reviewId, asData(proposal), `review-delete-changed:${candidate.id}:${context.lease.generation}`, context);
+            await this.upsert(owner, 'review', reviewId, asData(proposal), `review-delete-changed:${candidate.id}:${context.lease.generation}`, context, reviewRecord ?? null);
             waitForReview('CAPTURE_RECORD_CONFLICT', proposal.reason, reviewId);
             return;
           }
@@ -955,9 +1118,9 @@ export class CaptureService {
             evidence: candidate.evidence,
             createdAt: context.lease.job.createdAt,
           };
-          await this.upsert(owner, 'receipt', candidate.id, asData(receipt), `capture-delete-receipt:${candidate.id}`, context);
+          await this.upsert(owner, 'receipt', candidate.id, asData(receipt), `capture-delete-receipt:${candidate.id}`, context, isFreshReceiptWrite ? null : undefined);
           if (review) {
-            await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: resolved.recordId, updatedAt: context.lease.job.createdAt }), `review-delete-committed:${candidate.id}`, context);
+            await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: resolved.recordId, updatedAt: context.lease.job.createdAt }), `review-delete-committed:${candidate.id}`, context, reviewRecord ?? null);
           }
           activeCheckpoint.results.push({ candidateId: candidate.id, module: candidate.module, path: candidate.path, recordId: resolved.recordId, ...(resolved.contextId ? { contextId: resolved.contextId } : {}), status: 'deleted' });
           context.checkpoint('capturing', activeCheckpoint);
@@ -983,7 +1146,7 @@ export class CaptureService {
             return;
           }
           const proposal: CaptureReview = { schemaVersion: 1, reviewId, jobId: context.lease.job.id, candidate, reason: `Review these fields and enable wallet access to ${item.bundle.label} before saving.`, status: 'pending', createdAt: context.lease.job.createdAt, updatedAt: context.lease.job.createdAt };
-          await this.upsert(owner, 'review', reviewId, asData(proposal), `review-access:${candidate.id}`, context);
+          await this.upsert(owner, 'review', reviewId, asData(proposal), `review-access:${candidate.id}`, context, reviewRecord ?? null);
           waitForReview('CAPTURE_MODULE_ACCESS_REQUIRED', proposal.reason, reviewId); return;
         }
         let resolved: ResolvedCandidate | undefined = activeCheckpoint.resolved[candidate.id];
@@ -995,7 +1158,7 @@ export class CaptureService {
           const existing = await collection(candidate, first);
           const exact = existing.find(record => canonicalJson(record.data) === canonicalJson(candidate.data));
           if (exact && (!candidate.recordId || candidate.recordId === exact.id)) {
-            if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: exact.id, updatedAt: context.lease.job.createdAt }), `review-duplicate:${candidate.id}`, context);
+            if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: exact.id, updatedAt: context.lease.job.createdAt }), `review-duplicate:${candidate.id}`, context, reviewRecord ?? null);
             activeCheckpoint.results.push({ candidateId: candidate.id, module: candidate.module, path: candidate.path, recordId: exact.id, ...(exact.contextId ? { contextId: exact.contextId } : {}), status: 'duplicate' });
             context.checkpoint('capturing', activeCheckpoint); return;
           }
@@ -1013,7 +1176,7 @@ export class CaptureService {
             const proposal: CaptureReview = { schemaVersion: 1, reviewId, jobId: context.lease.job.id, candidate, reason: 'Several records match, or the earlier target is no longer available. Choose which record to update, or correct the fields.', status: 'pending', createdAt: context.lease.job.createdAt, updatedAt: context.lease.job.createdAt,
               recordChoices: matches.map(record => ({ recordId: record.id, label: `${String(record.data.title ?? record.data.name ?? record.data.symbol ?? record.id).slice(0, 100)} · ${record.updatedAt}` })),
             };
-            await this.upsert(owner, 'review', reviewId, asData(proposal), `review-conflict:${candidate.id}:${hash(canonicalJson(proposal)).slice(0, 16)}`, context);
+            await this.upsert(owner, 'review', reviewId, asData(proposal), `review-conflict:${candidate.id}:${hash(canonicalJson(proposal)).slice(0, 16)}`, context, reviewRecord ?? null);
             waitForReview('CAPTURE_RECORD_CONFLICT', proposal.reason, reviewId); return;
           }
           const target = matches[0];
@@ -1025,11 +1188,12 @@ export class CaptureService {
           context.checkpoint('resolved', activeCheckpoint);
         }
         if (resolved.before && canonicalJson(resolved.before) === canonicalJson(resolved.data)) {
-          if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: resolved.recordId, updatedAt: context.lease.job.createdAt }), `review-unchanged:${candidate.id}`, context);
+          if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: resolved.recordId, updatedAt: context.lease.job.createdAt }), `review-unchanged:${candidate.id}`, context, reviewRecord ?? null);
           activeCheckpoint.results.push({ candidateId: candidate.id, module: candidate.module, path: candidate.path, recordId: resolved.recordId, ...(resolved.contextId ? { contextId: resolved.contextId } : {}), status: 'duplicate' });
           context.checkpoint('capturing', activeCheckpoint); return;
         }
         const validation = await validate(path.schema, item.bundle.schemas, resolved.data);
+        const validationIssues = !validation.valid ? toValidationIssues(validation.errors) : undefined;
         const evidenceSupported = isExcerptSupported(input.text, candidate.evidence.excerpt);
         // A direct, explicit save request authorizes this one routine write; it
         // does not opt the module into future automatic extraction. An explicit
@@ -1042,15 +1206,35 @@ export class CaptureService {
           ...(hasSensitiveFields(candidate.data, item.capture) ? ['This change contains sensitive data.'] : []),
         ];
         if ((!review || review.status === 'pending') && reasons.length) {
-          const proposal: CaptureReview = { schemaVersion: 1, reviewId, jobId: context.lease.job.id, candidate, reason: reasons.join(' '), status: 'pending', createdAt: context.lease.job.createdAt, updatedAt: context.lease.job.createdAt };
-          await this.upsert(owner, 'review', reviewId, asData(proposal), `review:${candidate.id}`, context);
-          waitForReview('CAPTURE_REVIEW_REQUIRED', proposal.reason, reviewId); return;
+          const proposal: CaptureReview = {
+            schemaVersion: 1,
+            reviewId,
+            jobId: context.lease.job.id,
+            candidate: resolved.before ? { ...candidate, operation: candidate.operation ?? 'update', data: resolved.data } : candidate,
+            reason: reasons.join(' '),
+            ...(resolved.before ? { before: resolved.before } : {}),
+            ...(validationIssues?.length ? { validationIssues } : {}),
+            status: 'pending',
+            createdAt: context.lease.job.createdAt,
+            updatedAt: context.lease.job.createdAt,
+          };
+          await this.upsert(owner, 'review', reviewId, asData(proposal), `review:${candidate.id}`, context, reviewRecord ?? null);
+          waitForReview('CAPTURE_REVIEW_REQUIRED', proposal.reason, reviewId, validationIssues); return;
         }
         if (!validation.valid) {
-          if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'pending', reason: 'Correct the fields to match this module before saving.' }), `review-invalid:${candidate.id}:${candidateDigest}`, context);
+          if (review) {
+            await this.upsert(owner, 'review', reviewId, asData({
+              ...review,
+              status: 'pending',
+              reason: 'Correct the fields to match this module before saving.',
+              ...(resolved.before ? { before: resolved.before } : {}),
+              ...(validationIssues?.length ? { validationIssues } : {}),
+              updatedAt: context.lease.job.createdAt,
+            }), `review-invalid:${candidate.id}:${candidateDigest}`, context, reviewRecord ?? null);
+          }
           waitForReview('CAPTURE_SCHEMA_INVALID', 'Correct the highlighted fields before saving.', reviewId, validation.errors); return;
         }
-        if (this.options.safety) {
+        if (this.options.safety && !options.preVetted && !safetyPrechecked.has(safetyKey('save', candidate.id, resolved.data))) {
           const verdict = await this.options.safety.check({ stage: 'tool', intent: 'authorized_first_party_user_record_draft: save the authenticated owner\'s supported facts to their encrypted DWN under their module consent policy.', content: { module: candidate.module, path: candidate.path, data: resolved.data, source: candidate.evidence }, signal: context.signal });
           if (!verdict.allowed) throw new JobExecutionError('CAPTURE_POLICY_BLOCKED', 'This record could not pass the hosted policy checks.', false);
         }
@@ -1062,14 +1246,24 @@ export class CaptureService {
         catch (error) {
           if ((error as { code?: string }).code !== 'BACKGROUND_RECORD_CONFLICT') throw error;
           delete activeCheckpoint.resolved[candidate.id]; context.checkpoint('record_changed', activeCheckpoint);
-          const proposal: CaptureReview = { schemaVersion: 1, reviewId, jobId: context.lease.job.id, candidate, status: 'pending', reason: 'This record changed while saving. Review the fields again before applying them to its latest version.', createdAt: context.lease.job.createdAt, updatedAt: context.lease.job.createdAt };
-          await this.upsert(owner, 'review', reviewId, asData(proposal), `review-changed:${candidate.id}:${context.lease.generation}`, context);
+          const proposal: CaptureReview = {
+            schemaVersion: 1,
+            reviewId,
+            jobId: context.lease.job.id,
+            candidate,
+            ...(resolved.before ? { before: resolved.before } : {}),
+            status: 'pending',
+            reason: 'This record changed while saving. Review the fields again before applying them to its latest version.',
+            createdAt: context.lease.job.createdAt,
+            updatedAt: context.lease.job.createdAt,
+          };
+          await this.upsert(owner, 'review', reviewId, asData(proposal), `review-changed:${candidate.id}:${context.lease.generation}`, context, reviewRecord ?? null);
           waitForReview('CAPTURE_RECORD_CONFLICT', proposal.reason, reviewId); return;
         }
         if (!committed.committed || !committed.recordId) throw new JobExecutionError('UNCONFIRMED_DWN_WRITE', 'The DWN has not confirmed the captured record.');
         const receipt: CaptureReceipt = { schemaVersion: 1, operationId: candidate.id, operation: resolved.before ? 'update' : 'create', module: candidate.module, path: candidate.path, recordId: committed.recordId, ...(candidate.parentContextId ? { parentContextId: candidate.parentContextId } : {}), ...(resolved.before ? { before: resolved.before } : {}), after: resolved.data, afterDataCid: committed.dataCid, evidence: candidate.evidence, createdAt: context.lease.job.createdAt };
-        await this.upsert(owner, 'receipt', candidate.id, asData(receipt), `capture-receipt:${candidate.id}`, context);
-        if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: committed.recordId, updatedAt: context.lease.job.createdAt }), `review-committed:${candidate.id}`, context);
+        await this.upsert(owner, 'receipt', candidate.id, asData(receipt), `capture-receipt:${candidate.id}`, context, isFreshReceiptWrite ? null : undefined);
+        if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: committed.recordId, updatedAt: context.lease.job.createdAt }), `review-committed:${candidate.id}`, context, reviewRecord ?? null);
         const contextId = candidate.parentContextId ? `${candidate.parentContextId}/${committed.recordId}` : committed.recordId;
         activeCheckpoint.results.push({ candidateId: candidate.id, module: candidate.module, path: candidate.path, recordId: committed.recordId, contextId, status: 'saved' });
         context.checkpoint('capturing', activeCheckpoint);
@@ -1128,8 +1322,15 @@ export class CaptureService {
         const labels = entries.map(([module]) => directory.find(item => item.bundle.definition.module === module)?.bundle.label ?? module);
         const connectorName = entries.map(([, info]) => info.connectorName).find(Boolean);
         const access = entries.some(([, info]) => info.access === 'delete') ? 'delete' : 'write';
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', `Allow ${labels.join(' and ')} access to ${access === 'delete' ? 'remove' : 'save'} the requested records.`,
-          { permissionRequest: { modules: entries.map(([module]) => module), access, ...(connectorName ? { connectorName } : {}) } });
+        const distinctAccess = new Set(entries.map(([, info]) => info.access));
+        const moduleAccess = distinctAccess.size > 1
+          ? Object.fromEntries(entries.map(([module, info]) => [module, info.access]))
+          : undefined;
+        const message = moduleAccess
+          ? `Allow access to ${labels.join(' and ')} to complete the requested changes.`
+          : `Allow ${labels.join(' and ')} access to ${access === 'delete' ? 'remove' : 'save'} the requested records.`;
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', message,
+          { permissionRequest: { modules: entries.map(([module]) => module), access, ...(moduleAccess ? { moduleAccess } : {}), ...(connectorName ? { connectorName } : {}) } });
       }
       if (reviewWaits.length) {
         const [first] = reviewWaits;

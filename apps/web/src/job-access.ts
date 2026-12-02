@@ -11,6 +11,7 @@ const CONNECT_CANCELLED = '[@enbox/browser] Connect cancelled.';
 export interface JobPermission {
   modules: string[];
   access: ModuleAccess;
+  moduleAccess?: Record<string, ModuleAccess>;
   connectorName?: string;
 }
 
@@ -21,9 +22,22 @@ export function jobPermission(job: BackgroundJob): JobPermission | undefined {
   if (!request.modules.every((module): module is string => typeof module === 'string' && module.startsWith('https://'))) return;
   if (request.access !== undefined && request.access !== 'read' && request.access !== 'write' && request.access !== 'delete') return;
   if (job.origin?.channel === 'mcp' && (typeof request.connectorName !== 'string' || !request.connectorName.trim() || !request.access)) return;
+  const modules = [...new Set(request.modules)];
+  let moduleAccess: Record<string, ModuleAccess> | undefined;
+  if (isRecord(request.moduleAccess)) {
+    const parsed: Record<string, ModuleAccess> = {};
+    let valid = true;
+    for (const uri of modules) {
+      const level = request.moduleAccess[uri];
+      if (level !== 'read' && level !== 'write' && level !== 'delete') { valid = false; break; }
+      parsed[uri] = level;
+    }
+    if (valid && new Set(Object.values(parsed)).size > 1) moduleAccess = parsed;
+  }
   return {
-    modules: [...new Set(request.modules)],
+    modules,
     access: request.access ?? 'write',
+    ...(moduleAccess ? { moduleAccess } : {}),
     connectorName: typeof request.connectorName === 'string' ? request.connectorName : undefined,
   };
 }
@@ -58,26 +72,35 @@ export async function cancelJob(jobId: string): Promise<BackgroundJob> {
   return reply.job;
 }
 
-export async function approveJobAccess(job: BackgroundJob, reason?: ApprovalReason): Promise<BackgroundJob> {
+export async function approveJobAccess(
+  job: BackgroundJob,
+  reason?: ApprovalReason,
+  options?: { keepPendingOnDeny?: boolean },
+): Promise<BackgroundJob> {
   const permission = jobPermission(job);
   if (!permission) throw new Error('This access request is no longer available.');
   const owner = browserData.getSnapshot().did;
   if (!owner) throw new Error('Connect your wallet to review this request.');
   try {
     const why = reason ?? (permission.connectorName ? { purpose: `${permission.connectorName} asked to use this through Briand.` } : undefined);
-    await withApprovalReason(why, () => browserBackground.authorize(permission.modules, true, permission.access));
+    await withApprovalReason(why, () => browserBackground.authorize(permission.modules, true, permission.moduleAccess ?? permission.access));
   } catch (error) {
-    // The SDK returns a typed denial from the wallet and a plain error when
-    // the user closes its local connect dialog. A transport error is retryable.
+    // Closing or clicking "Not now" in the wallet dialog pauses rather than destroying the turn.
     if (browserData.getSnapshot().did === owner &&
       (isConnectDeniedError(error) || (error instanceof Error && error.message === CONNECT_CANCELLED))) {
-      return cancelJob(job.id);
+      if (options?.keepPendingOnDeny) return job;
+      throw new Error('Wallet approval wasn’t completed. You can try again when ready or cancel the request.');
     }
     throw error;
   }
   if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
   const reply = await backgroundApi<{ job: BackgroundJob }>(`/jobs/${encodeURIComponent(job.id)}/authorize`, {
-    method: 'POST', body: JSON.stringify({ modules: permission.modules, access: permission.access }),
+    method: 'POST',
+    body: JSON.stringify({
+      modules: permission.modules,
+      access: permission.access,
+      ...(permission.moduleAccess ? { moduleAccess: permission.moduleAccess } : {}),
+    }),
   });
   return reply.job;
 }

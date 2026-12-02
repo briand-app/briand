@@ -143,11 +143,15 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
     if (job.status === 'waiting_permission') {
       const permission = jobPermission(job);
       if (permission && job.origin?.channel !== 'mcp') {
-        const key = JSON.stringify([permission.access, ...permission.modules]);
+        const key = JSON.stringify([permission.access, permission.moduleAccess ?? null, ...permission.modules]);
         if (!requestedModules.has(key)) {
           requestedModules.add(key);
-          job = await approveJobAccess(job);
+          job = await approveJobAccess(job, input.message.trim() ? { said: input.message.trim() } : undefined, { keepPendingOnDeny: true });
           input.signal.throwIfAborted();
+          if (job.status === 'waiting_permission') {
+            input.onEvent({ type: 'activity', activity: { id: job.id, label: 'Wallet access paused', status: 'pending', detail: 'Allow access below when you’re ready, or cancel.' } });
+            return undefined;
+          }
           if (job.status === 'cancelled') throw new Error('You declined wallet access. This request was cancelled.');
           continue;
         }
