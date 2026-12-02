@@ -129,6 +129,28 @@ test('micro-app builds are real static bundles with portable source and immutabl
     assert.equal(Object.keys(source).some(path => path.includes('node_modules') || path.includes('.env')), false);
     const manifest = JSON.parse(Buffer.from(artifact.files.find(file => file.path === 'manifest.json')!.data, 'base64').toString('utf8'));
     assert.equal(manifest.ownerDid, undefined);
+    // Top-level metadata.agentGuidance is stripped from published modules.json and sourceArchive
+    // while keeping title/description, and metadata is removed completely if agentGuidance was its only key.
+    const withGuidanceInput = {
+      ...input,
+      modules: input.modules.map((mod, idx) => ({
+        ...mod,
+        definition: {
+          ...mod.definition,
+          metadata: idx === 0
+            ? { title: 'Watchlist', description: 'Track holdings.', agentGuidance: 'Internal LLM prompt.' }
+            : { agentGuidance: 'Only guidance.' },
+        },
+      })),
+    };
+    const guidanceArtifact = await store.build(withGuidanceInput);
+    const builtModules = JSON.parse(Buffer.from(guidanceArtifact.files.find(file => file.path === 'modules.json')!.data, 'base64').toString('utf8'));
+    assert.deepEqual(builtModules[0].definition.metadata, { title: 'Watchlist', description: 'Track holdings.' });
+    if (builtModules[1]) assert.equal(builtModules[1].definition.metadata, undefined);
+    const guidanceSource = JSON.parse(gunzipSync(Buffer.from(guidanceArtifact.sourceArchive, 'base64')).toString('utf8'));
+    const archivedModules = JSON.parse(guidanceSource['modules.json']);
+    assert.deepEqual(archivedModules[0].definition.metadata, { title: 'Watchlist', description: 'Track holdings.' });
+    assert.equal('agentGuidance' in (archivedModules[0].definition.metadata ?? {}), false);
     await assert.rejects(store.read('../escape', artifact.versionId), /not found/);
     // Safe HTTPS/data URLs survive cleanly; unsafe CSS execution primitives are rejected.
     const styled = await store.build({ ...input, source: { ...input.source, css: 'html{scroll-behavior:smooth}\n.card{background:#fff url("https://example.com/bg.png") no-repeat}\n.pin{background-image:url("data:image/svg+xml,<svg></svg>")}' } });

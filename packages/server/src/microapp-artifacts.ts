@@ -191,6 +191,17 @@ function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
 
 /** Only maintained build scripts execute, inside the existing air-gapped
  * per-account sandbox. The model supplies bounded TSX and CSS, never commands. */
+function stripModuleAgentGuidance<T extends { metadata?: unknown }>(definition: T): T {
+  if (!isRecord(definition.metadata) || !Object.hasOwn(definition.metadata, 'agentGuidance')) {
+    return definition;
+  }
+  const { agentGuidance: _agentGuidance, ...restMetadata } = definition.metadata;
+  const { metadata: _metadata, ...restDefinition } = definition;
+  return (Object.keys(restMetadata).length > 0
+    ? { ...restDefinition, metadata: restMetadata }
+    : restDefinition) as T;
+}
+
 export class MicroAppArtifactStore {
   private readonly active = new Map<string, Promise<AppArtifact>>();
   private fingerprint?: Promise<string>;
@@ -216,6 +227,7 @@ export class MicroAppArtifactStore {
       ...(sanitizedChecks.length ? { verificationChecks: sanitizedChecks } : {}),
       modules: input.modules.map(module => ({
         ...module,
+        definition: stripModuleAgentGuidance(module.definition),
         // The host and validator both resolve schemas by URI from module.schemas.
         paths: module.paths.map(({ schema: _inlineSchema, ...path }) => {
           const parent = appPathParent(module, path.path);

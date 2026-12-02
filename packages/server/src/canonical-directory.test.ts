@@ -71,6 +71,13 @@ test('the browser, connector and capture registries discover the canonical list 
   }
   const root = PROTOCOL_CATALOG.find(bundle => bundle.id === 'stock-watchlists')!;
   assert.notEqual(moduleFingerprintSource(root), moduleFingerprintSource({ ...root, capturePaths: [] }));
+  assert.equal(
+    moduleFingerprintSource(root),
+    moduleFingerprintSource({
+      ...root,
+      definition: { ...root.definition, metadata: { title: 'Watchlists', description: 'Track tickers.', agentGuidance: 'Chart positions.' } },
+    }),
+  );
   const hidden = PROTOCOL_CATALOG.find(bundle => bundle.capturePaths?.length === 0 && protocolPaths(bundle).length > 0)!;
   assert.ok(hidden.workflow);
   assert.deepEqual(captureDescriptors(hidden), []);
