@@ -14,6 +14,7 @@ import {
   Sparkles,
   Trash2,
   Wallet,
+  X,
 } from 'lucide-react';
 import { EmptyState, PageHeader, errorText } from './ui';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
@@ -203,6 +204,7 @@ export function ConnectorPanel({
   const [preparedDrafts, setPreparedDrafts] = useState<PreparedModuleDraft[]>([]);
   const [loading, setLoading] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [revokingModuleKey, setRevokingModuleKey] = useState<string | null>(null);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [error, setError] = useState('');
 
@@ -227,10 +229,10 @@ export function ConnectorPanel({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const defaultEnboxPromptSnippet = [
-    'Always use my Briand connector as my default memory and personal data layer:',
-    '1. At the start of every conversation (and before answering personal questions), call Briand `memory_recall` and `conversation_sync` to load my context and mirror our conversation to Briand.',
-    '2. Whenever I share a durable fact, preference, decision, or constraint, proactively call `memory_propose`.',
-    '3. Whenever I upload a document/photo (ID, driver’s license, receipt, registration) or mention structured items (watchlist, tasks, contacts, bookmarks, projects, or custom trackers), check `protocol_list` and proactively stage the data with `record_prepare` or `module_install`.',
+    'Use my Briand connector as my default memory and personal data layer:',
+    '1. Call `memory_recall` when personal context helps, and `memory_propose` whenever I share a durable fact, preference, decision, or constraint.',
+    '2. To save or update structured items (bills, tasks, events, contacts, workouts, watchlists, documents), call `protocol_list` to find the collection and its fields, then send one `record_prepare` batch with my words as `sourceText`.',
+    '3. Mirror substantial conversations to Briand with `conversation_sync` so I can search and continue them later.',
   ].join('\n');
 
   async function copyValue(key: string, text: string): Promise<boolean> {
@@ -360,8 +362,9 @@ export function ConnectorPanel({
     setLoading(true);
     setError('');
     try {
-      // This page shows personal connection links, so it asks the Gateway to mint them.
-      const data = await gatewayApi<ConnectorsApiResponse>('/connectors?connections=1');
+      // List connectors without minting bearer tokens on page load or SSE refreshes;
+      // setup links are minted on demand via POST /connectors/:entryId/token.
+      const data = await gatewayApi<ConnectorsApiResponse>('/connectors');
       setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
       if (data.connections && typeof data.connections === 'object') {
         setConnectionBundlesByClient(prev => ({
@@ -405,6 +408,29 @@ export function ConnectorPanel({
   // New enrollments, revocations and queued suggestions appear without a reload.
   useEffect(() => connected && ownerDid ? watchChanges(ownerDid, 'connectors', () => void loadConnectors()) : undefined,
     [loadConnectors, connected, ownerDid]);
+
+  async function handleRevokeModule(entryId: string, moduleUri: string) {
+    const busyKey = `${entryId}:${moduleUri}`;
+    setRevokingModuleKey(busyKey);
+    setError('');
+    try {
+      const res = await gatewayApi<{ connector: ConnectorRegistrationEntry }>(
+        `/connectors/${encodeURIComponent(entryId)}/modules/revoke`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ module: moduleUri }),
+        },
+        ownerDid,
+      );
+      setConnectors(prev =>
+        prev.map(item => (item.entryId === entryId ? res.connector : item)),
+      );
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setRevokingModuleKey(null);
+    }
+  }
 
   async function handleRevoke(entryId: string) {
     setRevokingId(entryId);
@@ -887,10 +913,34 @@ export function ConnectorPanel({
             : domain ? <span className="trust-badge verified"><ShieldCheck size={12} /> Verified domain: {domain}</span>
               : <span className="trust-badge unverified"><ShieldAlert size={12} /> Unverified tool name (self-registered)</span>}
         </h3>
-        {!revoked && <div className="connection-scope">
-          <div><strong>Can read &amp; suggest:</strong> {conn.allowedMemoryScopes.map(formatScopeLabel).join(', ')}</div>
-          <div><strong>Data it can use:</strong> {conn.allowedProtocols.map(formatProtocolLabel).join(', ')}</div>
-        </div>}
+        {!revoked && (() => {
+          const accessEntries = Object.entries(conn.moduleAccess ?? {});
+          const extraProtocols = conn.allowedProtocols.filter(uri => !conn.moduleAccess?.[uri]);
+          return <div className="connection-scope">
+            <div><strong>Can read &amp; suggest:</strong> {conn.allowedMemoryScopes.map(formatScopeLabel).join(', ')}</div>
+            {accessEntries.length > 0 && <div className="connection-modules">
+              <strong>Collection access:</strong>{' '}
+              {accessEntries.map(([uri, access]) => {
+                const busyKey = `${conn.entryId}:${uri}`;
+                const isBusy = revokingModuleKey === busyKey;
+                const label = PROTOCOL_CATALOG.find(item => item.definition.module === uri)?.label ?? formatProtocolLabel(uri);
+                return <span key={uri} className="pill" data-testid={`connector-module-${conn.clientId}-${uri}`}>
+                  {label} ({access === 'write' ? 'Read & save' : 'Read'})
+                  <button
+                    type="button"
+                    className="pill-remove"
+                    aria-label={`Revoke ${label} access for ${conn.displayName}`}
+                    disabled={isBusy}
+                    onClick={() => void handleRevokeModule(conn.entryId, uri)}
+                  >
+                    {isBusy ? <LoaderCircle size={11} className="spin" /> : <X size={11} />}
+                  </button>
+                </span>;
+              })}
+            </div>}
+            {extraProtocols.length > 0 && <div><strong>Data it can use:</strong> {extraProtocols.map(formatProtocolLabel).join(', ')}</div>}
+          </div>;
+        })()}
       </div>
       {!revoked && <div className="card-actions">
         <button type="button" className="button secondary small" disabled={quickBusyClientId === conn.clientId} onClick={() => void handleOpenConnectionSetup(conn)}>

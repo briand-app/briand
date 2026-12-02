@@ -160,7 +160,7 @@ export const SAVE_CARD_HTML = `<!doctype html>
       if (pollInFlight) return schedulePoll(started);
       pollInFlight = true;
       try {
-        accept(await request('tools/call', { name: 'job_status', arguments: { jobId: state.jobId } }));
+        accept(await request('tools/call', { name: 'job_status', arguments: { jobId: state.jobId, waitSeconds: 20 } }));
       } catch (_) {
         pollErrors += 1;
         if (pollErrors >= 3) { stopPolling(); return; }

@@ -626,10 +626,19 @@ export class OAuthIssuer {
     ownerDid: string;
     connectorEntry: ConnectorRegistrationEntry;
   }> {
-    const { connectorEntry } = await this.verifyAccessToken(
+    const { claims, connectorEntry } = await this.verifyAccessToken(
       input.connectorToken,
       input.expectedBaseResource,
     );
+    const tokenScopes = new Set(String(claims.scope || '').split(/\s+/).filter(Boolean));
+    const effectiveScopes = input.requestedScopes.filter(scope => tokenScopes.has(scope));
+    if (!effectiveScopes.length) {
+      throw new OAuthEnrollmentError(
+        'Requested scopes exceed this connector token’s granted scopes.',
+        403,
+        'invalid_scope',
+      );
+    }
     const code = `ebc_${randomBytes(24).toString('base64url')}`;
     const grantFamilyId = `gf-${randomUUID()}`;
     const nowMs = this.now();
@@ -648,7 +657,7 @@ export class OAuthIssuer {
         input.redirectUri,
         input.codeChallenge,
         input.resource,
-        input.requestedScopes.join(' '),
+        effectiveScopes.join(' '),
         connectorEntry.grantGeneration,
         expiresAt,
         createdAt,

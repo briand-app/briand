@@ -33,10 +33,12 @@ import {
 } from './delegated-dwn-store.js';
 import {
   ENBOX_MCP_SERVER_INSTRUCTIONS,
+  listVisibleMcpTools,
   MEMORY_MCP_TOOLS,
   MemoryMcpError,
   MemoryMcpServer,
   SAVE_CARD_URI,
+  UI_CARD_TOOLS,
 } from './mcp-server.js';
 import { resultText } from './presentation.js';
 import { MCP_APP_MIME_TYPE, SAVE_CARD_HTML } from './save-card.js';
@@ -413,11 +415,16 @@ async function buildConnectorConnectionBundle(
   };
 }
 
-function buildOpenApiSpecForConnector(baseUrl: string, token: string, entry: ConnectorRegistrationEntry) {
+function buildOpenApiSpecForConnector(
+  baseUrl: string,
+  token: string,
+  entry: ConnectorRegistrationEntry,
+  options?: { grantedScopes?: readonly string[]; background?: boolean },
+) {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const serverUrl = `${cleanBase}/mcp/c/${encodeURIComponent(token)}`;
   const paths: Record<string, unknown> = {};
-  for (const tool of MEMORY_MCP_TOOLS) {
+  for (const tool of listVisibleMcpTools(options)) {
     paths[`/tools/${tool.name}`] = {
       post: {
         operationId: tool.name,
@@ -1540,8 +1547,14 @@ export function mountRemoteMcpAndOAuthRoutes(
       return res.status(202).end();
     }
 
+    const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
     if (isJsonRpc && method === 'ping') return reply({});
-    if (method === 'tools/list') return reply({ tools: MEMORY_MCP_TOOLS, ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'public' } : {}) });
+    if (method === 'tools/list') {
+      return reply({
+        tools: mcpServer.listTools({ grantedScopes }),
+        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'private' } : {}),
+      });
+    }
     // The save card (MCP Apps): hosts that render it show the request and its progress inline.
     if (method === 'resources/list') {
       return reply({ resources: [{ uri: SAVE_CARD_URI, name: 'briand-save-card', title: 'Briand save request', mimeType: MCP_APP_MIME_TYPE }],
@@ -1573,7 +1586,7 @@ export function mountRemoteMcpAndOAuthRoutes(
     try {
       output = await mcpServer.callTool(toolName, toolArgs, {
         expectedGrantGeneration: claims.grant_generation,
-        grantedScopes: String(claims.scope || '').split(/\s+/).filter(Boolean),
+        grantedScopes,
         signal: controller.signal,
       });
     } catch (error) {
@@ -1596,7 +1609,10 @@ export function mountRemoteMcpAndOAuthRoutes(
             message: `${typeof output.headline === 'string' ? output.headline + '. ' : ''}${typeof output.message === 'string' ? output.message : 'Approve this request in Briand.'}` } } },
         } });
       }
-      return reply({ content: [{ type: 'text', text: resultText(output) }], structuredContent: output });
+      return reply({
+        content: [{ type: 'text', text: resultText(output, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+        structuredContent: output,
+      });
     }
     return res.json(output);
   };
@@ -1736,8 +1752,12 @@ export function mountRemoteMcpAndOAuthRoutes(
     try {
       checkMcpRateLimit(`mcp-openapi:${req.ip || 'unknown'}`, 60);
       const token = String(req.params.connectorToken || '').trim();
-      const { connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
-      return res.json(buildOpenApiSpecForConnector(baseUrl, token, connectorEntry));
+      const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
+      return res.json(buildOpenApiSpecForConnector(baseUrl, token, connectorEntry, {
+        grantedScopes,
+        background: Boolean(options.background),
+      }));
     } catch (err) {
       if (err instanceof OAuthEnrollmentError || err instanceof MemoryMcpError) {
         return res.status(err.status).json({
@@ -1906,7 +1926,7 @@ export function mountRemoteMcpAndOAuthRoutes(
 
   connectorApiRouter.post('/enroll', async (req, res, next) => {
     try {
-      const ownerDid = requireBrowserAccount(req);
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
       const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
       const body = (req.body || {}) as Record<string, unknown>;
       const requestedProtocols = Array.isArray(body.allowedProtocols)
@@ -1944,7 +1964,7 @@ export function mountRemoteMcpAndOAuthRoutes(
 
   connectorApiRouter.post('/:entryId/token', async (req, res, next) => {
     try {
-      const ownerDid = requireBrowserAccount(req);
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
       const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
       const entryId = String(req.params.entryId || '').trim();
       const entry = oauthIssuer.connectController.getConnectorById(entryId);
@@ -1960,7 +1980,7 @@ export function mountRemoteMcpAndOAuthRoutes(
 
   connectorApiRouter.post('/enroll/start', async (req, res, next) => {
     try {
-      const ownerDid = requireBrowserAccount(req);
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
       const body = (req.body || {}) as Record<string, unknown>;
       const clientId = String(body.clientId || 'claude-code').trim();
       const displayName = String(body.displayName || clientId).trim().slice(0, 120);
@@ -2025,7 +2045,7 @@ export function mountRemoteMcpAndOAuthRoutes(
 
   connectorApiRouter.post('/enroll/verify', async (req, res, next) => {
     try {
-      const ownerDid = requireBrowserAccount(req);
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
       const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
       const body = (req.body || {}) as Record<string, unknown>;
       const transactionId = String(body.transactionId || '').trim();
@@ -2086,9 +2106,9 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   });
 
-  connectorApiRouter.post('/proposals/:proposalId/verdict', (req, res, next) => {
+  connectorApiRouter.post('/proposals/:proposalId/verdict', async (req, res, next) => {
     try {
-      const ownerDid = requireBrowserAccount(req);
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
       const proposalId = String(req.params.proposalId || '');
       const body = (req.body || {}) as Record<string, unknown>;
       const verdict = body.verdict === 'confirmed' || body.verdict === 'dismissed' ? body.verdict : undefined;
@@ -2114,9 +2134,9 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   });
 
-  connectorApiRouter.post('/drafts/:draftId/verdict', (req, res, next) => {
+  connectorApiRouter.post('/drafts/:draftId/verdict', async (req, res, next) => {
     try {
-      const ownerDid = requireBrowserAccount(req);
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
       const draftId = String(req.params.draftId || '');
       const body = (req.body || {}) as Record<string, unknown>;
       const verdict = body.verdict === 'confirmed' || body.verdict === 'dismissed' ? body.verdict : undefined;
@@ -2142,9 +2162,28 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   });
 
-  connectorApiRouter.post('/:entryId/revoke', (req, res, next) => {
+  connectorApiRouter.post('/:entryId/modules/revoke', async (req, res, next) => {
     try {
-      const ownerDid = requireBrowserAccount(req);
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
+      const entryId = String(req.params.entryId || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const moduleUri = typeof body.module === 'string' ? body.module.trim() : '';
+      if (!moduleUri || moduleUri.length > 1024) {
+        throw new TurnError(400, 'Provide the module URI to revoke.');
+      }
+      const updated = oauthIssuer.connectController.revokeConnectorModule(ownerDid, entryId, moduleUri);
+      if (!updated) {
+        throw new TurnError(404, 'Active connector registration entry not found.');
+      }
+      res.json({ connector: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  connectorApiRouter.post('/:entryId/revoke', async (req, res, next) => {
+    try {
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
       const entryId = String(req.params.entryId || '');
       const revoked = oauthIssuer.revokeConnector(ownerDid, entryId);
       if (!revoked) {

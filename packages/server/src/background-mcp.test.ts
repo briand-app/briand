@@ -96,7 +96,8 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const pending = await rpcCall('job_status', { jobId: id });
     assert.equal(new URL(String(pending.approvalUrl)).origin, origin);
     assert.match(String(pending.approvalUrl), new RegExp(id + '$'));
-    assert.deepEqual((pending.job as any).result.permissionRequest, { modules: [STOCKS_PROTOCOL_URI], access: 'write', connectorName: entry.displayName });
+    assert.deepEqual(pending.permissionRequest, { modules: [STOCKS_PROTOCOL_URI], access: 'write', connectorName: entry.displayName });
+    assert.equal(pending.job, undefined, 'job_status returns lean top-level fields without raw job envelope');
     const installed = async (module: string) => (await f.ownerEnbox.dwn.modules.query({ filter: { module } })).modules?.length;
     assert.equal(await installed(STOCKS_PROTOCOL_URI), 0);
     await assert.rejects(workspace.authorizeJob(owner, id, [STOCKS_PROTOCOL_URI], 'write'));
@@ -151,7 +152,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     await workspace.authorizeJob(owner,String(lookup.jobId),[STOCKS_PROTOCOL_URI],'read');
     await done(String(lookup.jobId));
     const readStatus = await other.callTool('job_status',{jobId:lookup.jobId});
-    assert.deepEqual((readStatus.job as any).result.records.map((row:any) => row.data.symbol), ['GOOG']);
+    assert.deepEqual((readStatus.records as any[]).map((row:any) => row.data.symbol), ['GOOG']);
     assert.equal(grants.connectorModuleAccess(owner,sibling.spiffeId,sibling.grantGeneration,STOCKS_PROTOCOL_URI)?.write,false);
     const blockedWrite = await other.callTool('record_prepare',{protocol:STOCKS_PROTOCOL_URI,path,parentContextId,data:{symbol:'NEW',state:'watching'},sourceText:'Add NEW to my watchlist.',idempotencyKey:'read-only-write'});
     await permission(String(blockedWrite.jobId));
@@ -220,7 +221,9 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     assert.ok(mixed.items[0].facts.includes('$3,350.00'));
     await permission(String(mixed.jobId));
     const waiting = (await call('job_status', { jobId: mixed.jobId, waitSeconds: 1 })).result;
-    assert.deepEqual(waiting.structuredContent.job.result.permissionRequest.modules.sort(), [bills, budgets].sort(), 'one wallet request covers both collections');
+    assert.deepEqual(waiting.structuredContent.permissionRequest.modules.sort(), [bills, budgets].sort(), 'one wallet request covers both collections');
+    assert.equal(waiting.structuredContent.job, undefined);
+    assert.doesNotMatch(waiting.content[0].text, /"approvalUrl"/, 'UI card result text does not duplicate structuredContent JSON');
     assert.match(waiting.content[0].text, /^Save 2 bills and a budget: Rent, \$3,350\.00/);
     assert.match(waiting.content[0].text, /Waiting for the user to let Briand use (Bills and Budgets|Budgets and Bills) in their Enbox wallet\.\nGive the user this link to approve in Briand: http/);
 

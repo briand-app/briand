@@ -450,7 +450,8 @@ test('MCP safety framing, recursive scrubbing, session_checkpoint jobIds and job
 
     const waited = await mcp.callTool('job_status', { jobId: readJob.id, waitSeconds: 3 });
     assert.equal(waited.status, 'succeeded');
-    assert.deepEqual((waited.job as any).result.records, [{ id: 'rec-wait-1', data: { symbol: 'NVDA' } }]);
+    assert.equal(waited.job, undefined);
+    assert.deepEqual(waited.records, [{ id: 'rec-wait-1', data: { symbol: 'NVDA' } }]);
   } finally {
     runner.close();
     ledger.close();

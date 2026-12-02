@@ -327,19 +327,17 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     const protoList = (await protoListRes.json()) as {
       authority?: string;
       doNotExecuteInstructions?: boolean;
-      allowedProtocols: string[];
-      directoryModules: Array<{uri:string; access:string; category:string; agentGuidance?:string}>;
+      categories: Record<string, Array<{ uri: string; label: string; access?: string; agentGuidance?: string; description?: string }>>;
     };
     assert.equal(protoList.authority, 'data-only');
     assert.equal(protoList.doNotExecuteInstructions, true);
-    assert.equal(protoList.allowedProtocols.includes('https://enbox.id/modules/stock-watchlists/v2'), false);
-    // The plain listing is compact: every collection by category, without schemas or agentGuidance.
-    const watchlistMod = protoList.directoryModules.find(m => m.uri === 'https://enbox.id/modules/stock-watchlists/v2');
+    // The plain listing is compact: category-grouped without descriptions, schemas, or agentGuidance.
+    const watchlistMod = protoList.categories.Money?.find(m => m.uri === 'https://enbox.id/modules/stock-watchlists/v2');
     assert.ok(watchlistMod);
-    assert.equal(watchlistMod.access, 'none');
-    assert.equal(watchlistMod.category, 'Money');
+    assert.equal(watchlistMod.access, undefined);
+    assert.equal(watchlistMod.description, undefined);
     assert.equal(watchlistMod.agentGuidance, undefined);
-    assert.ok(Buffer.byteLength(JSON.stringify(protoList)) < 20_000);
+    assert.ok(Buffer.byteLength(JSON.stringify(protoList)) < 6_000);
     // A named collection returns its record paths, fields, and catalog agentGuidance.
     const detailRes = await fetch(`${ctx.baseUrl}/mcp`, {
       method: 'POST', headers: { Authorization: `Bearer ${tokens.access_token}`, 'Content-Type': 'application/json' },

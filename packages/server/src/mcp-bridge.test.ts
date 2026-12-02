@@ -826,9 +826,10 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.match(stagedUninstalled.result.structuredContent.jobId, /^job-/);
     const queuedStatus = await fetch(`${enrolled.connection.mcpUrl}/tools/job_status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: stagedUninstalled.result.structuredContent.jobId }) });
     assert.equal(queuedStatus.status, 200);
-    const queuedJob = (await queuedStatus.json()) as { job: { status: string; origin: { channel: string } } };
-    assert.ok(['queued', 'running', 'waiting_permission'].includes(queuedJob.job.status));
-    assert.equal(queuedJob.job.origin.channel, 'mcp');
+    const queuedJob = (await queuedStatus.json()) as { status: string; jobId: string; job?: unknown };
+    assert.ok(['queued', 'running', 'waiting_permission'].includes(queuedJob.status));
+    assert.equal(queuedJob.jobId, stagedUninstalled.result.structuredContent.jobId);
+    assert.equal(queuedJob.job, undefined);
 
     // Runtime schema invention is retired; authored definitions must enter the directory.
     const installCustomModRes = await fetch(enrolled.connection.mcpUrl, {

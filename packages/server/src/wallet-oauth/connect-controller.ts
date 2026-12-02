@@ -1411,6 +1411,25 @@ export class WalletConnectController {
     this.changes.emit(owner);
   }
 
+  /** Revokes a single per-module grant previously approved for this connector without disconnecting it. */
+  revokeConnectorModule(ownerDid: string, entryId: string, moduleUri: string): ConnectorRegistrationEntry | undefined {
+    const existing = this.getConnectorById(entryId);
+    if (!existing || existing.ownerDid !== ownerDid || existing.revokedAt) return undefined;
+    const nextModuleAccess = { ...(existing.moduleAccess ?? {}) };
+    delete nextModuleAccess[moduleUri];
+    const nextAllowedProtocols = existing.allowedProtocols.filter(uri => uri !== moduleUri);
+    const nowIso = new Date(this.now()).toISOString();
+    const updated: ConnectorRegistrationEntry = {
+      ...existing,
+      allowedProtocols: nextAllowedProtocols,
+      moduleAccess: Object.keys(nextModuleAccess).length ? nextModuleAccess : undefined,
+      updatedAt: nowIso,
+    };
+    this.upsertConnectorStmt.run(existing.entryId, ownerDid, existing.clientId, JSON.stringify(updated), nowIso);
+    this.changes.emit(ownerDid);
+    return updated;
+  }
+
   revokeConnectorEntry(
     ownerDid: string,
     entryId: string,

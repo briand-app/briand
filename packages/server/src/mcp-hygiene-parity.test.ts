@@ -1,0 +1,545 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import test from 'node:test';
+import express from 'express';
+import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { syntheticAccountProof } from '@briand/shared/synthetic-account';
+import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import { DwnPermissionGrant } from '@enbox/agent';
+import {
+  ENBOX_MCP_SERVER_INSTRUCTIONS,
+  InMemoryMcpStore,
+  listVisibleMcpTools,
+  MEMORY_MCP_TOOLS,
+  MemoryMcpServer,
+  SAVE_CARD_URI,
+  createDefaultLocalConnectorEntry,
+} from './mcp/mcp-server.js';
+import { resultText } from './mcp/presentation.js';
+import { mountRemoteMcpAndOAuthRoutes } from './mcp/remote-mcp-routes.js';
+import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
+import { InferenceAuth } from './inference-auth.js';
+import { BackgroundDwnStore } from './background-dwn-store.js';
+import { BackgroundJobLedger } from './background-jobs.js';
+import { BackgroundJobRunner } from './background-job-runner.js';
+import { BackgroundWorkspace } from './background-workspace.js';
+import type { CloudCoordinator } from './cloud-coordinator.js';
+import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+
+const STOCKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'stock-watchlists')!.definition.module;
+const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
+const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
+
+const until = async (check: () => boolean, explain: () => string, timeoutMs = 8000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting: ${explain()}`);
+};
+
+test('MCP upfront context budget, scope/background tool filtering, and zero duplicate JSON in resultText', async () => {
+  assert.equal(MEMORY_MCP_TOOLS.length, 13, 'advertises exactly the 13 consolidated tools');
+  const names: string[] = MEMORY_MCP_TOOLS.map(t => t.name);
+  for (const retired of ['record_get', 'session_checkpoint', 'job_answer', 'job_cancel', 'app_suggest']) {
+    assert.equal(names.includes(retired), false, `${retired} is hidden from tools/list`);
+  }
+  assert.equal(names.includes('job_respond'), true);
+
+  for (const tool of MEMORY_MCP_TOOLS) {
+    assert.ok(tool.title, `${tool.name} has top-level title`);
+    assert.equal('title' in tool.annotations, false, `${tool.name} does not duplicate annotations.title`);
+  }
+  for (const cardTool of ['record_prepare', 'module_install', 'job_status', 'job_respond', 'app_build', 'app_publish']) {
+    const def = MEMORY_MCP_TOOLS.find(t => t.name === cardTool) as { _meta?: { ui?: { resourceUri?: string } } };
+    assert.equal(def?._meta?.ui?.resourceUri, SAVE_CARD_URI, `${cardTool} advertises MCP Apps save card`);
+  }
+
+  const upfrontBytes = Buffer.byteLength(
+    JSON.stringify({ instructions: ENBOX_MCP_SERVER_INSTRUCTIONS, tools: MEMORY_MCP_TOOLS }),
+  );
+  assert.ok(upfrontBytes < 11_000, `upfront initialize + tools/list bytes (${upfrontBytes}) must stay under 11 KB`);
+
+  // Scope filtering & background capability filtering
+  const memoryReadOnly = listVisibleMcpTools({ grantedScopes: ['memory:read'], background: true }).map(t => t.name);
+  assert.deepEqual(memoryReadOnly.sort(), ['job_status', 'memory_recall', 'protocol_list']);
+  const noBackground = listVisibleMcpTools({ background: false }).map(t => t.name);
+  assert.equal(noBackground.includes('app_build'), false);
+  assert.equal(noBackground.includes('job_status'), false);
+  assert.equal(noBackground.includes('job_respond'), false);
+  assert.equal(noBackground.includes('memory_recall'), true);
+
+  // resultText emits concise prose + URLs/IDs for UI/job tools without duplicating JSON
+  const uiText = resultText(
+    {
+      status: 'waiting_permission',
+      committed: false,
+      jobId: 'job-abc',
+      headline: 'Save a task to Tasks',
+      items: [{ collection: 'Tasks', title: 'Buy milk', facts: ['To do'] }],
+      message: 'Waiting for the user to let Briand use Tasks in their Enbox wallet.',
+      approvalUrl: 'https://briand.example/?view=activity&job=job-abc',
+    },
+    { uiCard: true },
+  );
+  assert.match(uiText, /Save a task to Tasks: Buy milk, To do\./);
+  assert.match(uiText, /approval|approve in Briand: https:\/\/briand\.example/);
+  assert.doesNotMatch(uiText, /"approvalUrl"/);
+  assert.doesNotMatch(uiText, /"committed"/);
+
+  // Pure data tool resultText emits JSON once
+  const dataText = resultText({ authority: 'data-only', memories: [{ id: 'm1', content: 'Likes tea' }] });
+  assert.equal(JSON.parse(dataText).memories[0].content, 'Likes tea');
+});
+
+test('MCP hygiene: compact protocol_list, history query filtering, bounded session_search, pagination & batch memory_propose', async () => {
+  const ownerDid = 'did:dht:hygiene-owner-1';
+  const entry = await createDefaultLocalConnectorEntry({
+    ownerDid,
+    clientId: 'hygiene-client',
+    allowedProtocols: [ASSISTANT_PROTOCOL_URI, TASKS_URI],
+  });
+  const longMessage = `Alpha context ${'x'.repeat(2000)} target needle zebra ${'y'.repeat(2000)}`;
+  const store = new InMemoryMcpStore({
+    memories: [
+      {
+        id: 'mem-1',
+        content: 'User prefers dark mode in all editors',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+        slotKey: 'ui.theme',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'mem-2',
+        content: 'User previously lived in Austin before moving',
+        category: 'profile',
+        kind: 'fact',
+        status: 'superseded',
+        originClass: 'user',
+        slotKey: 'home.city',
+        createdAt: '2025-01-01T00:00:00Z',
+        updatedAt: '2025-06-01T00:00:00Z',
+      },
+      {
+        id: 'mem-3',
+        content: 'User owns a golden retriever named Maple',
+        category: 'fact',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+        createdAt: '2026-02-01T00:00:00Z',
+        updatedAt: '2026-02-01T00:00:00Z',
+      },
+    ],
+    sessions: [
+      {
+        id: 'conv-1',
+        title: 'Big research thread',
+        summary: 'S'.repeat(600),
+        updatedAt: '2026-03-01T00:00:00Z',
+        source: 'claude',
+        messages: [{ role: 'user', content: longMessage }],
+      },
+    ],
+    moduleRecords: Array.from({ length: 5 }, (_, idx) => ({
+      id: `task-${idx + 1}`,
+      protocol: TASKS_URI,
+      path: 'task',
+      data: { title: `Task ${idx + 1}`, state: 'todo' },
+      updatedAt: `2026-03-0${idx + 1}T00:00:00Z`,
+    })),
+  });
+  const mcp = new MemoryMcpServer({ ownerDid, connectorEntry: entry, store });
+
+  // 1. protocol_list no-arg is category-grouped and compact (< 6 KB vs 12.7 KB)
+  const browse = (await mcp.callTool('protocol_list', {})) as {
+    categories: Record<string, Array<{ uri: string; label: string; description?: string }>>;
+    allowedProtocols?: unknown;
+  };
+  assert.equal(browse.allowedProtocols, undefined);
+  assert.ok(browse.categories.Money?.length);
+  assert.ok(Buffer.byteLength(JSON.stringify(browse)) < 6_000, 'category-grouped protocol_list is under 6 KB');
+
+  // 2. protocol_list query caps at 8 results
+  const queried = (await mcp.callTool('protocol_list', { query: 'expenses bills money' })) as {
+    directoryModules: Array<{ uri: string }>;
+  };
+  assert.ok(queried.directoryModules.length > 0 && queried.directoryModules.length <= 8);
+
+  // 3. protocol_list detail supports optional path filtering & caps agentGuidance at 1000 chars
+  const detailPath = (await mcp.callTool('protocol_list', { module: 'stock-watchlists', path: 'watchlist/stock' })) as {
+    module: { agentGuidance?: string; paths: Array<{ path: string }> };
+  };
+  assert.deepEqual(detailPath.module.paths.map(p => p.path), ['watchlist/stock']);
+  assert.ok((detailPath.module.agentGuidance?.length ?? 0) <= 1_000);
+
+  // Multi-path module (>3 paths) omits tail shapes unless path is specified
+  const multiPathBundle = PROTOCOL_CATALOG.find(b => (b.capturePaths?.length ?? 0) > 3);
+  if (multiPathBundle) {
+    const multiDetail = (await mcp.callTool('protocol_list', { module: multiPathBundle.definition.module })) as {
+      next?: string;
+      module: { paths: Array<{ path: string; fieldsOmitted?: boolean }> };
+    };
+    assert.ok(multiDetail.next);
+    assert.equal(multiDetail.module.paths[3].fieldsOmitted, true);
+  }
+
+  // 4. memory_recall mode:'history' filters by query & omits repeated saving prose
+  const history = (await mcp.callTool('memory_recall', { query: 'Austin city', mode: 'history' })) as {
+    memories: Array<{ id: string }>;
+    moduleCapabilities?: { authorizedModules: string[]; saving?: string };
+  };
+  assert.deepEqual(history.memories.map(m => m.id), ['mem-2']);
+  assert.equal(history.moduleCapabilities?.saving, undefined);
+
+  // 5. session_search returns bounded summary + centered matchSnippet, never raw messages[]
+  const sessions = (await mcp.callTool('session_search', { query: 'needle zebra' })) as {
+    sessions: Array<{ id: string; summary: string; matchSnippet?: string; messageCount: number; messages?: unknown }>;
+  };
+  assert.equal(sessions.sessions.length, 1);
+  assert.equal(sessions.sessions[0].messages, undefined, 'never dumps raw messages[]');
+  assert.equal(sessions.sessions[0].messageCount, 1);
+  assert.ok(sessions.sessions[0].summary.length <= 300);
+  assert.match(sessions.sessions[0].matchSnippet ?? '', /needle zebra/);
+  assert.ok((sessions.sessions[0].matchSnippet?.length ?? 0) <= 300);
+
+  // 6. record_search supports cursor pagination AND recordId (folding record_get)
+  const page1 = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2 })) as {
+    records: Array<{ id: string }>;
+    matchedCount: number;
+    hasMore: boolean;
+    nextCursor?: string;
+  };
+  assert.deepEqual(page1.records.map(r => r.id), ['task-1', 'task-2']);
+  assert.equal(page1.matchedCount, 5);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.nextCursor, '2');
+
+  const page2 = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, cursor: page1.nextCursor })) as {
+    records: Array<{ id: string }>;
+    hasMore: boolean;
+    nextCursor?: string;
+  };
+  assert.deepEqual(page2.records.map(r => r.id), ['task-3', 'task-4']);
+  assert.equal(page2.hasMore, true);
+
+  const byId = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', recordId: 'task-3' })) as {
+    record: { id: string; data: { title: string } };
+  };
+  assert.equal(byId.record.id, 'task-3');
+  assert.equal(byId.record.data.title, 'Task 3');
+
+  // Backward-compat alias record_get still works silently
+  const legacyGet = (await mcp.callTool('record_get', { protocol: TASKS_URI, path: 'task', recordId: 'task-4' })) as {
+    record: { id: string };
+  };
+  assert.equal(legacyGet.record.id, 'task-4');
+
+  // 7. memory_propose supports items[] batch + conversationExternalId
+  const batch = (await mcp.callTool('memory_propose', {
+    idempotencyKey: 'batch-1',
+    conversationExternalId: 'ext-chat-42',
+    items: [
+      { content: 'Decided to ship PostgreSQL for analytics.', kind: 'decision' },
+      { content: 'Always format dates as ISO-8601.', kind: 'constraint' },
+    ],
+  })) as { status: string; stagedCount: number; results: Array<{ memory: { evidence: Array<{ conversationId?: string }> } }> };
+  assert.equal(batch.status, 'batch-staged');
+  assert.equal(batch.stagedCount, 2);
+  assert.equal(batch.results[0].memory.evidence[0]?.conversationId, 'ext-chat-42');
+});
+
+test('MCP parity: record_prepare updates with removeFields, atomic parent creation, timeZone repair, and job_respond', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const owner = f.owner.did.uri;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'parity-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'parity-jobs.sqlite'), secret: 'test-mcp-parity-ledger-secret-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(req, options?.assertActive),
+  } as unknown as CloudCoordinator;
+  const issuer = new OAuthIssuer({ masterKey: 'test-mcp-parity-key-at-least-32-bytes-long' });
+  const grants = issuer.connectController;
+  const entry = await grants.upsertConnectorEntry({
+    ownerDid: owner,
+    clientId: 'parity-client',
+    displayName: 'Parity Client',
+    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    allowedMemoryScopes: ['*'],
+  });
+  const workspace = new BackgroundWorkspace(coordinator, { connectorAccess: grants });
+  const mcp = new MemoryMcpServer({
+    ownerDid: owner,
+    connectorEntry: () => grants.getConnectorById(entry.entryId),
+    background: workspace,
+    store: new InMemoryMcpStore(),
+    siteOrigin: 'https://briand.example',
+  });
+
+  try {
+    workspace.start();
+    await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'collaboration')!, false);
+    await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'tasks')!);
+    await f.approveModule(f.stockBundle);
+    await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'events')!);
+    grants.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [TASKS_URI, STOCKS_URI, EVENTS_URI], 'write');
+
+    // 1. Create a task, then update it via record_prepare(operation:'update', recordId, removeFields)
+    const createJob = await mcp.callTool('record_prepare', {
+      idempotencyKey: 'create-task-1',
+      sourceText: 'Add a task to file taxes with notes about W-2 forms.',
+      items: [{ protocol: TASKS_URI, path: 'task', data: { title: 'File taxes', state: 'todo', notes: 'Gather W-2 forms' } }],
+    });
+    await until(() => ledger.get(owner, String(createJob.jobId)).status === 'succeeded', () => JSON.stringify(ledger.get(owner, String(createJob.jobId))));
+    const createdStatus = await mcp.callTool('job_status', { jobId: createJob.jobId }) as {
+      saved: number;
+      records: Array<{ recordId: string; status: string }>;
+      job?: unknown;
+    };
+    assert.equal(createdStatus.job, undefined);
+    assert.equal(createdStatus.saved, 1);
+    const taskId = createdStatus.records[0].recordId;
+    assert.ok(taskId);
+
+    const updateJob = await mcp.callTool('record_prepare', {
+      idempotencyKey: 'update-task-1',
+      sourceText: 'Mark my File taxes task as done and clear the notes.',
+      items: [{
+        protocol: TASKS_URI,
+        path: 'task',
+        operation: 'update',
+        recordId: taskId,
+        data: { state: 'done' },
+        removeFields: ['notes'],
+      }],
+    });
+    await until(() => ledger.get(owner, String(updateJob.jobId)).status === 'succeeded', () => JSON.stringify(ledger.get(owner, String(updateJob.jobId))));
+    const updatedTask = await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', recordId: taskId }) as {
+      record: { id: string; data: { title: string; state: string; notes?: string } };
+    };
+    assert.equal(updatedTask.record.data.title, 'File taxes', 'untouched field preserved');
+    assert.equal(updatedTask.record.data.state, 'done', 'updated field applied');
+    assert.equal(updatedTask.record.data.notes, undefined, 'removeFields cleared notes');
+
+    // 2. Atomic parent creation with deduplication across 2 children in one record_prepare batch
+    const atomicJob = await mcp.callTool('record_prepare', {
+      idempotencyKey: 'atomic-watchlist-1',
+      sourceText: 'Create an Energy watchlist and add XOM and CVX to it.',
+      items: [
+        { protocol: STOCKS_URI, path: 'watchlist/stock', parent: { path: 'watchlist', data: { name: 'Energy' } }, data: { symbol: 'XOM', state: 'watching' } },
+        { protocol: STOCKS_URI, path: 'watchlist/stock', parent: { path: 'watchlist', data: { name: 'Energy' } }, data: { symbol: 'CVX', state: 'watching' } },
+      ],
+    });
+    await until(() => ledger.get(owner, String(atomicJob.jobId)).status === 'succeeded', () => JSON.stringify(ledger.get(owner, String(atomicJob.jobId))));
+    const watchlists = await mcp.callTool('record_search', { protocol: STOCKS_URI, path: 'watchlist' }) as {
+      records: Array<{ contextId: string; data: { name: string } }>;
+    };
+    assert.equal(watchlists.records.length, 1, 'identical parent specs deduplicated into 1 watchlist');
+    assert.equal(watchlists.records[0].data.name, 'Energy');
+    const stocks = await mcp.callTool('record_search', { protocol: STOCKS_URI, path: 'watchlist/stock', parentContextId: watchlists.records[0].contextId }) as {
+      records: Array<{ data: { symbol: string } }>;
+    };
+    assert.deepEqual(stocks.records.map(r => r.data.symbol).sort(), ['CVX', 'XOM']);
+
+    // 3. timeZone completion turns wall-clock date-times into valid RFC 3339 offsets
+    const eventJob = await mcp.callTool('record_prepare', {
+      idempotencyKey: 'tz-event-1',
+      timeZone: 'America/Los_Angeles',
+      sourceText: 'Save dentist appointment on 2026-12-10 at 9am Pacific.',
+      items: [{
+        protocol: EVENTS_URI,
+        path: 'event',
+        data: { title: 'Dentist appointment', startsAt: '2026-12-10T09:00', endsAt: '2026-12-10T10:00' },
+      }],
+    });
+    assert.match(String(eventJob.jobId), /^job-/);
+    const queuedInput = ledger.input(owner, String(eventJob.jobId)) as {
+      timeZone?: string;
+      candidates: Array<{ data: { startsAt: string; endsAt: string; timeZone?: string } }>;
+    };
+    assert.equal(queuedInput.timeZone, 'America/Los_Angeles');
+    assert.equal(queuedInput.candidates[0].data.startsAt, '2026-12-10T09:00:00-08:00');
+    assert.equal(queuedInput.candidates[0].data.endsAt, '2026-12-10T10:00:00-08:00');
+    assert.equal(queuedInput.candidates[0].data.timeZone, 'America/Los_Angeles');
+
+    // 4. job_respond supports cancel and enforces apps:manage on action:'answer'
+    const cancelled = await mcp.callTool('job_respond', { jobId: eventJob.jobId, action: 'cancel' });
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.job, undefined);
+
+    await assert.rejects(
+      mcp.callTool(
+        'job_respond',
+        { jobId: eventJob.jobId, action: 'answer', answer: 'Use a calendar view' },
+        { grantedScopes: ['module:prepare'] },
+      ),
+      /scope/i,
+    );
+  } finally {
+    runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('OAuth & connector security: pre-signed auth code scope intersection, management auth on mutations, and single-module revoke', async () => {
+  const f = await createBackgroundDwnHarness();
+  const origin = 'http://127.0.0.1:5173';
+  const auth = new InferenceAuth({ audience: origin, managementVerifier: async () => true });
+  const oauthIssuer = new OAuthIssuer({
+    masterKey: 'test-oauth-security-master-key-at-least-32-bytes',
+  });
+  const app = express();
+  app.use((req, _res, next) => {
+    if (req.path.startsWith('/api/')) return express.json()(req, _res, next);
+    next();
+  });
+  app.post('/api/auth/challenge', (req, res) => res.json(auth.challenge(req, res)));
+  app.post('/api/auth/session', async (req, res, next) => {
+    try { res.json(await auth.establish(req, res, req.body)); } catch (err) { next(err); }
+  });
+  const registry = mountRemoteMcpAndOAuthRoutes(app, { auth, oauthIssuer });
+  app.use((err: { status?: number; message?: string; code?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(err.status ?? 500).json({ error: err.message ?? 'error', code: err.code });
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  try {
+    const owner = f.owner.did.uri;
+    const entry = await oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'scope-test-client',
+      displayName: 'Scope Test Client',
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI, TASKS_URI, STOCKS_URI],
+      allowedMemoryScopes: ['*'],
+    });
+    oauthIssuer.connectController.approveConnectorModules(
+      owner,
+      entry.spiffeId,
+      entry.grantGeneration,
+      [TASKS_URI, STOCKS_URI],
+      'write',
+    );
+
+    // 1. Pre-signed connector auth code intersects requestedScopes against connector token scopes
+    const restrictedToken = await oauthIssuer.mintConnectorAccessToken({
+      entry,
+      resource: `${baseUrl}/mcp`,
+      scope: 'memory:read module:read',
+    });
+    const codeVerifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+    const narrowedCode = await oauthIssuer.issuePreSignedConnectorAuthCode({
+      connectorToken: restrictedToken.accessToken,
+      expectedBaseResource: `${baseUrl}/mcp`,
+      resource: `${baseUrl}/mcp`,
+      clientId: 'oauth-client-1',
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+      requestedScopes: ['memory:read', 'apps:manage'],
+    });
+    const exchanged = await oauthIssuer.exchangeAuthorizationCode({
+      code: narrowedCode.code,
+      clientId: 'oauth-client-1',
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      codeVerifier,
+      resource: `${baseUrl}/mcp`,
+    });
+    assert.equal(exchanged.scope, 'memory:read', 'requested apps:manage dropped by intersection');
+
+    await assert.rejects(
+      oauthIssuer.issuePreSignedConnectorAuthCode({
+        connectorToken: restrictedToken.accessToken,
+        expectedBaseResource: `${baseUrl}/mcp`,
+        resource: `${baseUrl}/mcp`,
+        clientId: 'oauth-client-1',
+        redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+        codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+        requestedScopes: ['apps:manage'],
+      }),
+      /scope/i,
+      'disjoint requestedScopes rejected',
+    );
+
+    // 2. /api/connectors mutation routes enforce requireManagement (reject read-only browser tokens)
+    const { enbox } = await f.acquire();
+    const delegateDid = enbox.delegateDid!;
+    const signer = await (await enbox.agent.did.get({ didUri: delegateDid }))!.getSigner();
+    const chooseGrant = (moduleUri: string, method: string) =>
+      f.sessionPayload.delegateGrants.find(message => {
+        const g = DwnPermissionGrant.parse(message);
+        return g.scope.interface === 'Records' && 'module' in g.scope && g.scope.module === moduleUri && g.scope.method === method;
+      })!;
+    const readGrant = chooseGrant(ASSISTANT_PROTOCOL_URI, 'Read');
+    const mgmtGrant = chooseGrant(WORKSPACE_PROTOCOL_URI, 'Write');
+
+    const issueBrowserToken = async (grant: unknown) => {
+      const challenge = await (await fetch(`${baseUrl}/api/auth/challenge`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: '{}',
+      })).json();
+      const proof = await syntheticAccountProof(challenge, delegateDid, { ownerDid: owner, grant }, data => signer.sign({ data }));
+      const sessionRes = await fetch(`${baseUrl}/api/auth/session`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify(proof),
+      });
+      assert.equal(sessionRes.status, 200);
+      const verified = (await sessionRes.json()) as { token: string };
+      return verified.token;
+    };
+
+    const readOnlyToken = await issueBrowserToken(readGrant);
+    const mgmtToken = await issueBrowserToken(mgmtGrant);
+
+    for (const [path, body] of [
+      ['/api/connectors/enroll', { clientId: 'x' }],
+      [`/api/connectors/${entry.entryId}/token`, {}],
+      [`/api/connectors/${entry.entryId}/modules/revoke`, { module: TASKS_URI }],
+      [`/api/connectors/${entry.entryId}/revoke`, {}],
+    ] as const) {
+      const denied = await fetch(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: { Origin: origin, Authorization: `Bearer ${readOnlyToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(denied.status, 403, `${path} must reject read-only session with 403`);
+    }
+
+    // 3. Single-module revoke removes only TASKS_URI while keeping connector and STOCKS_URI active
+    const revokeModRes = await fetch(`${baseUrl}/api/connectors/${entry.entryId}/modules/revoke`, {
+      method: 'POST',
+      headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ module: TASKS_URI }),
+    });
+    assert.equal(revokeModRes.status, 200);
+    const revokeModJson = (await revokeModRes.json()) as {
+      connector: { revokedAt?: string; moduleAccess?: Record<string, string>; allowedProtocols: string[] };
+    };
+    assert.equal(revokeModJson.connector.revokedAt, undefined, 'connector remains active');
+    assert.equal(revokeModJson.connector.moduleAccess?.[TASKS_URI], undefined, 'revoked module removed from moduleAccess');
+    assert.equal(revokeModJson.connector.allowedProtocols.includes(TASKS_URI), false, 'revoked module removed from allowedProtocols');
+    assert.equal(revokeModJson.connector.moduleAccess?.[STOCKS_URI], 'write', 'sibling module grant preserved');
+  } finally {
+    await registry.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await f.close();
+  }
+});
