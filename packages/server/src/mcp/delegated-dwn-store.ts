@@ -9,6 +9,7 @@ import { AuthManager, MemoryStorage, type ConnectHandler, type ModulePermissionR
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
+import { DateSort } from '@enbox/dwn-sdk-js';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { DATA_PROTOCOL_URI, DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol';
 import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
@@ -25,6 +26,7 @@ import type { SealedDelegatePayload, WorkloadKeySealer } from '../wallet-oauth/w
 import {
   MemoryMcpError,
   type McpModuleRecord,
+  type McpSessionMessage,
   type McpSessionRecord,
   type MemoryMcpDataStore,
 } from './mcp-server.js';
@@ -873,7 +875,11 @@ export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRe
   const out: McpSessionRecord[] = [];
   const page = await enbox
     .using(AssistantProtocol)
-    .records.query('conversation', { from: enbox.connectedDid, pagination: { limit: 50 } });
+    .records.query('conversation', {
+      from: enbox.connectedDid,
+      dateSort: DateSort.CreatedDescending,
+      pagination: { limit: 50 },
+    });
   for await (const record of iterateRecordPage(page)) {
     const val = (await record.value()) as {
       title?: string;
@@ -887,6 +893,45 @@ export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRe
       updatedAt: String(val.updatedAt || record.timestamp || new Date().toISOString()),
     });
     if (out.length >= 200) break;
+  }
+  // Hydrate bounded recent messages (newest-first, then reversed per conversation) so
+  // session_search searches recent conversation content even when conversations lack summaries.
+  if (out.length) {
+    try {
+      const byConv = new Map<string, McpSessionMessage[]>();
+      const msgPage = await enbox
+        .using(AssistantProtocol)
+        .records.query('message', {
+          from: enbox.connectedDid,
+          dateSort: DateSort.CreatedDescending,
+          pagination: { limit: 100 },
+        });
+      let seen = 0;
+      for await (const rec of iterateRecordPage(msgPage)) {
+        const val = (await rec.value()) as { conversationId?: string; role?: string; content?: string; createdAt?: string };
+        const convId = typeof val?.conversationId === 'string' ? val.conversationId : '';
+        const role = val?.role === 'assistant' ? 'assistant' : val?.role === 'user' ? 'user' : undefined;
+        const content = typeof val?.content === 'string' ? val.content.trim().slice(0, 600) : '';
+        if (convId && role && content) {
+          const list = byConv.get(convId) ?? [];
+          if (list.length < 12) list.push({ role, content, ...(typeof val.createdAt === 'string' ? { createdAt: val.createdAt } : {}) });
+          byConv.set(convId, list);
+        }
+        if (++seen >= 300) break;
+      }
+      for (const session of out) {
+        const msgs = byConv.get(session.id);
+        if (msgs?.length) {
+          msgs.reverse();
+          session.messages = msgs;
+          if (!session.summary) {
+            session.summary = msgs.slice(-3).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 140)}`).join(' | ').slice(0, 300);
+          }
+        }
+      }
+    } catch {
+      // Fall back to conversation metadata if message read isn't available on this grant.
+    }
   }
   return out;
 }
@@ -957,7 +1002,7 @@ export async function queryModuleRecordsFromEnbox(
   protocol: string,
   path: string,
   allowDataCatalog: boolean,
-  limit = 50,
+  maxRecords = 500,
   parentContextId?: string,
 ): Promise<McpModuleRecord[]> {
   const bundle = await resolveCatalogBundleFromEnbox(enbox, protocol, allowDataCatalog);
@@ -973,41 +1018,48 @@ export async function queryModuleRecordsFromEnbox(
   if (enbox.delegateDid && !await hasCurrentModuleGrants(enbox, protocol, canonicalPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead])) {
     throw new MemoryMcpError('Renew module access in your wallet.', 403, 'REVOKED');
   }
-  const page = await enbox.dwn.records.query({
-    from: enbox.connectedDid,
-    filter: {
-      module: protocol,
-      modulePath: canonicalPath,
-      ...(parentContextId ? { contextId: parentContextId } : {}),
-      ...(pathDesc.schemaUri ? { schema: pathDesc.schemaUri } : {}),
-    },
-    pagination: { limit },
-  });
-  if (page.status.code >= 300) {
-    if (page.status.code === 401 || page.status.code === 403) {
-      throw Object.assign(new Error(page.status.detail || 'Unauthorized'), {
-        status: { code: page.status.code },
-      });
-    }
-    throw new MemoryMcpError('The DWN could not confirm this read.', 503, 'DWN_UNAVAILABLE');
-  }
-
+  const pageSize = Math.min(100, Math.max(1, maxRecords));
   const items: McpModuleRecord[] = [];
-  for (const rec of page.records) {
-    const raw =
-      rec.dataFormat === 'text/plain'
-        ? { text: await rec.data.text() }
-        : await rec.data.json();
-    items.push({
-      id: rec.id,
-      protocol,
-      path: canonicalPath,
-      ...(rec.contextId ? { contextId: rec.contextId } : {}),
-      ...(rec.parentId && rec.contextId ? { parentContextId: rec.contextId.split('/').slice(0,-1).join('/') } : {}),
-      data: unwrapCatalogRecordData(bundle, canonicalPath, raw),
-      updatedAt: rec.timestamp || rec.dateCreated,
+  let cursor: any = undefined;
+  let pages = 0;
+  do {
+    const page = await enbox.dwn.records.query({
+      from: enbox.connectedDid,
+      filter: {
+        module: protocol,
+        modulePath: canonicalPath,
+        ...(parentContextId ? { contextId: parentContextId } : {}),
+        ...(pathDesc.schemaUri ? { schema: pathDesc.schemaUri } : {}),
+      },
+      pagination: { limit: pageSize, ...(cursor ? { cursor } : {}) },
     });
-  }
+    if (page.status.code >= 300) {
+      if (page.status.code === 401 || page.status.code === 403) {
+        throw Object.assign(new Error(page.status.detail || 'Unauthorized'), {
+          status: { code: page.status.code },
+        });
+      }
+      throw new MemoryMcpError('The DWN could not confirm this read.', 503, 'DWN_UNAVAILABLE');
+    }
+    for (const rec of page.records) {
+      const raw =
+        rec.dataFormat === 'text/plain'
+          ? { text: await rec.data.text() }
+          : await rec.data.json();
+      items.push({
+        id: rec.id,
+        protocol,
+        path: canonicalPath,
+        ...(rec.contextId ? { contextId: rec.contextId } : {}),
+        ...(rec.parentId && rec.contextId ? { parentContextId: rec.contextId.split('/').slice(0,-1).join('/') } : {}),
+        data: unwrapCatalogRecordData(bundle, canonicalPath, raw),
+        updatedAt: rec.timestamp || rec.dateCreated,
+      });
+      if (items.length >= maxRecords) break;
+    }
+    cursor = page.cursor;
+    pages++;
+  } while (cursor && items.length < maxRecords && pages < 20);
   return items;
 }
 
@@ -1150,12 +1202,35 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
   async listSessions(): Promise<McpSessionRecord[]> {
     const live = await this.resolveLiveDelegate();
     if (!live) {
-      return (await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'conversation')).map(record => ({
-        id: record.id,
-        title: String(record.data.title || 'Conversation'),
-        summary: String(record.data.summary || ''),
-        updatedAt: String(record.data.updatedAt || record.updatedAt),
-      }));
+      const [conversations, messages] = await Promise.all([
+        this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'conversation'),
+        this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'message').catch(() => [] as BackgroundDataRecord[]),
+      ]);
+      const byConv = new Map<string, McpSessionMessage[]>();
+      for (const msg of messages.slice(-400)) {
+        const convId = typeof msg.data.conversationId === 'string' ? msg.data.conversationId : '';
+        const role = msg.data.role === 'assistant' ? 'assistant' : msg.data.role === 'user' ? 'user' : undefined;
+        const content = typeof msg.data.content === 'string' ? msg.data.content.trim().slice(0, 600) : '';
+        if (!convId || !role || !content) continue;
+        const list = byConv.get(convId) ?? [];
+        list.push({ role, content, ...(typeof msg.data.createdAt === 'string' ? { createdAt: msg.data.createdAt } : {}) });
+        if (list.length > 12) list.shift();
+        byConv.set(convId, list);
+      }
+      return conversations.map(record => {
+        const msgs = byConv.get(record.id);
+        const existingSummary = String(record.data.summary || '').trim();
+        const summary = existingSummary || (msgs?.length
+          ? msgs.slice(-3).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 140)}`).join(' | ').slice(0, 300)
+          : '');
+        return {
+          id: record.id,
+          title: String(record.data.title || 'Conversation'),
+          summary,
+          ...(msgs?.length ? { messages: msgs } : {}),
+          updatedAt: String(record.data.updatedAt || record.updatedAt),
+        };
+      });
     }
     return live.mode === 'enclave'
       ? (await this.options.enclaveReadExecutor!.executeDelegatedRead({
@@ -1191,7 +1266,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       });
       return result.moduleRecords ?? [];
     }
-    return this.withRemoteEnbox(live, enbox => queryModuleRecordsFromEnbox(enbox, protocol, path, scopes.includes(DATA_PROTOCOL_URI), 50, parentContextId));
+    return this.withRemoteEnbox(live, enbox => queryModuleRecordsFromEnbox(enbox, protocol, path, scopes.includes(DATA_PROTOCOL_URI), 500, parentContextId));
   }
 
   async listModuleRecords(protocol: string, path: string): Promise<McpModuleRecord[]> {

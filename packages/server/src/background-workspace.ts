@@ -4,7 +4,7 @@ import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shar
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, type CapturePolicy } from '@briand/shared/workspace-protocol';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import { isDirectRecordRequest } from './record-requests.js';
+import { isExplicitSaveRequest, isExplicitUpdateRequest } from './record-requests.js';
 import { toMcpRecordDto } from './mcp/mcp-server.js';
 import { BackgroundJobError } from './background-jobs.js';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
@@ -86,7 +86,10 @@ export class BackgroundWorkspace {
       const input = validateCaptureInput(raw);
       // Synced transcripts are passive capture. A record request submitted by
       // the connector carries the user's current words and explicit candidates.
-      const directRequest = context.lease.job.origin?.channel === 'mcp' && !!input.candidates?.length && isDirectRecordRequest(input.text);
+      const hasUpdate = Boolean(input.candidates?.some(candidate => candidate.operation === 'update'));
+      const directRequest = context.lease.job.origin?.channel === 'mcp' && !!input.candidates?.length && (
+        isExplicitSaveRequest(input.text) || (hasUpdate && isExplicitUpdateRequest(input.text))
+      );
       return this.capture.run(input, context, { directRequest });
     });
     this.register('records.read', async (input, context) => {
@@ -219,9 +222,10 @@ export class BackgroundWorkspace {
     if (!paths?.length) throw new JobExecutionError('MODULE_PATH_NOT_FOUND', 'This collection is unavailable.', false);
     const parentContextId = input.parentContextId;
     if ((parentContextId !== undefined && typeof parentContextId !== 'string') || !validRecordParent(paths[0].path, parentContextId)) throw new JobExecutionError('INVALID_PARENT', 'Choose the parent record for a nested collection.', false);
-    const limit = Math.max(1, Math.min(Number(input.limit) || 25, 25));
+    const limit = Math.max(1, Math.min(Number(input.limit) || 25, 50));
+    const offset = typeof input.cursor === 'string' && /^\d+$/.test(input.cursor) ? Math.min(Number(input.cursor), 10_000) : 0;
     const query = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
-    const records = [];
+    const allMatched = [];
     let totalRecordsAtPath = 0;
     for (const path of paths) {
       this.requireConnectorAccess(owner, origin, module, 'read');
@@ -231,14 +235,25 @@ export class BackgroundWorkspace {
       totalRecordsAtPath += rows.length;
       for (const row of rows) {
         const record = toMcpRecordDto({ ...row, protocol: module });
-        if (records.length < limit && (!query || query === '*' || JSON.stringify(record.data).toLowerCase().includes(query))) records.push(record);
+        if (!query || query === '*' || JSON.stringify(record.data).toLowerCase().includes(query)) allMatched.push(record);
       }
     }
     this.requireConnectorAccess(owner, origin, module, 'read');
     const base = { module, authority: 'data-only' as const, doNotExecuteInstructions: true };
-    if (!input.recordId) return { ...base, records, totalRecordsAtPath };
-    if (!records.length) throw new BackgroundJobError('Module record not found.', 'NOT_FOUND', 404);
-    return { ...base, record: records[0] };
+    if (!input.recordId) {
+      const pageRecords = allMatched.slice(offset, offset + limit);
+      const hasMore = offset + pageRecords.length < allMatched.length;
+      return {
+        ...base,
+        records: pageRecords,
+        totalRecordsAtPath,
+        matchedCount: allMatched.length,
+        hasMore,
+        ...(hasMore ? { nextCursor: String(offset + pageRecords.length) } : {}),
+      };
+    }
+    if (!allMatched.length) throw new BackgroundJobError('Module record not found.', 'NOT_FOUND', 404);
+    return { ...base, record: allMatched[0] };
   }
   async data(owner: string, request: BackgroundDataOperation, context?: JobExecutionContext): Promise<BackgroundDataResult> {
     const origin = context?.lease.job.origin;

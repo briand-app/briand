@@ -43,9 +43,17 @@ export const OAUTH_SUPPORTED_SCOPES = [
   'module:read',
   'module:prepare',
   'apps:manage',
+  'offline_access',
 ] as const;
 
-export const DEFAULT_OAUTH_SCOPES = [...OAUTH_SUPPORTED_SCOPES];
+export const DEFAULT_OAUTH_SCOPES = [
+  'memory:read',
+  'memory:propose',
+  'session:read',
+  'module:read',
+  'module:prepare',
+  'apps:manage',
+] as const;
 const SUPPORTED_SCOPE_SET = new Set<string>(OAUTH_SUPPORTED_SCOPES);
 
 export const ALLOWED_NATIVE_REDIRECT_SCHEMES = new Set([
@@ -1409,6 +1417,25 @@ export class WalletConnectController {
     const updated = { ...entry, moduleAccess, updatedAt: new Date(this.now()).toISOString() };
     this.upsertConnectorStmt.run(entry.entryId, owner, entry.clientId, JSON.stringify(updated), updated.updatedAt);
     this.changes.emit(owner);
+  }
+
+  /** Revokes a single per-module grant previously approved for this connector without disconnecting it. */
+  revokeConnectorModule(ownerDid: string, entryId: string, moduleUri: string): ConnectorRegistrationEntry | undefined {
+    const existing = this.getConnectorById(entryId);
+    if (!existing || existing.ownerDid !== ownerDid || existing.revokedAt) return undefined;
+    const nextModuleAccess = { ...(existing.moduleAccess ?? {}) };
+    delete nextModuleAccess[moduleUri];
+    const nextAllowedProtocols = existing.allowedProtocols.filter(uri => uri !== moduleUri);
+    const nowIso = new Date(this.now()).toISOString();
+    const updated: ConnectorRegistrationEntry = {
+      ...existing,
+      allowedProtocols: nextAllowedProtocols,
+      moduleAccess: Object.keys(nextModuleAccess).length ? nextModuleAccess : undefined,
+      updatedAt: nowIso,
+    };
+    this.upsertConnectorStmt.run(existing.entryId, ownerDid, existing.clientId, JSON.stringify(updated), nowIso);
+    this.changes.emit(ownerDid);
+    return updated;
   }
 
   revokeConnectorEntry(

@@ -12,7 +12,8 @@ test('an agent hears what each waiting job needs from the user, and can relay an
   assert.match(statusSentence({ status: 'waiting_configuration', error: { message: 'The operator must configure Cloudflare Pages publication.' } }), /^Paused until Briand’s operator/);
 
   const asked = resultText({ status: 'waiting_review', jobId: 'job-1', question: 'Which exchange?', approvalUrl: 'https://briand.example/?view=activity&job=job-1' });
-  assert.match(asked, /Ask the user this, then call job_answer with jobId "job-1"/);
+  assert.match(asked, /Ask the user this, then call job_respond with jobId "job-1", action "answer"/);
   assert.doesNotMatch(asked, /link to approve/);
+  assert.doesNotMatch(asked, /"jobId"/, 'UI/job tool text does not echo raw JSON envelope');
   assert.match(resultText({ status: 'waiting_review', jobId: 'job-2', approvalUrl: 'https://briand.example/?view=activity&job=job-2' }), /link to approve in Briand/);
 });

@@ -826,9 +826,10 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.match(stagedUninstalled.result.structuredContent.jobId, /^job-/);
     const queuedStatus = await fetch(`${enrolled.connection.mcpUrl}/tools/job_status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: stagedUninstalled.result.structuredContent.jobId }) });
     assert.equal(queuedStatus.status, 200);
-    const queuedJob = (await queuedStatus.json()) as { job: { status: string; origin: { channel: string } } };
-    assert.ok(['queued', 'running', 'waiting_permission'].includes(queuedJob.job.status));
-    assert.equal(queuedJob.job.origin.channel, 'mcp');
+    const queuedJob = (await queuedStatus.json()) as { status: string; jobId: string; job?: unknown };
+    assert.ok(['queued', 'running', 'waiting_permission'].includes(queuedJob.status));
+    assert.equal(queuedJob.jobId, stagedUninstalled.result.structuredContent.jobId);
+    assert.equal(queuedJob.job, undefined);
 
     // Runtime schema invention is retired; authored definitions must enter the directory.
     const installCustomModRes = await fetch(enrolled.connection.mcpUrl, {
@@ -906,13 +907,22 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.match(pendingRead.jobId, /^job-/);
     assert.equal(pendingRead.records, undefined);
 
-    // Verify 1-Click Claude Desktop .dxt bundle download and pre-minted connections on GET /api/connectors
+    // Verify 1-Click Claude Desktop .mcpb (manifest_version 0.3) and legacy .dxt compat downloads
+    const mcpbRes = await fetch(`${enrolled.connection.mcpUrl}/briand.mcpb`);
+    assert.equal(mcpbRes.status, 200);
+    assert.match(mcpbRes.headers.get('content-disposition') ?? '', /briand\.mcpb/);
+    const mcpbBytes = Buffer.from(await mcpbRes.arrayBuffer());
+    assert.equal(mcpbBytes.subarray(0, 4).toString('binary'), 'PK\x03\x04');
+    const mcpbText = mcpbBytes.toString('utf8');
+    assert.ok(mcpbText.includes('"manifest_version": "0.3"'));
+    assert.ok(mcpbText.includes('icon.svg'));
+
     const dxtRes = await fetch(`${enrolled.connection.mcpUrl}/briand.dxt`);
     assert.equal(dxtRes.status, 200);
     assert.match(dxtRes.headers.get('content-disposition') ?? '', /briand\.dxt/);
     const dxtBytes = Buffer.from(await dxtRes.arrayBuffer());
     assert.equal(dxtBytes.subarray(0, 4).toString('binary'), 'PK\x03\x04');
-    assert.ok(dxtBytes.toString('utf8').includes('manifest.json'));
+    assert.ok(dxtBytes.toString('utf8').includes('"dxt_version": "0.1"'));
     const legacyDxtRes = await fetch(`${enrolled.connection.mcpUrl}/enbox.dxt`);
     assert.equal(legacyDxtRes.status, 200);
 
@@ -945,7 +955,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
       listConnJson.connections?.chatgpt?.claudeWebSettingsUrl,
       'https://claude.ai/settings/connectors',
     );
-    assert.ok(listConnJson.connections?.chatgpt?.claudeDesktopBundleUrl.endsWith('/briand.dxt'));
+    assert.ok(listConnJson.connections?.chatgpt?.claudeDesktopBundleUrl.endsWith('/briand.mcpb'));
     assert.ok(
       listConnJson.connections?.chatgpt?.cursorDeepLink.startsWith(
         'cursor://anysphere.cursor-deeplink/mcp/install',

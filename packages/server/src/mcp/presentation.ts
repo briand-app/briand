@@ -29,17 +29,22 @@ export function requestItems(candidates: unknown): RequestItem[] {
   });
 }
 
-/** "Save 2 bills and a budget" / "Save 3 tasks to Tasks". */
+/** "Save 2 bills and a budget" / "Update a task in Tasks". */
 export function requestHeadline(candidates: unknown): string | undefined {
   if (!Array.isArray(candidates) || !candidates.length) return undefined;
   const rows = candidates.filter(isRecord);
+  if (!rows.length) return undefined;
   const modules = [...new Set(rows.map(row => String(row.module)))];
+  const allUpdates = rows.every(row => row.operation === 'update');
+  const hasUpdates = rows.some(row => row.operation === 'update');
+  const verb = allUpdates ? 'Update' : hasUpdates ? 'Save and update' : 'Save';
+  const prep = allUpdates ? ' in ' : ' to ';
   const kinds = [...new Set(rows.map(row => String(row.path)))].map(path => {
     const count = rows.filter(row => row.path === path).length, name = typeLabel(path).toLowerCase();
     return count === 1 ? `${/^[aeiou]/.test(name) ? 'an' : 'a'} ${name}` : `${count} ${plural(name)}`;
   });
   const list = kinds.length > 1 ? `${kinds.slice(0, -1).join(', ')} and ${kinds.at(-1)}` : kinds[0];
-  return `Save ${list}${modules.length === 1 ? ' to ' + labelFor(modules[0]) : ''}`;
+  return `${verb} ${list}${modules.length === 1 ? prep + labelFor(modules[0]) : ''}`;
 }
 
 /** The sentence a model needs about a background job's state. */
@@ -86,21 +91,56 @@ export function statusSentence(job: { status: string; kind?: string; result?: un
   }
 }
 
-/** Text content for a tool result: a plain summary and next step, then the data. */
-export function resultText(output: Record<string, unknown>): string {
+/**
+ * Text content for a tool result:
+ * - For UI/job tools (`uiCard: true` or responses carrying a `jobId`), emits a concise plain
+ *   summary, actionable URLs/IDs, and any fetched records — NEVER duplicating the entire JSON
+ *   envelope that already travels in `structuredContent`.
+ * - For pure data tools (`memory_recall`, `protocol_list`, `record_search`, `session_search`,
+ *   `app_list`), emits compact JSON once.
+ */
+export function resultText(output: Record<string, unknown>, options?: { uiCard?: boolean }): string {
   const lines: string[] = [];
   if (typeof output.headline === 'string') lines.push(output.headline + (Array.isArray(output.items) && output.items.length
     ? ': ' + (output.items as RequestItem[]).map(item => [item.title, ...item.facts].join(', ')).join('; ') : '') + '.');
   if (typeof output.message === 'string') lines.push(output.message);
   if (typeof output.question === 'string' && typeof output.jobId === 'string') {
-    lines.push(`Ask the user this, then call job_answer with jobId "${output.jobId}" and their answer.${typeof output.approvalUrl === 'string' ? ` They can also answer in Briand: ${output.approvalUrl}` : ''}`);
+    lines.push(`Ask the user this, then call job_respond with jobId "${output.jobId}", action "answer", and their answer.${typeof output.approvalUrl === 'string' ? ` They can also answer in Briand: ${output.approvalUrl}` : ''}`);
   } else if (typeof output.approvalUrl === 'string') {
     lines.push(`Give the user this link to approve in Briand: ${output.approvalUrl}`);
     if (typeof output.jobId === 'string') lines.push(`Then call job_status with jobId "${output.jobId}" and waitSeconds 30 to get the result.`);
   } else if (typeof output.jobId === 'string' && ['queued', 'running'].includes(String(output.status))) {
     lines.push(`Call job_status with jobId "${output.jobId}" and waitSeconds 30 for the result.`);
   }
-  return lines.length ? lines.join('\n') + '\n\n' + JSON.stringify(output) : JSON.stringify(output);
+  if (typeof output.publishedUrl === 'string') lines.push(`Published URL: ${output.publishedUrl}`);
+  else if (typeof output.previewUrl === 'string') lines.push(`Preview URL: ${output.previewUrl}`);
+  if (Array.isArray(output.records) && output.records.length && typeof output.jobId === 'string') {
+    // Include compact record results for text-only hosts (e.g. records.read or capture.records completion)
+    // without echoing the whole job metadata envelope.
+    lines.push(JSON.stringify({
+      records: output.records,
+      ...(typeof output.totalRecordsAtPath === 'number' ? { totalRecordsAtPath: output.totalRecordsAtPath } : {}),
+      ...(typeof output.hasMore === 'boolean' ? { hasMore: output.hasMore } : {}),
+      ...(typeof output.nextCursor === 'string' ? { nextCursor: output.nextCursor } : {}),
+    }));
+  } else if (isRecord(output.record) && typeof output.jobId === 'string') {
+    lines.push(JSON.stringify({ record: output.record }));
+  }
+  if (lines.length) {
+    if (options?.uiCard || typeof output.jobId === 'string') {
+      if (typeof output.jobId === 'string' && !lines.some(line => line.includes(String(output.jobId)))) {
+        lines.push(`jobId: ${output.jobId} (status: ${String(output.status ?? 'unknown')})`);
+      }
+      return lines.join('\n');
+    }
+    // Non-job tools that carry a short status message (e.g. conversation_sync): return concise text + key IDs.
+    const meta: Record<string, unknown> = {};
+    for (const key of ['status', 'sessionId', 'externalId', 'draftId', 'approvalUrl', 'stagedCount']) {
+      if (output[key] !== undefined) meta[key] = output[key];
+    }
+    return Object.keys(meta).length ? `${lines.join('\n')}\n${JSON.stringify(meta)}` : lines.join('\n');
+  }
+  return JSON.stringify(output);
 }
 
 /** Schema errors as instructions a model can act on: "state must be one of due, paid; remove unknown field note". */

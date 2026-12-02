@@ -1,12 +1,12 @@
 /**
- * The MCP Apps card for Briand requests (`ui://briand/save-card-v1.html`). Hosts that support
- * MCP Apps (Claude, ChatGPT, VS Code, Goose, Gemini Enterprise) render it under the tool call:
- * what is being saved, the approval link and live progress. When the request settles it tells
- * the model through `ui/update-model-context`, so the conversation can continue without the
- * user retyping anything. Hosts without MCP Apps use the tool's text result instead.
+ * The MCP Apps card for Briand requests (`ui://briand/save-card-v2.html`). Hosts that support
+ * MCP Apps (Claude, ChatGPT, VS Code, Cursor, Goose, Gemini Enterprise) render it inline under
+ * the tool call: what is being saved or built, the approval link, live progress, and interactive
+ * actions (answering an app-builder question or cancelling a pending request). Includes a
+ * lightweight `window.openai` fallback for ChatGPT Skybridge hosts.
  *
- * Self-contained by design: no external scripts, styles or network access (the default CSP),
- * and every value from a result is written with textContent.
+ * Self-contained by design: no external scripts, styles, or network access (empty CSP), and
+ * every dynamic value is written with textContent.
  */
 import { BRIAND_MARK_SVG } from './brand.js';
 
@@ -56,9 +56,13 @@ export const SAVE_CARD_HTML = `<!doctype html>
   li strong { font-weight: 600; }
   .chip { font-size: 12.5px; padding: 1px 8px; border-radius: 99px; background: var(--bg-soft); color: var(--ink-2); }
   .collection { margin-left: auto; font-size: 12px; color: var(--ink-2); }
+  .question-form { display: flex; gap: 8px; align-items: center; }
+  .question-form input { flex: 1; min-width: 0; font: inherit; font-size: 13.5px; padding: 8px 11px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   button, a.button { font: inherit; font-weight: 600; font-size: 13.5px; border-radius: 9px; padding: 8px 14px; cursor: pointer; border: 1px solid var(--line); background: var(--bg); color: var(--ink); text-decoration: none; }
   button.primary, a.button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  button.subtle { color: var(--ink-2); }
+  button:disabled { opacity: .55; cursor: default; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -67,16 +71,21 @@ export const SAVE_CARD_HTML = `<!doctype html>
   <header><span class="mark">${BRIAND_MARK_SVG}</span><div><p class="brand">Briand<span>.</span></p><h1 id="headline">Briand request</h1></div></header>
   <p class="status" id="status"><span class="dot"></span><span id="status-text">Waiting for Briand…</span></p>
   <ul id="items" hidden></ul>
+  <form class="question-form" id="answer-form" hidden>
+    <input id="answer-input" type="text" maxlength="2000" placeholder="Type your answer…" autocomplete="off" aria-label="Answer to Briand">
+    <button class="primary" type="submit" id="answer-submit">Send answer</button>
+  </form>
   <div class="actions">
     <button class="primary" id="approve" hidden>Review in Briand</button>
     <button id="continue" hidden>Tell the assistant</button>
     <a class="button" id="open" target="_blank" rel="noopener noreferrer" hidden>Open</a>
+    <button class="subtle" id="cancel" type="button" hidden>Cancel</button>
   </div>
 </main>
 <script>
 (() => {
   const host = window.parent;
-  let nextId = 1, state = {}, polling = null, pollDelay = 4000, pollInFlight = false, pollErrors = 0, reported = '';
+  let nextId = 1, state = {}, polling = null, pollDelay = 4000, pollInFlight = false, pollErrors = 0, reported = '', mcpAppsReady = false, actionBusy = false;
   const pending = new Map();
   const send = (message) => host.postMessage(Object.assign({ jsonrpc: '2.0' }, message), '*');
   const request = (method, params) => new Promise((resolve, reject) => {
@@ -88,6 +97,36 @@ export const SAVE_CARD_HTML = `<!doctype html>
   const waiting = (status) => status === 'waiting_permission' || status === 'waiting_review';
   const busy = (status) => status === 'queued' || status === 'running';
   const safeUrl = (u) => typeof u === 'string' && (/^https:\/\//i.test(u) || /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(u)) ? u : '';
+
+  async function callHostTool(name, args) {
+    if (mcpAppsReady) {
+      return request('tools/call', { name, arguments: args });
+    }
+    if (window.openai && typeof window.openai.callTool === 'function') {
+      const res = await window.openai.callTool(name, args);
+      if (res && typeof res === 'object' && ('structuredContent' in res || 'isError' in res)) return res;
+      return { structuredContent: res && typeof res === 'object' ? res : {} };
+    }
+    return request('tools/call', { name, arguments: args });
+  }
+  async function openHostLink(url) {
+    if (mcpAppsReady) {
+      try { await request('ui/open-link', { url }); return; } catch (_) {}
+    }
+    if (window.openai && typeof window.openai.openExternal === 'function') {
+      try { await window.openai.openExternal({ href: url }); return; } catch (_) {}
+    }
+    window.open(url, '_blank', 'noopener');
+  }
+  async function sendHostFollowUp(text) {
+    if (mcpAppsReady) {
+      try { await request('ui/message', { role: 'user', content: { type: 'text', text } }); return true; } catch (_) {}
+    }
+    if (window.openai && typeof window.openai.sendFollowUpMessage === 'function') {
+      try { await window.openai.sendFollowUpMessage({ prompt: text }); return true; } catch (_) {}
+    }
+    return false;
+  }
 
   function resize() {
     send({ method: 'ui/notifications/size-changed', params: { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight } });
@@ -120,13 +159,19 @@ export const SAVE_CARD_HTML = `<!doctype html>
       list.append(row);
     }
     list.hidden = !list.children.length;
+    const hasQuestion = s.status === 'waiting_review' && typeof s.question === 'string' && Boolean(s.question.trim()) && Boolean(s.jobId);
+    $('answer-form').hidden = !hasQuestion;
+    $('answer-submit').disabled = actionBusy;
     const safeApproval = safeUrl(s.approvalUrl);
     $('approve').hidden = !(waiting(s.status) && safeApproval);
-    $('approve').textContent = s.status === 'waiting_permission' ? 'Allow in Briand' : 'Review in Briand';
+    $('approve').textContent = s.status === 'waiting_permission' ? 'Allow in Briand' : hasQuestion ? 'Answer in Briand' : 'Review in Briand';
+    $('approve').className = hasQuestion ? '' : 'primary';
     const published = safeUrl(s.publishedUrl);
     const link = published || safeUrl(s.previewUrl);
     $('open').hidden = !link;
     if (link) { $('open').href = link; $('open').textContent = published ? 'Open app' : 'Open preview'; }
+    $('cancel').hidden = !((waiting(s.status) || busy(s.status)) && s.jobId);
+    $('cancel').disabled = actionBusy;
     $('continue').hidden = !(reported && (s.status === 'succeeded' || s.status === 'cancelled' || s.status === 'failed'));
     resize();
   }
@@ -135,7 +180,9 @@ export const SAVE_CARD_HTML = `<!doctype html>
     if (reported === key || !state.jobId || busy(state.status) || waiting(state.status)) return;
     reported = key;
     const text = 'Briand update for request ' + state.jobId + ': ' + (state.message || state.status) + (state.headline ? ' (' + state.headline + ')' : '');
-    try { await request('ui/update-model-context', { content: [{ type: 'text', text }], structuredContent: { jobId: state.jobId, status: state.status, message: state.message } }); } catch (_) {}
+    if (mcpAppsReady) {
+      try { await request('ui/update-model-context', { content: [{ type: 'text', text }], structuredContent: { jobId: state.jobId, status: state.status, message: state.message } }); } catch (_) {}
+    }
     render();
   }
   function accept(result) {
@@ -148,7 +195,10 @@ export const SAVE_CARD_HTML = `<!doctype html>
     }
     pollErrors = 0;
     const data = result.structuredContent || {};
-    state = Object.assign({}, state, data, { error: '' });
+    const next = Object.assign({}, state, data, { error: '' });
+    if (data.status && data.status !== 'waiting_review') delete next.question;
+    if (data.status && !waiting(data.status)) delete next.approvalUrl;
+    state = next;
     render();
     report();
     if ((waiting(state.status) || busy(state.status)) && state.jobId) startPolling(); else stopPolling();
@@ -160,7 +210,7 @@ export const SAVE_CARD_HTML = `<!doctype html>
       if (pollInFlight) return schedulePoll(started);
       pollInFlight = true;
       try {
-        accept(await request('tools/call', { name: 'job_status', arguments: { jobId: state.jobId } }));
+        accept(await callHostTool('job_status', { jobId: state.jobId, waitSeconds: 20 }));
       } catch (_) {
         pollErrors += 1;
         if (pollErrors >= 3) { stopPolling(); return; }
@@ -184,13 +234,64 @@ export const SAVE_CARD_HTML = `<!doctype html>
   $('approve').addEventListener('click', async () => {
     const target = safeUrl(state.approvalUrl);
     if (!target) return;
-    try { await request('ui/open-link', { url: target }); }
-    catch (_) { window.open(target, '_blank', 'noopener'); }
+    await openHostLink(target);
+  });
+  $('open').addEventListener('click', (event) => {
+    const target = safeUrl($('open').href);
+    if (!target) return;
+    if (mcpAppsReady || (window.openai && typeof window.openai.openExternal === 'function')) {
+      event.preventDefault();
+      void openHostLink(target);
+    }
+  });
+  $('answer-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const answer = $('answer-input').value.trim();
+    if (!answer || !state.jobId || actionBusy) return;
+    actionBusy = true;
+    render();
+    try {
+      const res = await callHostTool('job_respond', { jobId: state.jobId, action: 'answer', answer });
+      $('answer-input').value = '';
+      accept(res);
+    } catch (_) {
+      state = Object.assign({}, state, { error: 'Could not send your answer. You can also reply in Briand.' });
+      render();
+    } finally {
+      actionBusy = false;
+      render();
+    }
+  });
+  $('cancel').addEventListener('click', async () => {
+    if (!state.jobId || actionBusy) return;
+    actionBusy = true;
+    render();
+    try {
+      accept(await callHostTool('job_respond', { jobId: state.jobId, action: 'cancel' }));
+    } catch (_) {
+      state = Object.assign({}, state, { error: 'Could not cancel this request.' });
+      render();
+    } finally {
+      actionBusy = false;
+      render();
+    }
   });
   $('continue').addEventListener('click', async () => {
     const text = state.status === 'succeeded' ? 'Done in Briand. ' + (state.message || '') : 'I handled the Briand request. ' + (state.message || '');
-    try { await request('ui/message', { role: 'user', content: { type: 'text', text: text.trim() } }); $('continue').hidden = true; resize(); } catch (_) {}
+    if (await sendHostFollowUp(text.trim())) {
+      $('continue').hidden = true;
+      resize();
+    }
   });
+
+  function syncOpenAiGlobals() {
+    if (!window.openai) return;
+    if (window.openai.theme) applyContext({ theme: window.openai.theme });
+    if (window.openai.toolOutput && typeof window.openai.toolOutput === 'object') {
+      accept({ structuredContent: window.openai.toolOutput });
+    }
+  }
+  window.addEventListener('openai:set_globals', syncOpenAiGlobals);
 
   window.addEventListener('message', (event) => {
     if (event.source !== host) return;
@@ -212,14 +313,19 @@ export const SAVE_CARD_HTML = `<!doctype html>
 
   request('ui/initialize', {
     protocolVersion: '2026-01-26',
-    appInfo: { name: 'briand-save-card', version: '1.0.0' },
-    clientInfo: { name: 'briand-save-card', version: '1.0.0' },
+    appInfo: { name: 'briand-save-card', version: '2.0.0' },
+    clientInfo: { name: 'briand-save-card', version: '2.0.0' },
     appCapabilities: { availableDisplayModes: ['inline'] },
   }).then((result) => {
+    mcpAppsReady = true;
     applyContext(result && result.hostContext);
     send({ method: 'ui/notifications/initialized', params: {} });
     render();
-  }).catch(() => render());
+  }).catch(() => {
+    syncOpenAiGlobals();
+    render();
+  });
+  syncOpenAiGlobals();
   new ResizeObserver(resize).observe(document.body);
 })();
 </script>

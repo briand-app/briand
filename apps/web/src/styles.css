@@ -938,6 +938,10 @@ code { font-family: var(--mono); font-size: .88em; }
 .connection-row h3 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .connection-scope { margin-top: 8px; font-size: 13px; color: var(--ink-2); line-height: 1.6; }
 .connection-scope strong { color: var(--ink); font-weight: 600; }
+.connection-modules { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.pill-remove { display: inline-flex; align-items: center; justify-content: center; margin-left: 4px; padding: 2px; border: 0; border-radius: 999px; background: transparent; color: inherit; opacity: .7; cursor: pointer; }
+.pill-remove:hover:not(:disabled) { opacity: 1; background: rgba(0, 0, 0, .08); }
+.pill-remove:disabled { opacity: .4; cursor: default; }
 .connection-row .card-actions { margin-top: 0; flex-shrink: 0; }
 .connection-row.revoked { opacity: .7; }
 .trust-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; }
