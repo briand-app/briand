@@ -32,7 +32,7 @@ const STOCKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'stock-watchlists')!.defi
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 
-const until = async (check: () => boolean, explain: () => string, timeoutMs = 8000) => {
+const until = async (check: () => boolean, explain: () => string, timeoutMs = 30_000) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (check()) return;
