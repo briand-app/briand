@@ -124,6 +124,11 @@ export class BackgroundJobLedger {
         next_run_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS background_schedules_due ON background_schedules(enabled, next_run_at);
+      CREATE TABLE IF NOT EXISTS background_owner_activity (
+        owner_did TEXT PRIMARY KEY,
+        last_activity_at INTEGER NOT NULL,
+        last_dream_at INTEGER NOT NULL DEFAULT 0
+      );
     `);
     // Parent IDs were formerly kept only in the encrypted payload. New builds
     // can retrieve their publication directly, including after queue restarts.
@@ -261,6 +266,10 @@ export class BackgroundJobLedger {
     const id = `job-${randomUUID()}`;
     this.db.prepare(`INSERT INTO background_jobs(id,owner_did,kind,idempotency_key,request_hash,payload,status,max_attempts,available_at,created_at,updated_at,parent_job_id)
       VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?)`).run(id, owner, input.kind, key, hash, this.seal(owner, id, 'payload', payload), maxAttempts, availableAt, now, now, input.parentId ?? null);
+    if (['assistant.turn', 'capture.records', 'capture.undo', 'conversation.sync', 'memory.propose'].includes(input.kind)) {
+      this.db.prepare(`INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at) VALUES(?,?,0)
+        ON CONFLICT(owner_did) DO UPDATE SET last_activity_at=MAX(background_owner_activity.last_activity_at,excluded.last_activity_at)`).run(owner, now);
+    }
     const row = this.row(owner, id); this.event(row); return row;
   }
   enqueue(input: EnqueueJob): BackgroundJob { return this.transaction(() => this.publicJob(this.insert(input))); }
@@ -531,6 +540,34 @@ export class BackgroundJobLedger {
     });
   }
 
+  recordOwnerActivity(owner: string, at = this.now()): void {
+    const clean = boundedText(owner, 'owner', 2048);
+    this.db.prepare(`INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at) VALUES(?,?,0)
+      ON CONFLICT(owner_did) DO UPDATE SET last_activity_at=MAX(background_owner_activity.last_activity_at,excluded.last_activity_at)`).run(clean, at);
+  }
+  recordDreamCompleted(owner: string, at = this.now()): void {
+    const clean = boundedText(owner, 'owner', 2048);
+    this.db.prepare(`INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at) VALUES(?,?,?)
+      ON CONFLICT(owner_did) DO UPDATE SET last_dream_at=MAX(background_owner_activity.last_dream_at,excluded.last_dream_at)`).run(clean, at, at);
+  }
+  getOwnerActivity(owner: string): { lastActivityAt: number; lastDreamAt: number } {
+    const row = this.db.prepare('SELECT last_activity_at,last_dream_at FROM background_owner_activity WHERE owner_did=?').get(owner) as { last_activity_at?: number; last_dream_at?: number } | undefined;
+    return { lastActivityAt: Number(row?.last_activity_at ?? 0), lastDreamAt: Number(row?.last_dream_at ?? 0) };
+  }
+  /** Creates a recurring schedule only if this ID does not exist yet (preserving user overrides). */
+  ensureSchedule(input: { ownerDid: string; id: string; kind: BackgroundJobKind; title: string; input: unknown; intervalMs: number; enabled: boolean }): BackgroundSchedule {
+    const existing = this.db.prepare('SELECT owner_did FROM background_schedules WHERE id=?').get(input.id) as { owner_did?: string } | undefined;
+    if (existing) {
+      if (existing.owner_did !== input.ownerDid) throw new BackgroundJobError('Schedule not found.', 'SCHEDULE_NOT_FOUND', 404);
+      return this.listSchedules(input.ownerDid).find(schedule => schedule.id === input.id)!;
+    }
+    return this.upsertSchedule(input);
+  }
+  getScheduleInput(owner: string, id: string): unknown {
+    const row = this.db.prepare('SELECT * FROM background_schedules WHERE owner_did=? AND id=?').get(owner, id) as Row | undefined;
+    if (!row) return undefined;
+    return this.unseal(owner, row.id, 'schedule', row.payload).input;
+  }
   upsertSchedule(input: { ownerDid: string; id: string; kind: BackgroundJobKind; title: string; input: unknown; intervalMs: number; enabled: boolean }): BackgroundSchedule {
     boundedText(input.ownerDid, 'owner', 2048); boundedText(input.id, 'schedule ID', 160); boundedText(input.title, 'schedule title', 160);
     if (!input.ownerDid.startsWith('did:') || !BACKGROUND_JOB_KINDS.includes(input.kind) || !Number.isSafeInteger(input.intervalMs) || input.intervalMs < 60_000 || input.intervalMs > 31 * 86400_000) throw new BackgroundJobError('Invalid refresh schedule.', 'INVALID_SCHEDULE');

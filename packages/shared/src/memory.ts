@@ -31,6 +31,31 @@ export interface MemoryCandidate {
   replacesId?: string;
 }
 
+export type MemoryArchiveReason = 'expired' | 'merged' | 'reconciled';
+export type MemoryDreamMode = 'auto' | 'review';
+
+export interface MemoryDreamConfig {
+  enabled: boolean;
+  intervalHours: number;
+  mode: MemoryDreamMode;
+}
+
+export interface MemoryDreamState {
+  schemaVersion: 1;
+  config: MemoryDreamConfig;
+  watermarkAt?: string;
+  lastDreamAt?: string;
+  lastTraceId?: string;
+  lastStatus?: 'completed' | 'skipped' | 'waiting_permission' | 'failed';
+  lastSummary?: string;
+}
+
+export const DEFAULT_MEMORY_DREAM_CONFIG: Readonly<MemoryDreamConfig> = {
+  enabled: true,
+  intervalHours: 12,
+  mode: 'auto',
+};
+
 export interface MemoryRecord {
   id: string;
   content: string;
@@ -47,6 +72,18 @@ export interface MemoryRecord {
   provenance?: SpiffeActorProvenance;
   sourceConversationId?: string;
   sourceMessageId?: string;
+  /** Optional consolidation salience score (0..1). */
+  salience?: number;
+  /** Optional MemDream lexical recall index terms (sanitized, lowercase). */
+  keywords?: string[];
+  /** Optional ISO-8601 expiration timestamp for time-bounded facts. */
+  expiresAt?: string;
+  /** Trace ID of the dream consolidation cycle that last created or updated this memory. */
+  consolidationId?: string;
+  /** ISO-8601 timestamp of the last dream consolidation cycle touching this memory. */
+  lastConsolidatedAt?: string;
+  /** Reversible archival reason assigned by memory consolidation. */
+  archiveReason?: MemoryArchiveReason;
   updatedAt?: string;
   createdAt?: string;
 }
@@ -99,16 +136,11 @@ const normalize = (text: string) =>
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 
-/** Deterministic credential & secret leak guardrail for ambient memory and MCP boundaries.
- * Blocks raw secrets (`API keys`, `passwords`, `private keys`, `seed phrases`, `bearer tokens`)
- * without blocking legitimate personal, financial, or health context. */
-export function detectCredentialLeak(text: string): {
+function detectPlainCredentialLeak(text: string): {
   leaked: boolean;
   kind?: CredentialLeakKind;
   reason?: string;
 } {
-  if (typeof text !== 'string' || !text.trim()) return { leaked: false };
-
   if (
     /\b(?:sk-(?:proj-|or-|ant-)?[\w-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{32,}|xox[baprs]-[0-9A-Za-z-]{16,})\b/.test(
       text,
@@ -148,6 +180,77 @@ export function detectCredentialLeak(text: string): {
     )
   ) {
     return { leaked: true, kind: 'password-assignment', reason: 'Detected raw password or passphrase.' };
+  }
+
+  return { leaked: false };
+}
+
+function decodeBase64Ascii(token: string): string | undefined {
+  try {
+    const padded = token.length % 4 === 0 ? token : token + '='.repeat(4 - (token.length % 4));
+    const decoded =
+      typeof atob === 'function'
+        ? atob(padded)
+        : typeof Buffer !== 'undefined'
+          ? Buffer.from(padded, 'base64').toString('latin1')
+          : undefined;
+    if (!decoded || decoded.length < 12) return undefined;
+    let printable = 0;
+    for (let i = 0; i < decoded.length; i++) {
+      const code = decoded.charCodeAt(i);
+      if ((code >= 0x20 && code <= 0x7e) || code === 0x09 || code === 0x0a || code === 0x0d) printable++;
+    }
+    return printable / decoded.length >= 0.85 ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function decodeHexAscii(token: string): string | undefined {
+  if (token.length < 24 || token.length % 2 !== 0) return undefined;
+  let out = '';
+  let printable = 0;
+  for (let i = 0; i < token.length; i += 2) {
+    const code = Number.parseInt(token.slice(i, i + 2), 16);
+    if (!Number.isFinite(code)) return undefined;
+    if ((code >= 0x20 && code <= 0x7e) || code === 0x09 || code === 0x0a || code === 0x0d) printable++;
+    out += String.fromCharCode(code);
+  }
+  return out.length >= 12 && printable / out.length >= 0.85 ? out : undefined;
+}
+
+/** Deterministic credential & secret leak guardrail for ambient memory, dreaming, and MCP boundaries.
+ * Blocks raw secrets (`API keys`, `passwords`, `private keys`, `seed phrases`, `bearer tokens`)
+ * including base64/hex-obfuscated secrets without blocking legitimate personal, financial, or health context. */
+export function detectCredentialLeak(text: string): {
+  leaked: boolean;
+  kind?: CredentialLeakKind;
+  reason?: string;
+} {
+  if (typeof text !== 'string' || !text.trim()) return { leaked: false };
+  const direct = detectPlainCredentialLeak(text);
+  if (direct.leaked) return direct;
+
+  // Bounded check for base64- or hex-encoded secret smuggling.
+  const b64Matches = text.match(/[A-Za-z0-9+/]{24,512}={0,2}/g);
+  if (b64Matches) {
+    for (const token of b64Matches.slice(0, 8)) {
+      const decoded = decodeBase64Ascii(token);
+      if (decoded) {
+        const check = detectPlainCredentialLeak(decoded);
+        if (check.leaked) return check;
+      }
+    }
+  }
+  const hexMatches = text.match(/\b(?:[0-9a-f]{2}){16,256}\b/gi);
+  if (hexMatches) {
+    for (const token of hexMatches.slice(0, 8)) {
+      const decoded = decodeHexAscii(token);
+      if (decoded) {
+        const check = detectPlainCredentialLeak(decoded);
+        if (check.leaked) return check;
+      }
+    }
   }
 
   return { leaked: false };
@@ -229,8 +332,25 @@ function resolveOriginClass(
   return 'user';
 }
 
+export function sanitizeMemoryKeywords(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim().toLowerCase().replace(/[^\p{L}\p{N}\s:._-]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+    if (cleaned.length < 2 || seen.has(cleaned) || detectCredentialLeak(cleaned).leaked) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= 16) break;
+  }
+  return out.length ? out : undefined;
+}
+
+const ARCHIVE_REASONS = new Set<MemoryArchiveReason>(['expired', 'merged', 'reconciled']);
+
 /** Normalizes legacy flat memory records seamlessly into confirmed user memories
- * while validating bitemporal, evidence, and SPIFFE provenance fields. */
+ * while validating bitemporal, evidence, consolidation, and SPIFFE provenance fields. */
 export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): NormalizedMemoryRecord<T> {
   const resolvedKind = resolveKind(record.kind, record.category);
   const resolvedStatus: MemoryStatus = statuses.has(record.status as MemoryStatus)
@@ -248,6 +368,14 @@ export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): Normal
     typeof record.sourceConversationId === 'string' ? record.sourceConversationId : undefined,
     typeof record.sourceMessageId === 'string' ? record.sourceMessageId : undefined,
   );
+  const keywords = sanitizeMemoryKeywords(record.keywords);
+  const salience =
+    typeof record.salience === 'number' && Number.isFinite(record.salience)
+      ? Math.max(0, Math.min(1, Number(record.salience.toFixed(3))))
+      : undefined;
+  const archiveReason = ARCHIVE_REASONS.has(record.archiveReason as MemoryArchiveReason)
+    ? (record.archiveReason as MemoryArchiveReason)
+    : undefined;
 
   return {
     ...record,
@@ -256,6 +384,9 @@ export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): Normal
     originClass: resolvedOrigin,
     ...(slotKey ? { slotKey } : { slotKey: undefined }),
     evidence,
+    ...(keywords ? { keywords } : { keywords: undefined }),
+    ...(salience !== undefined ? { salience } : { salience: undefined }),
+    ...(archiveReason ? { archiveReason } : { archiveReason: undefined }),
     ...(validProvenance ? { provenance: validProvenance } : {}),
   };
 }
@@ -386,9 +517,18 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
       const tokens = new Set(words(memory.content));
       const slotTokens = memory.slotKey ? words(memory.slotKey.replace(/[:._-]+/g, ' ')) : [];
       for (const token of slotTokens) tokens.add(token);
+      const keywordTokens = new Set<string>();
+      if (Array.isArray(memory.keywords)) {
+        for (const kw of memory.keywords) {
+          for (const token of words(kw.replace(/[:._-]+/g, ' '))) keywordTokens.add(token);
+        }
+      }
 
       let baseScore = 0;
-      for (const term of terms) if (tokens.has(term)) baseScore += 3;
+      for (const term of terms) {
+        if (tokens.has(term)) baseScore += 3;
+        else if (keywordTokens.has(term)) baseScore += 2;
+      }
       if (memory.category === 'profile' || memory.category === 'preference') baseScore += 1;
       if (generalRecall) baseScore += 1;
 
@@ -403,6 +543,7 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
     .sort(
       (a, b) =>
         b.score - a.score ||
+        (b.memory.salience ?? 0.5) - (a.memory.salience ?? 0.5) ||
         memoryDate(b.memory).localeCompare(memoryDate(a.memory)) ||
         a.index - b.index,
     );

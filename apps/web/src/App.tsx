@@ -2918,6 +2918,7 @@ export default function App() {
             memories={memories}
             conversations={conversations}
             connected={!!status?.connected}
+            ownerDid={browser.did}
             loading={loadingData}
             busy={busy}
             memoryBusy={memoryBusy}
@@ -2927,6 +2928,7 @@ export default function App() {
             onHide={memory => void hideMemory(memory)}
             onForget={memory => void forgetMemory(memory)}
             onOpenConversation={conversationId => void selectConversation(conversationId)}
+            onMemoriesChanged={() => void refreshData()}
           />}
 
           {workspaceView === 'connections' && <Suspense fallback={<PanelFallback label="Loading connected tools…" />}>

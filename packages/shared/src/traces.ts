@@ -268,6 +268,43 @@ export interface MemoryExtractTrace {
   createdAt: string;
 }
 
+export interface MemoryDreamActionRecord {
+  type: 'added' | 'merged' | 'reconciled' | 'archived' | 'enriched' | 'flagged_conflict' | 'staged_review';
+  memoryId?: string;
+  supersededMemoryIds?: string[];
+  content?: string;
+  previousContent?: string;
+  slotKey?: string;
+  keywords?: string[];
+  reason: string;
+  applied: boolean;
+}
+
+export interface MemoryDreamTrace {
+  schemaVersion: 1;
+  traceId: string;
+  kind: 'memory.dream';
+  conversationId?: string;
+  status: 'completed' | 'skipped' | 'waiting_permission' | 'failed' | 'cancelled';
+  skipReason?: string;
+  mode: 'auto' | 'review';
+  trigger: 'schedule' | 'manual';
+  conversationsScanned: number;
+  memoriesScanned: number;
+  recordsScanned: number;
+  probesRun: number;
+  probesMissed: number;
+  skippedBlockedConversations?: number;
+  actions: MemoryDreamActionRecord[];
+  summary: string;
+  model?: string;
+  usage?: TraceUsage;
+  durationMs?: number;
+  error?: TraceErrorInfo;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface TraceChunkRecord {
   schemaVersion: 1;
   traceId: string;
@@ -287,6 +324,7 @@ export type AnyTraceRecord = (
   | AppPublishTrace
   | CaptureTrace
   | MemoryExtractTrace
+  | MemoryDreamTrace
 ) & {
   id?: string;
   chunked?: boolean;

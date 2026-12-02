@@ -47,7 +47,7 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
   const waiting = (job: BackgroundJob) => (job.status === 'waiting_permission' || job.status === 'waiting_review') && !reviews.some(review => review.jobId === job.id);
   const actionable = jobId ? [] : jobs.filter(waiting);
   const isPlumbingJob = (job: BackgroundJob) =>
-    ['assistant.turn', 'capture.records', 'apps.suggest'].includes(job.kind)
+    ['assistant.turn', 'capture.records', 'apps.suggest', 'memory.dream'].includes(job.kind)
     && (job.status === 'succeeded' || job.status === 'cancelled');
   const recentAll = jobId ? jobs : jobs.filter(job => job.status !== 'waiting_permission' && job.status !== 'waiting_review');
   const recentVisible = jobId ? recentAll : recentAll.filter(job => !isPlumbingJob(job));

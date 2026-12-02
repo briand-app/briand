@@ -30,6 +30,7 @@ import { MicroAppService, validateAppBuild, validateAppPublish, type AppPublishe
 import type { AppDataSources } from './app-data-sources.js';
 import { currentUsageScope } from './usage-meter.js';
 import { BackgroundSyncService } from './background-sync.js';
+import { MemoryDreamService } from './memory-dream-service.js';
 
 /** Wallet operations this slow are logged, so a slow spell names its cause. */
 const SLOW_DATA_MS = 2000;
@@ -59,10 +60,11 @@ export class BackgroundWorkspace {
   readonly listingChanges = new OwnerChangeListeners();
   readonly inference?: InferenceProvider;
   readonly microapps: MicroAppService;
+  readonly memoryDream: MemoryDreamService;
   private readonly connectorAccess?: ConnectorAccess;
   /** How long a request may sit fully decided before looking at the list continues it. */
   private readonly decidedGraceMs: number;
-  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[] } = {}) {
+  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[]; canRunDream?: (ownerDid: string) => boolean } = {}) {
     this.connectorAccess = options.connectorAccess;
     this.decidedGraceMs = options.decidedGraceMs ?? 20_000;
     // No usage allowance is enforced; every background model call must still be attributed to an account.
@@ -104,6 +106,7 @@ export class BackgroundWorkspace {
     this.register('apps.suggest', (input, context) => this.suggestApps(input, context));
     const searchTools = options.searchTools ? () => options.searchTools!().map(tool => ({ ...tool, execute: (args: Record<string, unknown>, context: Parameters<typeof tool.execute>[1]) => { attributed(); return tool.execute(args, context); } })) : undefined;
     const chat = new BackgroundChatService(this, {
+      safety: options.safety,
       attachmentAnalyzer: options.attachmentAnalyzer ? { analyze: (input, context) => { attributed(); return options.attachmentAnalyzer!.analyze(input, context); } } : undefined,
       imageGenerator: options.imageGenerator ? { model: options.imageGenerator.model, generate: (input, context) => { attributed(); return options.imageGenerator!.generate(input, context); } } : undefined,
       codeSandbox: options.codeSandbox,
@@ -134,6 +137,8 @@ export class BackgroundWorkspace {
     const sync = new BackgroundSyncService(this);
     this.register('conversation.sync', (input, context) => sync.conversation(input, context));
     this.register('memory.propose', (input, context) => sync.memory(input, context));
+    this.memoryDream = new MemoryDreamService(this, { safety: options.safety, canRunDream: options.canRunDream });
+    this.register('memory.dream', (input, context) => this.memoryDream.run(input, context));
   }
   register(kind: BackgroundJobKind, handler: BackgroundJobHandler): void {
     this.coordinator.jobRunner.register(kind, async (input, context) => {
@@ -314,7 +319,7 @@ export class BackgroundWorkspace {
       'apps.suggest': 'Find useful apps', 'apps.build': 'Build your app', 'apps.publish': 'Publish your app',
       'apps.refresh': 'Refresh app data',
       'records.read': 'Read saved records', 'module.access': 'Allow module access',
-      'conversation.sync': 'Sync connected conversation', 'memory.propose': 'Save memory proposal',
+      'conversation.sync': 'Sync connected conversation', 'memory.propose': 'Save memory proposal', 'memory.dream': 'Consolidate memories',
     };
     const job = this.coordinator.jobs.enqueue({ ownerDid: owner, kind, title: titles[kind], input, idempotencyKey: `${kind}:${requestId}`, origin, parentId });
     this.coordinator.jobRunner.tick();
@@ -324,6 +329,8 @@ export class BackgroundWorkspace {
     if (!Number.isSafeInteger(input.grantGeneration) || input.grantGeneration < 1 || input.envelope?.ownerDid !== owner || input.envelope?.contextId !== BACKGROUND_CONTEXT_ID || input.envelope?.grantGeneration !== input.grantGeneration || !Array.isArray(input.allowedProtocols) || input.allowedProtocols.some(uri => typeof uri !== 'string' || !/^https:\/\//.test(uri) || uri.length > 2048)) throw new JobExecutionError('INVALID_BACKGROUND_SESSION', 'Provide a sealed background session for this account.', false);
     await this.coordinator.storeMachineDelegatedSession({ ownerDid: owner, contextId: BACKGROUND_CONTEXT_ID, ...input });
     const status = await this.data(owner, { operation: 'status' });
+    // Enable periodic 12h memory consolidation by default for active background sessions (preserving explicit user overrides).
+    try { this.memoryDream.ensureDefaultSchedule(owner); } catch { /* Best-effort schedule setup. */ }
     return status;
   }
   async authorizeJob(

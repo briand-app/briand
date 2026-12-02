@@ -212,6 +212,37 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
   });
   router.get('/schedules', (req, res) => res.json({ schedules: workspace.coordinator.jobs.listSchedules(owner(req)) }));
   router.delete('/schedules/:id', (req, res) => { workspace.coordinator.jobs.deleteSchedule(owner(req), string(req.params.id, 'schedule ID')); res.json({ ok: true }); });
+  router.get('/memory/dream', async (req, res) => {
+    res.json(await workspace.memoryDream.getOverview(owner(req)));
+  });
+  router.post('/memory/dream/run', (req, res) => {
+    exact(req.body, ['requestId', 'mode']);
+    const requestId = req.body.requestId !== undefined ? string(req.body.requestId, 'request ID', 160) : `manual-${Date.now()}`;
+    const mode = req.body.mode === 'review' ? 'review' : req.body.mode === 'auto' ? 'auto' : undefined;
+    if (req.body.mode !== undefined && !mode) throw new TurnError(400, 'Choose "auto" or "review" mode.');
+    const job = workspace.memoryDream.runNow(owner(req), requestId, mode);
+    res.status(202).json({ job });
+  });
+  router.put('/memory/dream/schedule', async (req, res) => {
+    exact(req.body, ['enabled', 'intervalHours', 'mode']);
+    if (req.body.enabled !== undefined && typeof req.body.enabled !== 'boolean') throw new TurnError(400, 'enabled must be a boolean.');
+    if (req.body.intervalHours !== undefined && (!Number.isInteger(req.body.intervalHours) || req.body.intervalHours < 1 || req.body.intervalHours > 720)) {
+      throw new TurnError(400, 'Choose an interval between 1 hour and 30 days.');
+    }
+    if (req.body.mode !== undefined && req.body.mode !== 'auto' && req.body.mode !== 'review') {
+      throw new TurnError(400, 'Choose "auto" or "review" mode.');
+    }
+    res.json(await workspace.memoryDream.updateSchedule(owner(req), {
+      ...(req.body.enabled !== undefined ? { enabled: req.body.enabled } : {}),
+      ...(req.body.intervalHours !== undefined ? { intervalHours: req.body.intervalHours } : {}),
+      ...(req.body.mode !== undefined ? { mode: req.body.mode } : {}),
+    }));
+  });
+  router.post('/memory/dream/restore', async (req, res) => {
+    exact(req.body, ['memoryId']);
+    const memory = await workspace.memoryDream.restoreMemory(owner(req), string(req.body.memoryId, 'memory ID', 200));
+    res.json({ memory });
+  });
   router.use((error: unknown, _req: Request, _res: unknown, next: (error?: unknown) => void) => {
     if (error instanceof JobWaitError) return next(Object.assign(new TurnError(error.status === 'waiting_permission' ? 403 : error.status === 'waiting_configuration' ? 503 : 409, error.message), { code: error.code }));
     if (error instanceof JobExecutionError) return next(Object.assign(new TurnError(error.retryable ? 503 : 422, error.message), { code: error.code }));

@@ -26,6 +26,7 @@ import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { mountRemoteMcpAndOAuthRoutes } from './mcp/remote-mcp-routes.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 import { BackgroundWorkspace } from './background-workspace.js';
+import { MIN_DREAM_CREDITS_MICROS } from './memory-dream-service.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { ChangeFeed } from './change-feed.js';
 import type { AppPublisher } from './microapp-service.js';
@@ -139,7 +140,19 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  app.locals.coordinator=coordinator;
  const activeCodeSandbox = codeSandbox ?? new LocalCodeSandboxRunner({ useBwrap: production ? 'required' : 'auto' });
  const activeWebFetchTool = webFetchTool ?? (() => createWebFetchTool());
- const backgroundWorkspace = new BackgroundWorkspace(coordinator, { connectorAccess: activeOAuthIssuer.connectController, inference, safety, attachmentAnalyzer, imageGenerator, codeSandbox: activeCodeSandbox, webFetchTool: activeWebFetchTool, searchTools, publisher: appPublisher, dataSources, requireSafety: production, dataSourceUrl: publicIssuerUrl ? `${publicIssuerUrl.replace(/\/+$/, '')}/api/app-data` : undefined, appModelVariants });
+ const canRunDream = entitlementLedger
+  ? (ownerDid: string): boolean => {
+      try {
+        const spent = usageLedger?.accountSpentMicros(ownerDid) ?? 0;
+        const st = entitlementLedger.getAccountStatus(ownerDid, spent, false);
+        if (!st.entitlementsEnforced) return true;
+        return !st.suspended && st.vmSeatActive && st.llmRemainingMicros >= MIN_DREAM_CREDITS_MICROS;
+      } catch {
+        return false;
+      }
+    }
+  : undefined;
+ const backgroundWorkspace = new BackgroundWorkspace(coordinator, { connectorAccess: activeOAuthIssuer.connectController, inference, safety, attachmentAnalyzer, imageGenerator, codeSandbox: activeCodeSandbox, webFetchTool: activeWebFetchTool, searchTools, publisher: appPublisher, dataSources, requireSafety: production, dataSourceUrl: publicIssuerUrl ? `${publicIssuerUrl.replace(/\/+$/, '')}/api/app-data` : undefined, appModelVariants, canRunDream });
  app.locals.backgroundWorkspace = backgroundWorkspace;
  backgroundWorkspace.start();
  app.locals.oauthIssuer=activeOAuthIssuer;
