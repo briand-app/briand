@@ -253,7 +253,7 @@ export class MicroAppArtifactStore {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: bodyStr,
-            signal: AbortSignal.timeout(120_000),
+            signal: AbortSignal.timeout(180_000),
           });
         } catch (error) {
           const transient = error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError');

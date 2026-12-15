@@ -283,7 +283,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     // Checks normally answer in seconds, but a machine fresh from a cold start has been seen to take most of a
     // minute, and a slow answer is better than a false alarm. Reads and writes reach the owner's DWN and can take
     // longer still. A build runs up to a minute in the sandbox before it answers.
-    this.requestTimeouts = { check: 45_000, data: 90_000, build: 150_000, ...options.machineRequestTimeouts };
+    this.requestTimeouts = { check: 45_000, data: 90_000, build: 240_000, ...options.machineRequestTimeouts };
     this.slowOperationMs = options.slowOperationMs ?? 2000;
     this.beforeMachineWake = options.beforeMachineWake;
     this.now = options.now ?? (() => new Date().toISOString());

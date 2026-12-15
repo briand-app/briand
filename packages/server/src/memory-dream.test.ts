@@ -53,7 +53,7 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  let nowMs = Date.parse('2026-12-01T00:00:00Z');
+  let nowMs = Date.now();
   const ledger = new BackgroundJobLedger({ path: join(f.dir, 'dream-idle-jobs.sqlite'), secret: 'dream-idle-secret-key-at-least-32-bytes', now: () => nowMs });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   let workerCalls = 0;

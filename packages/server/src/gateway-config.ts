@@ -7,7 +7,7 @@ import { DEFAULT_APP_VISUAL_QA_MODEL } from './inference.js';
  * alternative entrypoints can build a config from an explicit environment.
  */
 export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
-  const defaultModel = env.OPENROUTER_MODEL || 'deepseek/deepseek-v4.1-flash-1017';
+  const defaultModel = env.OPENROUTER_MODEL || 'deepseek/deepseek-v4.1-flash-1214';
   const defaultAppModel = 'thinkingmachines/inkling-2-small';
   const appFallback = env.OPENROUTER_APP_MODEL || defaultAppModel;
   const models = {
@@ -78,6 +78,10 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     appHostingUrl: (env.BRIAND_APPS_HOST_URL || '').replace(/\/+$/, ''),
     appHostingPublicDomain: (env.ENBOX_APPS_PUBLIC_DOMAIN || '').trim().toLowerCase(),
     codeSandboxUrl: (env.BRIAND_CODE_SANDBOX_URL || '').trim().replace(/\/+$/, ''),
+    workerIdleTimeoutSeconds: (() => {
+      const parsed = Number(env.ENBOX_WORKER_IDLE_SECONDS);
+      return Number.isFinite(parsed) && parsed >= 5 ? Math.floor(parsed) : undefined;
+    })(),
   };
 }
 

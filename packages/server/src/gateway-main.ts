@@ -325,6 +325,7 @@ export async function startGateway(
     lotsRootDir: cfg.lotsRootDir,
     connectorDelegate,
     oauthMasterKey: cfg.oauthMasterKey || undefined,
+    ...(cfg.workerIdleTimeoutSeconds ? { idleTimeoutSeconds: cfg.workerIdleTimeoutSeconds } : {}),
     ...(deps.fetch ? { fetchImpl: deps.fetch } : {}),
   });
   const feedbackStore = new FeedbackStore({

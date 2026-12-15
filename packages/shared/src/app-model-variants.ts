@@ -12,8 +12,8 @@ export const APP_MODEL_VARIANT_CATALOG: readonly AppModelVariant[] = [
   { id: 'qwen4', label: 'Qwen4 Max (plan + code)', appPlanning: 'qwen/qwen4-max', appCode: 'qwen/qwen4-max' },
   { id: 'hydrogen-inkling', label: 'Gemini 4 Hydrogen + Inkling 2 Small', appPlanning: 'google/gemini-4-hydrogen', appCode: 'thinkingmachines/inkling-2-small' },
   { id: 'inkling-small', label: 'Inkling 2 Small (plan + code)', appPlanning: 'thinkingmachines/inkling-2-small', appCode: 'thinkingmachines/inkling-2-small' },
-  { id: 'deepseek-inkling-mini', label: 'DeepSeek V4.1 Flash + Inkling 2 Mini', appPlanning: 'deepseek/deepseek-v4.1-flash-1017', appCode: 'thinkingmachines/inkling-2-mini' },
-  { id: 'deepseek', label: 'DeepSeek V4.1 Flash (plan + code)', appPlanning: 'deepseek/deepseek-v4.1-flash-1017', appCode: 'deepseek/deepseek-v4.1-flash-1017' },
+  { id: 'deepseek-inkling-mini', label: 'DeepSeek V4.1 Flash + Inkling 2 Mini', appPlanning: 'deepseek/deepseek-v4.1-flash-1214', appCode: 'thinkingmachines/inkling-2-mini' },
+  { id: 'deepseek', label: 'DeepSeek V4.1 Flash (plan + code)', appPlanning: 'deepseek/deepseek-v4.1-flash-1214', appCode: 'deepseek/deepseek-v4.1-flash-1214' },
 ];
 
 export function resolveAppModelVariants(raw: string | undefined): AppModelVariant[] {
