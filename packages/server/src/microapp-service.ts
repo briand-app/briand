@@ -376,9 +376,13 @@ export class MicroAppService {
         const description = approvedPlan ?? parseGeneratedJson(planResponse!.content);
         if (!isRecord(description)) throw new JobExecutionError('INVALID_APP_SPEC', 'The model did not produce a valid app description.');
         const structuredQuestions = sanitizeAppQuestions(description);
-        if (structuredQuestions) {
+        const hasCompletePlan =
+          typeof description.name === 'string' &&
+          typeof description.description === 'string' &&
+          isRecord(description.workflow);
+        if (structuredQuestions && !(input.interactive !== true && hasCompletePlan)) {
           if (input.interactive !== true) {
-            throw new JobExecutionError('INVALID_APP_SPEC', 'Direct mode is active (interactive is false). Do not ask clarifying questions — return the complete app plan JSON now with name, description, design, workflow, and dataSources.');
+            throw new JobExecutionError('INVALID_APP_SPEC', 'Direct mode is active (interactive is not true). Do not return proposal or questions — return ONLY the complete final app plan JSON with name, description, design, workflow, and dataSources.');
           }
           if ((input.clarifications?.length ?? 0) > 0) {
             throw new JobExecutionError('INVALID_APP_SPEC', 'The user already answered your questions in clarifications. Now return the complete app plan JSON with name, description, design, workflow, and dataSources.');
