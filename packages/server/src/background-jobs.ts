@@ -42,6 +42,7 @@ export interface JobLease {
 type Row = { id: string; owner_did: string; status: BackgroundJobStatus; stage: string; [key: string]: any };
 const iso = (time: number) => new Date(time).toISOString();
 const MAX_INPUT_BYTES = 512 * 1024;
+const MAX_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 const MAX_QUEUED_PER_OWNER = 100;
 const referenceKeys = new Set(['id', 'sourceId', 'recordId', 'conversationId', 'sourceConversationId', 'messageId', 'sourceMessageId', 'memoryId', 'conversationKey', 'externalId', 'parentId']);
 function sourceReferences(value: unknown, found = new Set<string>()): Set<string> {
@@ -53,9 +54,9 @@ function sourceReferences(value: unknown, found = new Set<string>()): Set<string
   return found;
 }
 
-function boundedJson(value: unknown): string {
+function boundedJson(value: unknown, maxBytes = MAX_INPUT_BYTES): string {
   const encoded = JSON.stringify(value ?? null);
-  if (Buffer.byteLength(encoded) > MAX_INPUT_BYTES) {
+  if (Buffer.byteLength(encoded) > maxBytes) {
     throw new BackgroundJobError('Job data is too large.', 'JOB_INPUT_TOO_LARGE', 413);
   }
   return encoded;
@@ -143,7 +144,8 @@ export class BackgroundJobLedger {
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', this.key, iv);
     cipher.setAAD(Buffer.from(`${owner}\0${id}\0${field}`));
-    const data = Buffer.concat([cipher.update(boundedJson(value)), cipher.final()]);
+    const maxBytes = field === 'checkpoint' ? MAX_CHECKPOINT_BYTES : MAX_INPUT_BYTES;
+    const data = Buffer.concat([cipher.update(boundedJson(value, maxBytes)), cipher.final()]);
     return Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64');
   }
   private unseal(owner: string, id: string, field: string, value: string | null): any {

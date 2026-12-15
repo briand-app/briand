@@ -213,8 +213,13 @@ export class MicroAppService {
         };
         await writeTraceBestEffort(this.workspace, owner, trace, context);
       };
+      // Strip bulky diagnostic trace payloads from durable SQLite checkpoints so multi-repair builds never trip JOB_INPUT_TOO_LARGE (413).
+      const persistCheckpoint = (stage: string) => {
+        const { planningAttempts: _p, codeAttempts: _c, ...durable } = state;
+        context.checkpoint(stage, durable);
+      };
       // Progress the owner sees while this runs: one stage per step, named for what is happening.
-      const step = (stage: string) => context.checkpoint(stage, state);
+      const step = (stage: string) => persistCheckpoint(stage);
       const note = (outcome: string, detail: Record<string, unknown> = {}) => console.info(JSON.stringify({ event: 'app_build', job: context.lease.job.id, variant: variant?.id ?? 'default', appPlanning: buildModels.appPlanning, appCode: buildModels.appCode, outcome, ...detail }));
       try {
       // The owner retried a build that ran out of fixes: a fresh round, continuing from the last candidate.
@@ -263,7 +268,7 @@ export class MicroAppService {
       })) {
         state.workflow = undefined; state.design = undefined; state.verificationChecks = undefined; state.manifest = undefined; state.source = undefined; state.artifact = undefined; state.repairs = 0; state.visualRepairs = 0; state.formatRepairs = 0;
         state.repairDiagnostics = undefined; state.repairSource = undefined; state.planningFailures = 0; state.planningDiagnostics = undefined;
-        context.checkpoint('module_changed', state);
+        persistCheckpoint('module_changed');
       }
       const bindings = selected.map(({ bundle }) => ({
         module: bundle.definition.module, fingerprint: hash(moduleFingerprintSource(bundle)),
@@ -372,11 +377,14 @@ export class MicroAppService {
         if (!isRecord(description)) throw new JobExecutionError('INVALID_APP_SPEC', 'The model did not produce a valid app description.');
         const structuredQuestions = sanitizeAppQuestions(description);
         if (structuredQuestions) {
+          if (input.interactive !== true) {
+            throw new JobExecutionError('INVALID_APP_SPEC', 'Direct mode is active (interactive is false). Do not ask clarifying questions — return the complete app plan JSON now with name, description, design, workflow, and dataSources.');
+          }
           if ((input.clarifications?.length ?? 0) > 0) {
             throw new JobExecutionError('INVALID_APP_SPEC', 'The user already answered your questions in clarifications. Now return the complete app plan JSON with name, description, design, workflow, and dataSources.');
           }
           recordPlanningAttempt('clarification', { question: structuredQuestions.fallbackQuestion });
-          context.checkpoint('needs_app_clarification', state);
+          persistCheckpoint('needs_app_clarification');
           await writeBuildTrace('waiting_review', { question: structuredQuestions.fallbackQuestion });
           throw new JobWaitError('waiting_review', 'APP_CLARIFICATION_REQUIRED', 'Briand has a few quick questions before building your app.', {
             question: structuredQuestions.fallbackQuestion,
@@ -388,7 +396,7 @@ export class MicroAppService {
         if (typeof description.question === 'string' && description.question.trim()) {
           const question = description.question.slice(0, 1500);
           recordPlanningAttempt('clarification', { question });
-          context.checkpoint('needs_app_clarification', state);
+          persistCheckpoint('needs_app_clarification');
           await writeBuildTrace('waiting_review', { question });
           throw new JobWaitError('waiting_review', 'APP_CLARIFICATION_REQUIRED', 'The app builder needs one decision to finish this request.', { question, appId: state.appId });
         }
@@ -429,7 +437,7 @@ export class MicroAppService {
           const question = `To work, this app would share ${new Intl.ListFormat('en').format(consents.map(item => `${item.field} from ${item.collection} with ${item.host} (${item.url} — used for ${item.purpose})`))}. Allow this, or describe an alternative that keeps it in your wallet.`;
           recordPlanningAttempt('sharing_consent', { question, consents });
           state.pendingPlan = { description, keys: consents.map(item => item.key) };
-          context.checkpoint('needs_app_clarification', state);
+          persistCheckpoint('needs_app_clarification');
           await writeBuildTrace('waiting_review', { question });
           throw new JobWaitError('waiting_review', 'APP_CLARIFICATION_REQUIRED', 'This app would share information with an outside service.', {
             question,
@@ -456,7 +464,7 @@ export class MicroAppService {
           ...(sources.length ? { cache: { module: APP_CACHE_PROTOCOL_URI, path: 'cache' as const } } : {}),
         };
         recordPlanningAttempt('planned');
-        context.checkpoint('app_specified', state);
+        persistCheckpoint('app_specified');
         } catch (error) {
           context.assertActive();
           if (error instanceof JobWaitError || error instanceof EntitlementError) throw error;
@@ -491,7 +499,7 @@ export class MicroAppService {
           state.planningDiagnostics = diagMsg;
           state.planningFailures = (state.planningFailures ?? 0) + 1;
           note('replan', { attempt: state.planningFailures, code: typeof code === 'string' ? code : 'UNKNOWN' });
-          context.checkpoint('repairing_app_plan', state);
+          persistCheckpoint('repairing_app_plan');
           if (state.planningFailures >= 3) {
             if (code === 'INVALID_APP_SPEC' || code === 'INVALID_APP_WORKFLOW' || code === 'INVALID_GENERATION') throw new JobExecutionError('INVALID_APP_SPEC', 'Briand could not settle on a plan for this app. Try again, or describe what it should do.', false);
             const clarifyQuestion = 'I could not verify a working public data source for all requested features. Which features are essential, and is there an existing service you already use? I can also build the views from your saved data first. Do not paste credentials.';
@@ -505,7 +513,7 @@ export class MicroAppService {
         ...(!state.previous && context.lease.job.origin?.channel === 'mcp' ? { createdByGeneration: context.lease.job.origin.grantGeneration } : {}) };
       if (!state.started) {
         await this.workspace.capture.upsertModule(owner, APPS_PROTOCOL_URI, 'app', state.appId, { ...initial, buildJobId: context.lease.job.id }, `${context.lease.job.id}:app-started`, context);
-        state.started = true; context.checkpoint('app_started', state);
+        state.started = true; persistCheckpoint('app_started');
       }
       let artifact: AppArtifact | undefined;
       if (state.artifact) artifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'read', appId: state.appId, versionId: state.artifact.versionId }, context.signal);
@@ -603,7 +611,7 @@ export class MicroAppService {
               state.codeAttempts!.push(pendingCodeAttempt);
               const restored = fallbackToVerified(formatCode);
               if (restored) { artifact = restored; break; }
-              state.exhausted = true; context.checkpoint('build_failed', state); note('failed', { kind: 'format' });
+              state.exhausted = true; persistCheckpoint('build_failed'); note('failed', { kind: 'format' });
               throw new JobExecutionError('INVALID_APP_SOURCE', 'Briand could not finish writing this app. Try again, or ask for something simpler.', false);
             }
             state.formatRepairs = (state.formatRepairs ?? 0) + 1;
@@ -616,9 +624,9 @@ export class MicroAppService {
             if (compilerNotes) errors += '\nProblems found in repairSource:\n' + compilerNotes;
             pendingCodeAttempt.buildCheck = { ok: false, code: formatCode, diagnostics: errors.slice(0, 4000) };
             state.codeAttempts!.push(pendingCodeAttempt);
-            state.repairDiagnostics = errors; context.checkpoint('repairing_source_format', state); continue;
+            state.repairDiagnostics = errors; persistCheckpoint('repairing_source_format'); continue;
           }
-          state.source = source; state.repairSource = undefined; context.checkpoint('source_generated', state);
+          state.source = source; state.repairSource = undefined; persistCheckpoint('source_generated');
         }
         step('checking_app');
         try {
@@ -656,13 +664,13 @@ export class MicroAppService {
             const restored = fallbackToVerified(buildCode);
             if (restored) { artifact = restored; break; }
             state.exhausted = true; state.repairDiagnostics = errors; state.repairSource = state.source; state.source = undefined;
-            context.checkpoint('build_failed', state); note('failed', { kind: repairKind });
+            persistCheckpoint('build_failed'); note('failed', { kind: repairKind });
             throw new JobExecutionError('APP_BUILD_INVALID', 'Briand wrote this app but could not get it working after several fixes. Try again, or simplify what you asked for.', false);
           }
           state.repairDiagnostics = errors;
           state.repairSource = state.source;
           state.repairs = (state.repairs ?? 0) + 1; state.source = undefined;
-          context.checkpoint('repairing_source', state);
+          persistCheckpoint('repairing_source');
           continue;
         }
         let visualQa: AppVisualQaVerdict | undefined;
@@ -714,7 +722,7 @@ export class MicroAppService {
           state.visualRepairs = (state.visualRepairs ?? 0) + 1;
           state.source = undefined;
           artifact = undefined;
-          context.checkpoint('polishing_app_visuals', state);
+          persistCheckpoint('polishing_app_visuals');
           continue;
         }
         if (visualQa) attachVisualQa(visualQa);
@@ -723,7 +731,7 @@ export class MicroAppService {
           state.codeAttempts!.push(pendingCodeAttempt);
         }
       }
-      state.artifact = { versionId: artifact.versionId, digest: artifact.digest }; context.checkpoint('app_built', state);
+      state.artifact = { versionId: artifact.versionId, digest: artifact.digest }; persistCheckpoint('app_built');
       note('built', { repairs: state.repairs ?? 0, visualRepairs: state.visualRepairs ?? 0, formatRepairs: state.formatRepairs ?? 0 });
       const version: PersonalAppVersion = { schemaVersion: 1, appId: state.appId, versionId: artifact.versionId, manifest: state.manifest, createdAt, artifactDigest: artifact.digest, sourceArchive: artifact.sourceArchive, source: state.source!, ...(state.previous?.currentVersion ? { parentVersion: state.previous.currentVersion } : {}), ...(variant ? { modelVariant: variant.id } : {}), buildModels };
       if (Buffer.byteLength(JSON.stringify(version)) > 430_000) throw new JobExecutionError('APP_SOURCE_TOO_LARGE', 'The generated source exceeds the encrypted app-version limit.', false);
