@@ -327,6 +327,39 @@ test('sanitizeAppVerificationChecks clamps limits, deduplicates IDs, and extract
   assert.deepEqual(checks[0]?.expect[1], { kind: 'map_markers', minCount: 20 });
   assert.equal(checks[1]?.id, 'add-item-2');
 
+  const isolatedChecks = sanitizeAppVerificationChecks([
+    {
+      id: 'create_task',
+      description: 'Create a task',
+      steps: [
+        { action: 'click', target: 'Add task', role: 'button' },
+        { action: 'fill', target: 'Title', value: 'Confirm venue setup' },
+        { action: 'click', target: 'Save task', role: 'button' },
+      ],
+      expect: [{ kind: 'text_visible', text: 'Confirm venue setup' }],
+    },
+    {
+      id: 'depends_on_create_task',
+      description: 'Impossible check targeting record created in earlier check',
+      steps: [
+        { action: 'click', target: 'Confirm venue setup', role: 'link' },
+        { action: 'fill', target: 'Checklist item', value: 'Collect badges' },
+      ],
+      expect: [{ kind: 'text_visible', text: 'Collect badges' }],
+    },
+    {
+      id: 'self_contained_create_and_open',
+      description: 'Valid check clicking a title created in the SAME check',
+      steps: [
+        { action: 'fill', target: 'Title', value: 'Confirm venue setup' },
+        { action: 'click', target: 'Save task', role: 'button' },
+        { action: 'click', target: 'Confirm venue setup', role: 'link' },
+      ],
+      expect: [{ kind: 'no_alert_error' }],
+    },
+  ]);
+  assert.deepEqual(isolatedChecks.map(c => c.id), ['create_task', 'self_contained_create_and_open']);
+
   const extracted = extractFixtureDisplayTokens({
     'https://enbox.id/modules/events/v1#event': [
       {

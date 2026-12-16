@@ -641,9 +641,9 @@ export class MicroAppService {
           state.source = source; state.repairSource = undefined; persistCheckpoint('source_generated');
         }
         step('checking_app');
+        const requiredWrites = state.workflow?.interactions.flatMap(interaction => interaction.uses.flatMap(use =>
+          use.operation === 'read' ? [] : [{ module: use.module, path: use.path, operation: use.operation }]));
         try {
-          const requiredWrites = state.workflow?.interactions.flatMap(interaction => interaction.uses.flatMap(use =>
-            use.operation === 'read' ? [] : [{ module: use.module, path: use.path, operation: use.operation }]));
           artifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'build', package: {
             manifest: state.manifest, modules, source: state.source, requireWalletUi: true, ...(requiredWrites?.length ? { requiredWrites } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}),
           } }, context.signal);
@@ -675,6 +675,27 @@ export class MicroAppService {
           if ((state.repairs ?? 0) >= MAX_SOURCE_REPAIRS) {
             const restored = fallbackToVerified(buildCode);
             if (restored) { artifact = restored; break; }
+            // If compilation and every structural Playwright check (errors, blank render, mobile overflow,
+            // demo data, splash, maps, fetch loops) passed and ONLY planner-authored [INTENT_CHECK_FAILED]
+            // issues remain, run one final structural-only check without planner intent checks so an
+            // unmatchable planner target never discards a healthy app.
+            const runtimeCodes = [...errors.matchAll(/^\d+\.\s+\[([A-Z_]+)\]/gm)].map(m => m[1]!);
+            const onlyIntentChecksFailed =
+              buildCode === 'APP_RUNTIME_INVALID' &&
+              Boolean(state.verificationChecks?.length) &&
+              runtimeCodes.length > 0 &&
+              runtimeCodes.every(code => code === 'INTENT_CHECK_FAILED');
+            if (onlyIntentChecksFailed && state.source) {
+              try {
+                artifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'build', package: {
+                  manifest: state.manifest, modules, source: state.source, requireWalletUi: true, ...(requiredWrites?.length ? { requiredWrites } : {}),
+                } }, context.signal);
+                note('intent_check_fallback', { repairs: state.repairs ?? 0, skippedChecks: state.verificationChecks!.length });
+                break;
+              } catch {
+                // Fall through to standard build failure if structural verification fails.
+              }
+            }
             state.exhausted = true; state.repairDiagnostics = errors; state.repairSource = state.source; state.source = undefined;
             persistCheckpoint('build_failed'); note('failed', { kind: repairKind });
             throw new JobExecutionError('APP_BUILD_INVALID', 'Briand wrote this app but could not get it working after several fixes. Try again, or simplify what you asked for.', false);

@@ -63,6 +63,7 @@ export function sanitizeAppVerificationChecks(raw: unknown): AppRuntimeCheck[] {
   if (!Array.isArray(raw)) return [];
   const checks: AppRuntimeCheck[] = [];
   const usedIds = new Set<string>();
+  const priorFilledValues = new Set<string>();
 
   for (const item of raw) {
     if (checks.length >= MAX_APP_VERIFICATION_CHECKS) break;
@@ -78,6 +79,8 @@ export function sanitizeAppVerificationChecks(raw: unknown): AppRuntimeCheck[] {
     }
 
     const steps: AppRuntimeCheckStep[] = [];
+    const currentFilledValues = new Set<string>();
+    let dependsOnEarlierCheck = false;
     if (Array.isArray(item.steps)) {
       for (const rawStep of item.steps) {
         if (steps.length >= MAX_APP_VERIFICATION_STEPS) break;
@@ -86,6 +89,11 @@ export function sanitizeAppVerificationChecks(raw: unknown): AppRuntimeCheck[] {
         const target = sanitizeShortText(rawStep.target, 80);
         if (!target) continue;
         if (action === 'click') {
+          const normTarget = target.toLowerCase();
+          if (priorFilledValues.has(normTarget) && !currentFilledValues.has(normTarget)) {
+            dependsOnEarlierCheck = true;
+            break;
+          }
           const role = typeof rawStep.role === 'string' && CLICK_ROLES.has(rawStep.role as AppRuntimeClickRole)
             ? (rawStep.role as AppRuntimeClickRole)
             : undefined;
@@ -95,6 +103,7 @@ export function sanitizeAppVerificationChecks(raw: unknown): AppRuntimeCheck[] {
             ? String(rawStep.value)
             : sanitizeShortText(rawStep.value, 120);
           if (!value) continue;
+          currentFilledValues.add(value.toLowerCase());
           steps.push({ action: 'fill', target, value });
         } else if (action === 'select') {
           const value = typeof rawStep.value === 'number'
@@ -103,10 +112,16 @@ export function sanitizeAppVerificationChecks(raw: unknown): AppRuntimeCheck[] {
           if (!value) continue;
           steps.push({ action: 'select', target, value });
         } else if (action === 'toggle') {
+          const normTarget = target.toLowerCase();
+          if (priorFilledValues.has(normTarget) && !currentFilledValues.has(normTarget)) {
+            dependsOnEarlierCheck = true;
+            break;
+          }
           steps.push({ action: 'toggle', target });
         }
       }
     }
+    if (dependsOnEarlierCheck) continue;
 
     const expect: AppRuntimeCheckExpectation[] = [];
     if (Array.isArray(item.expect)) {
@@ -142,6 +157,7 @@ export function sanitizeAppVerificationChecks(raw: unknown): AppRuntimeCheck[] {
 
     if (!expect.length) continue;
     usedIds.add(id);
+    for (const v of currentFilledValues) priorFilledValues.add(v);
     checks.push({ id, description, steps, expect });
   }
 

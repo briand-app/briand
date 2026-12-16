@@ -1041,7 +1041,7 @@ test('interactive planning pauses with structured questions, prevents post-answe
     await until(ledger, owner, job.id, 'succeeded');
 
     assert.equal(planCall, 3, 'Planner repaired out of repeating questions after answer was supplied.');
-    assert.equal(planPayloads[2].interactive, undefined);
+    assert.equal(planPayloads[2].interactive, false);
     assert.match(planPayloads[2].repairDiagnostics, /already answered your questions/i);
 
     const builtApp = (ledger.get(owner, job.id).result as { app: { appId: string } }).app;
@@ -1370,5 +1370,81 @@ test('MicroAppService falls back to the last Playwright-verified artifact if vis
     const result = ledger.get(owner, job.id).result as { versionId: string };
     assert.ok(firstVersionId);
     assert.equal(result.versionId, firstVersionId, 'Must ship the original verified artifact rather than failing after broken visual polish');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('MicroAppService sends interactive: false in direct mode and falls back to structural verification when only planner INTENT_CHECK_FAILED persists', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'intent-fallback-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'intent-fallback-jobs.sqlite'), secret: 'intent-fallback-test-secret-minimum-32' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'intent-fallback-lots'), useBwrap: false });
+  const artifacts = new MicroAppArtifactStore({ rootDir: join(f.dir, 'intent-fallback-artifacts'), sandbox });
+
+  let lastPlanUserMsg: Record<string, unknown> | undefined;
+  let buildCalls = 0;
+  let sawFallbackWithoutChecks = false;
+  const inference: InferenceProvider = {
+    model: 'test-intent-fallback',
+    run: async input => {
+      const last = input.messages[input.messages.length - 1];
+      lastPlanUserMsg = JSON.parse(String(last?.content ?? '{}'));
+      return reply(JSON.stringify({
+        name: 'Events Board',
+        description: 'View upcoming events cleanly.',
+        dataSources: [],
+        verificationChecks: [
+          {
+            id: 'impossible_fixture_click',
+            description: 'Click an invented fixture title',
+            steps: [{ action: 'click', target: 'Nonexistent Demo Event', role: 'button' }],
+            expect: [{ kind: 'dom_changed' }],
+          },
+        ],
+        workflow: { outcome: 'View upcoming events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+      }));
+    },
+    generate: async () => reply(JSON.stringify({
+      tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main><h1>Events</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+      css: 'main{padding:16px}',
+    })),
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        buildCalls++;
+        if (req.package?.verificationChecks?.length) {
+          throw new MicroAppBuildError(
+            'The built app failed headless runtime verification in demo mode.\n1. [INTENT_CHECK_FAILED] Intent check "impossible_fixture_click" failed: Step 1 (click "Nonexistent Demo Event") could not find a matching visible element.',
+            'APP_RUNTIME_INVALID',
+            422,
+          );
+        }
+        sawFallbackWithoutChecks = true;
+        return artifacts.build(req.package);
+      }
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'intent-fallback-1');
+    await until(ledger, owner, job.id, 'succeeded');
+
+    assert.equal(lastPlanUserMsg?.interactive, false, 'Direct mode explicitly sends interactive: false to planner');
+    assert.equal(sawFallbackWithoutChecks, true, 'Must retry once without planner intent checks when only INTENT_CHECK_FAILED persisted');
+    assert.equal(buildCalls, 5, '4 full attempts (initial + 3 repairs) followed by 1 structural-only verification');
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });

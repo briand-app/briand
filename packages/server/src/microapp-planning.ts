@@ -209,7 +209,7 @@ export function appPlanningMessages(input: {
       ...(input.previousApp ? [message({ previousApp: input.previousApp })] : []),
       ...input.clarifications.map(answer => message({ clarification: answer })),
       ...(input.repairDiagnostics ? [message({ repairDiagnostics: input.repairDiagnostics })] : []),
-      message({ request: input.request, ...(input.interactive ? { interactive: true } : {}), context: contextNote }),
+      message({ request: input.request, interactive: input.interactive === true, context: contextNote }),
     );
     if (parts.length <= 40 && parts.every(part => part.content.length <= 32_000) &&
         parts.reduce((sum, part) => sum + part.content.length, 0) <= 64_000) return parts;
