@@ -493,6 +493,7 @@ async function evaluateExpectation(
   page: Page,
   exp: AppRuntimeCheckExpectation,
   beforeFingerprint: string,
+  sawIntermediateDomChange: boolean,
 ): Promise<string | undefined> {
   if (exp.kind === 'text_visible') {
     const needle = exp.text.toLowerCase();
@@ -553,6 +554,7 @@ async function evaluateExpectation(
   }
 
   if (exp.kind === 'dom_changed') {
+    if (sawIntermediateDomChange) return undefined;
     const snap = await collectWorkspaceSnapshot(page);
     if (snap.fingerprint === beforeFingerprint) {
       return 'Expected the interaction to visibly update the UI (view, filter, state, or rendered records), but the rendered DOM did not change.';
@@ -616,6 +618,8 @@ export async function runAppIntentChecks(
     const beforeFingerprint = beforeSnap?.fingerprint ?? '';
 
     let failureDetail: string | undefined;
+    const trackIntermediateDom = check.steps.length > 1 && check.expect.some(exp => exp.kind === 'dom_changed');
+    let sawIntermediateDomChange = false;
     for (let i = 0; i < check.steps.length; i++) {
       if (options.isTimedOut()) break;
       const stepError = await runSingleStep(page, check.steps[i]!, i);
@@ -627,6 +631,12 @@ export async function runAppIntentChecks(
         failureDetail = `Step ${i + 1} (${check.steps[i]!.action} "${check.steps[i]!.target}") triggered an uncaught exception: ${options.getLatestUncaughtError() ?? 'runtime error'}`;
         break;
       }
+      if (trackIntermediateDom && !sawIntermediateDomChange && i < check.steps.length - 1) {
+        const midSnap = await collectWorkspaceSnapshot(page).catch(() => undefined);
+        if (midSnap && midSnap.fingerprint !== beforeFingerprint) {
+          sawIntermediateDomChange = true;
+        }
+      }
     }
 
     if (!failureDetail && !options.isTimedOut()) {
@@ -636,7 +646,7 @@ export async function runAppIntentChecks(
       ];
       for (const exp of orderedExpectations) {
         if (options.isTimedOut()) break;
-        const expError = await evaluateExpectation(page, exp, beforeFingerprint);
+        const expError = await evaluateExpectation(page, exp, beforeFingerprint, sawIntermediateDomChange);
         if (expError) {
           failureDetail = expError;
           break;
