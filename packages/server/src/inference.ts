@@ -228,7 +228,7 @@ export interface InferenceProvider {
 }
 interface Completion extends GenerationResult { toolCalls: ToolCall[] }
 export interface OpenRouterOptions {
-  apiKey: string; model: string; models?: Partial<ModelRouting>; baseUrl?: string; fetch?: typeof fetch; timeoutMs?: number;
+  apiKey: string; model: string; models?: Partial<ModelRouting>; baseUrl?: string; fetch?: typeof fetch; timeoutMs?: number; idleTimeoutMs?: number; retryDelayMs?: number;
 }
 export class InferenceError extends Error {
   partialResult?: InferenceResult;
@@ -781,16 +781,89 @@ export class OpenRouterClient implements InferenceProvider {
     onDelta?: (content: string) => void; onReasoning?: (content: string) => void;
   }): Promise<Completion> {
     if (!this.options.apiKey) throw new InferenceError('OpenRouter is not configured on the server.', 503, 'INFERENCE_UNCONFIGURED');
-    const model = options.model || this.model;
-    const useJsonObject = Boolean(options.jsonObject && !model.startsWith('anthropic/'));
     const deadline = AbortSignal.timeout(this.options.timeoutMs ?? 240_000);
     const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+    const retryDelayMs = this.options.retryDelayMs ?? 1500;
+    const retryableCodes = new Set([
+      'INFERENCE_STALLED',
+      'INFERENCE_UNREACHABLE',
+      'INFERENCE_STREAM_ENDED',
+      'INFERENCE_EMPTY_BODY',
+      'INFERENCE_INTERRUPTED',
+      'INFERENCE_RATE_LIMITED',
+      'INFERENCE_HTTP_500',
+      'INFERENCE_HTTP_502',
+      'INFERENCE_HTTP_503',
+      'INFERENCE_HTTP_504',
+    ]);
+    for (let attempt = 1; ; attempt++) {
+      let emittedVisible = false;
+      try {
+        return await this.completeOnce(messages, {
+          ...options,
+          ...(options.onDelta ? { onDelta: text => { emittedVisible = true; options.onDelta!(text); } } : {}),
+          ...(options.onReasoning ? { onReasoning: text => { emittedVisible = true; options.onReasoning!(text); } } : {}),
+        }, signal);
+      } catch (error) {
+        const canRetry =
+          attempt === 1 &&
+          !emittedVisible &&
+          !signal.aborted &&
+          error instanceof InferenceError &&
+          retryableCodes.has(error.code ?? '');
+        if (!canRetry) throw error;
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, retryDelayMs);
+          timer.unref?.();
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        if (signal.aborted) throw error;
+      }
+    }
+  }
+
+  private async completeOnce(messages: ProviderMessage[], options: {
+    signal?: AbortSignal; maxTokens: number; tools?: FunctionToolDefinition[];purpose?:'answer'|'specialist'|'memory';
+    jsonObject?: boolean; disableReasoning?: boolean; excludeReasoning?: boolean; reasoningEffort?: 'low' | 'medium' | 'high'; temperature?: number; model?: string;
+    onDelta?: (content: string) => void; onReasoning?: (content: string) => void;
+  }, signal: AbortSignal): Promise<Completion> {
+    const model = options.model || this.model;
+    const useJsonObject = Boolean(options.jsonObject && !model.startsWith('anthropic/'));
+    const idleTimeoutMs = this.options.idleTimeoutMs ?? 60_000;
+    const attemptController = new AbortController();
+    const onParentAbort = () => attemptController.abort(signal.reason);
+    if (signal.aborted) attemptController.abort(signal.reason);
+    else signal.addEventListener('abort', onParentAbort, { once: true });
+    let idleFired = false;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearIdle = () => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+    const armIdle = () => {
+      clearIdle();
+      idleTimer = setTimeout(() => {
+        idleFired = true;
+        attemptController.abort();
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+    const attemptSignal = attemptController.signal;
     const shouldDisableReasoning = Boolean(options.disableReasoning && !ALWAYS_ON_REASONING_MODEL.test(model));
     const effort = options.reasoningEffort ?? 'low';
     const exclude = options.excludeReasoning ?? false;
     const makeRequest = (reasoning: Record<string, unknown>, withJsonObject: boolean) =>
       (this.options.fetch ?? fetch)(`${this.options.baseUrl ?? 'https://openrouter.ai/api/v1'}/chat/completions`, {
-        method: 'POST', signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.options.apiKey}`, 'X-Title': 'Briand', 'x-enbox-usage-purpose': options.purpose ?? 'answer' },
+        method: 'POST', signal: attemptSignal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.options.apiKey}`, 'X-Title': 'Briand', 'x-enbox-usage-purpose': options.purpose ?? 'answer' },
         body: JSON.stringify({ model, messages, stream: true, stream_options: { include_usage: true }, max_tokens: options.maxTokens,
           ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
           reasoning, ...(withJsonObject ? { response_format: { type: 'json_object' } } : {}), ...(options.tools?.length ? { tools: options.tools, tool_choice: 'auto' } : {}) }),
@@ -799,30 +872,39 @@ export class OpenRouterClient implements InferenceProvider {
     try {
       let activeJsonObject = useJsonObject;
       let activeReasoning: Record<string, unknown> = shouldDisableReasoning ? { enabled: false } : { effort, exclude };
+      armIdle();
       response = await makeRequest(activeReasoning, activeJsonObject);
       if (!response.ok && response.status === 400 && shouldDisableReasoning) {
-        await drainErrorAccounting(response, signal);
+        await drainErrorAccounting(response, attemptSignal);
         activeReasoning = { effort, exclude };
+        armIdle();
         response = await makeRequest(activeReasoning, activeJsonObject);
       }
       if (!response.ok && response.status === 400 && activeReasoning.effort && activeReasoning.effort !== 'low') {
-        await drainErrorAccounting(response, signal);
+        await drainErrorAccounting(response, attemptSignal);
         activeReasoning = { effort: 'low', exclude };
+        armIdle();
         response = await makeRequest(activeReasoning, activeJsonObject);
       }
       if (!response.ok && response.status === 400 && activeJsonObject) {
-        await drainErrorAccounting(response, signal);
+        await drainErrorAccounting(response, attemptSignal);
         activeJsonObject = false;
+        armIdle();
         response = await makeRequest(activeReasoning, false);
       }
     } catch (error) {
+      clearIdle();
+      signal.removeEventListener('abort', onParentAbort);
       if (error instanceof EntitlementError) throw error;
+      if (idleFired && !signal.aborted) throw new InferenceError('The model connection stalled. Please try again.', 504, 'INFERENCE_STALLED');
       if (signal.aborted) throw new InferenceError(options.signal?.aborted ? 'The request was stopped.' : 'The model took too long. Please try again.', 408, options.signal?.aborted ? 'INFERENCE_ABORTED' : 'INFERENCE_TIMEOUT');
       throw new InferenceError('Unable to reach OpenRouter. Please try again.', 502, 'INFERENCE_UNREACHABLE');
     }
     if (!response.ok) {
+      clearIdle();
       // Do not forward provider bodies: they may contain request content or credentials.
-      await drainErrorAccounting(response,signal);
+      await drainErrorAccounting(response, attemptSignal);
+      signal.removeEventListener('abort', onParentAbort);
       const errors: Record<number, string> = { 401: 'The server’s OpenRouter key was rejected.', 402: 'The server’s OpenRouter account needs credits.',
         429: 'The model is busy. Please try again shortly.', 400: 'The configured model rejected this request.', 404: 'The configured model is unavailable.' };
       const statusCodes: Record<number, string> = {
@@ -838,7 +920,11 @@ export class OpenRouterClient implements InferenceProvider {
         statusCodes[response.status] ?? `INFERENCE_HTTP_${response.status}`,
       );
     }
-    if (!response.body) throw new InferenceError('The model returned an empty response.', 502, 'INFERENCE_EMPTY_BODY');
+    if (!response.body) {
+      clearIdle();
+      signal.removeEventListener('abort', onParentAbort);
+      throw new InferenceError('The model returned an empty response.', 502, 'INFERENCE_EMPTY_BODY');
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const result: Completion = { content: '', reasoningDetails: [], usage: emptyUsage(), toolCalls: [], finishReason: '',
@@ -888,9 +974,19 @@ export class OpenRouterClient implements InferenceProvider {
         calls.set(index, call);
       }
     };
+    const abortRead = new Promise<never>((_resolve, reject) => {
+      if (attemptSignal.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      attemptSignal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+    });
+    // Prevent unhandled rejection when stream completes normally before abort.
+    abortRead.catch(() => {});
     try {
       while (!terminal) {
-        const { done, value } = await reader.read();
+        armIdle();
+        const { done, value } = await Promise.race([reader.read(), abortRead]);
         if (done) { buffer += decoder.decode(); if (buffer.trim()) consume(buffer); break; }
         bytes += value.length;
         if (bytes > 4_000_000) throw new InferenceError('The model response exceeded the size limit.', 502, 'INFERENCE_RESPONSE_TOO_LARGE');
@@ -902,6 +998,7 @@ export class OpenRouterClient implements InferenceProvider {
           consume(buffer.slice(0, separator)); buffer = buffer.slice(separator + 2);
         }
       }
+      clearIdle();
       if (!terminal && !result.finishReason) throw new InferenceError('The model connection ended before its answer was complete. Please retry.', 502, 'INFERENCE_STREAM_ENDED');
       if (result.finishReason === 'error' || result.finishReason === 'content_filter') throw new InferenceError('The model could not finish this answer. Please try rephrasing.', 502, result.finishReason === 'content_filter' ? 'INFERENCE_CONTENT_FILTER' : 'INFERENCE_PROVIDER_ERROR');
       result.reasoningDetails = [...details.entries()].sort(([a], [b]) => a - b).map(([, value]) => value);
@@ -923,10 +1020,18 @@ export class OpenRouterClient implements InferenceProvider {
       return result;
     } catch (error) {
       if (error instanceof EntitlementError) throw error;
-      const failure = signal.aborted ? new InferenceError(options.signal?.aborted ? 'The request was stopped.' : 'The model took too long. Please try again.', 408, options.signal?.aborted ? 'INFERENCE_ABORTED' : 'INFERENCE_TIMEOUT')
-        : error instanceof InferenceError ? error : new InferenceError('The model connection was interrupted. Please try again.', 502, 'INFERENCE_INTERRUPTED');
+      const failure = idleFired && !signal.aborted
+        ? new InferenceError('The model connection stalled. Please try again.', 504, 'INFERENCE_STALLED')
+        : signal.aborted
+          ? new InferenceError(options.signal?.aborted ? 'The request was stopped.' : 'The model took too long. Please try again.', 408, options.signal?.aborted ? 'INFERENCE_ABORTED' : 'INFERENCE_TIMEOUT')
+          : error instanceof InferenceError ? error : new InferenceError('The model connection was interrupted. Please try again.', 502, 'INFERENCE_INTERRUPTED');
       failure.partialCompletion = { ...result, reasoningDetails: [...details.values()], toolCalls: [...calls.values()] };
       throw failure;
-    } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    } finally {
+      clearIdle();
+      signal.removeEventListener('abort', onParentAbort);
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 }

@@ -8,13 +8,14 @@ import { DEFAULT_APP_VISUAL_QA_MODEL } from './inference.js';
  */
 export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
   const defaultModel = env.OPENROUTER_MODEL || 'deepseek/deepseek-v4.1-flash-1214';
-  const defaultAppModel = 'thinkingmachines/inkling-2-small';
-  const appFallback = env.OPENROUTER_APP_MODEL || defaultAppModel;
+  const defaultAppCodeModel = 'thinkingmachines/inkling-2-small';
+  const appPlanningFallback = env.OPENROUTER_APP_MODEL || defaultModel;
+  const appCodeFallback = env.OPENROUTER_APP_MODEL || defaultAppCodeModel;
   const models = {
     chat: env.OPENROUTER_CHAT_MODEL || defaultModel,
     catalog: env.OPENROUTER_CATALOG_MODEL || defaultModel,
-    appPlanning: env.OPENROUTER_APP_PLANNING_MODEL || appFallback,
-    appCode: env.OPENROUTER_APP_CODE_MODEL || appFallback,
+    appPlanning: env.OPENROUTER_APP_PLANNING_MODEL || appPlanningFallback,
+    appCode: env.OPENROUTER_APP_CODE_MODEL || appCodeFallback,
     appVisualQa:
       env.ENBOX_APP_VISUAL_QA === 'off'
         ? null

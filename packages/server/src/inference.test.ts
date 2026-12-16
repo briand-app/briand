@@ -764,3 +764,72 @@ test('disableReasoning forwards reasoning: { enabled: false } and places minute-
   assert.match(systemPrompt, /Current server UTC time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z\.$/);
   assert.ok(systemPrompt.indexOf('Current server UTC time:') > systemPrompt.length - 120, 'UTC timestamp should appear at the end of the system prompt for prefix caching');
 });
+
+test('OpenRouterClient recovers from stalled streams and transient 503s once, without duplicating already-streamed tokens', async () => {
+  // 1) Stalled first attempt (headers hang past idleTimeoutMs) transparently retries once and succeeds.
+  let stallCalls = 0;
+  const stallClient = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    timeoutMs: 5_000,
+    idleTimeoutMs: 35,
+    retryDelayMs: 5,
+    fetch: ((_url, init) => {
+      stallCalls++;
+      if (stallCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      }
+      return Promise.resolve(final('{"tsx":"export default function App(){return null}","css":""}'));
+    }) as typeof fetch,
+  });
+  const recovered = await stallClient.generate({ system: 'Build.', prompt: 'App.', purpose: 'app-code' });
+  assert.equal(stallCalls, 2);
+  assert.match(recovered.content, /export default function App/);
+
+  // 2) Persistent stream stall fails fast with INFERENCE_STALLED instead of waiting for total timeoutMs.
+  let alwaysStallCalls = 0;
+  const alwaysStall = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    timeoutMs: 5_000,
+    idleTimeoutMs: 30,
+    retryDelayMs: 5,
+    fetch: (() => {
+      alwaysStallCalls++;
+      return Promise.resolve(new Response(new ReadableStream({ start() { /* hangs silently */ } }), {
+        headers: { 'Content-Type': 'text/event-stream' },
+      }));
+    }) as typeof fetch,
+  });
+  await assert.rejects(
+    alwaysStall.generate({ system: 'Build.', prompt: 'App.', purpose: 'app-code' }),
+    (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_STALLED' && err.status === 504,
+  );
+  assert.equal(alwaysStallCalls, 2);
+
+  // 3) Streaming chat that already emitted a visible delta never retries (no duplicate tokens).
+  let midStreamCalls = 0;
+  const midStreamClient = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    timeoutMs: 5_000,
+    idleTimeoutMs: 40,
+    retryDelayMs: 5,
+    fetch: (() => {
+      midStreamCalls++;
+      return Promise.resolve(stream([textChunk('Hello ')], false));
+    }) as typeof fetch,
+  });
+  const deltas: string[] = [];
+  await assert.rejects(
+    midStreamClient.run({
+      messages: [{ role: 'user', content: 'Hi' }],
+      onEvent: ev => { if (ev.type === 'delta') deltas.push(ev.content); },
+    }),
+    (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_STREAM_ENDED',
+  );
+  assert.equal(midStreamCalls, 1);
+  assert.deepEqual(deltas, ['Hello ']);
+});

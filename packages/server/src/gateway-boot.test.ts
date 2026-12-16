@@ -335,7 +335,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     assert.deepEqual(base.models, {
       chat: 'base-model',
       catalog: 'base-model',
-      appPlanning: 'thinkingmachines/inkling-2-small',
+      appPlanning: 'base-model',
       appCode: 'thinkingmachines/inkling-2-small',
       appVisualQa: 'google/gemini-3.1-flash-lite',
       specialist: 'base-model',

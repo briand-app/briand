@@ -76,6 +76,14 @@ function sumUsageList(items: readonly (TraceUsage | undefined)[]): TraceUsage | 
   }), { promptTokens: 0, completionTokens: 0, totalTokens: 0 });
 }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+function trimDescription(text: string, max = 300): string {
+  const cleaned = text.trim().replace(/\s+/g, ' ');
+  if (cleaned.length <= max) return cleaned;
+  const cut = cleaned.slice(0, max - 1);
+  const lastSpace = cut.lastIndexOf(' ');
+  const base = lastSpace >= Math.floor(max * 0.6) ? cut.slice(0, lastSpace) : cut;
+  return `${base.replace(/[,;:\-–—]+$/, '')}…`;
+}
 const MAX_SOURCE_REPAIRS = 3;
 const MAX_VISUAL_REPAIRS = 1;
 const MAX_FORMAT_REPAIRS = 2;
@@ -463,7 +471,7 @@ export class MicroAppService {
         state.workflow = workflow;
         if (design) state.design = design;
         state.verificationChecks = verificationChecks.length ? verificationChecks : undefined;
-        state.manifest = { schemaVersion: 1, appId: state.appId, name: description.name.trim().slice(0, 80) || 'Personal app', description: description.description.trim().slice(0, 300), runtimeVersion: PERSONAL_APP_RUNTIME_VERSION, bindings: plannedBindings, dataSources: sources,
+        state.manifest = { schemaVersion: 1, appId: state.appId, name: description.name.trim().slice(0, 80) || 'Personal app', description: trimDescription(description.description, 300), runtimeVersion: PERSONAL_APP_RUNTIME_VERSION, bindings: plannedBindings, dataSources: sources,
           ...(sources.length && this.options.dataSourceUrl && this.options.dataSources ? { services: { dataSources: this.options.dataSourceUrl, sourceToken: this.options.dataSources.issue(state.appId, sources) } } : {}),
           ...(sources.length ? { cache: { module: APP_CACHE_PROTOCOL_URI, path: 'cache' as const } } : {}),
         };
