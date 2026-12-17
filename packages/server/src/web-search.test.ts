@@ -44,10 +44,49 @@ test('search is bounded per turn, cached only within a turn, and cached calls do
 
 test('provider failures and oversized responses expose no echoed keys, queries or raw diagnostics',async()=>{
  const secret='synthetic-secret-never-return';
- for(const fetcher of [async()=>new Response(JSON.stringify({error:{message:secret,code:429}}),{status:429}),async()=>{throw new Error(secret);},async()=>new Response(secret),async()=>new Response('X'.repeat(262145)),async()=>new Response('{}',{headers:{'Content-Length':'999999'}})]){
+ for(const fetcher of [async()=>new Response(JSON.stringify({error:{message:secret,code:429}}),{status:429}),async()=>{throw new Error(secret);},async()=>new Response(secret),async()=>new Response('X'.repeat(1_048_577)),async()=>new Response('{}',{headers:{'Content-Length':'2000000'}})]){
   const tool=new OpenRouterWebSearch({apiKey:secret,model:'fixed',fetch:fetcher}).createTool();
   await assert.rejects(()=>tool.execute({query:'public query'},context()),error=>error instanceof Error&&error.message==='Web search is temporarily unavailable. Please try again.');
  }
+});
+
+test('web search falls back to web plugin and fallbackModel when primary server-tool request fails, recording only safe diagnostics',async()=>{
+ const calls:Array<any>=[];
+ const diagnostics:Array<any>=[];
+ const tool=new OpenRouterWebSearch({
+  apiKey:'synthetic-secret-key',
+  model:'deepseek/deepseek-v4.1-flash-1214',
+  fallbackModel:'deepseek/deepseek-v4.1-flash-1017',
+  onDiagnostic:d=>diagnostics.push(d),
+  fetch:async(_url,init)=>{
+   const body=JSON.parse(String(init?.body));
+   calls.push(body);
+   if(calls.length===1)return new Response(JSON.stringify({error:{message:'unsupported tool_choice synthetic-secret-key',code:400}}),{status:400});
+   if(calls.length===2)return new Response(JSON.stringify({error:{message:'upstream unavailable',code:503}}),{status:503});
+   return new Response(JSON.stringify({
+    choices:[{message:{content:'Summary',annotations:[{type:'url_citation',url:'https://example.org/events-2027',title:'2027 Events',content:'Confirmed dates for 2027.'}]}}],
+    usage:{prompt_tokens:10,completion_tokens:6,total_tokens:16,cost:0.002},
+   }),{headers:{'Content-Type':'application/json'}});
+  },
+ }).createTool();
+ const output=await tool.execute({query:'2027 conference dates',limit:4},context());
+ assert.equal(calls.length,3);
+ assert.equal(calls[0].model,'deepseek/deepseek-v4.1-flash-1214');
+ assert.deepEqual(calls[0].tool_choice,{type:'openrouter:web_search'});
+ assert.equal(calls[1].model,'deepseek/deepseek-v4.1-flash-1214');
+ assert.deepEqual(calls[1].plugins,[{id:'web',max_results:4}]);
+ assert.equal(calls[1].tool_choice,undefined);
+ assert.equal(calls[2].model,'deepseek/deepseek-v4.1-flash-1017');
+ assert.equal(calls[2].tool_choice,'auto');
+ assert.equal(calls[2].tools[0].parameters.engine,'auto');
+ assert.equal((output.result as any).status,'ok');
+ assert.equal((output.result as any).sources.length,1);
+ assert.equal((output.result as any).sources[0].url,'https://example.org/events-2027');
+ assert.equal(diagnostics.length,2);
+ assert.equal(diagnostics[0].httpStatus,400);
+ assert.equal(diagnostics[1].httpStatus,503);
+ assert.equal(JSON.stringify(diagnostics).includes('synthetic-secret-key'),false);
+ assert.equal(JSON.stringify(diagnostics).includes('2027 conference dates'),false);
 });
 
 test('cancellation prevents dispatch and the deadline stops an uncooperative transport',async()=>{

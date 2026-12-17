@@ -315,3 +315,201 @@ test('write-attachment stores encrypted binary images compatible with Attachment
     }
   } finally { store.close(); await f.close(); }
 });
+
+test('Step 5 (Topic 5): portable files/v1 write-file, promote-attachment-to-file, read-file, idempotent replay, and XSS MIME guardrails', async () => {
+  const { FILES_PROTOCOL_URI, isSafeInlineImageMime, moduleUsesFileLinks } = await import('@briand/shared/files-protocol');
+  const { findModule } = await import('@briand/shared/module-directory');
+  const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
+  assert.equal(isSafeInlineImageMime('image/png'), true);
+  assert.equal(isSafeInlineImageMime('image/jpeg'), true);
+  assert.equal(isSafeInlineImageMime('image/webp'), true);
+  assert.equal(isSafeInlineImageMime('image/gif'), true);
+  assert.equal(isSafeInlineImageMime('image/svg+xml'), false);
+  assert.equal(isSafeInlineImageMime('text/html'), false);
+  assert.equal(isSafeInlineImageMime('application/pdf'), false);
+  assert.equal(moduleUsesFileLinks(findModule('identity-documents')!.bundle), true);
+  assert.equal(moduleUsesFileLinks(findModule('receipts')!.bundle), true);
+
+  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
+  const filesBundle = findModule(FILES_PROTOCOL_URI)!.bundle;
+  const store = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'files-v1-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  try {
+    await f.approveModule(filesBundle);
+    const pdfBytes = Buffer.from('%PDF-1.4\n% portable receipt fixture\n', 'utf8');
+    const written = await store.execute({
+      operation: 'write-file',
+      operationId: 'portable-pdf-1',
+      name: 'receipt-2026.pdf',
+      mediaType: 'application/pdf',
+      data: pdfBytes.toString('base64'),
+      description: 'Hardware store receipt.',
+    });
+    assert.equal(written.committed, true);
+    assert.equal(written.fileRef?.moduleUri, FILES_PROTOCOL_URI);
+    assert.equal(written.fileRef?.modulePath, 'file');
+    assert.ok(written.fileRef?.recordId && written.fileRef?.contentRecordId);
+    assert.equal(written.fileRef?.byteLength, pdfBytes.byteLength);
+
+    // Idempotent replay with same operationId returns the exact same fileRef.
+    const replay = await store.execute({
+      operation: 'write-file',
+      operationId: 'portable-pdf-1',
+      name: 'receipt-2026.pdf',
+      mediaType: 'application/pdf',
+      data: pdfBytes.toString('base64'),
+      description: 'Hardware store receipt.',
+    });
+    assert.equal(replay.fileRef?.recordId, written.fileRef?.recordId);
+    assert.equal(replay.fileRef?.contentRecordId, written.fileRef?.contentRecordId);
+
+    // O(1) exists check finds the portable file record cleanly!
+    const existsRes = await store.execute({ operation: 'exists', module: FILES_PROTOCOL_URI, recordId: written.fileRef!.recordId, path: 'file' });
+    assert.equal(existsRes.exists, true);
+
+    // Read-file returns decrypted metadata + exact byte-for-byte payload.
+    const readBack = await store.execute({ operation: 'read-file', recordId: written.fileRef!.recordId });
+    assert.equal(readBack.file?.name, 'receipt-2026.pdf');
+    assert.equal(readBack.file?.mediaType, 'application/pdf');
+    assert.deepEqual(Buffer.from(readBack.file!.data!, 'base64'), pdfBytes);
+
+    // Promote an encrypted chat attachment directly to portable files/v1 inside the worker.
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+      0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+      0x42, 0x60, 0x82,
+    ]);
+    const att = await store.execute({
+      operation: 'write-attachment',
+      operationId: 'att-to-promote-1',
+      filename: 'warranty-card.png',
+      mimeType: 'image/png',
+      data: pngBytes.toString('base64'),
+    });
+    const promoted = await store.execute({
+      operation: 'promote-attachment-to-file',
+      operationId: 'promote-att-1',
+      attachmentRecordId: att.recordId!,
+      description: 'Promoted warranty photo.',
+    });
+    assert.equal(promoted.fileRef?.moduleUri, FILES_PROTOCOL_URI);
+    assert.equal(promoted.fileRef?.name, 'warranty-card.png');
+    assert.equal(promoted.fileRef?.mediaType, 'image/png');
+    const promotedRead = await store.execute({ operation: 'read-file', recordId: promoted.fileRef!.recordId });
+    assert.deepEqual(Buffer.from(promotedRead.file!.data!, 'base64'), pngBytes);
+  } finally {
+    store.close();
+    await f.close();
+  }
+});
+
+test('Step 6 (Topic 6A): native @enbox/crdt/yjs1 Notebook read/create/append/replace interoperates cleanly with notesd CollabDoc', async () => {
+  const { createYjs1Doc } = await import('@enbox/crdt/yjs1');
+  const { NOTEBOOK_PROTOCOL_URI } = await import('@briand/shared/notebook-crdt');
+  const { findModule } = await import('@briand/shared/module-directory');
+  const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
+
+  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
+  const notebookBundle = findModule(NOTEBOOK_PROTOCOL_URI)!.bundle;
+  const store = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'notebook-crdt-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  try {
+    await f.approveModule(notebookBundle);
+    // 1. Create a notebook and page JSON container.
+    const nb = await store.execute({
+      operation: 'commit',
+      module: NOTEBOOK_PROTOCOL_URI,
+      path: 'notebook',
+      operationId: 'nb-create-1',
+      data: { name: 'Field Notes' },
+    });
+    const page = await store.execute({
+      operation: 'commit',
+      module: NOTEBOOK_PROTOCOL_URI,
+      path: 'notebook/page',
+      parentContextId: nb.recordId!,
+      operationId: 'nb-page-1',
+      data: { title: 'Architecture Ideas' },
+    });
+    const pageContextId = `${nb.recordId!}/${page.recordId!}`;
+
+    // 2. Briand writes initial Markdown via notebook-write (create).
+    const w1 = await store.execute({
+      operation: 'notebook-write',
+      operationId: 'nb-delta-1',
+      pageContextId,
+      mode: 'create',
+      text: '# Architecture\n\nInitial outline.',
+    });
+    assert.equal(w1.committed, true);
+    assert.equal(w1.notebookPage?.text, '# Architecture\n\nInitial outline.');
+    assert.equal(w1.notebookPage?.deltaCount, 1);
+
+    // 3. Simulate a concurrent edit made by `notesd` using `@enbox/crdt/yjs1` CollabDoc directly!
+    const notesdDoc = createYjs1Doc();
+    const rawDeltas1 = await f.ownerEnbox.dwn.records.query({
+      from: f.owner.did.uri,
+      filter: { module: NOTEBOOK_PROTOCOL_URI, modulePath: 'notebook/page/delta', contextId: pageContextId },
+    });
+    assert.equal(rawDeltas1.records.length, 1);
+    notesdDoc.applyDurable(new Uint8Array(await (await rawDeltas1.records[0].data.blob()).arrayBuffer()), { recordId: rawDeltas1.records[0].id });
+    assert.equal(notesdDoc.getText(), '# Architecture\n\nInitial outline.', 'notesd hydrates Briand delta verbatim');
+
+    notesdDoc.insertText(notesdDoc.getText().length, '\n- Added from notesd');
+    const notesdPlan = notesdDoc.planFlush({ canSnapshot: false });
+    assert.notEqual(notesdPlan.kind, 'noop');
+    if (notesdPlan.kind !== 'noop') {
+      const createdFromNotesd = await f.ownerEnbox.dwn.records.write({
+        from: f.owner.did.uri,
+        data: new Blob([new Uint8Array(notesdPlan.delta)], { type: 'application/octet-stream' }),
+        dataFormat: 'application/octet-stream',
+        module: NOTEBOOK_PROTOCOL_URI,
+        modulePath: 'notebook/page/delta',
+        parentContextId: pageContextId,
+      });
+      assert.equal(createdFromNotesd.status.code, 202);
+    }
+    notesdDoc.destroy();
+
+    // 4. Briand reads the merged CRDT state including notesd's edit, then appends another line!
+    const readMerged = await store.execute({ operation: 'notebook-read', pageContextId });
+    assert.equal(readMerged.notebookPage?.text, '# Architecture\n\nInitial outline.\n- Added from notesd');
+    assert.equal(readMerged.notebookPage?.deltaCount, 2);
+
+    const w2 = await store.execute({
+      operation: 'notebook-write',
+      operationId: 'nb-delta-2',
+      pageContextId,
+      mode: 'append',
+      text: '- Appended by Briand',
+    });
+    assert.equal(w2.notebookPage?.text, '# Architecture\n\nInitial outline.\n- Added from notesd\n\n- Appended by Briand');
+    assert.equal(w2.notebookPage?.deltaCount, 3);
+
+    // 5. Verify a fresh notesd CollabDoc hydrates all 3 deltas cleanly with zero corruption!
+    const verifyDoc = createYjs1Doc();
+    const rawDeltasFinal = await f.ownerEnbox.dwn.records.query({
+      from: f.owner.did.uri,
+      filter: { module: NOTEBOOK_PROTOCOL_URI, modulePath: 'notebook/page/delta', contextId: pageContextId },
+    });
+    assert.equal(rawDeltasFinal.records.length, 3);
+    for (const rec of rawDeltasFinal.records) {
+      verifyDoc.applyDurable(new Uint8Array(await (await rec.data.blob()).arrayBuffer()), { recordId: rec.id });
+    }
+    assert.equal(verifyDoc.getText(), '# Architecture\n\nInitial outline.\n- Added from notesd\n\n- Appended by Briand');
+    verifyDoc.destroy();
+  } finally {
+    store.close();
+    await f.close();
+  }
+});

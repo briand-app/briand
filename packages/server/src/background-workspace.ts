@@ -2,7 +2,20 @@ import { createHash } from 'node:crypto';
 import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background-jobs';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, type CapturePolicy } from '@briand/shared/workspace-protocol';
-import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
+import { findModule, isPlatformModule, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
+import { compileModuleDraft, verifyCompiledModule } from '@briand/shared/module-compiler';
+import { prepareModuleIngestionBatch } from '@briand/shared/module-ingestion';
+import { withUsageScope } from './usage-meter.js';
+import {
+  buildModuleProposalSummary,
+  MODULE_PROPOSAL_WAIT_CODE,
+  type ModuleProposalCheckpoint,
+  type ModuleProposalDecisionRequest,
+  type ModuleProposalDetailResponse,
+} from '@briand/shared/module-proposal';
+import { validateImportedSchema } from './schema-validation.js';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from './record-requests.js';
 import { toMcpRecordDto } from './mcp/mcp-server.js';
@@ -52,21 +65,34 @@ function requestedModule(input: unknown): string {
 
 /** The shared application service behind the site and MCP. Generic jobs bind
  * account identity here; raw wallet keys are only unsealed in its worker. */
-export interface ReviewDecision { reviewId: string; verdict: 'approved' | 'dismissed'; data?: Record<string, unknown>; recordId?: string }
+export interface ReviewDecision { reviewId: string; verdict: 'approved' | 'dismissed'; data?: Record<string, unknown>; recordId?: string; parentContextId?: string }
+
+export type ModuleAuthoringMode = 'opt-in' | 'enabled' | 'disabled';
 
 export class BackgroundWorkspace {
   readonly capture: CaptureService;
-  /** Reviews, receipts or apps changed for an owner ('reviews' | 'receipts' | 'apps'). */
+  /** Reviews, receipts, apps or directory changed for an owner ('reviews' | 'receipts' | 'apps' | 'directory'). */
   readonly listingChanges = new OwnerChangeListeners();
   readonly inference?: InferenceProvider;
   readonly microapps: MicroAppService;
   readonly memoryDream: MemoryDreamService;
+  readonly moduleAuthoringMode: ModuleAuthoringMode;
+  private readonly safety?: SafetyChecker;
   private readonly connectorAccess?: ConnectorAccess;
   /** How long a request may sit fully decided before looking at the list continues it. */
   private readonly decidedGraceMs: number;
-  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[]; canRunDream?: (ownerDid: string) => boolean } = {}) {
+  private readonly authoringLocks = new Map<string, Promise<unknown>>();
+  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[]; canRunDream?: (ownerDid: string) => boolean; moduleAuthoring?: ModuleAuthoringMode } = {}) {
     this.connectorAccess = options.connectorAccess;
+    this.safety = options.safety;
     this.decidedGraceMs = options.decidedGraceMs ?? 20_000;
+    this.moduleAuthoringMode =
+      options.moduleAuthoring ??
+      (process.env.ENBOX_MODULE_AUTHORING === 'disabled'
+        ? 'disabled'
+        : process.env.ENBOX_MODULE_AUTHORING === 'enabled'
+          ? 'enabled'
+          : 'opt-in');
     // No usage allowance is enforced; every background model call must still be attributed to an account.
     const attributed = () => {
       if (!currentUsageScope()) throw new JobExecutionError('MISSING_USAGE_SCOPE', 'Background inference requires an account usage scope.', false);
@@ -78,8 +104,8 @@ export class BackgroundWorkspace {
     } : undefined;
     this.capture = new CaptureService({ ...options, inference: this.inference, data: (owner, request, context) => this.data(owner, request, context),
       onListingChange: (owner, _module, path) => this.listingChanges.emit(owner, path === 'app' || path === 'appSuggestion' ? 'apps' : path === 'review' ? 'reviews' : 'receipts'),
-      checkRequester: (context, module) => {
-        if (context.lease.job.origin?.channel === 'mcp') return this.requireConnectorAccess(context.lease.ownerDid, context.lease.job.origin, module, 'write');
+      checkRequester: (context, module, access = 'write') => {
+        if (context.lease.job.origin?.channel === 'mcp') return this.requireConnectorAccess(context.lease.ownerDid, context.lease.job.origin, module, access);
       },
     });
     this.register('capture.records', (raw, context) => {
@@ -257,9 +283,12 @@ export class BackgroundWorkspace {
   }
   async data(owner: string, request: BackgroundDataOperation, context?: JobExecutionContext): Promise<BackgroundDataResult> {
     const origin = context?.lease.job.origin;
-    const domainModule = 'module' in request && !isReservedModule(request.module) ? request.module : undefined;
+    const isFileOp = request.operation === 'write-file' || request.operation === 'promote-attachment-to-file' || request.operation === 'read-file';
+    const isNotebookOp = request.operation === 'notebook-read' || request.operation === 'notebook-write';
+    const effectiveModule = 'module' in request ? request.module : isFileOp ? FILES_PROTOCOL_URI : isNotebookOp ? NOTEBOOK_PROTOCOL_URI : undefined;
+    const domainModule = effectiveModule && !isReservedModule(effectiveModule) ? effectiveModule : undefined;
     const saving = context?.savingRecords || context?.lease.job.kind === 'capture.records';
-    const access = request.operation === 'check-access' ? request.access : request.operation === 'delete' ? 'delete' : request.operation === 'commit' || request.operation === 'write-attachment' || saving ? 'write' : 'read';
+    const access = request.operation === 'check-access' ? request.access : request.operation === 'delete' ? 'delete' : request.operation === 'commit' || request.operation === 'write-attachment' || request.operation === 'write-file' || request.operation === 'promote-attachment-to-file' || request.operation === 'notebook-write' || saving ? 'write' : 'read';
     const checkActive = () => {
       context?.assertActive();
       if (origin?.channel === 'mcp' && domainModule && ['capture.records', 'records.read', 'module.access', 'apps.suggest', 'apps.build', 'apps.refresh'].includes(context!.lease.job.kind)) {
@@ -273,12 +302,12 @@ export class BackgroundWorkspace {
     } : {}); }
     catch (error) {
       if (error instanceof EntitlementError) throw error;
-      if (context && 'module' in request && [401,403].includes((error as { status?: number }).status ?? 0)) {
+      if (context && effectiveModule && [401,403].includes((error as { status?: number }).status ?? 0)) {
         // On a fresh MCP connection the service can encounter a missing core
         // grant before it reaches the requested collection. Present the actual
         // user's intent, never turn internal housekeeping into connector scope.
-        let module = request.module;
-        const appStorage = (request.module === APPS_PROTOCOL_URI || request.module === APP_CACHE_PROTOCOL_URI) && context.lease.job.kind.startsWith('apps.');
+        let module = effectiveModule;
+        const appStorage = (effectiveModule === APPS_PROTOCOL_URI || effectiveModule === APP_CACHE_PROTOCOL_URI) && context.lease.job.kind.startsWith('apps.');
         if (origin?.channel === 'mcp' && !domainModule && !appStorage) {
           const input = context.lease.input;
           const target = isRecord(input) && (input.module ?? (Array.isArray(input.candidates) && input.candidates[0]?.module));
@@ -400,6 +429,446 @@ export class BackgroundWorkspace {
     this.coordinator.jobRunner.tick();
     return resumed;
   }
+
+  /** Serialize private collection proposal creation and decisions per owner. */
+  async withModuleAuthoringLock<T>(owner: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.authoringLocks.get(owner) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const tail = previous.then(() => gate, () => gate);
+    this.authoringLocks.set(owner, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.authoringLocks.get(owner) === tail) this.authoringLocks.delete(owner);
+    }
+  }
+
+  notifyDirectoryChanged(owner: string): void {
+    this.listingChanges.emit(owner, 'directory');
+  }
+
+  getModuleProposal(owner: string, jobId: string): ModuleProposalDetailResponse {
+    const { job, proposal } = this.coordinator.jobs.getModuleProposalCheckpoint(owner, jobId);
+    if (!proposal) {
+      throw new BackgroundJobError('No collection proposal found for this job.', 'PROPOSAL_NOT_FOUND', 404);
+    }
+    if (job.status === 'cancelled' || proposal.status === 'cancelled' || proposal.status === 'use_existing') {
+      throw new BackgroundJobError('This collection proposal is no longer active.', 'PROPOSAL_NOT_ACTIVE', 409);
+    }
+    return {
+      proposal: proposal.summary,
+      draft: proposal.draft,
+      bundle: proposal.bundle,
+      revision: proposal.revision,
+      proposalHash: proposal.proposalHash,
+      contractHash: proposal.contractHash,
+    };
+  }
+
+  async decideModuleProposal(
+    owner: string,
+    jobId: string,
+    decision: ModuleProposalDecisionRequest,
+  ): Promise<BackgroundJob> {
+    return this.withModuleAuthoringLock(owner, async () => {
+      const { job, proposal } = this.coordinator.jobs.getModuleProposalCheckpoint(owner, jobId);
+      if (!proposal) {
+        throw new BackgroundJobError('No collection proposal found for this job.', 'PROPOSAL_NOT_FOUND', 404);
+      }
+      const expected = {
+        proposalId: decision.proposalId,
+        revision: decision.revision,
+        proposalHash: decision.proposalHash,
+        contractHash: decision.contractHash,
+      };
+      // Idempotent retry after import already applied before acknowledgement reached the browser.
+      if (
+        decision.action === 'approve_imported' &&
+        proposal.proposalId === expected.proposalId &&
+        proposal.revision === expected.revision &&
+        proposal.contractHash === expected.contractHash &&
+        proposal.status === 'imported' &&
+        job.status !== 'cancelled' &&
+        job.status !== 'failed'
+      ) {
+        return job;
+      }
+      // Idempotent recovery when resuming a reserved import on the exact same revision & hashes.
+      if (
+        decision.action === 'reserve_import' &&
+        job.status === 'waiting_review' &&
+        job.error?.code === MODULE_PROPOSAL_WAIT_CODE &&
+        proposal.status === 'importing' &&
+        proposal.proposalId === expected.proposalId &&
+        proposal.revision === expected.revision &&
+        proposal.proposalHash === expected.proposalHash &&
+        proposal.contractHash === expected.contractHash
+      ) {
+        return job;
+      }
+      const allowedStatuses: ReadonlyArray<ModuleProposalCheckpoint['status']> =
+        decision.action === 'reserve_import' || decision.action === 'approve_imported' || decision.action === 'bump_version'
+          ? ['pending', 'importing']
+          : ['pending'];
+      if (
+        job.status === 'waiting_review' &&
+        job.error?.code === MODULE_PROPOSAL_WAIT_CODE &&
+        proposal.status === 'importing' &&
+        !allowedStatuses.includes('importing')
+      ) {
+        throw new BackgroundJobError(
+          'An import of this private collection is already in progress. Finish or resume the reserved import before changing it.',
+          'PROPOSAL_IMPORT_IN_PROGRESS',
+          409,
+        );
+      }
+      if (
+        job.status !== 'waiting_review' ||
+        job.error?.code !== MODULE_PROPOSAL_WAIT_CODE ||
+        !allowedStatuses.includes(proposal.status) ||
+        proposal.proposalId !== expected.proposalId ||
+        proposal.revision !== expected.revision ||
+        proposal.proposalHash !== expected.proposalHash ||
+        proposal.contractHash !== expected.contractHash
+      ) {
+        throw new BackgroundJobError(
+          'This collection proposal has changed or was already decided. Reload its current state.',
+          'PROPOSAL_STALE',
+          409,
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+
+      if (decision.action === 'reserve_import') {
+        const reservedProposal: ModuleProposalCheckpoint = {
+          ...proposal,
+          status: 'importing',
+          reservedAt: nowIso,
+          summary: { ...proposal.summary, status: 'importing', updatedAt: nowIso },
+          updatedAt: nowIso,
+        };
+        return this.coordinator.jobs.decideModuleProposal(owner, jobId, expected, {
+          nextProposal: reservedProposal,
+          nextStatus: 'waiting_review',
+          nextStage: 'waiting_review',
+          nextError: { code: MODULE_PROPOSAL_WAIT_CODE, message: `Importing private collection “${proposal.draft.title}”…` },
+          nextResult: { moduleProposal: reservedProposal.summary },
+          allowedCurrentStatuses: ['pending', 'importing'],
+          idempotentIfAlreadyImporting: true,
+        });
+      }
+
+      if (decision.action === 'bump_version') {
+        const nextSchemaVersion = proposal.schemaVersion + 1;
+        if (nextSchemaVersion > 99) {
+          throw new BackgroundJobError('Maximum private collection version reached for this proposal.', 'VERSION_LIMIT', 400);
+        }
+        const compiledResult = await compileModuleDraft(proposal.draft, {
+          opaqueId: proposal.opaqueId,
+          schemaVersion: nextSchemaVersion,
+          previousDraft: proposal.draft,
+        });
+        if (!compiledResult.ok) {
+          throw new BackgroundJobError(
+            compiledResult.diagnostics.map(d => `${d.path || '(draft)'}: ${d.message}`).join(' '),
+            'INVALID_DRAFT',
+            400,
+          );
+        }
+        const nextRevision = proposal.revision + 1;
+        const nextSummary = buildModuleProposalSummary(compiledResult.compiled, {
+          proposalId: proposal.proposalId,
+          jobId,
+          revision: nextRevision,
+          whyExistingFallShort: proposal.summary.whyExistingFallShort,
+          alternatives: proposal.summary.alternatives,
+          overlappingModules: proposal.summary.overlappingModules,
+          origins: proposal.summary.origins,
+          expectedSizeNote: proposal.summary.expectedSizeNote,
+          stagedRowCount: proposal.summary.stagedRowCount,
+          status: 'pending',
+          createdAt: proposal.createdAt,
+          updatedAt: nowIso,
+        });
+        const bumpedProposal: ModuleProposalCheckpoint = {
+          ...proposal,
+          schemaVersion: nextSchemaVersion,
+          revision: nextRevision,
+          draft: compiledResult.compiled.draft,
+          bundle: compiledResult.compiled.bundle,
+          proposalHash: compiledResult.compiled.proposalHash,
+          contractHash: compiledResult.compiled.contractHash,
+          summary: nextSummary,
+          status: 'pending',
+          reservedAt: undefined,
+          updatedAt: nowIso,
+        };
+        return this.coordinator.jobs.decideModuleProposal(owner, jobId, expected, {
+          nextProposal: bumpedProposal,
+          nextStatus: 'waiting_review',
+          nextStage: 'waiting_review',
+          nextError: { code: MODULE_PROPOSAL_WAIT_CODE, message: `Allocated version ${nextSchemaVersion} for “${proposal.draft.title}”. Review and create privately.` },
+          nextResult: { moduleProposal: nextSummary },
+          allowedCurrentStatuses: ['pending', 'importing'],
+        });
+      }
+
+      if (decision.action === 'cancel') {
+        const cancelledProposal: ModuleProposalCheckpoint = {
+          ...proposal,
+          stagedRows: undefined,
+          status: 'cancelled',
+          summary: { ...proposal.summary, status: 'cancelled', updatedAt: nowIso },
+          updatedAt: nowIso,
+        };
+        return this.coordinator.jobs.decideModuleProposal(owner, jobId, expected, {
+          nextProposal: cancelledProposal,
+          nextStatus: 'cancelled',
+          nextStage: 'cancelled',
+          nextError: { code: 'MODULE_PROPOSAL_CANCELLED', message: 'You cancelled creating this private collection.' },
+          nextResult: { moduleProposal: cancelledProposal.summary },
+        });
+      }
+
+      if (decision.action === 'use_existing') {
+        const targetUri = decision.existingModuleUri?.trim() ?? '';
+        if (!targetUri.startsWith('https://') || isReservedModule(targetUri) || isPlatformModule(targetUri)) {
+          throw new BackgroundJobError('Choose an allowed personal collection URI.', 'INVALID_MODULE', 400);
+        }
+        const directory = await this.capture.directory(owner).catch(() => []);
+        const found = directory.find(item => item.bundle.definition.module === targetUri) ?? findModule(targetUri);
+        if (!found) {
+          throw new BackgroundJobError('The chosen existing collection was not found in your directory.', 'MODULE_NOT_FOUND', 404);
+        }
+        const existingProposal: ModuleProposalCheckpoint = {
+          ...proposal,
+          stagedRows: undefined,
+          status: 'use_existing',
+          selectedExistingModule: targetUri,
+          summary: {
+            ...proposal.summary,
+            status: 'use_existing',
+            selectedExistingModule: targetUri,
+            updatedAt: nowIso,
+          },
+          updatedAt: nowIso,
+        };
+        const updated = this.coordinator.jobs.decideModuleProposal(owner, jobId, expected, {
+          nextProposal: existingProposal,
+          nextStatus: 'queued',
+          nextStage: 'queued',
+          nextError: null,
+          nextResult: null,
+        });
+        this.coordinator.jobRunner.tick();
+        return updated;
+      }
+
+      if (decision.action === 'edit') {
+        if (!decision.draft) {
+          throw new BackgroundJobError('Provide an updated collection draft to apply edits.', 'INVALID_DRAFT', 400);
+        }
+        const compiledResult = await compileModuleDraft(decision.draft, {
+          opaqueId: proposal.opaqueId,
+          schemaVersion: proposal.schemaVersion,
+          previousDraft: proposal.draft,
+        });
+        if (!compiledResult.ok) {
+          throw new BackgroundJobError(
+            compiledResult.diagnostics.map(d => `${d.path || '(draft)'}: ${d.message}`).join(' '),
+            'INVALID_DRAFT',
+            400,
+          );
+        }
+        const verified = await verifyCompiledModule(compiledResult.compiled, validateImportedSchema);
+        if (!verified.valid) {
+          throw new BackgroundJobError(
+            verified.diagnostics.map(d => `${d.path}: ${d.message}`).join(' '),
+            'INVALID_DRAFT',
+            400,
+          );
+        }
+        if (this.safety) {
+          const verdict = await withUsageScope(
+            { accountId: owner, operationId: `module-proposal-edit:${jobId}:rev-${proposal.revision}`, purpose: 'safety' },
+            () =>
+              this.safety!.check({
+                stage: 'tool',
+                intent: 'Verify user-edited private collection title, purpose, and field descriptions contain no disallowed content.',
+                content: {
+                  title: compiledResult.compiled.draft.title,
+                  purpose: compiledResult.compiled.draft.purpose,
+                  notFor: compiledResult.compiled.draft.notFor,
+                  types: compiledResult.compiled.draft.types.map(t => ({
+                    name: t.name,
+                    oneRecord: t.oneRecord,
+                    fields: t.fields.map(f => ({ name: f.name, description: f.description })),
+                  })),
+                },
+              }),
+          );
+          if (!verdict.allowed) {
+            throw new BackgroundJobError('This collection edit could not pass the hosted safety checks.', 'PROPOSAL_POLICY_BLOCKED', 422);
+          }
+        }
+        // Re-validate any staged initial rows against the edited draft and compiled schemas
+        // so removed columns are pruned and newly required fields never slip past validation.
+        let nextStagedRows = proposal.stagedRows;
+        let nextStagedRowCount = 0;
+        let nextStagedRowsWarning: string | undefined;
+        if (proposal.stagedRows && Object.keys(proposal.stagedRows).length) {
+          const batch = prepareModuleIngestionBatch({
+            draft: compiledResult.compiled.draft,
+            incomingByType: proposal.stagedRows,
+          });
+          const descriptors = new Map(captureDescriptors(compiledResult.compiled.bundle).map(d => [d.path, d]));
+          const cleaned: Record<string, Record<string, unknown>[]> = {};
+          const invalidCountByType: string[] = [];
+          for (const typeName of batch.layerOrder) {
+            const desc = descriptors.get(typeName);
+            const rows: Record<string, unknown>[] = [];
+            let typeInvalid = 0;
+            for (const evaluated of batch.rowsByType[typeName] ?? []) {
+              if ((evaluated.status === 'new' || evaluated.status === 'changed') && evaluated.normalized) {
+                const schemaCheck = desc?.schema
+                  ? await validateImportedSchema(desc.schema, compiledResult.compiled.bundle.schemas, evaluated.normalized)
+                  : { valid: false, errors: [] };
+                if (schemaCheck.valid) {
+                  rows.push(evaluated.normalized);
+                  nextStagedRowCount += 1;
+                } else {
+                  typeInvalid += 1;
+                }
+              } else if (evaluated.status === 'rejected' || evaluated.status === 'unlinked') {
+                typeInvalid += 1;
+              }
+            }
+            if (rows.length) cleaned[typeName] = rows;
+            if (typeInvalid > 0) invalidCountByType.push(`${typeInvalid} ${typeName}`);
+          }
+          nextStagedRows = nextStagedRowCount > 0 ? cleaned : undefined;
+          if (invalidCountByType.length || batch.unknownTypes.length) {
+            const parts = [
+              ...(invalidCountByType.length ? [`${invalidCountByType.join(', ')} row(s) no longer match the edited schema and were excluded`] : []),
+              ...(batch.unknownTypes.length ? [`removed type(s): ${batch.unknownTypes.join(', ')}`] : []),
+            ];
+            nextStagedRowsWarning = `After your edit, ${parts.join('; ')}.`;
+          }
+        }
+        const nextRevision = proposal.revision + 1;
+        const nextSummary = buildModuleProposalSummary(compiledResult.compiled, {
+          proposalId: proposal.proposalId,
+          jobId,
+          revision: nextRevision,
+          whyExistingFallShort: proposal.summary.whyExistingFallShort,
+          alternatives: proposal.summary.alternatives,
+          overlappingModules: proposal.summary.overlappingModules,
+          origins: proposal.summary.origins,
+          expectedSizeNote: proposal.summary.expectedSizeNote,
+          stagedRowCount: nextStagedRowCount || undefined,
+          stagedRowsWarning: nextStagedRowsWarning,
+          status: 'pending',
+          createdAt: proposal.createdAt,
+          updatedAt: nowIso,
+        });
+        const nextProposal: ModuleProposalCheckpoint = {
+          ...proposal,
+          revision: nextRevision,
+          draft: compiledResult.compiled.draft,
+          bundle: compiledResult.compiled.bundle,
+          proposalHash: compiledResult.compiled.proposalHash,
+          contractHash: compiledResult.compiled.contractHash,
+          summary: nextSummary,
+          stagedRows: nextStagedRows,
+          stagedRowsWarning: nextStagedRowsWarning,
+          updatedAt: nowIso,
+        };
+        return this.coordinator.jobs.decideModuleProposal(owner, jobId, expected, {
+          nextProposal,
+          nextStatus: 'waiting_review',
+          nextStage: 'waiting_review',
+          nextError: { code: MODULE_PROPOSAL_WAIT_CODE, message: 'Review the edited private collection before creating it.' },
+          nextResult: { moduleProposal: nextSummary },
+        });
+      }
+
+      if (decision.action === 'approve_imported') {
+        if (decision.importedBundleHash !== expected.contractHash) {
+          throw new BackgroundJobError(
+            'The imported collection contract does not match the approved proposal hash.',
+            'CONTRACT_MISMATCH',
+            409,
+          );
+        }
+        const moduleUri = proposal.bundle.definition.module;
+        // Reconcile against the worker's view of the directory if available: never allow silent contract drift at the same URI.
+        try {
+          const workerDir = await this.capture.directory(owner);
+          const importedEntry = workerDir.find(item => item.bundle.definition.module === moduleUri);
+          if (importedEntry) {
+            const actualHash = hash(moduleFingerprintSource(importedEntry.bundle));
+            if (actualHash !== expected.contractHash) {
+              throw new BackgroundJobError(
+                'A different definition is already stored at this URI. Use a new versioned URI.',
+                'CONTRACT_MISMATCH',
+                409,
+              );
+            }
+          }
+        } catch (error) {
+          if (error instanceof BackgroundJobError) throw error;
+          // Worker session may not be active yet; resume re-verifies the worker directory before any write.
+        }
+
+        let alreadyAuthorized = false;
+        if (decision.requestAccess !== false) {
+          try {
+            const accessCheck = await this.data(owner, { operation: 'check-access', module: moduleUri, access: 'write' });
+            alreadyAuthorized = Boolean(accessCheck.ready);
+          } catch {
+            alreadyAuthorized = false;
+          }
+        } else {
+          alreadyAuthorized = true;
+        }
+
+        const importedProposal: ModuleProposalCheckpoint = {
+          ...proposal,
+          status: 'imported',
+          summary: { ...proposal.summary, status: 'imported', updatedAt: nowIso },
+          updatedAt: nowIso,
+        };
+        const updated = this.coordinator.jobs.decideModuleProposal(owner, jobId, expected, {
+          nextProposal: importedProposal,
+          nextStatus: alreadyAuthorized ? 'queued' : 'waiting_permission',
+          nextStage: alreadyAuthorized ? 'queued' : 'waiting_permission',
+          nextError: alreadyAuthorized
+            ? null
+            : {
+                code: 'CAPTURE_MODULE_ACCESS_REQUIRED',
+                message: `Allow ${proposal.draft.title} access in your Enbox wallet before saving records.`,
+              },
+          nextResult: alreadyAuthorized
+            ? null
+            : {
+                permissionRequest: { modules: [moduleUri], access: 'write' },
+                moduleProposal: importedProposal.summary,
+              },
+          allowedCurrentStatuses: ['pending', 'importing'],
+          idempotentIfAlreadyImported: true,
+        });
+        this.notifyDirectoryChanged(owner);
+        if (alreadyAuthorized) this.coordinator.jobRunner.tick();
+        return updated;
+      }
+
+      throw new BackgroundJobError('Unsupported collection proposal action.', 'INVALID_ACTION', 400);
+    });
+  }
   async setPolicy(owner: string, module: string, mode: CapturePolicy['mode'], requestId: string) {
     return this.capture.setPolicy(owner, module, mode, requestId);
   }
@@ -427,7 +896,7 @@ export class BackgroundWorkspace {
     const work = async () => {
       while (next < decisions.length) {
         const index = next++, decision = decisions[index];
-        try { decided.push(await this.capture.decideReview(owner, decision.reviewId, decision.verdict, `${requestId}:${index}`, decision.data, decision.recordId)); }
+        try { decided.push(await this.capture.decideReview(owner, decision.reviewId, decision.verdict, `${requestId}:${index}`, decision.data, decision.recordId, decision.parentContextId)); }
         catch (error) { failures.push(error); }
       }
     };
@@ -525,7 +994,21 @@ export class BackgroundWorkspace {
         if (!suggestions.has(idea.suggestionId) && !apps.some(app => app.manifest.bindings.some(binding => idea.modules.includes(binding.module)))) suggestions.set(idea.suggestionId, idea);
       }
     }
-    return { apps, suggestions: [...suggestions.values()], ...(accessRequired ? { accessRequired: true } : {}) };
+    const directory = apps.length ? await this.capture.directory(owner).catch(() => []) : [];
+    const liveByUri = new Map(directory.map(entry => [entry.bundle.definition.module, entry.bundle]));
+    const enrichedApps: PersonalApp[] = apps.map(app => {
+      const updates: Array<{ module: string; label: string; currentFingerprint: string }> = [];
+      for (const binding of app.manifest.bindings) {
+        const liveBundle = liveByUri.get(binding.module);
+        if (!liveBundle) continue;
+        const currentFingerprint = createHash('sha256').update(moduleFingerprintSource(liveBundle)).digest('hex');
+        if (currentFingerprint !== binding.fingerprint) {
+          updates.push({ module: binding.module, label: moduleTitle(liveBundle), currentFingerprint });
+        }
+      }
+      return updates.length ? { ...app, schemaUpdates: updates } : app;
+    });
+    return { apps: enrichedApps, suggestions: [...suggestions.values()], ...(accessRequired ? { accessRequired: true } : {}) };
   }
   async dismissSuggestion(owner: string, id: string, requestId: string): Promise<void> {
     const { suggestions } = await this.apps(owner);
@@ -544,53 +1027,85 @@ export class BackgroundWorkspace {
       });
     }
 
-    const status = await this.data(owner, { operation: 'status' });
-    const [cacheRows, versionRows, appRows] = await Promise.all([
-      status.modules?.includes(APP_CACHE_PROTOCOL_URI) ? this.capture.records(owner, APP_CACHE_PROTOCOL_URI, 'cache').catch(() => []) : Promise.resolve([]),
-      this.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion'),
-      this.capture.records(owner, APPS_PROTOCOL_URI, 'app'),
-    ]);
+    return this.microapps.withAppLock(owner, appId, async () => {
+      const status = await this.data(owner, { operation: 'status' });
+      const [cacheRows, versionRows, appRows] = await Promise.all([
+        status.modules?.includes(APP_CACHE_PROTOCOL_URI) ? this.capture.records(owner, APP_CACHE_PROTOCOL_URI, 'cache').catch(() => []) : Promise.resolve([]),
+        this.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion'),
+        this.capture.records(owner, APPS_PROTOCOL_URI, 'app'),
+      ]);
 
-    const targets: Array<{ module: string; path: 'cache' | 'appVersion' | 'app'; row: (typeof appRows)[number] }> = [
-      ...cacheRows.filter(row => row.data?.appId === appId).map(row => ({ module: APP_CACHE_PROTOCOL_URI, path: 'cache' as const, row })),
-      ...versionRows.filter(row => row.data?.appId === appId).map(row => ({ module: APPS_PROTOCOL_URI, path: 'appVersion' as const, row })),
-      ...appRows.filter(row => row.data?.appId === appId || row.id === appId).map(row => ({ module: APPS_PROTOCOL_URI, path: 'app' as const, row })),
-    ];
+      const matchingAppRows = appRows.filter(row => row.data?.appId === appId || row.id === appId);
+      const targets: Array<{ module: string; path: 'cache' | 'appVersion' | 'app'; row: (typeof appRows)[number] }> = [
+        ...cacheRows.filter(row => row.data?.appId === appId).map(row => ({ module: APP_CACHE_PROTOCOL_URI, path: 'cache' as const, row })),
+        ...versionRows.filter(row => row.data?.appId === appId).map(row => ({ module: APPS_PROTOCOL_URI, path: 'appVersion' as const, row })),
+        ...matchingAppRows.map(row => ({ module: APPS_PROTOCOL_URI, path: 'app' as const, row })),
+      ];
 
-    for (const job of this.coordinator.jobs.list(owner, { activeOnly: true, limit: 100 })) {
-      if (!['apps.build', 'apps.publish', 'apps.refresh'].includes(job.kind)) continue;
-      const input = (() => { try { return this.coordinator.jobs.input(owner, job.id); } catch { return undefined; } })();
-      const inputAppId = isRecord(input) && typeof input.appId === 'string' ? input.appId : undefined;
-      const resultAppId = isRecord(job.result) && isRecord(job.result.app) && typeof job.result.app.appId === 'string' ? job.result.app.appId : undefined;
-      if (inputAppId === appId || resultAppId === appId) {
-        this.coordinator.jobRunner.cancel(owner, job.id);
+      // Cancel every active build/publish/refresh linked to this app, including initial builds
+      // that have no input.appId or final result yet (identified by buildJobId or derived appId).
+      const linkedBuildJobIds = new Set<string>();
+      for (const row of matchingAppRows) {
+        if (typeof row.data?.buildJobId === 'string' && row.data.buildJobId) {
+          linkedBuildJobIds.add(row.data.buildJobId);
+        }
       }
-    }
-
-    const scheduleId = `refresh-${hash(`${owner}\0${appId}`).slice(0, 32)}`;
-    this.coordinator.jobs.deleteSchedule(owner, scheduleId);
-
-    await this.microapps.unpublish(owner, appId);
-
-    for (const { module, path, row } of targets) {
-      try {
-        await this.data(owner, {
-          operation: 'delete',
-          module,
-          path,
-          operationId: `delete-app:${appId}:${path}:${row.id}:${row.dataCid.slice(0, 16)}`,
-          recordId: row.id,
-          expectedDataCid: row.dataCid,
-        });
-      } catch (error) {
-        if ((error as { code?: string })?.code !== 'BACKGROUND_RECORD_MISSING') throw error;
+      const activeJobs = this.coordinator.jobs.list(owner, { activeOnly: true, limit: 100 });
+      for (const job of activeJobs) {
+        if (job.kind === 'apps.build' && `app-${hash(job.id).slice(0, 24)}` === appId) {
+          linkedBuildJobIds.add(job.id);
+        }
       }
-    }
+      for (const job of activeJobs) {
+        if (!['apps.build', 'apps.publish', 'apps.refresh'].includes(job.kind)) continue;
+        const input = (() => { try { return this.coordinator.jobs.input(owner, job.id); } catch { return undefined; } })();
+        const inputAppId = isRecord(input) && typeof input.appId === 'string' ? input.appId : undefined;
+        const resultAppId =
+          isRecord(job.result) && isRecord(job.result.app) && typeof job.result.app.appId === 'string'
+            ? job.result.app.appId
+            : isRecord(job.result) && typeof job.result.appId === 'string'
+              ? job.result.appId
+              : undefined;
+        const contextBuildJobId =
+          job.kind === 'apps.publish' && typeof job.appContext?.buildJobId === 'string'
+            ? job.appContext.buildJobId
+            : undefined;
+        if (
+          linkedBuildJobIds.has(job.id) ||
+          inputAppId === appId ||
+          resultAppId === appId ||
+          (contextBuildJobId !== undefined && linkedBuildJobIds.has(contextBuildJobId))
+        ) {
+          this.coordinator.jobRunner.cancel(owner, job.id);
+        }
+      }
 
-    await this.coordinator.deleteAppArtifact?.(owner, appId)?.catch(() => undefined);
-    this.capture.invalidateListing(owner, APPS_PROTOCOL_URI, 'app');
-    this.listingChanges.emit(owner, 'apps');
-    return { deleted: true, appId };
+      const scheduleId = `refresh-${hash(`${owner}\0${appId}`).slice(0, 32)}`;
+      this.coordinator.jobs.deleteSchedule(owner, scheduleId);
+
+      await this.microapps.unpublish(owner, appId);
+
+      for (const { module, path, row } of targets) {
+        try {
+          await this.data(owner, {
+            operation: 'delete',
+            module,
+            path,
+            operationId: `delete-app:${appId}:${path}:${row.id}:${row.dataCid.slice(0, 16)}`,
+            recordId: row.id,
+            expectedDataCid: row.dataCid,
+          });
+        } catch (error) {
+          if ((error as { code?: string })?.code !== 'BACKGROUND_RECORD_MISSING') throw error;
+        }
+      }
+
+      await this.coordinator.deleteAppArtifact?.(owner, appId)?.catch(() => undefined);
+      this.capture.invalidateListing(owner, APPS_PROTOCOL_URI, 'app');
+      this.capture.invalidateListing(owner, APPS_PROTOCOL_URI, 'appVersion');
+      this.listingChanges.emit(owner, 'apps');
+      return { deleted: true as const, appId };
+    });
   }
   private async suggestApps(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
     const owner = context.lease.ownerDid;

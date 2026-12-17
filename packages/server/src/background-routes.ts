@@ -82,6 +82,55 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     const job = workspace.coordinator.jobs.answer(owner(req), string(req.params.id, 'job ID'), answer, req.body.approveSharing === true);
     workspace.coordinator.jobRunner.tick(); res.status(202).json({ job });
   });
+  router.get('/jobs/:id/module-proposal', (req, res) => {
+    res.json(workspace.getModuleProposal(owner(req), string(req.params.id, 'job ID')));
+  });
+  router.post('/jobs/:id/module-proposal/decide', async (req, res) => {
+    exact(req.body, ['proposalId', 'revision', 'proposalHash', 'contractHash', 'action', 'draft', 'existingModuleUri', 'importedBundleHash', 'requestAccess']);
+    const action = req.body.action;
+    if (!['reserve_import', 'approve_imported', 'bump_version', 'edit', 'use_existing', 'cancel'].includes(String(action))) {
+      throw new TurnError(400, 'Choose a valid collection proposal decision.');
+    }
+    if (!Number.isInteger(req.body.revision) || req.body.revision < 1 || req.body.revision > 100) {
+      throw new TurnError(400, 'Invalid proposal revision.');
+    }
+    const proposalId = string(req.body.proposalId, 'proposal ID', 120);
+    const proposalHash = string(req.body.proposalHash, 'proposal hash', 128);
+    const contractHash = string(req.body.contractHash, 'contract hash', 128);
+    if (!/^[a-f0-9]{64}$/.test(proposalHash) || !/^[a-f0-9]{64}$/.test(contractHash)) {
+      throw new TurnError(400, 'Invalid proposal fingerprint.');
+    }
+    if (req.body.existingModuleUri !== undefined && (typeof req.body.existingModuleUri !== 'string' || req.body.existingModuleUri.length > 2048)) {
+      throw new TurnError(400, 'Invalid existing collection URI.');
+    }
+    if (req.body.importedBundleHash !== undefined && (typeof req.body.importedBundleHash !== 'string' || !/^[a-f0-9]{64}$/.test(req.body.importedBundleHash))) {
+      throw new TurnError(400, 'Invalid imported bundle hash.');
+    }
+    if (req.body.draft !== undefined) {
+      if (!isRecord(req.body.draft) || Buffer.byteLength(JSON.stringify(req.body.draft), 'utf8') > 131_072) {
+        throw new TurnError(400, 'Collection draft must be a bounded JSON object.');
+      }
+    }
+    if (req.body.requestAccess !== undefined && typeof req.body.requestAccess !== 'boolean') {
+      throw new TurnError(400, 'requestAccess must be a boolean.');
+    }
+    const job = await workspace.decideModuleProposal(owner(req), string(req.params.id, 'job ID'), {
+      proposalId,
+      revision: req.body.revision,
+      proposalHash,
+      contractHash,
+      action,
+      ...(req.body.draft !== undefined ? { draft: req.body.draft } : {}),
+      ...(req.body.existingModuleUri !== undefined ? { existingModuleUri: req.body.existingModuleUri } : {}),
+      ...(req.body.importedBundleHash !== undefined ? { importedBundleHash: req.body.importedBundleHash } : {}),
+      ...(req.body.requestAccess !== undefined ? { requestAccess: req.body.requestAccess } : {}),
+    });
+    res.status(200).json({ job });
+  });
+  router.post('/directory/notify', (req, res) => {
+    workspace.notifyDirectoryChanged(owner(req));
+    res.json({ ok: true });
+  });
   router.post('/session', async (req, res) => {
     exact(req.body, ['grantGeneration', 'allowedProtocols', 'envelope']);
     const id = owner(req);
@@ -96,12 +145,12 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
       if (status?.ready) {
         try { workspace.memoryDream.ensureDefaultSchedule(id); } catch { /* Best-effort schedule backfill for existing sessions. */ }
       }
-      res.json(status);
+      res.json({ ...status, moduleAuthoring: workspace.moduleAuthoringMode });
     }
     catch (error) {
       // A valid Briand login can have no worker copy yet. New clients represent
       // that setup state explicitly; preserve the older client's 401 contract.
-      if (req.query.state === '1' && ['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes((error as { code?: string }).code ?? '')) { res.json({ ready: false, modules: [] }); return; }
+      if (req.query.state === '1' && ['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes((error as { code?: string }).code ?? '')) { res.json({ ready: false, modules: [], moduleAuthoring: workspace.moduleAuthoringMode }); return; }
       throw error;
     }
   });
@@ -158,10 +207,11 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
   // One request's records are decided together; the single-review form is kept for older tabs.
   const reviewDecision = (value: unknown): ReviewDecision => {
     if (!isRecord(value)) throw new TurnError(400, 'Invalid review decision.');
-    exact(value, ['reviewId', 'verdict', 'data', 'recordId']);
+    exact(value, ['reviewId', 'verdict', 'data', 'recordId', 'parentContextId']);
     if (!['approved', 'dismissed'].includes(value.verdict as string) || (value.data !== undefined && !isRecord(value.data))) throw new TurnError(400, 'Invalid review decision.');
     return { reviewId: string(value.reviewId, 'review ID'), verdict: value.verdict as ReviewDecision['verdict'], ...(value.data ? { data: value.data as Record<string, unknown> } : {}),
-      ...(value.recordId === undefined ? {} : { recordId: string(value.recordId, 'record ID') }) };
+      ...(value.recordId === undefined ? {} : { recordId: string(value.recordId, 'record ID') }),
+      ...(value.parentContextId === undefined ? {} : { parentContextId: string(value.parentContextId, 'parent context ID', 600) }) };
   };
   router.post('/reviews', async (req, res) => {
     exact(req.body, ['decisions', 'requestId']);
@@ -169,7 +219,7 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     res.json({ reviews: await workspace.decideReviews(owner(req), req.body.decisions.map(reviewDecision), string(req.body.requestId, 'request ID', 160)) });
   });
   router.post('/reviews/:id', async (req, res) => {
-    exact(req.body, ['verdict', 'data', 'requestId', 'recordId']);
+    exact(req.body, ['verdict', 'data', 'requestId', 'recordId', 'parentContextId']);
     const { requestId, ...decision } = req.body;
     const [review] = await workspace.decideReviews(owner(req), [reviewDecision({ ...decision, reviewId: req.params.id })], string(requestId, 'request ID', 160));
     res.json({ review });

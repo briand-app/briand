@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { ChevronRight, Download, LoaderCircle } from 'lucide-react';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
-import { isImageAttachment, validAttachmentId } from '@briand/shared/attachments';
+import { FILES_PROTOCOL_URI, isSafeInlineImageMime } from '@briand/shared/files-protocol';
+import { validAttachmentId } from '@briand/shared/attachments';
 import { appPathParent } from '@briand/shared/personal-apps';
+import { moduleParentSetup } from '@briand/shared/module-directory';
 import { isRecord, type ProtocolDetail } from '@briand/shared/record-schema';
 import { browserAttachments } from './attachment-store';
 import { browserProtocols } from './enbox-client';
@@ -52,7 +54,7 @@ function collectLevelProtocols(level: Level, acc = new Set<string>()): string[] 
   return [...acc];
 }
 
-function Collection({ level, owner, parentContextId, openGroups = false, onAuthorized }: { level: Level; owner: string; parentContextId?: string; openGroups?: boolean; onAuthorized?(): void }) {
+function Collection({ level, owner, parentContextId, openGroups = false, targetDetail, onAuthorized, onOpenModule, onEditModule }: { level: Level; owner: string; parentContextId?: string; openGroups?: boolean; targetDetail?: ProtocolDetail; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
   const { detail, path } = level;
   const connection = useBackgroundConnection();
   const [local, setLocal] = useState(detail.authorized);
@@ -64,6 +66,7 @@ function Collection({ level, owner, parentContextId, openGroups = false, onAutho
   const [approving, setApproving] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const label = typeLabel(path);
+  const foreignParent = Boolean(targetDetail && targetDetail.protocol !== detail.protocol);
 
   useEffect(() => {
     if (!hasAccess || denied) return;
@@ -126,11 +129,16 @@ function Collection({ level, owner, parentContextId, openGroups = false, onAutho
     finally { setApproving(false); }
   }
   if (!hasAccess || denied) return <div className="background-empty data-access">
-    <h3>Allow access to {detail.label}</h3>
-    <p>{detail.installed === true
-      ? `${detail.label} is installed on your Enbox Node. Allow access so Briand can display your saved records here.`
-      : `Your wallet needs to let Briand read ${detail.label} before these records can be shown.`}</p>
-    <button className="button primary" disabled={approving} onClick={() => void authorize()}>Allow reading</button>
+    <h3>{foreignParent ? `Start with ${detail.label} first` : `Allow access to ${detail.label}`}</h3>
+    <p>{foreignParent
+      ? `${targetDetail!.label} records live under a ${label.toLowerCase()} in ${detail.label}. Choose or create a ${label.toLowerCase()} in ${detail.label}, or allow reading both collections together.`
+      : detail.installed === true
+        ? `${detail.label} is installed on your Enbox Node. Allow access so Briand can display your saved records here.`
+        : `Your wallet needs to let Briand read ${detail.label} before these records can be shown.`}</p>
+    <div className="review-actions">
+      {foreignParent && onOpenModule && <button type="button" className="button secondary" onClick={() => onOpenModule(detail.protocol)}>Open {detail.label}</button>}
+      <button className="button primary" disabled={approving} onClick={() => void authorize()}>{foreignParent ? `Allow ${detail.label} and ${targetDetail!.label}` : 'Allow reading'}</button>
+    </div>
     {error && <p className="background-error" role="alert">{error}</p>}
   </div>;
   if (error) return <p className="background-error" role="alert">{error} <button className="text-button" onClick={() => setAttempt(value => value + 1)}>Retry</button></p>;
@@ -138,54 +146,85 @@ function Collection({ level, owner, parentContextId, openGroups = false, onAutho
   if (!page.records.length) return parentContextId
     ? <p className="record-note">No {plural(label).toLowerCase()} yet.</p>
     : <div className="background-empty data-access"><h3>No {plural(label).toLowerCase()} yet</h3>
-      <p>Ask Briand to save something here, or use Edit records.</p></div>;
+      <p>{foreignParent
+        ? `Add a ${label.toLowerCase()} in ${detail.label} first, then attach ${targetDetail!.label.toLowerCase()} records beneath it.`
+        : 'Ask Briand to save something here, or use Edit records.'}</p>
+      {foreignParent && (onOpenModule || onEditModule) && <div className="review-actions">
+        {onOpenModule && <button type="button" className="button secondary" onClick={() => onOpenModule(detail.protocol)}>Open {detail.label}</button>}
+        {onEditModule && <button type="button" className="button primary" onClick={() => onEditModule(detail.id)}>Create {label.toLowerCase()} in {detail.label}</button>}
+      </div>}
+    </div>;
   return <div className="record-list">
-    {page.records.map(row => <RecordCard key={row.id} level={level} row={row} owner={owner} defaultOpen={openGroups} onAuthorized={onAuthorized}/>)}
+    {page.records.map(row => <RecordCard key={row.id} level={level} row={row} owner={owner} defaultOpen={openGroups} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>)}
     {page.nextCursor && <button className="text-button" onClick={() => setPages(count => count + 1)}>Show more</button>}
   </div>;
 }
 
-function linkedAttachmentIds(data: unknown): string[] {
-  if (!isRecord(data) || !Array.isArray(data.sources)) return [];
-  const ids: string[] = [];
+type LinkedFileRef = { recordId: string; kind: 'files-v1' | 'attachment' };
+
+function linkedFileRefs(data: unknown): LinkedFileRef[] {
+  if (!isRecord(data)) return [];
+  const refs: LinkedFileRef[] = [];
   const seen = new Set<string>();
-  for (const source of data.sources) {
-    if (!isRecord(source) || !validAttachmentId(source.recordId) || seen.has(source.recordId)) continue;
-    if (source.moduleUri !== ATTACHMENT_PROTOCOL_URI) continue;
-    if (source.modulePath !== undefined && source.modulePath !== 'attachment') continue;
-    seen.add(source.recordId);
-    ids.push(source.recordId);
-    if (ids.length >= 12) break;
+  const inspect = (candidate: unknown) => {
+    if (!isRecord(candidate) || !validAttachmentId(candidate.recordId)) return;
+    let kind: 'files-v1' | 'attachment' | undefined;
+    if (candidate.moduleUri === FILES_PROTOCOL_URI && (candidate.modulePath === undefined || candidate.modulePath === 'file')) {
+      kind = 'files-v1';
+    } else if (candidate.moduleUri === ATTACHMENT_PROTOCOL_URI && (candidate.modulePath === undefined || candidate.modulePath === 'attachment')) {
+      kind = 'attachment';
+    }
+    if (!kind) return;
+    const key = `${kind}:${candidate.recordId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push({ recordId: candidate.recordId, kind });
+  };
+  const fields = ['sources', 'files', 'attachments', 'photos', 'images', 'documents', 'receiptFile', 'documentFile', 'file', 'geometryFile'];
+  for (const field of fields) {
+    const val = data[field];
+    if (Array.isArray(val)) {
+      for (const entry of val) {
+        inspect(entry);
+        if (refs.length >= 12) return refs;
+      }
+    } else if (isRecord(val)) {
+      inspect(val);
+      if (refs.length >= 12) return refs;
+    }
   }
-  return ids;
+  return refs;
 }
 
-function LinkedAttachmentGallery({ owner, recordIds }: { owner: string; recordIds: readonly string[] }) {
-  const [items, setItems] = useState<Array<{ recordId: string; filename: string; mimeType: string; url: string }>>([]);
+function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonly LinkedFileRef[] }) {
+  const [items, setItems] = useState<Array<{ recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean }>>([]);
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
     const createdUrls: string[] = [];
     void (async () => {
       try {
-        if (!await browserAttachments.authorized(owner)) return;
-        const loaded: Array<{ recordId: string; filename: string; mimeType: string; url: string }> = [];
-        for (const recordId of recordIds) {
+        const loaded: Array<{ recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean }> = [];
+        for (const ref of refs) {
           if (!active) break;
           try {
-            const file = await browserAttachments.read(owner, recordId, controller.signal);
+            const file = ref.kind === 'files-v1'
+              ? await browserAttachments.readPortableFile(owner, ref.recordId, controller.signal)
+              : await browserAttachments.read(owner, ref.recordId, controller.signal);
             if (!active) break;
-            if (!isImageAttachment(file.mimeType)) continue;
-            const url = URL.createObjectURL(file.blob);
+            const inlineImage = isSafeInlineImageMime(file.mimeType);
+            // Non-raster files (PDF, SVG, HTML, binaries) use octet-stream blob URLs for download only (prevents stored XSS).
+            const safeBlob = inlineImage ? file.blob : file.blob.slice(0, file.blob.size, 'application/octet-stream');
+            const url = URL.createObjectURL(safeBlob);
             createdUrls.push(url);
-            loaded.push({ recordId, filename: file.filename, mimeType: file.mimeType, url });
+            loaded.push({ recordId: ref.recordId, filename: file.filename, mimeType: file.mimeType, url, inlineImage });
           } catch {
-            // Skip unavailable or deleted attachment references cleanly.
+            // Skip unavailable, unauthorized, or deleted file references cleanly.
           }
         }
         if (active) setItems(loaded);
       } catch {
-        // Ignore unauthorized or offline attachment reads here.
+        // Ignore unauthorized or offline reads here.
       }
     })();
     return () => {
@@ -193,13 +232,13 @@ function LinkedAttachmentGallery({ owner, recordIds }: { owner: string; recordId
       controller.abort();
       for (const url of createdUrls) URL.revokeObjectURL(url);
     };
-  }, [owner, recordIds.join(',')]);
+  }, [owner, refs.map(r => `${r.kind}:${r.recordId}`).join(',')]);
 
   if (!items.length) return null;
-  return <div className="record-linked-media" aria-label="Linked images">
+  return <div className="record-linked-media" aria-label="Linked files">
     {items.map(item => (
       <figure key={item.recordId} className="record-linked-item">
-        <img src={item.url} alt={item.filename} />
+        {item.inlineImage ? <img src={item.url} alt={item.filename} /> : null}
         <figcaption>
           <span>{item.filename}</span>
           <a href={item.url} download={item.filename} rel="noopener noreferrer"><Download size={13}/>Download</a>
@@ -209,7 +248,7 @@ function LinkedAttachmentGallery({ owner, recordIds }: { owner: string; recordId
   </div>;
 }
 
-function RecordCard({ level, row, owner, defaultOpen, onAuthorized }: { level: Level; row: Row; owner: string; defaultOpen: boolean; onAuthorized?(): void }) {
+function RecordCard({ level, row, owner, defaultOpen, onAuthorized, onOpenModule, onEditModule }: { level: Level; row: Row; owner: string; defaultOpen: boolean; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
   const [open, setOpen] = useState(defaultOpen);
   const schema = level.detail.paths.find(path => path.path === level.path)?.schema;
   const when = row.updatedAt ?? row.createdAt;
@@ -217,7 +256,7 @@ function RecordCard({ level, row, owner, defaultOpen, onAuthorized }: { level: L
   const facts = recordFacts(row.data, schema, { summary: true, limit: 4 });
   // The card's title already names the record, so its field isn't repeated below it.
   const fields = open ? recordFacts(row.data, schema).filter(fact => fact.value !== title) : [];
-  const linkedIds = open ? linkedAttachmentIds(row.data) : [];
+  const linkedRefs = open ? linkedFileRefs(row.data) : [];
   return <article className={'record-card' + (open ? ' is-open' : '')}>
     <button type="button" className="record-card-head" aria-expanded={open} onClick={() => setOpen(value => !value)}>
       <span className="record-card-title">
@@ -227,20 +266,21 @@ function RecordCard({ level, row, owner, defaultOpen, onAuthorized }: { level: L
       <span className="record-card-meta">{when && timeAgo(when)}<ChevronRight size={15}/></span>
     </button>
     {open && <div className="record-card-body">
-      {linkedIds.length > 0 && <LinkedAttachmentGallery owner={owner} recordIds={linkedIds}/>}
+      {linkedRefs.length > 0 && <LinkedAttachmentGallery owner={owner} refs={linkedRefs}/>}
       {fields.length > 0 && <dl className="record-fields">{fields.map(fact => <div key={fact.key}><dt>{fact.label}</dt><dd>{fact.value}</dd></div>)}</dl>}
       {row.contextId && level.children.map(child => <section key={child.detail.protocol + child.path} className="record-children">
         <h4>{child.detail.protocol === level.detail.protocol ? plural(typeLabel(child.path)) : `${plural(typeLabel(child.path))} in ${child.detail.label}`}</h4>
-        <Collection level={child} owner={owner} parentContextId={row.contextId} onAuthorized={onAuthorized}/>
+        <Collection level={child} owner={owner} parentContextId={row.contextId} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>
       </section>)}
     </div>}
   </article>;
 }
 
 /** Every record in a module, organised the way the module nests them. */
-export default function DataRecords({ detail, owner, onAuthorized }: { detail: ProtocolDetail; owner: string; onAuthorized?(): void }) {
+export default function DataRecords({ detail, owner, onAuthorized, onOpenModule, onEditModule }: { detail: ProtocolDetail; owner: string; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
   const [roots, setRoots] = useState<Level[]>();
   const [error, setError] = useState('');
+  const parentSetup = moduleParentSetup(detail);
   useEffect(() => {
     let active = true;
     setRoots(undefined); setError('');
@@ -251,12 +291,14 @@ export default function DataRecords({ detail, owner, onAuthorized }: { detail: P
   if (error) return <p className="background-error" role="alert">{error}</p>;
   if (!roots) return <p className="record-note" role="status"><LoaderCircle className="spin" size={14}/> Loading records…</p>;
   if (!roots.length) return <p className="background-muted">These records need a dedicated editor. Use Edit records to inspect them.</p>;
-  return <div className="record-tree">{roots.map(root => {
+  return <div className="record-tree">
+    {!parentSetup.hasOwnRoot && parentSetup.summary && <p className="background-muted">{parentSetup.summary}</p>}
+    {roots.map(root => {
     const foreign = root.detail.protocol !== detail.protocol;
     const heading = foreign ? `${detail.label} is organised by ${typeLabel(root.path).toLowerCase()} in ${root.detail.label}` : roots.length > 1 ? plural(typeLabel(root.path)) : '';
     return <section key={root.detail.protocol + root.path} className="record-root">
       {heading && <h4>{heading}</h4>}
-      <Collection level={root} owner={owner} openGroups={foreign} onAuthorized={onAuthorized}/>
+      <Collection level={root} owner={owner} openGroups={foreign} targetDetail={detail} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>
     </section>;
   })}</div>;
 }

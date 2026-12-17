@@ -152,9 +152,11 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
     assert.equal(flushCount, 2);
 
     // Unpublish takes the release offline and deletes local slug assignment.
+    // Flushes twice: once when persisting the durable deleted_generation fence before DELETE,
+    // and once after deleting local publication/slug rows.
     await publisher.unpublish('did:dht:alice', 'app-alpha123456');
     assert.equal(remoteReleases.has(slug), false);
-    assert.equal(flushCount, 3);
+    assert.equal(flushCount, 4);
 
     // Unpublishing again is a clean no-op.
     await publisher.unpublish('did:dht:alice', 'app-alpha123456');
@@ -288,7 +290,7 @@ test('R2AppPublisher migrates legacy PagesAppPublisher app_publications schema a
 
         await publisher.unpublish('did:dht:alice', 'app-migrated12345');
         assert.equal(remoteReleases.has(slug), false);
-        assert.equal(flushCount, 2);
+        assert.equal(flushCount, 3);
       } finally {
         publisher.close();
       }
@@ -372,6 +374,95 @@ test('R2AppPublisher uploads branded SVG and PNG app icons with exact MIME types
     const contentTypes = new Map(uploadedBody.files.map((f: any) => [f.path, f.contentType]));
     assert.equal(contentTypes.get('icon.svg'), 'image/svg+xml');
     assert.equal(contentTypes.get('icon-192.png'), 'image/png');
+  } finally {
+    publisher.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2AppPublisher preserves monotonic generations and last_slug across unpublish and restart so retries remain fenced and cleanups stay retryable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'r2-pub-gen-'));
+  const dbPath = join(dir, 'pub-gen.sqlite');
+  const hostState = new Map<string, { state: 'active' | 'deleted'; generation: number; deploymentId?: string; versionId?: string }>();
+  const deleteUrls: string[] = [];
+
+  let abortFirstPut = true;
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const metaMatch = /^\/releases\/([^/]+)\/meta$/.exec(url.pathname);
+    if (metaMatch && method === 'GET') {
+      const slug = decodeURIComponent(metaMatch[1]!);
+      const entry = hostState.get(slug);
+      if (!entry) return new Response('Not found', { status: 404 });
+      if (entry.state === 'deleted') return Response.json({ error: 'Deleted', state: 'deleted', generation: entry.generation }, { status: 404 });
+      return Response.json(entry, { status: 200 });
+    }
+    const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
+    if (!match) return new Response('Not found', { status: 404 });
+    const slug = decodeURIComponent(match[1]!);
+
+    if (method === 'HEAD') {
+      return new Response(null, { status: hostState.has(slug) ? 200 : 404 });
+    }
+    if (method === 'PUT') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { generation: number; versionId: string; publishedAt: string; hostingDigest: string };
+      if (abortFirstPut) {
+        abortFirstPut = false;
+        throw new Error('Caller aborted mid-upload');
+      }
+      const cur = hostState.get(slug);
+      if (cur && (cur.generation > body.generation || (cur.state === 'deleted' && cur.generation >= body.generation))) {
+        return Response.json({ ok: false, code: 'RELEASE_SUPERSEDED', currentGeneration: cur.generation, state: cur.state }, { status: 409 });
+      }
+      const deploymentId = `${slug}-g${body.generation}-${body.hostingDigest.slice(0, 8)}`;
+      hostState.set(slug, { state: 'active', generation: body.generation, deploymentId, versionId: body.versionId });
+      return Response.json({ ok: true, slug, deploymentId, publishedAt: body.publishedAt, generation: body.generation });
+    }
+    if (method === 'DELETE') {
+      deleteUrls.push(url.pathname + url.search);
+      const gen = Number(url.searchParams.get('generation') || '1');
+      const cur = hostState.get(slug);
+      hostState.set(slug, { state: 'deleted', generation: Math.max(gen, cur?.generation ?? 0) });
+      return Response.json({ ok: true, slug, deleted: 1, generation: gen });
+    }
+    return new Response('Method Not Allowed', { status: 405 });
+  };
+
+  let publisher = new R2AppPublisher({
+    path: dbPath,
+    hostApiUrl: 'http://apps-host.briand.internal',
+    publicDomain: 'on.briand.app',
+    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
+    fetch: mockFetch,
+  });
+
+  try {
+    const v1 = makeArtifact('app-genfence123', 1);
+    // 1. Aborted PUT records generation=1 and last_slug before failing
+    await assert.rejects(() => publisher.publish('did:dht:alice', v1, 'req-gen-1'), /Caller aborted/);
+
+    // 2. Delete calls unpublish -> advances deleted_generation=2 and sends DELETE ?generation=2
+    await publisher.unpublish('did:dht:alice', 'app-genfence123');
+    assert.equal(deleteUrls.length, 1);
+    assert.match(deleteUrls[0]!, /\?generation=2$/);
+    assert.equal(publisher.isDeleted('did:dht:alice', 'app-genfence123', 1), true);
+
+    // 3. Restart publisher from SQLite -> repeating unpublish STILL knows last_slug and sends DELETE ?generation=3!
+    publisher.close();
+    publisher = new R2AppPublisher({
+      path: dbPath,
+      hostApiUrl: 'http://apps-host.briand.internal',
+      publicDomain: 'on.briand.app',
+      ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
+      fetch: mockFetch,
+    });
+    assert.equal(publisher.isDeleted('did:dht:alice', 'app-genfence123', 1), true);
+    await publisher.unpublish('did:dht:alice', 'app-genfence123');
+    assert.equal(deleteUrls.length, 2);
+    assert.match(deleteUrls[1]!, /\?generation=3$/);
+    const live = await publisher.currentDeployment('did:dht:alice', 'app-genfence123');
+    assert.equal(live?.deleted, true);
   } finally {
     publisher.close();
     await rm(dir, { recursive: true, force: true });

@@ -18,7 +18,6 @@ function stop(error) {
   process.stderr.write(error instanceof AppSourceError ? error.message + '\n' : String(error?.stack ?? error) + '\n');
   process.exit(1);
 }
-// This script is one top-level sequence of awaits; a failure in it arrives as either event depending on the Node version.
 process.on('uncaughtException', stop);
 process.on('unhandledRejection', stop);
 
@@ -27,11 +26,57 @@ const allowedImports = new Set([
   'react/jsx-runtime',
   'react-dom',
   'react-dom/client',
-  './bridge',
+  '@enbox/react',
+  '@enbox/api',
+  '@enbox/browser',
+  './runtime',
+  'recharts',
   'leaflet',
   'leaflet/dist/leaflet.css',
   'lucide-react',
 ]);
+
+const CURATED_PUBLIC_SERVICE_HOSTS = new Set([
+  'server.arcgisonline.com',
+  'geocode.arcgis.com',
+  'photon.komoot.io',
+  'geocoding-api.open-meteo.com',
+  'api.open-meteo.com',
+  'router.project-osrm.org',
+  'api.frankfurter.dev',
+  'date.nager.at',
+  'en.wikipedia.org',
+  'openlibrary.org',
+  'covers.openlibrary.org',
+  'itunes.apple.com',
+  'api.coinbase.com',
+  'api.sunrise-sunset.org',
+]);
+
+const CURATED_PUBLIC_SERVICE_SUFFIXES = [
+  '.tile.openstreetmap.fr',
+  '.wikipedia.org',
+];
+
+const modules = JSON.parse(await readFile('modules.json', 'utf8'));
+const manifest = JSON.parse(await readFile('manifest.json', 'utf8'));
+
+const approvedExternalHosts = new Set(CURATED_PUBLIC_SERVICE_HOSTS);
+for (const source of manifest.dataSources ?? []) {
+  try {
+    const parsed = new URL(String(source.url).replace(/\{[^}]+\}/g, 'example'));
+    approvedExternalHosts.add(parsed.hostname.toLowerCase());
+  } catch {
+    /* ignore malformed */
+  }
+}
+
+function isApprovedExternalHost(hostname) {
+  const lower = hostname.toLowerCase();
+  if (approvedExternalHosts.has(lower)) return true;
+  return CURATED_PUBLIC_SERVICE_SUFFIXES.some(suffix => lower.endsWith(suffix));
+}
+
 const appText = await readFile('src/App.tsx', 'utf8');
 const appLines = appText.split('\n');
 const generatedSource = ts.createSourceFile('App.tsx', appText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -76,6 +121,7 @@ const blockedMapTileRules = [
 const KEYLESS_TILE_HINT = 'Use keyless Esri ArcGIS tiles (https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x} — note {z}/{y}/{x} order) or OpenStreetMap HOT tiles (https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png) instead, and apply a CSS filter on .leaflet-tile-pane for dark mode.';
 let usesLeaflet = false;
 const reportedTileProblems = new Set();
+
 function inspectUrlLiteral(node, text, problems) {
   if (!text) return;
   for (const rule of blockedMapTileRules) {
@@ -106,13 +152,59 @@ function inspectUrlLiteral(node, text, problems) {
     }
   }
 }
+
+function extractUrlString(expr) {
+  if (!expr) return undefined;
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
+  if (ts.isTemplateExpression(expr)) {
+    return expr.head.text + expr.templateSpans.map(span => 'placeholder' + span.literal.text).join('');
+  }
+  if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'URL' && expr.arguments?.length) {
+    return extractUrlString(expr.arguments[0]);
+  }
+  return undefined;
+}
+
+function checkNetworkCallUrl(node, argNode, problems) {
+  const raw = extractUrlString(argNode);
+  if (!raw) return;
+  const match = /^(https?|wss?):\/\/([^/\s?#]+)/i.exec(raw.trim());
+  if (!match) return;
+  let host = '';
+  try {
+    host = new URL(raw.replace(/\{[^}]+\}/g, 's')).hostname.toLowerCase();
+  } catch {
+    host = match[2].split(':')[0].toLowerCase();
+  }
+  if (!host || host === 'localhost' || host === '127.0.0.1') return;
+  if (!isApprovedExternalHost(host)) {
+    problems.push(
+      located(
+        lineOf(node),
+        `External network request to unapproved host '${host}'. Use a declared manifest dataSource via fetchDataSource()/useDataSource() or an approved keyless public service.`,
+      ),
+    );
+  }
+}
+
 function inspectSource(node, problems) {
   let specifier;
   if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) specifier = node.moduleSpecifier;
-  else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) specifier = node.arguments[0];
+  else if (
+    ts.isCallExpression(node) &&
+    (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+      (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
+  ) {
+    specifier = node.arguments[0];
+  }
   if (specifier) {
     if (!ts.isStringLiteral(specifier) || !allowedImports.has(specifier.text)) {
-      problems.push(located(lineOf(node), 'Generated apps may only import react, ./bridge, leaflet, and lucide-react.'));
+      problems.push(
+        located(
+          lineOf(node),
+          'Generated apps may only import react, @enbox/react, @enbox/api, @enbox/browser, ./runtime, recharts, leaflet, and lucide-react.',
+        ),
+      );
     } else if (specifier.text === 'leaflet' || specifier.text === 'leaflet/dist/leaflet.css') {
       usesLeaflet = true;
     }
@@ -123,12 +215,32 @@ function inspectSource(node, problems) {
     const combined = node.head.text + node.templateSpans.map(span => '${expr}' + span.literal.text).join('');
     inspectUrlLiteral(node, combined, problems);
   }
+  // Topic 14: enforce external API consent statically while keeping CSP connect-src open for arbitrary DWNs.
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression;
+    if (
+      (ts.isIdentifier(callee) && callee.text === 'fetch') ||
+      (ts.isPropertyAccessExpression(callee) && callee.name.text === 'fetch')
+    ) {
+      checkNetworkCallUrl(node, node.arguments[0], problems);
+    }
+  } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
+    if (['Request', 'WebSocket', 'EventSource'].includes(node.expression.text) && node.arguments?.length) {
+      checkNetworkCallUrl(node, node.arguments[0], problems);
+    }
+  }
   if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
     const name = node.tagName.getText(generatedSource);
-    if (/^[a-z]/.test(name) && disallowedElements.has(name.toLowerCase())) problems.push(located(lineOf(node), `<${name}> is not allowed in generated app code.`));
+    if (/^[a-z]/.test(name) && disallowedElements.has(name.toLowerCase())) {
+      problems.push(located(lineOf(node), `<${name}> is not allowed in generated app code.`));
+    }
     for (const attribute of node.attributes.properties) {
       const prop = ts.isJsxAttribute(attribute) ? attribute.name.getText(generatedSource) : '';
-      if (prop === 'dangerouslySetInnerHTML') problems.push(located(lineOf(attribute), 'dangerouslySetInnerHTML is not allowed in generated app code. Render text and React elements directly.'));
+      if (prop === 'dangerouslySetInnerHTML') {
+        problems.push(
+          located(lineOf(attribute), 'dangerouslySetInnerHTML is not allowed in generated app code. Render text and React elements directly.'),
+        );
+      }
     }
   }
   ts.forEachChild(node, child => inspectSource(child, problems));
@@ -138,22 +250,31 @@ function inspectSource(node, problems) {
   inspectSource(generatedSource, problems);
   if (problems.length) report(problems.slice(0, 12), problems.length - 12);
 }
-const modules = JSON.parse(await readFile('modules.json', 'utf8'));
-const manifest = JSON.parse(await readFile('manifest.json', 'utf8'));
-const writablePaths = new Set(manifest.bindings.filter(binding => binding.permissions.includes('write'))
-  .flatMap(binding => binding.paths.map(path => binding.module + '#' + path)));
+
+const writablePaths = new Set(
+  manifest.bindings
+    .filter(binding => binding.permissions.includes('write'))
+    .flatMap(binding => binding.paths.map(path => binding.module + '#' + path)),
+);
 const validators = [];
 const keys = [];
-for (const module of modules) for (const path of module.paths) {
-  if (!writablePaths.has(module.definition.module + '#' + path.path)) continue;
-  const schema = module.schemas[path.schemaUri];
-  if (!schema) continue;
-  const ajv = schema.$schema?.includes('2020-12') ? new Ajv2020({ strict: false, code: { source: true }, allErrors: true }) : new Ajv({ strict: false, code: { source: true }, allErrors: true });
-  addFormats(ajv);
-  for (const [id, candidate] of Object.entries(module.schemas)) if (id !== schema.$id && id !== path.schemaUri) ajv.addSchema(candidate, id);
-  validators.push(`(()=>{const module={exports:{}};${standalone(ajv, ajv.compile(schema))};return module.exports;})()`);
-  keys.push(`${module.definition.module}#${path.path}`);
+for (const module of modules) {
+  for (const path of module.paths) {
+    if (!writablePaths.has(module.definition.module + '#' + path.path)) continue;
+    const schema = path.schemaUri ? module.schemas[path.schemaUri] : undefined;
+    if (!schema) continue;
+    const ajv = schema.$schema?.includes('2020-12')
+      ? new Ajv2020({ strict: false, code: { source: true }, allErrors: true })
+      : new Ajv({ strict: false, code: { source: true }, allErrors: true });
+    addFormats(ajv);
+    for (const [id, candidate] of Object.entries(module.schemas)) {
+      if (id !== schema.$id && id !== path.schemaUri) ajv.addSchema(candidate, id);
+    }
+    validators.push(`(()=>{const module={exports:{}};${standalone(ajv, ajv.compile(schema))};return module.exports;})()`);
+    keys.push(`${module.definition.module}#${path.path}`);
+  }
 }
+
 const strictSchemaKeys = new Map();
 function collectSchemaKeys(node, schemas, target, seen = new Set()) {
   if (!node || typeof node !== 'object' || seen.has(node)) return;
@@ -174,77 +295,119 @@ function collectSchemaKeys(node, schemas, target, seen = new Set()) {
     if (Array.isArray(node[key])) for (const branch of node[key]) collectSchemaKeys(branch, schemas, target, seen);
   }
 }
-const bindingByModule = new Map(manifest.bindings.map(binding => [binding.module, { paths: new Set(binding.paths), writable: binding.permissions.includes('write') }]));
+const bindingByModule = new Map(
+  manifest.bindings.map(binding => [
+    binding.module,
+    {
+      paths: new Set(binding.paths),
+      writable: binding.permissions.includes('write'),
+      deletable: binding.permissions.includes('delete'),
+    },
+  ]),
+);
 const sourceIds = new Set((manifest.dataSources ?? []).map(source => source.id));
-for (const module of modules) for (const path of module.paths) {
-  if (!path.schemaUri || !module.schemas?.[path.schemaUri]) continue;
-  const schema = module.schemas[path.schemaUri];
-  if (schema && typeof schema === 'object' && schema.additionalProperties === false && !schema.patternProperties) {
-    const allowed = new Set();
-    collectSchemaKeys(schema, module.schemas, allowed);
-    if (allowed.size > 0) strictSchemaKeys.set(`${module.definition.module}#${path.path}`, allowed);
+for (const module of modules) {
+  for (const path of module.paths) {
+    if (!path.schemaUri || !module.schemas?.[path.schemaUri]) continue;
+    const schema = module.schemas[path.schemaUri];
+    if (schema && typeof schema === 'object' && schema.additionalProperties === false && !schema.patternProperties) {
+      const allowed = new Set();
+      collectSchemaKeys(schema, module.schemas, allowed);
+      if (allowed.size > 0) strictSchemaKeys.set(`${module.definition.module}#${path.path}`, allowed);
+    }
   }
 }
-await writeFile('src/compiled-validators.cjs', `const validators=[${validators.join(',')}];const keys=${JSON.stringify(keys)};exports.validateRecord=(module,path,data)=>{const validator=validators[keys.indexOf(module+'#'+path)];if(!validator)return{valid:false,errors:['Unknown module schema.']};return{valid:validator(data),errors:(validator.errors||[]).slice(0,10).map(e=>(e.instancePath||'/')+' '+e.message)}};`);
-await writeFile('src/compiled-validators.d.cts', 'export function validateRecord(module:string,path:string,data:unknown):{valid:boolean;errors:string[]};');
+
+await writeFile(
+  'src/compiled-validators.cjs',
+  `const validators=[${validators.join(',')}];const keys=${JSON.stringify(keys)};exports.validateRecord=(module,path,data)=>{const validator=validators[keys.indexOf(module+'#'+path)];if(!validator)return{valid:false,errors:['Unknown module schema.']};return{valid:validator(data),errors:(validator.errors||[]).slice(0,10).map(e=>(e.instancePath||'/')+' '+e.message)}};`,
+);
+await writeFile(
+  'src/compiled-validators.d.cts',
+  'export function validateRecord(module:string,path:string,data:unknown):{valid:boolean;errors:string[]};',
+);
+
 const appPath = resolve('src/App.tsx');
-// A generated app is checked for what would stop it running, not for type hygiene. Its author
-// often narrows record types by hand ("type Goal = { id; data }"), which makes correct code
-// fail strict assignability; those findings are left alone. These always break at runtime:
-// names, modules and exports that do not exist, calls of things that are not functions,
-// duplicate or early-used declarations, and anything the parser rejects (1xxx, 17xxx).
-const breakingCodes = new Set([2304, 2552, 2580, 2581, 2582, 2583, 2584, 2591, 2593, 2503, 2307, 2305, 2306, 2614, 2724,
-  2349, 2351, 2448, 2449, 2450, 2451, 2300, 2393, 2604, 2657, 2693]);
-// Disallowed unsafe dynamic-code primitives.
+const breakingCodes = new Set([
+  2304, 2552, 2580, 2581, 2582, 2583, 2584, 2591, 2593, 2503, 2307, 2305, 2306, 2614, 2724,
+  2349, 2351, 2448, 2449, 2450, 2451, 2300, 2393, 2604, 2657, 2693,
+]);
 const disallowedGlobals = new Set(['eval', 'Function', 'importScripts']);
 function breaks(diagnostic) {
   if (diagnostic.category !== ts.DiagnosticCategory.Error) return false;
   const code = diagnostic.code;
   if (code < 2000 || (code >= 17000 && code < 18000) || breakingCodes.has(code)) return true;
-  // "Property 'useThing' does not exist on type 'typeof React'": a call on a module or built-in that is not there.
   return code === 2339 && /does not exist on type 'typeof /.test(ts.flattenDiagnosticMessageText(diagnostic.messageText, ' '));
 }
+
 function checkTypes(requiredWrites, checkWalletUi) {
   const config = ts.parseJsonConfigFileContent(JSON.parse(ts.sys.readFile(resolve('tsconfig.json'))), ts.sys, resolve('.'));
   const program = ts.createProgram(config.fileNames, { ...config.options, noEmit: true });
   const appFile = program.getSourceFile(appPath);
   const diagnostics = [...config.errors, ...ts.getPreEmitDiagnostics(program)];
-  // The compiler's advice to install packages or change the target does not apply: the author cannot do either.
-  const message = diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, ' ').replace(/\s*(?:Do you need to|Try `npm)[\s\S]*$/, '').slice(0, 300);
-  // The maintained runtime imports the app's default export; that is the one finding outside App.tsx an app can cause.
-  if (diagnostics.some(diagnostic => diagnostic.file && diagnostic.file !== appFile && [2306, 1192, 2613, 2305].includes(diagnostic.code) && /App/.test(message(diagnostic)))) {
+  const message = diagnostic =>
+    ts.flattenDiagnosticMessageText(diagnostic.messageText, ' ').replace(/\s*(?:Do you need to|Try `npm)[\s\S]*$/, '').slice(0, 300);
+
+  if (
+    diagnostics.some(
+      diagnostic =>
+        diagnostic.file &&
+        diagnostic.file !== appFile &&
+        [2306, 1192, 2613, 2305].includes(diagnostic.code) &&
+        /App/.test(message(diagnostic)),
+    )
+  ) {
     report(['App.tsx must be a module whose default export is the React component, for example: export default function App() { … }']);
   }
-  const outside = diagnostics.filter(diagnostic => diagnostic.file !== appFile && diagnostic.category === ts.DiagnosticCategory.Error);
-  if (outside.length) throw new Error(ts.formatDiagnostics(outside, { getCurrentDirectory: ts.sys.getCurrentDirectory, getCanonicalFileName: name => name, getNewLine: () => '\n' }));
+  const outside = diagnostics.filter(
+    diagnostic => diagnostic.file !== appFile && diagnostic.category === ts.DiagnosticCategory.Error,
+  );
+  if (outside.length) {
+    throw new Error(
+      ts.formatDiagnostics(outside, {
+        getCurrentDirectory: ts.sys.getCurrentDirectory,
+        getCanonicalFileName: name => name,
+        getNewLine: () => '\n',
+      }),
+    );
+  }
   const breaking = diagnostics.filter(diagnostic => diagnostic.file === appFile && breaks(diagnostic));
   const checker = program.getTypeChecker();
-  const problems = breaking.map(diagnostic => located(appFile.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line + 1, message(diagnostic)));
+  const problems = breaking.map(diagnostic =>
+    located(appFile.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line + 1, message(diagnostic)),
+  );
   const reported = new Set();
-  const isExternalType = (type, seen = new Set()) => {
-    if (!type || seen.has(type)) return false;
-    seen.add(type);
-    if (type.isUnionOrIntersection?.()) return type.types.some(member => isExternalType(member, seen));
-    const decls = type.getSymbol()?.declarations ?? type.aliasSymbol?.declarations ?? [];
-    return decls.some(declaration => declaration.getSourceFile() !== appFile);
-  };
   let usesWalletUi = false;
   let referencesWalletConnect = false;
+
   function inspectGlobals(node) {
     if (ts.isIdentifier(node) && disallowedGlobals.has(node.text) && !reported.has(node.text)) {
       const parent = node.parent;
-      const named = (ts.isPropertyAccessExpression(parent) && parent.name === node) || (ts.isPropertyAssignment(parent) && parent.name === node) ||
-        ts.isJsxAttribute(parent) || ts.isTypeReferenceNode(parent) || ts.isTypeOfExpression(parent) || ts.isTypeQueryNode(parent) ||
-        ((ts.isPropertySignature(parent) || ts.isBindingElement(parent) || ts.isParameter(parent) || ts.isVariableDeclaration(parent)) && parent.name === node);
+      const named =
+        (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+        (ts.isPropertyAssignment(parent) && parent.name === node) ||
+        ts.isJsxAttribute(parent) ||
+        ts.isTypeReferenceNode(parent) ||
+        ts.isTypeOfExpression(parent) ||
+        ts.isTypeQueryNode(parent) ||
+        ((ts.isPropertySignature(parent) ||
+          ts.isBindingElement(parent) ||
+          ts.isParameter(parent) ||
+          ts.isVariableDeclaration(parent)) &&
+          parent.name === node);
       const declarations = named ? [] : checker.getSymbolAtLocation(node)?.declarations ?? [];
       if (declarations.length && declarations.every(declaration => declaration.getSourceFile() !== appFile)) {
         reported.add(node.text);
-        problems.push(located(appFile.getLineAndCharacterOfPosition(node.getStart(appFile)).line + 1,
-          `${node.text} is not allowed in generated app code.`));
+        problems.push(
+          located(
+            appFile.getLineAndCharacterOfPosition(node.getStart(appFile)).line + 1,
+            `${node.text} is not allowed in generated app code.`,
+          ),
+        );
       }
     }
-    if (ts.isPropertyAccessExpression(node)) {
-      if (node.name.text === 'connect') referencesWalletConnect = true;
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'connect') {
+      referencesWalletConnect = true;
     }
     if (ts.isBindingElement(node)) {
       const boundName = node.propertyName ? node.propertyName.getText(appFile) : node.name.getText(appFile);
@@ -254,27 +417,145 @@ function checkTypes(requiredWrites, checkWalletUi) {
   }
   inspectGlobals(appFile);
   if (problems.length) report(problems.slice(0, 12), problems.length - 12);
+
   let unmet = requiredWrites;
-  // Reject a definite omission. Generic components may supply the runtime
-  // module or path via props. The trusted bridge enforces their actual values.
-  const canMatch = (type, value) => type.isUnion() ? type.types.some(member => canMatch(member, value)) : !type.isStringLiteral() || type.value === value;
+  const canMatch = (type, value) =>
+    type.isUnion() ? type.types.some(member => canMatch(member, value)) : !type.isStringLiteral() || type.value === value;
   const literalString = type => (type.isStringLiteral() ? type.value : undefined);
-  const isNestedPath = type => type.isUnion() ? type.types.every(isNestedPath) : type.isStringLiteral() && type.value.includes('/');
+  const isNestedPath = type => (type.isUnion() ? type.types.every(isNestedPath) : type.isStringLiteral() && type.value.includes('/'));
+
+  // Track variable bindings pointing to collections/families: const col = app.collection(mod, path) [.within(...)]
+  const collectionMeta = new Map();
+  const resolveCollectionExpr = (expr, depth = 0) => {
+    if (!expr || depth > 8) return undefined;
+    while (
+      ts.isParenthesizedExpression(expr) ||
+      ts.isNonNullExpression(expr) ||
+      ts.isAsExpression(expr) ||
+      ts.isSatisfiesExpression(expr)
+    ) {
+      expr = expr.expression;
+    }
+    if (ts.isConditionalExpression(expr)) {
+      return resolveCollectionExpr(expr.whenTrue, depth + 1) ?? resolveCollectionExpr(expr.whenFalse, depth + 1);
+    }
+    if (ts.isBinaryExpression(expr)) {
+      const op = expr.operatorToken.kind;
+      if (
+        op === ts.SyntaxKind.AmpersandAmpersandToken ||
+        op === ts.SyntaxKind.BarBarToken ||
+        op === ts.SyntaxKind.QuestionQuestionToken
+      ) {
+        return resolveCollectionExpr(expr.right, depth + 1) ?? resolveCollectionExpr(expr.left, depth + 1);
+      }
+    }
+    if (ts.isIdentifier(expr)) {
+      const sym = checker.getSymbolAtLocation(expr);
+      return sym ? collectionMeta.get(sym) : undefined;
+    }
+    if (ts.isCallExpression(expr)) {
+      // Unwrap useMemo(() => app.collection(...), [...])
+      const callee = expr.expression;
+      const isMemo =
+        (ts.isIdentifier(callee) && callee.text === 'useMemo') ||
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === 'useMemo');
+      if (isMemo && expr.arguments[0] && (ts.isArrowFunction(expr.arguments[0]) || ts.isFunctionExpression(expr.arguments[0]))) {
+        const body = expr.arguments[0].body;
+        if (!ts.isBlock(body)) return resolveCollectionExpr(body, depth + 1);
+        for (const stmt of body.statements) {
+          if (ts.isReturnStatement(stmt) && stmt.expression) {
+            const found = resolveCollectionExpr(stmt.expression, depth + 1);
+            if (found) return found;
+          }
+        }
+      }
+      if (ts.isPropertyAccessExpression(callee)) {
+        const method = callee.name.text;
+        if (method === 'collection' && expr.arguments.length >= 2) {
+          const modType = checker.getTypeAtLocation(expr.arguments[0]);
+          const pathType = checker.getTypeAtLocation(expr.arguments[1]);
+          return {
+            modType,
+            pathType,
+            mod: literalString(modType),
+            path: literalString(pathType),
+            isNested: isNestedPath(pathType),
+            hasWithin: false,
+          };
+        }
+        if (method === 'within') {
+          const base = resolveCollectionExpr(callee.expression, depth + 1);
+          return base ? { ...base, hasWithin: true } : undefined;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  function indexCollections(node) {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const meta = resolveCollectionExpr(node.initializer);
+      if (meta) {
+        const sym = checker.getSymbolAtLocation(node.name);
+        if (sym) collectionMeta.set(sym, meta);
+      }
+    }
+    ts.forEachChild(node, indexCollections);
+  }
+  indexCollections(appFile);
+
+  const checkObjectFields = (dataArg, mod, p, callProblems) => {
+    if (!dataArg || !mod || !p) return;
+    while (ts.isParenthesizedExpression(dataArg)) dataArg = dataArg.expression;
+    const allowedKeys = strictSchemaKeys.get(`${mod}#${p}`);
+    if (ts.isObjectLiteralExpression(dataArg) && allowedKeys) {
+      for (const property of dataArg.properties) {
+        let fieldName;
+        if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+          fieldName = property.name.text;
+        } else if (ts.isShorthandPropertyAssignment(property)) {
+          fieldName = property.name.text;
+        }
+        if (fieldName !== undefined && !allowedKeys.has(fieldName)) {
+          callProblems.push(
+            located(
+              appFile.getLineAndCharacterOfPosition(property.getStart(appFile)).line + 1,
+              `Field '${fieldName}' is not declared in the schema for '${p}'. Valid fields: ${[...allowedKeys].join(', ')}.`,
+            ),
+          );
+        }
+      }
+    }
+  };
+
   const callProblems = [];
   function inspectCalls(node) {
     if (ts.isCallExpression(node)) {
+      const callLine = appFile.getLineAndCharacterOfPosition(node.getStart(appFile)).line + 1;
       const declaration = checker.getResolvedSignature(node)?.declaration;
-      if (declaration && declaration.getSourceFile().fileName === resolve('src/bridge.ts')) {
-        const name = declaration.name?.getText();
-        if (name === 'useWallet') usesWalletUi = true;
-        const callLine = appFile.getLineAndCharacterOfPosition(node.getStart(appFile)).line + 1;
-        if (node.arguments.length >= 2 && ['useRecords', 'useChildRecords', 'createRecord', 'updateRecord'].includes(name ?? '')) {
-          if (name === 'useRecords' && isNestedPath(checker.getTypeAtLocation(node.arguments[1]))) {
-            const parent = node.arguments[2];
-            if (!parent || (checker.getTypeAtLocation(parent).flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void))) {
-              report([located(callLine, 'Nested useRecords needs a parent contextId. Load the declared parents and use useChildRecords(module, path, parents.records) for all children, or pass a selected parent contextId to useRecords.')]);
-            }
-          }
+      const declFile = declaration?.getSourceFile().fileName ?? '';
+      const declName = declaration?.name?.getText();
+
+      if (declName === 'useEnboxConnection' && declFile.includes('@enbox/react')) {
+        usesWalletUi = true;
+      }
+
+      if (declName === 'useStore' && declFile.includes('@enbox/react') && node.arguments.length >= 1) {
+        const meta = resolveCollectionExpr(node.arguments[0]);
+        if (meta && meta.isNested && !meta.hasWithin) {
+          callProblems.push(
+            located(
+              callLine,
+              'Nested collection requires a parent contextId. Call collection.within(parentContextId) for a selected parent, or use app.children(module, path, parentContextIds) for multiple parents.',
+            ),
+          );
+        }
+      }
+
+      // Check app.collection(mod, path) and app.children(mod, path, parents)
+      if (ts.isPropertyAccessExpression(node.expression)) {
+        const method = node.expression.name.text;
+        if ((method === 'collection' || method === 'children') && node.arguments.length >= 2) {
           const mod = literalString(checker.getTypeAtLocation(node.arguments[0]));
           const p = literalString(checker.getTypeAtLocation(node.arguments[1]));
           if (mod !== undefined && p !== undefined) {
@@ -282,38 +563,60 @@ function checkTypes(requiredWrites, checkWalletUi) {
             if (!binding || !binding.paths.has(p)) {
               const available = [...bindingByModule.entries()].map(([m, b]) => `${m}: ${[...b.paths].join(', ')}`).join('; ');
               callProblems.push(located(callLine, `Unknown collection binding ('${mod}', '${p}'). Declared bindings: ${available}.`));
-            } else if ((name === 'createRecord' || name === 'updateRecord') && !binding.writable) {
-              callProblems.push(located(callLine, `Collection ('${mod}', '${p}') is read-only; remove ${name} or use a writable collection.`));
             }
-            if ((name === 'createRecord' || name === 'updateRecord') && binding?.paths.has(p)) {
-              const dataIndex = name === 'createRecord' ? 2 : 3;
-              let dataArg = node.arguments[dataIndex];
-              while (dataArg && ts.isParenthesizedExpression(dataArg)) dataArg = dataArg.expression;
-              const allowedKeys = strictSchemaKeys.get(`${mod}#${p}`);
-              if (dataArg && ts.isObjectLiteralExpression(dataArg) && allowedKeys) {
-                for (const property of dataArg.properties) {
-                  let fieldName;
-                  if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) fieldName = property.name.text;
-                  else if (ts.isShorthandPropertyAssignment(property)) fieldName = property.name.text;
-                  if (fieldName !== undefined && !allowedKeys.has(fieldName)) {
-                    callProblems.push(located(appFile.getLineAndCharacterOfPosition(property.getStart(appFile)).line + 1,
-                      `Field '${fieldName}' is not declared in the schema for '${p}'. Valid fields: ${[...allowedKeys].join(', ')}.`));
+          }
+        }
+        // Check col.create.run(data), col.patch.run({ id, patch }), col.delete.run(id)
+        if (method === 'run' && ts.isPropertyAccessExpression(node.expression.expression)) {
+          const opName = node.expression.expression.name.text;
+          if (['create', 'patch', 'delete'].includes(opName)) {
+            const meta = resolveCollectionExpr(node.expression.expression.expression);
+            if (meta) {
+              const binding = meta.mod ? bindingByModule.get(meta.mod) : undefined;
+              if (meta.mod && meta.path && binding?.paths.has(meta.path)) {
+                if ((opName === 'create' || opName === 'patch') && !binding.writable) {
+                  callProblems.push(
+                    located(callLine, `Collection ('${meta.mod}', '${meta.path}') is read-only; remove ${opName}.run() or use a writable collection.`),
+                  );
+                }
+                if (opName === 'delete' && !binding.deletable) {
+                  callProblems.push(
+                    located(callLine, `Collection ('${meta.mod}', '${meta.path}') does not grant delete permission; remove delete.run().`),
+                  );
+                }
+                if (opName === 'create' && node.arguments[0]) {
+                  checkObjectFields(node.arguments[0], meta.mod, meta.path, callProblems);
+                } else if (opName === 'patch' && node.arguments[0]) {
+                  let arg = node.arguments[0];
+                  while (ts.isParenthesizedExpression(arg)) arg = arg.expression;
+                  if (ts.isObjectLiteralExpression(arg)) {
+                    const patchProp = arg.properties.find(
+                      prop => ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === 'patch',
+                    );
+                    if (patchProp && ts.isPropertyAssignment(patchProp)) {
+                      checkObjectFields(patchProp.initializer, meta.mod, meta.path, callProblems);
+                    }
                   }
                 }
               }
+              const expectedOp = opName === 'patch' ? 'update' : opName;
+              unmet = unmet.filter(
+                use => use.operation !== expectedOp || !canMatch(meta.modType, use.module) || !canMatch(meta.pathType, use.path),
+              );
             }
           }
-          if (name === 'createRecord' || name === 'updateRecord') {
-            const module = checker.getTypeAtLocation(node.arguments[0]);
-            const path = checker.getTypeAtLocation(node.arguments[1]);
-            unmet = unmet.filter(use => name !== use.operation + 'Record' || !canMatch(module, use.module) || !canMatch(path, use.path));
-          }
         }
-        if (node.arguments.length >= 1 && ['useDataSource', 'readDataSource', 'openSourceLink'].includes(name ?? '')) {
-          const sourceId = literalString(checker.getTypeAtLocation(node.arguments[0]));
-          if (sourceId !== undefined && !sourceIds.has(sourceId)) {
-            callProblems.push(located(callLine, `Unknown data source '${sourceId}'. ${sourceIds.size ? 'Declared sources: ' + [...sourceIds].join(', ') : 'This app has no declared data sources.'}`));
-          }
+      }
+
+      if (declFile === resolve('src/runtime.ts') && node.arguments.length >= 1 && ['useDataSource', 'fetchDataSource', 'openSourceLink'].includes(declName ?? '')) {
+        const sourceId = literalString(checker.getTypeAtLocation(node.arguments[0]));
+        if (sourceId !== undefined && !sourceIds.has(sourceId)) {
+          callProblems.push(
+            located(
+              callLine,
+              `Unknown data source '${sourceId}'. ${sourceIds.size ? 'Declared sources: ' + [...sourceIds].join(', ') : 'This app has no declared data sources.'}`,
+            ),
+          );
         }
       }
     }
@@ -321,37 +624,83 @@ function checkTypes(requiredWrites, checkWalletUi) {
   }
   inspectCalls(appFile);
   if (callProblems.length) report(callProblems.slice(0, 12), callProblems.length - 12);
+
   if (checkWalletUi && (!usesWalletUi || !referencesWalletConnect)) {
-    report(["Call useWallet() from './bridge' and render a custom, app-themed splash/connect screen when !wallet.connected && !wallet.demo (with a primary Connect button calling wallet.connect())."]);
+    report([
+      "Call useEnboxConnection() from '@enbox/react' and render a custom, app-themed splash/connect screen when !connection.isConnected (with a primary Connect button calling connection.connect()).",
+    ]);
   }
-  if (unmet.length) report(['Implement the planned user action with the bridge: ' + unmet.map(use => `${use.operation}Record('${use.module}', '${use.path}', …)`).join(', ') + '. Call it from the control the user activates.']);
+  if (unmet.length) {
+    report([
+      'Implement the planned user action with ModuleStore: ' +
+        unmet
+          .map(use => `${use.operation === 'update' ? 'patch' : use.operation}.run(...) on ('${use.module}', '${use.path}')`)
+          .join(', ') +
+        '. Call it from the control the user activates.',
+    ]);
+  }
+  return { hasCustomWalletUi: usesWalletUi && referencesWalletConnect };
 }
-const requiredWrites = process.argv.includes('--check-planned-writes') ? JSON.parse(await readFile('required-writes.json', 'utf8')) : [];
-checkTypes(requiredWrites, process.argv.includes('--check-wallet-ui'));
-const restrictImports = { name: 'generated-app-imports', setup(builder) {
-  builder.onResolve({ filter: /.*/ }, args => {
-    if (args.importer === appPath && !allowedImports.has(args.path)) return { errors: [{ text: `Generated apps may only import react, ./bridge, leaflet, and lucide-react; found ${args.path}` }] };
-  });
-} };
-const virtualLeafletCss = { name: 'virtual-leaflet-css', setup(builder) {
-  builder.onResolve({ filter: /^leaflet\/dist\/leaflet\.css$/ }, () => ({
-    path: 'leaflet/dist/leaflet.css',
-    namespace: 'virtual-leaflet-css',
-  }));
-  builder.onLoad({ filter: /.*/, namespace: 'virtual-leaflet-css' }, () => ({
-    contents: '',
-    loader: 'js',
-  }));
-} };
-const options = { bundle: true, platform: 'browser', target: 'es2022', minify: true, conditions: ['browser'], define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'warning', plugins: [restrictImports, virtualLeafletCss] };
+
+const requiredWrites = process.argv.includes('--check-planned-writes')
+  ? JSON.parse(await readFile('required-writes.json', 'utf8'))
+  : [];
+const { hasCustomWalletUi } = checkTypes(requiredWrites, process.argv.includes('--check-wallet-ui'));
+
+const restrictImports = {
+  name: 'generated-app-imports',
+  setup(builder) {
+    builder.onResolve({ filter: /.*/ }, args => {
+      if (args.importer === appPath && !allowedImports.has(args.path)) {
+        return {
+          errors: [
+            {
+              text: `Generated apps may only import react, @enbox/react, @enbox/api, @enbox/browser, ./runtime, recharts, leaflet, and lucide-react; found ${args.path}`,
+            },
+          ],
+        };
+      }
+    });
+  },
+};
+
+const virtualLeafletCss = {
+  name: 'virtual-leaflet-css',
+  setup(builder) {
+    builder.onResolve({ filter: /^leaflet\/dist\/leaflet\.css$/ }, () => ({
+      path: 'leaflet/dist/leaflet.css',
+      namespace: 'virtual-leaflet-css',
+    }));
+    builder.onLoad({ filter: /.*/, namespace: 'virtual-leaflet-css' }, () => ({
+      contents: '',
+      loader: 'js',
+    }));
+  },
+};
+
+const options = {
+  bundle: true,
+  platform: 'browser',
+  target: 'es2022',
+  minify: true,
+  conditions: ['browser'],
+  define: {
+    'process.env.NODE_ENV': '"production"',
+    __APP_CUSTOM_WALLET_UI__: JSON.stringify(hasCustomWalletUi),
+  },
+  logLevel: 'warning',
+  plugins: [restrictImports, virtualLeafletCss],
+};
 await mkdir('dist', { recursive: true });
 await build({ ...options, entryPoints: ['src/app-entry.tsx'], outfile: 'dist/app.js', format: 'esm' });
 await build({ ...options, entryPoints: ['src/validator.ts'], outfile: 'dist/validator.js', format: 'iife' });
 for (const name of ['manifest.json', 'modules.json', 'fixtures.json']) await writeFile(`dist/${name}`, await readFile(name));
 const stylesCss = await readFile('styles.css', 'utf8');
 if (usesLeaflet) {
-  const leafletCss = (await readFile(resolve('node_modules/leaflet/dist/leaflet.css'), 'utf8'))
-    .replace(/url\(\s*["']?images\/[^)]+\)/gi, 'none');
+  const leafletCss = (await readFile(resolve('node_modules/leaflet/dist/leaflet.css'), 'utf8')).replace(
+    /url\(\s*["']?images\/[^)]+\)/gi,
+    'none',
+  );
   await writeFile('dist/styles.css', `/* leaflet */\n${leafletCss}\n/* app */\n${stylesCss}`);
 } else {
   await writeFile('dist/styles.css', stylesCss);

@@ -1,12 +1,103 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { EnboxProvider, useEnboxConnection } from '@enbox/react';
+import type { ApplicationRuntime } from '@enbox/browser';
 import App from './App';
-import { configureBridge, hasCustomWalletUi, notifyRecordsChanged, notifyWalletState, type BridgeHost } from './bridge';
+import { createDemoApplication } from './demo-application';
+import { createLiveApplication, externalHostsOf, type AppBootData } from './runtime';
 
-export interface MountedApp {
-  updateWalletState: (state: unknown) => void;
-  notifyRecordsChanged: (module?: string, path?: string) => void;
-  unmount: () => void;
+declare const __APP_CUSTOM_WALLET_UI__: boolean | undefined;
+
+type StatusTone = 'idle' | 'live' | 'syncing' | 'warn' | 'error';
+type ThemeMode = 'light' | 'dark';
+
+let lastTrustedActivation = 0;
+let activationListenersAttached = false;
+
+function ensureTrustedActivationListeners() {
+  if (activationListenersAttached) return;
+  activationListenersAttached = true;
+  document.addEventListener('click', event => {
+    if (event.isTrusted) lastTrustedActivation = Date.now();
+  }, true);
+  document.addEventListener('pointerdown', event => {
+    if (event.isTrusted) lastTrustedActivation = Date.now();
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.isTrusted && (event.key === 'Enter' || event.key === ' ')) lastTrustedActivation = Date.now();
+  }, true);
+}
+
+function requireTrustedActivation() {
+  if (Date.now() - lastTrustedActivation > 2000) {
+    throw new Error('Wallet connection requires a user click.');
+  }
+  lastTrustedActivation = 0;
+}
+
+const el = <T extends HTMLElement>(id: string): T | null => document.getElementById(id) as T | null;
+
+function truncateDid(did: string): string {
+  return did.length <= 18 ? did : `${did.slice(0, 12)}…${did.slice(-4)}`;
+}
+
+let themeColorPalette: { light: string; dark: string } | undefined;
+
+function syncThemeColorMeta(theme: ThemeMode) {
+  const metas = [...document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')];
+  if (!metas.length) return;
+  if (!themeColorPalette) {
+    const fallback = metas[0]?.content;
+    const light = metas.find(meta => meta.media.includes('light'))?.content || fallback || '#f5f6f8';
+    const dark = metas.find(meta => meta.media.includes('dark'))?.content || fallback || '#111318';
+    themeColorPalette = { light, dark };
+  }
+  const [primary, ...extras] = metas;
+  primary.removeAttribute('media');
+  primary.setAttribute('content', themeColorPalette[theme]);
+  for (const extra of extras) extra.remove();
+}
+
+function resolveTheme(appId: string): ThemeMode {
+  try {
+    const saved = localStorage.getItem(`briand-app:${appId}:theme`);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    /* ignore */
+  }
+  return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function applyTheme(theme: ThemeMode) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  syncThemeColorMeta(theme);
+  const button = el('runtime-theme');
+  if (button) button.textContent = theme === 'dark' ? 'Light mode' : 'Dark mode';
+}
+
+function setDockOpen(open: boolean) {
+  const menu = el('runtime-dock-menu');
+  const toggle = el<HTMLButtonElement>('runtime-dock-toggle');
+  if (menu) menu.hidden = !open;
+  if (toggle) toggle.setAttribute('aria-expanded', String(open));
+}
+
+function setStatus(message: string, tone: StatusTone = 'idle') {
+  const status = el('runtime-status');
+  if (status) status.textContent = message;
+  const welcomeStatus = el('runtime-welcome-status');
+  if (welcomeStatus) welcomeStatus.dataset.tone = tone;
+  const dot = el('runtime-dot');
+  if (dot) dot.dataset.state = tone;
+}
+
+function placeStatus(target: 'welcome' | 'dock') {
+  const status = el('runtime-status');
+  const slot = el(target === 'dock' ? 'runtime-dock-status' : 'runtime-welcome-status');
+  if (status && slot && status.parentElement !== slot) {
+    slot.replaceChildren(status);
+  }
 }
 
 class AppErrorBoundary extends React.Component<
@@ -35,52 +126,260 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
-function RenderNotifier({
-  container,
-  onRendered,
-  children,
-}: {
-  container: HTMLElement;
-  onRendered?: (visible: boolean, handlesWallet: boolean) => void;
-  children: React.ReactNode;
-}) {
+function AppShell({ boot, container }: { boot: AppBootData; container: HTMLElement }) {
+  const connection = useEnboxConnection();
+  const [remountKey, setRemountKey] = useState(0);
+  const [renderError, setRenderError] = useState<string>();
+  const customWalletUi =
+    (typeof __APP_CUSTOM_WALLET_UI__ === 'boolean' ? __APP_CUSTOM_WALLET_UI__ : false) && !renderError;
+
   useEffect(() => {
-    onRendered?.(container.hasChildNodes(), hasCustomWalletUi());
-  });
-  return <>{children}</>;
+    const manifest = boot.manifest;
+    document.title = manifest.name;
+    const nameNode = el('runtime-name');
+    if (nameNode) nameNode.textContent = manifest.name;
+    const dockName = el('runtime-dock-name');
+    if (dockName) dockName.textContent = manifest.name;
+    const desc = el('runtime-description');
+    if (desc) {
+      desc.textContent = manifest.description || '';
+      desc.hidden = !manifest.description;
+    }
+    const dockMode = el('runtime-dock-mode');
+    if (dockMode) dockMode.textContent = boot.demo ? 'Preview mode' : 'Your Enbox wallet';
+
+    const hosts = externalHostsOf(manifest);
+    const note = hosts.length ? `External sources: ${hosts.join(', ')}. Only declared lookup fields are sent.` : '';
+    for (const id of ['runtime-welcome-sources', 'runtime-dock-sources']) {
+      const node = el(id);
+      if (node) {
+        node.textContent = note;
+        node.hidden = !note;
+      }
+    }
+
+    applyTheme(resolveTheme(manifest.appId));
+    const media = matchMedia('(prefers-color-scheme: dark)');
+    const onMediaChange = () => applyTheme(resolveTheme(manifest.appId));
+    media.addEventListener('change', onMediaChange);
+
+    const dockToggle = el('runtime-dock-toggle');
+    const onToggleDock = () => {
+      const menu = el('runtime-dock-menu');
+      if (menu) setDockOpen(menu.hidden);
+    };
+    dockToggle?.addEventListener('click', onToggleDock);
+
+    const themeBtn = el('runtime-theme');
+    const onTheme = () => {
+      const next: ThemeMode = resolveTheme(manifest.appId) === 'dark' ? 'light' : 'dark';
+      try {
+        localStorage.setItem(`briand-app:${manifest.appId}:theme`, next);
+      } catch {
+        /* ignore */
+      }
+      applyTheme(next);
+    };
+    themeBtn?.addEventListener('click', onTheme);
+
+    const refreshBtn = el('runtime-refresh');
+    const onRefresh = () => {
+      setDockOpen(false);
+      setRemountKey(k => k + 1);
+    };
+    refreshBtn?.addEventListener('click', onRefresh);
+
+    const onOutsideClick = (event: MouseEvent) => {
+      const dock = el('runtime-dock');
+      if (dock && !dock.hidden && event.target instanceof Node && !dock.contains(event.target)) {
+        setDockOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const menu = el('runtime-dock-menu');
+      if (event.key === 'Escape' && menu && !menu.hidden) setDockOpen(false);
+    };
+    document.addEventListener('click', onOutsideClick);
+    document.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      media.removeEventListener('change', onMediaChange);
+      dockToggle?.removeEventListener('click', onToggleDock);
+      themeBtn?.removeEventListener('click', onTheme);
+      refreshBtn?.removeEventListener('click', onRefresh);
+      document.removeEventListener('click', onOutsideClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [boot]);
+
+  useEffect(() => {
+    const connectBtn = el<HTMLButtonElement>('runtime-connect');
+    const disconnectBtn = el<HTMLButtonElement>('runtime-disconnect');
+    const welcomeDisconnectBtn = el<HTMLButtonElement>('runtime-welcome-disconnect');
+    const copyDidBtn = el<HTMLButtonElement>('runtime-copy-did');
+
+    const onConnect = () => {
+      void connection.connect().catch(() => {
+        /* surfaced via connection.connectionError */
+      });
+    };
+    const onDisconnect = () => {
+      setDockOpen(false);
+      void connection.disconnect({ clearStorage: true }).catch(() => {
+        /* surfaced via connection.connectionError */
+      });
+    };
+    let copyTimer: ReturnType<typeof setTimeout> | undefined;
+    const onCopyDid = async () => {
+      if (!connection.did || !copyDidBtn) return;
+      try {
+        await navigator.clipboard.writeText(connection.did);
+        copyDidBtn.textContent = 'Copied';
+        clearTimeout(copyTimer);
+        copyTimer = setTimeout(() => {
+          copyDidBtn.textContent = 'Copy ID';
+        }, 1500);
+      } catch {
+        /* ignore */
+      }
+    };
+
+    connectBtn?.addEventListener('click', onConnect);
+    disconnectBtn?.addEventListener('click', onDisconnect);
+    welcomeDisconnectBtn?.addEventListener('click', onDisconnect);
+    copyDidBtn?.addEventListener('click', onCopyDid);
+
+    return () => {
+      clearTimeout(copyTimer);
+      connectBtn?.removeEventListener('click', onConnect);
+      disconnectBtn?.removeEventListener('click', onDisconnect);
+      welcomeDisconnectBtn?.removeEventListener('click', onDisconnect);
+      copyDidBtn?.removeEventListener('click', onCopyDid);
+    };
+  }, [connection]);
+
+  useEffect(() => {
+    const active = connection.isConnected;
+    const busy = connection.isConnecting || connection.isDisconnecting;
+    const needsRepair = Boolean(connection.walletRepair);
+    const showFallbackWelcome = !active && !customWalletUi;
+
+    document.body.classList.toggle('is-disconnected', !active);
+    document.body.classList.toggle('is-busy', busy);
+
+    const welcome = el('runtime-welcome');
+    if (welcome) welcome.hidden = !showFallbackWelcome;
+    const dock = el('runtime-dock');
+    if (dock) dock.hidden = !active;
+    if (!active) setDockOpen(false);
+
+    container.hidden = showFallbackWelcome;
+    container.setAttribute('aria-busy', 'false');
+
+    const connectBtn = el<HTMLButtonElement>('runtime-connect');
+    if (connectBtn) {
+      connectBtn.hidden = active;
+      connectBtn.disabled = busy;
+      connectBtn.textContent = needsRepair ? 'Renew access' : 'Connect wallet';
+    }
+    const canSignOut = !boot.demo && (active || needsRepair);
+    const disconnectBtn = el('runtime-disconnect');
+    if (disconnectBtn) disconnectBtn.hidden = !canSignOut;
+    const welcomeDisconnectBtn = el('runtime-welcome-disconnect');
+    if (welcomeDisconnectBtn) welcomeDisconnectBtn.hidden = busy || !canSignOut;
+    const refreshBtn = el('runtime-refresh');
+    if (refreshBtn) refreshBtn.hidden = !active;
+
+    const didRow = el('runtime-did-row');
+    const didNode = el('runtime-did');
+    if (!boot.demo && connection.did && didRow && didNode) {
+      didRow.hidden = false;
+      didNode.textContent = truncateDid(connection.did);
+      didNode.title = connection.did;
+    } else if (didRow) {
+      didRow.hidden = true;
+    }
+
+    placeStatus(active ? 'dock' : 'welcome');
+    if (renderError) {
+      setStatus(renderError, 'error');
+    } else if (active) {
+      if (boot.demo) {
+        setStatus('Sample data preview', 'idle');
+      } else if (connection.sync?.state === 'error') {
+        setStatus('Sync issue', 'error');
+      } else if (connection.sync?.connectivity === 'offline') {
+        setStatus('Connected · Offline', 'idle');
+      } else if (connection.sync?.state === 'syncing') {
+        setStatus('Connected · Syncing…', 'syncing');
+      } else {
+        setStatus('Connected · Live', 'live');
+      }
+    } else if (busy) {
+      setStatus(
+        connection.isDisconnecting ? 'Disconnecting…' : 'Connecting your wallet…',
+        connection.isDisconnecting ? 'idle' : 'syncing',
+      );
+    } else if (needsRepair) {
+      setStatus('Wallet access has ended. Renew access to see your records.', 'warn');
+    } else if (connection.connectionError) {
+      setStatus(connection.connectionError.message || 'Wallet connection failed.', 'error');
+    } else {
+      setStatus('Connect your wallet to use this app with your own data.', 'idle');
+    }
+  }, [connection, boot.demo, customWalletUi, container, renderError]);
+
+  const shouldRenderApp = connection.isConnected || customWalletUi;
+  if (!shouldRenderApp) return null;
+
+  return (
+    <AppErrorBoundary
+      key={remountKey}
+      onError={message => {
+        setRenderError(message);
+      }}
+    >
+      <App />
+    </AppErrorBoundary>
+  );
 }
 
-export function mountApp(container: HTMLElement, host: BridgeHost): MountedApp {
-  configureBridge(host);
-  let failed = false;
-  let root: Root | undefined = createRoot(container);
+let activeRoot: Root | undefined;
+let activeApplication: ApplicationRuntime | undefined;
 
-  const handleError = (message: string) => {
-    failed = true;
-    host.onError?.(message);
-  };
-  const handleRendered = (visible: boolean, handlesWallet: boolean) => {
-    if (!failed) host.onRendered?.(visible, handlesWallet);
-  };
+export function mountEnboxApp(
+  container: HTMLElement,
+  boot: AppBootData,
+  customApplication?: ApplicationRuntime,
+): { unmount: () => void; application: ApplicationRuntime } {
+  ensureTrustedActivationListeners();
+  activeRoot?.unmount();
+  void activeApplication?.dispose().catch(() => {});
+
+  const application =
+    customApplication ?? (boot.demo ? createDemoApplication(boot) : createLiveApplication(boot));
+  activeApplication = application;
+
+  const root = createRoot(container);
+  activeRoot = root;
 
   root.render(
-    <AppErrorBoundary onError={handleError}>
-      <RenderNotifier container={container} onRendered={handleRendered}>
-        <App />
-      </RenderNotifier>
-    </AppErrorBoundary>,
+    <EnboxProvider
+      application={application}
+      initializeOnMount={!boot.demo && !customApplication}
+      beforeConnect={requireTrustedActivation}
+      beforeDisconnect={requireTrustedActivation}
+    >
+      <AppShell boot={boot} container={container} />
+    </EnboxProvider>,
   );
 
   return {
-    updateWalletState(state: unknown) {
-      notifyWalletState(state);
-    },
-    notifyRecordsChanged(module?: string, path?: string) {
-      notifyRecordsChanged(module, path);
-    },
+    application,
     unmount() {
-      root?.unmount();
-      root = undefined;
+      root.unmount();
+      if (activeRoot === root) activeRoot = undefined;
+      void application.dispose().catch(() => {});
     },
   };
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, ExternalLink, LoaderCircle, Pencil, Plus, RefreshCw, Trash2, UploadCloud, X } from 'lucide-react';
+import { Download, ExternalLink, LoaderCircle, Pencil, Plus, QrCode, RefreshCw, Trash2, UploadCloud, X } from 'lucide-react';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import type { PersonalApp, PersonalAppSuggestion, PersonalAppVersion } from '@briand/shared/personal-apps';
 import type { BackgroundJob, BackgroundSchedule } from '@briand/shared/background-jobs';
@@ -8,11 +8,12 @@ import { apiCredentials, apiUrl, authHeaders } from './api';
 import { backgroundApi, browserBackground } from './background-client';
 import { ensureGatewaySession, retrySignInNow } from './inference-auth';
 import { BriandMark } from './BriandMark';
-import { jobStep } from './job-progress';
+import { appLibraryStatus, describeVerification } from './job-progress';
 import AppPreview from './AppPreview';
 import { AppBuildCard } from './ContextApp';
 import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
 import AppDialog from './AppDialog';
+import ShareAppDialog, { buildShareAppUrls } from './ShareAppDialog';
 import { mergeJobs, watchChanges } from './change-stream';
 import { withApprovalReason } from './wallet-approval';
 import { InitialTile, errorCodeOf, errorText, isEntitlementErrorCode } from './ui';
@@ -40,6 +41,7 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
   const [busy, setBusy] = useState('');
   const [form, setForm] = useState<AppDraft>();
   const [selected, setSelected] = useState<PersonalApp>();
+  const [sharingApp, setSharingApp] = useState<PersonalApp>();
   const [confirmDelete, setConfirmDelete] = useState<PersonalApp>();
   const [deleteError, setDeleteError] = useState('');
   const linkedApp = useRef(new URLSearchParams(location.search).get('app'));
@@ -61,25 +63,73 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
   const [versions, setVersions] = useState<Array<Omit<PersonalAppVersion, 'sourceArchive' | 'source'>>>([]);
   const [previewVersion, setPreviewVersion] = useState<string>();
   const [refreshInterval, setRefreshInterval] = useState('off');
-  const refresh = useCallback(async () => {
-    if (!connected || !ownerDid) return;
-    try {
-      const [data, work] = await Promise.all([backgroundApi<{ apps: PersonalApp[]; suggestions: PersonalAppSuggestion[]; accessRequired?: boolean }>('/apps'), browserBackground.jobs()]);
-      if (browserData.getSnapshot().did !== ownerDid) return;
-      const dismissed = await browserData.readLocalState<string[]>(ownerDid, 'dismissed-app-suggestions') ?? [];
-      if (browserData.getSnapshot().did !== ownerDid) return;
-      setApps(data.apps); setSuggestions(data.suggestions.filter(suggestion => !dismissed.includes(suggestion.suggestionId))); setAccessRequired(data.accessRequired === true);
-      setJobs(previous => mergeJobs(previous.filter(job => work.some(item => item.id === job.id)), work));
-      setError(''); setErrorCode(undefined);
-      if (linkedApp.current && !data.accessRequired) {
-        const requested = data.apps.find(app => app.appId === linkedApp.current);
-        if (requested) setSelected(requested);
-        else setError('This app is unavailable to the connected wallet.');
-        linkedApp.current = null;
+  const refreshInFlightRef = useRef<Promise<PersonalApp[] | undefined> | undefined>(undefined);
+  const refreshDirtyRef = useRef(false);
+  const refresh = useCallback(async (): Promise<PersonalApp[] | undefined> => {
+    if (!connected || !ownerDid) return undefined;
+    if (refreshInFlightRef.current) {
+      refreshDirtyRef.current = true;
+      return refreshInFlightRef.current;
+    }
+    let promise!: Promise<PersonalApp[] | undefined>;
+    promise = (async () => {
+      let latestApps: PersonalApp[] | undefined;
+      try {
+        let first = true;
+        while (first || refreshDirtyRef.current) {
+          first = false;
+          refreshDirtyRef.current = false;
+          // Clear previous iteration's result so a failing trailing refresh never returns stale apps to openShare.
+          latestApps = undefined;
+          const [data, work] = await Promise.all([backgroundApi<{ apps: PersonalApp[]; suggestions: PersonalAppSuggestion[]; accessRequired?: boolean }>('/apps'), browserBackground.jobs()]);
+          if (browserData.getSnapshot().did !== ownerDid) return undefined;
+          const dismissed = await browserData.readLocalState<string[]>(ownerDid, 'dismissed-app-suggestions') ?? [];
+          if (browserData.getSnapshot().did !== ownerDid) return undefined;
+          latestApps = data.apps;
+          setApps(data.apps); setSuggestions(data.suggestions.filter(suggestion => !dismissed.includes(suggestion.suggestionId))); setAccessRequired(data.accessRequired === true);
+          setSelected(current => {
+            if (!current) return undefined;
+            const fresh = data.apps.find(item => item.appId === current.appId);
+            if (!fresh) {
+              setVersions([]); setPreviewVersion(undefined); setPreviewError(''); setRefreshInterval('off');
+              return undefined;
+            }
+            return fresh;
+          });
+          setSharingApp(current => {
+            if (!current) return undefined;
+            const fresh = data.apps.find(item => item.appId === current.appId);
+            // Close if deleted, unpublished, or published version changed under the open dialog.
+            return fresh && fresh.publishedVersion && fresh.publishedUrl && fresh.publishedVersion === current.publishedVersion ? fresh : undefined;
+          });
+          setJobs(previous => mergeJobs(previous.filter(job => work.some(item => item.id === job.id)), work));
+          setError(''); setErrorCode(undefined);
+          if (linkedApp.current && !data.accessRequired) {
+            const requested = data.apps.find(app => app.appId === linkedApp.current);
+            if (requested) setSelected(requested);
+            else setError('This app is unavailable to the connected wallet.');
+            linkedApp.current = null;
+          }
+        }
+        return latestApps;
+      } catch (error) { setError(errorText(error)); setErrorCode(errorCodeOf(error)); return undefined; }
+      finally {
+        setLoading(false);
+        if (refreshInFlightRef.current === promise) refreshInFlightRef.current = undefined;
       }
-    } catch (error) { setError(errorText(error)); setErrorCode(errorCodeOf(error)); }
-    finally { setLoading(false); }
+    })();
+    refreshInFlightRef.current = promise;
+    return promise;
   }, [connected, ownerDid]);
+  const openShare = async (app: PersonalApp) => {
+    const freshApps = await refresh();
+    const fresh = freshApps?.find(item => item.appId === app.appId);
+    if (fresh && fresh.publishedVersion && fresh.publishedUrl && buildShareAppUrls(fresh.publishedUrl)) {
+      setSharingApp(fresh);
+    } else {
+      setSharingApp(undefined);
+    }
+  };
   useEffect(() => {
     if (!connected || !ownerDid) return;
     let active = true;
@@ -137,7 +187,23 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
     focusJob(job.id, job);
     void refresh();
   };
-  const publish = (app: PersonalApp, versionId: string) => action('publish', async () => { await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'); if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.'); const job = await browserBackground.submit('apps.publish', { appId: app.appId, versionId }); closePreview(); focusJob(job.id, job); });
+  const [confirmUnverifiedVersion, setConfirmUnverifiedVersion] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    setConfirmUnverifiedVersion(undefined);
+  }, [selected?.appId, previewVersion]);
+
+  const publish = (app: PersonalApp, versionId: string, acknowledgeUnverifiedVersionId?: string) => action('publish', async () => {
+    await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
+    if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
+    const job = await browserBackground.submit('apps.publish', {
+      appId: app.appId,
+      versionId,
+      ...(acknowledgeUnverifiedVersionId ? { acknowledgeUnverifiedVersionId } : {}),
+    });
+    setConfirmUnverifiedVersion(undefined);
+    closePreview();
+    focusJob(job.id, job);
+  });
   const download = (app: PersonalApp, versionId: string) => action('export', async () => {
     if (ownerDid) {
       const enbox = await browserData.localAccess(ownerDid);
@@ -153,6 +219,18 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
     setForm(draftFromApp(app));
     closePreview();
   };
+  const rebuildWithNewFields = (app: PersonalApp) => action(`rebuild:${app.appId}`, async () => {
+    await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
+    if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
+    const updatedNames = (app.schemaUpdates ?? []).map(u => u.label).join(', ');
+    const job = await browserBackground.submit('apps.build', {
+      appId: app.appId,
+      modules: app.manifest.bindings.map(b => b.module),
+      request: `Rebuild to support the updated collection schema and newly added fields in ${updatedNames || 'bound collections'} while keeping the existing design and workflow.`,
+    });
+    closePreview();
+    focusJob(job.id, job);
+  });
   const scheduleRefresh = (appId: string, value: string) => action('schedule', async () => {
     const enabled = value !== 'off';
     await backgroundApi(`/apps/${appId}/refresh-schedule`, { method: 'POST', body: JSON.stringify({ intervalMinutes: enabled ? Number(value) : 1440, enabled }) });
@@ -170,6 +248,7 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
       await backgroundApi(`/apps/${encodeURIComponent(app.appId)}`, { method: 'DELETE' });
       setConfirmDelete(undefined);
       if (selected?.appId === app.appId) closePreview();
+      if (sharingApp?.appId === app.appId) setSharingApp(undefined);
       await refresh();
     } catch (error) {
       setDeleteError(errorText(error));
@@ -201,7 +280,7 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
       </div>}
       {apps.length > 0 && <div className="personal-app-library">{apps.map(app => {
         const job = jobs.find(job => job.id === app.buildJobId);
-        const state = job?.status === 'failed' ? 'Build needs attention' : job?.status === 'cancelled' ? 'Build cancelled' : job?.status === 'waiting_review' ? 'Needs your review' : job?.status === 'waiting_permission' ? 'Wallet access needed' : job?.status === 'waiting_configuration' ? 'Service setup needed' : app.status === 'building' ? (jobStep(job) ? jobStep(job) + '…' : 'Building…') : app.publishedVersion && app.publishedVersion !== app.currentVersion ? 'New preview' : app.publishedUrl ? 'Published' : 'Preview ready';
+        const state = appLibraryStatus(app, job);
         const url = app.publishedUrl?.startsWith('https://') ? app.publishedUrl : undefined;
         const host = publishedHostname(url);
         const names = app.manifest.bindings.map(binding => labels.get(binding.module) ?? binding.module);
@@ -211,7 +290,7 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
         return <article className="personal-app-row" key={app.appId}>
           <InitialTile label={app.name} hueKey={app.appId} size="lg"/>
           <div className="personal-app-info">
-            <header><h2>{app.name}</h2><span className="background-status">{state}</span>{host && <span className="app-published-host">{host}</span>}</header>
+            <header><h2>{app.name}</h2><span className="background-status">{state}</span>{host && <span className="app-published-host">{host}</span>}{app.schemaUpdates?.length ? <span className="pill">Schema updated</span> : null}</header>
             {app.description && <p>{app.description}</p>}
             <div className="app-meta-line">
               {names.length > 1 ? <details className="app-modules-used"><summary>{names.length} modules</summary><p>{names.join(' · ')}</p></details>
@@ -225,7 +304,17 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
                 {activeJob.status === 'waiting_review' ? 'Answer questions' : 'View build'}
               </button>
             )}
+            {!activeJob && app.schemaUpdates && app.schemaUpdates.length > 0 && (
+              <button type="button" className="button secondary" disabled={!!busy} onClick={() => void rebuildWithNewFields(app)}>
+                <RefreshCw size={14} aria-hidden="true"/> Rebuild with new fields
+              </button>
+            )}
             {url && <a className="button primary" href={url} target="_blank" rel="noopener noreferrer">Open app <ExternalLink size={14}/></a>}
+            {url && app.publishedVersion && buildShareAppUrls(url) && (
+              <button type="button" className="button secondary" onClick={() => void openShare(app)}>
+                <QrCode size={14} aria-hidden="true"/> {hasNewPreview ? 'Share published version' : 'Share app'}
+              </button>
+            )}
             {app.currentVersion ? <button className={url && !hasNewPreview ? 'button secondary' : 'button primary'} onClick={() => setSelected(app)}>{hasNewPreview ? 'Preview update' : 'Preview app'}</button>
               : app.buildJobId && !activeJob && <button className="button secondary" onClick={() => focusJob(app.buildJobId!, job)}>Build details</button>}
             <button type="button" className="button secondary" aria-label={`Edit ${app.name}`} disabled={!!busy} onClick={() => revise(app)}><Pencil size={14}/> Edit</button>
@@ -250,13 +339,82 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
           {versions.map(version => <option key={version.versionId} value={version.versionId}>{new Date(version.createdAt).toLocaleString()}{selected.publishedVersion === version.versionId ? ' · published' : ''}</option>)}
         </select></label>}
         <button type="button" className="button secondary" disabled={!!busy} onClick={() => revise(selected)}><Pencil size={14}/> Edit app</button>
-        {previewVersion && previewVersion === selected.publishedVersion && selected.publishedUrl?.startsWith('https://')
-          ? <a className="button primary" href={selected.publishedUrl} target="_blank" rel="noopener noreferrer">Open app <ExternalLink size={14}/></a>
-          : <button className="button primary" disabled={!previewVersion || !!busy} onClick={() => previewVersion && void publish(selected, previewVersion)}>
-            <UploadCloud size={14}/>{previewVersion && previewVersion !== selected.currentVersion ? 'Publish this earlier version' : selected.publishedVersion ? 'Publish update' : 'Publish'}
-          </button>}
+        {selected.schemaUpdates && selected.schemaUpdates.length > 0 && (
+          <button type="button" className="button secondary" disabled={!!busy} onClick={() => void rebuildWithNewFields(selected)}>
+            <RefreshCw size={14} aria-hidden="true"/> Rebuild with new fields
+          </button>
+        )}
+        {(() => {
+          const activeMeta = versions.find(item => item.versionId === previewVersion);
+          const activeStatus = activeMeta?.verification?.status;
+          if (previewVersion && previewVersion === selected.publishedVersion && selected.publishedUrl?.startsWith('https://')) {
+            return <>
+              <a className="button primary" href={selected.publishedUrl} target="_blank" rel="noopener noreferrer">Open app <ExternalLink size={14}/></a>
+              {buildShareAppUrls(selected.publishedUrl) && (
+                <button type="button" className="button secondary" onClick={() => void openShare(selected)}>
+                  <QrCode size={14} aria-hidden="true"/> {selected.currentVersion && selected.currentVersion !== selected.publishedVersion ? 'Share published version' : 'Share app'}
+                </button>
+              )}
+            </>;
+          }
+          const blocked = activeStatus === 'failed' || activeStatus === 'unavailable';
+          const needsReviewConfirm = activeStatus === 'workflow_unverified';
+          const publishingSelected =
+            busy === 'publish' ||
+            jobs.some(
+              j =>
+                j.kind === 'apps.publish' &&
+                ['queued', 'running'].includes(j.status) &&
+                Boolean(selected.buildJobId && j.appContext?.buildJobId === selected.buildJobId),
+            );
+          return (
+            <button
+              className="button primary"
+              disabled={!previewVersion || !!busy || blocked || publishingSelected}
+              onClick={() => {
+                if (!previewVersion) return;
+                if (needsReviewConfirm) setConfirmUnverifiedVersion(previewVersion);
+                else void publish(selected, previewVersion);
+              }}
+            >
+              <UploadCloud size={14}/>
+              {publishingSelected
+                ? 'Publishing…'
+                : needsReviewConfirm
+                  ? 'Publish after review'
+                  : previewVersion && previewVersion !== selected.currentVersion
+                    ? 'Publish this earlier version'
+                    : selected.publishedVersion
+                      ? 'Publish update'
+                      : 'Publish'}
+            </button>
+          );
+        })()}
       </div>
+      {confirmUnverifiedVersion && previewVersion === confirmUnverifiedVersion && (
+        <div className="app-verification-note is-warn" role="status">
+          <span className="app-verification-pill">Confirm publish</span>
+          <span>Automated workflow checks did not complete for this version. Confirm after inspecting the preview below.</span>
+          <div className="app-card-actions" style={{ marginTop: 8 }}>
+            <button type="button" className="button secondary small" disabled={!!busy} onClick={() => setConfirmUnverifiedVersion(undefined)}>Cancel</button>
+            <button type="button" className="button primary small" disabled={!!busy} onClick={() => void publish(selected, confirmUnverifiedVersion, confirmUnverifiedVersion)}>
+              Confirm &amp; publish this version
+            </button>
+          </div>
+        </div>
+      )}
       {previewError && <p className="background-error" role="alert">{previewError}</p>}
+      {(() => {
+        const activeMeta = versions.find(item => item.versionId === previewVersion);
+        const badge = describeVerification(activeMeta?.verification);
+        if (!badge) return null;
+        return (
+          <div className={`app-verification-note is-${badge.tone}`} role={badge.tone === 'error' ? 'alert' : 'status'}>
+            <span className="app-verification-pill">{badge.label}</span>
+            {badge.detail && <span>{badge.detail}</span>}
+          </div>
+        );
+      })()}
       {previewVersion ? <AppPreview appId={selected.appId} versionId={previewVersion}/> : !previewError && <p role="status" className="background-muted">Loading preview…</p>}
       <details className="preview-options"><summary>App options</summary>
         <div className="preview-options-actions">
@@ -271,6 +429,16 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
         </div>}
       </details>
     </AppDialog>}
+    {sharingApp && ownerDid && sharingApp.publishedUrl && (
+      <ShareAppDialog
+        ownerDid={ownerDid}
+        appName={sharingApp.name}
+        publishedUrl={sharingApp.publishedUrl}
+        supportsDemo={(sharingApp.manifest.runtimeVersion ?? 1) >= 1}
+        hasNewerDraft={Boolean(sharingApp.publishedVersion && sharingApp.currentVersion && sharingApp.publishedVersion !== sharingApp.currentVersion)}
+        onClose={() => setSharingApp(undefined)}
+      />
+    )}
     {confirmDelete && <AppDialog title={`Delete ${confirmDelete.name}?`} closeLabel="Cancel delete" className="app-delete-modal" busy={busy === `delete:${confirmDelete.appId}`} onClose={() => { if (busy !== `delete:${confirmDelete.appId}`) { setConfirmDelete(undefined); setDeleteError(''); } }}>
       <p className="app-delete-copy">This removes the app and its versions from your Briand library.</p>
       {publishedHostname(confirmDelete.publishedUrl) && (

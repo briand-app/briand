@@ -44,16 +44,34 @@ describe('EntitlementLedger', () => {
       );
 
       // Redeem vm-seat-30d + llm-usd1 + llm-usd5
-      const r1 = ledger.redeemVerifiedTokens(did, [
+      const firstBatch = [
         tok('vm-seat-30d', 'n-seat-1'),
         tok('llm-usd1', 'n-llm-1'),
         tok('llm-usd5', 'n-llm-5'),
-      ]);
+      ];
+      const r1 = ledger.redeemVerifiedTokens(did, firstBatch);
       assert.equal(r1.addedVmDays, 30);
       assert.equal(r1.addedLlmMicros, 6_000_000);
       const expectedSeatEnd = new Date(nowMs + 30 * 86_400_000);
       expectedSeatEnd.setUTCHours(23, 59, 59, 0);
       assert.equal(r1.vmSeatExpiresAt, expectedSeatEnd.toISOString());
+
+      // Exact same owner retrying the exact same batch (e.g. lost HTTP reply) is idempotent without double-crediting
+      const r1Replay = ledger.redeemVerifiedTokens(did, firstBatch);
+      assert.deepEqual(r1Replay, r1);
+      assert.equal(ledger.getAccountStatus(did, 0).llmGrantedMicros, 6_000_000);
+
+      // Even after 16+ minutes (past the old 15m TTL), same-owner retry of the exact batch still confirms idempotently
+      nowMs += 17 * 60_000;
+      const r1LateReplay = ledger.redeemVerifiedTokens(did, firstBatch);
+      assert.deepEqual(r1LateReplay, r1);
+      assert.equal(ledger.getAccountStatus(did, 0).llmGrantedMicros, 6_000_000);
+
+      // Different owner presenting the exact same batch still gets rejected with 409 TOKEN_ALREADY_SPENT
+      assert.throws(
+        () => ledger.redeemVerifiedTokens('did:dht:other999', firstBatch),
+        (err: unknown) => err instanceof EntitlementError && err.status === 409 && err.code === 'TOKEN_ALREADY_SPENT',
+      );
 
       ledger.assertVmSeatAllowed(did);
       ledger.assertLlmAllowed(did, 5_999_999);

@@ -12,10 +12,15 @@ import {
 import { errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from './ui';
 import { DEFAULT_WALLET_URL } from './wallet-config';
 
+export type OnboardingConnectIntent =
+  | { mode: 'starter'; inviteCode?: string | null; invitePreview?: InvitePreview | null }
+  | { mode: 'signin' };
+
 export interface OnboardingFlowProps {
   initializing: boolean;
   connected: boolean;
   ownerDid?: string;
+  preparingStorage?: boolean;
   walletConnecting: boolean;
   workspacePhase: 'idle' | 'connecting' | 'ready' | 'error';
   workspaceStage?: BackgroundSetupStage;
@@ -33,7 +38,7 @@ export interface OnboardingFlowProps {
   inviteApplyError?: string;
   onPendingInviteChange?(code: string | null): void;
   onPendingInvitePreviewChange?(preview: InvitePreview | null): void;
-  onConnect(): void;
+  onConnect(intent?: OnboardingConnectIntent): void;
   onConnectWithoutInvite?(): void;
   onRetryInvite?(): void;
   onDismissInviteError?(): void;
@@ -48,6 +53,7 @@ export function OnboardingFlow({
   initializing,
   connected,
   ownerDid,
+  preparingStorage = false,
   walletConnecting,
   workspacePhase,
   workspaceStage,
@@ -76,13 +82,25 @@ export function OnboardingFlow({
   onDismissReady,
 }: OnboardingFlowProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [inviteInput, setInviteInput] = useState(() => pendingInviteCode ?? '');
+  // Keep user-typed draft text separate from confirmed invite state so edits never trigger
+  // auto-validation or clobber unresolved storage handoffs.
+  const [inviteDraft, setInviteDraft] = useState(() => pendingInviteCode ?? '');
+  const [confirmedCode, setConfirmedCode] = useState(() => (pendingInvitePreview?.valid && pendingInviteCode ? pendingInviteCode.trim() : ''));
   const [localPreview, setLocalPreview] = useState<InvitePreview | null>(pendingInvitePreview ?? null);
   const [inviteChecking, setInviteChecking] = useState(false);
   const [inviteError, setInviteError] = useState('');
   const lastAutoCheckedRef = useRef<string | null>(null);
+  const lastSyncedIncomingRef = useRef<string>(pendingInviteCode?.trim() ?? '');
+  const inviteDraftRef = useRef<string>(inviteDraft);
+  inviteDraftRef.current = inviteDraft;
+  const checkSeqRef = useRef(0);
 
-  const invitePreview = pendingInvitePreview ?? localPreview;
+  const trimmedDraft = inviteDraft.trim();
+  const draftMatchesConfirmed = Boolean(trimmedDraft) && trimmedDraft === confirmedCode;
+  const invitePreview = draftMatchesConfirmed
+    ? (localPreview ?? (pendingInvitePreview && pendingInviteCode?.trim() === confirmedCode ? pendingInvitePreview : null))
+    : null;
+  const preConnectBusy = preparingStorage || walletConnecting;
 
   useEffect(() => {
     if (!applyingInvite && workspacePhase !== 'connecting') {
@@ -97,23 +115,30 @@ export function OnboardingFlow({
   }, [applyingInvite, workspacePhase]);
 
   useEffect(() => {
-    if (pendingInviteCode && !inviteInput) {
-      setInviteInput(pendingInviteCode);
+    const incoming = pendingInviteCode?.trim() ?? '';
+    if (incoming && incoming !== lastSyncedIncomingRef.current) {
+      lastSyncedIncomingRef.current = incoming;
+      setInviteDraft(incoming);
+    } else if (!incoming) {
+      lastSyncedIncomingRef.current = '';
     }
-  }, [pendingInviteCode, inviteInput]);
+  }, [pendingInviteCode]);
 
-  const verifyInviteCode = useCallback(async (overrideCode?: string): Promise<InvitePreview | null> => {
-    const trimmed = (overrideCode ?? inviteInput).trim();
+  const verifyInviteCode = useCallback(async (overrideCode?: string): Promise<{ code: string; preview: InvitePreview } | null> => {
+    const trimmed = (overrideCode ?? inviteDraftRef.current).trim();
     if (!trimmed) {
       setInviteError('Enter an invite code first.');
       return null;
     }
+    const seq = ++checkSeqRef.current;
     setInviteChecking(true);
     setInviteError('');
     try {
       const preview = await previewMintInvite(trimmed);
+      if (seq !== checkSeqRef.current || inviteDraftRef.current.trim() !== trimmed) return null;
       if (!preview.valid || preview.remainingUses <= 0) {
         setLocalPreview(null);
+        setConfirmedCode('');
         onPendingInvitePreviewChange?.(null);
         setPendingInviteCode(null);
         onPendingInviteChange?.(null);
@@ -121,23 +146,37 @@ export function OnboardingFlow({
         return null;
       }
       setLocalPreview(preview);
+      setConfirmedCode(trimmed);
+      lastSyncedIncomingRef.current = trimmed;
       onPendingInvitePreviewChange?.(preview);
       setPendingInviteCode(trimmed);
       onPendingInviteChange?.(trimmed);
-      return preview;
+      return { code: trimmed, preview };
     } catch (err) {
+      if (seq !== checkSeqRef.current || inviteDraftRef.current.trim() !== trimmed) return null;
       setLocalPreview(null);
+      setConfirmedCode('');
       onPendingInvitePreviewChange?.(null);
       setInviteError(errorText(err));
       return null;
     } finally {
-      setInviteChecking(false);
+      if (seq === checkSeqRef.current) {
+        setInviteChecking(false);
+      }
     }
-  }, [inviteInput, onPendingInviteChange, onPendingInvitePreviewChange]);
+  }, [onPendingInviteChange, onPendingInvitePreviewChange]);
 
+  // Auto-check a deep-linked or prefilled invite code at most once.
   useEffect(() => {
     const candidate = pendingInviteCode?.trim();
-    if (connected || !candidate || invitePreview?.valid || inviteChecking || lastAutoCheckedRef.current === candidate) {
+    if (
+      connected ||
+      !candidate ||
+      inviteDraftRef.current.trim() !== candidate ||
+      invitePreview?.valid ||
+      inviteChecking ||
+      lastAutoCheckedRef.current === candidate
+    ) {
       return;
     }
     lastAutoCheckedRef.current = candidate;
@@ -145,17 +184,19 @@ export function OnboardingFlow({
   }, [connected, pendingInviteCode, invitePreview, inviteChecking, verifyInviteCode]);
 
   async function handleStarterContinue() {
-    if (onboardingCreditsReady > 0 || storageAlreadySplit) {
-      onConnect();
+    if (preConnectBusy || inviteChecking) return;
+    const currentDraft = inviteDraftRef.current.trim();
+    if (!currentDraft && (onboardingCreditsReady > 0 || storageAlreadySplit)) {
+      onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
       return;
     }
-    if (invitePreview?.valid && inviteInput.trim() === (pendingInviteCode ?? '').trim()) {
-      onConnect();
+    if (invitePreview?.valid && draftMatchesConfirmed && confirmedCode === currentDraft) {
+      onConnect({ mode: 'starter', inviteCode: confirmedCode, invitePreview });
       return;
     }
-    const checked = await verifyInviteCode();
-    if (checked?.valid) {
-      onConnect();
+    const checked = await verifyInviteCode(currentDraft);
+    if (checked?.preview.valid && inviteDraftRef.current.trim() === checked.code) {
+      onConnect({ mode: 'starter', inviteCode: checked.code, invitePreview: checked.preview });
     }
   }
 
@@ -173,21 +214,21 @@ export function OnboardingFlow({
 
   if (!connected) {
     const starterPlan = invitePreview?.valid ? planStarterPack(invitePreview.credits, 2) : null;
-    const hasStarterReady = onboardingCreditsReady > 0 || storageAlreadySplit || Boolean(inviteInput.trim());
+    const hasStarterReady = onboardingCreditsReady > 0 || storageAlreadySplit || Boolean(trimmedDraft);
 
     return (
       <section className="onboarding-card" aria-label="Get started with Briand">
         <ol className="onboarding-steps">
-          <li className={`onboarding-step${!walletConnecting ? ' is-active' : ''}`}>
+          <li className={`onboarding-step${!preConnectBusy ? ' is-active' : ''}`}>
             <span className="onboarding-step-num" aria-hidden="true">1</span>
             <div>
               <strong>Enter invite code</strong>
               <p>Funds your cloud Enbox Node storage, Briand Workspace, and AI credits.</p>
             </div>
           </li>
-          <li className={`onboarding-step${walletConnecting ? ' is-active' : ''}`}>
+          <li className={`onboarding-step${preConnectBusy ? ' is-active' : ''}`}>
             <span className="onboarding-step-num" aria-hidden="true">
-              {walletConnecting ? <LoaderCircle size={14} className="spin" /> : '2'}
+              {preConnectBusy ? <LoaderCircle size={14} className="spin" /> : '2'}
             </span>
             <div>
               <strong>Create or connect wallet</strong>
@@ -214,7 +255,7 @@ export function OnboardingFlow({
 
           {(onboardingCreditsReady > 0 || storageAlreadySplit) && !pendingInviteCode ? (
             <p className="inline-notice" role="status">
-              <Check size={14} aria-hidden="true" /> Cloud storage credits sent to your wallet — connect below to finish setting up your Briand account.
+              <Check size={14} aria-hidden="true" /> Cloud storage credits prepared for your wallet — connect below to finish setting up your Briand account.
             </p>
           ) : (
             <>
@@ -222,19 +263,28 @@ export function OnboardingFlow({
                 <input
                   aria-label="Invite code"
                   type="text"
-                  value={inviteInput}
+                  value={inviteDraft}
+                  disabled={preConnectBusy}
                   onChange={e => {
                     const next = e.target.value;
-                    setInviteInput(next);
+                    setInviteDraft(next);
+                    inviteDraftRef.current = next;
                     setInviteError('');
-                    setLocalPreview(null);
-                    onPendingInvitePreviewChange?.(null);
-                    const trimmed = next.trim();
-                    setPendingInviteCode(trimmed || null);
-                    onPendingInviteChange?.(trimmed || null);
+                    if (next.trim() !== confirmedCode) {
+                      checkSeqRef.current += 1;
+                      setInviteChecking(false);
+                      setLocalPreview(null);
+                      setConfirmedCode('');
+                      lastSyncedIncomingRef.current = '';
+                      onPendingInvitePreviewChange?.(null);
+                      if (pendingInviteCode) {
+                        setPendingInviteCode(null);
+                        onPendingInviteChange?.(null);
+                      }
+                    }
                   }}
                   onKeyDown={e => {
-                    if (e.key === 'Enter' && inviteInput.trim() && !inviteChecking) {
+                    if (e.key === 'Enter' && trimmedDraft && !inviteChecking && !preConnectBusy) {
                       e.preventDefault();
                       void verifyInviteCode();
                     }
@@ -246,7 +296,7 @@ export function OnboardingFlow({
                 <button
                   type="button"
                   className="button secondary small"
-                  disabled={inviteChecking || !inviteInput.trim()}
+                  disabled={inviteChecking || preConnectBusy || !trimmedDraft}
                   onClick={() => void verifyInviteCode()}
                 >
                   {inviteChecking ? <LoaderCircle size={13} className="spin" /> : 'Check'}
@@ -279,14 +329,21 @@ export function OnboardingFlow({
             </>
           )}
 
-          {walletConnecting && (
+          {preparingStorage && (
+            <p className="onboarding-status" role="status">
+              <LoaderCircle size={15} className="spin" aria-hidden="true" />
+              <span>Preparing cloud storage credits for your wallet…</span>
+            </p>
+          )}
+
+          {!preparingStorage && walletConnecting && (
             <p className="onboarding-status" role="status">
               <LoaderCircle size={15} className="spin" aria-hidden="true" />
               <span>Waiting for Enbox Wallet… Finish creating or approving in the window that opened or on your phone.</span>
             </p>
           )}
 
-          {!walletConnecting && cancelledNote && (
+          {!preConnectBusy && cancelledNote && (
             <p className="onboarding-note" role="status">{cancelledNote}</p>
           )}
 
@@ -294,12 +351,14 @@ export function OnboardingFlow({
             <button
               type="button"
               className="button primary connect-cta"
-              disabled={walletConnecting || inviteChecking || !hasStarterReady}
+              disabled={preConnectBusy || inviteChecking || !hasStarterReady}
               onClick={() => void handleStarterContinue()}
             >
-              {walletConnecting
-                ? <><LoaderCircle size={16} className="spin" /> Opening Enbox Wallet…</>
-                : <><Wallet size={16} /> Create or connect Enbox Wallet</>}
+              {preparingStorage
+                ? <><LoaderCircle size={16} className="spin" /> Preparing storage credits…</>
+                : walletConnecting
+                  ? <><LoaderCircle size={16} className="spin" /> Opening Enbox Wallet…</>
+                  : <><Wallet size={16} /> Create or connect Enbox Wallet</>}
             </button>
             <p className="onboarding-assurance">
               <Lock size={13} aria-hidden="true" /> Stored in your Enbox Node — you own it, can move it anytime, and can revoke Briand&apos;s access.
@@ -312,9 +371,12 @@ export function OnboardingFlow({
           <button
             type="button"
             className="button secondary small"
-            disabled={walletConnecting}
+            disabled={preConnectBusy}
             onClick={() => {
-              setInviteInput('');
+              checkSeqRef.current += 1;
+              setInviteChecking(false);
+              setInviteDraft('');
+              setConfirmedCode('');
               setInviteError('');
               setLocalPreview(null);
               if (onConnectWithoutInvite) onConnectWithoutInvite();

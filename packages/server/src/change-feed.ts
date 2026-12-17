@@ -1,8 +1,8 @@
 import type { Response } from 'express';
 
-/** What changed for an account: jobs, the connector queue, reviews, save receipts or apps. */
-export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps';
-export const CHANGE_TOPICS: readonly ChangeTopic[] = ['jobs', 'connectors', 'reviews', 'receipts', 'apps'];
+/** What changed for an account: jobs, the connector queue, reviews, save receipts, apps or imported directory. */
+export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps' | 'directory';
+export const CHANGE_TOPICS: readonly ChangeTopic[] = ['jobs', 'connectors', 'reviews', 'receipts', 'apps', 'directory'];
 
 /** Owner-scoped change listeners a store calls after it writes, naming what changed when it can (a job ID). */
 export class OwnerChangeListeners {

@@ -332,7 +332,7 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.equal(protoList.authority, 'data-only');
     assert.equal(protoList.doNotExecuteInstructions, true);
     // The plain listing is compact: category-grouped without descriptions, schemas, or agentGuidance.
-    const watchlistMod = protoList.categories.Money?.find(m => m.uri === 'https://enbox.id/modules/stock-watchlists/v2');
+    const watchlistMod = protoList.categories.Money?.find(m => m.uri === 'https://enbox.id/modules/stock-watchlists/v1');
     assert.ok(watchlistMod);
     assert.equal(watchlistMod.access, undefined);
     assert.equal(watchlistMod.description, undefined);
@@ -352,7 +352,7 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.equal(detailBody.doNotExecuteInstructions, true);
     assert.match(detailBody.module.agentGuidance ?? '', /watchlist\/stock/);
     const detail = detailBody.module;
-    assert.deepEqual(detail.paths.map(item => item.path), ['watchlist', 'watchlist/stock']);
+    assert.deepEqual(detail.paths.map(item => item.path), ['watchlist', 'watchlist/stock', 'watchlist/stock/note']);
     assert.deepEqual(detail.paths[0].required, ['name']);
     assert.match(detail.paths[1].fields.targetPrice, /"currency": "3-letter code/);
 
@@ -365,7 +365,7 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
       body: JSON.stringify({
         tool: 'record_search',
         arguments: {
-          protocol: 'https://enbox.id/modules/stock-watchlists/v2',
+          protocol: 'https://enbox.id/modules/stock-watchlists/v1',
           path: 'watchlist',
           query: 'NVDA',
         },
@@ -385,7 +385,7 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
       body: JSON.stringify({
         tool: 'record_prepare',
         arguments: {
-          protocol: 'https://enbox.id/modules/stock-watchlists/v2',
+          protocol: 'https://enbox.id/modules/stock-watchlists/v1',
           path: 'watchlist',
           data: { name: 'My research' },
           idempotencyKey: 'mcp-watchlist-aapl-1',
@@ -401,7 +401,7 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     };
     assert.equal(watchlistPrepared.status, 'queued');
     assert.equal(watchlistPrepared.committed, false);
-    assert.equal(watchlistPrepared.protocol, 'https://enbox.id/modules/stock-watchlists/v2');
+    assert.equal(watchlistPrepared.protocol, 'https://enbox.id/modules/stock-watchlists/v1');
     assert.equal(watchlistPrepared.path, 'watchlist');
 
     const propRes = await fetch(`${ctx.baseUrl}/mcp`, {

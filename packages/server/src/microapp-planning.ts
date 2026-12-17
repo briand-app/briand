@@ -137,11 +137,11 @@ export function sanitizeAppQuestions(raw: unknown): {
 
 export function appPathCapabilities(bundle: ProtocolBundle, path: ProtocolPathDescriptor, mayWrite: boolean) {
   const parent = appPathParent(bundle, path.path);
-  const operations: Array<'read' | 'create' | 'update'> = ['read'];
+  const operations: Array<'read' | 'create' | 'update' | 'delete'> = ['read'];
   if (mayWrite) {
-    // createRecord has no DWN tag argument. updateRecord preserves existing tags.
     if (!isRecord(path.tagsSchema) || !path.tagsSchema.required?.length) operations.push('create');
     if (!path.immutable) operations.push('update');
+    operations.push('delete');
   }
   return { path: path.path, ...(parent ? { parentModule: parent.module, parentPath: parent.path } : {}), immutable: path.immutable, operations };
 }
@@ -177,7 +177,7 @@ export function planningModule({ bundle, capture }: DirectoryModule, binding: Pe
     module: binding.module, label: moduleTitle(bundle), ...(description ? { description } : {}),
     ...(agentGuidance ? { agentGuidance } : {}),
     workflow: bundle.workflow?.slice(0, 360), mayRequestWrite,
-    paths, publicLookupFields: capture.publicLookupFields ?? [],
+    paths,
   };
 }
 
@@ -232,7 +232,7 @@ export interface AppWorkflow {
   outcome: string;
   interactions: Array<{
     description: string;
-    uses: Array<{ module: string; path: string; operation: 'read' | 'create' | 'update' }>;
+    uses: Array<{ module: string; path: string; operation: 'read' | 'create' | 'update' | 'delete' }>;
   }>;
 }
 
@@ -297,12 +297,12 @@ export function validateAppWorkflow(raw: unknown, modules: ReturnType<typeof pla
       if (!isRecord(use)) throw invalid('List the module, path and operation for each interaction.');
       const module = modules.find(item => item.module === use.module);
       const path = module?.paths.find(item => item.path === use.path);
-      if (!module || !path || !['read', 'create', 'update'].includes(use.operation)) throw invalid('Use exact selected module URIs, paths and supported operations in workflow.');
+      if (!module || !path || !['read', 'create', 'update', 'delete'].includes(use.operation)) throw invalid('Use exact selected module URIs, paths and supported operations in workflow.');
       if (use.operation !== 'read' && !module.mayRequestWrite) throw invalid(`Only read operations are available for ${module.module}. Honor the user's requirements within this limit or ask a focused clarification.`);
       if (use.operation === 'update' && path.immutable) throw invalid(`The ${path.path} record is immutable. Choose a supported interaction.`);
       if (!path.operations.includes(use.operation)) throw invalid(`The ${path.path} path supports ${path.operations.join(', ')}. Choose a supported interaction.`);
       used.add(module.module);
-      return { module: module.module, path: path.path, operation: use.operation as 'read' | 'create' | 'update' };
+      return { module: module.module, path: path.path, operation: use.operation as 'read' | 'create' | 'update' | 'delete' };
     });
     return { description: interaction.description.trim(), uses };
   });

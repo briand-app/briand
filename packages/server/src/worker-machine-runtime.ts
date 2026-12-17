@@ -25,6 +25,8 @@ import { DEFAULT_DWN_ENDPOINTS } from './dwn-endpoints.js';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle, BriandProtocol, APP_CACHE_PROTOCOL_URI, AppCacheProtocol } from '@briand/shared/workspace-protocol';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import {
   attestWorkloadSocket,
   buildConnectorSpiffeId,
@@ -852,11 +854,14 @@ export class WorkerMachineRuntime {
     // so the choice made without asking is the same one asking would make, and the refused session is not tried
     // again for that collection. Without this, the access check answered "ready" (through the session that
     // stands) while every save went to the refused one and failed.
-    const kind = operation?.operation === 'commit' || operation?.operation === 'write-attachment' ? 'write' : operation?.operation === 'delete' ? 'delete'
+    const kind = operation?.operation === 'commit' || operation?.operation === 'write-attachment' || operation?.operation === 'write-file' || operation?.operation === 'promote-attachment-to-file' || operation?.operation === 'notebook-write' ? 'write' : operation?.operation === 'delete' ? 'delete'
       : operation?.operation === 'check-access' ? operation.access : 'read';
     const refusal = (contextId: string, module: string) => `${contextId}\0${module}\0${kind}`;
     const archived = this.db.prepare('SELECT context_id, allowed_protocols_json FROM delegated_dwn_sessions WHERE context_id LIKE ? ORDER BY updated_at DESC LIMIT 16').all(`${BACKGROUND_CONTEXT_ID}-%`) as Array<{ context_id: string; allowed_protocols_json: string }>;
-    const module = operation?.operation === 'attachment' || operation?.operation === 'write-attachment' ? DATA_PROTOCOL_URI : operation && 'module' in operation ? operation.module : undefined;
+    const module = operation?.operation === 'attachment' || operation?.operation === 'write-attachment' ? DATA_PROTOCOL_URI
+      : operation?.operation === 'write-file' || operation?.operation === 'promote-attachment-to-file' || operation?.operation === 'read-file' ? FILES_PROTOCOL_URI
+      : operation?.operation === 'notebook-read' || operation?.operation === 'notebook-write' ? NOTEBOOK_PROTOCOL_URI
+      : operation && 'module' in operation ? operation.module : undefined;
     const candidates = [BACKGROUND_CONTEXT_ID, ...archived.filter(row => !module || (JSON.parse(row.allowed_protocols_json) as string[]).includes(module)).map(row => row.context_id)];
     let first: { enbox: Enbox; allowedModules: readonly string[] } | undefined;
     const modules = new Set<string>();
@@ -883,8 +888,8 @@ export class WorkerMachineRuntime {
           let methods = [DwnInterface.RecordsQuery, DwnInterface.RecordsRead];
           if (operation?.operation === 'commit') methods = [DwnInterface.RecordsWrite];
           if (operation?.operation === 'delete') methods = [DwnInterface.RecordsDelete];
-          if (operation?.operation === 'attachment') methods = [DwnInterface.RecordsRead];
-          if (operation?.operation === 'write-attachment') methods = [DwnInterface.RecordsWrite, DwnInterface.RecordsRead];
+          if (operation?.operation === 'attachment' || operation?.operation === 'read-file' || operation?.operation === 'notebook-read') methods = [DwnInterface.RecordsRead, DwnInterface.RecordsQuery];
+          if (operation?.operation === 'write-attachment' || operation?.operation === 'write-file' || operation?.operation === 'promote-attachment-to-file' || operation?.operation === 'notebook-write') methods = [DwnInterface.RecordsWrite, DwnInterface.RecordsRead, DwnInterface.RecordsQuery];
           if (operation?.operation === 'check-access' && operation.access === 'write') methods.push(DwnInterface.RecordsWrite);
           if (operation?.operation === 'check-access' && operation.access === 'delete') methods.push(DwnInterface.RecordsDelete);
           if (!await hasCurrentModuleGrants(handle.enbox, module, operation && 'path' in operation ? operation.path : undefined, methods, verify)) {

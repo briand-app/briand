@@ -399,30 +399,22 @@ test('events micro-dapp batched parentId queries handle >50 parents cleanly with
   });
 });
 
-test('microapp host template uses local synced DWN for records and listens to real sync events', async () => {
+test('microapp runtime template uses local synced DWN for records via @enbox/react + ModuleStore', async () => {
   const { MICROAPP_TEMPLATE_URL } = await import('@briand/microapp-runtime');
-  const hostSource = readFileSync(new URL('src/host.ts', MICROAPP_TEMPLATE_URL), 'utf8');
-  const bridgeSource = readFileSync(new URL('src/bridge.ts', MICROAPP_TEMPLATE_URL), 'utf8');
+  const runtimeSource = readFileSync(new URL('src/runtime.ts', MICROAPP_TEMPLATE_URL), 'utf8');
+  const appEntrySource = readFileSync(new URL('src/app-entry.tsx', MICROAPP_TEMPLATE_URL), 'utf8');
 
   assert.doesNotMatch(
-    hostSource,
+    runtimeSource,
     /(?:records\.(?:query|read|create|write)|\.dwn\.records\.\w+)\s*\([^)]*\bfrom\s*:/s,
-    'microapp host must not bypass the synced local DWN with `from:` on record operations',
+    'microapp runtime must not bypass the synced local DWN with `from:` on record operations',
   );
-  assert.doesNotMatch(hostSource, /\breconcile:completed\b/);
-  for (const eventType of [
-    'delivery:applied',
-    'pull:currentness-change',
-    'checkpoint:pull-advance',
-    'link:status-change',
-  ]) {
-    assert.match(hostSource, new RegExp(eventType.replace(':', '\\:')));
-  }
-  assert.match(hostSource, /isGrantRevoked\([^)]*remote:\s*true/);
-  assert.match(hostSource, /\blistRpcCount\b/);
-  assert.match(hostSource, /\bparentContextIds\b/);
-  assert.match(hostSource, /\bPARENT_BATCH_SIZE\b/);
-  assert.match(hostSource, /parentId:\s*chunk/);
-  assert.match(bridgeSource, /\bparentContextIds\b/);
-  assert.match(bridgeSource, /if \(silent && previous\.key === active && previous\.loaded/);
+  assert.match(runtimeSource, /createApplication/);
+  assert.match(runtimeSource, /defineStore/);
+  assert.match(runtimeSource, /createBlobUrlPool/);
+  assert.match(runtimeSource, /SAFE_INLINE_IMAGE_MIMES/);
+  assert.match(runtimeSource, /\bPARENT_BATCH_SIZE\b/);
+  assert.match(runtimeSource, /parentId:\s*chunk\.length === 1 \? chunk\[0\] : chunk/);
+  assert.match(appEntrySource, /EnboxProvider/);
+  assert.match(appEntrySource, /useEnboxConnection/);
 });

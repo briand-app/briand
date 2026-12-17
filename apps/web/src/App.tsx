@@ -66,7 +66,8 @@ import {
 } from './api';
 import MemoryPanel from './MemoryPanel';
 import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
-import { browserData, browserProtocols, DEFAULT_WALLET_URL } from './enbox-client';
+import { browserData, browserProtocols } from './enbox-client';
+import { DEFAULT_WALLET_URL } from './wallet-config';
 import {
   clearPendingRecordWorkflow,
   loadPendingRecordWorkflow,
@@ -89,10 +90,14 @@ import { isTerminalJob, type BackgroundJob, type JobProgressStep } from '@briand
 import { isRecord } from '@briand/shared/record-schema';
 import { BriandMark, BriandWordmark } from './BriandMark';
 import { AppBuildCard, CollectionApp, messageAppJobs } from './ContextApp';
+import type { AppDraft } from './AppCreator';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
 import { InlineSaveReceipt } from './InlineSaveReceipt';
+import { clearOwnerWorkspaceStores } from './workspace-stores';
 import { turnStep } from './job-progress';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
+import { ModuleProposalCard } from './ModuleProposalCard';
+import { jobModuleProposal } from '@briand/shared/module-proposal';
 import { cancelJob } from './job-access';
 import { setStarterHandoffToken, withApprovalReason } from './wallet-approval';
 import { LocalSearchPanel } from './LocalSearchPanel';
@@ -133,7 +138,7 @@ import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { sanitizeAttachmentRefs, validateAttachmentBatch, type AttachmentRef } from '@briand/shared/attachments';
 import { browserConversationCrdt } from './conversation-crdt';
 import { CopyButton, EmptyState, Modal, PanelFallback, errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from './ui';
-import { OnboardingFlow } from './OnboardingFlow';
+import { OnboardingFlow, type OnboardingConnectIntent } from './OnboardingFlow';
 import { MessageActions, MessageSources, actionRecords } from './MessageActions';
 import ResponseDetails from './ResponseDetails';
 import FeedbackDialog from './FeedbackDialog';
@@ -147,17 +152,19 @@ import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 import type { AccountOverviewResponse } from '@briand/shared/account-overview';
 import type { RedeemEntitlementsResponse } from './api';
 import {
+  PendingCreditsAmbiguousError,
+  PendingCreditsExpiredError,
   createStarterStorageMessageListener,
   getOnboardingMintCredits,
   getOnboardingMintTokens,
   getPendingBriandTokens,
   getPendingInviteCode,
   getSavedMintChangeCredits,
-  hasOnboardingStorageSplit,
-  migrateOnboardingTokensToOwner,
+  hasUnboundOnboardingStorageSplit,
+  hasUnresolvedOnboardingHandoff,
   planBriandAllocation,
   prepareOnboardingStorageHandoff,
-  reclaimUnusedOnboardingStorageSplit,
+  reconcileAndMigrateOnboardingTokens,
   redeemInviteForBriand,
   retryPendingBriandTokens,
   setPendingInviteCode,
@@ -296,7 +303,8 @@ export default function App() {
   });
   const [pendingInvitePreview, setPendingInvitePreview] = useState<InvitePreview | null>(null);
   const [onboardingCreditsReady, setOnboardingCreditsReady] = useState<number>(() => getOnboardingMintCredits());
-  const [storageAlreadySplit, setStorageAlreadySplit] = useState<boolean>(() => hasOnboardingStorageSplit());
+  const [storageAlreadySplit, setStorageAlreadySplit] = useState<boolean>(() => hasUnboundOnboardingStorageSplit());
+  const [preparingStorage, setPreparingStorage] = useState(false);
   const [applyingInvite, setApplyingInvite] = useState(false);
   const [inviteAppliedNote, setInviteAppliedNote] = useState('');
   const [inviteApplyError, setInviteApplyError] = useState('');
@@ -305,6 +313,9 @@ export default function App() {
   const pendingInvitePreviewRef = useRef(pendingInvitePreview);
   pendingInvitePreviewRef.current = pendingInvitePreview;
   const applyingInvitePromiseRef = useRef<{ did: string; promise: Promise<boolean> } | null>(null);
+  const connectionAttemptRef = useRef<{ id: number; did?: string; promise: Promise<void> } | null>(null);
+  const connectedSetupRef = useRef<{ did: string; promise: Promise<void> } | null>(null);
+  const sessionFenceRef = useRef(0);
 
   useEffect(() => {
     if (dataConnected && browser.phase !== 'connecting') return;
@@ -316,7 +327,7 @@ export default function App() {
         setPendingInviteState(null);
         setPendingInvitePreview(null);
         setOnboardingCreditsReady(result.remainingCredits);
-        setStorageAlreadySplit(hasOnboardingStorageSplit());
+        setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
       },
     });
   }, [dataConnected, browser.phase]);
@@ -329,21 +340,43 @@ export default function App() {
     if (applyingInvitePromiseRef.current?.did === ownerDid) {
       return applyingInvitePromiseRef.current.promise;
     }
-    const migrated = migrateOnboardingTokensToOwner(ownerDid);
-    const code = pendingInviteCodeRef.current?.trim() || undefined;
-    const pendingBriand = getPendingBriandTokens(ownerDid).length;
-    const hasSavedChange = hasSpendableSavedMintChange(ownerDid);
-    if (migrated === 0 && !code && pendingBriand === 0 && !hasSavedChange) {
-      setOnboardingCreditsReady(getOnboardingMintCredits());
-      setStorageAlreadySplit(hasOnboardingStorageSplit());
-      return true;
-    }
+
+    const fence = sessionFenceRef.current;
+    const isStale = () => sessionFenceRef.current !== fence || browserData.getSnapshot().did !== ownerDid;
 
     let task!: Promise<boolean>;
     task = (async (): Promise<boolean> => {
-      setApplyingInvite(true);
-      setInviteApplyError('');
       try {
+        const { migratedCount, reclaim } = await reconcileAndMigrateOnboardingTokens({ ownerDid }).catch(() => ({
+          migratedCount: 0,
+          reclaim: {
+            found: false,
+            reclaimed: false,
+            claimed: false,
+            unresolved: hasUnresolvedOnboardingHandoff(undefined, ownerDid),
+            ownerMismatch: false,
+            restoredCredits: 0,
+          },
+        }));
+        if (isStale()) return false;
+
+        const ownUnresolvedHandoff = Boolean(reclaim.unresolved && !reclaim.ownerMismatch);
+        const code = pendingInviteCodeRef.current?.trim() || undefined;
+        const pendingBriand = getPendingBriandTokens(ownerDid).length;
+        const hasSavedChange = hasSpendableSavedMintChange(ownerDid);
+        if (migratedCount === 0 && !code && pendingBriand === 0 && !hasSavedChange) {
+          setOnboardingCreditsReady(getOnboardingMintCredits());
+          setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
+          if (ownUnresolvedHandoff) {
+            setInviteApplyError('Your cloud storage credit handoff could not be confirmed yet. Retry when your connection is back so unused storage credits are not lost.');
+            return false;
+          }
+          setInviteApplyError('');
+          return true;
+        }
+
+        setApplyingInvite(true);
+        setInviteApplyError('');
         const redeemOnGateway = async (blindTokens: readonly BlindToken[]) => {
           const enbox = await browserData.localAccess(ownerDid);
           retrySignInNow();
@@ -355,6 +388,35 @@ export default function App() {
         };
 
         const retried = await retryPendingBriandTokens({ ownerDid, redeemOnGateway });
+        if (isStale()) return false;
+
+        // If pending Briand credits just finished applying and there is no separate invite code
+        // or spendable saved change left, return immediately without contacting Mint config.
+        const stillHasWork = Boolean(code) || hasSpendableSavedMintChange(ownerDid);
+        if (!stillHasWork) {
+          setPendingInviteCode(null);
+          setPendingInviteState(null);
+          setPendingInvitePreview(null);
+          setOnboardingCreditsReady(getOnboardingMintCredits());
+          if (retried) {
+            const parts: string[] = [];
+            const days = retried.redeemed?.addedVmDays ?? 0;
+            const llmUsd = (retried.redeemed?.addedLlmMicros ?? 0) / 1_000_000;
+            if (days > 0) parts.push(`${days}-day Workspace Pass`);
+            if (llmUsd > 0) parts.push(`$${llmUsd.toFixed(2)} AI credits`);
+            setInviteAppliedNote(
+              parts.length > 0
+                ? `Starter pack active — ${parts.join(' + ')} applied.`
+                : 'Starter pack credits applied.',
+            );
+          }
+          if (ownUnresolvedHandoff) {
+            setInviteApplyError('Your cloud storage credit handoff could not be confirmed yet. Retry when your connection is back so unused storage credits are not lost.');
+            return false;
+          }
+          return true;
+        }
+
         let vmSeatActive = Boolean(retried?.status?.vmSeatActive);
         if (!retried) {
           try {
@@ -367,6 +429,7 @@ export default function App() {
             vmSeatActive = false;
           }
         }
+        if (isStale()) return false;
 
         const mode = vmSeatActive ? 'llm_only' : 'starter';
         const result = await redeemInviteForBriand({
@@ -375,6 +438,12 @@ export default function App() {
           mode,
           redeemOnGateway,
         });
+        if (isStale()) return false;
+
+        if (result.pendingExisting) {
+          setInviteApplyError('A previous credit batch is still waiting to finish applying. Retry applying your credits before redeeming another invite.');
+          return false;
+        }
 
         setPendingInviteCode(null);
         setPendingInviteState(null);
@@ -393,22 +462,59 @@ export default function App() {
               : 'Starter pack credits applied.',
           );
         }
+        if (ownUnresolvedHandoff) {
+          setInviteApplyError('Your Briand credits were applied, but your cloud storage credit handoff could not be confirmed yet. Retry when online so unused storage credits are not lost.');
+          return false;
+        }
         return true;
       } catch (err) {
-        setInviteApplyError(errorText(err));
+        if (!isStale()) {
+          setInviteApplyError(
+            err instanceof PendingCreditsAmbiguousError || err instanceof PendingCreditsExpiredError
+              ? err.message
+              : errorText(err),
+          );
+        }
         return false;
       } finally {
         if (applyingInvitePromiseRef.current?.promise === task) {
           applyingInvitePromiseRef.current = null;
         }
-        setApplyingInvite(false);
-        setStorageAlreadySplit(hasOnboardingStorageSplit());
+        if (!isStale()) {
+          setApplyingInvite(false);
+          setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
+        }
       }
     })();
 
     applyingInvitePromiseRef.current = { did: ownerDid, promise: task };
     return task;
   }, []);
+
+  const ensureConnectedSetup = useCallback((ownerDid: string): Promise<void> => {
+    if (!ownerDid) return Promise.resolve();
+    if (connectedSetupRef.current?.did === ownerDid) {
+      return connectedSetupRef.current.promise;
+    }
+    const fence = sessionFenceRef.current;
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        const ok = await applyOnboardingInvite(ownerDid);
+        if (!ok || sessionFenceRef.current !== fence || browserData.getSnapshot().did !== ownerDid) return;
+        retrySignInNow();
+        await browserBackground.ensureReady();
+      } catch {
+        /* Background workspace error state is already surfaced via browserBackground snapshot. */
+      } finally {
+        if (connectedSetupRef.current?.promise === task) {
+          connectedSetupRef.current = null;
+        }
+      }
+    })();
+    connectedSetupRef.current = { did: ownerDid, promise: task };
+    return task;
+  }, [applyOnboardingInvite]);
   const onboardingInitialized = useRef(false);
   const previouslyConnected = useRef(false);
   useEffect(() => {
@@ -551,6 +657,7 @@ export default function App() {
     errorCode?: string;
     attachments?: Message['attachments'];
   } | null>(null);
+  const [pendingAppIdea, setPendingAppIdea] = useState<{ messageId: string; draft: AppDraft } | null>(null);
   const has = (list: Message[], id: unknown, logicalId?: unknown) => list.some(message => message.id === id || (!!logicalId && message.logicalId === logicalId));
   const finishedReplies = conversationTurns.flatMap(job => {
     const result = job.status === 'succeeded' && isRecord(job.result) ? job.result : undefined;
@@ -956,7 +1063,8 @@ export default function App() {
       applyingInvite ||
       inviteApplyError ||
       loadingData ||
-      (backgroundConnection.phase === 'connecting' && backgroundConnection.stage === 'approving_access') ||
+      backgroundConnection.phase !== 'ready' ||
+      hasUnresolvedOnboardingHandoff(undefined, owner) ||
       profileWizardMode
     ) {
       return;
@@ -989,17 +1097,13 @@ export default function App() {
     if (
       pendingInviteCodeRef.current?.trim()
       || getOnboardingMintTokens().length > 0
+      || hasUnresolvedOnboardingHandoff(undefined, owner)
       || getPendingBriandTokens(owner).length > 0
       || hasSpendableSavedMintChange(owner)
     ) {
-      void applyOnboardingInvite(owner).then(ok => {
-        if (ok && browserData.getSnapshot().did === owner && browserBackground.getSnapshot().phase === 'error') {
-          retrySignInNow();
-          void browserBackground.ensureReady().catch(() => {});
-        }
-      });
+      void ensureConnectedSetup(owner);
     }
-  }, [dataConnected, needsRenewal, browser.did, applyOnboardingInvite]);
+  }, [dataConnected, needsRenewal, browser.did, ensureConnectedSetup]);
 
   useEffect(() => {
     return browserData.subscribeGrants(addedModules => {
@@ -1251,13 +1355,11 @@ export default function App() {
       .initialize()
       .then(async s => {
           if (s.phase === 'connected' && s.connection !== 'tenant-inactive') {
-            void (s.did ? applyOnboardingInvite(s.did) : Promise.resolve(true))
-              .then(ok => {
-                if (ok && browserData.getSnapshot().did === s.did) {
-                  return browserBackground.ensureReady();
-                }
-              })
-              .catch(() => {});
+            if (s.did) {
+              void ensureConnectedSetup(s.did);
+            } else {
+              void browserBackground.ensureReady().catch(() => {});
+            }
             await resumePendingWorkflow(s.did);
           }
         if (s.error) setError(s.error);
@@ -1295,6 +1397,17 @@ export default function App() {
     const previous = activeOwner.current;
     activeOwner.current = browser.did;
     if (previous === browser.did) return;
+    if (previous) {
+      sessionFenceRef.current++;
+      connectionAttemptRef.current = null;
+      connectedSetupRef.current = null;
+      applyingInvitePromiseRef.current = null;
+      clearOwnerWorkspaceStores(previous);
+      setPendingAppIdea(null);
+      setPreparingStorage(false);
+      setApplyingInvite(false);
+      setInviteApplyError('');
+    }
     selectionGeneration.current++;
     dataGeneration.current++;
     controller.current?.abort();
@@ -1340,7 +1453,7 @@ export default function App() {
     setInviteAppliedNote('');
     setInviteApplyError('');
     setApplyingInvite(false);
-    setStorageAlreadySplit(hasOnboardingStorageSplit());
+    setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
     setDisconnectWarning(null);
     clearAppError();
     if (browser.did) void refreshData().catch(error => setAppError(error));
@@ -1612,101 +1725,162 @@ export default function App() {
     setWorkspaceView('data');
   }
 
-  async function startConnection(protocolId?: string) {
+  async function startConnection(protocolId?: string, intent?: OnboardingConnectIntent) {
+    if (!protocolId && connectionAttemptRef.current) {
+      return connectionAttemptRef.current.promise;
+    }
     clearAppError();
     retrySignInNow();
     setConnectNote('');
-    try {
-      if (protocolId) {
-        await browserProtocols.authorize(protocolId);
-        setProtocolRevision(value => value + 1);
-        await resumePendingWorkflow(browserData.getSnapshot().did);
-        void browserBackground.sync().catch(() => {});
-        return;
-      }
-      const previousDid = browserData.getSnapshot().did;
-      let preparedHandoffToken: string | undefined;
-      if (!previousDid) {
-        const hasInviteOrStarter =
-          Boolean(pendingInviteCodeRef.current?.trim()) ||
-          getOnboardingMintCredits() > 0 ||
-          hasOnboardingStorageSplit();
-        if (hasInviteOrStarter) {
-          const handoff = await prepareOnboardingStorageHandoff({
-            inviteCode: pendingInviteCodeRef.current,
-            apiBase: API_BASE || window.location.origin,
-          });
-          if (handoff) {
-            preparedHandoffToken = handoff.token;
-            setStarterHandoffToken(handoff.token);
-            setPendingInviteCode(null);
-            setPendingInviteState(null);
-            setPendingInvitePreview(null);
-            setOnboardingCreditsReady(getOnboardingMintCredits());
-            setStorageAlreadySplit(hasOnboardingStorageSplit());
+
+    // Synchronously apply explicit starter invite intent before any async work or ref reads
+    // so the locked attempt never reads a stale invite code from the previous render.
+    let explicitInviteCode: string | null | undefined;
+    if (!protocolId && intent?.mode === 'starter') {
+      explicitInviteCode = intent.inviteCode?.trim() || null;
+      pendingInviteCodeRef.current = explicitInviteCode;
+      pendingInvitePreviewRef.current = intent.invitePreview ?? null;
+      setPendingInviteCode(explicitInviteCode);
+      setPendingInviteState(explicitInviteCode);
+      setPendingInvitePreview(intent.invitePreview ?? null);
+    } else if (!protocolId && intent?.mode === 'signin') {
+      explicitInviteCode = null;
+      pendingInviteCodeRef.current = null;
+      pendingInvitePreviewRef.current = null;
+      setPendingInviteCode(null);
+      setPendingInviteState(null);
+      setPendingInvitePreview(null);
+    }
+
+    const run = async () => {
+      const attemptId = ++sessionFenceRef.current;
+      const isAttemptStale = (expectedDid?: string) =>
+        sessionFenceRef.current !== attemptId ||
+        (expectedDid !== undefined && browserData.getSnapshot().did !== expectedDid);
+      try {
+        if (protocolId) {
+          await browserProtocols.authorize(protocolId);
+          if (isAttemptStale()) return;
+          setProtocolRevision(value => value + 1);
+          await resumePendingWorkflow(browserData.getSnapshot().did);
+          void browserBackground.sync().catch(() => {});
+          return;
+        }
+        const previousDid = browserData.getSnapshot().did;
+        let preparedHandoffToken: string | undefined;
+        if (!previousDid && intent?.mode !== 'signin') {
+          const inviteForAttempt =
+            explicitInviteCode !== undefined
+              ? explicitInviteCode
+              : (pendingInviteCodeRef.current?.trim() || null);
+          const hasInviteOrStarter =
+            Boolean(inviteForAttempt) ||
+            getOnboardingMintCredits() > 0 ||
+            hasUnboundOnboardingStorageSplit();
+          if (hasInviteOrStarter) {
+            setPreparingStorage(true);
+            try {
+              const handoff = await prepareOnboardingStorageHandoff({
+                inviteCode: inviteForAttempt,
+                apiBase: API_BASE || window.location.origin,
+              });
+              if (isAttemptStale()) return;
+              if (handoff) {
+                preparedHandoffToken = handoff.token;
+                setStarterHandoffToken(handoff.token);
+                pendingInviteCodeRef.current = null;
+                pendingInvitePreviewRef.current = null;
+                setPendingInviteCode(null);
+                setPendingInviteState(null);
+                setPendingInvitePreview(null);
+                setOnboardingCreditsReady(getOnboardingMintCredits());
+                setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
+              }
+            } finally {
+              setPreparingStorage(false);
+            }
           }
         }
-      }
-      let connected: { did?: string };
-      try {
-        connected = !previousDid && draftAttachments.length
-          ? await browserData.connect([internalWorkspaceBundle(ATTACHMENT_PROTOCOL_URI)!], false, 'delete')
-          : await browserData.connect();
-      } finally {
-        if (preparedHandoffToken) setStarterHandoffToken(undefined);
-      }
-      if (!previousDid && connected.did) {
-        const reclaimed = await reclaimUnusedOnboardingStorageSplit().catch(() => null);
-        if (reclaimed?.restoredCredits) {
-          setOnboardingCreditsReady(getOnboardingMintCredits());
+        let connected: { did?: string };
+        try {
+          connected = !previousDid && draftAttachments.length
+            ? await browserData.connect([internalWorkspaceBundle(ATTACHMENT_PROTOCOL_URI)!], false, 'delete')
+            : await browserData.connect();
+        } finally {
+          if (preparedHandoffToken) setStarterHandoffToken(undefined);
         }
-        setStorageAlreadySplit(hasOnboardingStorageSplit());
-      }
-      if (previousDid !== connected.did) {
-        setSelected(null);
-        setMessages([]);
-        setRuns([]);
-        setFeedbacks([]);
-        setActivities([]);
-        setConversations([]);
-        setMemories([]);
-      }
-      await refreshData();
-      await resumePendingWorkflow(connected.did);
-      if (connected.did) {
-        retrySignInNow();
-        const inviteOk = await applyOnboardingInvite(connected.did);
-        if (!inviteOk) return;
-      }
-      retrySignInNow();
-      await browserBackground.ensureReady();
-      void refreshStatus().catch(() => {});
-      void browserData
-        .flushPending(connected.did)
-        .then(() => refreshData())
-        .catch(() => {});
-    } catch (error) {
-      if (!protocolId && isConnectCancelledError(error)) {
-        if (!browserData.getSnapshot().did) {
-          setConnectNote('Connection cancelled — nothing was shared. Connect whenever you’re ready.');
+        if (isAttemptStale()) return;
+        if (connectionAttemptRef.current?.id === attemptId) {
+          connectionAttemptRef.current.did = connected.did;
+        }
+        if (previousDid !== connected.did) {
+          setSelected(null);
+          setMessages([]);
+          setRuns([]);
+          setFeedbacks([]);
+          setActivities([]);
+          setConversations([]);
+          setMemories([]);
+        }
+        await refreshData();
+        if (isAttemptStale(connected.did)) return;
+        await resumePendingWorkflow(connected.did);
+        if (isAttemptStale(connected.did)) return;
+        if (connected.did) {
+          retrySignInNow();
+          await ensureConnectedSetup(connected.did);
+          if (isAttemptStale(connected.did)) return;
         } else {
-          clearAppError();
-          setError('Wallet renewal was cancelled. Renew access whenever you’re ready.');
+          retrySignInNow();
+          await browserBackground.ensureReady();
         }
-        return;
+        void refreshStatus().catch(() => {});
+        void browserData
+          .flushPending(connected.did)
+          .then(() => {
+            if (!isAttemptStale(connected.did)) return refreshData();
+          })
+          .catch(() => {});
+      } catch (error) {
+        if (isAttemptStale()) return;
+        if (!protocolId && isConnectCancelledError(error)) {
+          if (!browserData.getSnapshot().did) {
+            setConnectNote('Connection cancelled — nothing was shared. Connect whenever you’re ready.');
+          } else {
+            clearAppError();
+            setError('Wallet renewal was cancelled. Renew access whenever you’re ready.');
+          }
+          return;
+        }
+        setAppError(error);
+      } finally {
+        setPreparingStorage(false);
+        if (connectionAttemptRef.current?.id === attemptId) {
+          connectionAttemptRef.current = null;
+        }
       }
-      setAppError(error);
+    };
+
+    if (protocolId) {
+      return run();
     }
+    const promise = run();
+    connectionAttemptRef.current = { id: sessionFenceRef.current, promise };
+    return promise;
   }
 
-  async function connectWithoutInvite() {
+  function connectWithoutInvite() {
+    if (connectionAttemptRef.current) return;
+    // Sign-in-only connects without reclaiming or preparing any prior wallet's storage split;
+    // any pending split is reconciled only after the connecting DID is known.
+    pendingInviteCodeRef.current = null;
+    pendingInvitePreviewRef.current = null;
     setPendingInviteCode(null);
     setPendingInviteState(null);
     setPendingInvitePreview(null);
     setStarterHandoffToken(undefined);
-    await reclaimUnusedOnboardingStorageSplit().catch(() => {});
     setInviteApplyError('');
-    void startConnection();
+    void startConnection(undefined, { mode: 'signin' });
   }
 
   async function renewBrowser() {
@@ -2526,6 +2700,13 @@ export default function App() {
       setAppError(error);
       return;
     }
+    sessionFenceRef.current++;
+    connectionAttemptRef.current = null;
+    connectedSetupRef.current = null;
+    applyingInvitePromiseRef.current = null;
+    setPreparingStorage(false);
+    setApplyingInvite(false);
+    setInviteApplyError('');
     selectionGeneration.current++;
     dataGeneration.current++;
     try {
@@ -2555,6 +2736,8 @@ export default function App() {
       setActivities([]);
       setDismissedFailedJobIds([]);
       setFailedTurn(null);
+      setPendingAppIdea(null);
+      clearOwnerWorkspaceStores();
       setDraft('');
       setDraftAttachments([]);
       setInviteAppliedNote('');
@@ -2585,6 +2768,13 @@ export default function App() {
   const canManageChatTurns = !busy && !conversationWork.length && !conversationWaits.length;
   const lastUserMessageId = [...shownMessages].reverse().find(message => message.role === 'user')?.id;
   const lastAssistantMessageId = [...shownMessages].reverse().find(message => message.role === 'assistant')?.id;
+  const latestSavedMessageId = [...shownMessages].reverse().find(
+    message =>
+      message.role === 'assistant' &&
+      (Array.isArray(message.savedReceipts) && message.savedReceipts.length > 0
+        ? message.savedReceipts.some(r => r && r.status === 'saved')
+        : Array.isArray(message.savedModules) && message.savedModules.length > 0),
+  )?.id;
   const latestAssistantAt = [...shownMessages].reverse().find(message => message.role === 'assistant')?.createdAt ?? '';
   const conversationFailed = !failedTurn && !busy
     ? conversationTurns.find(
@@ -2686,15 +2876,66 @@ export default function App() {
         {isAssistant && <MessageSources sources={m.sources} />}
         {isAssistant && browser.did && (
           <InlineSaveReceipt
+            ownerDid={browser.did}
             savedModules={m.savedModules}
             savedReceipts={m.savedReceipts}
+            jobs={backgroundWork.jobs}
+            isLatestSave={m.id === latestSavedMessageId}
+            hasLinkedAppJob={
+              messageAppJobs(m).length > 0 ||
+              backgroundWork.jobs.some(
+                job =>
+                  job.kind === 'apps.build' &&
+                  job.appContext?.messageId === m.id &&
+                  !['failed', 'cancelled'].includes(job.status),
+              )
+            }
             onOpenModule={openSavedModule}
+            onSelectAppIdea={idea => {
+              setPendingAppIdea({
+                messageId: m.id,
+                draft: {
+                  modules: idea.modules,
+                  initialRequest: idea.initialRequest,
+                  ...(idea.suggestionId ? { suggestionId: idea.suggestionId } : {}),
+                },
+              });
+            }}
+            onOpenExistingApp={existingApp => {
+              const url = new URL(location.href);
+              url.searchParams.set('view', 'apps');
+              url.searchParams.set('app', existingApp.appId);
+              url.searchParams.delete('job');
+              history.replaceState(null, '', url);
+              setWorkspaceView('apps');
+            }}
+            onReloadJobs={backgroundWork.reload}
           />
         )}
         {isAssistant && browser.did && messageAppJobs(m).map(id => <AppBuildCard key={id} owner={browser.did!} jobId={id} jobs={backgroundWork.jobs} reload={backgroundWork.reload} />)}
-        {isAssistant && browser.did && !messageAppJobs(m).length && Array.isArray(m.savedModules) && m.savedModules.length > 0 && m.savedModules.every(module => typeof module === 'string') && (
-          <CollectionApp key={`${browser.did}:${m.id}`} owner={browser.did} modules={m.savedModules} messageId={m.id} conversationId={m.conversationId ?? selected ?? undefined} jobs={backgroundWork.jobs} reload={backgroundWork.reload} onStart={() => rememberConversation(m.conversationId ?? selected)} />
-        )}
+        {isAssistant && browser.did && !messageAppJobs(m).length && (() => {
+          const validModules = Array.isArray(m.savedModules) && m.savedModules.length > 0 && m.savedModules.every(module => typeof module === 'string')
+            ? m.savedModules
+            : [...new Set((m.savedReceipts ?? []).filter(item => item && typeof item.module === 'string').map(item => item.module))];
+          if (!validModules.length) return null;
+          // Suppress manual Create app on delete-only receipts.
+          const hasOnlyDeletes = Array.isArray(m.savedReceipts) && m.savedReceipts.length > 0 && m.savedReceipts.every(item => item.status === 'deleted');
+          if (hasOnlyDeletes) return null;
+          return (
+            <CollectionApp
+              key={`${browser.did}:${m.id}`}
+              owner={browser.did}
+              modules={validModules}
+              messageId={m.id}
+              conversationId={m.conversationId ?? selected ?? undefined}
+              jobs={backgroundWork.jobs}
+              reload={backgroundWork.reload}
+              onStart={() => rememberConversation(m.conversationId ?? selected)}
+              externalDraft={pendingAppIdea?.messageId === m.id ? pendingAppIdea.draft : undefined}
+              onExternalDraftHandled={() => setPendingAppIdea(cur => (cur?.messageId === m.id ? null : cur))}
+            />
+          );
+        })()}
         {isAssistant && m.content && (() => {
           const msgFeedback = feedbacks.filter(f => f.targetMessageId === m.id);
           const upActive = msgFeedback.some(f => f.rating === 'up');
@@ -2989,6 +3230,7 @@ export default function App() {
                     initializing={browser.phase === 'initializing'}
                     connected={!!status?.connected}
                     ownerDid={browser.did}
+                    preparingStorage={!status?.connected && preparingStorage}
                     walletConnecting={!status?.connected && browser.phase === 'connecting'}
                     workspacePhase={backgroundConnection.phase}
                     workspaceStage={backgroundConnection.stage}
@@ -3005,11 +3247,15 @@ export default function App() {
                     inviteAppliedNote={inviteAppliedNote}
                     inviteApplyError={inviteApplyError}
                     onPendingInviteChange={code => {
+                      pendingInviteCodeRef.current = code;
                       setPendingInviteCode(code);
                       setPendingInviteState(code);
                     }}
-                    onPendingInvitePreviewChange={setPendingInvitePreview}
-                    onConnect={() => void startConnection()}
+                    onPendingInvitePreviewChange={preview => {
+                      pendingInvitePreviewRef.current = preview;
+                      setPendingInvitePreview(preview);
+                    }}
+                    onConnect={intent => void startConnection(undefined, intent)}
                     onConnectWithoutInvite={connectWithoutInvite}
                     onRetryInvite={() => {
                       if (!browser.did) return;
@@ -3029,7 +3275,7 @@ export default function App() {
                       setPendingInviteState(null);
                       setPendingInvitePreview(null);
                       setInviteApplyError('');
-                      setStorageAlreadySplit(hasOnboardingStorageSplit());
+                      setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
                       void browserBackground.ensureReady().catch(err => setAppError(err));
                     }}
                     onRetryWorkspace={() => {
@@ -3179,6 +3425,7 @@ export default function App() {
                     {!busy && conversationWaits.map(job => {
                       const jobReviews = pendingReviews.reviews.filter(review => review.jobId === job.id);
                       if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} reason={lastAsked ? { said: lastAsked } : undefined} onChange={backgroundWork.reload} />;
+                      if (job.status === 'waiting_review' && jobModuleProposal(job)) return <ModuleProposalCard key={job.id} job={job} inChat onChange={backgroundWork.reload} />;
                       if (jobReviews.length) return <ReviewRequest key={job.id} inChat reviews={jobReviews} onDecided={() => { backgroundWork.reload(); void pendingReviews.refresh(); }} />;
                       if (job.status === 'waiting_review' && backgroundConnection.phase === 'connecting') {
                         return <span className="live-activity" key={job.id} role="status"><LoaderCircle size={15} className="spin" /><span>Loading your review…</span></span>;

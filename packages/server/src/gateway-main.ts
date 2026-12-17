@@ -229,9 +229,22 @@ export async function startGateway(
         protectedValues,
       )
     : undefined;
+  const searchFallbackModel =
+    cfg.models.webSearch === 'deepseek/deepseek-v4.1-flash-1017'
+      ? undefined
+      : 'deepseek/deepseek-v4.1-flash-1017';
   const search =
     cfg.apiKey && cfg.webSearch
-      ? new OpenRouterWebSearch({ apiKey: cfg.apiKey, model: cfg.models.webSearch, fetch: usageMeter.fetch })
+      ? new OpenRouterWebSearch({
+          apiKey: cfg.apiKey,
+          model: cfg.models.webSearch,
+          ...(searchFallbackModel ? { fallbackModel: searchFallbackModel } : {}),
+          fetch: usageMeter.fetch,
+          onDiagnostic: diagnostic => {
+            console.warn(JSON.stringify({ event: 'web-search-failed', ...diagnostic }));
+            recordDiagnostic({ event: 'web-search-failed', ...diagnostic });
+          },
+        })
       : undefined;
   const searchTools = search ? () => [search.createTool()] : undefined;
   const webFetchTool = () => createWebFetchTool();

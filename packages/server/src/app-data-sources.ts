@@ -31,7 +31,7 @@ export interface AppDataSourcesOptions {
   secret: string | Uint8Array;
   dnsLookup?: DnsLookupAllFn;
   /** Test seam: returns the response after the same URL and DNS validation. */
-  transport?: (url: URL, signal?: AbortSignal) => Promise<{ body: string; contentType: string }>;
+  transport?: (url: URL, signal?: AbortSignal) => Promise<{ body: string; contentType: string; corsDirect?: boolean }>;
   now?: () => number;
 }
 /** General public-data capability, not a finance integration. The agent chooses
@@ -127,7 +127,12 @@ export class AppDataSources {
         if (source.format === 'json') {
           try { data = JSON.parse(response.body); } catch { throw new AppSourceError('The source did not return valid JSON.', 502); }
         }
-        const result = { data, fetchedAt: new Date(this.now()).toISOString(), sourceUrl: url.href };
+        const result: AppDataSourceResult = {
+          data,
+          fetchedAt: new Date(this.now()).toISOString(),
+          sourceUrl: url.href,
+          ...(response.corsDirect !== undefined ? { corsDirect: response.corsDirect } : {}),
+        };
         if (this.cache.size >= 500) this.cache.delete(this.cache.keys().next().value!);
         this.cache.set(key, { result, expiresAt: this.now() + 15 * 60_000 });
         return result;
@@ -136,17 +141,21 @@ export class AppDataSources {
     this.pending.set(key, operation);
     try { return await operation; } finally { if (this.pending.get(key) === operation) this.pending.delete(key); }
   }
-  private fetchPinned(url: URL, address: { address: string; family: 4 | 6 }, signal?: AbortSignal): Promise<{ body: string; contentType: string }> {
+  private fetchPinned(url: URL, address: { address: string; family: 4 | 6 }, signal?: AbortSignal): Promise<{ body: string; contentType: string; corsDirect: boolean }> {
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
       const request = httpsRequest({ hostname: url.hostname, port: 443, path: url.pathname + url.search, method: 'GET', servername: url.hostname,
-        headers: { Accept: 'application/json, text/plain, text/csv, application/rss+xml, application/xml;q=0.8', 'User-Agent': 'briand-app-data/1.0' },
+        headers: { Accept: 'application/json, text/plain, text/csv, application/rss+xml, application/xml;q=0.8', 'User-Agent': 'briand-app-data/1.0', Origin: 'https://briand-probe.invalid' },
         lookup: (_host, options, callback) => { if (typeof options === 'object' && options.all) (callback as any)(null, [address]); else callback(null, address.address, address.family); },
       }, response => {
         if ((response.statusCode ?? 0) < 200 || (response.statusCode ?? 0) >= 300) { response.resume(); request.destroy(new AppSourceError(`The source returned HTTP ${response.statusCode}. Redirects and authentication are not followed.`, 502)); return; }
+        const acao = Array.isArray(response.headers['access-control-allow-origin'])
+          ? response.headers['access-control-allow-origin'][0]
+          : response.headers['access-control-allow-origin'];
+        const corsDirect = typeof acao === 'string' && acao.trim() === '*';
         const chunks: Buffer[] = []; let bytes = 0;
         response.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > 262_144) request.destroy(new AppSourceError('The public data response is too large.', 502)); else chunks.push(chunk); });
-        response.on('end', () => { cleanup(); resolve({ body: Buffer.concat(chunks).toString('utf8'), contentType: String(response.headers['content-type'] ?? '') }); });
+        response.on('end', () => { cleanup(); resolve({ body: Buffer.concat(chunks).toString('utf8'), contentType: String(response.headers['content-type'] ?? ''), corsDirect }); });
         response.on('error', error => { cleanup(); reject(error); });
       });
       const timer = setTimeout(() => request.destroy(new AppSourceError('The public data source timed out.', 504)), 15_000);

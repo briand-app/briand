@@ -1,5 +1,6 @@
 import type {FileEnvelopeData} from '@enbox/api';
 import {AttachmentProtocol} from '@briand/shared/attachment-protocol';
+import {FILES_PROTOCOL_URI} from '@briand/shared/files-protocol';
 import {attachmentFilename,attachmentMimeType,isTextAttachment,MAX_ATTACHMENT_BYTES,validAttachmentId,type AttachmentRef} from '@briand/shared/attachments';
 import {browserData,BrowserDataClient,BrowserDataError} from './enbox-client';
 import {withBrowserLock} from './browser-lock';
@@ -114,6 +115,27 @@ export class BrowserAttachmentStore {
   const value=await record.value();await this.fence(owner,signal);
   const mimeType=await inspectAttachmentMimeType(value.blob,value.filename);await this.fence(owner,signal);
   return{filename:value.filename,mimeType,blob:value.blob.slice(0,value.blob.size,mimeType)};
+ }
+ /** Read a portable Enbox Files (`files/v1`) record and its `file/content` binary bytes. */
+ async readPortableFile(owner:string,recordId:string,signal?:AbortSignal):Promise<{filename:string;mimeType:string;blob:Blob}> {
+  if(!validAttachmentId(recordId))throw new BrowserDataError('Invalid file reference.');
+  const api=await this.data.localAccess(owner);await this.fence(owner,signal);
+  const readMeta=await api.dwn.records.read({from:owner,filter:{recordId,module:FILES_PROTOCOL_URI,modulePath:'file'}});await this.fence(owner,signal);
+  if(readMeta.status.code===401||readMeta.status.code===403)throw new BrowserDataError('Files access is not enabled for this wallet.',403);
+  if(readMeta.status.code!==200||!readMeta.record)throw new BrowserDataError('This file is unavailable in your data store.',404);
+  const meta=await readMeta.record.data.json() as {name?:string;mediaType?:string;currentContent?:{recordId?:string}};await this.fence(owner,signal);
+  let contentId=meta?.currentContent?.recordId;
+  if(!contentId){
+   const children=await api.dwn.records.query({from:owner,filter:{module:FILES_PROTOCOL_URI,modulePath:'file/content',contextId:readMeta.record.contextId??recordId},pagination:{limit:1}});await this.fence(owner,signal);
+   contentId=children.records?.[0]?.id;
+  }
+  if(!contentId)throw new BrowserDataError('This file has no stored content.',404);
+  const readContent=await api.dwn.records.read({from:owner,filter:{recordId:contentId,module:FILES_PROTOCOL_URI,modulePath:'file/content'}});await this.fence(owner,signal);
+  if(readContent.status.code!==200||!readContent.record)throw new BrowserDataError('File content is unavailable.',404);
+  const rawBlob=await readContent.record.data.blob();await this.fence(owner,signal);
+  const filename=typeof meta.name==='string'&&meta.name.trim()?meta.name.trim():'file';
+  const declared=typeof meta.mediaType==='string'&&meta.mediaType.trim()?meta.mediaType.trim():'application/octet-stream';
+  return{filename,mimeType:declared,blob:rawBlob.slice(0,rawBlob.size,declared)};
  }
  /** Explicit Remove for an unsent draft, including an upload whose local
   * create completed just before cancellation hid the returned reference. */

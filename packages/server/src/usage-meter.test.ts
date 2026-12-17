@@ -57,13 +57,21 @@ test('actual inference client cancellation after usage and DONE completes accoun
 test('actual inference client drains delayed bounded JSON error accounting without exposing the provider body',async()=>{
  const ledger=new UsageLedger({path:':memory:'});
  const id='gen-'+('long_identifier_'.repeat(12));
- const meter=new UsageMeter({ledger,apiKey:'test',fetch:(async()=>new Response(new ReadableStream<Uint8Array>({
-  start(controller){controller.enqueue(new TextEncoder().encode('{"error":'));setTimeout(()=>{controller.enqueue(new TextEncoder().encode('{"message":"PRIVATE_ERROR_PAYLOAD"},"id":"'+id+'",'+usage+'}'));controller.close();},20);},
- }),{status:502,headers:{'Content-Type':'application/json'}})) as typeof fetch});
+ let attempt=0;
+ const meter=new UsageMeter({ledger,apiKey:'test',fetch:(async()=>{
+  const attemptId=++attempt===1?id:`${id}-retry`;
+  return new Response(new ReadableStream<Uint8Array>({
+   start(controller){controller.enqueue(new TextEncoder().encode('{"error":'));setTimeout(()=>{controller.enqueue(new TextEncoder().encode('{"message":"PRIVATE_ERROR_PAYLOAD"},"id":"'+attemptId+'",'+usage+'}'));controller.close();},20);},
+  }),{status:502,headers:{'Content-Type':'application/json'}});
+ }) as typeof fetch});
  try {
-  const client=new OpenRouterClient({apiKey:'test',model:'test',fetch:meter.fetch});
+  const client=new OpenRouterClient({apiKey:'test',model:'test',fetch:meter.fetch,retryDelayMs:0});
   await assert.rejects(withUsageScope(scope,()=>client.run({messages:[{role:'user',content:'Hello'}]})),(error:any)=>{assert.ok(!error.message.includes('PRIVATE_ERROR_PAYLOAD'));return true;});await meter.drain();
-  const row=entries(ledger)[0];assert.equal(row.status,'failed');assert.equal(row.generationId,id);assert.equal(row.inputTokens,10);assert.equal(row.reportedCostDecimal,'0.0000000001234567890123');assert.ok(!JSON.stringify(row).includes('PRIVATE_ERROR_PAYLOAD'));
+  const rows=entries(ledger);
+  assert.equal(rows.length,2);
+  for(const [row,expectedId] of [[rows[1],id],[rows[0],`${id}-retry`]] as const){
+   assert.equal(row.status,'failed');assert.equal(row.generationId,expectedId);assert.equal(row.inputTokens,10);assert.equal(row.reportedCostDecimal,'0.0000000001234567890123');assert.ok(!JSON.stringify(row).includes('PRIVATE_ERROR_PAYLOAD'));
+  }
  }finally{await meter.close();ledger.close();}
 });
 

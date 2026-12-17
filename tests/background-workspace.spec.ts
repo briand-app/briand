@@ -1,5 +1,9 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
@@ -9,17 +13,52 @@ import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { appModuleParentOptions } from '@briand/shared/personal-apps';
 
 const date = '2026-11-15T00:00:00Z';
-const appModules = ['stock-watchlists', 'tasks', 'bookmarks', 'contacts', 'pantry', 'recipes', 'learning-plans', 'goals'].map(id => {
+const appModules = ['stock-watchlists', 'tasks', 'bookmarks', 'contacts', 'pantry', 'recipes', 'warranties', 'belongings'].map(id => {
   const bundle = PROTOCOL_CATALOG.find(entry => entry.id === id)!;
   return { ...bundle, protocol: bundle.definition.module, paths: protocolPaths(bundle) };
 });
 const [watchlist, tasks] = appModules;
 const STOCKS_PROTOCOL_URI = watchlist.protocol;
 const artifactFile = (path: string, text: string) => ({ path, data: Buffer.from(text).toString('base64'), size: Buffer.byteLength(text), sha256: 'test' });
-const samplePreviewJpeg = Buffer.from(
+const fallbackPreviewJpeg = Buffer.from(
   '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
   'base64',
 ).toString('base64');
+let desktopPreviewJpeg = fallbackPreviewJpeg;
+let mobilePreviewJpeg = fallbackPreviewJpeg;
+
+test.beforeAll(async ({ browser }) => {
+  // Render genuine nontrivial 1280x800 desktop and 390x844 mobile preview JPEGs so held-preview
+  // thumbnails and AppPreview inspection tests validate real readable imagery, aspect ratio, and sizing.
+  const previewHtml = `<!doctype html><html><head><meta charset="utf-8"/><style>
+    *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
+    body{margin:0;background:#f4f7f3;color:#1b2c22;min-height:100vh}
+    header{display:flex;align-items:center;justify-content:space-between;padding:18px 24px;background:#fff;border-bottom:1px solid #d9e4dc}
+    h1{margin:0;font-size:20px;font-weight:700}
+    .pill{background:#e3f3e8;color:#175933;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600}
+    main{max-width:960px;margin:0 auto;padding:24px;display:grid;gap:14px}
+    .card{background:#fff;border:1px solid #d9e4dc;border-radius:14px;padding:16px 18px;box-shadow:0 2px 6px rgba(18,41,28,.05)}
+    .card h2{margin:0 0 6px;font-size:16px}
+    .meta{color:#4b6355;font-size:13px;display:flex;gap:14px;flex-wrap:wrap}
+  </style></head><body>
+    <header><h1>Conference Itinerary</h1><span class="pill">Sample data</span></header>
+    <main>
+      <section class="card"><h2>Opening Keynote · Decentralized Identity</h2><div class="meta"><span>Dec 17 · 10:00 AM</span><span>Main Auditorium</span></div></section>
+      <section class="card"><h2>Workshop · Personal Micro-Apps</h2><div class="meta"><span>Dec 17 · 1:30 PM</span><span>Studio B</span></div></section>
+      <section class="card"><h2>Speaker Dinner</h2><div class="meta"><span>Dec 17 · 7:00 PM</span><span>Harbor Bistro</span></div></section>
+    </main>
+  </body></html>`;
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const p = await ctx.newPage();
+    await p.setContent(previewHtml);
+    desktopPreviewJpeg = (await p.screenshot({ type: 'jpeg', quality: 82 })).toString('base64');
+    await p.setViewportSize({ width: 390, height: 844 });
+    mobilePreviewJpeg = (await p.screenshot({ type: 'jpeg', quality: 82 })).toString('base64');
+  } finally {
+    await ctx.close();
+  }
+});
 async function mockWorkspace(page: Page, options: { connected?: boolean; granted?: string[] } = {}) {
   await mockBrowserData(page, options);
   const granted = new Set(options.granted ?? [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol)]);
@@ -45,8 +84,8 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
     digest: 'test',
     files: [artifactFile('manifest.json', JSON.stringify(app.manifest))],
     previews: [
-      { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: samplePreviewJpeg },
-      { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: samplePreviewJpeg },
+      { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: desktopPreviewJpeg },
+      { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: mobilePreviewJpeg },
     ],
   };
   await page.route(url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'), async route => {
@@ -111,7 +150,7 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
     if (list) return json({ records: records[list[1]] ?? [] });
     if (path === '/__dwn-test/protocols') return json({ protocols: appModules.map(module => ({
       ...state(module), paths: module.paths.map(path => path.path),
-      ...(module.id === 'learning-plans' ? { parentOptions: [[PROTOCOL_CATALOG.find(entry => entry.id === 'goals')!.definition.module]] } : {}),
+      ...(module.id === 'warranties' ? { parentOptions: [[PROTOCOL_CATALOG.find(entry => entry.id === 'belongings')!.definition.module]] } : {}),
     })) });
     if (path.startsWith('/__dwn-test/protocols/')) {
       const key = decodeURIComponent(path.slice('/__dwn-test/protocols/'.length)).replace(/\/records$/, '');
@@ -196,17 +235,17 @@ test('a child collection offers to add its parent before requesting wallet acces
   await page.goto('/?view=apps');
   await page.getByRole('button', {name:'Create app', exact:true}).click();
   const form = creator(page);
-  await form.getByRole('checkbox', {name:'Learning Plans', exact:true}).check();
+  await form.getByRole('checkbox', {name:'Warranties', exact:true}).check();
   await expect(form.getByRole('button', {name:'Continue', exact:true})).toBeDisabled();
-  await expect(form.getByRole('checkbox', {name:'Goals', exact:true})).not.toBeChecked();
+  await expect(form.getByRole('checkbox', {name:'Belongings', exact:true})).not.toBeChecked();
   expect(mock.requests.some(request => request.path === '/__dwn-test/wallet/connect' && request.body.modules.length)).toBe(false);
-  await form.getByRole('button', {name:'Add Goals', exact:true}).click();
-  await expect(form.getByRole('checkbox', {name:'Goals', exact:true})).toBeChecked();
+  await form.getByRole('button', {name:'Add Belongings', exact:true}).click();
+  await expect(form.getByRole('checkbox', {name:'Belongings', exact:true})).toBeChecked();
   await nextStep(form);
   await nextStep(form);
   await form.getByRole('button', {name:'Build app', exact:true}).click();
   await expect(page.getByRole('article', {name:'App build'})).toBeVisible();
-  const expected = appModules.filter(module => ['learning-plans','goals'].includes(module.id)).map(module => module.protocol).sort();
+  const expected = appModules.filter(module => ['warranties','belongings'].includes(module.id)).map(module => module.protocol).sort();
   expect(mock.requests.find(request => request.body?.kind === 'apps.build')?.body.input.modules).toEqual(expected);
 });
 
@@ -355,7 +394,7 @@ export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machi
   expect(mock.requests.some(request => request.path.endsWith('/authorize'))).toBe(false);
   job.status = 'waiting_permission';
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await expect(page.getByText('Claude needs permission to read records in Stock Watchlists. Your wallet will ask you to confirm.')).toBeVisible();
+  await expect(page.getByText('Claude needs wallet permission to read Stock Watchlists.')).toBeVisible();
   await expect(page.getByText('Unrelated request')).toHaveCount(0);
   await expect(page.getByRole('heading', { name: /Stock Watchlist/ })).toBeVisible();
   await page.getByRole('button', {name:'Allow access'}).click();
@@ -374,14 +413,14 @@ test('declining a linked write request cancels only that request without opening
   mock.jobs.push({id:'job-decline',kind:'capture.records',title:'Save records',status:'waiting_permission',createdAt:date,
     origin:{channel:'mcp',actorId:'actor-cursor'},result:{permissionRequest:{modules:[STOCKS_PROTOCOL_URI],access:'write',connectorName:'Cursor'}}});
   await page.goto('/?view=activity&job=job-decline');
-  await expect(page.getByText('Cursor needs permission to read and save records in Stock Watchlists. Your wallet will ask you to confirm.')).toBeVisible();
-  await page.getByRole('button',{name:'Decline',exact:true}).click();
+  await expect(page.getByText('Cursor needs wallet permission to read and save Stock Watchlists.')).toBeVisible();
+  await page.getByRole('button',{name:'Cancel',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Request cancelled'})).toBeVisible();
   expect(mock.requests.some(request => request.path === '/api/background/jobs/job-decline/cancel')).toBe(true);
   expect(mock.requests.some(request => request.path.endsWith('/authorize') || request.path === '/__dwn-test/wallet/connect')).toBe(false);
 });
 
-test('closing the wallet during a native save ends that request and does not ask again after reload', async ({page}) => {
+test('closing the wallet during a native save pauses recoverably without reopening after reload and allows explicit cancel', async ({page}) => {
   const mock = await mockWorkspace(page);
   const job = {id:'job-native',kind:'assistant.turn',title:'Continue conversation',status:'waiting_permission',createdAt:date,
     origin:{channel:'site',actorId:'actor-site'},result:{permissionRequest:{modules:[STOCKS_PROTOCOL_URI],access:'write'}}};
@@ -397,12 +436,22 @@ test('closing the wallet during a native save ends that request and does not ask
   await page.goto('/');
   await page.getByRole('textbox',{name:'Message Briand'}).fill('Save these stocks.');
   await page.getByRole('button',{name:'Send message',exact:true}).click();
-  await expect(page.getByRole('alert')).toContainText('You declined wallet access.');
-  expect(mock.requests.some(request => request.path === '/api/background/jobs/job-native/cancel')).toBe(true);
+  // Native save pauses recoverably instead of auto-cancelling so the user can approve later or cancel explicitly.
+  await expect.poll(() => walletRequests).toBe(1);
+  await navigation(page);
+  await expect(page.getByTestId('sidebar-inbox-count')).toHaveText('1');
+  expect(mock.requests.some(request => request.path === '/api/background/jobs/job-native/cancel')).toBe(false);
+  expect(mock.requests.some(request => request.path.endsWith('/authorize'))).toBe(false);
   await page.reload();
   await expect(page.getByRole('textbox',{name:'Message Briand'})).toBeVisible();
   expect(walletRequests).toBe(1);
-  expect(mock.requests.some(request => request.path.endsWith('/authorize'))).toBe(false);
+  // Opening the paused request shows recoverable Allow access + explicit Cancel without auto-opening the wallet.
+  await page.goto('/?view=activity&job=job-native');
+  await expect(page.getByRole('button', { name: 'Allow access', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Request cancelled' })).toBeVisible();
+  expect(mock.requests.some(request => request.path === '/api/background/jobs/job-native/cancel')).toBe(true);
+  expect(walletRequests).toBe(1);
 });
 
 test('a reload detaches the observer without cancelling accepted chat work', async ({ page }) => {
@@ -479,6 +528,7 @@ test('a save to two modules preselects both, then builds, previews and publishes
   expect(publication.appContext).toEqual({buildJobId:'job-1'});
   const publicUrl = 'https://my-watchlist.example/';
   publication.status = 'succeeded'; publication.result = {app:mock.app,publication:{url:publicUrl}};
+  Object.assign(mock.app, { status: 'published', publishedVersion: mock.versionId, publishedUrl: publicUrl });
   mock.jobs[1].publicationJob = publication;
   await page.reload();
   await expect(build.getByRole('link',{name:'Open app'})).toHaveAttribute('href',publicUrl);
@@ -502,6 +552,7 @@ test('natural chat restores an older build by its message reference and follows 
   await expect(card.getByRole('link',{name:'Open app'})).toHaveCount(0);
   build.publicationJob.status='succeeded';
   build.publicationJob.result={publication:{url:'https://earlier-app.example/'}};
+  Object.assign(mock.app, { status: 'published', publishedVersion: mock.versionId, publishedUrl: 'https://earlier-app.example/' });
   await expect(card.getByRole('link',{name:'Open app'})).toHaveAttribute('href','https://earlier-app.example/');
   expect(mock.requests.some(request=>request.path==='/api/background/jobs' && request.method==='POST')).toBe(false);
 });
@@ -611,9 +662,9 @@ test('an app preview renders desktop and mobile demo screenshots with viewport f
   ];
   artifact.files = [artifactFile('manifest.json', JSON.stringify(app.manifest))];
   artifact.previews = [
-    { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: samplePreviewJpeg },
-    { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: samplePreviewJpeg },
-    { id: 'desktop-map-view', caption: 'Desktop · Map View (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: samplePreviewJpeg },
+    { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: desktopPreviewJpeg },
+    { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: mobilePreviewJpeg },
+    { id: 'desktop-map-view', caption: 'Desktop · Map View (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: desktopPreviewJpeg },
   ];
 
   await page.goto(`/?view=apps&app=${app.appId}&version=${versionId}`);
@@ -648,7 +699,7 @@ test('capture review makes routine saving an explicit per-module choice',async({
   await page.goto('/?view=activity');
   const card=page.getByRole('article',{name:'Save this watchlist to Stock Watchlists'});
   await expect(card.getByText('EXAMPLE',{exact:true})).toBeVisible();
-  const optIn=card.getByRole('checkbox',{name:/Save routine Stock Watchlists records without asking/});
+  const optIn=card.getByRole('checkbox',{name:/Auto-save routine Stock Watchlists next time/});
   await expect(optIn).not.toBeChecked();
   await optIn.check();
   await card.getByRole('button',{name:'Save',exact:true}).click();
@@ -707,7 +758,7 @@ test('one request saves its records together, skipping the ones left unticked',a
   mock.reviews.push(bill('rent','Rent','3350'),bill('power','Electricity','125'),bill('extra','Parking','80'));
   await page.goto('/?view=activity');
   const card=page.getByRole('article',{name:'Save 3 bills to Bills'});
-  await expect(card.getByText('Bills can hold sensitive details, so Briand checks with you first.')).toBeVisible();
+  await expect(card.getByText('Bills can hold private details, so Briand checks first.')).toBeVisible();
   await expect(card.getByText('$3,350.00',{exact:true})).toBeVisible();
   await expect(card.getByText('Monthly',{exact:true}).first()).toBeVisible();
   await expect(card.getByText(/recordId|contextId/)).toHaveCount(0);
@@ -780,14 +831,14 @@ test('Data reads a composed collection from its selected parent module', async (
     const url = new URL(route.request().url());
     const path = url.searchParams.get('path');
     reads.push([url.pathname, path, url.searchParams.get('parentContextId')].join(' '));
-    const records = path === 'goal' ? [{id:'g1',contextId:'g1',data:{name:'Learn French'}}] : [{id:'p1',data:{title:'Speaking practice'}}];
+    const records = path === 'item' ? [{id:'b1',contextId:'b1',data:{name:'Espresso Machine'}}] : [{id:'w1',data:{provider:'Acme Care'}}];
     return route.fulfill({ json:{ records } });
   });
-  await page.goto('/?view=data&module=learning-plans');
-  await expect(page.getByText('Learning Plans is organised by goal in Goals')).toBeVisible();
-  await expect(page.getByRole('button', {name: /^Learn French/})).toHaveAttribute('aria-expanded', 'true');
-  await expect(page.getByText('Speaking practice', {exact: true})).toBeVisible();
-  expect(reads).toEqual(['/__dwn-test/protocols/goals/records goal ', '/__dwn-test/protocols/learning-plans/records goal/plan g1']);
+  await page.goto('/?view=data&module=warranties');
+  await expect(page.getByText('Warranties is organised by item in Belongings')).toBeVisible();
+  await expect(page.getByRole('button', {name: /^Espresso Machine/})).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByText('Acme Care', {exact: true})).toBeVisible();
+  expect(reads).toEqual(['/__dwn-test/protocols/belongings/records item ', '/__dwn-test/protocols/warranties/records item/warranty b1']);
 });
 
 test('primary navigation preserves the chat draft and shows decisions before completed jobs', async ({ page }, testInfo) => {
@@ -924,9 +975,10 @@ test('a turn that saves to two collections is approved as one request', async ({
     review('food', budgets, 'budget', { name: 'Food', repeats: 'monthly', currency: 'USD', limit: { amount: '1200', currency: 'USD' } }));
   await page.goto('/?view=activity');
   const card = page.getByRole('article', { name: 'Save 2 bills and a budget' });
-  await expect(card.getByText('These collections can hold sensitive details, so Briand checks with you first.')).toBeVisible();
+  await expect(card.getByText('These collections can hold private details, so Briand checks first.')).toBeVisible();
+  await card.getByRole('tab', { name: 'Budgets (1)' }).click();
   await expect(card.getByText('$1,200.00', { exact: true })).toBeVisible();
-  await card.getByRole('button', { name: 'Save all 3' }).click();
+  await card.locator('footer').getByRole('button', { name: 'Save all 3' }).click();
   await expect(card).toHaveCount(0);
   const decisions = mock.requests.filter(request => request.path === '/api/background/reviews' && request.method === 'POST');
   expect(decisions).toHaveLength(1);
@@ -946,9 +998,9 @@ test('a secondary wallet approval explains itself and works in this browser and 
     const result = { connectedDid: 'did:dht:owner', delegatePortableDid: { uri: 'did:jwk:delegate' }, delegateGrants: [], sessionRevocations: [] };
     w.outcome = requestWalletApproval({
       appName: 'Briand', appIcon: '/favicon.svg', walletUrl: 'https://enbox-wallet.pages.dev', relayWalletPath: '/connect/app',
-      permissionRequests: [{ moduleDefinition: { module: 'https://enbox.id/modules/stock-watchlists/v2' }, permissionScopes: [{ interface: 'Records', method: 'Read' }, { interface: 'Records', method: 'Write' }] }],
+      permissionRequests: [{ moduleDefinition: { module: 'https://enbox.id/modules/stock-watchlists/v1' }, permissionScopes: [{ interface: 'Records', method: 'Read' }, { interface: 'Records', method: 'Write' }] }],
       delegatePortableDid: { uri: 'did:jwk:delegate' }, expectedProviderDid: 'did:dht:owner', renewing: false,
-      added: ['https://enbox.id/modules/stock-watchlists/v2'], reason: { said: 'I’d like for you to track these stocks for me: XYZ, GOOG, TGT, KDP, and NFLX' },
+      added: ['https://enbox.id/modules/stock-watchlists/v1'], reason: { said: 'I’d like for you to track these stocks for me: XYZ, GOOG, TGT, KDP, and NFLX' },
     }, {
       isMobile: () => mobile, storage: localStorage, discoverConnectServerUrl: async () => 'https://relay.example',
       runPopup: (options: unknown) => { w.popupOptions = options; return new Promise(resolve => { w.finishPopup = () => resolve(result); }); },
@@ -1175,10 +1227,12 @@ test('a save request locks while it is being saved, and the chat shows the turn 
   await card.getByRole('button', { name: /Edit/ }).first().click();
   await card.getByRole('button', { name: 'Save all 2' }).click();
 
-  // Through the wallet approval and the save itself, nothing on the card can be changed or sent again.
+  // Through the wallet approval and the save itself, all mutating controls on the card stay locked.
   await expect(card.getByRole('button', { name: 'Saving…' })).toBeDisabled();
-  await expect(card.getByRole('status')).toHaveText('Saving to your Enbox Node…');
-  for (const control of await card.locator('input, select, textarea, button').all()) await expect(control).toBeDisabled();
+  await expect(card.getByRole('status')).toHaveText('Saving…');
+  for (const control of await card.locator('input, select, textarea, button:not(.review-more-fields)').all()) {
+    await expect(control).toBeDisabled();
+  }
   // The Inbox shows the same request, and it is locked there too.
   await navigation(page);
   await page.locator('nav .nav-button:visible').filter({ hasText: 'Inbox' }).first().click();
@@ -1802,4 +1856,1686 @@ test('Data tab shows installed and workspace-accessible collections in your Enbo
   await expect(page.getByRole('status')).toContainText('Enabled browser reading for 2 collections.');
   expect(connectCalls).toHaveLength(1);
   expect(connectCalls[0].sort()).toEqual([bookmarks.protocol, contacts.protocol].sort());
+});
+
+const EVENTS_BUNDLE = PROTOCOL_CATALOG.find(entry => entry.id === 'events')!;
+const EVENTS_PROTOCOL_URI = EVENTS_BUNDLE.definition.module;
+const BILLS_BUNDLE = PROTOCOL_CATALOG.find(entry => entry.id === 'bills')!;
+const BILLS_PROTOCOL_URI = BILLS_BUNDLE.definition.module;
+
+function decodeQrPng(pngPath: string): string {
+  const out = execFileSync(
+    'python3',
+    [
+      '-c',
+      'import sys, cv2; img = cv2.imread(sys.argv[1]); data, _, _ = cv2.QRCodeDetector().detectAndDecode(img); print(data, end="")',
+      pngPath,
+    ],
+    { encoding: 'utf8' },
+  );
+  return out.trim();
+}
+
+async function captureThemeScreenshots(page: Page, name: string, projectName: string, target?: ReturnType<Page['locator']>) {
+  const dir = process.env.BRIAND_CAPTURE_SCREENSHOTS;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  for (const theme of ['light', 'dark'] as const) {
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+    await page.waitForTimeout(120);
+    const outPath = join(dir, `${name}-${projectName}-${theme}.png`);
+    if (target) await target.screenshot({ path: outPath });
+    else await page.screenshot({ path: outPath });
+  }
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+}
+
+test('upgraded inline save receipt coalesces reads, masks sensitive rows, supports legacy fallback, and runs truthful tracked Undo', async ({ page }, testInfo) => {
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI, BILLS_PROTOCOL_URI],
+  });
+  const clients = new Set<ServerResponse>();
+  const sseServer = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('event: ready\ndata: {}\n\n');
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+  });
+  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
+  );
+
+  const receiptsList: any[] = [
+    {
+      schemaVersion: 1,
+      operationId: 'op-ev-1',
+      jobId: 'turn-2',
+      module: EVENTS_PROTOCOL_URI,
+      path: 'event',
+      recordId: 'rec-ev-1',
+      operation: 'create',
+      after: { title: 'Opening Keynote', startsAt: '2026-12-17T10:00:00Z', location: 'Main Auditorium' },
+      createdAt: date,
+    },
+    {
+      schemaVersion: 1,
+      operationId: 'op-ev-2',
+      jobId: 'turn-2',
+      module: EVENTS_PROTOCOL_URI,
+      path: 'event',
+      recordId: 'rec-ev-2',
+      operation: 'create',
+      after: { title: 'Speaker Dinner', startsAt: '2026-12-17T19:00:00Z', location: 'Harbor Bistro' },
+      createdAt: date,
+    },
+    {
+      schemaVersion: 1,
+      operationId: 'op-bill-1',
+      jobId: 'turn-2',
+      module: BILLS_PROTOCOL_URI,
+      path: 'bill',
+      recordId: 'rec-bill-1',
+      operation: 'create',
+      after: { payee: 'SECRET-BANK-9999', amount: { amount: '9876', currency: 'USD' }, state: 'due' },
+      createdAt: date,
+    },
+  ];
+  let receiptsFetches = 0;
+  await page.route(url => url.pathname === '/api/background/receipts', route => {
+    receiptsFetches += 1;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: receiptsList }) });
+  });
+
+  const undoSubmissions: Array<{ operationId: string; idempotencyKey?: string }> = [];
+  const authCalls: Array<{ modules?: string[]; access?: unknown }> = [];
+  await page.route('**/__dwn-test/wallet/connect', route => {
+    const body = route.request().postDataJSON();
+    authCalls.push({ modules: body?.modules, access: body?.access });
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route(url => url.pathname === '/api/background/jobs' && url.search === '', async route => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      if (body?.kind === 'capture.undo') {
+        undoSubmissions.push({ operationId: body.input?.operationId, idempotencyKey: body.idempotencyKey });
+        const undoJob = {
+          id: `job-undo-${undoSubmissions.length}`,
+          kind: 'capture.undo',
+          status: 'running',
+          title: 'Undo saved record',
+          stage: 'undoing',
+          attempts: 1,
+          maxAttempts: 3,
+          createdAt: date,
+          updatedAt: date,
+          nextAttemptAt: date,
+        };
+        mock.jobs.unshift(undoJob);
+        return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job: undoJob }) });
+      }
+    }
+    return route.fallback();
+  });
+
+  mock.records.conversation.push({ id: 'conv-receipts', title: 'Demo day schedule', createdAt: date, updatedAt: date });
+  mock.records.message.push(
+    // 1. Legacy savedModules-only message -> single-line fallback with View saved records
+    {
+      id: 'msg-legacy',
+      conversationId: 'conv-receipts',
+      role: 'assistant',
+      content: 'Earlier watchlist update.',
+      savedModules: [STOCKS_PROTOCOL_URI],
+      createdAt: '2026-11-15T00:00:00Z',
+    },
+    // 2. Mixed Events + sensitive Bills + duplicate opId (must dedupe!) + duplicate status (must not inflate saved count!)
+    {
+      id: 'msg-mixed',
+      conversationId: 'conv-receipts',
+      role: 'assistant',
+      content: 'I saved your conference events and bill reminder.',
+      savedModules: [EVENTS_PROTOCOL_URI, BILLS_PROTOCOL_URI],
+      savedReceipts: [
+        { operationId: 'op-ev-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' },
+        { operationId: 'op-ev-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' },
+        { operationId: 'op-ev-2', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' },
+        { operationId: 'op-bill-1', module: BILLS_PROTOCOL_URI, path: 'bill', status: 'saved' },
+        { operationId: 'op-dup-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'duplicate' },
+      ],
+      createdAt: '2026-11-15T00:01:00Z',
+    },
+    // 3. Latest Events save whose receipt arrives delayed over SSE
+    {
+      id: 'msg-latest',
+      conversationId: 'conv-receipts',
+      role: 'assistant',
+      content: 'Added the afterparty to your schedule.',
+      savedModules: [EVENTS_PROTOCOL_URI],
+      savedReceipts: [{ operationId: 'op-ev-3', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
+      createdAt: '2026-11-15T00:02:00Z',
+    },
+  );
+
+  try {
+    await page.goto('/?conversation=conv-receipts');
+    await expect(page.getByText('I saved your conference events and bill reminder.')).toBeVisible();
+    await expect.poll(() => clients.size).toBe(1);
+
+    // Coalesced shared read: multiple receipt messages trigger ONLY ONE initial GET /api/background/receipts!
+    await expect.poll(() => receiptsFetches).toBe(1);
+
+    // Legacy fallback rendered cleanly with View saved records
+    const legacyStrip = page.locator('.inline-save-receipt.is-legacy');
+    await expect(legacyStrip).toContainText('Saved to');
+    await expect(legacyStrip).toContainText('Stock Watchlists');
+    await expect(legacyStrip.getByRole('button', { name: 'View saved records' })).toBeVisible();
+
+    // Mixed card: deduped count = 3 saved + 1 already saved; Events rows readable; sensitive Bills masked!
+    const receiptCards = page.locator('.inline-save-receipt-card');
+    await expect(receiptCards).toHaveCount(2);
+    const mixedCard = receiptCards.first();
+    await expect(mixedCard).toContainText('Saved 3 items · 1 already saved in');
+    await expect(mixedCard).toContainText('Opening Keynote');
+    await expect(mixedCard).toContainText('Main Auditorium');
+    await expect(mixedCard).toContainText('Speaker Dinner');
+    await expect(mixedCard).toContainText('Harbor Bistro');
+    await expect(mixedCard).toContainText('Sensitive bills record');
+    await expect(mixedCard).toContainText('Details hidden in chat');
+    await expect(mixedCard).not.toContainText('SECRET-BANK-9999');
+    await expect(mixedCard).not.toContainText('9876');
+
+    // Delayed receipt arrives over SSE receipts topic -> hydrates latest card live without interval polling!
+    const latestCard = receiptCards.nth(1);
+    await expect(latestCard).toContainText('Saved item in Events');
+    receiptsList.push({
+      schemaVersion: 1,
+      operationId: 'op-ev-3',
+      jobId: 'turn-3',
+      module: EVENTS_PROTOCOL_URI,
+      path: 'event',
+      recordId: 'rec-ev-3',
+      operation: 'create',
+      after: { title: 'Demo Afterparty', startsAt: '2026-12-17T21:30:00Z', location: 'Sky Lounge' },
+      createdAt: date,
+    });
+    for (const res of clients) res.write('event: change\ndata: {"topic":"receipts"}\n\n');
+    await expect(latestCard).toContainText('Demo Afterparty');
+    await expect(latestCard).toContainText('Sky Lounge');
+
+    // Capture light + dark screenshots of the upgraded receipt with readable rows + app ideas
+    await captureThemeScreenshots(page, 'save-receipt', testInfo.project.name, latestCard);
+
+    // Truthful Undo on mixedCard:
+    // 1. Clicking Undo enters Undoing… and stays pending (never optimistically marked undone) while jobs run.
+    await mixedCard.getByRole('button', { name: 'Undo', exact: true }).click();
+    await expect(mixedCard.getByRole('button', { name: 'Undoing…' })).toBeDisabled();
+    expect(undoSubmissions.map(s => s.operationId).sort()).toEqual(['op-bill-1', 'op-ev-1', 'op-ev-2']);
+
+    // 2. Push partial outcome: 2 succeeded, 1 failed with UNDO_RECORD_CHANGED -> shows conflict + Retry remaining undo!
+    const job1 = mock.jobs.find(j => j.id === 'job-undo-1')!;
+    const job2 = mock.jobs.find(j => j.id === 'job-undo-2')!;
+    const job3 = mock.jobs.find(j => j.id === 'job-undo-3')!;
+    Object.assign(job1, { status: 'succeeded', stage: 'completed', updatedAt: '2026-11-15T00:03:00Z' });
+    Object.assign(job2, {
+      status: 'failed',
+      stage: 'failed',
+      updatedAt: '2026-11-15T00:03:00Z',
+      error: { code: 'UNDO_RECORD_CHANGED', message: 'Speaker Dinner was changed elsewhere and could not be undone.' },
+    });
+    Object.assign(job3, { status: 'succeeded', stage: 'completed', updatedAt: '2026-11-15T00:03:00Z' });
+    for (const res of clients) {
+      res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [job1, job2, job3] })}\n\n`);
+    }
+    await expect(mixedCard.getByRole('alert')).toContainText('Undid 2 of 3 items');
+    await expect(mixedCard.getByRole('alert')).toContainText('Speaker Dinner was changed elsewhere');
+    const retryBtn = mixedCard.getByRole('button', { name: 'Retry remaining undo' });
+    await expect(retryBtn).toBeVisible();
+
+    // 3. Clicking Retry remaining undo submits ONLY the 1 unresolved operation (op-ev-2)!
+    const beforeRetryCount = undoSubmissions.length;
+    await retryBtn.click();
+    await expect.poll(() => undoSubmissions.length).toBe(beforeRetryCount + 1);
+    expect(undoSubmissions[beforeRetryCount]!.operationId).toBe('op-ev-2');
+
+    // Complete the retried undo -> card marks all undone!
+    const job4 = mock.jobs.find(j => j.id === 'job-undo-4')!;
+    Object.assign(job4, { status: 'succeeded', stage: 'completed', updatedAt: '2026-11-15T00:04:00Z' });
+    for (const res of clients) {
+      res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [job4] })}\n\n`);
+    }
+    await expect(mixedCard).toContainText('Undone (3) in');
+    await expect(mixedCard.getByRole('button', { name: /Undo|Retry remaining undo/ })).toHaveCount(0);
+  } finally {
+    for (const res of clients) res.end();
+    sseServer.close();
+  }
+});
+
+test('instant editable app ideas open AppCreator prefilled once and suppress delete-only or covered saves', async ({ page }) => {
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
+  });
+  await page.route(url => url.pathname === '/api/background/apps', route =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps: [], suggestions: [] }) }),
+  );
+  await page.route(url => url.pathname === '/api/background/receipts', route =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        receipts: [
+          {
+            schemaVersion: 1,
+            operationId: 'op-ev-idea-1',
+            jobId: 'turn-ev-1',
+            module: EVENTS_PROTOCOL_URI,
+            path: 'event',
+            recordId: 'rec-ev-1',
+            operation: 'create',
+            after: { title: 'Private Secret Keynote', startsAt: '2026-12-17T10:00:00Z', location: 'Hall A' },
+            createdAt: date,
+          },
+        ],
+      }),
+    }),
+  );
+  await page.route('**/__dwn-test/protocols', route =>
+    route.fulfill({
+      json: {
+        protocols: [
+          ...appModules.map(m => ({ ...m, authorized: true, installed: true, paths: m.paths.map(p => p.path) })),
+          { ...EVENTS_BUNDLE, protocol: EVENTS_PROTOCOL_URI, authorized: true, installed: true, paths: protocolPaths(EVENTS_BUNDLE).map(p => p.path) },
+        ],
+      },
+    }),
+  );
+
+  mock.records.conversation.push({ id: 'conv-ideas', title: 'Conference week', createdAt: date, updatedAt: date });
+  mock.records.message.push(
+    {
+      id: 'msg-ideas-save',
+      conversationId: 'conv-ideas',
+      role: 'assistant',
+      content: 'Saved your keynote.',
+      savedModules: [EVENTS_PROTOCOL_URI],
+      savedReceipts: [{ operationId: 'op-ev-idea-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
+      createdAt: date,
+    },
+  );
+
+  await page.goto('/?conversation=conv-ideas');
+  const card = page.locator('.inline-save-receipt-card');
+  await expect(card).toContainText('Turn into an app:');
+  const itineraryBtn = card.getByRole('button', { name: 'My itinerary', exact: true });
+  const mapBtn = card.getByRole('button', { name: 'Event map', exact: true });
+  await expect(itineraryBtn).toBeVisible();
+  await expect(mapBtn).toBeVisible();
+
+  // Click My itinerary -> opens AppCreator with Events preselected, editable prefilled request (NO private row text!), publish off by default
+  await itineraryBtn.click();
+  const form = creator(page);
+  await expect(form.getByRole('checkbox', { name: 'Events', exact: true })).toBeChecked();
+  await nextStep(form);
+  const reqBox = form.getByLabel(appRequirements);
+  await expect(reqBox).toHaveValue(/itinerary/i);
+  const prefilled = await reqBox.inputValue();
+  expect(prefilled).not.toContain('Private Secret Keynote');
+  await reqBox.fill('Build my conference itinerary grouped by day with venue tags.');
+  await nextStep(form);
+  await form.getByRole('button', { name: 'Build app', exact: true }).click();
+
+  await expect.poll(() => mock.requests.filter(r => r.body?.kind === 'apps.build').length).toBe(1);
+  const buildInput = mock.requests.find(r => r.body?.kind === 'apps.build')!.body.input;
+  expect(buildInput.modules).toEqual([EVENTS_PROTOCOL_URI]);
+  expect(buildInput.publish).toBe(false);
+  expect(buildInput.request).toBe('Build my conference itinerary grouped by day with venue tags.');
+  expect(buildInput.context).toEqual({
+    conversationId: 'conv-ideas',
+    messageId: 'msg-ideas-save',
+    module: EVENTS_PROTOCOL_URI,
+  });
+
+  // Delete-only receipt suppresses automatic ideas AND Create app
+  mock.records.conversation.push({ id: 'conv-del', title: 'Cleanup', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-del-only',
+    conversationId: 'conv-del',
+    role: 'assistant',
+    content: 'Removed the cancelled session.',
+    savedModules: [EVENTS_PROTOCOL_URI],
+    savedReceipts: [{ operationId: 'op-del-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'deleted' }],
+    createdAt: date,
+  });
+  await page.goto('/?conversation=conv-del');
+  const delCard = page.locator('.inline-save-receipt-card');
+  await expect(delCard).toContainText('Removed 1 item in');
+  await expect(delCard.getByRole('button', { name: 'Restore', exact: true })).toBeVisible();
+  await expect(page.getByText('Turn into an app:')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Create app', exact: true })).toHaveCount(0);
+});
+
+test('truthful build progress, workflow_unverified held publication, and sample preview thumbnail stay consistent across Chat, Apps, and Inbox', async ({ page }, testInfo) => {
+  const mock = await mockWorkspace(page);
+  const heldVerification = {
+    status: 'workflow_unverified' as const,
+    structuralPassed: true,
+    requiredViews: [
+      { id: 'desktop-overview', completed: true },
+      { id: 'mobile-overview', completed: true },
+    ],
+    requestedCheckIds: ['create-event'],
+    executedCheckIds: ['create-event'],
+    passedCheckIds: [],
+    failedChecks: [{ id: 'create-event', kind: 'target_not_found' as const, summary: 'Could not find "Add event" button.' }],
+    timedOut: false,
+  };
+
+  // 1. Repair in progress shows truthful steps (no unrun optional steps) + repair attempt counter
+  const repairingJob: any = {
+    id: 'job-repair-progress',
+    kind: 'apps.build',
+    status: 'running',
+    title: 'Build your app',
+    stage: 'repairing_source',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    progress: { appName: 'Conference Itinerary', moduleLabels: ['Events'], repairs: 1, maxRepairs: 3 },
+  };
+  mock.jobs.push(repairingJob);
+  mock.records.conversation.push({ id: 'conv-build', title: 'Build itinerary', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-build',
+    conversationId: 'conv-build',
+    role: 'assistant',
+    content: 'Building your conference itinerary app.',
+    appBuildJobIds: ['job-repair-progress'],
+    createdAt: date,
+  });
+
+  await page.goto('/?conversation=conv-build');
+  const card = page.getByRole('article', { name: 'App build' });
+  await expect(card).toContainText('Conference Itinerary');
+  await expect(card.getByRole('status')).toHaveText('Fixing a problem it found (attempt 1 of 3)…');
+  await expect(card.locator('.app-build-steps')).toContainText('Testing your app');
+  await expect(card.locator('.app-build-steps li', { hasText: 'Testing your app' })).toHaveClass(/is-warn/);
+  await expect(card.locator('.app-build-steps li', { hasText: 'Testing your app' })).not.toHaveClass(/is-done/);
+  await expect(card.locator('.app-build-steps')).toContainText('Fixing (1)');
+  await expect(card.locator('.app-build-steps')).not.toContainText('Visual review');
+  await expect(card.locator('.app-build-steps')).not.toContainText('Publishing');
+  await captureThemeScreenshots(page, 'build-repair', testInfo.project.name, card);
+
+  // 2. Build completes as workflow_unverified with publicationState: 'held' -> shows badge, Sample data thumbnail, NO spinner, and Publish after review
+  const heldApp = {
+    ...mock.app,
+    appId: 'app-held-1',
+    name: 'Conference Itinerary',
+    status: 'preview',
+    verification: heldVerification,
+  };
+  await page.route(url => url.pathname === '/api/background/apps', route =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps: [heldApp], suggestions: [] }) }),
+  );
+  Object.assign(repairingJob, {
+    status: 'succeeded',
+    stage: 'completed',
+    progress: {
+      appName: 'Conference Itinerary',
+      moduleLabels: ['Events'],
+      repairs: 1,
+      maxRepairs: 3,
+      verification: heldVerification,
+      publicationState: 'held',
+    },
+    result: {
+      app: heldApp,
+      versionId: mock.versionId,
+      verification: heldVerification,
+      publicationRequested: false,
+      publicationState: 'held',
+    },
+  });
+
+  await page.reload();
+  await expect(card).toContainText('Workflow not verified');
+  await expect(card).toContainText('Automatic publishing was held so you can inspect the preview first.');
+  await expect(card.getByText('Sample data', { exact: true })).toBeVisible();
+  const thumbImg = card.locator('.app-card-preview-thumb img');
+  await expect(thumbImg).toBeVisible();
+  const dims = await thumbImg.evaluate((el: HTMLImageElement) => ({ w: el.naturalWidth, h: el.naturalHeight }));
+  expect(dims.w).toBeGreaterThanOrEqual(400);
+  expect(dims.h).toBeGreaterThanOrEqual(250);
+  await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
+  const publishReviewBtn = card.getByRole('button', { name: 'Publish after review', exact: true });
+  await expect(publishReviewBtn).toBeVisible();
+  await expect(card).not.toContainText('Publishing your app');
+  await captureThemeScreenshots(page, 'build-held-verification', testInfo.project.name, card);
+
+  // Apps panel and Inbox show consistent Workflow not verified status while held
+  await page.goto('/?view=apps');
+  await expect(page.getByText('Conference Itinerary')).toBeVisible();
+  await expect(page.getByText('Workflow not verified')).toBeVisible();
+  await page.goto('/?view=activity');
+  await expect(page.getByRole('article', { name: 'App build' })).toContainText('Workflow not verified');
+
+  // Clicking "Publish after review" opens owner review confirmation tied to this exact versionId
+  // and MUST NOT submit apps.publish until the user explicitly confirms!
+  await page.goto('/?conversation=conv-build');
+  const beforePubReqs = mock.requests.filter(r => r.body?.kind === 'apps.publish').length;
+  await card.getByRole('button', { name: 'Publish after review', exact: true }).click();
+  const reviewDialog = page.getByRole('dialog', { name: 'Review Conference Itinerary before publishing' });
+  await expect(reviewDialog).toBeVisible();
+  await expect(reviewDialog).toContainText('Could not find "Add event" button.');
+  expect(mock.requests.filter(r => r.body?.kind === 'apps.publish').length).toBe(beforePubReqs);
+  await reviewDialog.getByRole('button', { name: 'Confirm & publish this version' }).click();
+  await expect(reviewDialog).toBeHidden();
+  await expect.poll(() => mock.requests.filter(r => r.body?.kind === 'apps.publish').length).toBe(beforePubReqs + 1);
+  const pubSubmission = mock.requests.filter(r => r.body?.kind === 'apps.publish').at(-1)!.body;
+  expect(pubSubmission.input).toMatchObject({
+    appId: heldApp.appId,
+    versionId: mock.versionId,
+    acknowledgeUnverifiedVersionId: mock.versionId,
+  });
+});
+
+test('Share app QR dialog defaults to sample data (?demo=1), switches to own wallet, decodes identically, and enforces draft/unpublished guards', async ({ page }, testInfo) => {
+  const mock = await mockWorkspace(page);
+  const publishedUrl = 'https://events-demo.on.briand.app';
+  const liveApp: any = {
+    ...mock.app,
+    appId: 'app-share-1',
+    name: 'Conference Itinerary',
+    status: 'published',
+    currentVersion: mock.versionId,
+    publishedVersion: mock.versionId,
+    publishedUrl,
+  };
+  let appsState: any[] = [liveApp];
+  await page.route(url => url.pathname === '/api/background/apps', route =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps: appsState, suggestions: [] }) }),
+  );
+
+  // Force clipboard writeText failure to verify manual copy fallback
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async () => { throw new Error('Clipboard denied'); } },
+    });
+  });
+
+  // 1. Open Share app from AppBuildCard in Chat
+  mock.jobs.push({
+    id: 'job-share-build',
+    kind: 'apps.build',
+    status: 'succeeded',
+    title: 'Build your app',
+    stage: 'completed',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    result: { app: liveApp, versionId: mock.versionId, publicationRequested: true, publicationState: 'published' },
+    publicationJob: {
+      id: 'job-share-pub',
+      kind: 'apps.publish',
+      status: 'succeeded',
+      stage: 'published',
+      result: { app: liveApp, publication: { url: publishedUrl } },
+    },
+  });
+  mock.records.conversation.push({ id: 'conv-share', title: 'Share itinerary', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-share',
+    conversationId: 'conv-share',
+    role: 'assistant',
+    content: 'Your app is live!',
+    appBuildJobIds: ['job-share-build'],
+    createdAt: date,
+  });
+
+  await page.goto('/?conversation=conv-share');
+  const buildCard = page.getByRole('article', { name: 'App build' });
+  const shareTrigger = buildCard.getByRole('button', { name: 'Share app', exact: true });
+  await expect(shareTrigger).toBeVisible();
+  await shareTrigger.click();
+
+  const dialog = page.getByRole('dialog', { name: 'Share Conference Itinerary' });
+  await expect(dialog).toBeVisible();
+  const sampleTab = dialog.getByRole('tab', { name: 'Try with sample data' });
+  const walletTab = dialog.getByRole('tab', { name: 'Use your own wallet' });
+  const urlInput = dialog.getByLabel('Shareable app link');
+  const qrSurface = dialog.locator('.share-app-qr-surface');
+
+  // Defaults to Try with sample data (?demo=1)
+  await expect(sampleTab).toHaveAttribute('aria-selected', 'true');
+  await expect(urlInput).toHaveValue('https://events-demo.on.briand.app/?demo=1');
+  await expect(qrSurface).toHaveAttribute('data-share-url', 'https://events-demo.on.briand.app/?demo=1');
+
+  // Independently decode actual rendered QR PNG in sample mode AND capture light+dark dialog screenshots
+  const qrTmp = mkdtempSync(join(tmpdir(), 'briand-qr-decode-'));
+  try {
+    const sampleQrPng = join(qrTmp, 'sample.png');
+    await qrSurface.screenshot({ path: sampleQrPng });
+    expect(decodeQrPng(sampleQrPng)).toBe('https://events-demo.on.briand.app/?demo=1');
+    await captureThemeScreenshots(page, 'share-dialog', testInfo.project.name, dialog);
+
+    // Switch to Use your own wallet -> both URL input and rendered QR update to clean URL!
+    await walletTab.click();
+    await expect(walletTab).toHaveAttribute('aria-selected', 'true');
+    await expect(urlInput).toHaveValue('https://events-demo.on.briand.app/');
+    await expect(qrSurface).toHaveAttribute('data-share-url', 'https://events-demo.on.briand.app/');
+
+    // Verify dark-mode QR is also independently decodable on solid light surface!
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+    await page.waitForTimeout(100);
+    const walletQrPng = join(qrTmp, 'wallet-dark.png');
+    await qrSurface.screenshot({ path: walletQrPng });
+    expect(decodeQrPng(walletQrPng)).toBe('https://events-demo.on.briand.app/');
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  } finally {
+    rmSync(qrTmp, { recursive: true, force: true });
+  }
+
+  // Clipboard failure shows manual copy hint gracefully
+  await dialog.getByRole('button', { name: 'Copy link' }).click();
+  await expect(dialog.getByText(/Automatic copy is unavailable/i)).toBeVisible();
+
+  // Escape closes dialog and returns focus to trigger
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(shareTrigger).toBeFocused();
+
+  // 2. Newer unpublished draft -> labels "Share published version" and shows live-release note in PersonalAppsPanel
+  appsState = [{ ...liveApp, currentVersion: 'v-newer-draft-2' }];
+  await page.goto('/?view=apps');
+  const sharePubBtn = page.getByRole('button', { name: 'Share published version', exact: true });
+  await expect(sharePubBtn).toBeVisible();
+  await sharePubBtn.click();
+  const draftDialog = page.getByRole('dialog', { name: 'Share published version · Conference Itinerary' });
+  await expect(draftDialog).toContainText('Your newer unpublished preview stays private until you publish it.');
+  await page.keyboard.press('Escape');
+  await expect(draftDialog).toBeHidden();
+
+  // 3. Unpublished / deleted app hides Share app completely
+  appsState = [{ ...liveApp, status: 'preview', publishedVersion: undefined, publishedUrl: undefined }];
+  await page.goto('/?conversation=conv-share');
+  await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
+});
+
+test('Undo preserves partial 202/503 admissions, awaits delayed update receipts for write access, surfaces waits/cancellations, and survives 50-job eviction', async ({ page }) => {
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol)],
+  });
+  const clients = new Set<ServerResponse>();
+  const sseServer = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('event: ready\ndata: {}\n\n');
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+  });
+  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
+  );
+
+  // Delayed update receipt on initial load: clicking Undo must refresh/wait and request 'write' (NEVER 'delete').
+  let releaseInitialReceipts!: () => void;
+  const initialReceiptsHeld = new Promise<void>(resolve => { releaseInitialReceipts = resolve; });
+  let receiptsCall = 0;
+  const receiptsPayload = [
+    {
+      schemaVersion: 1,
+      operationId: 'op-upd-1',
+      jobId: 'turn-u1',
+      module: tasks.protocol,
+      path: 'task',
+      recordId: 'rec-u1',
+      operation: 'update',
+      before: { title: 'Old Task', state: 'todo' },
+      after: { title: 'Updated Task', state: 'in-progress' },
+      createdAt: date,
+    },
+    {
+      schemaVersion: 1,
+      operationId: 'op-upd-2',
+      jobId: 'turn-u1',
+      module: tasks.protocol,
+      path: 'task',
+      recordId: 'rec-u2',
+      operation: 'update',
+      before: { title: 'Old Checklist', state: 'todo' },
+      after: { title: 'Updated Checklist', state: 'done' },
+      createdAt: date,
+    },
+  ];
+  await page.route(url => url.pathname === '/api/background/receipts', async route => {
+    receiptsCall += 1;
+    if (receiptsCall === 1) await initialReceiptsHeld;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: receiptsPayload }) });
+  });
+
+  const walletConnects: any[] = [];
+  await page.route('**/__dwn-test/wallet/connect', route => {
+    walletConnects.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: false } }));
+
+  let failSecondUndoOnce = true;
+  const undoReqs: Array<{ op: string; key?: string }> = [];
+  const jobsById = new Map<string, any>();
+  await page.route(url => url.pathname === '/api/background/jobs' && url.search === '', async route => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      if (body?.kind === 'capture.undo') {
+        const op = body.input?.operationId as string;
+        undoReqs.push({ op, key: body.requestId });
+        if (op === 'op-upd-2' && failSecondUndoOnce) {
+          failSecondUndoOnce = false;
+          return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Temporary 503' }) });
+        }
+        const job = {
+          id: `job-undo-${undoReqs.length}`,
+          kind: 'capture.undo',
+          status: 'running',
+          title: 'Undo saved record',
+          stage: 'undoing',
+          attempts: 1,
+          maxAttempts: 3,
+          createdAt: date,
+          updatedAt: date,
+          nextAttemptAt: date,
+        };
+        jobsById.set(job.id, job);
+        mock.jobs.unshift(job);
+        return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job }) });
+      }
+    }
+    if (route.request().method() === 'GET') {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jobs: mock.jobs.slice(0, 50) }) });
+    }
+    return route.fallback();
+  });
+  await page.route(url => /^\/api\/background\/jobs\/job-undo-\d+$/.test(url.pathname), route => {
+    const id = new URL(route.request().url()).pathname.split('/').pop()!;
+    const job = jobsById.get(id);
+    if (!job) return route.fulfill({ status: 404, json: { error: 'Not found' } });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ job }) });
+  });
+
+  mock.records.conversation.push({ id: 'conv-undo-edge', title: 'Update schedule', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-upd',
+    conversationId: 'conv-undo-edge',
+    role: 'assistant',
+    content: 'Updated two tasks.',
+    savedModules: [tasks.protocol],
+    savedReceipts: [
+      { operationId: 'op-upd-1', module: tasks.protocol, path: 'task', status: 'saved' },
+      { operationId: 'op-upd-2', module: tasks.protocol, path: 'task', status: 'saved' },
+    ],
+    createdAt: date,
+  });
+
+  try {
+    await page.goto('/?conversation=conv-undo-edge');
+    const card = page.locator('.inline-save-receipt-card');
+    await expect(card).toBeVisible();
+    await expect.poll(() => clients.size).toBe(1);
+
+    // 1. Click Undo BEFORE delayed receipts arrive -> must wait for receipt, then authorize 'write' (NOT 'delete')!
+    const undoClick = card.getByRole('button', { name: 'Undo', exact: true }).click();
+    await page.waitForTimeout(80);
+    expect(walletConnects).toHaveLength(0);
+    releaseInitialReceipts();
+    await undoClick;
+
+    await expect.poll(() => undoReqs.length).toBe(2);
+    // Wallet authorization must have requested 'write' (not 'delete') for updates!
+    expect(walletConnects.length).toBeGreaterThanOrEqual(1);
+    const firstAuth = walletConnects[0];
+    expect(firstAuth.access === 'write' || firstAuth.access?.[tasks.protocol] === 'write').toBe(true);
+    expect(firstAuth.access).not.toBe('delete');
+    expect(firstAuth.access?.[tasks.protocol]).not.toBe('delete');
+
+    // 2. op-upd-1 was admitted (202), op-upd-2 returned 503 -> Retry remaining undo MUST submit ONLY op-upd-2!
+    await expect(card.getByRole('alert')).toContainText(/Started undo for 1 of 2 items/);
+    const retryBtn = card.getByRole('button', { name: 'Retry remaining undo' });
+    await expect(retryBtn).toBeEnabled();
+    await retryBtn.click();
+    await expect.poll(() => undoReqs.length).toBe(3);
+    expect(undoReqs[2]).toEqual({ op: 'op-upd-2', key: 'undo:op-upd-2' });
+
+    // 3. Move job 1 to waiting_permission -> surfaces actionable Allow access / Cancel (not stuck disabled Undoing…)!
+    const job1 = jobsById.get('job-undo-1')!;
+    const job3 = jobsById.get('job-undo-3')!;
+    Object.assign(job1, {
+      status: 'waiting_permission',
+      stage: 'waiting_permission',
+      result: { permissionRequest: { modules: [tasks.protocol], access: 'write' } },
+      updatedAt: '2026-11-15T00:02:00Z',
+    });
+    for (const res of clients) res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [job1] })}\n\n`);
+    await expect(card.getByRole('button', { name: 'Allow access' })).toBeVisible();
+
+    // 4. Mark job1 cancelled and job3 failed, THEN push 55 newer jobs to evict BOTH from /api/background/jobs!
+    Object.assign(job1, { status: 'cancelled', stage: 'cancelled', updatedAt: '2026-11-15T00:03:00Z' });
+    Object.assign(job3, {
+      status: 'failed',
+      stage: 'failed',
+      error: { code: 'UNDO_RECORD_CHANGED', message: 'Updated Checklist changed elsewhere.' },
+      updatedAt: '2026-11-15T00:03:00Z',
+    });
+    for (const res of clients) res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [job1, job3] })}\n\n`);
+    await expect(card.getByRole('alert')).toContainText('Updated Checklist changed elsewhere.');
+
+    // Push 55 unrelated jobs so /api/background/jobs (capped at 50) no longer includes job1 or job3!
+    for (let i = 0; i < 55; i++) {
+      mock.jobs.unshift({
+        id: `job-noise-${i}`,
+        kind: 'assistant.turn',
+        status: 'succeeded',
+        title: `Turn ${i}`,
+        stage: 'completed',
+        attempts: 1,
+        maxAttempts: 3,
+        createdAt: date,
+        updatedAt: date,
+        nextAttemptAt: date,
+      });
+    }
+    for (const res of clients) res.write('event: change\ndata: {"topic":"jobs"}\n\n');
+    await page.waitForTimeout(150);
+
+    // Must RETAIN failed state & enabled Retry button (NEVER revert to infinite "Undoing…")!
+    await expect(card.getByRole('alert')).toContainText('Updated Checklist changed elsewhere.');
+    await expect(card.getByRole('button', { name: 'Retry remaining undo' })).toBeEnabled();
+    await expect(card.getByRole('button', { name: 'Undoing…' })).toHaveCount(0);
+
+    // Clicking retry submits BOTH cancelled (job1) and failed (job3) with deterministic :retry:1 keys (no timestamp)!
+    await card.getByRole('button', { name: 'Retry remaining undo' }).click();
+    await expect.poll(() => undoReqs.length).toBe(5);
+    const retryKeys = undoReqs.slice(3).map(r => r.key).sort();
+    expect(retryKeys).toEqual(['undo:op-upd-1:retry:1', 'undo:op-upd-2:retry:1']);
+  } finally {
+    for (const res of clients) res.end();
+    sseServer.close();
+  }
+});
+
+test('overlapping SSE receipt invalidation queues one trailing refresh, and deleted apps revalidate on return and close open Share dialogs', async ({ page }) => {
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
+  });
+  const clients = new Set<ServerResponse>();
+  const sseServer = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('event: ready\ndata: {}\n\n');
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+  });
+  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
+  );
+
+  // Part A: Delay initial receipts read; emit SSE change mid-flight -> stale first response MUST trigger ONE trailing refresh!
+  let releaseFirstReceiptRead!: () => void;
+  const firstReceiptHeld = new Promise<void>(resolve => { releaseFirstReceiptRead = resolve; });
+  let receiptsCalls = 0;
+  let receiptsData: any[] = [];
+  await page.route(url => url.pathname === '/api/background/receipts', async route => {
+    receiptsCalls += 1;
+    const callNo = receiptsCalls;
+    if (callNo === 1) {
+      await firstReceiptHeld;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: [] }) });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: receiptsData }) });
+  });
+
+  // Part B: Published app in chat; leave chat -> delete app -> return to chat -> Share hidden; also test live SSE close while open!
+  const publishedUrl = 'https://live-recheck.on.briand.app';
+  const liveApp: any = {
+    ...mock.app,
+    appId: 'app-recheck-1',
+    name: 'Live Recheck App',
+    status: 'published',
+    currentVersion: mock.versionId,
+    publishedVersion: mock.versionId,
+    publishedUrl,
+  };
+  let appsState: any[] = [liveApp];
+  let appsCalls = 0;
+  await page.route(url => url.pathname === '/api/background/apps', route => {
+    appsCalls += 1;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps: appsState, suggestions: [] }) });
+  });
+
+  mock.jobs.push({
+    id: 'job-recheck-build',
+    kind: 'apps.build',
+    status: 'succeeded',
+    title: 'Build your app',
+    stage: 'completed',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    result: { app: liveApp, versionId: mock.versionId, publicationRequested: true, publicationState: 'published' },
+    publicationJob: {
+      id: 'job-recheck-pub',
+      kind: 'apps.publish',
+      status: 'succeeded',
+      stage: 'published',
+      result: { app: liveApp, publication: { url: publishedUrl } },
+    },
+  });
+  mock.records.conversation.push(
+    { id: 'conv-stale-a', title: 'Stale test A', createdAt: date, updatedAt: date },
+    { id: 'conv-stale-b', title: 'Empty chat B', createdAt: date, updatedAt: date },
+  );
+  mock.records.message.push({
+    id: 'msg-stale-a',
+    conversationId: 'conv-stale-a',
+    role: 'assistant',
+    content: 'Saved your event and published the app.',
+    savedModules: [EVENTS_PROTOCOL_URI],
+    savedReceipts: [{ operationId: 'op-trail-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
+    appBuildJobIds: ['job-recheck-build'],
+    createdAt: date,
+  });
+
+  try {
+    await page.goto('/?conversation=conv-stale-a');
+    await expect.poll(() => receiptsCalls).toBe(1);
+    await expect.poll(() => clients.size).toBe(1);
+
+    // Emit SSE 'receipts' invalidation WHILE the first /receipts read is still in flight!
+    receiptsData = [{
+      schemaVersion: 1,
+      operationId: 'op-trail-1',
+      jobId: 'turn-trail',
+      module: EVENTS_PROTOCOL_URI,
+      path: 'event',
+      recordId: 'rec-trail-1',
+      operation: 'create',
+      after: { title: 'Trailing Refresh Event', startsAt: '2026-12-18T14:00:00Z', location: 'Room 204' },
+      createdAt: date,
+    }];
+    for (const res of clients) res.write('event: change\ndata: {"topic":"receipts"}\n\n');
+    await page.waitForTimeout(60);
+    releaseFirstReceiptRead();
+
+    // Without ANY second SSE event, the single trailing refresh MUST hydrate the card automatically!
+    await expect(page.locator('.inline-save-receipt-card')).toContainText('Trailing Refresh Event');
+    expect(receiptsCalls).toBe(2);
+
+    // Open Share dialog, then emit SSE 'apps' removing the app -> open Share dialog MUST close immediately!
+    const buildCard = page.getByRole('article', { name: 'App build' });
+    await buildCard.getByRole('button', { name: 'Share app', exact: true }).click();
+    const shareDialog = page.getByRole('dialog', { name: 'Share Live Recheck App' });
+    await expect(shareDialog).toBeVisible();
+    appsState = [];
+    for (const res of clients) res.write('event: change\ndata: {"topic":"apps"}\n\n');
+    await expect(shareDialog).toBeHidden();
+    await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
+
+    // Restore app, navigate away to conv-stale-b (unsubscribes shared apps), delete app while away, return to conv-stale-a!
+    appsState = [liveApp];
+    for (const res of clients) res.write('event: change\ndata: {"topic":"apps"}\n\n');
+    await expect(buildCard.getByRole('button', { name: 'Share app', exact: true })).toBeVisible();
+
+    await navigation(page);
+    await page.getByRole('button', { name: 'Empty chat B', exact: true }).click();
+    await expect(page.getByText('Saved your event and published the app.')).toHaveCount(0);
+    const appsCallsBeforeDelete = appsCalls;
+    appsState = [];
+
+    await navigation(page);
+    await page.getByRole('button', { name: 'Stale test A', exact: true }).click();
+    await expect(page.getByText('Saved your event and published the app.')).toBeVisible();
+    await expect.poll(() => appsCalls).toBeGreaterThan(appsCallsBeforeDelete);
+    await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
+  } finally {
+    for (const res of clients) res.end();
+    sseServer.close();
+  }
+});
+
+test('unknown custom collections stay label-only even with event/task paths, and local dismissals & delete messages never mis-surface app ideas', async ({ page }) => {
+  const CUSTOM_URI = 'https://custom.example/modules/secret-journal/v1';
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI, CUSTOM_URI],
+  });
+  const clients = new Set<ServerResponse>();
+  const sseServer = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('event: ready\ndata: {}\n\n');
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+  });
+  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
+  );
+
+  await page.route(url => url.pathname === '/api/background/receipts', route =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        receipts: [
+          {
+            schemaVersion: 1,
+            operationId: 'op-custom-ev',
+            jobId: 'turn-c',
+            module: CUSTOM_URI,
+            path: 'event',
+            recordId: 'rec-c1',
+            operation: 'create',
+            after: { title: 'SECRET-CUSTOM-EVENT', startsAt: '2026-12-17T10:00:00Z', location: 'PRIVATE-CLINIC' },
+            createdAt: date,
+          },
+          {
+            schemaVersion: 1,
+            operationId: 'op-custom-task',
+            jobId: 'turn-c',
+            module: CUSTOM_URI,
+            path: 'task',
+            recordId: 'rec-c2',
+            operation: 'create',
+            after: { title: 'SECRET-CUSTOM-TASK', dueOn: '2026-12-20' },
+            createdAt: date,
+          },
+          {
+            schemaVersion: 1,
+            operationId: 'op-ev-real',
+            jobId: 'turn-e',
+            module: EVENTS_PROTOCOL_URI,
+            path: 'event',
+            recordId: 'rec-e1',
+            operation: 'create',
+            after: { title: 'Public Meetup', startsAt: '2026-12-19T17:00:00Z', location: 'Civic Hall' },
+            createdAt: date,
+          },
+        ],
+      }),
+    }),
+  );
+
+  // Server suggestion for Events + local dismissal stored in browser local state
+  const eventsSuggestion = {
+    schemaVersion: 1,
+    suggestionId: 'sug-events-local',
+    name: 'Events planner',
+    description: 'Plan events',
+    modules: [EVENTS_PROTOCOL_URI],
+    recordCount: 2,
+    status: 'available',
+    createdAt: date,
+  };
+  let appsPayload = { apps: [] as any[], suggestions: [eventsSuggestion], accessRequired: false };
+  await page.route(url => url.pathname === '/api/background/apps', route =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(appsPayload) }),
+  );
+
+  mock.records.conversation.push({ id: 'conv-mask-ideas', title: 'Custom + Events', createdAt: date, updatedAt: date });
+  mock.records.message.push(
+    // 1. Unknown custom collection with paths named 'event' and 'task' -> MUST stay strictly label-only!
+    {
+      id: 'msg-custom',
+      conversationId: 'conv-mask-ideas',
+      role: 'assistant',
+      content: 'Saved custom collection items.',
+      savedModules: [CUSTOM_URI],
+      savedReceipts: [
+        { operationId: 'op-custom-ev', module: CUSTOM_URI, path: 'event', status: 'saved' },
+        { operationId: 'op-custom-task', module: CUSTOM_URI, path: 'task', status: 'saved' },
+      ],
+      createdAt: '2026-11-15T00:01:00Z',
+    },
+    // 2. Real Events save (eligible for app ideas)
+    {
+      id: 'msg-real-ev',
+      conversationId: 'conv-mask-ideas',
+      role: 'assistant',
+      content: 'Saved your meetup.',
+      savedModules: [EVENTS_PROTOCOL_URI],
+      savedReceipts: [{ operationId: 'op-ev-real', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
+      createdAt: '2026-11-15T00:02:00Z',
+    },
+    // 3. Later deletion carrying savedModules -> MUST NOT displace msg-real-ev's app ideas!
+    {
+      id: 'msg-later-del',
+      conversationId: 'conv-mask-ideas',
+      role: 'assistant',
+      content: 'Removed an old event.',
+      savedModules: [EVENTS_PROTOCOL_URI],
+      savedReceipts: [{ operationId: 'op-ev-del', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'deleted' }],
+      createdAt: '2026-11-15T00:03:00Z',
+    },
+  );
+
+  try {
+    await page.goto('/?conversation=conv-mask-ideas');
+    await expect.poll(() => clients.size).toBe(1);
+    const cards = page.locator('.inline-save-receipt-card');
+    await expect(cards).toHaveCount(3);
+
+    // Custom collection card leaks ZERO fields despite having path='event' and path='task'
+    const customCard = cards.nth(0);
+    await expect(customCard).toContainText('Saved 2 items in');
+    await expect(customCard).toContainText('Saved item in secret-journal');
+    await expect(customCard).not.toContainText('SECRET-CUSTOM-EVENT');
+    await expect(customCard).not.toContainText('PRIVATE-CLINIC');
+    await expect(customCard).not.toContainText('SECRET-CUSTOM-TASK');
+
+    // Earlier Events save STILL shows its rich row AND app ideas despite the later delete message!
+    const eventsCard = cards.nth(1);
+    await expect(eventsCard).toContainText('Public Meetup');
+    await expect(eventsCard).toContainText('Civic Hall');
+    await expect(eventsCard.getByRole('button', { name: 'My itinerary', exact: true })).toBeVisible();
+
+    // Dismiss 'sug-events-local' via the real local-state path, emit an SSE 'apps' event,
+    // navigate away & return -> ideas MUST stay suppressed (never reappear after refresh)!
+    await page.evaluate(async () => {
+      const { dismissSharedSuggestion } = await import('/src/workspace-stores.ts' as string);
+      await dismissSharedSuggestion('did:jwk:user', 'sug-events-local', true);
+    });
+    for (const res of clients) res.write('event: change\ndata: {"topic":"apps"}\n\n');
+    await expect(eventsCard.getByRole('button', { name: 'My itinerary', exact: true })).toHaveCount(0);
+    await expect(eventsCard.getByRole('button', { name: 'Event map', exact: true })).toHaveCount(0);
+  } finally {
+    for (const res of clients) res.end();
+    sseServer.close();
+  }
+});
+
+test('evicted running Undo shows Retry immediately without SSE, Share rejects 503 and unpublished Open app, post-gap receipts refresh, and appContext running builds suppress duplicate ideas', async ({ page }) => {
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
+  });
+  const clients = new Set<ServerResponse>();
+  const sseServer = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('event: ready\ndata: {}\n\n');
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+  });
+  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
+  );
+
+  // --- Part 1 (Finding H): Evict running undo with 55 newer jobs -> exact-ID fetch fails -> Retry appears with ZERO subsequent SSE ---
+  let undoStatus: 'running' | 'failed' = 'running';
+  let holdExactLookup = true;
+  let releaseExactLookup!: () => void;
+  const exactLookupGate = new Promise<void>(resolve => { releaseExactLookup = resolve; });
+  let undoJobId = 'job-undo-evict-h';
+  let recentJobs: any[] = [];
+
+  await page.route(url => url.pathname === '/api/background/jobs', route => {
+    if (route.request().method() === 'POST') {
+      const undoJob = {
+        id: undoJobId,
+        kind: 'workspace.undo',
+        status: 'running',
+        stage: 'running',
+        title: 'Undo saved item',
+        attempts: 1,
+        maxAttempts: 3,
+        createdAt: '2026-12-16T00:01:00Z',
+        updatedAt: '2026-12-16T00:01:00Z',
+        nextAttemptAt: '2026-12-16T00:01:00Z',
+      };
+      // Evict undoJob immediately behind 55 newer jobs on the next list read
+      recentJobs = Array.from({ length: 55 }, (_, i) => ({
+        id: `job-newer-${i}`,
+        kind: 'assistant.turn',
+        status: 'succeeded',
+        stage: 'completed',
+        title: `Newer ${i}`,
+        attempts: 1,
+        maxAttempts: 3,
+        createdAt: '2026-12-16T00:02:00Z',
+        updatedAt: '2026-12-16T00:02:00Z',
+        nextAttemptAt: '2026-12-16T00:02:00Z',
+      }));
+      return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job: undoJob }) });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jobs: recentJobs }) });
+  });
+  await page.route(`**/api/background/jobs/${undoJobId}`, async route => {
+    if (holdExactLookup) {
+      holdExactLookup = false;
+      await exactLookupGate;
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        job: {
+          id: undoJobId,
+          kind: 'workspace.undo',
+          status: undoStatus,
+          stage: undoStatus === 'failed' ? 'failed' : 'running',
+          title: 'Undo saved item',
+          attempts: 1,
+          maxAttempts: 3,
+          createdAt: '2026-12-16T00:01:00Z',
+          updatedAt: '2026-12-16T00:05:00Z',
+          nextAttemptAt: '2026-12-16T00:01:00Z',
+          ...(undoStatus === 'failed' ? { error: { code: 'UNDO_FAILED', message: 'DWN temporarily rejected undo.' } } : {}),
+        },
+      }),
+    });
+  });
+
+  // --- Part 2 (Findings I1, I2, J): Receipts resubscription gap + 503 Share + unpublished Open app + appContext running build ---
+  let receiptsCalls = 0;
+  let holdFirstReceipts = true;
+  let releaseFirstReceipts!: () => void;
+  const firstReceiptsGate = new Promise<void>(resolve => { releaseFirstReceipts = resolve; });
+  let receiptsPayload: any[] = [
+    {
+      id: 'rec-h-1',
+      operationId: 'op-h-undo',
+      jobId: 'turn-h',
+      module: EVENTS_PROTOCOL_URI,
+      path: 'event',
+      recordId: 'r-h-1',
+      operation: 'create',
+      after: { title: 'Initial Title', startsAt: '2026-12-19T09:00:00Z' },
+      createdAt: date,
+    },
+  ];
+  await page.route(url => url.pathname === '/api/background/receipts', async route => {
+    receiptsCalls += 1;
+    const callNum = receiptsCalls;
+    if (callNum === 1 && holdFirstReceipts) {
+      holdFirstReceipts = false;
+      await firstReceiptsGate;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: [] }) });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: receiptsPayload }) });
+  });
+
+  const livePublishedApp = {
+    ...mock.app,
+    appId: 'app-recheck-share',
+    name: 'Recheck Share App',
+    status: 'published',
+    currentVersion: 'v-recheck-1',
+    publishedVersion: 'v-recheck-1',
+    publishedUrl: 'https://recheck-share.on.briand.app',
+  };
+  let appsRouteMode: 'published' | '503' | 'unpublished' | 'deleted' = 'published';
+  await page.route(url => url.pathname === '/api/background/apps', route => {
+    if (appsRouteMode === '503') {
+      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Apps backend temporarily unavailable' }) });
+    }
+    const apps =
+      appsRouteMode === 'published'
+        ? [livePublishedApp]
+        : appsRouteMode === 'unpublished'
+          ? [{ ...livePublishedApp, status: 'preview', publishedVersion: undefined, publishedUrl: undefined }]
+          : [];
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps, suggestions: [], accessRequired: false }) });
+  });
+
+  const publishedJob = {
+    id: 'job-build-recheck-share',
+    kind: 'apps.build',
+    status: 'succeeded',
+    stage: 'completed',
+    title: 'Build Recheck Share App',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    result: { app: livePublishedApp, versionId: 'v-recheck-1', publicationRequested: true, publicationState: 'published' },
+    publicationJob: {
+      id: 'job-pub-recheck-share',
+      kind: 'apps.publish',
+      status: 'succeeded',
+      stage: 'completed',
+      title: 'Publish Recheck Share App',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: date,
+      updatedAt: date,
+      nextAttemptAt: date,
+      appContext: { buildJobId: 'job-build-recheck-share' },
+      result: { app: livePublishedApp, publication: { url: 'https://recheck-share.on.briand.app', deploymentId: 'dep-1', publishedAt: date } },
+    },
+  };
+  const activeContextBuild = {
+    id: 'job-build-appctx-running',
+    kind: 'apps.build',
+    status: 'running',
+    stage: 'writing_app',
+    title: 'Build From Message Context',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    appContext: { messageId: 'msg-recheck-main', conversationId: 'conv-recheck-a' },
+  };
+  recentJobs = [publishedJob, activeContextBuild];
+
+  mock.records.conversation.push(
+    { id: 'conv-recheck-a', title: 'Recheck Chat A', createdAt: date, updatedAt: date },
+    { id: 'conv-recheck-b', title: 'Recheck Chat B', createdAt: date, updatedAt: date },
+  );
+  mock.records.message.push(
+    {
+      id: 'msg-recheck-main',
+      conversationId: 'conv-recheck-a',
+      role: 'assistant',
+      content: 'Saved event with running context build.',
+      savedModules: [EVENTS_PROTOCOL_URI],
+      savedReceipts: [{ operationId: 'op-h-undo', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
+      createdAt: '2026-11-16T00:01:00Z',
+    },
+    {
+      id: 'msg-recheck-share',
+      conversationId: 'conv-recheck-a',
+      role: 'assistant',
+      content: 'Published app card.',
+      appBuildJobIds: ['job-build-recheck-share'],
+      createdAt: '2026-11-16T00:02:00Z',
+    },
+    {
+      id: 'msg-recheck-b',
+      conversationId: 'conv-recheck-b',
+      role: 'assistant',
+      content: 'Quiet chat B.',
+      createdAt: '2026-11-16T00:03:00Z',
+    },
+  );
+
+  try {
+    // 1. Finding I2: Hold initial /receipts read, leave chat A -> update receipt -> return BEFORE first read finishes -> must issue 2nd GET and hydrate!
+    await page.goto('/?conversation=conv-recheck-a');
+    await expect.poll(() => receiptsCalls).toBe(1);
+    await navigation(page);
+    await page.getByRole('button', { name: 'Recheck Chat B', exact: true }).click();
+    await expect(page.getByText('Quiet chat B.')).toBeVisible();
+    receiptsPayload[0].after.title = 'Post-Gap Fresh Event';
+    await navigation(page);
+    await page.getByRole('button', { name: 'Recheck Chat A', exact: true }).click();
+    await expect(page.getByText('Saved event with running context build.')).toBeVisible();
+    releaseFirstReceipts();
+
+    await expect.poll(() => receiptsCalls).toBe(2);
+    const receiptCard = page.locator('.inline-save-receipt-card');
+    await expect(receiptCard).toContainText('Post-Gap Fresh Event');
+
+    // 2. Finding J: Running build referencing msg-recheck-main via appContext suppresses duplicate idea chips!
+    await expect(receiptCard.getByRole('button', { name: 'My itinerary', exact: true })).toHaveCount(0);
+    await expect(receiptCard.getByRole('button', { name: 'Event map', exact: true })).toHaveCount(0);
+
+    // 3. Finding I1: Share 503 refuses to open stale QR; unpublished app removes Share, Published, and Open app; deletion closes Preview dialog!
+    const buildCard = page.getByRole('article', { name: 'App build' }).filter({ hasText: 'Recheck Share App' });
+    await expect(buildCard.getByRole('button', { name: 'Share app', exact: true })).toBeVisible();
+    await expect(buildCard.getByRole('link', { name: 'Open app' })).toBeVisible();
+
+    appsRouteMode = '503';
+    await buildCard.getByRole('button', { name: 'Share app', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: /Share/ })).toHaveCount(0);
+    await expect(buildCard.getByRole('alert')).toContainText(/temporarily unavailable/i);
+
+    appsRouteMode = 'unpublished';
+    for (const res of clients) res.write('event: change\ndata: {"topic":"apps"}\n\n');
+    await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
+    await expect(buildCard.getByRole('link', { name: 'Open app' })).toHaveCount(0);
+    await expect(buildCard.getByRole('status').first()).toContainText('Preview ready');
+
+    // Open Preview dialog then delete app via SSE -> open Preview dialog closes AND sample thumbnail disappears!
+    await buildCard.getByRole('button', { name: 'Preview app', exact: true }).click();
+    const previewDialog = page.getByRole('dialog', { name: 'Recheck Share App' });
+    await expect(previewDialog).toBeVisible();
+    appsRouteMode = 'deleted';
+    for (const res of clients) res.write('event: change\ndata: {"topic":"apps"}\n\n');
+    await expect(previewDialog).toBeHidden();
+    await expect(buildCard.getByRole('button', { name: /Preview Recheck Share App/ })).toHaveCount(0);
+    await expect(buildCard.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
+    await expect(buildCard.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
+    await expect(buildCard.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
+
+    // 4. Finding H: Start Undo -> evicted while running behind 55 jobs -> exact-ID fetch resolves as failed with NO further SSE -> Retry appears immediately!
+    await receiptCard.getByRole('button', { name: 'Undo', exact: true }).click();
+    await expect(receiptCard).toContainText('Undoing…');
+    undoStatus = 'failed';
+    releaseExactLookup();
+    await expect(receiptCard.getByRole('button', { name: 'Retry remaining undo', exact: true })).toBeVisible();
+    await expect(receiptCard).toContainText('DWN temporarily rejected undo.');
+  } finally {
+    for (const res of clients) res.end();
+    sseServer.close();
+  }
+});
+
+test('Apps page trailing 503 during Share refuses stale QR while preserving library list, and deleted chat draft hides Edit, Publish, and thumbnail across dialog close and reload', async ({ page }) => {
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
+  });
+  const clients = new Set<ServerResponse>();
+  const sseServer = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('event: ready\ndata: {}\n\n');
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+  });
+  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
+  );
+
+  const livePublished = {
+    ...mock.app,
+    appId: 'app-panel-share-503',
+    name: 'Panel Share Guard App',
+    status: 'published',
+    currentVersion: 'v-panel-1',
+    publishedVersion: 'v-panel-1',
+    publishedUrl: 'https://panel-share.on.briand.app',
+  };
+  const liveDraft = {
+    ...mock.app,
+    appId: 'app-chat-draft-del',
+    name: 'Chat Draft Delete App',
+    status: 'preview',
+    currentVersion: 'v-draft-1',
+    publishedVersion: undefined,
+    publishedUrl: undefined,
+  };
+
+  let appsFetchCount = 0;
+  let holdAtFetch = -1;
+  let fail503AtFetch = -1;
+  let releaseHeldAppsRead!: () => void;
+  const heldAppsGate = new Promise<void>(resolve => { releaseHeldAppsRead = resolve; });
+  let draftDeleted = false;
+
+  await page.route(url => url.pathname === '/api/background/apps', async route => {
+    appsFetchCount += 1;
+    const n = appsFetchCount;
+    if (n === holdAtFetch) {
+      holdAtFetch = -1;
+      await heldAppsGate;
+    }
+    if (n === fail503AtFetch) {
+      fail503AtFetch = -1;
+      return route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Apps backend temporarily unavailable' }),
+      });
+    }
+    const apps = draftDeleted ? [livePublished] : [livePublished, liveDraft];
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps, suggestions: [], accessRequired: false }) });
+  });
+
+  const draftBuildJob = {
+    id: 'job-draft-del-1',
+    kind: 'apps.build',
+    status: 'succeeded',
+    stage: 'completed',
+    title: 'Build Chat Draft Delete App',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    result: { app: liveDraft, versionId: 'v-draft-1', publicationRequested: false, publicationState: 'not_requested' },
+  };
+  mock.jobs.push(draftBuildJob);
+  mock.records.conversation.push({ id: 'conv-draft-del', title: 'Draft delete test', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-draft-del',
+    conversationId: 'conv-draft-del',
+    role: 'assistant',
+    content: 'Your draft preview is ready.',
+    appBuildJobIds: ['job-draft-del-1'],
+    createdAt: date,
+  });
+
+  try {
+    // 1. Finding #7a: On Apps page, SSE refresh is in flight (#2 succeeds), user clicks Share (queues #3 which returns 503)
+    //    -> Share dialog MUST NOT open stale QR alongside the 503 error, while library list stays visible!
+    await page.goto('/?view=apps');
+    await expect(page.getByText('Panel Share Guard App')).toBeVisible();
+    await expect.poll(() => clients.size).toBe(1);
+
+    const baselineCount = appsFetchCount;
+    holdAtFetch = baselineCount + 1;
+    fail503AtFetch = baselineCount + 2;
+    for (const res of clients) res.write('event: change\ndata: {"topic":"apps"}\n\n');
+    await expect.poll(() => appsFetchCount).toBe(baselineCount + 1);
+
+    await page
+      .getByRole('article')
+      .filter({ hasText: 'Panel Share Guard App' })
+      .getByRole('button', { name: 'Share app', exact: true })
+      .click();
+    releaseHeldAppsRead();
+    await expect.poll(() => appsFetchCount).toBe(baselineCount + 2);
+
+    await expect(page.getByRole('dialog', { name: /Share/ })).toHaveCount(0);
+    await expect(page.getByRole('alert')).toContainText(/temporarily unavailable/i);
+    await expect(page.getByText('Panel Share Guard App')).toBeVisible();
+
+    // 2. Finding #7b: Chat draft card -> open Preview -> delete draft via SSE -> Preview closes AND
+    //    Edit, Publish, Preview, and sample thumbnail ALL stay hidden (including after reload)!
+    await page.goto('/?conversation=conv-draft-del');
+    const draftCard = page.getByRole('article', { name: 'App build' }).filter({ hasText: 'Chat Draft Delete App' });
+    await expect(draftCard.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
+    await expect(draftCard.getByRole('button', { name: 'Edit app', exact: true })).toBeVisible();
+    await expect(draftCard.getByRole('button', { name: 'Publish app', exact: true })).toBeVisible();
+
+    await draftCard.getByRole('button', { name: 'Preview app', exact: true }).click();
+    const draftPreview = page.getByRole('dialog', { name: 'Chat Draft Delete App' });
+    await expect(draftPreview).toBeVisible();
+
+    draftDeleted = true;
+    for (const res of clients) res.write('event: change\ndata: {"topic":"apps"}\n\n');
+    await expect(draftPreview).toBeHidden();
+    await expect(draftCard.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
+    await expect(draftCard.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
+    await expect(draftCard.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
+    await expect(draftCard.getByRole('button', { name: /Preview Chat Draft Delete App/ })).toHaveCount(0);
+    await expect(draftCard.getByRole('status').first()).toContainText('App deleted');
+
+    await page.reload();
+    const draftCardReloaded = page.getByRole('article', { name: 'App build' }).filter({ hasText: 'Chat Draft Delete App' });
+    await expect(draftCardReloaded.getByRole('status').first()).toContainText('App deleted');
+    await expect(draftCardReloaded.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
+    await expect(draftCardReloaded.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
+  } finally {
+    for (const res of clients) res.end();
+    sseServer.close();
+  }
+});
+
+test('Finding #11: module proposal editor guards revision conflicts without overwriting another tab and supports enum options', async ({ page }) => {
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol)],
+  });
+  const clients = new Set<ServerResponse>();
+  const sseServer = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('event: ready\ndata: {}\n\n');
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+  });
+  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
+  );
+
+  const moduleUri = 'https://briand.app/modules/private/m0123456789abcdef01234567/v1';
+  const makeDraft = (title: string) => ({
+    version: 1,
+    title,
+    purpose: 'Track telescope targets and dated sessions.',
+    notFor: 'Hardware inventory.',
+    provenance: 'required',
+    types: [
+      {
+        name: 'target',
+        oneRecord: 'One celestial object',
+        description: 'Target record.',
+        identityKind: 'entity',
+        identity: ['targetId'],
+        updateRule: 'Update by targetId.',
+        missingValueRule: 'Omit unknown fields.',
+        fields: [
+          { name: 'targetId', kind: 'id', required: true, description: 'Catalog ID' },
+          { name: 'name', kind: 'text', required: true, description: 'Common name' },
+        ],
+      },
+    ],
+  });
+  const makeSummary = (revision: number, title: string, proposalHash: string, contractHash: string) => ({
+    proposalId: 'prop-finding11-test',
+    jobId: 'job-finding11-1',
+    revision,
+    status: 'pending',
+    title,
+    purpose: 'Track telescope targets and dated sessions.',
+    notFor: 'Hardware inventory.',
+    moduleUri,
+    proposalHash,
+    contractHash,
+    whyExistingFallShort: 'Bookmarks only keep URLs.',
+    alternatives: [{ module: 'https://enbox.id/modules/bookmarks/v1', label: 'Bookmarks', whyInsufficient: 'Links only.', lostInformation: ['seeing'] }],
+    types: [
+      {
+        name: 'target',
+        oneRecord: 'One celestial object',
+        identityKind: 'entity',
+        identity: ['targetId'],
+        updateRule: 'Update by targetId.',
+        missingValueRule: 'Omit unknown fields.',
+        columns: [
+          { name: 'targetId', kind: 'id', required: true, description: 'Catalog ID' },
+          { name: 'name', kind: 'text', required: true, description: 'Common name' },
+        ],
+        sampleRows: [{ targetId: 'demo-targetId-1', name: 'Sample name 1' }],
+      },
+    ],
+    links: [],
+    createdAt: date,
+    updatedAt: date,
+  });
+
+  let currentRev = 1;
+  const rev1Summary = makeSummary(1, 'Telescope observations', 'prop-hash-v1', 'contract-hash-v1');
+  const rev2Summary = makeSummary(2, 'Remote Tab Astronomy', 'prop-hash-v2', 'contract-hash-v2');
+  const makeJob = (summary: typeof rev1Summary) => ({
+    id: 'job-finding11-1',
+    kind: 'assistant.turn',
+    status: 'waiting_review',
+    stage: 'waiting_review',
+    title: 'Propose private collection',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    error: { code: 'MODULE_PROPOSAL_REVIEW_REQUIRED', message: 'Review private collection.' },
+    result: { moduleProposal: summary },
+  });
+  mock.jobs.push(makeJob(rev1Summary));
+
+  let decidedPayload: Record<string, any> | undefined;
+  await page.route('**/api/background/jobs/job-finding11-1/module-proposal', route => {
+    const summary = currentRev === 1 ? rev1Summary : rev2Summary;
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        proposal: summary,
+        revision: summary.revision,
+        draft: makeDraft(summary.title),
+        bundle: { id: 'custom_tele', label: summary.title, description: summary.purpose, source: 'imported', definition: { module: moduleUri, published: false, types: {}, structure: {} }, schemas: {} },
+        proposalHash: summary.proposalHash,
+        contractHash: summary.contractHash,
+      }),
+    });
+  });
+  await page.route('**/api/background/jobs/job-finding11-1/module-proposal/decide', async route => {
+    decidedPayload = JSON.parse(route.request().postData() ?? '{}');
+    const savedSummary = makeSummary(3, decidedPayload?.draft?.title ?? 'Saved', 'prop-hash-v3', 'contract-hash-v3');
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ job: makeJob(savedSummary) }),
+    });
+  });
+
+  try {
+    await page.goto('/?view=activity');
+    const card = page.getByRole('article', { name: /Private collection proposal/ });
+    await expect(card).toBeVisible();
+    await expect.poll(() => clients.size).toBe(1);
+
+    // 1. Open editor at rev 1 and type a local unsaved edit.
+    await card.getByRole('button', { name: /Edit/ }).click();
+    const titleInput = card.getByLabel('Collection title');
+    await expect(titleInput).toHaveValue('Telescope observations');
+    await titleInput.fill('Unsaved Local Title');
+
+    // 2. Another tab updates the job to rev 2 via SSE while editor stays mounted!
+    currentRev = 2;
+    const rev2Job = makeJob(rev2Summary);
+    mock.jobs.splice(mock.jobs.findIndex(j => j.id === 'job-finding11-1'), 1, rev2Job);
+    for (const res of clients) {
+      res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', detail: { jobs: [rev2Job] } })}\n\n`);
+    }
+
+    // Conflict banner appears, Save changes is disabled, and local edit stays visible for comparison!
+    await expect(card.getByRole('alert')).toContainText('Proposal updated to revision 2 in another view');
+    await expect(card.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    await expect(titleInput).toHaveValue('Unsaved Local Title');
+
+    // 3. Reload revision 2 -> loads remote title and re-enables Save changes.
+    await card.getByRole('button', { name: 'Reload revision 2' }).click();
+    await expect(titleInput).toHaveValue('Remote Tab Astronomy');
+    await expect(card.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+
+    // 4. Add an enum field: requires >= 2 comma-separated options before Add enables!
+    await card.getByPlaceholder('Add field name (camelCase)').fill('skyQuality');
+    await card.locator('.module-proposal-add-field select').selectOption('enum');
+    const addBtn = card.locator('.module-proposal-add-field button', { hasText: 'Add' });
+    await expect(addBtn).toBeDisabled();
+    const enumInput = card.getByPlaceholder('Options (comma-separated, min 2)');
+    await enumInput.fill('clear');
+    await expect(addBtn).toBeDisabled();
+    await enumInput.fill('clear, hazy, overcast');
+    await expect(addBtn).toBeEnabled();
+    await addBtn.click();
+
+    // 5. Save changes posts revision 2 hashes + new enum options (NEVER stale rev 1 draft!).
+    await card.getByRole('button', { name: 'Save changes' }).click();
+    await expect.poll(() => decidedPayload).toBeTruthy();
+    expect(decidedPayload!.revision).toBe(2);
+    expect(decidedPayload!.proposalHash).toBe('prop-hash-v2');
+    expect(decidedPayload!.contractHash).toBe('contract-hash-v2');
+    const addedField = decidedPayload!.draft.types[0].fields.find((fld: any) => fld.name === 'skyQuality');
+    expect(addedField?.enum).toEqual(['clear', 'hazy', 'overcast']);
+  } finally {
+    for (const res of clients) res.end();
+    sseServer.close();
+  }
 });

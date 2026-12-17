@@ -2,11 +2,12 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } fr
 import { ArrowLeft, ChevronRight, LoaderCircle, Search, Upload, UserPen } from 'lucide-react';
 import type { ProtocolDetail, ProtocolSummary } from '@briand/shared/record-schema';
 import { appBindingPaths } from '@briand/shared/personal-apps';
-import { MODULE_CATEGORIES, isPlatformModule, moduleCategory } from '@briand/shared/module-directory';
+import { MODULE_CATEGORIES, captureDescriptors, isPlatformModule, matchesModuleSearch, moduleCategory } from '@briand/shared/module-directory';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import type { CapturePolicy } from '@briand/shared/workspace-protocol';
 import { browserProtocols } from './enbox-client';
 import { backgroundApi, browserBackground, useBackgroundConnection } from './background-client';
+import { watchChanges } from './change-stream';
 import DataRecords from './DataRecords';
 import { BriandMark } from './BriandMark';
 import { ModuleStructure } from './ModuleStructure';
@@ -45,6 +46,10 @@ export default function DataDirectoryPanel({ connected, ownerDid, onConnect, ren
     catch { setPolicies([]); }
   }, [connected, ownerDid, revision, workspaceModuleKey]);
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (!connected || !ownerDid) return;
+    return watchChanges(ownerDid, 'directory', () => { void refresh(); });
+  }, [connected, ownerDid, refresh]);
   const refreshSelection = useCallback(async (detail?: ProtocolDetail) => {
     await refresh();
     onCatalogChanged?.();
@@ -106,6 +111,7 @@ export default function DataDirectoryPanel({ connected, ownerDid, onConnect, ren
     const bundles = Array.isArray(parsed) ? parsed : Array.isArray(parsed.modules) ? parsed.modules : [parsed];
     if (!bundles.length || bundles.length > 100) throw new Error('Import between one and 100 module definitions at a time.');
     for (const bundle of bundles) await browserProtocols.import(('definition' in bundle ? bundle : { definition: bundle, schemas: {} }) as Parameters<typeof browserProtocols.import>[0]);
+    void backgroundApi('/directory/notify', { method: 'POST' }).catch(() => {});
     await refresh(); onCatalogChanged?.();
     setNotice('Imported ' + bundles.length + (bundles.length === 1 ? ' module.' : ' modules.'));
   });
@@ -124,7 +130,7 @@ export default function DataDirectoryPanel({ connected, ownerDid, onConnect, ren
   const categories = MODULE_CATEGORIES.filter(name => listed.some(module => moduleCategory(module.protocol) === name));
   const term = search.trim().toLowerCase();
   const shown = listed.filter(module => (!category || moduleCategory(module.protocol) === category) &&
-    (module.label + ' ' + module.description + ' ' + moduleCategory(module.protocol)).toLowerCase().includes(term)).sort(directoryOrder);
+    matchesModuleSearch(module, term)).sort(directoryOrder);
   const available = shown.filter(module => !inNode(module));
   const lockedInstalled = listed.filter(module => module.installed === true && !hasAccess(module));
   const unlockInstalled = async () => act('unlock-all', async () => {
@@ -229,7 +235,7 @@ export default function DataDirectoryPanel({ connected, ownerDid, onConnect, ren
             )}
           </div>
         </div>
-        {selected.capturePaths?.length === 0 ? <p>{selected.workflow || 'Use the module editor for this collection.'}</p> :
+        {captureDescriptors(selected).length === 0 ? <p>{selected.workflow || 'Use the module editor for this collection.'}</p> :
           <label className="capture-policy"><strong>Saving from conversations</strong>
             <select aria-label="Capture policy" disabled={!!busy} value={policies.find(policy => policy.module === selected.protocol)?.mode ?? 'requested'} onChange={event => void policy(event.target.value as CapturePolicy['mode'])}>
               <option value="requested">Save when I ask</option><option value="review">Review every save</option><option value="automatic">Save routine data automatically</option><option value="disabled">Don’t save from chat</option>
@@ -237,7 +243,17 @@ export default function DataDirectoryPanel({ connected, ownerDid, onConnect, ren
           </label>}
         {appBindingPaths(selected).length > 0 && renderApp(selected.protocol)}
         <section className="module-records"><h3>Your records</h3>
-          {ownerDid && <DataRecords key={selected.protocol} detail={selected} owner={ownerDid} onAuthorized={() => void refreshSelection(selected)}/>}
+          {ownerDid && <DataRecords
+            key={selected.protocol}
+            detail={selected}
+            owner={ownerDid}
+            onAuthorized={() => void refreshSelection(selected)}
+            onOpenModule={protocol => {
+              const target = modules.find(item => item.protocol === protocol);
+              if (target) void select(target);
+            }}
+            onEditModule={onEditModule}
+          />}
         </section>
         <ModuleStructure detail={selected}/>
       </> : <div className="background-empty directory-placeholder"><BriandMark className="lively" size={84}/><h2>Choose a collection</h2><p>Open a collection to browse records and choose how Briand saves to it.</p></div>}</div>

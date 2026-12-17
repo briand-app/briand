@@ -15,6 +15,7 @@ import {
   type ModuleCaptureHints,
 } from '@briand/shared/module-directory';
 import { appModuleParentOptions } from '@briand/shared/personal-apps';
+import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { createTypedProtocol, findDirectoryBundle, iterateRecordPage } from '@briand/shared/typed-module';
 import {
@@ -136,11 +137,53 @@ export class BrowserProtocolService {
     if (uri && !await this.authorized(api, uri, access)) throw new BrowserProtocolError('Approve this browser’s access to the protocol in Enbox Wallet.', 403);
     return api;
   }
+  private sameCatalogContract(a: ProtocolBundle, b: ProtocolBundle): boolean {
+    return (
+      authoredModuleDefinitionsEqual(a.definition, b.definition) &&
+      browserCanonical(a.schemas) === browserCanonical(b.schemas) &&
+      (a.workflow ?? null) === (b.workflow ?? null) &&
+      browserCanonical(a.capture ?? null) === browserCanonical(b.capture ?? null)
+    );
+  }
   private async metadata<T>(kind: 'catalog' | 'opReceipt', key: string, expected?: Enbox) {
     const api = await this.access(DataProtocol.definition.module, expected);
     const hashed = await browserHash(key);
-    const page = await api.using(DataProtocol).records.query(kind, { from: api.connectedDid, filter: { tags: { key: hashed } }, pagination: { limit: 2 } });
-    if (page.records.length > 1) throw new BrowserProtocolError('This operation has conflicting metadata. Refresh and reconcile before continuing.', 409);
+    const page = await api.using(DataProtocol).records.query(kind, {
+      from: api.connectedDid,
+      filter: { tags: { key: hashed } },
+      pagination: { limit: kind === 'catalog' ? 20 : 2 },
+    });
+    if (page.records.length > 1) {
+      if (kind === 'catalog') {
+        const loaded: Array<{ record: (typeof page.records)[number]; data: BrowserMetadata; bundle: ProtocolBundle }> = [];
+        for (const rec of page.records) {
+          const data = await rec.value();
+          if (data.key !== hashed) throw new BrowserProtocolError('The stored operation metadata is inconsistent.');
+          const bundle = data.value as ProtocolBundle;
+          if (!bundle || !isObject(bundle.definition) || !isObject(bundle.schemas)) {
+            throw new BrowserProtocolError('This operation has conflicting metadata. Refresh and reconcile before continuing.', 409);
+          }
+          loaded.push({ record: rec, data, bundle });
+        }
+        const baseline = loaded[0].bundle;
+        if (!loaded.every(entry => this.sameCatalogContract(baseline, entry.bundle))) {
+          throw new BrowserProtocolError('This operation has conflicting metadata. Refresh and reconcile before continuing.', 409);
+        }
+        // Deterministic tie-break across concurrent tabs/importers: keep the canonical earliest record
+        // and prune identical-contract duplicates so only ONE physical catalog entry remains.
+        loaded.sort((a, b) =>
+          String((a.record as { dateCreated?: string }).dateCreated ?? '').localeCompare(
+            String((b.record as { dateCreated?: string }).dateCreated ?? ''),
+          ) || a.record.id.localeCompare(b.record.id),
+        );
+        const [winner, ...duplicates] = loaded;
+        for (const dup of duplicates) {
+          await api.dwn.records.delete({ from: api.connectedDid, recordId: dup.record.id }).catch(() => {});
+        }
+        return { record: winner.record, value: winner.data.value as T };
+      }
+      throw new BrowserProtocolError('This operation has conflicting metadata. Refresh and reconcile before continuing.', 409);
+    }
     const record = page.records[0];
     if (!record) return undefined;
     const data = await record.value();
@@ -155,7 +198,18 @@ export class BrowserProtocolService {
     bounded(data, 'Operation metadata', kind === 'catalog' ? 262144 : 65536);
     if (existing) await updateRemoteRecord(api, existing.record, new Blob([JSON.stringify(data)], { type: 'application/json' }));
     else await api.using(DataProtocol).records.create(kind, { from: api.connectedDid, data, tags: { key: hashed } });
-    const confirmed = await this.metadata(kind, key, api);
+    let confirmed = await this.metadata(kind, key, api);
+    if (
+      kind === 'catalog' &&
+      confirmed &&
+      browserCanonical(confirmed.value) !== browserCanonical(value) &&
+      isObject(confirmed.value) &&
+      isObject(value) &&
+      this.sameCatalogContract(confirmed.value as unknown as ProtocolBundle, value as unknown as ProtocolBundle)
+    ) {
+      await updateRemoteRecord(api, confirmed.record, new Blob([JSON.stringify(data)], { type: 'application/json' }));
+      confirmed = await this.metadata(kind, key, api);
+    }
     if (!confirmed || browserCanonical(confirmed.value) !== browserCanonical(value)) throw new BrowserProtocolError('The DWN did not confirm operation metadata. Retry before saving.', 503);
   }
   private async imports(expected?: Enbox): Promise<ProtocolBundle[]> {
@@ -282,7 +336,7 @@ export class BrowserProtocolService {
   async list(): Promise<ProtocolSummary[]> {
     let api: Enbox;
     try { api = await this.options.getEnbox(); } catch {
-      return this.mergeDirectoryBundles().map(bundle => ({ id: bundle.id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol: bundle.definition.module, source: bundle.source, authorized: false, installed: null, paths: protocolPaths(bundle).map(path => path.path) }));
+      return this.mergeDirectoryBundles().map(bundle => ({ id: bundle.id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, protocol: bundle.definition.module, source: bundle.source, authorized: false, installed: null, paths: protocolPaths(bundle).map(path => path.path) }));
     }
     if (this.listInFlight?.api === api) return this.listInFlight.promise;
     const promise = (async () => {
@@ -298,7 +352,7 @@ export class BrowserProtocolService {
           this.installation(api, protocol, authorized, bundle.definition.published === true, publishedInstalled),
           authorized ? this.lastWrite(api, protocol) : undefined,
         ]);
-        return { id: bundle.id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol, source: bundle.source,
+        return { id: bundle.id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, protocol, source: bundle.source,
           authorized, installed, ...(lastWrite ? { lastWrite } : {}), paths: protocolPaths(bundle).map(path => path.path) };
       });
     })();
@@ -323,12 +377,21 @@ export class BrowserProtocolService {
       : null;
     const installed = await this.installation(api, protocol, authorized, bundle.definition.published === true, publishedInstalled);
     const writable = authorized && await this.authorized(api, protocol, 'write');
-    return { id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, capturePaths: bundle.capturePaths, protocol, source: bundle.source,
+    return { id, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow, protocol, source: bundle.source,
       authorized, writable, installed, definition: bundle.definition, schemas: bundle.schemas, paths: protocolPaths(bundle) };
   }
   async authorize(id: string, access: ModuleAccess = 'write'): Promise<void> { await this.options.authorizeProtocol(await this.bundle(id), access); }
 
-  async import(input: { definition: ModuleDefinition; schemas?: Record<string, JsonSchema>; label?: string; description?: string; capture?: ModuleCaptureHints }): Promise<ProtocolDetail> {
+  async import(input: {
+    definition: ModuleDefinition;
+    schemas?: Record<string, JsonSchema>;
+    label?: string;
+    description?: string;
+    capture?: ModuleCaptureHints;
+    workflow?: string;
+    /** Explicit owner-confirmed in-place upgrade; allowed only when strictly additive. */
+    allowAdditiveUpgrade?: boolean;
+  }): Promise<ProtocolDetail> {
     if (!isObject(input) || !isObject(input.definition)) throw new BrowserProtocolError('Provide a protocol definition and its bundled JSON schemas.');
     bounded(input, 'Protocol bundle');
     if (isReservedModule(input.definition.module)) throw new BrowserProtocolError('This module is managed by the workspace and cannot be imported.');
@@ -361,27 +424,67 @@ export class BrowserProtocolService {
       if (!/^https?:\/\//.test(uri) || (typeof schema !== 'boolean' && !isObject(schema))) throw new BrowserProtocolError('Schema keys must be HTTP(S) identifiers.');
       await this.validate(schema, schemas, undefined, true);
     }
+    let workflow: string | undefined;
+    if (input.workflow !== undefined) {
+      if (typeof input.workflow !== 'string') throw new BrowserProtocolError('Workflow guidance must be text.');
+      const cleanedWorkflow = input.workflow.replace(/[\u0000-\u001F\u007F\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500);
+      if (cleanedWorkflow) workflow = cleanedWorkflow;
+    }
     const meta = sanitizeModuleMetadata(definition.metadata);
     const explicitLabel = typeof input.label === 'string' ? input.label.trim().slice(0, 100) : '';
     const explicitDescription = typeof input.description === 'string' ? input.description.trim().slice(0, 500) : '';
-    const bundle: ProtocolBundle = { id: 'custom_' + (await browserHash(definition.module)).slice(0, 20),
+    const validatedCapture = input.capture !== undefined ? validateCaptureHints(input.capture) : undefined;
+    const bundle: ProtocolBundle = {
+      id: 'custom_' + (await browserHash(definition.module)).slice(0, 20),
       label: explicitLabel || meta?.title || definition.module,
-      description: explicitDescription || meta?.description || 'Imported protocol definition.', definition, schemas, source: 'imported', ...(input.capture ? { capture: validateCaptureHints(input.capture) } : {}) };
+      description: explicitDescription || meta?.description || 'Imported protocol definition.',
+      definition,
+      schemas,
+      source: 'imported',
+      ...(workflow !== undefined ? { workflow } : {}),
+      ...(validatedCapture ? { capture: validatedCapture } : {}),
+    };
     try { browserTypedProtocol(bundle); } catch { throw new BrowserProtocolError('Cross-protocol attachment structures require a dedicated application.'); }
-    const all = [...PROTOCOL_CATALOG, ...await this.imports(api)];
-    const existing = all.find(item => item.definition.module === definition.module);
-    if (existing) {
-      if (!authoredModuleDefinitionsEqual(existing.definition, definition) || browserCanonical(existing.schemas) !== browserCanonical(schemas)) throw new BrowserProtocolError('This URI already identifies a different definition. Use a versioned URI.', 409);
-      if (existing.source === 'imported') {
-        const updated: ProtocolBundle = { ...existing, definition, label: bundle.label, description: bundle.description, ...(bundle.capture ? { capture: bundle.capture } : {}) };
-        if (!bundle.capture) delete updated.capture;
-        if (browserCanonical(existing) !== browserCanonical(updated)) await this.putMetadata('catalog', 'import:' + definition.module, updated, api);
+    const lockName = `briand:catalog-import:${api.connectedDid}:${await browserHash(definition.module)}`;
+    return withBrowserLock(lockName, async () => {
+      await this.access(DataProtocol.definition.module, api);
+      const all = [...PROTOCOL_CATALOG, ...await this.imports(api)];
+      const existing = all.find(item => item.definition.module === definition.module);
+      if (existing) {
+        const contractSame = this.sameCatalogContract(existing, bundle);
+        if (!contractSame) {
+          if (existing.source === 'imported' && input.allowAdditiveUpgrade === true) {
+            const check = isStrictlyAdditiveUpgrade(existing, bundle);
+            if (!check.additive) {
+              throw new BrowserProtocolError(
+                `Breaking schema changes cannot upgrade in place (${check.reasons[0] ?? 'incompatible change'}). Use a versioned URI.`,
+                409,
+              );
+            }
+          } else {
+            throw new BrowserProtocolError('This URI already identifies a different definition. Use a versioned URI.', 409);
+          }
+        }
+        if (existing.source === 'imported') {
+          const updated: ProtocolBundle = {
+            ...existing,
+            definition,
+            schemas: contractSame ? existing.schemas : bundle.schemas,
+            label: bundle.label,
+            description: bundle.description,
+            ...(bundle.workflow !== undefined ? { workflow: bundle.workflow } : {}),
+            ...(bundle.capture ? { capture: bundle.capture } : {}),
+          };
+          if (bundle.workflow === undefined) delete updated.workflow;
+          if (!bundle.capture) delete updated.capture;
+          if (browserCanonical(existing) !== browserCanonical(updated)) await this.putMetadata('catalog', 'import:' + definition.module, updated, api);
+        }
+        return this.describe(existing.id);
       }
-      return this.describe(existing.id);
-    }
-    if (all.filter(item => item.source === 'imported').length >= MAX_DIRECTORY_MODULES) throw new BrowserProtocolError(`This workspace already contains ${MAX_DIRECTORY_MODULES} imported modules.`);
-    await this.putMetadata('catalog', 'import:' + definition.module, bundle, api);
-    return this.describe(bundle.id);
+      if (all.filter(item => item.source === 'imported').length >= MAX_DIRECTORY_MODULES) throw new BrowserProtocolError(`This workspace already contains ${MAX_DIRECTORY_MODULES} imported modules.`);
+      await this.putMetadata('catalog', 'import:' + definition.module, bundle, api);
+      return this.describe(bundle.id);
+    });
   }
   private path(bundle: ProtocolBundle, path: string) {
     const descriptor = typeof path === 'string' ? protocolPaths(bundle).find(item => item.path === path) : undefined;

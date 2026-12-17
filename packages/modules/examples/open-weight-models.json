@@ -1,0 +1,835 @@
+{
+  "definition": {
+    "module": "https://briand.app/modules/examples/open-weight-models/v1",
+    "published": false,
+    "metadata": {
+      "title": "Open-weight models",
+      "description": "Compare LLM and multimodal AI releases, features, open weights, quantization, benchmarks, hardware requirements and leaderboard snapshots.",
+      "agentGuidance": "Use this private research collection to compare AI models with published weights. Keep personal devices, purchases, favorite links and stock holdings in their own collections. Store metadata, never weight files or access credentials. A release is one publisher checkpoint at a pinned revision. List its available representations as artifacts. Preserve upstream case in identifiers. Use a stable source ID plus revision for releaseId and a stable file/revision or content digest for artifactId. Save releases before related rows. Resolve releaseId and artifactId against this collection before writing. Keep unknown values absent. Use source.uri and source.observedAt for provenance on each row. Use immutable file or repository revisions. Record per-device peak memory and capacity in GiB. Use percent on a 0 to 100 scale, fraction on a 0 to 1 scale. Reuse an observation ID only to correct the same source row. Assign new resultId, runId or entryId for another evaluation, runtime configuration or ranking snapshot. Compare benchmark scores only within the same suite/version, split, metric, unit and protocol, including the same prompting and scoring method. Keep hardware measurements specific to one artifact, device configuration, engine and workload. Separate estimates and recommendations from measurements. A file size does not establish peak memory. Rank is meaningful only within the named board, category and snapshot. Never infer a global intelligence score or a license from availability."
+    },
+    "types": {
+      "release": {
+        "dataFormats": [
+          "application/json"
+        ],
+        "encryptionRequired": true,
+        "schema": "https://briand.app/modules/examples/open-weight-models/v1/schemas/release"
+      },
+      "artifact": {
+        "dataFormats": [
+          "application/json"
+        ],
+        "encryptionRequired": true,
+        "schema": "https://briand.app/modules/examples/open-weight-models/v1/schemas/artifact"
+      },
+      "benchmark": {
+        "dataFormats": [
+          "application/json"
+        ],
+        "encryptionRequired": true,
+        "schema": "https://briand.app/modules/examples/open-weight-models/v1/schemas/benchmark"
+      },
+      "runtime": {
+        "dataFormats": [
+          "application/json"
+        ],
+        "encryptionRequired": true,
+        "schema": "https://briand.app/modules/examples/open-weight-models/v1/schemas/runtime"
+      },
+      "ranking": {
+        "dataFormats": [
+          "application/json"
+        ],
+        "encryptionRequired": true,
+        "schema": "https://briand.app/modules/examples/open-weight-models/v1/schemas/ranking"
+      }
+    },
+    "structure": {
+      "release": {
+        "$size": {
+          "max": 65536
+        }
+      },
+      "artifact": {
+        "$size": {
+          "max": 65536
+        }
+      },
+      "benchmark": {
+        "$size": {
+          "max": 65536
+        }
+      },
+      "runtime": {
+        "$size": {
+          "max": 65536
+        }
+      },
+      "ranking": {
+        "$size": {
+          "max": 65536
+        }
+      }
+    }
+  },
+  "schemas": {
+    "https://briand.app/modules/examples/open-weight-models/v1/schemas/release": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "$id": "https://briand.app/modules/examples/open-weight-models/v1/schemas/release",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "releaseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "publisher": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "access": {
+          "type": "string",
+          "enum": [
+            "public",
+            "gated",
+            "unknown"
+          ]
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "import",
+                "measurement",
+                "derived"
+              ]
+            },
+            "uri": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "format": "uri",
+              "pattern": "^https://"
+            },
+            "observedAt": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 48,
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "kind",
+            "uri",
+            "observedAt"
+          ]
+        },
+        "family": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "releasedOn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10,
+          "format": "date"
+        },
+        "variant": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "baseReleaseIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "^\\S+$"
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "licenseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "architecture": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "parameters": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "activeParameters": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "contextTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "modalities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "releaseId",
+        "publisher",
+        "name",
+        "revision",
+        "access",
+        "source"
+      ],
+      "description": "One named model checkpoint at an exact revision. Parameters are counts, context is in tokens."
+    },
+    "https://briand.app/modules/examples/open-weight-models/v1/schemas/artifact": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "$id": "https://briand.app/modules/examples/open-weight-models/v1/schemas/artifact",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "artifactId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "releaseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "format": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "precision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "import",
+                "measurement",
+                "derived"
+              ]
+            },
+            "uri": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "format": "uri",
+              "pattern": "^https://"
+            },
+            "observedAt": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 48,
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "kind",
+            "uri",
+            "observedAt"
+          ]
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fileCount": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "artifactId",
+        "releaseId",
+        "format",
+        "precision",
+        "source"
+      ],
+      "description": "A downloadable representation of a release. Size is in bytes across all required files."
+    },
+    "https://briand.app/modules/examples/open-weight-models/v1/schemas/benchmark": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "$id": "https://briand.app/modules/examples/open-weight-models/v1/schemas/benchmark",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resultId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "releaseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "suite": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "suiteVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "split": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "metric": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "protocol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "higher",
+            "lower"
+          ]
+        },
+        "score": {
+          "type": "number"
+        },
+        "evaluator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "import",
+                "measurement",
+                "derived"
+              ]
+            },
+            "uri": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "format": "uri",
+              "pattern": "^https://"
+            },
+            "observedAt": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 48,
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "kind",
+            "uri",
+            "observedAt"
+          ]
+        },
+        "artifactId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "evaluatedOn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10,
+          "format": "date"
+        },
+        "sampleCount": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reportKind": {
+          "type": "string",
+          "enum": [
+            "author",
+            "independent",
+            "community",
+            "local"
+          ]
+        }
+      },
+      "required": [
+        "resultId",
+        "releaseId",
+        "suite",
+        "suiteVersion",
+        "split",
+        "metric",
+        "protocol",
+        "unit",
+        "direction",
+        "score",
+        "evaluator",
+        "source"
+      ],
+      "description": "One scored evaluation under a reproducible protocol, including its units and direction.",
+      "if": {
+        "properties": {
+          "unit": {
+            "const": "percent"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "score": {
+            "minimum": 0,
+            "maximum": 100
+          }
+        }
+      },
+      "else": {
+        "if": {
+          "properties": {
+            "unit": {
+              "const": "fraction"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "score": {
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      }
+    },
+    "https://briand.app/modules/examples/open-weight-models/v1/schemas/runtime": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "$id": "https://briand.app/modules/examples/open-weight-models/v1/schemas/runtime",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "artifactId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "measured",
+            "estimated",
+            "recommended"
+          ]
+        },
+        "engine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "engineVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "device": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "deviceCount": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "contextTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "batchSize": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "import",
+                "measurement",
+                "derived"
+              ]
+            },
+            "uri": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "format": "uri",
+              "pattern": "^https://"
+            },
+            "observedAt": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 48,
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "kind",
+            "uri",
+            "observedAt"
+          ]
+        },
+        "deviceMemoryGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "systemMemoryGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "peakDeviceMemoryGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "peakSystemMemoryGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "decodeTokensPerSecond": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "prefillTokensPerSecond": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "timeToFirstTokenMs": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "offload": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "cachePrecision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "runId",
+        "artifactId",
+        "kind",
+        "engine",
+        "engineVersion",
+        "device",
+        "deviceCount",
+        "contextTokens",
+        "batchSize",
+        "source"
+      ],
+      "description": "One inference configuration. Device capacity and peak memory are per device in GiB, system memory is host RAM.",
+      "if": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "peakDeviceMemoryGiB"
+              ]
+            },
+            {
+              "required": [
+                "peakSystemMemoryGiB"
+              ]
+            },
+            {
+              "required": [
+                "decodeTokensPerSecond"
+              ]
+            },
+            {
+              "required": [
+                "prefillTokensPerSecond"
+              ]
+            },
+            {
+              "required": [
+                "timeToFirstTokenMs"
+              ]
+            }
+          ]
+        }
+      },
+      "then": {
+        "anyOf": [
+          {
+            "required": [
+              "deviceMemoryGiB"
+            ]
+          },
+          {
+            "required": [
+              "systemMemoryGiB"
+            ]
+          }
+        ]
+      }
+    },
+    "https://briand.app/modules/examples/open-weight-models/v1/schemas/ranking": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "$id": "https://briand.app/modules/examples/open-weight-models/v1/schemas/ranking",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "releaseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "leaderboard": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "snapshot": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10,
+          "format": "date"
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "import",
+                "measurement",
+                "derived"
+              ]
+            },
+            "uri": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "format": "uri",
+              "pattern": "^https://"
+            },
+            "observedAt": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 48,
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "kind",
+            "uri",
+            "observedAt"
+          ]
+        },
+        "cohortSize": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "rating": {
+          "type": "number"
+        },
+        "methodologyUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri",
+          "pattern": "^https://"
+        }
+      },
+      "required": [
+        "entryId",
+        "releaseId",
+        "leaderboard",
+        "category",
+        "snapshot",
+        "rank",
+        "source"
+      ],
+      "description": "Position on one leaderboard, in one category and snapshot date. Ranks start at one."
+    }
+  },
+  "capture": {
+    "keywords": [
+      "open weight",
+      "LLM",
+      "artificial intelligence",
+      "AI models",
+      "model comparison",
+      "model catalog",
+      "Hugging Face",
+      "benchmark",
+      "quantization",
+      "hardware",
+      "GPU",
+      "VRAM",
+      "tokens per second",
+      "leaderboard",
+      "inference"
+    ],
+    "identityFields": {
+      "release": [
+        "releaseId"
+      ],
+      "artifact": [
+        "artifactId"
+      ],
+      "benchmark": [
+        "resultId"
+      ],
+      "runtime": [
+        "runId"
+      ],
+      "ranking": [
+        "entryId"
+      ]
+    },
+    "appViews": [
+      "table",
+      "chart"
+    ]
+  }
+}

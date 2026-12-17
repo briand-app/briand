@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { BriandUnit, VerifiedBriandToken } from './blind-token-verifier.js';
 
 const MS_PER_DAY = 86_400_000;
@@ -60,6 +60,7 @@ export function decimalUsdToMicros(decimalStr: string | null | undefined): numbe
 
 export class EntitlementLedger {
   private static readonly RESERVATION_TTL_MS = 10 * 60_000;
+  private static readonly REDEEM_RECEIPT_TTL_MS = 15 * 60_000;
   private static readonly DEFAULT_RESERVE_MICROS = 25_000;
   readonly db: DatabaseSync;
   private readonly now: () => number;
@@ -113,6 +114,14 @@ export class EntitlementLedger {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS redeem_receipts (
+        batch_hash TEXT PRIMARY KEY,
+        added_vm_days INTEGER NOT NULL,
+        added_llm_micros INTEGER NOT NULL,
+        vm_seat_expires_at TEXT,
+        llm_granted_micros INTEGER NOT NULL,
+        expires_at TEXT NOT NULL
       ) STRICT;
     `);
   }
@@ -190,10 +199,37 @@ export class EntitlementLedger {
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
     const dayIso = coarsenIsoToUtcDay(nowMs);
+    const batchFingerprint = tokens
+      .map(t => `${t.kid}:${t.nullifier}`)
+      .sort()
+      .join(',');
+    const batchHash = createHash('sha256').update(`${accountId}\0${batchFingerprint}`).digest('hex');
 
     return this.transaction(() => {
-      // Purge expired nullifiers opportunistically.
+      // Purge expired nullifiers and short-lived idempotency receipts opportunistically.
       this.db.prepare(`DELETE FROM blind_nullifiers WHERE expires_at <= ?`).run(nowIso);
+      this.db.prepare(`DELETE FROM redeem_receipts WHERE expires_at <= ?`).run(nowIso);
+
+      // Idempotent replay for the exact same authenticated account and token batch (e.g. lost HTTP reply).
+      const priorReceipt = this.db
+        .prepare(
+          `SELECT added_vm_days, added_llm_micros, vm_seat_expires_at, llm_granted_micros
+           FROM redeem_receipts WHERE batch_hash = ? AND expires_at > ? LIMIT 1`,
+        )
+        .get(batchHash, nowIso) as {
+        added_vm_days: number;
+        added_llm_micros: number;
+        vm_seat_expires_at: string | null;
+        llm_granted_micros: number;
+      } | undefined;
+      if (priorReceipt) {
+        return {
+          addedVmDays: Number(priorReceipt.added_vm_days),
+          addedLlmMicros: Number(priorReceipt.added_llm_micros),
+          vmSeatExpiresAt: priorReceipt.vm_seat_expires_at,
+          llmGrantedMicros: Number(priorReceipt.llm_granted_micros),
+        };
+      }
 
       for (const t of tokens) {
         const existing = this.db
@@ -255,6 +291,30 @@ export class EntitlementLedger {
           )
           .run(randomUUID(), accountId, g.kind, g.unit, g.amount, dayIso);
       }
+
+      // Retain the one-way batch receipt for the lifetime of the spent blind nullifiers (at least 15m)
+      // so lost-reply retries recover cleanly even after 15+ minutes or tab restarts, while remaining
+      // bound to the exact authenticated accountId + token batch hash.
+      let receiptExpiresMs = nowMs + EntitlementLedger.REDEEM_RECEIPT_TTL_MS;
+      for (const t of tokens) {
+        const tokenExpiryMs = Date.parse(t.redeemBefore);
+        if (Number.isFinite(tokenExpiryMs) && tokenExpiryMs > receiptExpiresMs) {
+          receiptExpiresMs = tokenExpiryMs;
+        }
+      }
+      const receiptExpiresAt = new Date(receiptExpiresMs).toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO redeem_receipts (batch_hash, added_vm_days, added_llm_micros, vm_seat_expires_at, llm_granted_micros, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(batch_hash) DO UPDATE SET
+             added_vm_days = excluded.added_vm_days,
+             added_llm_micros = excluded.added_llm_micros,
+             vm_seat_expires_at = excluded.vm_seat_expires_at,
+             llm_granted_micros = excluded.llm_granted_micros,
+             expires_at = excluded.expires_at`,
+        )
+        .run(batchHash, addedVmDays, addedLlmMicros, nextSeatIso, nextMicros, receiptExpiresAt);
 
       return {
         addedVmDays,

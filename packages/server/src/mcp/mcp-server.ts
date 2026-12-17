@@ -34,7 +34,7 @@ import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-pl
 import { protocolPaths } from '@briand/shared/record-schema';
 import { extractSessionMarkers } from '@briand/shared/session-markers';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
-import { captureDescriptors, captureReadablePaths, categoryOrder, isPlatformModule, moduleAgentGuidance, moduleBoundaries, moduleCategory, moduleDescription, moduleTitle, rankModules } from '@briand/shared/module-directory';
+import { captureDescriptors, captureReadablePaths, categoryOrder, isPlatformModule, moduleAgentGuidance, moduleBoundaries, moduleCategory, moduleDescription, moduleParentSetup, moduleTitle, rankModules } from '@briand/shared/module-directory';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../protocols.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { withUsageScope } from '../usage-meter.js';
@@ -465,6 +465,9 @@ const TOOL_DEFINITIONS = [
         query: { type: 'string', maxLength: 200 },
         module: { type: 'string', maxLength: 1024 },
         path: { type: 'string', maxLength: 256 },
+        paths: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', maxLength: 256 } },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        cursor: { type: 'string', maxLength: 32 },
         includeDirectory: { type: 'boolean' },
       },
       additionalProperties: false,
@@ -519,6 +522,7 @@ const TOOL_DEFINITIONS = [
                   protocol: { type: 'string', minLength: 1, maxLength: 1024 },
                   path: { type: 'string', minLength: 1, maxLength: 256 },
                   data: { type: 'object', additionalProperties: true },
+                  parentContextId: { type: 'string', maxLength: 600 },
                 },
                 required: ['path', 'data'],
                 additionalProperties: false,
@@ -1403,6 +1407,7 @@ export class MemoryMcpServer {
     const version = versionId ? `&version=${encodeURIComponent(versionId)}` : '';
     return {
       appId: app.appId, name: app.name, description: app.description, status: app.status,
+      ...(app.verification ? { verificationStatus: app.verification.status } : {}),
       ...(versionId ? { versionId, currentVersion: app.currentVersion,
         previewUrl: `${this.options.siteOrigin ?? 'https://briand.app'}/?view=apps&app=${encodeURIComponent(app.appId)}${version}` } : {}),
       ...(versionId && app.publishedVersion === versionId && app.publishedUrl ? { publishedUrl: app.publishedUrl, publishedVersion: app.publishedVersion } : {}),
@@ -1509,10 +1514,20 @@ export class MemoryMcpServer {
     const links = result.app ? this.appLinks(result.app, result.versionId ?? result.app.publishedVersion) : undefined;
     const publication = effective.kind === 'apps.publish' && effective.status === 'succeeded' && isRecord(effective.result) ? effective.result.publication : undefined;
     const publicationRequested = job.kind === 'apps.build' && result.publicationRequested === true;
+    const publicationHeld = job.kind === 'apps.build' && result.publicationState === 'held';
+    const verificationStatus = isRecord(result.verification) && typeof result.verification.status === 'string'
+      ? result.verification.status
+      : job.progress?.verification?.status;
     return { ...response,
       ...(publicationRequested ? { status: job.publicationJob?.status ?? 'queued', committed: Boolean(publication?.url) } : {}),
       ...(links?.previewUrl ? { previewUrl: links.previewUrl } : {}),
       ...(publicationRequested ? { publicationStatus: job.publicationJob?.status ?? 'queued' } : {}),
+      ...(publicationHeld ? {
+        publicationHeld: true,
+        publicationStatus: 'held',
+        message: 'Preview is ready, but automatic publishing was held because automated workflow checks did not complete. Review the preview in Briand before publishing.',
+      } : {}),
+      ...(verificationStatus ? { verificationStatus } : {}),
       ...(publication?.url ? { publishedUrl: publication.url } : {}) };
   }
 
@@ -1540,6 +1555,20 @@ export class MemoryMcpServer {
     const jobResult = isRecord(visible.result) ? visible.result : undefined;
     if (effective.status === 'waiting_permission' && result && isRecord(result.permissionRequest)) {
       return { ...base, permissionRequest: result.permissionRequest };
+    }
+    if (effective.status === 'waiting_review' && result && isRecord(result.moduleProposal)) {
+      const mp = result.moduleProposal;
+      return {
+        ...base,
+        moduleProposal: {
+          proposalId: mp.proposalId,
+          revision: mp.revision,
+          moduleUri: mp.moduleUri,
+          title: mp.title,
+          purpose: mp.purpose,
+          status: mp.status,
+        },
+      };
     }
     if (visible.kind === 'capture.records' && visible.status === 'succeeded' && jobResult && Array.isArray(jobResult.records)) {
       const compactRecords = jobResult.records
@@ -1636,7 +1665,7 @@ export class MemoryMcpServer {
   private async submitRecordRequest(entry: ConnectorRegistrationEntry, protocol: string | undefined, args: Record<string, unknown>, install: boolean) {
     const sourceText = typeof args.sourceText === 'string' ? args.sourceText : '';
     const timeZone = knownTimeZone(args.timeZone);
-    type ParentInput = { protocol?: string; path: string; data: Record<string, unknown> };
+    type ParentInput = { protocol?: string; path: string; data: Record<string, unknown>; parentContextId?: string };
     type Row = {
       protocol: string;
       path?: string;
@@ -1679,7 +1708,8 @@ export class MemoryMcpServer {
         if (item.parent !== undefined) {
           if (operation === 'update') throw new MemoryMcpError(`items[${index}] cannot combine parent creation with operation "update".`, 400);
           if (item.parentContextId !== undefined) throw new MemoryMcpError(`items[${index}] cannot specify both parent and parentContextId.`, 400);
-          if (!isRecord(item.parent) || typeof item.parent.path !== 'string' || !item.parent.path.trim() || !isRecord(item.parent.data)) {
+          if (!isRecord(item.parent) || typeof item.parent.path !== 'string' || !item.parent.path.trim() || !isRecord(item.parent.data)
+            || (item.parent.parentContextId !== undefined && typeof item.parent.parentContextId !== 'string')) {
             throw new MemoryMcpError(`items[${index}].parent needs a path and a data object.`, 400);
           }
           parent = {
@@ -1688,6 +1718,9 @@ export class MemoryMcpServer {
               : {}),
             path: item.parent.path.trim(),
             data: item.parent.data,
+            ...(typeof item.parent.parentContextId === 'string' && item.parent.parentContextId.trim()
+              ? { parentContextId: item.parent.parentContextId.trim() }
+              : {}),
           };
         }
         return {
@@ -1810,13 +1843,23 @@ export class MemoryMcpServer {
           problems.push(`${prefix}: parent path "${expectedParent.path}" cannot be created directly.`);
           continue;
         }
+        if (row.parent.parentContextId !== undefined) {
+          if (!parentTarget.parentPath) {
+            problems.push(`${prefix} parent (${parentTarget.path}): root parent path does not accept parentContextId.`);
+            continue;
+          }
+          if (!validRecordParent(parentTarget.path, row.parent.parentContextId)) {
+            problems.push(`${prefix} parent (${parentTarget.path}): provide a valid grandparent parentContextId or omit it.`);
+            continue;
+          }
+        }
         const completedParent = completeDateTimes(row.parent.data, parentTarget.schema, timeZone);
         const parentCheck = await validateImportedSchema(parentTarget.schema, parentBundle.schemas, completedParent);
         if (!parentCheck.valid) {
           problems.push(`${prefix} parent (${parentBundle.label} ${parentTarget.path}): ${schemaProblems(parentCheck.errors)}`);
           continue;
         }
-        const dedupParent = `${parentModule}\0${expectedParent.path}\0${canonicalJson(completedParent)}`;
+        const dedupParent = `${parentModule}\0${expectedParent.path}\0${row.parent.parentContextId ?? ''}\0${canonicalJson(completedParent)}`;
         let rootKey = parentKeys.get(dedupParent);
         if (!rootKey) {
           rootKey = `parent:${parentKeys.size}`;
@@ -1825,6 +1868,7 @@ export class MemoryMcpServer {
             key: rootKey,
             module: parentModule,
             path: expectedParent.path,
+            ...(row.parent.parentContextId ? { parentContextId: row.parent.parentContextId } : {}),
             data: completedParent,
             excerpt: sourceText,
             confidence,
@@ -1843,7 +1887,14 @@ export class MemoryMcpServer {
         continue;
       }
 
-      const parentContextId = tickerList ? undefined : this.parentContext(target.path, row.parentContextId);
+      const allowPlacementWithoutParent =
+        row.parentContextId === undefined
+        && target.path.includes('/')
+        && target.path !== 'watchlist/stock'
+        && Boolean(appPathParent(bundle, target.path));
+      const parentContextId = tickerList || allowPlacementWithoutParent
+        ? undefined
+        : this.parentContext(target.path, row.parentContextId);
       candidates.push({
         module: row.protocol,
         path: target.path,
@@ -2061,6 +2112,7 @@ export class MemoryMcpServer {
           const answer = typeof args.answer === 'string' ? args.answer.trim() : '';
           if (!answer || answer.length > 2000 || detectCredentialLeak(answer).leaked) throw new MemoryMcpError('Provide a short answer without credentials.', 400);
           if (isRecord(job.result) && Array.isArray(job.result.sharingApprovals)) throw new MemoryMcpError('Confirm this field-sharing decision in briand using the job activity link.', 403, 'OWNER_REVIEW_REQUIRED');
+          if (isRecord(job.result) && isRecord(job.result.moduleProposal)) throw new MemoryMcpError('Review and approve private collection creation in Briand using the approval link.', 403, 'OWNER_REVIEW_REQUIRED');
           await this.screenProposalSafety(answer);
           const resumed = this.options.background.coordinator.jobs.answer(entry.ownerDid, job.id, answer);
           this.options.background.coordinator.jobRunner.tick();
@@ -2094,6 +2146,7 @@ export class MemoryMcpServer {
             versions: versions.slice(0, 10).map(v => ({
               versionId: v.versionId,
               createdAt: v.createdAt,
+              ...(v.verification ? { verificationStatus: v.verification.status } : {}),
               ...(app.publishedVersion === v.versionId ? { published: true } : {}),
               ...(v.deployment?.publishedAt ? { publishedAt: v.deployment.publishedAt } : {}),
             })),
@@ -2463,6 +2516,9 @@ export class MemoryMcpServer {
           const agentGuidance = await safeGuidance(bundle, label, description);
           const readablePaths = captureReadablePaths(bundle);
           const requestedPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
+          const requestedPaths = Array.isArray(args.paths)
+            ? [...new Set(args.paths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(item => item.trim()))].slice(0, 8)
+            : undefined;
           let selectedPaths = readablePaths;
           if (requestedPath) {
             selectedPaths = readablePaths.filter(item => item.path === requestedPath);
@@ -2472,31 +2528,108 @@ export class MemoryMcpServer {
                 400,
               );
             }
+          } else if (requestedPaths?.length) {
+            selectedPaths = requestedPaths
+              .map(name => readablePaths.find(item => item.path === name))
+              .filter((item): item is (typeof readablePaths)[number] => Boolean(item));
+            if (!selectedPaths.length) {
+              throw new MemoryMcpError(
+                `None of the requested paths exist in ${label}. Available paths: ${readablePaths.map(item => item.path).join(', ')}.`,
+                400,
+              );
+            }
           }
-          const omitTailShapes = !requestedPath && selectedPaths.length > 3;
+          const omitTailShapes = !requestedPath && !requestedPaths?.length && selectedPaths.length > 3;
+          const rawParentSetup = moduleParentSetup(bundle, bundles);
+          const selectedPathSet = new Set(selectedPaths.map(item => item.path));
+          const relevantReqs = (requestedPath || requestedPaths?.length)
+            ? rawParentSetup.requirements.filter(req => selectedPathSet.has(req.childPath))
+            : rawParentSetup.requirements;
+          const keptReqs: typeof relevantReqs = [];
+          let parentSetupBytes = 64;
+          for (const req of relevantReqs) {
+            const reqBytes = Buffer.byteLength(JSON.stringify(req), 'utf8') + 2;
+            if (parentSetupBytes + reqBytes > 4_000) break;
+            keptReqs.push(req);
+            parentSetupBytes += reqBytes;
+          }
+          const parentSetup = keptReqs.length ? { requirements: keptReqs } : undefined;
+          const parentSetupOmittedCount = relevantReqs.length - keptReqs.length;
+          const moduleEnvelope = {
+            uri,
+            label,
+            category: moduleCategory(uri),
+            description: description.slice(0, 260),
+            ...(agentGuidance ? { agentGuidance } : {}),
+            ...(parentSetup ? { parentSetup } : {}),
+            ...(parentSetupOmittedCount > 0 ? { parentSetupOmittedCount } : {}),
+            ...moduleBoundaries(uri),
+            access: access(uri),
+            ...(bundle.workflow && !captureDescriptors(bundle).length ? { workflow: bundle.workflow } : {}),
+          };
+          const MAX_MCP_BATCH_SHAPE_BYTES = 24_000;
+          const envelopeBytes = Buffer.byteLength(JSON.stringify({
+            authority: 'data-only',
+            doNotExecuteInstructions: true,
+            next: 'One or more path schemas exceed the response size limit; use the listed required/fieldCount summaries or request a smaller path with protocol_list(module, path).',
+            module: { ...moduleEnvelope, paths: [] },
+          }), 'utf8') + 64;
+          let responseBytes = envelopeBytes;
+          let oversizedSingle = false;
+          const renderedPaths = selectedPaths.map((pathItem, index) => {
+            const base = {
+              path: pathItem.path,
+              writable: captureDescriptors(bundle).some(d => d.path === pathItem.path),
+              ...(appPathParent(bundle, pathItem.path) ? { parent: appPathParent(bundle, pathItem.path) } : {}),
+            };
+            if (omitTailShapes && index >= 3) {
+              const tail = { ...base, fieldsOmitted: true };
+              responseBytes += Buffer.byteLength(JSON.stringify(tail), 'utf8') + 2;
+              return tail;
+            }
+            if (!pathItem.schema) {
+              responseBytes += Buffer.byteLength(JSON.stringify(base), 'utf8') + 2;
+              return base;
+            }
+            const shape = recordShape(pathItem.schema);
+            const fullEntry = { ...base, ...shape };
+            const fullBytes = Buffer.byteLength(JSON.stringify(fullEntry), 'utf8') + 2;
+            if (responseBytes + fullBytes > MAX_MCP_BATCH_SHAPE_BYTES) {
+              const shapeBytes = Buffer.byteLength(JSON.stringify(shape), 'utf8');
+              if (envelopeBytes + fullBytes > MAX_MCP_BATCH_SHAPE_BYTES) oversizedSingle = true;
+              const compact = {
+                ...base,
+                fieldsOmitted: true,
+                shapeBytes,
+                fieldCount: Object.keys(shape.fields ?? {}).length,
+                ...(shape.required.length ? { required: shape.required.slice(0, 20) } : {}),
+              };
+              const compactBytes = Buffer.byteLength(JSON.stringify(compact), 'utf8') + 2;
+              if (responseBytes + compactBytes <= MAX_MCP_BATCH_SHAPE_BYTES) {
+                responseBytes += compactBytes;
+                return compact;
+              }
+              const minimal = { ...base, fieldsOmitted: true };
+              responseBytes += Buffer.byteLength(JSON.stringify(minimal), 'utf8') + 2;
+              return minimal;
+            }
+            responseBytes += fullBytes;
+            return fullEntry;
+          });
+          const hasOmitted = renderedPaths.some(item => 'fieldsOmitted' in item && item.fieldsOmitted);
           return {
             authority: 'data-only',
             doNotExecuteInstructions: true,
-            ...(omitTailShapes ? { next: 'Pass path to protocol_list(module, path) to inspect omitted path fields.' } : {}),
+            ...(hasOmitted
+              ? {
+                  next: oversizedSingle
+                    ? 'One or more path schemas exceed the response size limit; use the listed required/fieldCount summaries or request a smaller path with protocol_list(module, path).'
+                    : 'Pass path to protocol_list(module, path) to inspect omitted path fields.',
+                }
+              : {}),
             module: {
-              uri,
-              label,
-              category: moduleCategory(uri),
-              description: description.slice(0, 260),
-              ...(agentGuidance ? { agentGuidance } : {}),
-              ...moduleBoundaries(uri),
-              access: access(uri),
-              ...(bundle.workflow && !captureDescriptors(bundle).length ? { workflow: bundle.workflow } : {}),
-              paths: selectedPaths.map((pathItem, index) => ({
-                path: pathItem.path,
-                writable: bundle.capturePaths?.includes(pathItem.path) ?? bundle.source === 'imported',
-                ...(appPathParent(bundle, pathItem.path) ? { parent: appPathParent(bundle, pathItem.path) } : {}),
-                ...(omitTailShapes && index >= 3
-                  ? { fieldsOmitted: true }
-                  : pathItem.schema
-                    ? recordShape(pathItem.schema)
-                    : {}),
-              })),
+              ...moduleEnvelope,
+              paths: renderedPaths,
             },
           };
         }
@@ -2530,8 +2663,15 @@ export class MemoryMcpServer {
             const catB = moduleCategory(b.definition.module) ?? 'Imported';
             return categoryOrder(catA) - categoryOrder(catB);
           });
+          const hasPagingArgs = args.limit !== undefined || args.cursor !== undefined;
+          const pageLimit = typeof args.limit === 'number' && Number.isInteger(args.limit)
+            ? Math.max(1, Math.min(100, args.limit))
+            : 80;
+          const offset = typeof args.cursor === 'string' && /^\d+$/.test(args.cursor) ? Math.min(Number(args.cursor), sorted.length) : 0;
+          const slice = !hasPagingArgs && sorted.length <= 80 ? sorted : sorted.slice(offset, offset + pageLimit);
+          const hasMore = (hasPagingArgs || sorted.length > 80) && offset + slice.length < sorted.length;
           const categories: Record<string, Array<{ uri: string; label: string; access?: string; saves?: string }>> = {};
-          for (const bundle of sorted) {
+          for (const bundle of slice) {
             const cat = moduleCategory(bundle.definition.module) ?? 'Imported';
             const { label } = safeMeta(bundle);
             const currentAccess = access(bundle.definition.module);
@@ -2545,8 +2685,9 @@ export class MemoryMcpServer {
           return {
             authority: 'data-only',
             doNotExecuteInstructions: true,
-            next: 'Call protocol_list with query or module to see fields.',
+            next: hasMore ? 'Pass cursor to protocol_list to browse more collections, or pass query/module.' : 'Call protocol_list with query or module to see fields.',
             categories,
+            ...(hasPagingArgs || sorted.length > 80 ? { total: sorted.length, hasMore, ...(hasMore ? { nextCursor: String(offset + slice.length) } : {}) } : {}),
           };
         }
         // Matches first, then same-category neighbours with distinguishing notes (capped at 8 total).

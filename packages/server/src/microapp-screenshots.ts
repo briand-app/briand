@@ -10,6 +10,7 @@ import {
   type AppPreviewScreenshot,
   type AppRuntimeCheck,
   type AppRuntimeCheckResult,
+  type AppVerificationSummary,
 } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
@@ -49,6 +50,7 @@ export interface AppPreviewCaptureReport {
   issues: AppRuntimeIssue[];
   checks: AppRuntimeCheckResult[];
   timedOut: boolean;
+  verification: AppVerificationSummary;
 }
 
 const RUNAWAY_SAME_URL_THRESHOLD = 6;
@@ -605,8 +607,8 @@ export async function captureAppPreviewsWithReport(
   },
 ): Promise<AppPreviewCaptureReport> {
   const verificationChecks = sanitizeAppVerificationChecks(options?.verificationChecks);
-  const defaultTimeout = verificationChecks.length > 0 ? 55_000 : DEFAULT_TIMEOUT_MS;
-  const timeoutMs = Math.max(5_000, options?.timeoutMs ?? defaultTimeout);
+  const defaultTimeout = verificationChecks.length > 0 ? 85_000 : DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Math.max(100, options?.timeoutMs ?? defaultTimeout);
   const maxScreenshots = Math.max(1, Math.min(MAX_PREVIEW_SCREENSHOTS, options?.maxScreenshots ?? MAX_PREVIEW_SCREENSHOTS));
 
   let timedOut = false;
@@ -629,6 +631,84 @@ export async function captureAppPreviewsWithReport(
   };
   let uncaughtErrorCount = 0;
   let latestUncaughtError: string | undefined;
+
+  const requestedCheckIds = verificationChecks.map(check => check.id);
+  const requireMobileView = maxScreenshots >= 2;
+  const requireConnectView = options?.requireWalletUi === true;
+  let desktopViewCompleted = false;
+  let mobileViewCompleted = false;
+  let connectViewCompleted = false;
+  let infrastructureError: { code: string; message: string } | undefined;
+
+  const buildReport = (): AppPreviewCaptureReport => {
+    const sanitizedShots = sanitizePreviewScreenshots(shots);
+    const requiredViews: Array<{ id: string; completed: boolean }> = [
+      { id: 'desktop-overview', completed: desktopViewCompleted },
+      ...(requireMobileView ? [{ id: 'mobile-overview', completed: mobileViewCompleted }] : []),
+      ...(requireConnectView ? [{ id: 'connect-screen', completed: connectViewCompleted }] : []),
+    ];
+    const structuralBlocking = issues.filter(item => item.severity === 'error' && item.code !== 'INTENT_CHECK_FAILED');
+    const executedCheckIds = checkResults.map(item => item.id);
+    const passedCheckIds = checkResults.filter(item => item.passed).map(item => item.id);
+    const failedChecks = checkResults
+      .filter(item => !item.passed)
+      .map(item => ({
+        id: item.id,
+        kind: item.failureKind ?? 'assertion_failed',
+        summary: (item.detail ?? 'Verification check failed.').replace(/\s+/g, ' ').trim().slice(0, 240),
+      }));
+    const allRequiredViewsCompleted = requiredViews.every(view => view.completed);
+    const allRequestedChecksExecuted =
+      requestedCheckIds.length === 0 || executedCheckIds.length >= requestedCheckIds.length;
+    const structuralPassed = structuralBlocking.length === 0 && allRequiredViewsCompleted && !infrastructureError && !timedOut;
+
+    let resolvedInfra = infrastructureError;
+    if (!resolvedInfra && timedOut) {
+      resolvedInfra = {
+        code: 'APP_VERIFICATION_TIMEOUT',
+        message: 'Headless app verification timed out before completing all required checks.',
+      };
+    } else if (!resolvedInfra && structuralBlocking.length === 0 && (!allRequiredViewsCompleted || !allRequestedChecksExecuted)) {
+      const missing = requiredViews.filter(view => !view.completed).map(view => view.id);
+      resolvedInfra = {
+        code: 'APP_VERIFIER_UNAVAILABLE',
+        message: missing.length
+          ? `Headless app verification did not complete required views (${missing.join(', ')}).`
+          : `Headless app verification completed ${executedCheckIds.length} of ${requestedCheckIds.length} requested workflow checks.`,
+      };
+    }
+
+    let status: AppVerificationSummary['status'];
+    if (resolvedInfra) {
+      status = 'unavailable';
+    } else if (structuralBlocking.length > 0) {
+      status = 'failed';
+    } else if (failedChecks.length === 0) {
+      status = 'verified';
+    } else if (failedChecks.every(check => check.kind === 'target_not_found')) {
+      status = 'workflow_unverified';
+    } else {
+      status = 'failed';
+    }
+
+    return {
+      previews: sanitizedShots,
+      issues,
+      checks: checkResults,
+      timedOut,
+      verification: {
+        status,
+        structuralPassed,
+        requiredViews,
+        requestedCheckIds,
+        executedCheckIds,
+        passedCheckIds,
+        failedChecks,
+        timedOut,
+        ...(resolvedInfra ? { infrastructureError: resolvedInfra } : {}),
+      },
+    };
+  };
 
   let demoDisplayTokens: string[] = [];
   let demoRecordCount = 0;
@@ -662,7 +742,7 @@ export async function captureAppPreviewsWithReport(
       ...(executablePath ? { executablePath } : {}),
       args: CHROMIUM_ARGS,
     });
-    if (timedOut) return { previews: sanitizePreviewScreenshots(shots), issues, checks: checkResults, timedOut };
+    if (timedOut) return buildReport();
 
     const seenHashes = new Set<string>();
     let totalBytes = 0;
@@ -741,7 +821,7 @@ export async function captureAppPreviewsWithReport(
 
     await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
     await waitForAppSettled(page, 600);
-    if (timedOut) return { previews: sanitizePreviewScreenshots(shots), issues, checks: checkResults, timedOut };
+    if (timedOut) return buildReport();
 
     const renderedWorkspaceTexts: string[] = [];
     const inspectMapMarkers = async (viewLabel: string) => {
@@ -788,7 +868,8 @@ export async function captureAppPreviewsWithReport(
     }
 
     // 1. Desktop overview (sample data).
-    await takeShot(page, 'desktop-overview', 'Desktop · Overview (sample data)', 'desktop', DESKTOP_VIEWPORT);
+    const desktopCaptured = await takeShot(page, 'desktop-overview', 'Desktop · Overview (sample data)', 'desktop', DESKTOP_VIEWPORT);
+    if (desktopCaptured && desktopHealth) desktopViewCompleted = true;
 
     // 2. Mobile responsive overview (390x844, same loaded page — instant media-query + ResizeObserver layout).
     if (shots.length < maxScreenshots && !timedOut) {
@@ -809,7 +890,8 @@ export async function captureAppPreviewsWithReport(
           message: `Mobile layout (${MOBILE_VIEWPORT.width}x${MOBILE_VIEWPORT.height}) overflows horizontally by ${mobileHealth.mobileOverflowPx}px (scrollWidth ${mobileHealth.scrollWidth}px vs viewport ${mobileHealth.innerWidth}px). Collapse multi-column layouts below 768px and set min-width: 0 on flex/grid children.`,
         });
       }
-      await takeShot(page, 'mobile-overview', 'Mobile · Overview (sample data)', 'mobile', MOBILE_VIEWPORT);
+      const mobileCaptured = await takeShot(page, 'mobile-overview', 'Mobile · Overview (sample data)', 'mobile', MOBILE_VIEWPORT);
+      if (mobileCaptured && mobileHealth) mobileViewCompleted = true;
       await page.setViewportSize(DESKTOP_VIEWPORT).catch(() => {});
       await page.waitForTimeout(250);
     }
@@ -900,8 +982,8 @@ export async function captureAppPreviewsWithReport(
       await takeShot(page, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT, { allowDuplicate: true });
     }
 
-    // 5. Connect / Welcome splash screen (when the app renders a distinct splash).
-    if (shots.length < maxScreenshots && !timedOut) {
+    // 5. Connect / Welcome splash screen (always checked when requireWalletUi is enabled).
+    if ((shots.length < maxScreenshots || requireConnectView) && !timedOut) {
       try {
         await page.emulateMedia({ colorScheme: 'light' }).catch(() => {});
         await page.evaluate(() => {
@@ -925,11 +1007,24 @@ export async function captureAppPreviewsWithReport(
                 message: 'Disconnected connect screen (/?demo=1&splash=1) rendered without a visible Connect button. Render an app-themed splash screen with a visible button calling wallet.connect() when !wallet.connected && !wallet.demo.',
               });
             }
+            if (splashHealth) connectViewCompleted = true;
           }
-          await takeShot(page, 'connect-screen', 'Connect screen', 'desktop', DESKTOP_VIEWPORT);
+          if (shots.length < maxScreenshots) {
+            await takeShot(page, 'connect-screen', 'Connect screen', 'desktop', DESKTOP_VIEWPORT);
+          }
         }
-      } catch {
-        // Optional splash capture should never discard already-captured demo views.
+      } catch (error) {
+        const isTimeoutErr =
+          timedOut ||
+          (error instanceof Error && (error.name === 'TimeoutError' || /timeout \d+ms exceeded/i.test(error.message)));
+        if (isTimeoutErr) timedOut = true;
+        if (requireConnectView || isTimeoutErr) {
+          const msg = error instanceof Error ? error.message.split('\n')[0] : 'Connect screen verification failed.';
+          infrastructureError ??= {
+            code: timedOut ? 'APP_VERIFICATION_TIMEOUT' : 'APP_VERIFIER_UNAVAILABLE',
+            message: `Connect screen verification failed: ${msg.slice(0, 180)}`,
+          };
+        }
       }
     }
 
@@ -954,19 +1049,18 @@ export async function captureAppPreviewsWithReport(
       }
     }
 
-    return {
-      previews: sanitizePreviewScreenshots(shots),
-      issues,
-      checks: checkResults,
-      timedOut,
+    return buildReport();
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message.split('\n')[0] : String(error);
+    const isTimeoutErr =
+      timedOut ||
+      (error instanceof Error && (error.name === 'TimeoutError' || /timeout \d+ms exceeded/i.test(error.message)));
+    if (isTimeoutErr) timedOut = true;
+    infrastructureError ??= {
+      code: timedOut ? 'APP_VERIFICATION_TIMEOUT' : 'APP_VERIFIER_UNAVAILABLE',
+      message: `Headless app verifier failed: ${rawMsg.replace(/\s+/g, ' ').trim().slice(0, 200)}`,
     };
-  } catch {
-    return {
-      previews: sanitizePreviewScreenshots(shots),
-      issues,
-      checks: checkResults,
-      timedOut,
-    };
+    return buildReport();
   } finally {
     clearTimeout(timer);
     if (context) {

@@ -3,6 +3,7 @@ import sharp from 'sharp';
 import { combinedWait, confirmedWatchlistAnswer, isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, requestedAppChange, requestedPublication } from './background-chat.js';
 import { moduleDirectory } from '@briand/shared/module-directory';
 import { ATTACHMENT_PROTOCOL_URI, AttachmentProtocol } from '@briand/shared/attachment-protocol';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
@@ -501,15 +502,17 @@ test('explicit non-prefix saves pass directRequest and app_build falls back to c
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });
 
-test('identity document analysis crops the holder portrait to DWN, links sources on identity-documents, and attaches to the reply', async () => {
+test('identity document analysis crops the holder portrait to DWN, links portable files/v1 sources on identity-documents, and attaches to the reply', async () => {
   const f = await createBackgroundDwnHarness();
   const ID_BUNDLE = moduleDirectory().find(m => m.bundle.id === 'identity-documents')!.bundle;
+  const FILES_BUNDLE = moduleDirectory().find(m => m.bundle.definition.module === FILES_PROTOCOL_URI)!.bundle;
   await f.approveModule(ID_BUNDLE);
+  await f.approveModule(FILES_BUNDLE);
   const dwn = new BackgroundDwnStore({
     ownerDid: f.owner.did.uri,
     path: join(f.dir, 'id-portrait-outbox.sqlite'),
     acquire: f.acquire,
-    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === ID_BUNDLE.definition.module ? ID_BUNDLE : undefined),
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? moduleDirectory().find(m => m.bundle.definition.module === module)?.bundle,
   });
   const ledger = new BackgroundJobLedger({ path: join(f.dir, 'id-portrait-jobs.sqlite'), secret: 'id-portrait-secret-at-least-32-bytes-long' });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
@@ -585,10 +588,12 @@ test('identity document analysis crops the holder portrait to DWN, links sources
     assert.equal(reviews.length, 1);
     const sources = (reviews[0].candidate.data.sources ?? []) as Array<{ recordId: string; moduleUri?: string; modulePath?: string }>;
     assert.equal(sources.length, 2, 'sources links both extracted portrait and source document');
-    assert.ok(sources.some(s => s.recordId === uploadedId && s.moduleUri === ATTACHMENT_PROTOCOL_URI && s.modulePath === 'attachment'));
-    const portraitSource = sources.find(s => s.recordId !== uploadedId)!;
-    assert.equal(portraitSource.moduleUri, ATTACHMENT_PROTOCOL_URI);
-    assert.equal(portraitSource.modulePath, 'attachment');
+    for (const sourceRef of sources) {
+      assert.equal(sourceRef.moduleUri, FILES_PROTOCOL_URI, 'identity-documents sources must link portable files/v1 records');
+      assert.equal(sourceRef.modulePath, 'file');
+      const portableRead = await dwn.execute({ operation: 'read-file', recordId: sourceRef.recordId });
+      assert.ok(portableRead.file?.data && portableRead.file.byteLength > 0, 'portable files/v1 record must hold decrypted image bytes');
+    }
 
     await workspace.decideReviews(f.owner.did.uri, reviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'approve-id');
     while (ledger.get(f.owner.did.uri, job.id).status !== 'succeeded') {
@@ -598,7 +603,6 @@ test('identity document analysis crops the holder portrait to DWN, links sources
     }
     const result = ledger.get(f.owner.did.uri, job.id).result as { assistantMessage: { attachments?: Array<{ recordId: string; mimeType: string; filename: string }> } };
     assert.equal(result.assistantMessage.attachments?.length, 1);
-    assert.equal(result.assistantMessage.attachments![0].recordId, portraitSource.recordId);
     assert.equal(result.assistantMessage.attachments![0].mimeType, 'image/jpeg');
 
     const storedDoc = (await dwn.execute({ operation: 'query', module: ID_BUNDLE.definition.module, path: 'document' })).records![0];

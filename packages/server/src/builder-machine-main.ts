@@ -95,17 +95,23 @@ export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env) {
       sendJson(res, 200, { ok: true, artifact });
     } catch (error) {
       if (error instanceof MicroAppBuildError) {
-        sendJson(res, error.status, { ok: false, error: error.message, code: error.code });
+        sendJson(res, error.status, {
+          ok: false,
+          error: error.message,
+          code: error.code,
+          ...(error.verification ? { verification: error.verification } : {}),
+        });
         return;
       }
       if (error instanceof WorkerSandboxSecurityError) {
         sendJson(res, error.status, { ok: false, error: error.message, code: error.code });
         return;
       }
-      sendJson(res, 400, {
+      const isSyntax = error instanceof SyntaxError;
+      sendJson(res, isSyntax ? 400 : 503, {
         ok: false,
         error: error instanceof Error ? error.message : 'App build failed.',
-        code: 'APP_BUILD_FAILED',
+        code: isSyntax ? 'INVALID_APP_PACKAGE' : 'APP_BUILDER_UNAVAILABLE',
       });
     } finally {
       if (rootDir) await rm(rootDir, { recursive: true, force: true }).catch(() => {});

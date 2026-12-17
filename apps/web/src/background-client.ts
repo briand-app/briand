@@ -8,6 +8,7 @@ import { browserWorkers } from './workers-client';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background-jobs';
+import { setServerModuleAuthoringMode, type ModuleAuthoringMode } from './module-authoring';
 
 export async function backgroundApi<T>(path: string, options?: RequestInit): Promise<T> {
   const owner = browserData.getSnapshot().did;
@@ -109,7 +110,7 @@ export interface BackgroundConnection {
   error?: string;
   errorCode?: string;
 }
-type SessionStatus = { ready: boolean; modules: string[] };
+type SessionStatus = { ready: boolean; modules: string[]; moduleAuthoring?: ModuleAuthoringMode };
 
 class BrowserBackgroundClient {
   private pending?: { owner: string; promise: Promise<void> };
@@ -130,6 +131,7 @@ class BrowserBackgroundClient {
     if (!owner) return this.snapshot;
     try {
       const status = await backgroundApi<SessionStatus>('/session');
+      if (status.moduleAuthoring) setServerModuleAuthoringMode(status.moduleAuthoring);
       if (browserData.getSnapshot().did === owner) {
         this.checkedAt = Date.now();
         this.publish({ owner, phase: status.ready ? 'ready' : 'idle', modules: status.modules ?? [] });
@@ -182,6 +184,7 @@ class BrowserBackgroundClient {
         setStage('checking_session');
         try {
           const ready = await backgroundApi<SessionStatus>('/session');
+          if (ready.moduleAuthoring) setServerModuleAuthoringMode(ready.moduleAuthoring);
           if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
           // Each check is a round trip to the worker; ask about every collection at once.
           const missing = (await Promise.all([...new Set(requested)].map(async module => {

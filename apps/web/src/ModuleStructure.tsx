@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { captureDescriptors, moduleParentSetup, type ModuleParentRequirement } from '@briand/shared/module-directory';
 import { ChevronRight, FileJson, Lock, Network, Users } from 'lucide-react';
 import type { ProtocolDetail, ProtocolPathDescriptor } from '@briand/shared/record-schema';
 import { resolveSchema, type JsonSchema } from './SchemaFields';
@@ -44,7 +45,9 @@ function FieldList({ fields, required, root, depth = 0 }: { fields: Array<[strin
     <FieldRow key={name} name={name} schema={schema} root={root} required={required.has(name)} depth={depth}/>)}</dl>;
 }
 
-function TypeNode({ detail, descriptor, types }: { detail: ProtocolDetail; descriptor: ProtocolPathDescriptor; types: ProtocolPathDescriptor[] }) {
+function TypeNode({ detail, descriptor, types, targets, parentReqs }: {
+  detail: ProtocolDetail; descriptor: ProtocolPathDescriptor; types: ProtocolPathDescriptor[]; targets: ReadonlySet<string>; parentReqs: ReadonlyMap<string, ModuleParentRequirement>;
+}) {
   const [open, setOpen] = useState(false);
   const children = types.filter(type => parentPath(type.path) === descriptor.path);
   // A composed module borrows a type from another module ("belongings:item") to hang its own records on.
@@ -56,6 +59,8 @@ function TypeNode({ detail, descriptor, types }: { detail: ProtocolDetail; descr
   const label = typeLabel(descriptor.path);
   const contains = children.map(child => plural(typeLabel(child.path)).toLowerCase());
   const canOpen = !borrowed && fields.length > 0;
+  const chatTarget = targets.has(descriptor.path);
+  const parentReq = parentReqs.get(descriptor.path);
   return <li>
     <button type="button" className="type-node" aria-expanded={canOpen ? open : undefined} disabled={!canOpen} onClick={() => setOpen(value => !value)}>
       {canOpen ? <ChevronRight size={15} className="type-chevron"/> : <span className="type-chevron"/>}
@@ -67,7 +72,7 @@ function TypeNode({ detail, descriptor, types }: { detail: ProtocolDetail; descr
         ].filter(Boolean).join(' · ')}</small>
       </span>
       <span className="type-badges">
-        {detail.capturePaths?.includes(descriptor.path) && <span className="pill success">Saved from chat</span>}
+        {chatTarget && <span className="pill success">Saved from chat</span>}
         {descriptor.immutable && <span className="pill muted">Can’t be edited after saving</span>}
         {!descriptor.supported && !borrowed && <span className="pill muted">Needs its own app</span>}
         {descriptor.encrypted && <Lock size={13} aria-label="Encrypted"/>}
@@ -75,16 +80,20 @@ function TypeNode({ detail, descriptor, types }: { detail: ProtocolDetail; descr
     </button>
     {open && canOpen && <div className="type-detail">
       {usefulDescription(descriptor.schema) && <p>{usefulDescription(descriptor.schema)}</p>}
+      {parentReq && <p className="background-muted">{parentReq.explanation}</p>}
       <FieldList fields={own} required={required} root={descriptor.schema!}/>
       {common.length > 0 && <p className="type-common">Every {label.toLowerCase()} can also have {common.join(', ')}.</p>}
     </div>}
-    {children.length > 0 && <ul className="type-tree">{children.map(child => <TypeNode key={child.path} detail={detail} descriptor={child} types={types}/>)}</ul>}
+    {children.length > 0 && <ul className="type-tree">{children.map(child => <TypeNode key={child.path} detail={detail} descriptor={child} types={types} targets={targets} parentReqs={parentReqs}/>)}</ul>}
   </li>;
 }
 
 /** How a module organises its records: each type, what it holds, what nests beneath it, and who it can be shared with. Folded away until someone asks. */
 export function ModuleStructure({ detail }: { detail: ProtocolDetail }) {
   const types = detail.paths.filter(path => !path.role);
+  const targets = new Set(captureDescriptors(detail).map(p => p.path));
+  const parentSetup = moduleParentSetup(detail);
+  const parentReqs = new Map(parentSetup.requirements.map(req => [req.childPath, req]));
   const roots = types.filter(type => !types.some(other => other.path === parentPath(type.path)));
   // Roles are declared under the type they share ("watchlist/editor"): group them by that type.
   const sharing = [...new Set(detail.paths.filter(path => path.role).map(path => parentPath(path.path)))].map(owner => ({
@@ -102,7 +111,8 @@ export function ModuleStructure({ detail }: { detail: ProtocolDetail }) {
     </summary>
     <div className="module-structure-body" role="region" aria-label={`How ${detail.label} is organised`}>
       <p className="background-muted">The kinds of records {detail.label} keeps and how they nest. Open a type to see its fields.</p>
-      <ul className="type-tree is-root">{roots.map(root => <TypeNode key={root.path} detail={detail} descriptor={root} types={types}/>)}</ul>
+      {parentSetup.summary && <p className="background-muted">{parentSetup.summary}</p>}
+      <ul className="type-tree is-root">{roots.map(root => <TypeNode key={root.path} detail={detail} descriptor={root} types={types} targets={targets} parentReqs={parentReqs}/>)}</ul>
       {sharing.length > 0 && <div className="module-sharing">
         {sharing.map(({ owner, roles }) => <div className="module-sharing-row" key={owner}>
           <Users size={15} aria-hidden="true"/>

@@ -166,7 +166,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  const stopChanges=[
   coordinator.jobs.changes.add((owner,id)=>changes.notify(owner,'jobs',id)),
   activeOAuthIssuer.connectController.changes.add(owner=>changes.notify(owner,'connectors')),
-  backgroundWorkspace.listingChanges.add((owner,topic)=>changes.notify(owner,topic as 'reviews'|'receipts'|'apps')),
+  backgroundWorkspace.listingChanges.add((owner,topic)=>changes.notify(owner,topic as 'reviews'|'receipts'|'apps'|'directory')),
  ];
  // Called first on shutdown: open streams would otherwise hold the server's drain open.
  app.locals.closeChanges=()=>{changes.close();for(const stop of stopChanges.splice(0))stop();};

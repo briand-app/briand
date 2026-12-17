@@ -1,18 +1,41 @@
 # Briand module directory
 
-The browser, model tools, and connectors use the same package directory. Refresh the local JSON snapshots from the built or installed canonical Enbox modules package with `node scripts/refresh-module-directory.mjs /path/to/enbox/packages/modules`. Both files are served locally, including when offline. Current upstream commit: [34beee78](https://github.com/enboxorg/enbox/tree/34beee78/packages/modules) on branch `docs/personal-module-catalog` (PR #1845). Verify without writing with `node scripts/refresh-module-directory.mjs --check /path/to/enbox/packages/modules`.
+Briand uses the checked-in directory for browser, chat and connector discovery, including offline. The pure module bundle snapshot below comes from [Enbox ee98d720](https://github.com/enboxorg/enbox/tree/ee98d720/packages/modules) (`dist/artifacts/index.json`, `definition.json`, and `schemas/*.json`, emitted at build time by `bun run generate`). The SDK dependency `@enbox/modules@0.2.128` supplies wallet definitions and does not include those projections.
 
-- `index.json` SHA-256: `0361e5f9426a2d18b0b7b4b96d836bc30b067848aa739e350049ce7cd9888d4a`
-- `chat-index.json` SHA-256: `a6240118f2ac87ddfe6692c974eed18302d06d36a946139fb082610352a3d04e`
+From the Briand repository root, verify the snapshot against a built Enbox checkout at the pinned commit. Set `ENBOX_REPO` to that checkout (or pass a built `packages/modules` directory directly).
+
+```bash
+(cd "$ENBOX_REPO" && bun run --filter @enbox/modules generate)
+node packages/modules/scripts/refresh-module-directory.mjs --check "$ENBOX_REPO/packages/modules"
+node --import tsx scripts/audit-modules.ts "$ENBOX_REPO/packages/modules"
+```
+
+To adopt a newly reviewed projection, pass its package directory to the same script without `--check`. Review URI and schema changes, wallet pins, labels, routing tests and preview examples together. Update this pin and hash.
+
+- `index.json` SHA-256: `675b5ab881f822a04e278facd53b88cd331749ad8af20500eddbb110b8882d88`
 
 
 **Experiment rollout.** Profile uses the released `@enbox/modules` DWN definition at its existing URI. Briand requests it on first connect. The web wallet checks its pinned definitions even for fresh identities. Briand presents the released Preferences and Connect definitions until the wallet ships their authored versions. Their additional experimental paths stay in the authored package for that upgrade. Test the other experimental modules with a fresh identity and new wallet-approved installs and grants. Use a fresh identity for the NotesD cutover too, with new notebooks and sharing state.
 
-The `capturePaths` list defines exact generic capture destinations. An empty list delegates to the module’s specialized workflow. Private owner imports are separate from the published directory and require their own consent.
+Generic capture destinations are derived directly from each module's DWN definition (`encrypted`, non-role JSON paths with a schema). Modules with a dedicated workflow in `packages/shared/src/briand-catalog-meta.ts` use their specialized flow. Private owner imports are separate from the published directory and require their own consent.
 
-Each module has a category in `chat-index.json`. Briand groups the Data page, the app builder and chat search by it, and never lists the `Platform` category (wallet discovery, social graph, collaboration rosters, live editing, credentials, files, message threads); those modules stay resolvable as dependencies of other modules.
+Briand-owned UI categories, platform-hidden modules, sensitivity policies, and search aliases live in `packages/shared/src/briand-catalog-meta.ts` (never altering Enbox definitions or consent fingerprints). The effective search index excludes chat paths unavailable under a wallet pin. The Data page shows path-specific guidance inside Module structure.
 
-Each entry is a `ProtocolBundle` from `shared/record-schema.ts`:
+## Try a private model comparison catalog
+
+In Data → Import definitions choose [open-weight-models.json](examples/open-weight-models.json). This adds a private definition to your own directory. It leaves the standard catalog unchanged. Authorize it through the normal wallet flow before writing. [The synthetic fixture](examples/open-weight-models.fixture.json) is test data only. The definition importer does not import rows.
+
+The five encrypted JSON paths use stable source IDs. One `release` represents a publisher checkpoint at a revision. Link each `artifact` to its release, and a `runtime` observation to the exact artifact. A `benchmark` references its release and, when known, the tested artifact. A `ranking` records one board, category and snapshot date. Only compare runs with matching configurations or scores with matching protocols and units. Source information uses a constrained subset of Enbox provenance. Cross-record joins require application checks. Repeating an observation ID updates the same record, so assign a fresh ID to a new observation.
+
+The prototype installs no automatic importer or schedule. Run the private import, delegated write/readback, comparison, repeat-save and correction tests from the repository root.
+
+```bash
+node --import tsx --test packages/server/src/{canonical-directory,model-catalog,microapp-artifacts}.test.ts
+```
+
+## Bundle format
+
+Each catalog entry follows `ProtocolBundle` in `packages/shared/src/record-schema.ts`.
 
 ```json
 {
@@ -68,5 +91,5 @@ attachments, sessions, worker controls, background policies, personal app
 versions, permissions and encryption keys are managed by dedicated services.
 They are excluded from this directory and from generic capture/app data bindings.
 
-Run `npm run check`, `npm test` and `npm run build` after changing the directory.
+From the repository root run `bun run check`, `bun run test` and `bun run build` after changing the directory.
 Exercise representative records against the actual DWN and the capture pipeline.

@@ -37,7 +37,11 @@ export default defineConfig({
   })],
   // The wallet approval dialog loads on demand; pre-bundle what it uses so dev never reloads mid-approval.
   optimizeDeps: { include: ['@enbox/connect'] },
-  server: { port: 5173, proxy: { '/api': 'http://127.0.0.1:3001' } },
+  server: {
+    port: 5173,
+    proxy: { '/api': 'http://127.0.0.1:3001' },
+    ...(process.env.BRIAND_DISABLE_FORWARD_CONSOLE === '1' ? { forwardConsole: false } : {}),
+  },
   build: {
     outDir: 'dist',
     assetsInlineLimit: 0,

@@ -16,5 +16,10 @@ export default defineConfig({
     { name: 'desktop', use: { ...devices['Desktop Chrome'] } },
     { name: 'mobile', use: { ...devices['Pixel 7'] } },
   ],
-  webServer: { command: `bun run --filter @briand/web dev -- --port ${port} --strictPort`, url: `http://127.0.0.1:${port}`, reuseExistingServer: !process.env.CI },
+  webServer: {
+    command: `bun run --filter @briand/web dev -- --port ${port} --strictPort`,
+    url: `http://127.0.0.1:${port}`,
+    reuseExistingServer: !process.env.CI,
+    env: { ...process.env, BRIAND_DISABLE_FORWARD_CONSOLE: '1' },
+  },
 });

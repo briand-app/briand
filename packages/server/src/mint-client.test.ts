@@ -4,15 +4,21 @@ import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import { BriandBlindTokenVerifier, type BlindIssuerJwk } from './blind-token-verifier.js';
 import { EntitlementLedger } from './entitlement-ledger.js';
 import {
+  PendingCreditsAmbiguousError,
+  PendingCreditsExpiredError,
   claimInviteAndSplitForWallet,
   clearMintConfigCache,
+  clearUnresolvedPendingBriandTokens,
+  computePendingBriandBatchId,
   countMintTokenCredits,
   createMemoryStorage,
   fromBase64Url,
   getOnboardingMintTokens,
+  getPendingBriandBatchId,
   getPendingBriandTokens,
   getSavedMintChangeCredits,
   hasOnboardingStorageSplit,
+  hasUnresolvedOnboardingHandoff,
   isAllowedWalletOrigin,
   migrateOnboardingTokensToOwner,
   planBriandAllocation,
@@ -20,8 +26,10 @@ import {
   prepareOnboardingStorageHandoff,
   readOnboardingStorageHandoff,
   reclaimUnusedOnboardingStorageSplit,
+  reconcileAndMigrateOnboardingTokens,
   redeemInviteForBriand,
   retryPendingBriandTokens,
+  setPendingInviteCode,
   toBase64Url,
   type BlindToken,
   type MintConfigDocument,
@@ -542,8 +550,692 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     const reclaimed = await reclaimUnusedOnboardingStorageSplit({ storage, fetchFn: routedFetch });
     assert.equal(reclaimed.reclaimed, true);
     assert.equal(reclaimed.claimed, false);
+    assert.equal(reclaimed.unresolved, false);
     assert.equal(reclaimed.restoredCredits, 2);
     assert.equal(hasOnboardingStorageSplit(storage), false);
     assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 2);
+  });
+
+  it('preserves pending Briand tokens when a second invite is attempted, reconciles lost replies idempotently, and never discards ambiguous already-spent errors', async () => {
+    clearMintConfigCache();
+    const mint = await createTestMint();
+    const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    const storage = createMemoryStorage();
+    const ownerDid = 'did:dht:pendingguard';
+
+    const redeemOnGateway = async (blindTokens: readonly BlindToken[]) => {
+      const check = await mint.verifier.validateTokens(blindTokens);
+      if (!check.isValid) throw new Error(check.detail);
+      const redeemed = ledger.redeemVerifiedTokens(ownerDid, check.verified);
+      return { redeemed, status: ledger.getAccountStatus(ownerDid, 0, true) };
+    };
+
+    try {
+      // 1. First 24-credit invite fails on gateway -> pending batch held.
+      await assert.rejects(
+        () =>
+          redeemInviteForBriand({
+            ownerDid,
+            inviteCode: 'ENBOX-24CR',
+            mode: 'starter',
+            mintUrl: 'https://mint.example.test',
+            fetchFn: mint.fetchFn,
+            storage,
+            redeemOnGateway: async () => {
+              throw new Error('offline');
+            },
+          }),
+        /offline/,
+      );
+      assert.equal(getPendingBriandTokens(ownerDid, storage).length, 2);
+      const callsAfterFirst = mint.getMintCalls();
+
+      // 2. Attempting a second 10-credit invite MUST NOT overwrite pending batch or contact Mint.
+      const blocked = await redeemInviteForBriand({
+        ownerDid,
+        inviteCode: 'ENBOX-10CR',
+        mode: 'starter',
+        mintUrl: 'https://mint.example.test',
+        fetchFn: mint.fetchFn,
+        storage,
+        redeemOnGateway,
+      });
+      assert.equal(blocked.applied, false);
+      assert.equal(blocked.pendingExisting, true);
+      assert.equal(blocked.pendingCount, 2);
+      assert.equal(mint.getMintCalls(), callsAfterFirst, 'Blocked second invite must not call Mint');
+      assert.equal(getPendingBriandTokens(ownerDid, storage).length, 2);
+
+      // 3. Simulate lost reply: gateway commits first batch, throws network error before client hears back.
+      await assert.rejects(
+        () =>
+          retryPendingBriandTokens({
+            ownerDid,
+            storage,
+            redeemOnGateway: async blindTokens => {
+              await redeemOnGateway(blindTokens);
+              throw new Error('Network dropped after commit');
+            },
+          }),
+        /Network dropped after commit/,
+      );
+      assert.equal(getPendingBriandTokens(ownerDid, storage).length, 2);
+
+      // 4. Retry reconciles idempotently against server receipt without double-crediting or hitting Mint.
+      const recovered = await retryPendingBriandTokens({ ownerDid, storage, redeemOnGateway });
+      assert.ok(recovered);
+      assert.equal(recovered.redeemed.addedVmDays, 30);
+      assert.equal(recovered.redeemed.addedLlmMicros, 5_000_000);
+      assert.equal(recovered.status.llmGrantedMicros, 5_000_000, 'Must not double-credit on lost-reply retry');
+      assert.equal(mint.getMintCalls(), callsAfterFirst, 'Gateway-only retry must not call Mint');
+      assert.equal(getPendingBriandTokens(ownerDid, storage).length, 0);
+
+      // 5. Once reconciled, the second 10-credit invite works cleanly.
+      const second = await redeemInviteForBriand({
+        ownerDid,
+        inviteCode: 'ENBOX-10CR',
+        mode: 'llm_only',
+        mintUrl: 'https://mint.example.test',
+        fetchFn: mint.fetchFn,
+        storage,
+        redeemOnGateway,
+      });
+      assert.equal(second.applied, true);
+      assert.equal(second.llmUsdAdded, 2);
+      assert.equal(second.changeCredits, 2);
+      assert.equal(second.status?.llmGrantedMicros, 7_000_000);
+
+      // 6. Ambiguous generic TOKEN_ALREADY_SPENT retains unresolved pending tokens instead of erasing them.
+      const otherDid = 'did:dht:ambiguous';
+      await assert.rejects(
+        () =>
+          redeemInviteForBriand({
+            ownerDid: otherDid,
+            inviteCode: 'ENBOX-36CR',
+            mode: 'starter',
+            mintUrl: 'https://mint.example.test',
+            fetchFn: mint.fetchFn,
+            storage,
+            redeemOnGateway: async () => {
+              const err = Object.assign(new Error('Blind token has already been redeemed.'), { status: 409, code: 'TOKEN_ALREADY_SPENT' });
+              throw err;
+            },
+          }),
+        err => err instanceof PendingCreditsAmbiguousError,
+      );
+      assert.ok(getPendingBriandTokens(otherDid, storage).length >= 2, 'Ambiguous 409 must retain pending batch');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('retains unresolved handoff/split state across transient failures, missing gateway entries, invite edits, and wallet switches, and reconciles before migration', async () => {
+    clearMintConfigCache();
+    const mint = await createTestMint();
+    const storage = createMemoryStorage();
+    const sessionStore = createMemoryStorage();
+    const store = new OnboardingStorageHandoffStore({ production: true });
+
+    let deleteBehavior: 'ok' | 'network-error' | 'missing' = 'network-error';
+    const routedFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.briand.app/api/onboarding/storage-handoff')) {
+        const parsed = new URL(url);
+        if (parsed.pathname === '/api/onboarding/storage-handoff' && init?.method === 'POST') {
+          const created = store.create(JSON.parse(String(init.body)));
+          return new Response(JSON.stringify(created), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        }
+        const match = parsed.pathname.match(/^\/api\/onboarding\/storage-handoff\/([^/]+)$/);
+        if (match && init?.method === 'DELETE') {
+          if (deleteBehavior === 'network-error') throw new Error('Transient 503');
+          if (deleteBehavior === 'missing') {
+            return new Response(JSON.stringify({ found: false, reclaimed: false, claimed: false }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          const body = JSON.parse(String(init.body)) as { reclaimSecret: string };
+          return new Response(JSON.stringify(store.reclaim(decodeURIComponent(match[1]!), body.reclaimSecret)), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      return mint.fetchFn(input, init);
+    };
+
+    // 2-credit zero-remainder split survives invite text edits
+    const handoff2 = await prepareOnboardingStorageHandoff({
+      inviteCode: 'ENBOX-2CR',
+      apiBase: 'https://api.briand.app',
+      mintUrl: 'https://mint.example.test',
+      storage,
+      fetchFn: routedFetch,
+    });
+    assert.ok(handoff2);
+    setPendingInviteCode('ENBOX-OTHER-DRAFT', sessionStore);
+    assert.equal(hasOnboardingStorageSplit(storage), true, 'Editing invite text must not wipe zero-remainder split');
+    assert.equal(hasUnresolvedOnboardingHandoff(storage), true);
+
+    // Transient network failure retains handoff + split and binds owner A
+    const rNet = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:ownerA', storage, fetchFn: routedFetch });
+    assert.equal(rNet.reclaim.unresolved, true);
+    assert.equal(hasOnboardingStorageSplit(storage), true);
+    assert.equal(hasUnresolvedOnboardingHandoff(storage), true);
+
+    // Missing gateway entry (found: false) also stays unresolved and never puts tokens back in pool
+    deleteBehavior = 'missing';
+    const rMissing = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:ownerA', storage, fetchFn: routedFetch });
+    assert.equal(rMissing.reclaim.unresolved, true);
+    assert.equal(rMissing.reclaim.reclaimed, false);
+    assert.equal(getOnboardingMintTokens(storage).length, 0);
+    assert.equal(hasOnboardingStorageSplit(storage), true);
+
+    // Different wallet B cannot adopt owner A's unresolved attempt
+    deleteBehavior = 'ok';
+    const rOther = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:ownerB', storage, fetchFn: routedFetch });
+    assert.equal(rOther.reclaim.unresolved, true);
+    assert.equal(rOther.migratedCount, 0);
+    assert.equal(getSavedMintChangeCredits('did:dht:ownerB', mint.config, storage), 0);
+
+    // Original owner A reconciles and reclaims the 2 credits cleanly into owner A's saved change
+    const rOk = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:ownerA', storage, fetchFn: routedFetch });
+    assert.equal(rOk.reclaim.reclaimed, true);
+    assert.equal(rOk.reclaim.unresolved, false);
+    assert.equal(rOk.reclaim.restoredCredits, 2);
+    assert.equal(getSavedMintChangeCredits('did:dht:ownerA', mint.config, storage), 2);
+    assert.equal(hasOnboardingStorageSplit(storage), false);
+    assert.equal(hasUnresolvedOnboardingHandoff(storage), false);
+  });
+
+  it('prevents wallet A’s 20-credit storage split from moving to wallet B across a 503 reclaim and restores/settles cleanly for A', async () => {
+    clearMintConfigCache();
+    const mint = await createTestMint();
+    const store = new OnboardingStorageHandoffStore();
+    const storage = createMemoryStorage();
+    let failDelete = true;
+    let simulateClaimedByWallet = false;
+
+    const routedFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://api.briand.app/api/onboarding/storage-handoff' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        const created = store.create(body);
+        return new Response(JSON.stringify(created), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.startsWith('https://api.briand.app/api/onboarding/storage-handoff/') && init?.method === 'DELETE') {
+        if (failDelete) return new Response(JSON.stringify({ error: '503 gateway down' }), { status: 503 });
+        const id = decodeURIComponent(url.slice(url.lastIndexOf('/') + 1));
+        if (simulateClaimedByWallet) {
+          store.claim(id);
+        }
+        const body = JSON.parse(String(init.body)) as { reclaimSecret: string };
+        return new Response(JSON.stringify(store.reclaim(id, body.reclaimSecret)), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return mint.fetchFn(input, init);
+    };
+
+    // 1. 104-credit starter invite splits 20cr to storage handoff + 84cr to onboarding pool
+    const handoff = await prepareOnboardingStorageHandoff({
+      inviteCode: 'ENBOX-STARTER104',
+      apiBase: 'https://api.briand.app',
+      mintUrl: 'https://mint.example.test',
+      storage,
+      fetchFn: routedFetch,
+    });
+    assert.ok(handoff);
+    assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 84);
+
+    // 2. Wallet A connects; first reclaim returns 503 -> A receives 84cr, 20cr split/handoff bound to A
+    const aFirst = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage, fetchFn: routedFetch });
+    assert.equal(aFirst.reclaim.unresolved, true);
+    assert.equal(aFirst.reclaim.ownerMismatch, undefined);
+    assert.equal(getSavedMintChangeCredits('did:dht:walletA', mint.config, storage), 84);
+    assert.equal(getOnboardingMintTokens(storage).length, 0);
+
+    // 3. Gateway comes back online, user signs in as Wallet B without an invite:
+    //    - anonymous reclaim (without ownerDid) MUST refuse to touch A's bound split!
+    failDelete = false;
+    const anonReclaim = await reclaimUnusedOnboardingStorageSplit({ storage, fetchFn: routedFetch });
+    assert.equal(anonReclaim.reclaimed, false);
+    assert.equal(anonReclaim.ownerMismatch, true);
+    assert.equal(getOnboardingMintTokens(storage).length, 0, 'Anonymous reclaim must never return bound split to shared pool');
+
+    //    - prepareOnboardingStorageHandoff MUST NOT hand A's bound split to another anonymous connect!
+    const bPrepare = await prepareOnboardingStorageHandoff({
+      apiBase: 'https://api.briand.app',
+      mintUrl: 'https://mint.example.test',
+      storage,
+      fetchFn: routedFetch,
+    });
+    assert.equal(bPrepare, null, 'Must never prepare a handoff from another wallet’s bound split');
+
+    //    - Wallet B reconciles on connect -> B receives 0 credits, A's bound split untouched
+    const bConnect = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletB', storage, fetchFn: routedFetch });
+    assert.equal(bConnect.reclaim.ownerMismatch, true);
+    assert.equal(bConnect.migratedCount, 0);
+    assert.equal(getSavedMintChangeCredits('did:dht:walletB', mint.config, storage), 0);
+
+    // 4. Wallet A returns -> unused 20cr split is restored directly to A (84 + 20 = 104cr), once!
+    const aReturn = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage, fetchFn: routedFetch });
+    assert.equal(aReturn.reclaim.reclaimed, true);
+    assert.equal(aReturn.reclaim.restoredCredits, 20);
+    assert.equal(getSavedMintChangeCredits('did:dht:walletA', mint.config, storage), 104);
+    assert.equal(getSavedMintChangeCredits('did:dht:walletB', mint.config, storage), 0);
+    assert.equal(getOnboardingMintTokens(storage).length, 0);
+
+    // Second reconcile for A does not double-restore
+    const aAgain = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage, fetchFn: routedFetch });
+    assert.equal(aAgain.reclaim.reclaimed, false);
+    assert.equal(getSavedMintChangeCredits('did:dht:walletA', mint.config, storage), 104);
+
+    // 5. Repeat for claimed split: when wallet claimed the 20cr handoff before A's return, A keeps 84cr and 20cr is settled (not re-credited)
+    clearMintConfigCache();
+    const storage2 = createMemoryStorage();
+    failDelete = true;
+    const mint2 = await createTestMint();
+    const store2 = new OnboardingStorageHandoffStore();
+    const routedFetch2: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://api.briand.app/api/onboarding/storage-handoff' && init?.method === 'POST') {
+        return new Response(JSON.stringify(store2.create(JSON.parse(String(init.body)))), { status: 201 });
+      }
+      if (url.startsWith('https://api.briand.app/api/onboarding/storage-handoff/') && init?.method === 'DELETE') {
+        if (failDelete) return new Response(JSON.stringify({ error: '503' }), { status: 503 });
+        const id = decodeURIComponent(url.slice(url.lastIndexOf('/') + 1));
+        store2.claim(id);
+        const body = JSON.parse(String(init.body)) as { reclaimSecret: string };
+        return new Response(JSON.stringify(store2.reclaim(id, body.reclaimSecret)), { status: 200 });
+      }
+      return mint2.fetchFn(input, init);
+    };
+    await prepareOnboardingStorageHandoff({
+      inviteCode: 'ENBOX-STARTER104',
+      apiBase: 'https://api.briand.app',
+      mintUrl: 'https://mint.example.test',
+      storage: storage2,
+      fetchFn: routedFetch2,
+    });
+    await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage: storage2, fetchFn: routedFetch2 });
+    failDelete = false;
+    const aClaimed = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage: storage2, fetchFn: routedFetch2 });
+    assert.equal(aClaimed.reclaim.claimed, true);
+    assert.equal(aClaimed.reclaim.reclaimed, false);
+    assert.equal(aClaimed.reclaim.restoredCredits, 0);
+    assert.equal(getSavedMintChangeCredits('did:dht:walletA', mint2.config, storage2), 84);
+
+    // 6. Gateway-only retry with no invite and no saved change makes zero Mint network calls
+    let mintConfigCalls = 0;
+    const emptyNoOp = await redeemInviteForBriand({
+      ownerDid: 'did:dht:empty',
+      mode: 'starter',
+      mintUrl: 'https://mint.example.test',
+      storage: createMemoryStorage(),
+      fetchFn: async () => { mintConfigCalls += 1; throw new Error('Should not call Mint'); },
+      redeemOnGateway: async () => { throw new Error('Should not call gateway'); },
+    });
+    assert.equal(emptyNoOp.applied, false);
+    assert.equal(mintConfigCalls, 0);
+  });
+
+  it('pins pending-batch resolution to an opaque batch identity so stale Mark as resolved never clears a newer same-size batch and supports TOKEN_EXPIRED dismissal', async () => {
+    clearMintConfigCache();
+    const storage = createMemoryStorage();
+    const ownerDid = 'did:dht:batch-pin-owner';
+    const pendingKey = `briand:pending-briand-tokens:v1:${ownerDid}`;
+
+    const batchA: BlindToken[] = [
+      { kid: 'briand:vm-seat-30d:2026-Q4', msg: 'msg-a-1', sig: 'sig-a-1' },
+      { kid: 'briand:llm-usd5:2026-Q4', msg: 'msg-a-2', sig: 'sig-a-2' },
+    ];
+    const batchB: BlindToken[] = [
+      { kid: 'briand:vm-seat-30d:2026-Q4', msg: 'msg-b-1', sig: 'sig-b-1' },
+      { kid: 'briand:llm-usd5:2026-Q4', msg: 'msg-b-2', sig: 'sig-b-2' },
+    ];
+    const batchAId = computePendingBriandBatchId(batchA);
+    const batchBId = computePendingBriandBatchId(batchB);
+    assert.notEqual(batchAId, batchBId, 'Same-size batches must have distinct opaque batch IDs');
+
+    // 1. Batch A hits ambiguous 409 -> error binds exact batchAId
+    storage.setItem(pendingKey, JSON.stringify(batchA));
+    let capturedBatchId = '';
+    await assert.rejects(
+      () =>
+        retryPendingBriandTokens({
+          ownerDid,
+          storage,
+          redeemOnGateway: async () => {
+            throw Object.assign(new Error('already redeemed'), { code: 'TOKEN_ALREADY_SPENT', status: 409 });
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof PendingCreditsAmbiguousError);
+        capturedBatchId = err.batchId;
+        return true;
+      },
+    );
+    assert.equal(capturedBatchId, batchAId);
+
+    // 2. Tab 1 resolves batch A and replaces it with same-size batch B (which failed with 503)
+    const clearedA = await clearUnresolvedPendingBriandTokens(ownerDid, batchAId, storage);
+    assert.equal(clearedA.cleared, true);
+    assert.equal(getPendingBriandTokens(ownerDid, storage).length, 0);
+
+    storage.setItem(pendingKey, JSON.stringify(batchB));
+    assert.equal(getPendingBriandBatchId(ownerDid, storage), batchBId);
+
+    // 3. Stale Tab 2 clicks Mark as resolved with batchAId -> MUST leave batch B intact!
+    const staleClear = await clearUnresolvedPendingBriandTokens(ownerDid, batchAId, storage);
+    assert.equal(staleClear.cleared, false);
+    assert.equal(staleClear.currentBatchId, batchBId);
+    assert.equal(staleClear.remainingCount, 2);
+    assert.equal(getPendingBriandTokens(ownerDid, storage).length, 2);
+    assert.equal(getPendingBriandBatchId(ownerDid, storage), batchBId);
+
+    // 4. Batch B hits TOKEN_EXPIRED -> surfaces PendingCreditsExpiredError with batchBId, preserves tokens until confirmed dismissal
+    let expiredBatchId = '';
+    await assert.rejects(
+      () =>
+        retryPendingBriandTokens({
+          ownerDid,
+          storage,
+          redeemOnGateway: async () => {
+            throw Object.assign(new Error('Token key expired'), { code: 'TOKEN_EXPIRED', status: 400 });
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof PendingCreditsExpiredError);
+        expiredBatchId = err.batchId;
+        return true;
+      },
+    );
+    assert.equal(expiredBatchId, batchBId);
+    assert.equal(getPendingBriandTokens(ownerDid, storage).length, 2);
+
+    const clearedExpired = await clearUnresolvedPendingBriandTokens(ownerDid, expiredBatchId, storage);
+    assert.equal(clearedExpired.cleared, true);
+    assert.equal(getPendingBriandTokens(ownerDid, storage).length, 0);
+  });
+
+  it('serializes overlapping owner exchange and onboarding split reconciliation so recovered storage credits are never erased', async () => {
+    const runScenario = async (order: 'exchange-first' | 'reconcile-first' | 'claimed-split') => {
+      clearMintConfigCache();
+      const mint = await createTestMint();
+      const store = new OnboardingStorageHandoffStore();
+      const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+      const storage = createMemoryStorage();
+      const ownerDid = `did:dht:overlap-${order}`;
+      let failDelete = true;
+      let pauseExchange = order === 'exchange-first';
+      let exchangeEntered!: () => void;
+      const exchangeEnteredPromise = new Promise<void>(resolve => { exchangeEntered = resolve; });
+      let releaseExchange!: () => void;
+      const releaseExchangePromise = new Promise<void>(resolve => { releaseExchange = resolve; });
+
+      try {
+        const routedFetch: typeof fetch = async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url === 'https://api.briand.app/api/onboarding/storage-handoff' && init?.method === 'POST') {
+            return new Response(JSON.stringify(store.create(JSON.parse(String(init.body)))), { status: 201 });
+          }
+          if (url.startsWith('https://api.briand.app/api/onboarding/storage-handoff/') && init?.method === 'DELETE') {
+            if (failDelete) return new Response(JSON.stringify({ error: '503' }), { status: 503 });
+            const id = decodeURIComponent(url.slice(url.lastIndexOf('/') + 1));
+            if (order === 'claimed-split') store.claim(id);
+            const body = JSON.parse(String(init.body)) as { reclaimSecret: string };
+            return new Response(JSON.stringify(store.reclaim(id, body.reclaimSecret)), { status: 200 });
+          }
+          if (url.endsWith('/v1/exchange') && pauseExchange) {
+            pauseExchange = false;
+            exchangeEntered();
+            await releaseExchangePromise;
+          }
+          return mint.fetchFn(input, init);
+        };
+
+        const redeemOnGateway = async (blindTokens: readonly BlindToken[]) => {
+          const check = await mint.verifier.validateTokens(blindTokens);
+          if (!check.isValid) throw new Error(check.detail);
+          const redeemed = ledger.redeemVerifiedTokens(ownerDid, check.verified);
+          const status = ledger.getAccountStatus(ownerDid, 0, true);
+          return { redeemed, status };
+        };
+
+        // 104cr starter -> 20cr split + 84cr pool; transient reclaim failure leaves 84cr with owner A + 20cr bound split
+        await prepareOnboardingStorageHandoff({
+          inviteCode: 'ENBOX-STARTER104',
+          apiBase: 'https://api.briand.app',
+          mintUrl: 'https://mint.example.test',
+          storage,
+          fetchFn: routedFetch,
+        });
+        const initial = await reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
+        assert.equal(initial.reclaim.unresolved, true);
+        assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 84);
+
+        failDelete = false;
+        let exchangeResult;
+        if (order === 'exchange-first') {
+          const exchangePromise = redeemInviteForBriand({
+            ownerDid,
+            mode: 'starter',
+            mintUrl: 'https://mint.example.test',
+            storage,
+            fetchFn: routedFetch,
+            redeemOnGateway,
+          });
+          await exchangeEnteredPromise;
+          const reconcilePromise = reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
+          // Let reconciliation finish DELETE and queue behind owner lock
+          await new Promise(resolve => setTimeout(resolve, 25));
+          releaseExchange();
+          const [exRes, recRes] = await Promise.all([exchangePromise, reconcilePromise]);
+          exchangeResult = exRes;
+          assert.equal(recRes.reclaim.reclaimed, true);
+          assert.equal(recRes.reclaim.restoredCredits, 20);
+          assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 20, '20 reclaimed credits must survive overlapping 84cr exchange');
+        } else if (order === 'reconcile-first') {
+          const recPromise = reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
+          const exPromise = redeemInviteForBriand({
+            ownerDid,
+            mode: 'starter',
+            mintUrl: 'https://mint.example.test',
+            storage,
+            fetchFn: routedFetch,
+            redeemOnGateway,
+          });
+          const [recRes, exRes] = await Promise.all([recPromise, exPromise]);
+          exchangeResult = exRes;
+          assert.equal(recRes.reclaim.reclaimed, true);
+          assert.equal(recRes.reclaim.restoredCredits, 20);
+        } else {
+          const exPromise = redeemInviteForBriand({
+            ownerDid,
+            mode: 'starter',
+            mintUrl: 'https://mint.example.test',
+            storage,
+            fetchFn: routedFetch,
+            redeemOnGateway,
+          });
+          const recPromise = reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
+          const [exRes, recRes] = await Promise.all([exPromise, recPromise]);
+          exchangeResult = exRes;
+          assert.equal(recRes.reclaim.claimed, true);
+          assert.equal(recRes.reclaim.reclaimed, false);
+          assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 0);
+        }
+
+        // Total accounting: applied credits + remaining change + claimed split === 104
+        const appliedCredits =
+          (exchangeResult.vmDaysAdded > 0 ? 4 : 0) + Math.round(exchangeResult.llmUsdAdded * 4);
+        const remainingChange = getSavedMintChangeCredits(ownerDid, mint.config, storage);
+        const claimedSplitCredits = order === 'claimed-split' ? 20 : 0;
+        assert.equal(appliedCredits + remainingChange + claimedSplitCredits, 104, `Total credit conservation failed for ${order}`);
+        assert.equal(hasOnboardingStorageSplit(storage), false);
+        assert.equal(hasUnresolvedOnboardingHandoff(storage, ownerDid), false);
+
+        // Retry reconciliation must neither add nor lose value
+        const retry = await reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
+        assert.equal(retry.reclaim.reclaimed, false);
+        assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), remainingChange);
+      } finally {
+        ledger.close();
+      }
+    };
+
+    await runScenario('exchange-first');
+    await runScenario('reconcile-first');
+    await runScenario('claimed-split');
+  });
+
+  it('acquires owner lock before remote DELETE and recovers from a lost reclaim reply (#4), and classifies retired-key UNKNOWN_KEY_ID past redeemBefore as PendingCreditsExpiredError (#6)', async () => {
+    clearMintConfigCache();
+    const mint = await createTestMint();
+    const store = new OnboardingStorageHandoffStore();
+    const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    const storage = createMemoryStorage();
+    const ownerDid = 'did:dht:finding-4-and-6';
+    let failDeleteMode: '503' | 'lose-reply-once' | 'ok' = '503';
+    let deleteStartedWhileExchangeHeld = false;
+    let exchangeHoldingOwnerLock = false;
+    let pauseExchange = true;
+    let exchangeEntered!: () => void;
+    const exchangeEnteredPromise = new Promise<void>(resolve => { exchangeEntered = resolve; });
+    let releaseExchange!: () => void;
+    const releaseExchangePromise = new Promise<void>(resolve => { releaseExchange = resolve; });
+
+    try {
+      const routedFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.briand.app/api/onboarding/storage-handoff' && init?.method === 'POST') {
+          return new Response(JSON.stringify(store.create(JSON.parse(String(init.body)))), { status: 201 });
+        }
+        if (url.startsWith('https://api.briand.app/api/onboarding/storage-handoff/') && init?.method === 'DELETE') {
+          if (exchangeHoldingOwnerLock) deleteStartedWhileExchangeHeld = true;
+          if (failDeleteMode === '503') return new Response(JSON.stringify({ error: '503' }), { status: 503 });
+          const id = decodeURIComponent(url.slice(url.lastIndexOf('/') + 1));
+          const body = JSON.parse(String(init.body)) as { reclaimSecret: string };
+          const res = store.reclaim(id, body.reclaimSecret);
+          if (failDeleteMode === 'lose-reply-once') {
+            failDeleteMode = 'ok';
+            throw new Error('Simulated lost reply / tab close after gateway reclaim');
+          }
+          return new Response(JSON.stringify(res), { status: 200 });
+        }
+        if (url.endsWith('/v1/exchange') && pauseExchange) {
+          pauseExchange = false;
+          exchangeHoldingOwnerLock = true;
+          exchangeEntered();
+          await releaseExchangePromise;
+          exchangeHoldingOwnerLock = false;
+        }
+        return mint.fetchFn(input, init);
+      };
+
+      const redeemOnGateway = async (blindTokens: readonly BlindToken[]) => {
+        const check = await mint.verifier.validateTokens(blindTokens);
+        if (!check.isValid) throw new Error(check.detail);
+        const redeemed = ledger.redeemVerifiedTokens(ownerDid, check.verified);
+        const status = ledger.getAccountStatus(ownerDid, 0, true);
+        return { redeemed, status };
+      };
+
+      // #4: 104cr starter -> 20cr split bound to ownerDid, 84cr with ownerDid
+      await prepareOnboardingStorageHandoff({
+        inviteCode: 'ENBOX-STARTER104',
+        apiBase: 'https://api.briand.app',
+        mintUrl: 'https://mint.example.test',
+        storage,
+        fetchFn: routedFetch,
+      });
+      await reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
+      assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 84);
+
+      // Pause 84cr exchange -> start reconcile -> DELETE must wait until owner lock releases;
+      // then lose the first DELETE reply -> retry MUST still recover all 20 credits!
+      failDeleteMode = 'lose-reply-once';
+      const exPromise = redeemInviteForBriand({
+        ownerDid,
+        mode: 'starter',
+        mintUrl: 'https://mint.example.test',
+        storage,
+        fetchFn: routedFetch,
+        redeemOnGateway,
+      });
+      await exchangeEnteredPromise;
+      const recLostPromise = reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(deleteStartedWhileExchangeHeld, false, 'Reclaim must acquire owner lock BEFORE sending remote DELETE');
+      releaseExchange();
+      const [exRes, recLost] = await Promise.all([exPromise, recLostPromise]);
+      assert.equal(exRes.applied, true);
+      assert.equal(recLost.reclaim.unresolved, true);
+      assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 0);
+
+      // Retry after lost reply / tab close recovers the 20 credits from the grace window!
+      const recRecovered = await reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
+      assert.equal(recRecovered.reclaim.reclaimed, true);
+      assert.equal(recRecovered.reclaim.restoredCredits, 20);
+      assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 20);
+
+      // #6: Exchange 20cr -> lose gateway reply -> verifier returns UNKNOWN_KEY_ID after Mint drops retired key:
+      //   - BEFORE redeemBefore (temporary issuer fault): MUST NOT throw PendingCreditsExpiredError, preserves tokens
+      //   - AFTER redeemBefore (real key retirement): MUST throw PendingCreditsExpiredError carrying exact batchId
+      let gatewayError: Error = new Error('temporary 503');
+      await assert.rejects(
+        () =>
+          redeemInviteForBriand({
+            ownerDid,
+            mode: 'llm_only',
+            mintUrl: 'https://mint.example.test',
+            storage,
+            fetchFn: routedFetch,
+            redeemOnGateway: async () => { throw gatewayError; },
+          }),
+        /temporary 503/,
+      );
+      const pendingBatchId = getPendingBriandBatchId(ownerDid, storage);
+      assert.ok(pendingBatchId);
+
+      // Temporary UNKNOWN_KEY_ID while key is NOT past recorded redeemBefore -> preserves pending tokens (not expired)
+      const unknownKeyErr = Object.assign(new Error('Unknown signing key'), { code: 'UNKNOWN_KEY_ID', status: 400 });
+      await assert.rejects(
+        () =>
+          retryPendingBriandTokens({
+            ownerDid,
+            storage,
+            now: () => Date.now(),
+            redeemOnGateway: async () => { throw unknownKeyErr; },
+          }),
+        (err: unknown) => !(err instanceof PendingCreditsExpiredError) && (err as { code?: string })?.code === 'UNKNOWN_KEY_ID',
+      );
+      assert.equal(getPendingBriandTokens(ownerDid, storage).length > 0, true);
+
+      // Advance clock 45 days past fixture's 30-day redeemBefore -> UNKNOWN_KEY_ID maps to PendingCreditsExpiredError!
+      let expiredBatchId = '';
+      await assert.rejects(
+        () =>
+          retryPendingBriandTokens({
+            ownerDid,
+            storage,
+            now: () => Date.now() + 45 * 86_400_000,
+            redeemOnGateway: async () => { throw unknownKeyErr; },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof PendingCreditsExpiredError);
+          expiredBatchId = err.batchId;
+          return true;
+        },
+      );
+      assert.equal(expiredBatchId, pendingBatchId);
+      const cleared = await clearUnresolvedPendingBriandTokens(ownerDid, expiredBatchId, storage);
+      assert.equal(cleared.cleared, true);
+      assert.equal(getPendingBriandTokens(ownerDid, storage).length, 0);
+    } finally {
+      ledger.close();
+    }
   });
 });

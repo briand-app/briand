@@ -160,6 +160,7 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         selected: true,
         data: structuredClone(review.candidate.data),
         recordId: review.candidate.recordId,
+        parentContextId: review.parentChoices?.length ? review.candidate.parentContextId : undefined,
         allFields: false,
         showAllSummary: false,
       },
@@ -214,7 +215,10 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const undecided = reviews.filter(review => standing(review) === 'pending');
   const saving = !undecided.length;
   const chosen = undecided.filter(review => drafts[review.reviewId]?.selected !== false);
-  const needsChoice = chosen.some(review => review.recordChoices?.length && !drafts[review.reviewId]?.recordId);
+  const needsChoice = chosen.some(review =>
+    (review.recordChoices?.length && !drafts[review.reviewId]?.recordId) ||
+    (review.parentChoices?.length && !drafts[review.reviewId]?.parentContextId),
+  );
   const fastPathSaveAll = isWizard && !saving && canOneClickSaveAll(undecided, drafts);
   const badges = reviewBadges(reviews, drafts);
 
@@ -234,13 +238,18 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
     changed();
     retrySignInNow();
     try {
-      const touched = [...new Set(approving.map(review => review.candidate.module))];
+      const accessRank: Record<ModuleAccess, number> = { read: 1, write: 2, delete: 3 };
       const accessMap: Record<string, ModuleAccess> = {};
+      const mergeAccess = (mod: string, level: ModuleAccess) => {
+        if (!accessMap[mod] || accessRank[level] > accessRank[accessMap[mod]]) accessMap[mod] = level;
+      };
       for (const review of approving) {
-        const mod = review.candidate.module;
-        if (review.candidate.operation === 'delete') accessMap[mod] = 'delete';
-        else if (accessMap[mod] !== 'delete') accessMap[mod] = 'write';
+        mergeAccess(review.candidate.module, review.candidate.operation === 'delete' ? 'delete' : 'write');
+        for (const [mod, level] of Object.entries(review.requiredAccess ?? {})) {
+          mergeAccess(mod, level);
+        }
       }
+      const touched = Object.keys(accessMap);
       if (touched.length) await withApprovalReason({ purpose: heading + '.' }, () => browserBackground.authorize(touched, true, accessMap));
       if (approve) {
         for (const group of groups) {
@@ -255,9 +264,10 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
       const decisions = deciding.map(review => {
         const draft = drafts[review.reviewId];
         if (!approving.includes(review)) return { reviewId: review.reviewId, verdict: 'dismissed' };
+        const chosenParent = review.parentChoices?.length && draft?.parentContextId ? draft.parentContextId : undefined;
         return review.candidate.operation === 'delete'
           ? { reviewId: review.reviewId, verdict: 'approved', ...(draft?.recordId ? { recordId: draft.recordId } : {}) }
-          : { reviewId: review.reviewId, verdict: 'approved', data: draft?.data ?? review.candidate.data, ...(draft?.recordId ? { recordId: draft.recordId } : {}) };
+          : { reviewId: review.reviewId, verdict: 'approved', data: draft?.data ?? review.candidate.data, ...(draft?.recordId ? { recordId: draft.recordId } : {}), ...(chosenParent ? { parentContextId: chosenParent } : {}) };
       });
       await backgroundApi('/reviews', { method: 'POST', body: JSON.stringify({ decisions, requestId: crypto.randomUUID() }) });
       for (const review of deciding) accepted.set(review.reviewId, { updatedAt: review.updatedAt, verdict: inFlight.get(review.reviewId)! });
@@ -369,6 +379,21 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 <option value="">Choose an item</option>
                 {review.recordChoices.map(choice => (
                   <option key={choice.recordId} value={choice.recordId}>{choice.label.split(' · ')[0]}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          {!!review.parentChoices?.length && (
+            <label className="review-choice">
+              Attach under which parent?
+              <select
+                value={draft.parentContextId ?? ''}
+                disabled={busy || done}
+                onChange={event => update(review.reviewId, { parentContextId: event.target.value || undefined })}
+              >
+                <option value="">Choose a parent record</option>
+                {review.parentChoices.map(choice => (
+                  <option key={choice.contextId} value={choice.contextId}>{choice.label.split(' · ')[0]}</option>
                 ))}
               </select>
             </label>

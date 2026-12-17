@@ -6,11 +6,13 @@ import { ApiError, type Memory } from './api';
 import { backgroundApi, browserBackground } from './background-client';
 import { useBackgroundJobs } from './use-background-jobs';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
+import { ModuleProposalCard } from './ModuleProposalCard';
+import { jobModuleProposal } from '@briand/shared/module-proposal';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
 import { AppBuildCard } from './ContextApp';
-import { watchChanges } from './change-stream';
 import { BriandMark } from './BriandMark';
 import { jobStep } from './job-progress';
+import { useSharedReceipts } from './workspace-stores';
 import { errorText, isEntitlementErrorCode } from './ui';
 import './background-workspace.css';
 
@@ -26,22 +28,12 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
   const { reviews: allReviews, error: reviewError, loading: loadingReviews, refresh: refreshReviews } = useReviews(ownerDid, connected);
   const reviews = jobId ? allReviews.filter(review => review.jobId === jobId) : allReviews;
   const [error, setError] = useState('');
-  const [receipts, setReceipts] = useState<CaptureReceipt[]>([]);
+  const { receipts, error: receiptsError, refresh: refreshReceipts } = useSharedReceipts(ownerDid, connected && !jobId);
   const [busy, setBusy] = useState('');
   // Opens automatically when items arrive and stays open while the user works through them.
   const [legacyExpanded, setLegacyExpanded] = useState(!!legacyOpen);
   useEffect(() => { if (legacyOpen) setLegacyExpanded(true); }, [legacyOpen]);
-  const refresh = useCallback(async () => {
-    if (!connected || jobId) return;
-    try { setReceipts((await backgroundApi<{ receipts: CaptureReceipt[] }>('/receipts')).receipts); }
-    catch (error) { setError(errorText(error)); }
-  }, [connected, ownerDid, jobId]);
-  // Read again only when the Gateway says a receipt was written.
-  useEffect(() => {
-    void refresh();
-    return connected && ownerDid ? watchChanges(ownerDid, 'receipts', () => void refresh()) : undefined;
-  }, [refresh, connected, ownerDid]);
-  const act = async (key: string, work: () => Promise<unknown>) => { setBusy(key); setError(''); try { await work(); reload(); await refresh(); } catch (error) { setError(errorText(error)); } finally { setBusy(''); } };
+  const act = async (key: string, work: () => Promise<unknown>) => { setBusy(key); setError(''); try { await work(); reload(); refreshReceipts(); } catch (error) { setError(errorText(error)); } finally { setBusy(''); } };
   const decided = () => { reload(); void refreshReviews(); };
   // A save waiting on its records shows once, as those records under "Needs your review".
   const waiting = (job: BackgroundJob) => (job.status === 'waiting_permission' || job.status === 'waiting_review') && !reviews.some(review => review.jobId === job.id);
@@ -54,11 +46,12 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
   const activityLogJobs = jobId ? [] : recentAll.filter(isPlumbingJob);
 
   function renderJob(job: BackgroundJob) {
-      // An app waiting on you gets the same card as in its chat: its question, sharing choice or wallet step.
-      if (ownerDid && (job.kind === 'apps.build' || job.kind === 'apps.publish') && (jobId || job.status.startsWith('waiting_'))) {
+      // An app waiting on you, held for review, or viewed directly gets the same card as in chat and Apps.
+      if (ownerDid && (job.kind === 'apps.build' || job.kind === 'apps.publish') && (jobId || job.status.startsWith('waiting_') || job.progress?.publicationState === 'held')) {
         return <AppBuildCard key={job.id} owner={ownerDid} jobId={job.id} jobs={jobs} reload={reload}/>;
       }
       if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} onChange={reload}/>;
+      if (job.status === 'waiting_review' && jobModuleProposal(job)) return <ModuleProposalCard key={job.id} job={job} onChange={reload}/>;
       if (jobId && ['queued', 'running', 'succeeded', 'cancelled'].includes(job.status)) {
         const complete = job.status === 'succeeded';
         const cancelled = job.status === 'cancelled';
@@ -82,7 +75,7 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
   // "Caught up" only when nothing anywhere on this page is waiting for you.
   const showEmpty = !isInitialLoading && !actionable.length && !recentVisible.length && !jobError && (!!jobId || !reviews.length && !memories.length && !legacyOpen);
   return <section className="background-page" aria-label="Background activity"><header className="background-heading"><div>{jobId && <button className="background-back" onClick={onBack}><ArrowLeft size={15}/> All activity</button>}<h1>{jobId ? 'Your request' : 'Inbox'}</h1>{!jobId && <p>Approvals, items to review, and active background work.</p>}</div></header>
-    {(error || jobError || reviewError) && <p className="background-error" role="alert">{error || jobError || reviewError}</p>}
+    {(error || receiptsError || jobError || reviewError) && <p className="background-error" role="alert">{error || receiptsError || jobError || reviewError}</p>}
     {isInitialLoading && <div className="background-empty" role="status"><BriandMark thinking size={72}/><p>{jobId ? 'Loading request…' : 'Loading your inbox…'}</p></div>}
     {(reviews.length > 0 || !jobId && memories.length > 0) && <section className="review-section"><h2>Needs your review</h2>{reviewRequests(reviews).map(group => <ReviewRequest key={group[0].jobId} reviews={group} onDecided={decided}/>)}{!jobId && memories.map(memory => <article className="capture-review-card" key={memory.id}><div><span className="background-status">Suggested memory</span><p>{memory.content}</p></div><div className="review-actions"><button className="button primary" disabled={!!busy} onClick={() => void act(memory.id, async () => { await onConfirmMemory?.(memory); })}>Confirm</button><button className="button secondary" disabled={!!busy} onClick={() => void act(memory.id, async () => { await onDismissMemory?.(memory); })}>Dismiss</button></div></article>)}</section>}
     {!jobId && actionable.length > 0 && <section className="activity-grouping"><h2>Waiting for you</h2><div className="background-job-list">{actionable.map(renderJob)}</div></section>}

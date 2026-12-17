@@ -18,7 +18,7 @@ try {
   const artifact = await store.build({
     manifest: { schemaVersion:1,appId:'app-export-smoke',name:'Export smoke',description:'A synthetic source export check.',runtimeVersion:1,bindings:[{module:STOCKS_PROTOCOL_URI,fingerprint:createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),paths:['holding'],permissions:['read']}],dataSources:[] },
     modules:[{...bundle,paths:protocolPaths(bundle)}],
-    source:{tsx:`import React from 'react';import {useRecords} from './bridge';export default function App(){const {records}=useRecords('${STOCKS_PROTOCOL_URI}','holding');return <main><h1>Watchlist</h1>{records.map(record=><p key={record.id}>{String(record.data.symbol)}</p>)}</main>}`,css:'body{font-family:system-ui;margin:0}main{padding:24px}'},
+    source:{tsx:`import React from 'react';import {useFeature,useStore} from '@enbox/react';import {AppStore} from './runtime';export default function App(){const app=useFeature(AppStore);const {records}=useStore(app.collection('${STOCKS_PROTOCOL_URI}','holding'));return <main><h1>Watchlist</h1>{records.map(item=><p key={item.record.id}>{String(item.value.symbol)}</p>)}</main>}`,css:'body{font-family:system-ui;margin:0}main{padding:24px}'},
   });
   const files = JSON.parse(gunzipSync(Buffer.from(artifact.sourceArchive,'base64')).toString('utf8')) as Record<string,string>;
   const exported = join(root,'exported');

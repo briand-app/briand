@@ -12,6 +12,7 @@ import { retrySignInNow } from './inference-auth';
 import type { PendingAttachment } from './attachment-analysis';
 import { turnStep } from './job-progress';
 import { getActiveAppModelVariant } from './app-ab';
+import { isModuleAuthoringEnabled } from './module-authoring';
 
 export interface AssistantTurnInput {
   conversationId?: string | null;
@@ -83,7 +84,8 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
   const conversationKey = input.conversation?.logicalId ?? input.logicalIds?.conversation ?? crypto.randomUUID();
   input.onEvent({ type: 'status', status: 'Sending to Briand…', steps: [] });
   const appModelVariant = getActiveAppModelVariant();
-  let job = await browserBackground.submit('assistant.turn', { text: input.message, conversationKey, ...(timeZone() ? { timeZone: timeZone() } : {}), ...(input.conversationId ? { conversationId: input.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(appModelVariant ? { appModelVariant } : {}), ...(input.voiceMode ? { voiceMode: true } : {}) }, requestId);
+  const allowModuleAuthoring = isModuleAuthoringEnabled();
+  let job = await browserBackground.submit('assistant.turn', { text: input.message, conversationKey, ...(timeZone() ? { timeZone: timeZone() } : {}), ...(input.conversationId ? { conversationId: input.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(appModelVariant ? { appModelVariant } : {}), ...(allowModuleAuthoring ? { allowModuleAuthoring: true } : {}), ...(input.voiceMode ? { voiceMode: true } : {}) }, requestId);
   if (input.signal.aborted) {
     void cancelJob(job.id).catch(() => {});
     input.signal.throwIfAborted();

@@ -1,3 +1,5 @@
+import type { AppVerificationSummary } from './app-artifacts.js';
+
 /** Public job contract. Queue leases and sealed inputs never cross this boundary. */
 export const BACKGROUND_JOB_KINDS = [
   'assistant.turn', 'capture.records', 'capture.undo', 'apps.suggest', 'apps.build',
@@ -7,6 +9,13 @@ export type BackgroundJobKind = typeof BACKGROUND_JOB_KINDS[number];
 export type BackgroundJobStatus =
   | 'queued' | 'running' | 'waiting_permission' | 'waiting_review' | 'waiting_configuration'
   | 'succeeded' | 'failed' | 'cancelled';
+
+export type AppPublicationState =
+  | 'not_requested'
+  | 'pending'
+  | 'held'
+  | 'published'
+  | 'failed';
 
 /** Where an app request should appear when its initiating view is reopened.
  * These references are for navigation. They confer no access to an app or job. */
@@ -48,10 +57,16 @@ export interface BackgroundJob {
     steps?: JobProgressStep[];
     conversation?: Record<string, unknown>;
     userMessage?: Record<string, unknown>;
+    appName?: string;
+    moduleLabels?: string[];
     repairs?: number;
     maxRepairs?: number;
     formatRepairs?: number;
     maxFormatRepairs?: number;
+    visualRepairs?: number;
+    maxVisualRepairs?: number;
+    verification?: AppVerificationSummary;
+    publicationState?: AppPublicationState;
   };
 }
 

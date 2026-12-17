@@ -788,7 +788,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     };
     assert.ok(
       dirListJson.result.structuredContent.directoryModules.some(
-        m => m.uri === 'https://enbox.id/modules/stock-watchlists/v2',
+        m => m.uri === 'https://enbox.id/modules/stock-watchlists/v1',
       ),
     );
 
@@ -803,7 +803,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
         params: {
           name: 'record_prepare',
           arguments: {
-            protocol: 'https://enbox.id/modules/stock-watchlists/v2',
+            protocol: 'https://enbox.id/modules/stock-watchlists/v1',
             path: 'watchlist',
             data: { name: 'My research' },
             idempotencyKey: 'chatgpt-stage-msft-1',

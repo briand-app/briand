@@ -5,7 +5,13 @@ export type BackgroundDataOperation = (
   | { operation: 'check-access'; module: string; access: 'read' | 'write' | 'delete' }
   | { operation: 'attachment'; recordId: string; rawTextMaxBytes?: number }
   | { operation: 'write-attachment'; operationId: string; filename: string; mimeType: string; data: string; uploadId?: string }
+  | { operation: 'write-file'; operationId: string; name: string; mediaType: string; data: string; description?: string }
+  | { operation: 'promote-attachment-to-file'; operationId: string; attachmentRecordId: string; name?: string; description?: string }
+  | { operation: 'read-file'; recordId: string; maxBytes?: number }
+  | { operation: 'notebook-read'; pageContextId: string }
+  | { operation: 'notebook-write'; operationId: string; pageContextId: string; mode: 'create' | 'append' | 'replace'; text: string }
   | { operation: 'query'; module: string; path: string; limit?: number; cursor?: unknown; recordId?: string; parentContextId?: string; tags?: Record<string, string> }
+  | { operation: 'exists'; module: string; recordId: string; path?: string }
   | { operation: 'delete'; module: string; path: string; operationId: string; recordId: string; expectedDataCid: string }
   | { operation: 'commit'; module: string; path: string; operationId: string; data: Record<string, unknown>; recordId?: string; expectedDataCid?: string; parentContextId?: string; tags?: Record<string, string> }
 ) & { sourceJobId?: string };
@@ -23,6 +29,7 @@ export interface BackgroundDataRecord {
 }
 export interface BackgroundDataResult {
   ready?: boolean;
+  exists?: boolean;
   modules?: string[];
   records?: BackgroundDataRecord[];
   cursor?: unknown;
@@ -32,4 +39,7 @@ export interface BackgroundDataResult {
   deleted?: true;
   attachment?: { filename: string; mimeType: string; size: number; data?: string; text?: string; coverage?: string };
   attachmentRef?: { recordId: string; dataCid?: string; filename: string; mimeType: string; size: number; sha256: string };
+  fileRef?: import('./files-protocol.js').PortableFileRef;
+  file?: { recordId: string; contentRecordId?: string; name: string; mediaType: string; byteLength: number; sha256?: string; data?: string };
+  notebookPage?: { pageContextId: string; text: string; deltaCount: number; deltaRecordId?: string };
 }

@@ -1,4 +1,4 @@
-export const WATCHLIST_MODULE = 'https://enbox.id/modules/stock-watchlists/v2';
+export const WATCHLIST_MODULE = 'https://enbox.id/modules/stock-watchlists/v1';
 /** A watchlist holds one stock record per ticker. */
 export const WATCHLIST_STOCK_PATH = 'watchlist/stock';
 import type { CaptureInput } from './capture-service.js';

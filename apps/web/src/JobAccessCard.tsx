@@ -3,19 +3,22 @@ import { Wallet } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { findDirectoryBundle } from './browser-protocols';
 import { moduleTitle } from '@briand/shared/module-directory';
+import { jobModuleProposal } from '@briand/shared/module-proposal';
 import { approveJobAccess, cancelJob, jobPermission, needsRenewal, renewJobAccess, type JobPermission } from './job-access';
 import type { ApprovalReason } from './wallet-approval';
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { errorText } from './ui';
 
-export function JobAccessCard({ permission, busy, onApprove, onDecline }: {
+export function JobAccessCard({ permission, busy, labelForUri, onApprove, onDecline }: {
   permission: JobPermission;
   busy: boolean;
+  labelForUri?: Record<string, string>;
   onApprove(): void;
   onDecline(): void;
 }) {
   const requester = permission.connectorName || 'Briand';
   const nameOf = (uri: string) => {
+    if (labelForUri?.[uri]) return labelForUri[uri];
     const bundle = findDirectoryBundle(uri);
     return (bundle ? moduleTitle(bundle) : undefined) || internalWorkspaceBundle(uri)?.label || uri;
   };
@@ -75,13 +78,15 @@ export function JobAccessPrompt({ job, reason, onChange }: { job: BackgroundJob;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const permission = jobPermission(job);
+  const proposal = jobModuleProposal(job);
+  const labelForUri = proposal ? { [proposal.moduleUri]: proposal.title } : undefined;
   if (!permission && !needsRenewal(job)) return null;
   const run = async (work: () => Promise<unknown>) => {
     setBusy(true); setError('');
     try { await work(); onChange(); } catch (problem) { setError(errorText(problem)); } finally { setBusy(false); }
   };
   return <div className="access-prompt">
-    {permission ? <JobAccessCard permission={permission} busy={busy} onApprove={() => void run(() => approveJobAccess(job, reason))} onDecline={() => void run(() => cancelJob(job.id))}/>
+    {permission ? <JobAccessCard permission={permission} busy={busy} labelForUri={labelForUri} onApprove={() => void run(() => approveJobAccess(job, reason))} onDecline={() => void run(() => cancelJob(job.id))}/>
       : <RenewAccessCard title={job.title} busy={busy} onRenew={() => void run(() => renewJobAccess(job, reason))} onCancel={() => void run(() => cancelJob(job.id))}/>}
     {error && <p className="background-error" role="alert">{error}</p>}
   </div>;

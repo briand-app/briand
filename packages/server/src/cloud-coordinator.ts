@@ -337,7 +337,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   } = {}): Promise<BackgroundDataResult> {
     options.signal?.throwIfAborted(); options.assertActive?.();
     if (!this.fleetLedger.getMachine(accountId)) throw new MemoryMcpError('Connect your wallet before starting this operation.', 401, 'NO_DELEGATED_SESSION');
-    const readOnly = request.operation === 'status' || request.operation === 'check-access' || request.operation === 'query';
+    const readOnly = request.operation === 'status' || request.operation === 'check-access' || request.operation === 'query' || request.operation === 'exists' || request.operation === 'read-file' || request.operation === 'notebook-read';
     const timeoutMs = request.operation === 'status' || request.operation === 'check-access' ? this.requestTimeouts.check : this.requestTimeouts.data;
     return this.whileActive(accountId, async () => {
       for (let attempt = 1; ; attempt++) {
@@ -1023,9 +1023,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       const err = new Error(String(json.error ?? `Worker Machine request ${method} ${path} failed (${res.status}).`)) as Error & {
         status?: number;
         code?: string;
+        verification?: unknown;
       };
       err.status = res.status;
       if (typeof json.code === 'string') err.code = json.code;
+      if (json.verification && typeof json.verification === 'object') err.verification = json.verification;
       // Where in the worker an unexpected error came from (a place, never its text).
       if (typeof json.at === 'string') (err as { workerAt?: string }).workerAt = json.at.slice(0, 80);
       if (Array.isArray(json.transport)) (err as { transport?: string[] }).transport = json.transport.filter((reason: unknown): reason is string => (TRANSPORT_REASONS as readonly unknown[]).includes(reason));

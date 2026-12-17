@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, ExternalLink, LoaderCircle, MessageCircleQuestion, Pencil, Share2, Sparkles } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Check, ExternalLink, LoaderCircle, MessageCircleQuestion, Pencil, QrCode, Share2, Sparkles } from 'lucide-react';
+import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type { AppBuildProposal, AppBuildQuestion, PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
@@ -10,10 +11,12 @@ import { approveJobAccess, cancelJob, jobPermission, needsRenewal, renewJobAcces
 import { JobAccessCard, RenewAccessCard } from './JobAccessCard';
 import AppPreview from './AppPreview';
 import AppDialog from './AppDialog';
-import AppCreator, { draftFromApp } from './AppCreator';
+import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
+import ShareAppDialog, { buildShareAppUrls } from './ShareAppDialog';
 import { useBackgroundJobs } from './use-background-jobs';
-import { appBuildPhase, jobStep } from './job-progress';
+import { appBuildSteps, describeVerification, extractJobVerification, extractPublicationState, jobStep } from './job-progress';
 import { useAppAb } from './app-ab';
+import { refreshSharedApps, useSharedApps } from './workspace-stores';
 import { errorText } from './ui';
 import './background-workspace.css';
 
@@ -31,14 +34,25 @@ function waitingReviewLabel(job: BackgroundJob): string {
   return 'Your input is needed';
 }
 
-function stageText(job: BackgroundJob | undefined, publishing: boolean, url?: string) {
+function stageText(
+  job: BackgroundJob | undefined,
+  publishing: boolean,
+  url?: string,
+  options?: { publicationHeld?: boolean; verificationStatus?: string; confirmedDeleted?: boolean; confirmedUnpublished?: boolean },
+) {
+  if (options?.confirmedDeleted) return 'App deleted';
   if (url) return 'Published';
   if (!job || job.status === 'running' || job.status === 'queued') {
     const step = jobStep(job);
     return step ? step + '…' : publishing ? 'Publishing…' : 'Building your app…';
   }
   if (job.status === 'cancelled') return publishing ? 'Publication cancelled' : 'Build cancelled';
-  if (job.status === 'succeeded') return publishing ? 'Waiting for the publication link…' : 'Preview ready';
+  if (job.status === 'succeeded') {
+    if (options?.publicationHeld) return 'Preview ready · publish held';
+    if (options?.verificationStatus === 'workflow_unverified') return 'Preview ready · workflow not verified';
+    if (options?.confirmedUnpublished) return 'Preview ready';
+    return publishing ? 'Waiting for the publication link…' : 'Preview ready';
+  }
   if (job.status === 'waiting_permission') return 'Wallet access needed';
   if (job.status === 'waiting_review') return waitingReviewLabel(job);
   return job.error?.message ?? 'This request needs attention.';
@@ -55,13 +69,6 @@ function formatElapsed(ms: number): string {
   return `${hours}h ${remMinutes}m`;
 }
 
-const BUILD_STEPS: ReadonlyArray<{ id: 'plan' | 'questions' | 'build' | 'ready'; label: string }> = [
-  { id: 'plan', label: 'Analyze' },
-  { id: 'questions', label: 'Questions' },
-  { id: 'build', label: 'Build' },
-  { id: 'ready', label: 'Ready' },
-];
-
 export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }: JobViewProps & { jobId: string; initialJob?: BackgroundJob; restart?: () => void }) {
   const [activeJobId, setActiveJobId] = useState(jobId);
   const [activeInitial, setActiveInitial] = useState(initialJob);
@@ -75,15 +82,20 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
   const build = recent ?? lookup.jobs[0] ?? activeInitial;
   const [submitted, setSubmitted] = useState<BackgroundJob>();
   const [preview, setPreview] = useState(false);
+  const [reviewingHeldVersion, setReviewingHeldVersion] = useState<string | undefined>(undefined);
   const [editing, setEditing] = useState(false);
+  const [sharingVersion, setSharingVersion] = useState<string | undefined>(undefined);
+  const checkingShareRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const [error, setError] = useState('');
+  const [heroPreview, setHeroPreview] = useState<AppPreviewScreenshot | undefined>(undefined);
   const result = isRecord(build?.result) ? build.result : undefined;
   const app = isRecord(result?.app) ? result.app : undefined;
   const appId = typeof app?.appId === 'string' ? app.appId : undefined;
   const version = typeof result?.versionId === 'string' ? result.versionId : undefined;
-  const name = typeof app?.name === 'string' ? app.name : 'Your app';
+  const name = typeof app?.name === 'string' ? app.name : build?.progress?.appName || 'Your app';
+  const moduleLabels = build?.progress?.moduleLabels;
   const description = typeof app?.description === 'string' ? app.description.trim() : '';
   const editableApp = app && isRecord(app.manifest) && Array.isArray(app.manifest.bindings)
     ? (app as unknown as PersonalApp)
@@ -91,11 +103,125 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
   const publication = build?.kind === 'apps.publish' ? build : build?.publicationJob ?? jobs.find(job => job.kind === 'apps.publish' && job.appContext?.buildJobId === activeJobId) ?? submitted;
   const publicationResult = isRecord(publication?.result) ? publication.result : undefined;
   const deployment = isRecord(publicationResult?.publication) ? publicationResult.publication : undefined;
-  const url = publication?.status === 'succeeded' && typeof deployment?.url === 'string' && deployment.url.startsWith('https://') ? deployment.url : undefined;
+  const jobUrl = publication?.status === 'succeeded' && typeof deployment?.url === 'string' && deployment.url.startsWith('https://') ? deployment.url : undefined;
+  // Observe the shared owner-scoped apps store whenever this card identifies an app (one shared
+  // GET + SSE watcher across all mounted cards) so deleted drafts and published apps stay closed
+  // across dialog closes, navigation, and reload.
+  const sharedApps = useSharedApps(owner, Boolean(appId));
+  const [deletedConfirmed, setDeletedConfirmed] = useState(false);
+  useEffect(() => {
+    setDeletedConfirmed(false);
+  }, [owner, appId]);
+  const liveAppRecord = appId ? sharedApps.apps.find(item => item.appId === appId) : undefined;
+  const appsStateConfirmed = sharedApps.loaded && !sharedApps.accessRequired && !sharedApps.error;
+  useEffect(() => {
+    if (!appsStateConfirmed || !appId) return;
+    setDeletedConfirmed(!liveAppRecord);
+  }, [appsStateConfirmed, appId, liveAppRecord]);
+  const confirmedDeleted = (appsStateConfirmed && !liveAppRecord) || deletedConfirmed;
+  const confirmedUnpublished = Boolean(
+    appsStateConfirmed &&
+    liveAppRecord &&
+    (!liveAppRecord.publishedVersion || !liveAppRecord.publishedUrl?.startsWith('https://')),
+  );
+  const openUrl = (() => {
+    if (confirmedDeleted || confirmedUnpublished) return undefined;
+    if (appsStateConfirmed && liveAppRecord?.publishedVersion && liveAppRecord.publishedUrl?.startsWith('https://')) {
+      return liveAppRecord.publishedUrl;
+    }
+    if (sharedApps.error) return undefined;
+    return jobUrl;
+  })();
+  const shareUrl = (() => {
+    if (!appsStateConfirmed || !liveAppRecord) return undefined;
+    if (!liveAppRecord.publishedVersion || !liveAppRecord.publishedUrl) return undefined;
+    return buildShareAppUrls(liveAppRecord.publishedUrl)?.ownWalletUrl ? liveAppRecord.publishedUrl : undefined;
+  })();
+  useEffect(() => {
+    if (!sharingVersion) return;
+    if (!shareUrl || liveAppRecord?.publishedVersion !== sharingVersion) {
+      setSharingVersion(undefined);
+    }
+  }, [sharingVersion, shareUrl, liveAppRecord?.publishedVersion]);
+  useEffect(() => {
+    if (confirmedDeleted) {
+      setPreview(false);
+      setReviewingHeldVersion(undefined);
+      setEditing(false);
+      setSharingVersion(undefined);
+      return;
+    }
+    if (
+      reviewingHeldVersion &&
+      appsStateConfirmed &&
+      liveAppRecord?.currentVersion &&
+      liveAppRecord.currentVersion !== reviewingHeldVersion
+    ) {
+      setReviewingHeldVersion(undefined);
+    }
+  }, [confirmedDeleted, appsStateConfirmed, liveAppRecord?.currentVersion, reviewingHeldVersion]);
+  const openShareDialog = async () => {
+    if (!appId || checkingShareRef.current) return;
+    checkingShareRef.current = true;
+    setError('');
+    try {
+      const fresh = await refreshSharedApps(owner);
+      if (!fresh || fresh.error || fresh.accessRequired) {
+        setSharingVersion(undefined);
+        if (fresh?.error) setError(fresh.error);
+        return;
+      }
+      const current = fresh.apps.find(item => item.appId === appId);
+      if (current?.publishedVersion && current.publishedUrl && buildShareAppUrls(current.publishedUrl)?.ownWalletUrl) {
+        setSharingVersion(current.publishedVersion);
+      } else {
+        setSharingVersion(undefined);
+      }
+    } finally {
+      checkingShareRef.current = false;
+    }
+  };
+  const url = openUrl;
+  const shareHasNewerDraft = Boolean(
+    liveAppRecord?.publishedVersion &&
+    liveAppRecord.currentVersion &&
+    liveAppRecord.publishedVersion !== liveAppRecord.currentVersion,
+  );
+  const shareSupportsDemo = (liveAppRecord?.manifest.runtimeVersion ?? editableApp?.manifest.runtimeVersion ?? 1) >= 1;
+  const publicationState = extractPublicationState(build, publication);
+  const publicationHeld = publicationState === 'held' && !publication;
+  const verification = extractJobVerification(build);
+  const verificationBadge = describeVerification(verification);
   const active = publication ?? build;
   const permission = active && jobPermission(active);
-  const waitingForPublish = build?.status === 'succeeded' && result?.publicationRequested === true && !publication;
+  const waitingForPublish = build?.status === 'succeeded' && publicationState === 'pending' && !publication;
+  const publishInProgress = Boolean(
+    waitingForPublish ||
+    (publication && ['queued', 'running', 'waiting_permission', 'waiting_review', 'waiting_configuration'].includes(publication.status)),
+  );
   const working = !active || ['queued', 'running'].includes(active.status) || waitingForPublish;
+
+  useEffect(() => {
+    if (!appId || !version) {
+      setHeroPreview(undefined);
+      return;
+    }
+    let activeFetch = true;
+    void backgroundApi<Omit<AppArtifact, 'sourceArchive'>>(
+      `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(version)}/artifact?preview=1`,
+    )
+      .then(artifact => {
+        if (!activeFetch) return;
+        const shots = Array.isArray(artifact.previews) ? artifact.previews : [];
+        const preferred = shots.find(s => s.id === 'desktop-overview') ?? shots[0];
+        setHeroPreview(preferred);
+      })
+      .catch(() => {
+        if (activeFetch) setHeroPreview(undefined);
+      });
+    return () => { activeFetch = false; };
+  }, [appId, version]);
+
   const action = async (work: () => Promise<unknown>) => {
     if (lock.current) return;
     lock.current = true; setBusy(true); setError('');
@@ -105,14 +231,37 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
     } catch (error) { setError(errorText(error)); }
     finally { lock.current = false; setBusy(false); }
   };
-  const publish = () => action(async () => {
+  useEffect(() => {
+    setReviewingHeldVersion(undefined);
+  }, [appId, version]);
+
+  const publish = (acknowledgeUnverifiedVersionId?: string) => action(async () => {
     if (!appId || !version) return;
+    if (verification?.status === 'workflow_unverified' && acknowledgeUnverifiedVersionId !== version) {
+      setReviewingHeldVersion(version);
+      return;
+    }
     await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
     if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-    const job = await browserBackground.submit('apps.publish', {appId, versionId: version, context: {buildJobId: activeJobId}}, `publish-app:${activeJobId}:${version}${publication?.status === 'cancelled' ? ':' + publication.id : ''}`);
+    const job = await browserBackground.submit(
+      'apps.publish',
+      {
+        appId,
+        versionId: version,
+        ...(acknowledgeUnverifiedVersionId ? { acknowledgeUnverifiedVersionId } : {}),
+        context: { buildJobId: activeJobId },
+      },
+      `publish-app:${activeJobId}:${version}${publication?.status === 'cancelled' ? ':' + publication.id : ''}`,
+    );
+    setReviewingHeldVersion(undefined);
     setSubmitted(job);
   });
-  const status = stageText(active, !!publication || waitingForPublish, url);
+  const status = stageText(active, !!publication || waitingForPublish, url, {
+    publicationHeld,
+    verificationStatus: verification?.status,
+    confirmedDeleted,
+    confirmedUnpublished,
+  });
   const [nowMs, setNowMs] = useState(() => Date.now());
   const isRunning = active?.status === 'running';
   useEffect(() => {
@@ -124,8 +273,9 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
   const startedMs = active?.createdAt ? Date.parse(active.createdAt) : Number.NaN;
   const elapsedMs = isRunning && Number.isFinite(startedMs) ? Math.max(0, nowMs - startedMs) : 0;
   const metaParts: string[] = [];
+  if (moduleLabels?.length && !description) metaParts.push(moduleLabels.join(' · '));
   if (isRunning && elapsedMs >= 5_000 && elapsedMs < 12 * 3_600_000) metaParts.push(`Elapsed ${formatElapsed(elapsedMs)}`);
-  if (isRunning && active && active.attempts > 1) metaParts.push(`Build attempt ${active.attempts} of ${active.maxAttempts}`);
+  if (isRunning && active && active.attempts > 1) metaParts.push(`Attempt ${active.attempts} of ${active.maxAttempts}`);
   const buildMeta = metaParts.join(' · ');
   const ab = useAppAb();
   const buildModels = isRecord(result?.buildModels) && typeof result.buildModels.appPlanning === 'string' && typeof result.buildModels.appCode === 'string'
@@ -136,19 +286,33 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
   const question = active?.status === 'waiting_review' && isRecord(active.result) && typeof active.result.question === 'string' ? active.result.question : undefined;
   const decisionKey = question && JSON.stringify([active?.id, question, isRecord(active?.result) && active.result.questions, isRecord(active?.result) && active.result.sharingApprovals]);
   const showSteps = active && ['queued', 'running', 'waiting_review'].includes(active.status);
-  const phase = showSteps ? appBuildPhase(active) : undefined;
-  const phaseIdx = phase ? BUILD_STEPS.findIndex(step => step.id === phase) : -1;
+  const stepsList = showSteps ? appBuildSteps(build, publication) : [];
   if (build && build.kind !== 'apps.build' && build.kind !== 'apps.publish') return <p role="alert">This request is unavailable.</p>;
   return <article className="context-app-card" aria-label="App build">
     <header>{working ? <LoaderCircle className="spin" size={18}/> : <Sparkles size={18}/>}<strong>{name}</strong><span role="status">{status}</span></header>
     {showSteps && <ol className="app-build-steps" aria-label="App build progress">
-      {BUILD_STEPS.map((step, index) => {
-        const state = index < phaseIdx ? 'is-done' : index === phaseIdx ? 'is-current' : '';
-        return <li key={step.id} className={state}>{index < phaseIdx ? <Check size={12} aria-hidden="true"/> : <span>{index + 1}</span>}{step.label}</li>;
+      {stepsList.map((step, index) => {
+        const cls = step.state === 'done' ? 'is-done' : step.state === 'current' ? 'is-current' : step.state === 'warning' ? 'is-warn' : '';
+        return <li key={step.id} className={cls}>{step.state === 'done' ? <Check size={12} aria-hidden="true"/> : step.state === 'warning' ? <AlertTriangle size={12} aria-hidden="true"/> : <span>{index + 1}</span>}{step.label}</li>;
       })}
     </ol>}
     {buildMeta && <p className="app-build-meta">{buildMeta}</p>}
     {description && <p className="field-hint">{description}</p>}
+    {verificationBadge && !working && (
+      <div className={`app-verification-note is-${verificationBadge.tone}`} role={verificationBadge.tone === 'error' ? 'alert' : 'status'}>
+        <span className="app-verification-pill">{verificationBadge.label}</span>
+        {publicationHeld && <span>Automatic publishing was held so you can inspect the preview first.</span>}
+        {!publicationHeld && verificationBadge.detail && <span>{verificationBadge.detail}</span>}
+      </div>
+    )}
+    {heroPreview && appId && version && !confirmedDeleted && (
+      <div className="app-card-preview-strip">
+        <button type="button" className="app-card-preview-thumb" onClick={() => setPreview(true)} aria-label={`Preview ${name} (sample data)`}>
+          <img src={`data:${heroPreview.mimeType};base64,${heroPreview.data}`} alt={heroPreview.caption} />
+          <span className="app-card-preview-badge">Sample data</span>
+        </button>
+      </div>
+    )}
     {ab.enabled && buildModels && <p className="field-hint">A/B: {variantLabel} ({buildModels.appPlanning} / {buildModels.appCode})</p>}
     {error || lookup.error ? <p role="alert" className="background-error">{error || lookup.error}</p> : null}
     {permission && active && <JobAccessCard permission={permission} busy={busy} onApprove={() => void action(() => approveJobAccess(active))} onDecline={() => void action(() => cancelJob(active.id))}/>}
@@ -159,27 +323,106 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
       {active && ['queued', 'running'].includes(active.status) && !permission && !needsRenewal(active) && (
         <button type="button" className="button secondary" disabled={busy} onClick={() => void action(() => cancelJob(active.id))}>Cancel</button>
       )}
-      {appId && version && <button className="button secondary" onClick={() => setPreview(true)}>Preview app</button>}
-      {editableApp && version && !working && <button type="button" className="button secondary" disabled={busy} onClick={() => setEditing(true)}><Pencil size={14}/> Edit app</button>}
-      {appId && version && (!publication || publication.status === 'cancelled') && !waitingForPublish && <button className="button primary" disabled={busy} onClick={() => void publish()}>Publish app</button>}
+      {appId && version && !confirmedDeleted && <button className={publicationHeld ? 'button primary' : 'button secondary'} onClick={() => setPreview(true)}>Preview app</button>}
+      {editableApp && version && !working && !confirmedDeleted && <button type="button" className="button secondary" disabled={busy} onClick={() => setEditing(true)}><Pencil size={14}/> Edit app</button>}
+      {appId && version && !confirmedDeleted && !working && !publishInProgress && (!publication || publication.status === 'cancelled' || confirmedUnpublished) && verification?.status !== 'failed' && verification?.status !== 'unavailable' && (
+        <button
+          className={publicationHeld || verification?.status === 'workflow_unverified' ? 'button secondary' : 'button primary'}
+          disabled={busy}
+          onClick={() => {
+            if (verification?.status === 'workflow_unverified') setReviewingHeldVersion(version);
+            else void publish();
+          }}
+        >
+          {busy
+            ? 'Publishing…'
+            : publicationHeld || verification?.status === 'workflow_unverified'
+              ? 'Publish after review'
+              : 'Publish app'}
+        </button>
+      )}
       {url && <a className="button primary" href={url} target="_blank" rel="noopener noreferrer">Open app <ExternalLink size={14}/></a>}
+      {shareUrl && (
+        <button type="button" className="button secondary" onClick={() => void openShareDialog()}>
+          <QrCode size={14} aria-hidden="true"/> {shareHasNewerDraft ? 'Share published version' : 'Share app'}
+        </button>
+      )}
       {restart && build?.status === 'succeeded' && !working && <button type="button" className="button secondary" disabled={busy} onClick={restart}>Create another app</button>}
       {restart && build?.status === 'cancelled' && <button className="button secondary" disabled={busy} onClick={restart}>Create again</button>}
       {active && ['failed','waiting_configuration'].includes(active.status) && <button className="button secondary" disabled={busy} onClick={() => void action(() => backgroundApi(`/jobs/${encodeURIComponent(active.id)}/retry`, {method:'POST'}))}>Retry</button>}
     </div>
     {preview && appId && version && <AppDialog title={name} className="app-preview-modal" closeLabel="Close preview" onClose={() => setPreview(false)}><AppPreview appId={appId} versionId={version}/></AppDialog>}
+    {reviewingHeldVersion && appId && version === reviewingHeldVersion && (
+      <AppDialog
+        title={`Review ${name} before publishing`}
+        subtitle="Automated workflow verification could not match a control. Inspect the sample preview before publishing this version."
+        className="app-preview-modal"
+        closeLabel="Cancel publish review"
+        busy={busy}
+        onClose={() => setReviewingHeldVersion(undefined)}
+      >
+        {verification?.failedChecks.length ? (
+          <div className="app-verification-note is-warn" role="status">
+            <span className="app-verification-pill">Workflow not verified</span>
+            <span>{verification.failedChecks[0]!.summary}</span>
+          </div>
+        ) : null}
+        <AppPreview appId={appId} versionId={version}/>
+        <div className="app-card-actions" style={{ marginTop: 14 }}>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => setReviewingHeldVersion(undefined)}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="button primary"
+            disabled={busy}
+            onClick={() => void publish(version)}
+          >
+            Confirm &amp; publish this version
+          </button>
+        </div>
+      </AppDialog>
+    )}
+    {sharingVersion && shareUrl && liveAppRecord?.publishedVersion === sharingVersion && (
+      <ShareAppDialog
+        ownerDid={owner}
+        appName={liveAppRecord?.name ?? name}
+        publishedUrl={shareUrl}
+        supportsDemo={shareSupportsDemo}
+        hasNewerDraft={shareHasNewerDraft}
+        onClose={() => setSharingVersion(undefined)}
+      />
+    )}
     {editing && editableApp && <AppCreator owner={owner} draft={draftFromApp(editableApp)} context={build?.appContext} onClose={() => setEditing(false)}
       onCreated={nextJob => { setEditing(false); setActiveJobId(nextJob.id); setActiveInitial(nextJob); setSubmitted(undefined); reload(); }}/>}
   </article>;
 }
 
-export function CollectionApp({ owner, jobs, reload, modules, messageId, conversationId, onStart }: JobViewProps & { modules: string[]; messageId?: string; conversationId?: string; onStart?: () => void }) {
+export function CollectionApp({
+  owner,
+  jobs,
+  reload,
+  modules,
+  messageId,
+  conversationId,
+  onStart,
+  externalDraft,
+  onExternalDraftHandled,
+}: JobViewProps & {
+  modules: string[];
+  messageId?: string;
+  conversationId?: string;
+  onStart?: () => void;
+  externalDraft?: AppDraft;
+  onExternalDraftHandled?(): void;
+}) {
   const originModule = modules.length === 1 ? modules[0] : undefined;
   const context = { ...(originModule ? { module: originModule } : {}), ...(messageId ? { messageId } : {}), ...(conversationId ? { conversationId } : {}) };
   const key = `collection-app:${messageId ?? 'collection'}:${originModule ?? [...modules].sort().join(',')}`;
   const [accepted, setAccepted] = useState<BackgroundJob>();
   const [storedId, setStoredId] = useState<string>();
   const [composing, setComposing] = useState(false);
+  const [activeDraft, setActiveDraft] = useState<AppDraft | undefined>(undefined);
   const recent = jobs.find(job => job.kind === 'apps.build' && (messageId ? job.appContext?.messageId === messageId : job.appContext?.module === originModule));
   const id = accepted?.id ?? recent?.id ?? storedId;
   useEffect(() => {
@@ -187,21 +430,29 @@ export function CollectionApp({ owner, jobs, reload, modules, messageId, convers
     void browserData.readLocalState<string>(owner, key).then(id => { if (current) setStoredId(id); }).catch(() => {});
     return () => { current = false; };
   }, [owner,key]);
+  useEffect(() => {
+    if (!externalDraft) return;
+    setActiveDraft(externalDraft);
+    setComposing(true);
+    onExternalDraftHandled?.();
+  }, [externalDraft, onExternalDraftHandled]);
   const created = (job: BackgroundJob) => {
     setAccepted(job);
     setComposing(false);
+    setActiveDraft(undefined);
     onStart?.();
     reload();
     // Keep the accepted build reachable after it ages out of the recent-work list.
     void browserData.writeLocalState(owner,key,job.id).catch(() => {});
   };
+  const effectiveDraft = activeDraft ?? { modules };
   return <>
-    {id ? <AppBuildCard key={id} owner={owner} jobs={jobs} reload={reload} jobId={id} initialJob={accepted} restart={() => setComposing(true)}/>
-      : <div className="collection-app-action"><button type="button" className="button secondary" onClick={() => setComposing(true)}>
+    {id ? <AppBuildCard key={id} owner={owner} jobs={jobs} reload={reload} jobId={id} initialJob={accepted} restart={() => { setActiveDraft(undefined); setComposing(true); }}/>
+      : <div className="collection-app-action"><button type="button" className="button secondary" onClick={() => { setActiveDraft(undefined); setComposing(true); }}>
           <Sparkles size={14}/> {messageId ? 'Create app' : 'Create an app'}
         </button></div>}
-    {composing && <AppCreator owner={owner} draft={{ modules }} context={context} intentKey={id ? key + ':' + id : key}
-      onClose={() => setComposing(false)} onCreated={created}/>}
+    {composing && <AppCreator owner={owner} draft={effectiveDraft} context={context} intentKey={effectiveDraft.suggestionId ? `suggested-app:${effectiveDraft.suggestionId}` : (id ? key + ':' + id : key)}
+      onClose={() => { setComposing(false); setActiveDraft(undefined); }} onCreated={created}/>}
   </>;
 }
 

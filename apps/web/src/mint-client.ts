@@ -87,6 +87,9 @@ export interface BriandAllocationPlan {
 
 export interface RedeemInviteResult {
   applied: boolean;
+  /** True when a prior unfinished Briand token batch was already waiting and was preserved without starting a new exchange. */
+  pendingExisting?: boolean;
+  pendingCount?: number;
   claimedCredits: number;
   vmDaysAdded: number;
   llmUsdAdded: number;
@@ -111,6 +114,7 @@ interface PreparedSlot {
 
 const MINT_CHANGE_PREFIX = 'briand:mint-change:v1:';
 const PENDING_BRIAND_PREFIX = 'briand:pending-briand-tokens:v1:';
+const PENDING_BRIAND_META_PREFIX = 'briand:pending-briand-meta:v1:';
 const PENDING_INVITE_CODE_KEY = 'briand:pending-invite-code:v1';
 const ONBOARDING_MINT_TOKENS_KEY = 'briand:onboarding-mint-tokens:v1';
 const ONBOARDING_STORAGE_SPLIT_KEY = 'briand:onboarding-storage-split:v1';
@@ -613,6 +617,7 @@ interface OnboardingStorageSplit {
   blocksPerEndpoint: number;
   storageMbPerNode: number;
   openerClaimed?: boolean;
+  boundOwnerDid?: string;
 }
 
 export interface OnboardingStorageHandoff {
@@ -621,6 +626,7 @@ export interface OnboardingStorageHandoff {
   apiBase: string;
   expiresAt: string;
   token: string;
+  boundOwnerDid?: string;
 }
 
 function encodeStarterHandoffToken(handoffId: string, apiBase: string): string {
@@ -695,20 +701,28 @@ export function hasOnboardingStorageSplit(storage?: StorageLike): boolean {
   return readOnboardingStorageSplit(resolveStorage(storage)) !== null;
 }
 
+export function hasUnboundOnboardingStorageSplit(storage?: StorageLike): boolean {
+  const split = readOnboardingStorageSplit(resolveStorage(storage));
+  return Boolean(split && !split.boundOwnerDid);
+}
+
+export function hasUnresolvedOnboardingHandoff(storage?: StorageLike, ownerDid?: string): boolean {
+  const resolved = resolveStorage(storage);
+  const handoff = readOnboardingStorageHandoff(resolved);
+  const split = readOnboardingStorageSplit(resolved);
+  if (!handoff && (!split || split.openerClaimed)) return false;
+  if (!ownerDid) return Boolean(handoff);
+  const boundOwner = handoff?.boundOwnerDid ?? split?.boundOwnerDid;
+  if (boundOwner && boundOwner !== ownerDid) return false;
+  return Boolean(handoff || (split && !split.openerClaimed));
+}
+
 export function setPendingInviteCode(code: string | null, sessionStore?: StorageLike): void {
   try {
     const store = resolveSessionStorage(sessionStore);
-    const previous = store.getItem(PENDING_INVITE_CODE_KEY)?.trim() || '';
     const trimmed = code?.trim() || '';
     if (!trimmed) store.removeItem(PENDING_INVITE_CODE_KEY);
     else store.setItem(PENDING_INVITE_CODE_KEY, trimmed);
-    if (trimmed && trimmed !== previous) {
-      const local = resolveStorage();
-      if (getOnboardingMintTokens(local).length === 0) {
-        local.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
-        local.removeItem(ONBOARDING_HANDOFF_KEY);
-      }
-    }
   } catch {
     /* Ignore storage errors */
   }
@@ -741,31 +755,215 @@ function selectBatchTokens(allTokens: readonly BlindToken[], config: MintConfigD
   };
 }
 
-function isTokenAlreadySpentError(err: unknown): boolean {
+export function getPendingBriandStorageKey(ownerDid: string): string {
+  return `${PENDING_BRIAND_PREFIX}${ownerDid}`;
+}
+
+export function getSavedMintChangeStorageKey(ownerDid: string): string {
+  return `${MINT_CHANGE_PREFIX}${ownerDid}`;
+}
+
+function fnv1a64Hex(input: string, seed: bigint): string {
+  let hash = seed;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= BigInt(input.charCodeAt(i));
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+/**
+ * Deterministic opaque local identifier for a pending Briand token batch.
+ * Distinguishes even same-size batches without exposing raw blind tokens.
+ */
+export function computePendingBriandBatchId(tokens: readonly BlindToken[]): string {
+  if (tokens.length === 0) return '';
+  const canonical = tokens
+    .map(t => `${t.kid}\u0000${t.msg}\u0000${t.sig}`)
+    .sort()
+    .join('\u0001');
+  const h1 = fnv1a64Hex(canonical, 0xcbf29ce484222325n);
+  const h2 = fnv1a64Hex(`${tokens.length}:${canonical}`, 0x84222325cbf29ce4n);
+  return `batch:v1:${tokens.length}:${h1}${h2}`;
+}
+
+export function getPendingBriandBatchId(ownerDid: string, storage?: StorageLike): string {
+  if (!ownerDid) return '';
+  return computePendingBriandBatchId(getPendingBriandTokens(ownerDid, storage));
+}
+
+export function isTokenAlreadySpentError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = (err as { code?: unknown }).code;
   const status = (err as { status?: unknown }).status;
   return code === 'TOKEN_ALREADY_SPENT' || (status === 409 && /already been redeemed/i.test(String((err as { message?: unknown }).message ?? '')));
 }
 
+interface PendingBriandBatchMeta {
+  batchId: string;
+  redeemBeforeByKid: Record<string, string>;
+}
+
+function writePendingBriandMeta(
+  ownerDid: string,
+  batchId: string,
+  tokens: readonly BlindToken[],
+  config: MintConfigDocument | undefined,
+  storage: StorageLike,
+): void {
+  const metaKey = `${PENDING_BRIAND_META_PREFIX}${ownerDid}`;
+  if (!batchId || tokens.length === 0) {
+    storage.removeItem(metaKey);
+    return;
+  }
+  const redeemBeforeByKid: Record<string, string> = {};
+  if (config) {
+    for (const token of tokens) {
+      const key = config.keys.find(k => k.kid === token.kid);
+      if (key?.redeemBefore) {
+        redeemBeforeByKid[token.kid] = key.redeemBefore;
+      }
+    }
+  }
+  if (Object.keys(redeemBeforeByKid).length === 0) {
+    storage.removeItem(metaKey);
+    return;
+  }
+  storage.setItem(metaKey, JSON.stringify({ batchId, redeemBeforeByKid } satisfies PendingBriandBatchMeta));
+}
+
+function clearPendingBriandMeta(ownerDid: string, storage: StorageLike): void {
+  storage.removeItem(`${PENDING_BRIAND_META_PREFIX}${ownerDid}`);
+}
+
+function hasRecordedExpiredPendingToken(
+  ownerDid: string,
+  tokens: readonly BlindToken[],
+  batchId: string,
+  storage: StorageLike,
+  nowMs: number,
+): boolean {
+  try {
+    const raw = storage.getItem(`${PENDING_BRIAND_META_PREFIX}${ownerDid}`);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Partial<PendingBriandBatchMeta> | null;
+    if (!parsed || parsed.batchId !== batchId || !parsed.redeemBeforeByKid || typeof parsed.redeemBeforeByKid !== 'object') {
+      return false;
+    }
+    return tokens.some(token => {
+      const deadline = parsed.redeemBeforeByKid?.[token.kid];
+      if (typeof deadline !== 'string') return false;
+      const ms = Date.parse(deadline);
+      return Number.isFinite(ms) && ms <= nowMs;
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function isUnknownKeyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  const status = (err as { status?: unknown }).status;
+  return code === 'UNKNOWN_KEY_ID' || (status === 400 && /unknown.*key|signing key/i.test(String((err as { message?: unknown }).message ?? '')));
+}
+
+export function isTokenExpiredError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  const status = (err as { status?: unknown }).status;
+  return code === 'TOKEN_EXPIRED' || (status === 400 && /token.*expired|expired.*token/i.test(String((err as { message?: unknown }).message ?? '')));
+}
+
+export class PendingCreditsAmbiguousError extends Error {
+  readonly code = 'PENDING_CREDITS_UNRESOLVED';
+  readonly status = 409;
+  readonly batchId: string;
+  constructor(
+    message = 'These pending credits were already marked spent on the server, so Briand could not confirm whether they applied to this account. Check Settings → Plan & Credits before dismissing or redeeming another invite.',
+    batchId = '',
+  ) {
+    super(message);
+    this.name = 'PendingCreditsAmbiguousError';
+    this.batchId = batchId;
+  }
+}
+
+export class PendingCreditsExpiredError extends Error {
+  readonly code = 'PENDING_CREDITS_EXPIRED';
+  readonly status = 400;
+  readonly batchId: string;
+  constructor(
+    message = 'These pending credits expired past their Mint redemption window and can no longer be applied. Dismiss this expired batch to redeem a new invite.',
+    batchId = '',
+  ) {
+    super(message);
+    this.name = 'PendingCreditsExpiredError';
+    this.batchId = batchId;
+  }
+}
+
+export interface ClearPendingBatchResult {
+  cleared: boolean;
+  currentBatchId: string;
+  remainingCount: number;
+}
+
+/**
+ * Clear an unresolved or expired pending Briand token batch ONLY if the currently stored
+ * batch still matches `expectedBatchId` under the owner's serialization lock.
+ */
+export async function clearUnresolvedPendingBriandTokens(
+  ownerDid: string,
+  expectedBatchId: string,
+  storage?: StorageLike,
+): Promise<ClearPendingBatchResult> {
+  if (!ownerDid) return { cleared: false, currentBatchId: '', remainingCount: 0 };
+  return withMintStorageLock(`enbox-mint:${ownerDid}`, async () => {
+    const resolved = resolveStorage(storage);
+    const pendingKey = `${PENDING_BRIAND_PREFIX}${ownerDid}`;
+    const pending = readTokenList(pendingKey, resolved);
+    const currentBatchId = computePendingBriandBatchId(pending);
+    if (!expectedBatchId || !currentBatchId || currentBatchId !== expectedBatchId) {
+      return { cleared: false, currentBatchId, remainingCount: pending.length };
+    }
+    writeTokenList(pendingKey, [], resolved);
+    clearPendingBriandMeta(ownerDid, resolved);
+    return { cleared: true, currentBatchId: '', remainingCount: 0 };
+  });
+}
+
 export async function retryPendingBriandTokens(params: {
   ownerDid: string;
   redeemOnGateway: (blindTokens: readonly BlindToken[]) => Promise<RedeemEntitlementsResponse>;
   storage?: StorageLike;
+  now?: () => number;
 }): Promise<RedeemEntitlementsResponse | null> {
   return withMintStorageLock(`enbox-mint:${params.ownerDid}`, async () => {
     const storage = resolveStorage(params.storage);
     const pendingKey = `${PENDING_BRIAND_PREFIX}${params.ownerDid}`;
     const pending = readTokenList(pendingKey, storage);
     if (pending.length === 0) return null;
+    const batchId = computePendingBriandBatchId(pending);
+    const nowMs = (params.now ?? Date.now)();
 
     try {
       const result = await params.redeemOnGateway(pending);
       writeTokenList(pendingKey, [], storage);
+      clearPendingBriandMeta(params.ownerDid, storage);
       return result;
     } catch (err) {
       if (isTokenAlreadySpentError(err)) {
-        writeTokenList(pendingKey, [], storage);
+        // Retain pending tokens rather than silently discarding or pretending confirmation.
+        throw new PendingCreditsAmbiguousError(undefined, batchId);
+      }
+      if (
+        isTokenExpiredError(err) ||
+        (isUnknownKeyError(err) && hasRecordedExpiredPendingToken(params.ownerDid, pending, batchId, storage, nowMs))
+      ) {
+        throw new PendingCreditsExpiredError(undefined, batchId);
       }
       throw err;
     }
@@ -788,24 +986,51 @@ export async function redeemInviteForBriand(params: {
     const storage = resolveStorage(params.storage);
     const changeKey = `${MINT_CHANGE_PREFIX}${params.ownerDid}`;
     const pendingKey = `${PENDING_BRIAND_PREFIX}${params.ownerDid}`;
+
+    // Never overwrite or discard an unfinished Briand token batch; preserve it for recovery.
+    const existingPending = readTokenList(pendingKey, storage);
+    if (existingPending.length > 0) {
+      return {
+        applied: false,
+        pendingExisting: true,
+        pendingCount: existingPending.length,
+        claimedCredits: 0,
+        vmDaysAdded: 0,
+        llmUsdAdded: 0,
+        changeCredits: getSavedMintChangeCredits(params.ownerDid, undefined, storage),
+      };
+    }
+
+    const savedTokensInitial = readTokenList(changeKey, storage);
+    const trimmedCode = params.inviteCode?.trim() || '';
+    if (!trimmedCode && savedTokensInitial.length === 0) {
+      return {
+        applied: false,
+        claimedCredits: 0,
+        vmDaysAdded: 0,
+        llmUsdAdded: 0,
+        changeCredits: 0,
+      };
+    }
+
     const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
     const fetchFn = params.fetchFn ?? fetch;
     const config = await fetchMintConfig(mintUrl, fetchFn);
 
     let claimedCredits = 0;
-    let savedTokens = readTokenList(changeKey, storage);
+    let savedTokens = savedTokensInitial;
 
-    if (params.inviteCode && params.inviteCode.trim()) {
+    if (trimmedCode) {
       const claimed = await claimMintInvite({
-        inviteCode: params.inviteCode.trim(),
+        inviteCode: trimmedCode,
         mintUrl,
         config,
         fetchFn,
       });
       claimedCredits = claimed.credits;
-      savedTokens = [...savedTokens, ...claimed.tokens];
-      // Persist claimed Mint tokens immediately before exchanging so network glitches never lose them.
-      writeTokenList(changeKey, savedTokens, storage);
+      // Persist claimed Mint tokens immediately via deduplicated merge before exchanging.
+      mergeTokensIntoOwnerChange(params.ownerDid, claimed.tokens, storage);
+      savedTokens = readTokenList(changeKey, storage);
     }
 
     const batch = selectBatchTokens(savedTokens, config);
@@ -829,13 +1054,26 @@ export async function redeemInviteForBriand(params: {
       fetchFn,
     });
 
-    const nextSavedChange = [...batch.rest, ...exchanged.change];
+    // Apply delta against the latest owner change list rather than overwriting from a stale snapshot.
+    const spentIds = new Set(batch.selected.map(t => `${t.kid}:${t.msg}`));
+    const latestChange = readTokenList(changeKey, storage).filter(t => !spentIds.has(`${t.kid}:${t.msg}`));
+    const nextSeen = new Set(latestChange.map(t => `${t.kid}:${t.msg}`));
+    const nextSavedChange = [...latestChange];
+    for (const token of exchanged.change) {
+      const id = `${token.kid}:${token.msg}`;
+      if (nextSeen.has(id)) continue;
+      nextSeen.add(id);
+      nextSavedChange.push(token);
+    }
     writeTokenList(changeKey, nextSavedChange, storage);
     writeTokenList(pendingKey, exchanged.tokens, storage);
+    const pendingBatchId = computePendingBriandBatchId(exchanged.tokens);
+    writePendingBriandMeta(params.ownerDid, pendingBatchId, exchanged.tokens, config, storage);
 
     try {
       const response = await params.redeemOnGateway(exchanged.tokens);
       writeTokenList(pendingKey, [], storage);
+      clearPendingBriandMeta(params.ownerDid, storage);
       return {
         applied: true,
         claimedCredits,
@@ -847,7 +1085,14 @@ export async function redeemInviteForBriand(params: {
       };
     } catch (err) {
       if (isTokenAlreadySpentError(err)) {
-        writeTokenList(pendingKey, [], storage);
+        // Retain pending tokens rather than silently discarding or pretending confirmation.
+        throw new PendingCreditsAmbiguousError(undefined, pendingBatchId);
+      }
+      if (
+        isTokenExpiredError(err) ||
+        (isUnknownKeyError(err) && hasRecordedExpiredPendingToken(params.ownerDid, exchanged.tokens, pendingBatchId, storage, Date.now()))
+      ) {
+        throw new PendingCreditsExpiredError(undefined, pendingBatchId);
       }
       throw err;
     }
@@ -958,8 +1203,24 @@ export function getOnboardingMintCredits(config?: MintConfigDocument, storage?: 
 export function migrateOnboardingTokensToOwner(ownerDid: string, storage?: StorageLike): number {
   if (!ownerDid) return 0;
   const resolved = resolveStorage(storage);
-  resolved.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
-  resolved.removeItem(ONBOARDING_HANDOFF_KEY);
+  const handoff = readOnboardingStorageHandoff(resolved);
+  const split = readOnboardingStorageSplit(resolved);
+
+  // Never transfer an unresolved onboarding attempt bound to a different wallet.
+  if ((handoff?.boundOwnerDid && handoff.boundOwnerDid !== ownerDid) || (split?.boundOwnerDid && split.boundOwnerDid !== ownerDid)) {
+    return 0;
+  }
+
+  // Only clear split state when popup explicitly confirmed claiming and no unresolved handoff remains.
+  if (!handoff && split?.openerClaimed) {
+    resolved.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
+  } else if (handoff && !handoff.boundOwnerDid) {
+    resolved.setItem(ONBOARDING_HANDOFF_KEY, JSON.stringify({ ...handoff, boundOwnerDid: ownerDid } satisfies OnboardingStorageHandoff));
+    if (split && !split.boundOwnerDid) {
+      resolved.setItem(ONBOARDING_STORAGE_SPLIT_KEY, JSON.stringify({ ...split, boundOwnerDid: ownerDid } satisfies OnboardingStorageSplit));
+    }
+  }
+
   const onboarding = readTokenList(ONBOARDING_MINT_TOKENS_KEY, resolved);
   if (onboarding.length === 0) return 0;
   const changeKey = `${MINT_CHANGE_PREFIX}${ownerDid}`;
@@ -1096,6 +1357,10 @@ export async function claimInviteAndSplitForWallet(params: {
       const blindNodes = Math.max(1, Math.floor(params.blindTokenEndpoints || 2));
 
       const existingSplit = readOnboardingStorageSplit(storage);
+      const existingHandoff = readOnboardingStorageHandoff(storage);
+      if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
+        throw new Error('A previous wallet’s cloud storage credit handoff is waiting to be reconciled. Sign back into that wallet to finish recovery first.');
+      }
       if (existingSplit && existingSplit.mintUrl === mintUrl && existingSplit.blindNodes === blindNodes) {
         const remaining = getOnboardingMintTokens(storage);
         return {
@@ -1307,6 +1572,11 @@ export async function prepareOnboardingStorageHandoff(params: {
   if (!apiBase) return null;
 
   const existingSplit = readOnboardingStorageSplit(storage);
+  const existingHandoff = readOnboardingStorageHandoff(storage);
+  // Never reuse or hand out a storage split/handoff bound to a prior wallet.
+  if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
+    return null;
+  }
   const hasPool = getOnboardingMintTokens(storage).length > 0;
   const code = params.inviteCode?.trim() || '';
   if (!existingSplit && !hasPool && !code) {
@@ -1322,15 +1592,15 @@ export async function prepareOnboardingStorageHandoff(params: {
     fetchFn: params.fetchFn,
   });
 
-  const existingHandoff = readOnboardingStorageHandoff(storage);
-  const expiryMs = existingHandoff ? Date.parse(existingHandoff.expiresAt) : NaN;
+  const currentHandoff = readOnboardingStorageHandoff(storage);
+  const expiryMs = currentHandoff ? Date.parse(currentHandoff.expiresAt) : NaN;
   if (
-    existingHandoff &&
-    existingHandoff.apiBase === apiBase &&
+    currentHandoff &&
+    currentHandoff.apiBase === apiBase &&
     Number.isFinite(expiryMs) &&
     expiryMs - Date.now() > 120_000
   ) {
-    return existingHandoff;
+    return currentHandoff;
   }
 
   const fetchFn = params.fetchFn ?? fetch;
@@ -1361,65 +1631,169 @@ export async function prepareOnboardingStorageHandoff(params: {
   return record;
 }
 
-export async function reclaimUnusedOnboardingStorageSplit(params?: {
+export interface ReclaimOnboardingSplitResult {
+  found: boolean;
+  reclaimed: boolean;
+  claimed: boolean;
+  unresolved: boolean;
+  ownerMismatch?: boolean;
+  restoredCredits: number;
+}
+
+function mergeTokensIntoOwnerChange(ownerDid: string, tokens: readonly BlindToken[], storage: StorageLike): void {
+  const changeKey = `${MINT_CHANGE_PREFIX}${ownerDid}`;
+  const existing = readTokenList(changeKey, storage);
+  const seen = new Set(existing.map(t => `${t.kid}:${t.msg}`));
+  const merged = [...existing];
+  for (const token of tokens) {
+    const id = `${token.kid}:${token.msg}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    merged.push(token);
+  }
+  writeTokenList(changeKey, merged, storage);
+}
+
+async function reclaimUnusedOnboardingStorageSplitUnlocked(params?: {
   storage?: StorageLike;
   fetchFn?: typeof fetch;
-}): Promise<{ reclaimed: boolean; claimed: boolean; restoredCredits: number }> {
-  return withMintStorageLock('enbox-mint:onboarding', async () => {
-    const storage = resolveStorage(params?.storage);
-    const fetchFn = params?.fetchFn ?? fetch;
-    const handoff = readOnboardingStorageHandoff(storage);
-    const split = readOnboardingStorageSplit(storage);
+  ownerDid?: string;
+}): Promise<ReclaimOnboardingSplitResult> {
+  const storage = resolveStorage(params?.storage);
+  const fetchFn = params?.fetchFn ?? fetch;
+  const ownerDid = params?.ownerDid;
+  const handoff = readOnboardingStorageHandoff(storage);
+  const split = readOnboardingStorageSplit(storage);
 
-    if (!handoff) {
-      return { reclaimed: false, claimed: Boolean(split?.openerClaimed), restoredCredits: 0 };
-    }
+  // Enforce binding across BOTH handoff and split before any transition:
+  // a bound split/handoff can only be reconciled by its bound owner (never anonymously or by another DID).
+  const boundOwner = handoff?.boundOwnerDid ?? split?.boundOwnerDid;
+  if (boundOwner && (!ownerDid || boundOwner !== ownerDid)) {
+    return { found: false, reclaimed: false, claimed: false, unresolved: true, ownerMismatch: true, restoredCredits: 0 };
+  }
 
-    let reclaimed = false;
-    let claimed = Boolean(split?.openerClaimed);
-    try {
-      const response = await fetchFn(
-        `${handoff.apiBase}/api/onboarding/storage-handoff/${encodeURIComponent(handoff.handoffId)}`,
-        {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reclaimSecret: handoff.reclaimSecret }),
-        },
-      );
-      if (response.ok) {
-        const result = await response.json() as { reclaimed?: boolean; claimed?: boolean };
-        reclaimed = Boolean(result.reclaimed);
-        claimed = claimed || Boolean(result.claimed);
-      }
-    } catch {
-      /* Ignore transient network cleanup failures; gateway entries expire automatically. */
-    }
-
-    storage.removeItem(ONBOARDING_HANDOFF_KEY);
-
-    let restoredCredits = 0;
-    if (reclaimed && !claimed && split && !split.openerClaimed) {
-      const existingPool = getOnboardingMintTokens(storage);
-      const seen = new Set(existingPool.map(t => `${t.kid}:${t.msg}`));
-      const merged = [...existingPool];
-      for (const token of split.tokens) {
-        const key = `${token.kid}:${token.msg}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        merged.push(token);
-      }
-      setOnboardingMintTokens(merged, storage);
+  if (!handoff) {
+    if (split?.openerClaimed) {
       storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
+      return { found: false, reclaimed: false, claimed: true, unresolved: false, restoredCredits: 0 };
+    }
+    return { found: false, reclaimed: false, claimed: false, unresolved: Boolean(split), restoredCredits: 0 };
+  }
+
+  const bindUnresolvedOwner = () => {
+    if (!ownerDid) return;
+    if (!handoff.boundOwnerDid) {
+      storage.setItem(ONBOARDING_HANDOFF_KEY, JSON.stringify({ ...handoff, boundOwnerDid: ownerDid } satisfies OnboardingStorageHandoff));
+    }
+    if (split && !split.boundOwnerDid) {
+      storage.setItem(ONBOARDING_STORAGE_SPLIT_KEY, JSON.stringify({ ...split, boundOwnerDid: ownerDid } satisfies OnboardingStorageSplit));
+    }
+  };
+
+  let found = false;
+  let reclaimed = false;
+  let claimed = Boolean(split?.openerClaimed);
+  try {
+    const response = await fetchFn(
+      `${handoff.apiBase}/api/onboarding/storage-handoff/${encodeURIComponent(handoff.handoffId)}`,
+      {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reclaimSecret: handoff.reclaimSecret }),
+      },
+    );
+    if (!response.ok) {
+      // Transient/HTTP failure cannot settle whether the wallet claimed the handoff; preserve both keys.
+      bindUnresolvedOwner();
+      return { found: false, reclaimed: false, claimed, unresolved: true, restoredCredits: 0 };
+    }
+    const result = await response.json() as { found?: boolean; reclaimed?: boolean; claimed?: boolean };
+    reclaimed = Boolean(result.reclaimed);
+    claimed = claimed || Boolean(result.claimed);
+    found = result.found !== undefined ? Boolean(result.found) : (reclaimed || claimed);
+  } catch {
+    // Network failure cannot settle whether the wallet claimed the handoff; preserve both keys.
+    bindUnresolvedOwner();
+    return { found: false, reclaimed: false, claimed, unresolved: true, restoredCredits: 0 };
+  }
+
+  if (claimed || split?.openerClaimed) {
+    storage.removeItem(ONBOARDING_HANDOFF_KEY);
+    storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
+    return { found, reclaimed: false, claimed: true, unresolved: false, restoredCredits: 0 };
+  }
+
+  if (found && reclaimed) {
+    let restoredCredits = 0;
+    if (split && !split.openerClaimed) {
+      if (ownerDid) {
+        // Caller already holds `onboarding` -> `owner` locks in strict order before sending DELETE,
+        // so persist recovered credits directly before clearing recovery records (zero nested lock).
+        mergeTokensIntoOwnerChange(ownerDid, split.tokens, storage);
+        storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
+        storage.removeItem(ONBOARDING_HANDOFF_KEY);
+      } else {
+        const existingPool = getOnboardingMintTokens(storage);
+        const seen = new Set(existingPool.map(t => `${t.kid}:${t.msg}`));
+        const merged = [...existingPool];
+        for (const token of split.tokens) {
+          const key = `${token.kid}:${token.msg}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(token);
+        }
+        setOnboardingMintTokens(merged, storage);
+        storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
+        storage.removeItem(ONBOARDING_HANDOFF_KEY);
+      }
       try {
         const config = await fetchMintConfig(split.mintUrl, fetchFn);
         restoredCredits = countMintTokenCredits(split.tokens, config);
       } catch {
         restoredCredits = split.blocksPerEndpoint * split.blindNodes;
       }
-    } else if (claimed || split?.openerClaimed) {
-      storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
+    } else {
+      storage.removeItem(ONBOARDING_HANDOFF_KEY);
     }
+    return { found: true, reclaimed: true, claimed: false, unresolved: false, restoredCredits };
+  }
 
-    return { reclaimed, claimed, restoredCredits };
+  // A missing gateway entry alone (found === false, e.g. gateway restart or expiry) cannot settle a claim.
+  bindUnresolvedOwner();
+  return { found: false, reclaimed: false, claimed: false, unresolved: true, restoredCredits: 0 };
+}
+
+export async function reclaimUnusedOnboardingStorageSplit(params?: {
+  storage?: StorageLike;
+  fetchFn?: typeof fetch;
+  ownerDid?: string;
+}): Promise<ReclaimOnboardingSplitResult> {
+  return withMintStorageLock('enbox-mint:onboarding', async () => {
+    if (params?.ownerDid) {
+      // Acquire owner lock BEFORE issuing the remote DELETE so a tab cannot reclaim remotely
+      // and then close while waiting behind another tab's owner exchange lock.
+      return withMintStorageLock(`enbox-mint:${params.ownerDid}`, () =>
+        reclaimUnusedOnboardingStorageSplitUnlocked(params),
+      );
+    }
+    return reclaimUnusedOnboardingStorageSplitUnlocked(params);
   });
+}
+
+export async function reconcileAndMigrateOnboardingTokens(params: {
+  ownerDid: string;
+  storage?: StorageLike;
+  fetchFn?: typeof fetch;
+}): Promise<{ migratedCount: number; reclaim: ReclaimOnboardingSplitResult }> {
+  return withMintStorageLock('enbox-mint:onboarding', () =>
+    withMintStorageLock(`enbox-mint:${params.ownerDid}`, async () => {
+      const reclaim = await reclaimUnusedOnboardingStorageSplitUnlocked({
+        storage: params.storage,
+        fetchFn: params.fetchFn,
+        ownerDid: params.ownerDid,
+      });
+      const migratedCount = migrateOnboardingTokensToOwner(params.ownerDid, params.storage);
+      return { migratedCount, reclaim };
+    }),
+  );
 }

@@ -63,6 +63,10 @@ export interface CaptureReview {
   updatedAt: string;
   committedRecordId?: string;
   recordChoices?: Array<{ recordId: string; label: string }>;
+  /** Parent record candidates when a nested requested save matches several existing parents. */
+  parentChoices?: Array<{ contextId: string; label: string; module: string; path: string }>;
+  /** Explicit per-module access levels needed when approving this review enables wallet access. */
+  requiredAccess?: Record<string, 'read' | 'write' | 'delete'>;
   /** Existing record fields prior to an update so the review UI can show a before → after diff. */
   before?: Record<string, unknown>;
   /** Field-level schema errors when a candidate needs edits before saving. */

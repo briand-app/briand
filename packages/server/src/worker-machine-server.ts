@@ -252,7 +252,9 @@ export class WorkerMachineServer {
         return;
       }
       if (method === 'POST' && reqPath === '/internal/worker/background/apps/build') {
-        const artifact = await this.runtime.appArtifacts.build(parseBody<AppBuildPackage>());
+        const abort = new AbortController();
+        res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+        const artifact = await this.runtime.appArtifacts.build(parseBody<AppBuildPackage>(), { signal: abort.signal });
         sendJsonResponse(res, 200, { ok: true, artifact }); return;
       }
       if (method === 'POST' && reqPath === '/internal/worker/background/apps/read') {
@@ -343,6 +345,7 @@ export class WorkerMachineServer {
           ok: false,
           error: error.message,
           code: error.code,
+          ...(error instanceof MicroAppBuildError && error.verification ? { verification: error.verification } : {}),
           ...(node ? { node } : {}),
         });
         return;

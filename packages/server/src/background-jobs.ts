@@ -6,12 +6,16 @@ import { canonicalJson } from '@briand/shared/record-schema';
 import { OwnerChangeListeners } from './change-feed.js';
 import {
   BACKGROUND_JOB_KINDS,
+  type AppPublicationState,
   type BackgroundJob,
   type BackgroundJobEvent,
   type BackgroundJobKind,
   type BackgroundJobStatus,
   type BackgroundSchedule,
 } from '@briand/shared/background-jobs';
+import { sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
+import type { ModuleOverlapDraft } from '@briand/shared/module-decision';
+import { MODULE_PROPOSAL_WAIT_CODE, type ModuleProposalCheckpoint } from '@briand/shared/module-proposal';
 
 export class BackgroundJobError extends Error {
   constructor(message: string, readonly code: string, readonly status = 400) { super(message); }
@@ -178,10 +182,28 @@ export class BackgroundJobLedger {
     const payload = this.unseal(row.owner_did, row.id, 'payload', row.payload);
     const checkpoint = row.kind === 'assistant.turn' && row.checkpoint ? this.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) : undefined;
     const appCheckpoint = row.kind === 'apps.build' && row.checkpoint && row.stage !== 'forgotten'
-      ? this.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) as { repairs?: unknown; formatRepairs?: unknown } | undefined
+      ? this.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) as {
+          repairs?: unknown;
+          formatRepairs?: unknown;
+          visualRepairs?: unknown;
+          moduleLabels?: unknown;
+          manifest?: { name?: unknown };
+          verification?: unknown;
+        } | undefined
       : undefined;
     const appRepairs = typeof appCheckpoint?.repairs === 'number' && appCheckpoint.repairs > 0 ? Math.floor(appCheckpoint.repairs) : undefined;
     const appFormatRepairs = typeof appCheckpoint?.formatRepairs === 'number' && appCheckpoint.formatRepairs > 0 ? Math.floor(appCheckpoint.formatRepairs) : undefined;
+    const appVisualRepairs = typeof appCheckpoint?.visualRepairs === 'number' && appCheckpoint.visualRepairs > 0 ? Math.floor(appCheckpoint.visualRepairs) : undefined;
+    const appName = typeof appCheckpoint?.manifest?.name === 'string' && appCheckpoint.manifest.name.trim()
+      ? appCheckpoint.manifest.name.trim().slice(0, 80)
+      : undefined;
+    const moduleLabels = Array.isArray(appCheckpoint?.moduleLabels)
+      ? appCheckpoint.moduleLabels
+          .filter((label): label is string => typeof label === 'string' && label.trim().length > 0)
+          .map(label => label.trim().slice(0, 60))
+          .slice(0, 12)
+      : undefined;
+    const checkpointVerification = sanitizeAppVerificationSummary(appCheckpoint?.verification);
     const failedTurnInput =
       row.kind === 'assistant.turn' &&
       row.stage !== 'forgotten' &&
@@ -206,8 +228,56 @@ export class BackgroundJobLedger {
             createdAt: iso(row.created_at),
           }
         : undefined;
+    const result = this.unseal(row.owner_did, row.id, 'result', row.result);
+    let publicationJob: BackgroundJob | undefined;
+    let publicationState: AppPublicationState | undefined;
+    if (row.kind === 'apps.build' && row.status === 'succeeded' && result?.app) {
+      const publication = this.db.prepare("SELECT * FROM background_jobs WHERE owner_did=? AND parent_job_id=? AND kind='apps.publish' ORDER BY created_at DESC,rowid DESC LIMIT 1").get(row.owner_did, row.id) ??
+        (payload.input?.publish ? this.db.prepare("SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=? AND kind='apps.publish'").get(row.owner_did, `publish:${row.id}`) : undefined);
+      if (publication) publicationJob = this.publicJob(publication as Row);
+      const held = result.publicationState === 'held' && !publication;
+      if (publication) {
+        publicationState = publicationJob!.status === 'succeeded'
+          ? 'published'
+          : publicationJob!.status === 'failed'
+            ? 'failed'
+            : publicationJob!.status === 'cancelled'
+              ? 'not_requested'
+              : 'pending';
+        result.publicationRequested = publicationJob!.status !== 'cancelled';
+        result.publicationJobId = publication.id;
+        result.publicationState = publicationState;
+      } else if (held) {
+        publicationState = 'held';
+        result.publicationRequested = false;
+        result.publicationState = 'held';
+      } else if (
+        payload.input?.publish &&
+        result.publicationRequested !== false &&
+        result.publicationState !== 'not_requested'
+      ) {
+        publicationState = 'pending';
+        result.publicationRequested = true;
+        result.publicationState = 'pending';
+      } else {
+        publicationState = 'not_requested';
+        result.publicationRequested = false;
+        result.publicationState = 'not_requested';
+      }
+    }
+    const resultVerification = sanitizeAppVerificationSummary(result?.verification ?? result?.app?.verification);
+    const verification = resultVerification ?? checkpointVerification;
     const progress =
-      checkpoint || conversationProgress || userMessageProgress || appRepairs !== undefined || appFormatRepairs !== undefined
+      checkpoint ||
+      conversationProgress ||
+      userMessageProgress ||
+      appName ||
+      (moduleLabels && moduleLabels.length > 0) ||
+      appRepairs !== undefined ||
+      appFormatRepairs !== undefined ||
+      appVisualRepairs !== undefined ||
+      verification ||
+      publicationState
         ? {
             ...(typeof checkpoint?.partialText === 'string' ? { text: checkpoint.partialText } : {}),
             ...(checkpoint?.answerReady === true ? { answerReady: true } : {}),
@@ -215,19 +285,15 @@ export class BackgroundJobLedger {
             ...(Array.isArray(checkpoint?.steps) ? { steps: checkpoint.steps.slice(-12) } : {}),
             ...(conversationProgress ? { conversation: conversationProgress } : {}),
             ...(userMessageProgress ? { userMessage: userMessageProgress } : {}),
+            ...(appName ? { appName } : {}),
+            ...(moduleLabels?.length ? { moduleLabels } : {}),
             ...(appRepairs !== undefined ? { repairs: appRepairs, maxRepairs: 3 } : {}),
             ...(appFormatRepairs !== undefined ? { formatRepairs: appFormatRepairs, maxFormatRepairs: 2 } : {}),
+            ...(appVisualRepairs !== undefined ? { visualRepairs: appVisualRepairs, maxVisualRepairs: 1 } : {}),
+            ...(verification ? { verification } : {}),
+            ...(publicationState ? { publicationState } : {}),
           }
         : undefined;
-    const result = this.unseal(row.owner_did, row.id, 'result', row.result);
-    let publicationJob: BackgroundJob | undefined;
-    if (row.kind === 'apps.build' && row.status === 'succeeded' && result?.app) {
-      const publication = this.db.prepare("SELECT * FROM background_jobs WHERE owner_did=? AND parent_job_id=? AND kind='apps.publish' ORDER BY created_at DESC,rowid DESC LIMIT 1").get(row.owner_did, row.id) ??
-        (payload.input?.publish ? this.db.prepare("SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=? AND kind='apps.publish'").get(row.owner_did, `publish:${row.id}`) : undefined);
-      if (publication) publicationJob = this.publicJob(publication as Row);
-      result.publicationRequested = Boolean(payload.input?.publish || publication);
-      if (publication) result.publicationJobId = publication.id;
-    }
     return {
       id: row.id, kind: row.kind, status: row.status, title: payload.title, stage: row.stage,
       attempts: row.attempts, maxAttempts: row.max_attempts,
@@ -531,12 +597,183 @@ export class BackgroundJobLedger {
       return this.get(owner, id);
     });
   }
+  /** Read the private module proposal checkpoint for an owner's job, if present. */
+  getModuleProposalCheckpoint(owner: string, id: string): { job: BackgroundJob; proposal?: ModuleProposalCheckpoint } {
+    const row = this.row(owner, id);
+    const checkpoint = row.checkpoint ? this.unseal(owner, id, 'checkpoint', row.checkpoint) : undefined;
+    const proposal = checkpoint && typeof checkpoint === 'object' ? (checkpoint as { moduleProposal?: ModuleProposalCheckpoint }).moduleProposal : undefined;
+    return { job: this.publicJob(row), ...(proposal ? { proposal } : {}) };
+  }
+
+  /** Collect active pending module proposal drafts for an owner so overlap detection sees concurrent drafts. */
+  listActiveModuleProposalDrafts(owner: string): ModuleOverlapDraft[] {
+    const rows = this.db
+      .prepare("SELECT * FROM background_jobs WHERE owner_did=? AND status IN ('queued','running','waiting_permission','waiting_review')")
+      .all(owner) as Row[];
+    const drafts: ModuleOverlapDraft[] = [];
+    for (const row of rows) {
+      if (!row.checkpoint) continue;
+      try {
+        const checkpoint = this.unseal(owner, row.id, 'checkpoint', row.checkpoint);
+        const proposal = checkpoint && typeof checkpoint === 'object'
+          ? (checkpoint as { moduleProposal?: ModuleProposalCheckpoint }).moduleProposal
+          : undefined;
+        if (!proposal || proposal.status === 'cancelled' || proposal.status === 'use_existing') continue;
+        drafts.push({
+          proposalId: proposal.proposalId,
+          moduleUri: proposal.bundle.definition.module,
+          title: proposal.draft.title,
+          purpose: proposal.draft.purpose,
+          paths: proposal.draft.types.map(t => ({
+            name: t.name,
+            oneRecord: t.oneRecord,
+            identity: t.identity,
+            fields: t.fields.map(f => f.name),
+            units: t.fields.map(f => f.unit).filter((u): u is string => Boolean(u)),
+          })),
+        });
+      } catch {
+        /* Ignore unreadable checkpoints */
+      }
+    }
+    return drafts;
+  }
+
+  /**
+   * Atomically update a waiting module proposal using compare-and-set on job state,
+   * proposalId, revision, proposalHash, and contractHash.
+   */
+  decideModuleProposal(
+    owner: string,
+    id: string,
+    expected: { proposalId: string; revision: number; proposalHash: string; contractHash: string },
+    transition: {
+      nextProposal: ModuleProposalCheckpoint;
+      nextStatus: 'waiting_review' | 'waiting_permission' | 'queued' | 'cancelled';
+      nextStage: string;
+      nextError: { code: string; message: string } | null;
+      nextResult: unknown;
+      allowedCurrentStatuses?: ReadonlyArray<ModuleProposalCheckpoint['status']>;
+      idempotentIfAlreadyImporting?: boolean;
+      idempotentIfAlreadyImported?: boolean;
+    },
+  ): BackgroundJob {
+    return this.transaction(() => {
+      const row = this.row(owner, id);
+      const checkpoint = (row.checkpoint ? this.unseal(owner, id, 'checkpoint', row.checkpoint) : {}) as Record<string, unknown>;
+      const current = checkpoint.moduleProposal as ModuleProposalCheckpoint | undefined;
+      if (!current) {
+        throw new BackgroundJobError('This job has no pending collection proposal.', 'PROPOSAL_NOT_FOUND', 404);
+      }
+      // Idempotent retry after import already applied before acknowledgement reached the browser.
+      if (
+        transition.idempotentIfAlreadyImported &&
+        current.proposalId === expected.proposalId &&
+        current.revision === expected.revision &&
+        current.contractHash === expected.contractHash &&
+        current.status === 'imported' &&
+        (row.status === 'waiting_permission' || row.status === 'queued' || row.status === 'running' || row.status === 'succeeded')
+      ) {
+        return this.publicJob(row);
+      }
+      // Idempotent reservation recovery across tabs or after a browser reload / dropped response.
+      if (
+        transition.idempotentIfAlreadyImporting &&
+        row.status === 'waiting_review' &&
+        current.status === 'importing' &&
+        current.proposalId === expected.proposalId &&
+        current.revision === expected.revision &&
+        current.proposalHash === expected.proposalHash &&
+        current.contractHash === expected.contractHash
+      ) {
+        return this.publicJob(row);
+      }
+      const allowedStatuses = transition.allowedCurrentStatuses ?? ['pending'];
+      const currentError = row.error ? this.unseal(owner, id, 'error', row.error) : undefined;
+      if (
+        row.status === 'waiting_review' &&
+        currentError?.code === MODULE_PROPOSAL_WAIT_CODE &&
+        current.status === 'importing' &&
+        !allowedStatuses.includes('importing')
+      ) {
+        throw new BackgroundJobError(
+          'An import of this private collection is already in progress. Finish or resume the reserved import before changing it.',
+          'PROPOSAL_IMPORT_IN_PROGRESS',
+          409,
+        );
+      }
+      if (
+        row.status !== 'waiting_review' ||
+        currentError?.code !== MODULE_PROPOSAL_WAIT_CODE ||
+        !allowedStatuses.includes(current.status) ||
+        current.proposalId !== expected.proposalId ||
+        current.revision !== expected.revision ||
+        current.proposalHash !== expected.proposalHash ||
+        current.contractHash !== expected.contractHash
+      ) {
+        throw new BackgroundJobError(
+          'This collection proposal has changed or was already decided. Reload its current state.',
+          'PROPOSAL_STALE',
+          409,
+        );
+      }
+      const nextCheckpoint = { ...checkpoint, moduleProposal: transition.nextProposal };
+      const now = this.now();
+      const completedAt = transition.nextStatus === 'cancelled' ? now : null;
+      const bumpAttempts = transition.nextStatus === 'queued' ? 'attempts+3' : 'max_attempts';
+      this.db
+        .prepare(
+          `UPDATE background_jobs
+             SET checkpoint=?, status=?, stage=?, error=?, result=?, lease_token=NULL, lease_until=NULL,
+                 lease_generation=lease_generation+1, max_attempts=${bumpAttempts}, available_at=?, updated_at=?, completed_at=?
+           WHERE id=?`,
+        )
+        .run(
+          this.seal(owner, id, 'checkpoint', nextCheckpoint),
+          transition.nextStatus,
+          transition.nextStage,
+          transition.nextError === null ? null : this.seal(owner, id, 'error', transition.nextError),
+          transition.nextResult === undefined || transition.nextResult === null ? null : this.seal(owner, id, 'result', transition.nextResult),
+          now,
+          now,
+          completedAt,
+          id,
+        );
+      this.event({ id, owner_did: owner, status: transition.nextStatus, stage: transition.nextStage });
+      return this.get(owner, id);
+    });
+  }
+
   cancel(owner: string, id: string): BackgroundJob {
     return this.transaction(() => {
       const row = this.row(owner, id);
       if (['succeeded', 'failed', 'cancelled'].includes(row.status)) return this.publicJob(row);
-      this.db.prepare("UPDATE background_jobs SET status='cancelled',stage='cancelled',lease_token=NULL,lease_until=NULL,lease_generation=lease_generation+1,updated_at=?,completed_at=? WHERE id=?")
-        .run(this.now(), this.now(), id);
+      const checkpoint = row.checkpoint ? this.unseal(owner, id, 'checkpoint', row.checkpoint) as Record<string, unknown> : undefined;
+      const rawProposal = checkpoint?.moduleProposal;
+      const proposal = rawProposal && typeof rawProposal === 'object' && !Array.isArray(rawProposal)
+        ? (rawProposal as unknown as ModuleProposalCheckpoint)
+        : undefined;
+      if (proposal?.status === 'importing') {
+        throw new BackgroundJobError(
+          'An import of this private collection is already in progress. Wait for it to finish or resume the reserved import before cancelling.',
+          'PROPOSAL_IMPORT_IN_PROGRESS',
+          409,
+        );
+      }
+      const now = this.now();
+      let nextCheckpointBlob = row.checkpoint;
+      if (checkpoint && proposal) {
+        const scrubbedProposal: ModuleProposalCheckpoint = {
+          ...proposal,
+          stagedRows: undefined,
+          status: 'cancelled',
+          summary: { ...proposal.summary, status: 'cancelled', updatedAt: new Date(now).toISOString() },
+          updatedAt: new Date(now).toISOString(),
+        };
+        nextCheckpointBlob = this.seal(owner, id, 'checkpoint', { ...checkpoint, moduleProposal: scrubbedProposal });
+      }
+      this.db.prepare("UPDATE background_jobs SET checkpoint=?,status='cancelled',stage='cancelled',lease_token=NULL,lease_until=NULL,lease_generation=lease_generation+1,updated_at=?,completed_at=? WHERE id=?")
+        .run(nextCheckpointBlob, now, now, id);
       this.event({ id, owner_did: owner, status: 'cancelled', stage: 'cancelled' });
       return this.get(owner, id);
     });

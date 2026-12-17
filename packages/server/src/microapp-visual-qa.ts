@@ -151,10 +151,14 @@ export async function reviewAppVisuals(
     model?: string;
     timeoutMs?: number;
     signal?: AbortSignal;
+    onOutcome?: (status: 'passed' | 'failed' | 'skipped' | 'timeout') => void;
   },
 ): Promise<AppVisualQaVerdict | undefined> {
   const selected = selectVisualQaScreenshots(input.previews);
-  if (!selected.length) return undefined;
+  if (!selected.length) {
+    input.onOutcome?.('skipped');
+    return undefined;
+  }
 
   const startedAt = Date.now();
   const prompt = JSON.stringify({
@@ -191,6 +195,7 @@ export async function reviewAppVisuals(
     const usage: TraceUsage | undefined = response.usage;
     const parsed = parseVisualQaResponse(response.content, selected.map(shot => shot.id));
     if (!parsed) {
+      input.onOutcome?.('skipped');
       return {
         pass: true,
         skipped: true,
@@ -201,6 +206,7 @@ export async function reviewAppVisuals(
         ...(usage ? { usage } : {}),
       };
     }
+    input.onOutcome?.(parsed.pass ? 'passed' : 'failed');
     return {
       pass: parsed.pass,
       summary: parsed.summary,
@@ -217,6 +223,7 @@ export async function reviewAppVisuals(
       : typeof (error as { code?: unknown })?.code === 'string'
         ? (error as { code: string }).code
         : 'VISUAL_QA_UNAVAILABLE';
+    input.onOutcome?.(timeoutSignal.aborted ? 'timeout' : 'skipped');
     // Visual QA is an enhancement layer: transient vision model/provider failures
     // or timeouts must never discard an already compiled and Playwright-verified app.
     console.warn(JSON.stringify({ event: 'app_visual_qa_skipped', code }));

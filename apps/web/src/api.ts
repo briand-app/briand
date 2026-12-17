@@ -108,7 +108,7 @@ export interface Status {
   connection?: 'active' | 'expiring-soon' | 'definition-outdated' | 'expired' | 'revoked' | 'tenant-inactive';
 }
 export interface Conversation { id: string; logicalId?:string; title: string; createdAt: string; updatedAt: string }
-export interface SavedReceiptSummary { operationId: string; module: string; path?: string; status: 'saved' | 'duplicate' | 'deleted' }
+export interface SavedReceiptSummary { operationId: string; module: string; path?: string; operation?: 'create' | 'update' | 'delete'; status: 'saved' | 'duplicate' | 'deleted' }
 export interface Message { id: string; logicalId?:string; conversationId?:string; role: 'user' | 'assistant'; content: string; createdAt: string; reasoning?: string; runId?: string; actions?: ProtocolAction[]; attachments?:AttachmentRef[]; sources?: WebSource[]; savedModules?: string[]; savedReceipts?: SavedReceiptSummary[]; appBuildJobIds?: string[]; appPublishJobIds?: string[]; pendingSync?: boolean; interrupted?: boolean }
 export interface Memory {
   id: string;
@@ -276,7 +276,6 @@ export async function streamInference(body: {messages:InferenceContextMessage[];
 
 export interface ProtocolSummary {
   workflow?: string;
-  capturePaths?: readonly string[];
   id: string; label: string; description: string; protocol: string;
   source: 'catalog' | 'imported'; authorized: boolean; writable?: boolean; installed: boolean | null; paths: string[];
 }

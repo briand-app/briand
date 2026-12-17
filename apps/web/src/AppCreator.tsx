@@ -20,7 +20,7 @@ import { sha256Hex } from '@briand/shared/capability-contract';
 import type { AppJobContext, BackgroundJob } from '@briand/shared/background-jobs';
 import { MAX_APP_REQUEST_LENGTH, type PersonalApp } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { MODULE_CATEGORIES, isPlatformModule, moduleCategory } from '@briand/shared/module-directory';
+import { MODULE_CATEGORIES, isPlatformModule, matchesModuleSearch, moduleCategory } from '@briand/shared/module-directory';
 import { browserData, browserProtocols } from './enbox-client';
 import { browserBackground } from './background-client';
 import AppDialog from './AppDialog';
@@ -36,6 +36,7 @@ export type AppDraft = {
   modules: readonly string[];
   appId?: string;
   suggestionId?: string;
+  initialRequest?: string;
   writeModules?: readonly string[];
   appName?: string;
   appDescription?: string;
@@ -138,7 +139,7 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
   const [walletOnly, setWalletOnly] = useState(false);
   const [selectedOnly, setSelectedOnly] = useState(false);
   const [showAllChips, setShowAllChips] = useState(false);
-  const [request, setRequest] = useState('');
+  const [request, setRequest] = useState(() => (draft.initialRequest ?? '').slice(0, MAX_APP_REQUEST_LENGTH));
   const [selectedFeatures, setSelectedFeatures] = useState<string[]>([]);
   const [externalData, setExternalData] = useState('');
   const [interactive, setInteractive] = useState(!draft.appId);
@@ -212,7 +213,7 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
     (!selectedOnly || selectedUris.has(option.protocol)) &&
     (!walletOnly || isInUserNode(option)) &&
     (activeCategory === 'All' || moduleCategory(option.protocol) === activeCategory) &&
-    [option.label, ...(option.description ? [option.description] : []), moduleCategory(option.protocol), option.protocol].some(text => text.toLowerCase().includes(term)),
+    matchesModuleSearch(option, term),
   );
   const sections = orderedCategories.map(name => ({
     name,

@@ -80,6 +80,22 @@ test('OnboardingStorageHandoffStore supports peek, idempotent grace claim, expir
     claimed: false,
   });
   assert.equal(store.peek(second.handoffId), undefined);
+  assert.equal(store.claim(second.handoffId), undefined, 'Reclaimed entry must never be claimable');
+
+  // Retrying reclaim inside claimedGraceMs (e.g. lost reply / tab closed before localStorage write)
+  // recovers the same confirmed reclaim outcome idempotently; once grace elapses, it expires cleanly.
+  now += 5_000;
+  assert.deepEqual(store.reclaim(second.handoffId, second.reclaimSecret), {
+    found: true,
+    reclaimed: true,
+    claimed: false,
+  });
+  now += 6_000;
+  assert.deepEqual(store.reclaim(second.handoffId, second.reclaimSecret), {
+    found: false,
+    reclaimed: false,
+    claimed: false,
+  });
 
   // Non-mint blind tokens are refused.
   assert.throws(

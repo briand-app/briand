@@ -6,6 +6,7 @@ export interface ReviewDraftState {
   selected: boolean;
   data: Record<string, unknown>;
   recordId?: string;
+  parentContextId?: string;
   allFields: boolean;
   showAllSummary?: boolean;
 }
@@ -43,11 +44,14 @@ export function reviewHasSchemaIssue(review: CaptureReview): boolean {
   return reviewValidationIssues(review).length > 0 || /schema|Correct the/i.test(review.reason);
 }
 
-export function reviewNeedsChoice(review: CaptureReview, draft?: Pick<ReviewDraftState, 'recordId'>): boolean {
-  return Boolean(review.recordChoices?.length && !(draft?.recordId ?? review.candidate.recordId));
+export function reviewNeedsChoice(review: CaptureReview, draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>): boolean {
+  return Boolean(
+    (review.recordChoices?.length && !(draft?.recordId ?? review.candidate.recordId)) ||
+    (review.parentChoices?.length && !(draft?.parentContextId ?? review.candidate.parentContextId)),
+  );
 }
 
-export function reviewNeedsAttention(review: CaptureReview, draft?: Pick<ReviewDraftState, 'recordId'>): boolean {
+export function reviewNeedsAttention(review: CaptureReview, draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>): boolean {
   return reviewHasSchemaIssue(review) || reviewNeedsChoice(review, draft) || review.candidate.operation === 'delete';
 }
 
@@ -57,7 +61,7 @@ export function reviewNeedsAttention(review: CaptureReview, draft?: Pick<ReviewD
  */
 export function groupReviewsByCollection<T extends CaptureReview>(
   reviews: readonly T[],
-  drafts: Record<string, Pick<ReviewDraftState, 'recordId'> | undefined> = {},
+  drafts: Record<string, Pick<ReviewDraftState, 'recordId' | 'parentContextId'> | undefined> = {},
 ): ReviewCollectionGroup<T>[] {
   const byModule = new Map<string, T[]>();
   for (const review of reviews) {
@@ -112,7 +116,7 @@ export function shouldUseReviewWizard(
 /** Fast-path 1-click Save All is offered only when every selected item is clean, valid, and non-destructive. */
 export function canOneClickSaveAll(
   reviews: readonly CaptureReview[],
-  drafts: Record<string, Pick<ReviewDraftState, 'selected' | 'recordId'> | undefined>,
+  drafts: Record<string, Pick<ReviewDraftState, 'selected' | 'recordId' | 'parentContextId'> | undefined>,
 ): boolean {
   const selected = reviews.filter(review => drafts[review.reviewId]?.selected !== false);
   if (selected.length < 2) return false;
@@ -126,7 +130,7 @@ export function canOneClickSaveAll(
 /** Compact status pills replacing repetitive walls of prose. */
 export function reviewBadges(
   reviews: readonly CaptureReview[],
-  drafts: Record<string, Pick<ReviewDraftState, 'recordId'> | undefined> = {},
+  drafts: Record<string, Pick<ReviewDraftState, 'recordId' | 'parentContextId'> | undefined> = {},
 ): ReviewBadge[] {
   const badges: ReviewBadge[] = [];
   const fixCount = reviews.filter(reviewHasSchemaIssue).length;
@@ -148,6 +152,9 @@ export function reviewSubtitle(reviews: readonly CaptureReview[], singleLabel?: 
   }
   if (reviews.some(reviewHasSchemaIssue)) {
     return 'Fix the highlighted details before saving.';
+  }
+  if (reviews.some(r => r.parentChoices?.length)) {
+    return 'Choose which parent record this belongs to before saving.';
   }
   if (reviews.some(r => /Several records match/i.test(r.reason))) {
     return 'Choose which existing item to update.';

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AppDataSources, expandAppSource } from './app-data-sources.js';
-import type { AppDataSource } from '@briand/shared/app-data-sources';
-import { parseCsv, parseRss } from '@briand/microapp-runtime/bridge';
+import { readFieldByPath, type AppDataSource } from '@briand/shared/app-data-sources';
+import { parseCsv, parseRss } from '@briand/microapp-runtime/data-parsers';
 
 const source: AppDataSource = { id: 'public-quotes', label: 'Public example', url: 'https://api.example.com/quotes/{symbol}', format: 'json', parameters: { symbol: { module: 'https://example.com/watchlist', path: 'item', field: 'symbol', sample: 'EXAMPLE' } } };
 test('public source capabilities pin exact sources, escape lookup values, cache reads and reject forgery and SSRF', async () => {
@@ -76,4 +76,27 @@ test('AppDataSources queues concurrent bursts instead of rejecting with 503 and 
   const results = await Promise.all(requests.filter((_, idx) => idx !== 12));
   assert.equal(results.length, 15);
   assert.equal(peakInFlight, 8);
+});
+
+test('readFieldByPath resolves flat and nested dot-paths safely and probe reports corsDirect', async () => {
+  assert.equal(readFieldByPath({ symbol: 'AAPL' }, 'symbol'), 'AAPL');
+  assert.equal(readFieldByPath({ instrument: { symbol: 'NVDA', exchange: 'NASDAQ' } }, 'instrument.symbol'), 'NVDA');
+  assert.equal(readFieldByPath({ amount: { value: 42, currency: 'EUR' } }, 'amount.currency'), 'EUR');
+  assert.equal(readFieldByPath({ amount: { currency: 'USD' } }, 'amount.missing'), undefined);
+  assert.equal(readFieldByPath({ a: 1 }, '__proto__.polluted'), undefined);
+  assert.equal(readFieldByPath({ a: 1 }, 'constructor.name'), undefined);
+
+  const service = new AppDataSources({
+    secret: 'test-cors-probe-secret-minimum-32-bytes!',
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async url => ({
+      body: '{"ok":true}',
+      contentType: 'application/json',
+      corsDirect: url.hostname === 'cors-open.example.com',
+    }),
+  });
+  const open = await service.probe('https://cors-open.example.com/v1/rates', 'json');
+  assert.equal(open.corsDirect, true);
+  const closed = await service.probe('https://no-cors.example.com/v1/quote', 'json');
+  assert.equal(closed.corsDirect, false);
 });

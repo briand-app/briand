@@ -4,12 +4,13 @@ import { join } from 'node:path';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   captureDescriptors,
-  captureIndexByUri,
   isPlatformModule,
+  matchesModuleSearch,
   moduleAgentGuidance,
   moduleDescription,
   moduleDirectory,
   moduleFingerprintSource,
+  moduleKeywords,
   moduleTitle,
   rankModules,
   sanitizeModuleMetadata,
@@ -59,32 +60,112 @@ test('a search for what the user said finds the right neighbours and the notes t
   assert.ok(expenses.find(row => row.label === 'Budgets')?.notFor, 'boundary notes travel with each result');
   // Plurals and partial words still match.
   assert.equal(search('bills')[0].label, 'Bills');
-  assert.equal(search('utilities')[0].label, 'Utilities');
+  assert.equal(search('paystubs')[0].label, 'Income');
+  assert.equal(search('contracts')[0].label, 'Documents');
   assert.ok(search('electricity bill').slice(0, 2).some(row => row.label === 'Bills'));
+});
+
+test('collection lookup ranks exact titles and distinguishes short words, actions and unsupported topics', () => {
+  const personal = moduleDirectory().filter(item => !isPlatformModule(item.bundle.definition.module));
+  const first = (text: string) => rankModules(text, personal)[0]?.bundle.id;
+  for (const { bundle } of personal) assert.equal(first(moduleTitle(bundle)), bundle.id, bundle.id);
+  for (const [query, expected] of [
+    ['Pay my rent tomorrow', 'bills'],
+    ['Record the VIN for my car', 'vehicles'],
+    ['Remind me to book a dentist appointment', 'tasks'],
+    ['My dentist appointment is Tuesday at noon', 'events'],
+    ['Save the barcode on this cinema ticket', 'cards-passes'],
+    ['an expense', 'expenses'],
+    ['My January paystub was $6500 gross', 'income'],
+    ['Save my consulting contract with Northwind Studio', 'documents'],
+    // Everyday phrase routing regressions (no multi-word noise hijacks):
+    ['My passport number expires in 2030', 'identity-documents'],
+    ['Took Luna to the vet for her rabies shot', 'pet-care'],
+    ['I went to Dr. Patel today and got my flu shot', 'medical-records'],
+    ['Feeling stressed and tired today, energy 3/10', 'mood'],
+    ['Spent $18 on lunch at Sweetgreen today', 'expenses'],
+    ['Ran 5km in 24 minutes along the river', 'workouts'],
+    ['I want to learn Rust this quarter', 'goals'],
+  ]) assert.equal(first(query), expected, query);
+  // Sensitivity hardening: journal, income, and documents are sensitive, and reservations carry derived field-level sensitiveFields without altering catalog fingerprints.
+  const journalEntry = personal.find(item => item.bundle.id === 'journal')!;
+  const incomeEntry = personal.find(item => item.bundle.id === 'income')!;
+  const documentsEntry = personal.find(item => item.bundle.id === 'documents')!;
+  const reservationsEntry = personal.find(item => item.bundle.id === 'reservations')!;
+  assert.equal(journalEntry.capture.sensitive, true);
+  assert.equal(incomeEntry.capture.sensitive, true);
+  assert.equal(documentsEntry.capture.sensitive, true);
+  assert.ok(reservationsEntry.capture.sensitiveFields?.includes('confirmationCode'));
+  for (const query of ['LLM benchmarks', 'Compare published open weight AI models by memory, benchmarks and hardware']) {
+    assert.equal(first(query), undefined, query);
+  }
+  const preferencesBundle = PROTOCOL_CATALOG.find(item => item.definition.module === PreferencesDefinition.module)!;
+  assert.deepEqual(captureDescriptors(preferencesBundle), []);
+  assert.ok(!moduleKeywords(preferencesBundle).includes('aisle seat'));
+  const match = (id: string, term: string) => {
+    const { bundle } = personal.find(item => item.bundle.id === id)!;
+    return matchesModuleSearch({ ...bundle, protocol: bundle.definition.module }, term);
+  };
+  assert.ok(match('vehicles', 'VIN'));
+  assert.ok(match('cards-passes', 'barcode'));
+  assert.ok(match('expenses', 'Money'));
+  assert.ok(!match('preferences', 'aisle seat'));
 });
 
 test('the browser, connector and capture registries discover the canonical list and exact writable targets', async () => {
   const browser = new BrowserProtocolService({ getEnbox: async () => { throw new Error('offline'); }, authorizeProtocol: async () => {} });
   const uris = PROTOCOL_CATALOG.map(bundle => bundle.definition.module);
+  assert.equal(new Set(uris).size, uris.length, 'Each canonical URI must have one owner');
+  assert.equal(new Set(PROTOCOL_CATALOG.map(bundle => bundle.id)).size, uris.length, 'Module IDs must be unique');
   assert.deepEqual((await browser.list()).map(entry => entry.protocol), uris);
   assert.deepEqual(ALL_SERVER_DIRECTORY_BUNDLES.map(bundle => bundle.definition.module), uris);
-  assert.deepEqual(moduleDirectory().map(entry => entry.bundle.definition.module), [...captureIndexByUri.keys()]);
   assert.equal(uris.includes('https://enbox.id/modules/watchlist'), false);
   for (const bundle of PROTOCOL_CATALOG) {
-    assert.deepEqual(captureDescriptors(bundle).map(path => path.path).sort(), [...bundle.capturePaths!].sort());
-    const declared = captureIndexByUri.get(bundle.definition.module)!.paths.map(item => item.path);
-    const actualPaths = protocolPaths(bundle).map(path => path.path);
-    assert.deepEqual(bundle.capturePaths, declared.filter(path => actualPaths.includes(path)));
-    assert.equal(new Set(bundle.capturePaths).size, bundle.capturePaths!.length);
+    const derived = captureDescriptors(bundle);
+    if (isPlatformModule(bundle.definition.module) || bundle.workflow) {
+      assert.deepEqual(derived, [], `${bundle.id} platform/workflow module must have no generic capture paths`);
+    } else {
+      assert.ok(derived.length > 0, `${bundle.id} personal JSON module must expose derived capture paths`);
+      for (const path of derived) {
+        assert.equal(path.supported, true);
+        assert.equal(path.encrypted, true);
+        assert.equal(path.role, false);
+        assert.ok(path.schema);
+        assert.ok(path.dataFormats.includes('application/json'));
+      }
+    }
+    assert.equal(bundle.capture?.identityFields, undefined, `${bundle.id} catalog module must not carry identityFields sidecars`);
     assert.equal(browserTypedProtocol(bundle).definition.module, bundle.definition.module);
     assert.equal(typedProtocol(bundle).definition.module, bundle.definition.module);
+  }
+  // Previously dead-end containers and lifecycle child paths are now automatically derived from DWN definitions.
+  for (const [id, expectedPath] of [
+    ['health-profile', 'profile'],
+    ['meal-plans', 'plan'],
+    ['pantry', 'pantry'],
+    ['shopping-wishlists', 'list'],
+    ['income', 'stream/payment'],
+    ['documents', 'document/amendment'],
+    ['bills', 'bill/payment'],
+    ['goals', 'goal/progress'],
+    ['tasks', 'task/checklistItem'],
+  ] as const) {
+    const bundle = PROTOCOL_CATALOG.find(item => item.id === id)!;
+    assert.ok(captureDescriptors(bundle).some(p => p.path === expectedPath), `${id} should derive ${expectedPath}`);
   }
   for (const released of [ConnectDefinition, PreferencesDefinition, ProfileDefinition]) {
     const bundle = PROTOCOL_CATALOG.find(item => item.definition.module === released.module)!;
     assert.ok(authoredModuleDefinitionsEqual(bundle.definition, released), `${bundle.label} must pass the wallet's pinned-definition check`);
   }
   const root = PROTOCOL_CATALOG.find(bundle => bundle.id === 'stock-watchlists')!;
-  assert.notEqual(moduleFingerprintSource(root), moduleFingerprintSource({ ...root, capturePaths: [] }));
+  const stockSchemaUri = Object.keys(root.schemas).find(uri => uri.endsWith('/stock'))!;
+  assert.notEqual(
+    moduleFingerprintSource(root),
+    moduleFingerprintSource({
+      ...root,
+      schemas: { ...root.schemas, [stockSchemaUri]: { ...(root.schemas[stockSchemaUri] as Record<string, unknown>), description: 'Changed schema contract.' } },
+    }),
+  );
   assert.equal(
     moduleFingerprintSource(root),
     moduleFingerprintSource({
@@ -92,7 +173,7 @@ test('the browser, connector and capture registries discover the canonical list 
       definition: { ...root.definition, metadata: { title: 'Watchlists', description: 'Track tickers.', agentGuidance: 'Chart positions.' } },
     }),
   );
-  const hidden = PROTOCOL_CATALOG.find(bundle => bundle.capturePaths?.length === 0 && protocolPaths(bundle).length > 0)!;
+  const hidden = PROTOCOL_CATALOG.find(bundle => Boolean(bundle.workflow) && protocolPaths(bundle).length > 0)!;
   assert.ok(hidden.workflow);
   assert.deepEqual(captureDescriptors(hidden), []);
   const spoof = { ...root, id: 'fake', source: 'imported' as const };

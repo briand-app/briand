@@ -576,10 +576,11 @@ test('explicit save to an everyday collection (Events) commits in 1 turn without
     await until(() => ['succeeded', 'failed', 'waiting_review', 'waiting_permission'].includes(ledger.get(owner, job.id).status), '1-turn everyday save');
     const done = ledger.get(owner, job.id);
     assert.equal(done.status, 'succeeded', `Expected 1-turn save without review, got ${done.status}: ${done.error?.message}`);
-    const assistantMsg = (done.result as { assistantMessage?: { savedModules?: string[]; savedReceipts?: Array<{ operationId: string; module: string; status: string }> } }).assistantMessage;
+    const assistantMsg = (done.result as { assistantMessage?: { savedModules?: string[]; savedReceipts?: Array<{ operationId: string; module: string; operation?: string; status: string }> } }).assistantMessage;
     assert.deepEqual(assistantMsg?.savedModules, [EVENTS]);
     assert.equal(assistantMsg?.savedReceipts?.length, 1);
     assert.equal(assistantMsg?.savedReceipts?.[0]?.status, 'saved');
+    assert.equal(assistantMsg?.savedReceipts?.[0]?.operation, 'create');
     const undoJob = workspace.submit(owner, 'capture.undo', { operationId: assistantMsg!.savedReceipts![0].operationId }, 'undo-everyday-event');
     await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, undoJob.id).status), 'inline undo');
     assert.equal(ledger.get(owner, undoJob.id).status, 'succeeded');

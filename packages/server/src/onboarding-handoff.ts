@@ -27,6 +27,7 @@ interface StoredHandoffEntry {
   expiresAtMs: number;
   expiresAt: string;
   claimedAt?: number;
+  reclaimedAt?: number;
 }
 
 export interface OnboardingStorageHandoffOptions {
@@ -115,6 +116,8 @@ export class OnboardingStorageHandoffStore {
         this.entries.delete(id);
       } else if (entry.claimedAt !== undefined && current - entry.claimedAt > this.claimedGraceMs) {
         this.entries.delete(id);
+      } else if (entry.reclaimedAt !== undefined && current - entry.reclaimedAt > this.claimedGraceMs) {
+        this.entries.delete(id);
       }
     }
   }
@@ -178,7 +181,7 @@ export class OnboardingStorageHandoffStore {
     this.prune();
     if (!HANDOFF_ID_PATTERN.test(id)) return undefined;
     const entry = this.entries.get(id);
-    if (!entry) return undefined;
+    if (!entry || entry.reclaimedAt !== undefined) return undefined;
     return {
       available: true,
       claimed: entry.claimedAt !== undefined,
@@ -198,7 +201,7 @@ export class OnboardingStorageHandoffStore {
     this.prune();
     if (!HANDOFF_ID_PATTERN.test(id)) return undefined;
     const entry = this.entries.get(id);
-    if (!entry) return undefined;
+    if (!entry || entry.reclaimedAt !== undefined) return undefined;
     const current = this.now();
     if (entry.claimedAt !== undefined && current - entry.claimedAt > this.claimedGraceMs) {
       this.entries.delete(id);
@@ -225,10 +228,14 @@ export class OnboardingStorageHandoffStore {
     if (!reclaimSecret || !constantTimeMatch(entry.reclaimSecret, reclaimSecret)) {
       throw new OnboardingHandoffError('Invalid handoff reclaim secret.', 403, 'FORBIDDEN');
     }
-    this.entries.delete(id);
+    const current = this.now();
     if (entry.claimedAt !== undefined) {
+      // Retain settlement briefly within claimedGraceMs so a lost reply / closed tab can retry idempotently.
       return { found: true, reclaimed: false, claimed: true };
     }
+    // Keep reclaimed outcome in-memory for claimedGraceMs (invisible to peek/claim) so a lost reply
+    // or tab closure before localStorage persistence can recover the exact same reclaimed result.
+    entry.reclaimedAt ??= current;
     return { found: true, reclaimed: true, claimed: false };
   }
 }

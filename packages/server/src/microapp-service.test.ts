@@ -19,14 +19,14 @@ import { createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
 import { R2AppPublisher } from './r2-app-publisher.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner, type JobExecutionContext } from './background-job-runner.js';
+import { BackgroundJobRunner, JobExecutionError, type JobExecutionContext } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import type { InferenceProvider, InferenceResult } from './inference.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import type { AppBuildPackage } from '@briand/shared/app-artifacts';
+import { hasCompleteAppVerification, type AppBuildPackage } from '@briand/shared/app-artifacts';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { AppDataSources } from './app-data-sources.js';
 import { sourceArchiveZip } from './zip-archive.js';
@@ -35,7 +35,7 @@ import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { APP_GENERATION_INSTRUCTIONS, APP_REPAIR_INSTRUCTIONS, MicroAppService, parseAppSource, validateAppBuild } from './microapp-service.js';
 import { resolveAppModelVariants } from '@briand/shared/app-model-variants';
 import { appGenerationPrompt, appPathCapabilities, appPlanningMessages, planningModule, sanitizeAppQuestions, validateAppWorkflow } from './microapp-planning.js';
-import { appBindingPaths, appModuleParentOptions, reachableAppPaths } from '@briand/shared/personal-apps';
+import { appBindingPaths, appModuleParentOptions, reachableAppPaths, type PersonalApp } from '@briand/shared/personal-apps';
 
 const reply = (content: string): InferenceResult => ({ content, model: 'test-app-builder', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, durationMs: 10, subagents: [], generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] });
 const parsePlanningPayload = (messages: ReadonlyArray<{ content: string }>) => {
@@ -86,9 +86,11 @@ test('generation instructions teach full-viewport standalone dapp craft without 
   assert.match(APP_GENERATION_INSTRUCTIONS, /100dvh/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /data-theme="dark"/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /\boneOf\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\buseWallet\b/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /\buseEnboxConnection\b/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /React DOM/i);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\.\/bridge/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /@enbox\/react/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /\.\/runtime/);
+  assert.match(APP_GENERATION_INSTRUCTIONS, /\brecharts\b/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /\{"tsx":/);
   assert.match(APP_GENERATION_INSTRUCTIONS, /user best practices for UX and UI/i);
   assert.match(APP_GENERATION_INSTRUCTIONS, /progressive disclosure/i);
@@ -190,11 +192,11 @@ test('workflow verification accepts useful read interactions and confines planne
 });
 
 test('a build requires selected, readable parent modules and exposes their actual paths to planning and generation', async () => {
-  const [goals, plans, tasks] = ['goals', 'learning-plans', 'tasks'].map(id => findModule(id)!);
-  const goalsUri = goals.bundle.definition.module;
-  const plansUri = plans.bundle.definition.module;
-  const directory = [plans, goals, tasks];
-  assert.deepEqual(appModuleParentOptions(plans.bundle, directory.map(item => item.bundle)), [[goalsUri]]);
+  const [belongings, warranties, tasks] = ['belongings', 'warranties', 'tasks'].map(id => findModule(id)!);
+  const belongingsUri = belongings.bundle.definition.module;
+  const warrantiesUri = warranties.bundle.definition.module;
+  const directory = [warranties, belongings, tasks];
+  assert.deepEqual(appModuleParentOptions(warranties.bundle, directory.map(item => item.bundle)), [[belongingsUri]]);
   assert.deepEqual(reachableAppPaths(tasks.bundle, [tasks.bundle]), ['task', 'task/checklistItem', 'state']);
   let planned = 0, generated = 0;
   const inference: InferenceProvider = {
@@ -202,32 +204,32 @@ test('a build requires selected, readable parent modules and exposes their actua
     async run(input) {
       planned++;
       const payload = JSON.parse(input.messages[0].content);
-      const paths = payload.modules.find((item: { module: string }) => item.module === plansUri).paths;
-      assert.equal(paths[0].parentModule, goalsUri);
-      assert.equal(paths[0].parentPath, 'goal');
-      assert.equal(paths[1].parentModule, plansUri);
-      assert.equal(paths[1].parentPath, 'goal/plan');
-      return reply(JSON.stringify({ name: 'Learning focus', description: 'Choose a goal and plan a study session.', dataSources: [], workflow: {
-        outcome: 'Decide what to study next.', interactions: [{ description: 'Choose a goal and review the activities on its plan.', uses: [
-          { module: goalsUri, path: 'goal', operation: 'read' }, { module: plansUri, path: 'goal/plan', operation: 'read' },
+      const paths = payload.modules.find((item: { module: string }) => item.module === warrantiesUri).paths;
+      assert.equal(paths[0].parentModule, belongingsUri);
+      assert.equal(paths[0].parentPath, 'item');
+      assert.equal(paths[1].parentModule, warrantiesUri);
+      assert.equal(paths[1].parentPath, 'item/warranty');
+      return reply(JSON.stringify({ name: 'Warranty Tracker', description: 'Choose an item and review its warranty coverage.', dataSources: [], workflow: {
+        outcome: 'Check warranty coverage on owned belongings.', interactions: [{ description: 'Choose an item and review its warranty.', uses: [
+          { module: belongingsUri, path: 'item', operation: 'read' }, { module: warrantiesUri, path: 'item/warranty', operation: 'read' },
         ] }],
       } }));
     },
     async generate(input) {
       generated++;
       const payload = JSON.parse(input.prompt);
-      const plan = payload.modules.find((item: { uri: string }) => item.uri === plansUri).paths[0];
-      assert.equal(plan.parentModule, goalsUri);
-      assert.equal(plan.parentPath, 'goal');
-      assert.deepEqual(plan.operations, ['read']);
+      const warranty = payload.modules.find((item: { uri: string }) => item.uri === warrantiesUri).paths[0];
+      assert.equal(warranty.parentModule, belongingsUri);
+      assert.equal(warranty.parentPath, 'item');
+      assert.deepEqual(warranty.operations, ['read']);
       throw new Error('Reached source generation');
     },
   };
-  const service = new MicroAppService({ inference, capture: { directory: async () => directory, upsertModule: async () => {} } } as unknown as BackgroundWorkspace);
-  const context = { lease: { ownerDid: 'did:example:learner', job: { id: 'job-parent-test', createdAt: new Date().toISOString() } }, signal: new AbortController().signal, assertActive() {}, checkpoint() {} } as unknown as JobExecutionContext;
-  await assert.rejects(service.build({ modules: [plansUri] }, context), /Select Goals alongside Learning Plans/);
+  const service = new MicroAppService({ inference, capture: { directory: async () => directory, records: async () => [], upsertModule: async () => {} } } as unknown as BackgroundWorkspace);
+  const context = { lease: { ownerDid: 'did:example:owner', job: { id: 'job-parent-test', createdAt: new Date().toISOString() } }, signal: new AbortController().signal, assertActive() {}, checkpoint() {} } as unknown as JobExecutionContext;
+  await assert.rejects(service.build({ modules: [warrantiesUri] }, context), /Select Belongings alongside Warranties/);
   assert.equal(planned, 0);
-  await assert.rejects(service.build({ modules: [plansUri, goalsUri] }, context), /Reached source generation/);
+  await assert.rejects(service.build({ modules: [warrantiesUri, belongingsUri] }, context), /Reached source generation/);
   assert.equal(planned, 1);
   assert.equal(generated, 1);
 });
@@ -237,10 +239,10 @@ test('a path with required DWN tags can update existing records but cannot plan 
   const uri = item.bundle.definition.module;
   item.bundle.definition.structure.goal.$tags = { $requiredTags: ['kind'], kind: { type: 'string' } };
   const module = planningModule(item, { module: uri, paths: ['goal'], fingerprint: '', permissions: ['read'] }, true);
-  assert.deepEqual(module.paths[0].operations, ['read', 'update']);
+  assert.deepEqual(module.paths[0].operations, ['read', 'update', 'delete']);
   const plan = (operation: string) => ({ outcome: 'Maintain a goal.', interactions: [{ description: 'Set its target.', uses: [{ module: uri, path: 'goal', operation }] }] });
   assert.deepEqual(validateAppWorkflow(plan('update'), [module]), plan('update'));
-  assert.throws(() => validateAppWorkflow(plan('create'), [module]), /supports read, update/);
+  assert.throws(() => validateAppWorkflow(plan('create'), [module]), /supports read, update, delete/);
 });
 
 test('the whole directory reaches planning and generation within their text budgets', () => {
@@ -274,7 +276,7 @@ test('the whole directory reaches planning and generation within their text budg
 });
 
 test('five module schemas and long clarification history reach planning without dropping the request', () => {
-  const modules = ['media-library', 'tasks', 'flashcards', 'contacts', 'credentials'].map(id => {
+  const modules = ['media-library', 'tasks', 'income', 'contacts', 'credentials'].map(id => {
     const item = findModule(id)!;
     return planningModule(item, { module: item.bundle.definition.module, paths: appBindingPaths(item.bundle), fingerprint: '', permissions: ['read'] }, false);
   });
@@ -357,7 +359,7 @@ test('the agent builds and publishes from schemas, keeps private values out of a
       const hasFeed = payload.manifest.dataSources.length > 0;
       const canComplete = payload.manifest.bindings[0].permissions.includes('write');
       if (canComplete && payload.repairDiagnostics) {
-        assert.match(payload.repairDiagnostics, /Implement the planned user action with the bridge: updateRecord/);
+        assert.match(payload.repairDiagnostics, /Implement the planned user action with ModuleStore: patch\.run/);
         assert.match(payload.repairSource.tsx, /Task board/);
         assert.equal(payload.repairSource.tsx.includes('Mark done'), false);
         assert.ok(payload.repairSource.css);
@@ -365,13 +367,13 @@ test('the agent builds and publishes from schemas, keeps private values out of a
         omittedWriteRepairs++;
       }
       // The first mock generation forgets the action entirely. Its repair uses
-      // an aliased import and a component that receives its binding via props.
-      const completeAction = canComplete && payload.repairDiagnostics ? `<Complete moduleUri={'${module}'} path={'task'} record={r}/>` : '';
-      const completeComponent = completeAction ? `function Complete({moduleUri,path,record}:{moduleUri:string,path:string,record:AppRecord}){return <button onClick={()=>saveTask(moduleUri,path,record,{...record.data,state:'done'})}>Mark done</button>}` : '';
-      const view = module === TASKS_PROTOCOL_URI ? `<div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:12}}>{['todo','in-progress','done','cancelled'].map(status=><section key={status}><h2>{status}</h2>{records.filter(r=>r.data.state===status).map(r=><article key={r.id}>{String(r.data.title)}${completeAction}</article>)}</section>)}</div>` : `<div>{records.map(r=><section key={r.id}><h2>{String(r.data.name)}</h2><Stocks context={r.contextId!}/></section>)}</div>`;
-      const listItems = module === STOCKS_PROTOCOL_URI ? `function Stocks({context}:{context:string}){const{records}=useRecords('${module}','watchlist/stock',context);return <ul>{records.map(r=><li key={r.id}>{String(r.data.symbol)}</li>)}</ul>}` : '';
-      const watchlists = combined ? `function SavedWatchlists(){const {records}=useRecords('${STOCKS_PROTOCOL_URI}','watchlist');return <aside><h2>Watchlists</h2>{records.map(r=><p key={r.id}>{String(r.data.name)}</p>)}</aside>}` : '';
-      const tsx = `import React from 'react';import{useRecords,useWallet${canComplete?',updateRecord as saveTask,type AppRecord':''}${hasFeed?',useDataSource':''}}from'./bridge';${completeComponent}${listItems}${watchlists}export default function App(){const wallet=useWallet();const{records,loading,error}=useRecords('${module}','${path}');${hasFeed?"const feed=useDataSource<{items:Array<{title:string}>}>('releases');":''}return <main><h1>${module === TASKS_PROTOCOL_URI ? 'Task board' : 'Watchlist'}</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{loading?<p>Loading</p>:null}{error?<p>{error}</p>:null}${view}${combined ? '<SavedWatchlists/>' : ''}${hasFeed?"<aside><h2>Public releases</h2>{feed.error?<p>{feed.error}</p>:null}{feed.data?.items.map((item,i)=><p key={i}>{item.title}</p>)}</aside>":''}</main>}`;
+      // a component that receives its binding via props.
+      const completeAction = canComplete && payload.repairDiagnostics ? `<Complete moduleUri={'${module}'} path={'task'} item={r}/>` : '';
+      const completeComponent = completeAction ? `function Complete({moduleUri,path,item}:{moduleUri:string,path:string,item:AppRecord}){const app=useFeature(AppStore);return <button onClick={()=>void app.collection(moduleUri,path).patch.run({id:item.record.id,patch:{state:'done'}})}>Mark done</button>}` : '';
+      const view = module === TASKS_PROTOCOL_URI ? `<div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:12}}>{['todo','in-progress','done','cancelled'].map(status=><section key={status}><h2>{status}</h2>{records.filter(r=>r.value.state===status).map(r=><article key={r.record.id}>{String(r.value.title)}${completeAction}</article>)}</section>)}</div>` : `<div>{records.map(r=><section key={r.record.id}><h2>{String(r.value.name)}</h2><Stocks context={r.record.contextId}/></section>)}</div>`;
+      const listItems = module === STOCKS_PROTOCOL_URI ? `function Stocks({context}:{context:string}){const app=useFeature(AppStore);const{records}=useStore(app.collection('${module}','watchlist/stock').within(context));return <ul>{records.map(r=><li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul>}` : '';
+      const watchlists = combined ? `function SavedWatchlists(){const app=useFeature(AppStore);const {records}=useStore(app.collection('${STOCKS_PROTOCOL_URI}','watchlist'));return <aside><h2>Watchlists</h2>{records.map(r=><p key={r.record.id}>{String(r.value.name)}</p>)}</aside>}` : '';
+      const tsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore${canComplete?',type AppRecord':''}${hasFeed?',useDataSource':''}}from'./runtime';${completeComponent}${listItems}${watchlists}export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records,status,error}=useStore(app.collection('${module}','${path}'));${hasFeed?"const feed=useDataSource<{items:Array<{title:string}>}>('releases');":''}return <main><h1>${module === TASKS_PROTOCOL_URI ? 'Task board' : 'Watchlist'}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{status==='loading'?<p>Loading</p>:null}{error?<p>{error.message}</p>:null}${view}${combined ? '<SavedWatchlists/>' : ''}${hasFeed?"<aside><h2>Public releases</h2>{feed.error?<p>{feed.error}</p>:null}{feed.data?.items.map((item,i)=><p key={i}>{item.title}</p>)}</aside>":''}</main>}`;
       return { content: JSON.stringify({ tsx, css: 'body{font-family:system-ui}main{padding:24px}' }), reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, finishReason: 'stop' };
     },
   };
@@ -480,7 +482,7 @@ test('the agent builds and publishes from schemas, keeps private values out of a
   } finally { publishNow(); await runner.close(); issuer.close(); ledger.close(); dwn.close(); await f.close(); }
 });
 
-test('an app asks once before sharing private fields with a service, never for public identifiers, and keeps the approved plan', async () => {
+test('an app asks once before sharing any record field with an external service and keeps the approved plan', async () => {
   const f = await createBackgroundDwnHarness({ canonicalStock: true });
   const STOCKS = f.stockBundle.definition.module, owner = f.owner.did.uri;
   const dwn = new BackgroundDwnStore({ ownerDid: owner, path: join(f.dir, 'consent-dwn.sqlite'), acquire: f.acquire, resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle });
@@ -506,31 +508,37 @@ test('an app asks once before sharing private fields with a service, never for p
   const stages = (id: string) => ledger.events(owner, 0, id).map(event => event.stage);
   try {
     workspace.start();
-    // A private field (the reason) needs consent; the public ticker symbol does not.
+    // Every record field sent to an external host (both symbol and reason) requires explicit sharing consent.
     const build = workspace.submit(owner, 'apps.build', { request: 'Show live prices for my watchlist.', modules: [STOCKS] }, 'consent-build', { channel: 'site', actorId: owner });
     await until(ledger, owner, build.id, 'waiting_review');
     const asked = ledger.get(owner, build.id).result as { sharing: Array<{ field?: string; collection?: string; host?: string; url?: string; purpose?: string }>; sharingApprovals: string[]; question: string };
-    assert.equal(asked.sharing.length, 1);
-    assert.equal(asked.sharing[0].field, 'reason');
-    assert.equal(asked.sharing[0].collection, 'Stock Watchlists');
-    assert.equal(asked.sharing[0].host, 'research.example.com');
-    assert.ok(asked.sharing[0].url?.includes('research.example.com'));
-    assert.ok((asked.sharing[0].purpose ?? '').length > 0);
+    assert.equal(asked.sharing.length, 2);
+    assert.deepEqual(asked.sharing.map(item => item.field).sort(), ['reason', 'symbol']);
+    const researchItem = asked.sharing.find(item => item.host === 'research.example.com')!;
+    assert.equal(researchItem.collection, 'Stock Watchlists');
+    assert.ok(researchItem.url?.includes('research.example.com'));
+    assert.ok((researchItem.purpose ?? '').length > 0);
     assert.ok(asked.question.includes('used for'));
-    assert.equal(asked.sharingApprovals.length, 1);
-    assert.match(asked.question, /share reason from Stock Watchlists with research\.example\.com/);
+    assert.equal(asked.sharingApprovals.length, 2);
+    assert.match(asked.question, /share symbol from Stock Watchlists with quotes\.example\.com/);
+    assert.match(asked.question, /reason from Stock Watchlists with research\.example\.com/);
     assert.equal(plans, 1);
     // Allowing it continues with the same plan rather than planning (and asking) again.
     ledger.answer(owner, build.id, 'Allow sharing.', true);
     await until(ledger, owner, build.id, 'failed');
     assert.equal(plans, 1, 'The approved plan is reused.');
     assert.ok(stages(build.id).includes('app_specified'));
-    // Ticker symbols alone never ask.
+    // Ticker symbols alone also ask explicit 1-click consent (no publicLookupFields bypass).
     withReason = false;
     const prices = workspace.submit(owner, 'apps.build', { request: 'Show live prices for my watchlist.', modules: [STOCKS] }, 'public-build', { channel: 'site', actorId: owner });
+    await until(ledger, owner, prices.id, 'waiting_review');
+    const askedPrices = ledger.get(owner, prices.id).result as { sharing: Array<{ field?: string; host?: string }>; sharingApprovals: string[] };
+    assert.equal(askedPrices.sharing.length, 1);
+    assert.equal(askedPrices.sharing[0].field, 'symbol');
+    assert.equal(askedPrices.sharing[0].host, 'quotes.example.com');
+    ledger.answer(owner, prices.id, 'Allow sharing.', true);
     await until(ledger, owner, prices.id, 'failed');
     assert.ok(stages(prices.id).includes('app_specified'));
-    assert.equal(stages(prices.id).includes('needs_app_clarification'), false);
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });
 
@@ -566,7 +574,7 @@ test('allowlisted appModelVariants route per-build planning and code models with
     generate: async input => {
       observed.push({ kind: 'code', modelOverride: input.modelOverride });
       return reply(JSON.stringify({
-        tsx: "import { useRecords } from './bridge'; export default function App() { const { records } = useRecords(" + JSON.stringify(TASKS) + ", 'task'); return <main>{records.length}</main>; }",
+        tsx: "import { useFeature, useStore } from '@enbox/react'; import { AppStore } from './runtime'; export default function App() { const app = useFeature(AppStore); const { records } = useStore(app.collection(" + JSON.stringify(TASKS) + ", 'task')); return <main>{records.length}</main>; }",
         css: 'main{padding:16px}',
       }));
     },
@@ -578,7 +586,23 @@ test('allowlisted appModelVariants route per-build planning and code models with
     appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
       const versionId = `v-${'a'.repeat(40)}`;
       if (req.operation === 'read') return { appId: req.appId, versionId, digest: 'digest-1', files: [] } as any;
-      return { appId: 'app', versionId, digest: 'digest-1', sourceArchive: 'archive-1', files: [] };
+      return {
+        appId: 'app',
+        versionId,
+        digest: 'digest-1',
+        sourceArchive: 'archive-1',
+        files: [],
+        verification: {
+          status: 'skipped' as const,
+          structuralPassed: false,
+          requiredViews: [],
+          requestedCheckIds: [],
+          executedCheckIds: [],
+          passedCheckIds: [],
+          failedChecks: [],
+          timedOut: false,
+        },
+      };
     },
   } as unknown as CloudCoordinator;
   const workspace = new BackgroundWorkspace(coordinator, { inference, appModelVariants: resolveAppModelVariants('hydrogen-inkling,inkling-small') });
@@ -681,7 +705,7 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels jobs
       })),
     generate: async () =>
       reply(JSON.stringify({
-        tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${STOCKS}','watchlist');return <main>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+        tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${STOCKS}','watchlist'));return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
         css: 'main{padding:16px}',
       })),
   };
@@ -851,7 +875,7 @@ test('planning exposes required/oneOf constraints, app_module_details returns fu
         return reply(JSON.stringify({ tsx: `import React from 'react'; export default function App(){ return <main>{missingVar}</main>; }`, css: 'main{padding:16px}' }));
       }
       return reply(JSON.stringify({
-        tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+        tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
         css: 'main{padding:16px}',
       }));
     },
@@ -1010,8 +1034,8 @@ test('interactive planning pauses with structured questions, prevents post-answe
       const isRevision = Boolean(payload.previousSource);
       const hasUpdate = payload.manifest.bindings[0].permissions.includes('write');
       const tsx = isRevision
-        ? `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const w=useWallet();const t=useRecords('${TASKS}','task');const s=useRecords('${STOCKS}','watchlist');return <main>{!w.connected&&!w.demo?<button onClick={()=>w.connect()}>Connect</button>:null}{t.records.length + s.records.length}</main>}`
-        : `import React from 'react';import{useRecords,useWallet${hasUpdate ? ',updateRecord,type AppRecord' : ''}}from'./bridge';export default function App(){const w=useWallet();const{records}=useRecords('${TASKS}','task');return <main>{!w.connected&&!w.demo?<button onClick={()=>w.connect()}>Connect</button>:null}{records.map(r=><button key={r.id} onClick={()=>${hasUpdate ? `void updateRecord('${TASKS}','task',r,{...r.data,state:'done'})` : 'undefined'}}>{String(r.data.title)}</button>)}</main>}`;
+        ? `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const c=useEnboxConnection();const app=useFeature(AppStore);const t=useStore(app.collection('${TASKS}','task'));const s=useStore(app.collection('${STOCKS}','watchlist'));return <main>{!c.isConnected?<button onClick={()=>void c.connect()}>Connect</button>:null}{t.records.length + s.records.length}</main>}`
+        : `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const c=useEnboxConnection();const app=useFeature(AppStore);const col=app.collection('${TASKS}','task');const{records}=useStore(col);return <main>{!c.isConnected?<button onClick={()=>void c.connect()}>Connect</button>:null}{records.map(r=><button key={r.record.id} onClick={()=>${hasUpdate ? `void col.patch.run({id:r.record.id,patch:{state:'done'}})` : 'undefined'}}>{String(r.value.title)}</button>)}</main>}`;
       return reply(JSON.stringify({ tsx, css: 'main{padding:16px}' }));
     },
   };
@@ -1065,6 +1089,7 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUC
   const f = await createBackgroundDwnHarness();
   const owner = f.owner.did.uri;
   const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
   const dwn = new BackgroundDwnStore({
     ownerDid: owner,
     path: join(f.dir, 'runtime-repair-dwn.sqlite'),
@@ -1112,7 +1137,7 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUC
         seenRepairPrompts.push(payload);
       }
       return reply(JSON.stringify({
-        tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main><h1>${genCount === 1 ? 'Broken' : 'Healed'}</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+        tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>${genCount === 1 ? 'Broken' : 'Healed'}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
         css: 'main{padding:16px}',
       }));
     },
@@ -1165,6 +1190,7 @@ test('MicroAppService runs multimodal visual QA on preview screenshots, self-hea
   const f = await createBackgroundDwnHarness();
   const owner = f.owner.did.uri;
   const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
   const dwn = new BackgroundDwnStore({
     ownerDid: owner,
     path: join(f.dir, 'visual-qa-dwn.sqlite'),
@@ -1222,7 +1248,7 @@ test('MicroAppService runs multimodal visual QA on preview screenshots, self-hea
         seenRepairPrompts.push(payload);
       }
       return reply(JSON.stringify({
-        tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main><h1>${codeCalls === 1 ? 'Low Contrast' : 'High Contrast'}</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+        tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>${codeCalls === 1 ? 'Low Contrast' : 'High Contrast'}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
         css: codeCalls === 1 ? 'main{color:#111;background:#121}' : 'main{color:#f5f5f5;background:#121}',
       }));
     },
@@ -1293,6 +1319,7 @@ test('MicroAppService falls back to the last Playwright-verified artifact if vis
   const f = await createBackgroundDwnHarness();
   const owner = f.owner.did.uri;
   const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
   const dwn = new BackgroundDwnStore({
     ownerDid: owner,
     path: join(f.dir, 'visual-fallback-dwn.sqlite'),
@@ -1336,7 +1363,7 @@ test('MicroAppService falls back to the last Playwright-verified artifact if vis
       codeCalls++;
       if (codeCalls === 1) {
         return reply(JSON.stringify({
-          tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main><h1>Working v1</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+          tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>Working v1</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
           css: 'main{padding:16px}',
         }));
       }
@@ -1377,6 +1404,7 @@ test('MicroAppService sends interactive: false in direct mode and falls back to 
   const f = await createBackgroundDwnHarness();
   const owner = f.owner.did.uri;
   const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
   const dwn = new BackgroundDwnStore({
     ownerDid: owner,
     path: join(f.dir, 'intent-fallback-dwn.sqlite'),
@@ -1412,7 +1440,7 @@ test('MicroAppService sends interactive: false in direct mode and falls back to 
       }));
     },
     generate: async () => reply(JSON.stringify({
-      tsx: `import React from 'react';import{useRecords,useWallet}from'./bridge';export default function App(){const wallet=useWallet();const{records}=useRecords('${EVENTS}','event');return <main><h1>Events</h1>{!wallet.connected&&!wallet.demo?<button onClick={()=>wallet.connect()}>Connect</button>:null}{records.length}</main>}`,
+      tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>Events</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
       css: 'main{padding:16px}',
     })),
   };
@@ -1428,6 +1456,16 @@ test('MicroAppService sends interactive: false in direct mode and falls back to 
             'The built app failed headless runtime verification in demo mode.\n1. [INTENT_CHECK_FAILED] Intent check "impossible_fixture_click" failed: Step 1 (click "Nonexistent Demo Event") could not find a matching visible element.',
             'APP_RUNTIME_INVALID',
             422,
+            {
+              status: 'workflow_unverified',
+              structuralPassed: true,
+              requiredViews: [{ id: 'desktop-overview', completed: true }, { id: 'mobile-overview', completed: true }],
+              requestedCheckIds: ['impossible_fixture_click'],
+              executedCheckIds: ['impossible_fixture_click'],
+              passedCheckIds: [],
+              failedChecks: [{ id: 'impossible_fixture_click', kind: 'target_not_found', summary: 'Step 1 could not find Nonexistent Demo Event' }],
+              timedOut: false,
+            },
           );
         }
         sawFallbackWithoutChecks = true;
@@ -1440,11 +1478,1415 @@ test('MicroAppService sends interactive: false in direct mode and falls back to 
   const workspace = new BackgroundWorkspace(coordinator, { inference });
   try {
     workspace.start();
-    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'intent-fallback-1');
+    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [], publish: true }, 'intent-fallback-1');
     await until(ledger, owner, job.id, 'succeeded');
+    const done = ledger.get(owner, job.id);
 
     assert.equal(lastPlanUserMsg?.interactive, false, 'Direct mode explicitly sends interactive: false to planner');
-    assert.equal(sawFallbackWithoutChecks, true, 'Must retry once without planner intent checks when only INTENT_CHECK_FAILED persisted');
+    assert.equal(sawFallbackWithoutChecks, true, 'Must retry once without planner intent checks when only target_not_found persisted');
     assert.equal(buildCalls, 5, '4 full attempts (initial + 3 repairs) followed by 1 structural-only verification');
+    const doneResult = done.result as any;
+    assert.equal(doneResult?.verification?.status, 'workflow_unverified');
+    assert.equal(doneResult?.publicationState, 'held', 'Automatic publication must be held when workflow checks could not be verified');
+    assert.equal(doneResult?.publicationRequested, false, 'publicJob must not report publicationRequested=true when held');
+    assert.equal(ledger.list(owner, { kind: 'apps.publish' }).length, 0, 'No apps.publish child job may be enqueued while publication is held');
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('MicroAppService enforces release rules: rejects broken Save, retries infra 503 without consuming repairs, recovers interrupted polish from checkpoint, and preserves v2 on delayed v1 publish', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'release-rules-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'release-rules-jobs.sqlite'), secret: 'release-rules-test-secret-minimum-32' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+
+  const validSource = (label: string) => ({
+    tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>${label}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+    css: 'main{padding:16px}',
+  });
+
+  let mode: 'broken-save' | 'infra-503' | 'plan-overlimit' | 'delayed-publish' = 'broken-save';
+  let generateCount = 0;
+  let planAttemptCount = 0;
+  let releaseDelayedV1Publish!: () => void;
+  const delayedV1PublishGate = new Promise<void>(resolve => { releaseDelayedV1Publish = resolve; });
+  let delayedV1Started!: () => void;
+  const delayedV1StartedPromise = new Promise<void>(resolve => { delayedV1Started = resolve; });
+
+  const inference: InferenceProvider = {
+    model: 'test-release-rules',
+    models: { chat: 'test-chat', catalog: 'test-catalog', specialist: 'test-specialist', webSearch: 'test-search', appPlanning: 'test-planner', appCode: 'test-coder', appVisualQa: null },
+    run: async () => {
+      planAttemptCount += 1;
+      if (mode === 'plan-overlimit' && planAttemptCount === 1) {
+        return reply(JSON.stringify({
+          name: 'Events Board',
+          description: 'Manage upcoming events.',
+          dataSources: [],
+          verificationChecks: [{
+            id: 'too-many-steps',
+            description: 'Over-limit flow',
+            steps: Array.from({ length: 11 }, (_, i) => ({ action: 'fill', target: `Field ${i}`, value: `Val ${i}` })),
+            expect: [{ kind: 'text_visible', text: 'Val 0' }],
+          }],
+          workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+        }));
+      }
+      return reply(JSON.stringify({
+        name: mode === 'delayed-publish' && planAttemptCount >= 2 ? 'Events Board v2' : 'Events Board',
+        description: 'Manage upcoming events.',
+        dataSources: [],
+        verificationChecks: mode === 'delayed-publish' ? [] : [{
+          id: 'create-event-7-steps',
+          description: 'Create an event across 7 steps',
+          steps: [
+            { action: 'click', target: 'Add event', role: 'button' },
+            { action: 'fill', target: 'Title', value: 'Keynote' },
+            { action: 'fill', target: 'Start', value: '2026-06-15' },
+            { action: 'fill', target: 'End', value: '2026-06-15' },
+            { action: 'fill', target: 'Venue', value: 'Main Hall' },
+            { action: 'fill', target: 'Notes', value: 'Opening session' },
+            { action: 'click', target: 'Save', role: 'button' },
+          ],
+          expect: [{ kind: 'text_visible', text: 'Keynote' }, { kind: 'no_alert_error' }],
+        }],
+        workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+      }));
+    },
+    generate: async () => {
+      generateCount += 1;
+      return reply(JSON.stringify(validSource(`Events v${generateCount}`)));
+    },
+  };
+
+  let failInfraCount = 0;
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        if (mode === 'broken-save') {
+          throw new MicroAppBuildError(
+            'The built app failed headless runtime verification in demo mode.\n1. [INTENT_CHECK_FAILED] Intent check "create-event-7-steps" failed: Expected text "Keynote" to appear (visible alert: "Missing required field").',
+            'APP_RUNTIME_INVALID',
+            422,
+            {
+              status: 'failed',
+              structuralPassed: true,
+              requiredViews: [{ id: 'desktop-overview', completed: true }],
+              requestedCheckIds: ['create-event-7-steps'],
+              executedCheckIds: ['create-event-7-steps'],
+              passedCheckIds: [],
+              failedChecks: [{ id: 'create-event-7-steps', kind: 'validation_error', summary: 'Missing required field' }],
+              timedOut: false,
+            },
+          );
+        }
+        if (mode === 'infra-503' && failInfraCount < 6) {
+          failInfraCount += 1;
+          throw new MicroAppBuildError('Remote app builder unavailable (503).', 'APP_BUILDER_UNAVAILABLE', 503);
+        }
+        return artifacts.build(req.package);
+      }
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+
+  const publisher = {
+    configured: true,
+    publish: async (_owner: string, artifact: any) => {
+      if (mode === 'delayed-publish') {
+        delayedV1Started();
+        await delayedV1PublishGate;
+      }
+      return { url: `https://${artifact.appId}.on.briand.app`, deploymentId: `dep-${artifact.versionId.slice(0, 10)}`, publishedAt: new Date().toISOString() };
+    },
+  };
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference, publisher });
+  try {
+    workspace.start();
+
+    // 1. Concrete broken Save (validation_error) must NEVER be downgraded to workflow_unverified.
+    const brokenJob = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [], publish: true }, 'broken-save-1');
+    await until(ledger, owner, brokenJob.id, 'failed');
+    const brokenDone = ledger.get(owner, brokenJob.id);
+    assert.equal(brokenDone.error?.code, 'APP_BUILD_INVALID');
+    assert.equal(ledger.list(owner, { kind: 'apps.publish' }).length, 0, 'Failed broken-save build must not enqueue publish');
+
+    // 2. Persistent plain 503 infra failures must consume 0 source repairs and never regenerate code on retry!
+    mode = 'infra-503';
+    generateCount = 0;
+    failInfraCount = 0;
+    const infraJob = ledger.enqueue({ ownerDid: owner, kind: 'apps.build', title: 'Build your app', input: { modules: [EVENTS], writeModules: [] }, idempotencyKey: 'infra-503-1', maxAttempts: 1 });
+    runner.tick();
+    await until(ledger, owner, infraJob.id, 'failed');
+    const infraFailed = ledger.get(owner, infraJob.id);
+    assert.equal(infraFailed.error?.code, 'APP_BUILDER_UNAVAILABLE');
+    assert.equal(generateCount, 1, 'Infra unavailability must NOT regenerate source code');
+    assert.equal(infraFailed.progress?.repairs, undefined, 'Infra unavailability must consume 0 source repairs');
+    assert.equal(infraFailed.progress?.verification?.status, 'unavailable');
+
+    // Retrying the failed job verifies the SAME checkpointed source without calling generate() again!
+    failInfraCount = 10;
+    ledger.resume(owner, infraJob.id);
+    runner.tick();
+    await until(ledger, owner, infraJob.id, 'succeeded');
+    assert.equal(generateCount, 1, 'Retry after infra interruption re-verifies checkpointed source without regenerating');
+
+    // 3. Over-limit verification check (11 steps) triggers bounded plan repair instead of truncating; 7-step check survives whole!
+    mode = 'plan-overlimit';
+    planAttemptCount = 0;
+    const planJob = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'plan-overlimit-1');
+    await until(ledger, owner, planJob.id, 'succeeded');
+    assert.equal(planAttemptCount, 2, 'Over-limit check must trigger bounded plan correction');
+
+    // 4. Delayed v1 publish finishing AFTER v2 build must preserve v2 as currentVersion and keep v1 as publishedVersion!
+    mode = 'delayed-publish';
+    planAttemptCount = 0;
+    const build1 = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'delayed-v1');
+    await until(ledger, owner, build1.id, 'succeeded');
+    const build1Done = ledger.get(owner, build1.id);
+    const appId = (build1Done.result as any).app.appId as string;
+    const v1 = (build1Done.result as any).versionId as string;
+
+    const pubV1 = workspace.submit(owner, 'apps.publish', { appId, versionId: v1 }, 'pub-v1');
+    await delayedV1StartedPromise;
+
+    const build2 = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [], appId, request: 'Version 2 update' }, 'delayed-v2');
+    await until(ledger, owner, build2.id, 'succeeded');
+    const build2Done = ledger.get(owner, build2.id);
+    const v2 = (build2Done.result as any).versionId as string;
+    assert.notEqual(v2, v1);
+
+    releaseDelayedV1Publish();
+    await until(ledger, owner, pubV1.id, 'succeeded');
+
+    const latestApp = (await workspace.apps(owner)).apps.find(a => a.appId === appId);
+    assert.equal(latestApp?.currentVersion, v2, 'Delayed v1 publish must NOT revert currentVersion back to v1');
+    assert.equal(latestApp?.publishedVersion, v1, 'Delayed v1 publish accurately records publishedVersion = v1');
+    assert.equal(latestApp?.publishedUrl, `https://${appId}.on.briand.app`);
+    assert.equal(latestApp?.status, 'published');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('MicroAppService recovers the exact last genuinely verified candidate (versionId, digest, source) from durable checkpoint after interrupted visual polish', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'polish-checkpoint-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'polish-checkpoint-jobs.sqlite'), secret: 'polish-checkpoint-secret-minimum-32' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+
+  const originalSource = {
+    tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>Verified Original</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+    css: 'main{padding:16px}',
+  };
+  let genCalls = 0;
+  let readCalls = 0;
+  let originalArtifact: any;
+  let runnerRef: BackgroundJobRunner | undefined;
+
+  let polishInterrupted!: () => void;
+  const polishInterruptedPromise = new Promise<void>(resolve => { polishInterrupted = resolve; });
+
+  const inference: InferenceProvider = {
+    model: 'test-polish-checkpoint',
+    models: { chat: 'test-chat', catalog: 'test-catalog', specialist: 'test-specialist', webSearch: 'test-search', appPlanning: 'test-planner', appCode: 'test-coder', appVisualQa: 'test-vision' },
+    run: async () => reply(JSON.stringify({
+      name: 'Events Board',
+      description: 'View events.',
+      dataSources: [],
+      workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+    })),
+    generate: async input => {
+      if (input.purpose === 'app-visual-qa') {
+        return reply(JSON.stringify({
+          pass: false,
+          summary: 'Button contrast too low.',
+          issues: [{ severity: 'blocking', screenshotId: 'desktop-overview', category: 'contrast', message: 'Increase button contrast.' }],
+        }));
+      }
+      genCalls += 1;
+      if (genCalls === 1) return reply(JSON.stringify(originalSource));
+      // On attempt 1 (genCalls === 2), simulate a real worker restart/interruption by aborting the runner mid-polish
+      // after state.lastVerified has been persisted to SQLite.
+      if (genCalls === 2) {
+        polishInterrupted();
+        if (runnerRef) void runnerRef.close();
+        throw new JobExecutionError('WORKER_RESTARTED', 'Simulated interruption during polish', true);
+      }
+      // On attempt 2 (fresh worker with NO in-memory lastVerified), polish generation fails so recovery MUST read
+      // state.lastVerified from the SQLite checkpoint!
+      throw new Error('Transient polish provider failure after restart');
+    },
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        const built = await artifacts.build(req.package);
+        const withPreview = {
+          ...built,
+          previews: [{ id: 'desktop-overview', caption: 'Desktop', width: 1280, height: 800, viewport: 'desktop' as const, mimeType: 'image/jpeg' as const, data: Buffer.from('fakejpeg').toString('base64') }],
+          verification: {
+            status: 'verified' as const,
+            structuralPassed: true,
+            requiredViews: [
+              { id: 'desktop-overview', completed: true },
+              { id: 'mobile-overview', completed: true },
+              { id: 'connect-screen', completed: true },
+            ],
+            requestedCheckIds: [],
+            executedCheckIds: [],
+            passedCheckIds: [],
+            failedChecks: [],
+            timedOut: false,
+          },
+        };
+        if (!originalArtifact) originalArtifact = withPreview;
+        return withPreview;
+      }
+      readCalls += 1;
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+
+  runnerRef = runner;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const runner2 = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  try {
+    workspace.start();
+    const job = ledger.enqueue({ ownerDid: owner, kind: 'apps.build', title: 'Build your app', input: { modules: [EVENTS], writeModules: [] }, idempotencyKey: 'polish-checkpoint-1', maxAttempts: 2 });
+    runner.tick();
+    // Wait until attempt 1 persists the polishing_app_visuals checkpoint and runner1 requeues on close().
+    await polishInterruptedPromise;
+    await runner.close();
+    const interrupted = ledger.get(owner, job.id);
+    assert.equal(interrupted.status, 'queued', 'Interrupted worker shutdown must requeue the job cleanly');
+    assert.equal(interrupted.stage, 'interrupted', 'Interrupted worker shutdown records interrupted stage while preserving durable checkpoint');
+    assert.equal(interrupted.progress?.visualRepairs, 1);
+
+    // Start a brand-new worker runner (empty in-memory state) to resume the interrupted job!
+    const coordinator2 = { ...coordinator, jobRunner: runner2 } as unknown as CloudCoordinator;
+    const workspace2 = new BackgroundWorkspace(coordinator2, { inference });
+    workspace2.start();
+    runner2.tick();
+    await until(ledger, owner, job.id, 'succeeded');
+    const done = ledger.get(owner, job.id);
+    const doneResult = done.result as any;
+    assert.equal(readCalls, 1, 'Resumed worker must reload verified artifact from durable checkpoint rather than rebuilding');
+    assert.equal(doneResult.versionId, originalArtifact.versionId, 'Must recover the exact verified versionId');
+    const versions = await workspace2.microapps.versions(owner, doneResult.app.appId);
+    const saved = versions.find(v => v.versionId === doneResult.versionId);
+    assert.equal(saved?.artifactDigest, originalArtifact.digest, 'Must recover the exact verified digest');
+    assert.equal(saved?.source.tsx, originalSource.tsx, 'Must recover the exact verified source');
+    assert.equal(saved?.verification?.status, 'verified', 'Must preserve verified status from durable checkpoint');
+    assert.equal(saved?.verification?.visualQaStatus, 'failed', 'Must preserve visualQaStatus: failed from durable checkpoint');
+  } finally { await runner.close(); await runner2.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('MicroAppService preserves held verdict across interrupted appVersion/app writes, enforces owner review vs MCP hold, and keeps fallback 503 as infra', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'held-retry-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledgerPath = join(f.dir, 'held-retry-jobs.sqlite');
+  let ledger = new BackgroundJobLedger({ path: ledgerPath, secret: 'held-retry-secret-minimum-32-bytes' });
+  let runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+
+  const validSource = {
+    tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>Events</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+    css: 'main{padding:16px}',
+  };
+
+  let failVersionWriteOnce = true;
+  let failAppWriteOnce = false;
+  let failStructuralFallback503 = false;
+  let publisherCalls = 0;
+
+  const inference: InferenceProvider = {
+    model: 'test-held-retry',
+    models: { chat: 'c', catalog: 'c', specialist: 'c', webSearch: 'c', appPlanning: 'p', appCode: 'code', appVisualQa: null },
+    run: async () => reply(JSON.stringify({
+      name: 'Events Hold Test',
+      description: 'Events app.',
+      dataSources: [],
+      verificationChecks: [{
+        id: 'missing-add-btn',
+        description: 'Click missing button',
+        steps: [{ action: 'click', target: 'Missing Add', role: 'button' }],
+        expect: [{ kind: 'text_visible', text: 'Added' }],
+      }],
+      workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+    })),
+    generate: async () => reply(JSON.stringify(validSource)),
+  };
+
+  const makeCoordinator = (activeLedger: BackgroundJobLedger, activeRunner: BackgroundJobRunner) => ({
+    jobs: activeLedger,
+    jobRunner: activeRunner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      if (op.operation === 'commit' && op.module === APPS_PROTOCOL_URI && op.path === 'appVersion' && failVersionWriteOnce) {
+        failVersionWriteOnce = false;
+        throw new Error('Simulated transient DWN failure on appVersion write');
+      }
+      if (op.operation === 'commit' && op.module === APPS_PROTOCOL_URI && op.path === 'app' && op.operationId?.endsWith(':app-ready') && failAppWriteOnce) {
+        failAppWriteOnce = false;
+        throw new Error('Simulated transient DWN failure on app-ready write');
+      }
+      return dwn.execute(op, options?.assertActive);
+    },
+    appArtifact: async (_owner: string, req: { operation: string; package?: any; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        if (req.package?.verificationChecks?.length) {
+          throw new MicroAppBuildError(
+            '1. [INTENT_CHECK_FAILED] Intent check "missing-add-btn" failed: Could not find button "Missing Add".',
+            'APP_RUNTIME_INVALID',
+            422,
+            {
+              status: 'workflow_unverified',
+              structuralPassed: true,
+              requiredViews: [
+                { id: 'desktop-overview', completed: true },
+                { id: 'mobile-overview', completed: true },
+                { id: 'connect-screen', completed: true },
+              ],
+              requestedCheckIds: ['missing-add-btn'],
+              executedCheckIds: ['missing-add-btn'],
+              passedCheckIds: [],
+              failedChecks: [{ id: 'missing-add-btn', kind: 'target_not_found', summary: 'Could not find button "Missing Add".' }],
+              timedOut: false,
+            },
+          );
+        }
+        if (failStructuralFallback503) {
+          throw new MicroAppBuildError('Remote builder 503 during structural fallback', 'APP_BUILDER_UNAVAILABLE', 503);
+        }
+        // Structural-only build returns disk artifact with status: 'verified' & requestedCheckIds: []
+        const built = await artifacts.build(req.package);
+        return {
+          ...built,
+          verification: {
+            status: 'verified' as const,
+            structuralPassed: true,
+            requiredViews: [
+              { id: 'desktop-overview', completed: true },
+              { id: 'mobile-overview', completed: true },
+              { id: 'connect-screen', completed: true },
+            ],
+            requestedCheckIds: [],
+            executedCheckIds: [],
+            passedCheckIds: [],
+            failedChecks: [],
+            timedOut: false,
+          },
+        };
+      }
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  }) as unknown as CloudCoordinator;
+
+  const publisher = {
+    configured: true,
+    publish: async (_owner: string, artifact: any) => {
+      publisherCalls += 1;
+      return { url: `https://${artifact.appId}.on.briand.app`, deploymentId: 'dep-1', publishedAt: new Date().toISOString() };
+    },
+  };
+
+  const wsOptions = {
+    inference,
+    publisher,
+    connectorAccess: {
+      connectorModuleAccess: () => ({ name: 'Test MCP', read: true, write: true, delete: false }),
+      approveConnectorModules: () => {},
+    },
+  };
+  let workspace = new BackgroundWorkspace(makeCoordinator(ledger, runner), wsOptions);
+  try {
+    workspace.start();
+
+    // 1. Interrupt on first appVersion write after structural fallback -> reopen ledger and resume!
+    const job1 = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'apps.build',
+      title: 'Build and publish',
+      input: { modules: [EVENTS], writeModules: [], publish: true },
+      idempotencyKey: 'held-interrupt-version-1',
+      maxAttempts: 1,
+      origin: { channel: 'mcp', actorId: 'actor-1', grantGeneration: 1 },
+    });
+    runner.tick();
+    await until(ledger, owner, job1.id, 'failed');
+    await runner.close();
+    ledger.close();
+
+    // Reopen ledger + fresh worker runner and resume the interrupted job
+    ledger = new BackgroundJobLedger({ path: ledgerPath, secret: 'held-retry-secret-minimum-32-bytes' });
+    runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+    workspace = new BackgroundWorkspace(makeCoordinator(ledger, runner), wsOptions);
+    workspace.start();
+    ledger.resume(owner, job1.id);
+    runner.tick();
+    await until(ledger, owner, job1.id, 'succeeded');
+
+    const done1 = ledger.get(owner, job1.id);
+    const res1 = done1.result as any;
+    assert.equal(res1.verification?.status, 'workflow_unverified', 'Resumed build MUST retain workflow_unverified instead of upgrading from disk structural artifact');
+    assert.equal(res1.publicationState, 'held');
+    assert.equal(res1.publicationRequested, false);
+    assert.equal(ledger.list(owner, { kind: 'apps.publish' }).length, 0, 'Must enqueue zero publish follow-ups');
+    assert.equal(publisherCalls, 0, 'Must call publisher zero times');
+
+    // 2. Interrupt AFTER appVersion write and BEFORE app-ready update -> still stays held on resume!
+    failVersionWriteOnce = false;
+    failAppWriteOnce = true;
+    const job2 = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'apps.build',
+      title: 'Build and publish 2',
+      input: { modules: [EVENTS], writeModules: [], publish: true },
+      idempotencyKey: 'held-interrupt-app-2',
+      maxAttempts: 1,
+    });
+    runner.tick();
+    await until(ledger, owner, job2.id, 'failed');
+    ledger.resume(owner, job2.id);
+    runner.tick();
+    await until(ledger, owner, job2.id, 'succeeded');
+    const done2 = ledger.get(owner, job2.id);
+    assert.equal((done2.result as any).verification?.status, 'workflow_unverified');
+    assert.equal((done2.result as any).publicationState, 'held');
+    assert.equal((done2.result as any).publicationRequested, false);
+    assert.equal(publisherCalls, 0);
+
+    // 3. Unified manual/MCP release gate on held version:
+    //    - ordinary owner publish without review confirmation fails with APP_VERIFICATION_REVIEW_REQUIRED
+    const heldAppId = res1.app.appId as string;
+    const heldVersionId = res1.versionId as string;
+    const unconfirmedPub = workspace.submit(owner, 'apps.publish', { appId: heldAppId, versionId: heldVersionId }, 'pub-no-ack');
+    await until(ledger, owner, unconfirmedPub.id, 'failed');
+    assert.equal(ledger.get(owner, unconfirmedPub.id).error?.code, 'APP_VERIFICATION_REVIEW_REQUIRED');
+    assert.equal(publisherCalls, 0);
+
+    //    - wrong version confirmation fails with APP_VERIFICATION_REVIEW_REQUIRED
+    const wrongAckPub = workspace.submit(owner, 'apps.publish', { appId: heldAppId, versionId: heldVersionId, acknowledgeUnverifiedVersionId: `v-${'0'.repeat(40)}` }, 'pub-wrong-ack');
+    await until(ledger, owner, wrongAckPub.id, 'failed');
+    assert.equal(ledger.get(owner, wrongAckPub.id).error?.code, 'APP_VERIFICATION_REVIEW_REQUIRED');
+    assert.equal(publisherCalls, 0);
+
+    //    - MCP connector publish fails with APP_VERIFICATION_HELD (cannot bypass hold)
+    const mcpPub = workspace.submit(owner, 'apps.publish', { appId: heldAppId, versionId: heldVersionId }, 'pub-mcp-held', { channel: 'mcp', actorId: 'actor-1', grantGeneration: 1 });
+    await until(ledger, owner, mcpPub.id, 'failed');
+    assert.equal(ledger.get(owner, mcpPub.id).error?.code, 'APP_VERIFICATION_HELD');
+    assert.equal(publisherCalls, 0);
+
+    //    - deliberate owner review confirmation tied to exact versionId succeeds!
+    const confirmedPub = workspace.submit(owner, 'apps.publish', { appId: heldAppId, versionId: heldVersionId, acknowledgeUnverifiedVersionId: heldVersionId }, 'pub-confirmed');
+    await until(ledger, owner, confirmedPub.id, 'succeeded');
+    assert.equal(publisherCalls, 1);
+
+    // 4. Finding 12: 503 during structural fallback stays APP_BUILDER_UNAVAILABLE (not APP_BUILD_INVALID source exhaustion)
+    failStructuralFallback503 = true;
+    const job3 = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'apps.build',
+      title: 'Fallback 503',
+      input: { modules: [EVENTS], writeModules: [], publish: true },
+      idempotencyKey: 'held-fallback-503',
+      maxAttempts: 1,
+    });
+    runner.tick();
+    await until(ledger, owner, job3.id, 'failed');
+    assert.equal(ledger.get(owner, job3.id).error?.code, 'APP_BUILDER_UNAVAILABLE');
+    assert.equal(ledger.get(owner, job3.id).progress?.verification?.status, 'unavailable');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('MicroAppService serializes final PersonalApp metadata mutations and retries CID conflicts when v1 deployment metadata write interleaves with v2 build', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'metadata-race-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'metadata-race-jobs.sqlite'), secret: 'metadata-race-secret-min-32-bytes!' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+
+  let buildNum = 0;
+  const inference: InferenceProvider = {
+    model: 'test-race',
+    models: { chat: 'c', catalog: 'c', specialist: 'c', webSearch: 'c', appPlanning: 'p', appCode: 'code', appVisualQa: null },
+    run: async () => {
+      buildNum += 1;
+      return reply(JSON.stringify({
+        name: buildNum === 1 ? 'Events V1' : 'Events V2',
+        description: buildNum === 1 ? 'First draft' : 'Second draft',
+        dataSources: [],
+        workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+      }));
+    },
+    generate: async () => reply(JSON.stringify({
+      tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>V${buildNum}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+      css: `main{padding:${buildNum === 1 ? 16 : 24}px}`,
+    })),
+  };
+
+  let v1PublishedVersionWriteStarted!: () => void;
+  const v1PublishedVersionWriteStartedPromise = new Promise<void>(resolve => { v1PublishedVersionWriteStarted = resolve; });
+  let releaseV1PublishedVersionWrite!: () => void;
+  const releaseV1PublishedVersionWritePromise = new Promise<void>(resolve => { releaseV1PublishedVersionWrite = resolve; });
+  let injectConflictOnce = true;
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      // Interleave point: pause v1 publish right DURING its appVersion deployment-metadata write
+      // (after publisher.publish() already returned and before published-app writes PersonalApp).
+      if (op.operation === 'commit' && op.module === APPS_PROTOCOL_URI && op.path === 'appVersion' && op.operationId?.endsWith(':published-version')) {
+        v1PublishedVersionWriteStarted();
+        await releaseV1PublishedVersionWritePromise;
+      }
+      // Also exercise the CID-conflict retry path once on published-app!
+      if (op.operation === 'commit' && op.module === APPS_PROTOCOL_URI && op.path === 'app' && op.operationId?.endsWith(':published-app') && injectConflictOnce) {
+        injectConflictOnce = false;
+        const err = new Error('Simulated concurrent CID conflict') as Error & { code?: string; status?: number };
+        err.code = 'BACKGROUND_RECORD_CONFLICT';
+        err.status = 409;
+        throw err;
+      }
+      return dwn.execute(op, options?.assertActive);
+    },
+    appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }) =>
+      req.operation === 'build' ? artifacts.build(req.package!) : artifacts.read(req.appId!, req.versionId!),
+  } as unknown as CloudCoordinator;
+
+  const publisher = {
+    configured: true,
+    publish: async (_owner: string, artifact: any) => ({
+      url: `https://${artifact.appId}.on.briand.app`,
+      deploymentId: `dep-${artifact.versionId.slice(0, 8)}`,
+      publishedAt: new Date().toISOString(),
+    }),
+  };
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference, publisher });
+  try {
+    workspace.start();
+
+    // 1. Build v1
+    const buildV1 = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [], publish: false }, 'race-build-v1');
+    await until(ledger, owner, buildV1.id, 'succeeded');
+    const v1Res = ledger.get(owner, buildV1.id).result as any;
+    const appId = v1Res.app.appId as string;
+    const v1VersionId = v1Res.versionId as string;
+
+    // 2. Start publishing v1 and wait until it pauses inside the appVersion deployment-metadata write
+    const pubV1 = workspace.submit(owner, 'apps.publish', { appId, versionId: v1VersionId }, 'race-pub-v1');
+    await v1PublishedVersionWriteStartedPromise;
+
+    // 3. While v1's deployment-metadata write is paused, build v2 to completion!
+    const buildV2 = workspace.submit(owner, 'apps.build', { appId, modules: [EVENTS], writeModules: [], publish: false, request: 'Upgrade to V2' }, 'race-build-v2');
+    await until(ledger, owner, buildV2.id, 'succeeded');
+    const v2Res = ledger.get(owner, buildV2.id).result as any;
+    const v2VersionId = v2Res.versionId as string;
+    assert.notEqual(v2VersionId, v1VersionId);
+
+    // 4. Release v1's deployment-metadata write (which also hits one simulated CID conflict and retries cleanly!)
+    releaseV1PublishedVersionWrite();
+    await until(ledger, owner, pubV1.id, 'succeeded');
+    assert.equal(injectConflictOnce, false, 'CID conflict retry path must have executed');
+
+    // 5. Query and decrypt PersonalApp + versions directly from the DWN!
+    const appRows = await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app');
+    const decryptedApp = appRows.find(row => row.data?.appId === appId)?.data as any;
+    assert.ok(decryptedApp, 'Decrypted PersonalApp record must exist');
+    assert.equal(decryptedApp.currentVersion, v2VersionId, 'Delayed v1 metadata write MUST NOT move currentVersion back from v2 to v1');
+    assert.equal(decryptedApp.manifest?.name, 'Events V2', 'v2 manifest MUST stay intact');
+    assert.equal(decryptedApp.publishedVersion, v1VersionId, 'v1 publication pointer must still be recorded');
+    assert.equal(decryptedApp.publishedUrl, `https://${appId}.on.briand.app`, 'v1 publishedUrl must still be recorded');
+
+    const versionRows = await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion');
+    const v1Row = versionRows.find(row => row.data?.versionId === v1VersionId)?.data as any;
+    const v2Row = versionRows.find(row => row.data?.versionId === v2VersionId)?.data as any;
+    assert.ok(v1Row?.deployment?.url, 'v1 version record retains deployment metadata');
+    assert.ok(v2Row, 'v2 version record survives intact');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('deleteApp cancels in-progress initial build, revision build, and in-flight publish without recreating apps or leaving active host releases after ledger reopen', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const owner = f.owner.did.uri;
+  const STOCKS = f.stockBundle.definition.module;
+  const upgradedPool = new DelegatedDwnSessionPool({
+    didResolver: f.harness.agent.did,
+    rpcClient: f.rpc,
+    backgroundWrites: true,
+    additionalModules: [
+      { module: WorkspaceProtocol, permissions: ['read', 'write'] },
+      { module: PersonalAppsProtocol, permissions: ['read', 'write', 'delete'] },
+      { module: SessionProtocol, permissions: ['read', 'write'] },
+      { module: AttachmentProtocol, permissions: ['read'] },
+    ],
+  });
+  const ledgerPath = join(f.dir, 'delete-race-jobs.sqlite');
+  let ledger = new BackgroundJobLedger({ path: ledgerPath, secret: 'delete-race-secret-min-32-bytes!!' });
+  let runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  let dwn: BackgroundDwnStore | undefined;
+  let releaseGenerate = () => {};
+  let releasePublish = () => {};
+  try {
+    const delApproval = await executeConnectApproval({
+      agent: f.harness.agent,
+      providerDid: owner,
+      transport: 'relay',
+      verifiedRequesterOrigin: 'https://briand.pages.dev',
+      request: {
+        appName: 'Delete app race test',
+        delegateDid: f.sessionPayload.delegatePortableDid.uri,
+        permissionRequests: normalizeModuleRequests([
+          { module: PersonalAppsProtocol, permissions: ['read', 'write', 'delete'] },
+        ]),
+      },
+    });
+    const upgradedEntry = await createDefaultLocalConnectorEntry({
+      ownerDid: owner,
+      clientId: BACKGROUND_CONTEXT_ID,
+      allowedProtocols: f.allowedModules,
+    });
+    upgradedEntry.entryId = BACKGROUND_CONTEXT_ID;
+    upgradedEntry.grantGeneration = 99;
+    const acquireWithDelete = () =>
+      upgradedPool
+        .acquireHandle(upgradedEntry, {
+          ...f.sessionPayload,
+          entryId: BACKGROUND_CONTEXT_ID,
+          clientId: BACKGROUND_CONTEXT_ID,
+          grantGeneration: 99,
+          allowedProtocols: f.allowedModules,
+          allowedMemoryScopes: ['*'],
+          delegateGrants: [...f.sessionPayload.delegateGrants, ...delApproval.delegateGrants!],
+          sessionRevocations: [...f.sessionPayload.sessionRevocations, ...(delApproval.sessionRevocations ?? [])],
+          sealedAt: new Date().toISOString(),
+        })
+        .then(handle => ({ enbox: handle.enbox, allowedModules: f.allowedModules }));
+
+    dwn = new BackgroundDwnStore({
+      ownerDid: owner,
+      path: join(f.dir, 'delete-race-dwn.sqlite'),
+      acquire: acquireWithDelete,
+      resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+    });
+    const artifacts = new MicroAppArtifactStore({
+      rootDir: join(f.dir, 'artifacts'),
+      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+      capturePreviews: false,
+    });
+
+    // Seed one real user watchlist record so we prove user data stays intact after deleting apps.
+    const seedRecord = await dwn.execute({
+      operation: 'commit',
+      module: STOCKS,
+      path: 'watchlist',
+      operationId: 'seed-user-watchlist-1',
+      data: { name: 'Keep My Watchlist' },
+    });
+    assert.ok(seedRecord.committed);
+
+    let holdGenerate = false;
+    let generateEntered!: () => void;
+    let generateEnteredPromise = new Promise<void>(resolve => { generateEntered = resolve; });
+    let releaseGeneratePromise = new Promise<void>(resolve => { releaseGenerate = resolve; });
+    let buildCounter = 0;
+
+    const inference: InferenceProvider = {
+      model: 'test-delete-race',
+      models: { chat: 'c', catalog: 'c', specialist: 'c', webSearch: 'c', appPlanning: 'p', appCode: 'code', appVisualQa: null },
+      run: async () => {
+        buildCounter += 1;
+        return reply(JSON.stringify({
+          name: `Delete Test App ${buildCounter}`,
+          description: 'Testing deletion mid-flight.',
+          dataSources: [],
+          workflow: { outcome: 'View watchlist.', interactions: [{ description: 'List watchlist.', uses: [{ module: STOCKS, path: 'watchlist', operation: 'read' }] }] },
+        }));
+      },
+      generate: async () => {
+        if (holdGenerate) {
+          holdGenerate = false;
+          generateEntered();
+          await releaseGeneratePromise;
+        }
+        return reply(JSON.stringify({
+          tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${STOCKS}','watchlist'));return <main><h1>App ${buildCounter}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+          css: `main{padding:${12 + buildCounter}px}`,
+        }));
+      },
+    };
+
+    const activeReleases = new Map<string, { url: string; versionId: string }>();
+    let holdPublish = false;
+    let publishEntered!: () => void;
+    const publishEnteredPromise = new Promise<void>(resolve => { publishEntered = resolve; });
+    const releasePublishPromise = new Promise<void>(resolve => { releasePublish = resolve; });
+
+    const publisher = {
+      configured: true,
+      publish: async (_owner: string, artifact: any) => {
+        if (holdPublish) {
+          holdPublish = false;
+          publishEntered();
+          await releasePublishPromise;
+        }
+        // Deliberately simulate a host upload that completed even if AbortSignal fired mid-flight
+        const pub = {
+          url: `https://${artifact.appId}.on.briand.app`,
+          deploymentId: `dep-${artifact.versionId.slice(0, 8)}`,
+          publishedAt: new Date().toISOString(),
+        };
+        activeReleases.set(artifact.appId, { url: pub.url, versionId: artifact.versionId });
+        return pub;
+      },
+      unpublish: async (_owner: string, appId: string) => {
+        activeReleases.delete(appId);
+      },
+    };
+
+    const coordinator = {
+      jobs: ledger,
+      jobRunner: runner,
+      executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn!.execute(op, options?.assertActive),
+      appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }) =>
+        req.operation === 'build' ? artifacts.build(req.package!) : artifacts.read(req.appId!, req.versionId!),
+    } as unknown as CloudCoordinator;
+
+    const workspace = new BackgroundWorkspace(coordinator, { inference, publisher });
+    workspace.start();
+
+    // 1. Initial build (NO input.appId, publish: true) paused during code generation after building row appears
+    holdGenerate = true;
+    const initJob = workspace.submit(owner, 'apps.build', { modules: [STOCKS], writeModules: [], publish: true }, 'del-init-build');
+    await generateEnteredPromise;
+
+    const listedBuilding = (await workspace.apps(owner)).apps;
+    assert.equal(listedBuilding.length, 1);
+    const initAppId = listedBuilding[0]!.appId;
+    await workspace.deleteApp(owner, initAppId);
+    assert.equal((await workspace.apps(owner)).apps.length, 0);
+
+    // Release delayed generation -> cancelled build must NOT recreate app, write version, enqueue publish, or publish host release
+    releaseGenerate();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(ledger.get(owner, initJob.id).status, 'cancelled');
+    assert.equal((await workspace.apps(owner)).apps.length, 0);
+    assert.equal((await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === initAppId).length, 0);
+    assert.equal(ledger.list(owner, { kind: 'apps.publish' }).length, 0);
+    assert.equal(activeReleases.size, 0);
+
+    // 2. Revision build paused during generation -> deleteApp cancels revision and removes app + versions cleanly
+    const baseJob = workspace.submit(owner, 'apps.build', { modules: [STOCKS], writeModules: [], publish: false }, 'del-rev-base');
+    await until(ledger, owner, baseJob.id, 'succeeded');
+    const revAppId = (ledger.get(owner, baseJob.id).result as any).app.appId as string;
+
+    generateEnteredPromise = new Promise<void>(resolve => { generateEntered = resolve; });
+    releaseGeneratePromise = new Promise<void>(resolve => { releaseGenerate = resolve; });
+    holdGenerate = true;
+    const revJob = workspace.submit(owner, 'apps.build', { appId: revAppId, modules: [STOCKS], writeModules: [], publish: true, request: 'Rev 2' }, 'del-rev-build');
+    await generateEnteredPromise;
+    await workspace.deleteApp(owner, revAppId);
+    releaseGenerate();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(ledger.get(owner, revJob.id).status, 'cancelled');
+    assert.equal((await workspace.apps(owner)).apps.filter(a => a.appId === revAppId).length, 0);
+    assert.equal((await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === revAppId).length, 0);
+    assert.equal(activeReleases.size, 0);
+
+    // 3. In-flight publication paused inside publisher.publish -> deleteApp cancels publish, and late host upload is reconciled via unpublish()
+    const pubBaseJob = workspace.submit(owner, 'apps.build', { modules: [STOCKS], writeModules: [], publish: false }, 'del-pub-base');
+    await until(ledger, owner, pubBaseJob.id, 'succeeded');
+    const pubBaseRes = ledger.get(owner, pubBaseJob.id).result as any;
+    const pubAppId = pubBaseRes.app.appId as string;
+    const pubVersionId = pubBaseRes.versionId as string;
+
+    holdPublish = true;
+    const pubJob = workspace.submit(owner, 'apps.publish', { appId: pubAppId, versionId: pubVersionId }, 'del-pub-flight');
+    await publishEnteredPromise;
+    await workspace.deleteApp(owner, pubAppId);
+    releasePublish();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(ledger.get(owner, pubJob.id).status, 'cancelled');
+    assert.equal((await workspace.apps(owner)).apps.filter(a => a.appId === pubAppId).length, 0);
+    assert.equal((await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === pubAppId).length, 0);
+    assert.equal(activeReleases.size, 0, 'Late in-flight host release must be unpublished immediately after Delete');
+
+    // Underlying user data remains completely intact
+    const userWatchlists = await workspace.capture.records(owner, STOCKS, 'watchlist');
+    assert.equal(userWatchlists.length, 1);
+    assert.equal(userWatchlists[0]!.data?.name, 'Keep My Watchlist');
+
+    // Reopen job ledger from SQLite and verify all deleted-app jobs stay cancelled
+    await runner.close();
+    ledger.close();
+    ledger = new BackgroundJobLedger({ path: ledgerPath, secret: 'delete-race-secret-min-32-bytes!!' });
+    runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+    assert.equal(ledger.get(owner, initJob.id).status, 'cancelled');
+    assert.equal(ledger.get(owner, revJob.id).status, 'cancelled');
+    assert.equal(ledger.get(owner, pubJob.id).status, 'cancelled');
+  } finally {
+    releaseGenerate();
+    releasePublish();
+    await upgradedPool.close();
+    await runner.close();
+    ledger.close();
+    dwn?.close();
+    await f.close();
+  }
+});
+
+test('lost acknowledgment AFTER real DWN commit at :app-ready and :published-app recovers cleanly without BACKGROUND_OPERATION_CONFLICT and enforces exact check sets & truthful publicationState', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'lost-ack-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'lost-ack-jobs.sqlite'), secret: 'lost-ack-secret-min-32-bytes!!!!' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+
+  // Finding E1: exact set equality on requested/executed/passed checks
+  assert.equal(
+    hasCompleteAppVerification(
+      {
+        status: 'verified',
+        structuralPassed: true,
+        requiredViews: [
+          { id: 'desktop-overview', completed: true },
+          { id: 'mobile-overview', completed: true },
+          { id: 'connect-screen', completed: true },
+        ],
+        requestedCheckIds: ['calendar'],
+        executedCheckIds: ['calendar', 'save'],
+        passedCheckIds: ['calendar'],
+        failedChecks: [],
+        timedOut: false,
+      },
+      ['calendar'],
+      { requireWalletUi: true },
+    ),
+    false,
+    'Extra unpassed executed check ID must fail exact-set verification gate',
+  );
+
+  // Finding E2a: succeeded build that explicitly set publicationRequested: false / publicationState: not_requested must NOT reconstruct pending
+  const skippedJob = ledger.enqueue({
+    ownerDid: owner,
+    kind: 'apps.build',
+    title: 'Skipped local check',
+    input: { modules: [EVENTS], publish: true },
+    idempotencyKey: 'e2a-not-requested',
+  });
+  const skippedLease = ledger.claim(30_000, ['apps.build']);
+  assert.ok(skippedLease);
+  ledger.complete(skippedLease!, {
+    app: { appId: 'app-e2a-1', name: 'Test' },
+    versionId: 'v-e2a-1',
+    publicationRequested: false,
+    publicationState: 'not_requested',
+  });
+  const loadedSkipped = ledger.get(owner, skippedJob.id);
+  assert.equal((loadedSkipped.result as any).publicationState, 'not_requested');
+  assert.equal((loadedSkipped.result as any).publicationRequested, false);
+  assert.equal(loadedSkipped.progress?.publicationState, 'not_requested');
+
+  let loseAppReadyAckOnce = true;
+  let losePublishedAppAckOnce = true;
+  let publisherCalls = 0;
+
+  const inference: InferenceProvider = {
+    model: 'test-lost-ack',
+    models: { chat: 'c', catalog: 'c', specialist: 'c', webSearch: 'c', appPlanning: 'p', appCode: 'code', appVisualQa: null },
+    run: async () => reply(JSON.stringify({
+      name: 'Lost Ack Events',
+      description: 'Tests post-commit lost ack recovery.',
+      dataSources: [],
+      workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+    })),
+    generate: async () => reply(JSON.stringify({
+      tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>Lost Ack</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+      css: 'main{padding:16px}',
+    })),
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      // Execute the REAL DWN commit FIRST, then simulate a lost reply before returning to coordinator!
+      const result = await dwn.execute(op, options?.assertActive);
+      if (op.operation === 'commit' && op.module === APPS_PROTOCOL_URI && op.path === 'app' && op.operationId?.endsWith(':app-ready') && loseAppReadyAckOnce) {
+        loseAppReadyAckOnce = false;
+        throw new Error('Simulated lost reply after :app-ready commit');
+      }
+      if (op.operation === 'commit' && op.module === APPS_PROTOCOL_URI && op.path === 'app' && op.operationId?.endsWith(':published-app') && losePublishedAppAckOnce) {
+        losePublishedAppAckOnce = false;
+        throw new Error('Simulated lost reply after :published-app commit');
+      }
+      return result;
+    },
+    appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        const built = await artifacts.build(req.package!);
+        return {
+          ...built,
+          verification: {
+            status: 'verified' as const,
+            structuralPassed: true,
+            requiredViews: [
+              { id: 'desktop-overview', completed: true },
+              { id: 'mobile-overview', completed: true },
+              { id: 'connect-screen', completed: true },
+            ],
+            requestedCheckIds: [],
+            executedCheckIds: [],
+            passedCheckIds: [],
+            failedChecks: [],
+            timedOut: false,
+          },
+        };
+      }
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+
+  const publisher = {
+    configured: true,
+    publish: async (_owner: string, artifact: any) => {
+      publisherCalls += 1;
+      return {
+        url: `https://${artifact.appId}.on.briand.app`,
+        deploymentId: `dep-${publisherCalls}`,
+        publishedAt: '2026-12-16T21:00:00.000Z',
+      };
+    },
+  };
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference, publisher });
+  try {
+    workspace.start();
+    const buildJob = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [], publish: true }, 'lost-ack-build-1');
+    await until(ledger, owner, buildJob.id, 'succeeded');
+    assert.equal(loseAppReadyAckOnce, false, 'Lost ack after :app-ready commit must have been injected');
+    const doneBuild = ledger.get(owner, buildJob.id);
+    assert.equal(doneBuild.status, 'succeeded');
+    assert.equal((doneBuild.result as any).verification?.status, 'verified');
+
+    const pubJobs = ledger.list(owner, { kind: 'apps.publish' });
+    assert.equal(pubJobs.length, 1);
+    await until(ledger, owner, pubJobs[0]!.id, 'succeeded');
+    assert.equal(losePublishedAppAckOnce, false, 'Lost ack after :published-app commit must have been injected');
+    assert.equal(publisherCalls, 1, 'Retry after :published-app lost ack must reuse checkpointed publication and publish exactly once');
+    const donePub = ledger.get(owner, pubJobs[0]!.id);
+    assert.equal(donePub.status, 'succeeded');
+    assert.equal((donePub.result as any).app?.publishedVersion, (doneBuild.result as any).versionId);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('cancelling v2 publish with transient DWN read failure keeps live v1 online (#2), and resuming superseded v1 publish preserves v2 until deliberate rollback (#3)', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const owner = f.owner.did.uri;
+  const STOCKS = f.stockBundle.definition.module;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'pub-lifecycle-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'pub-lifecycle-jobs.sqlite'), secret: 'pub-lifecycle-secret-min-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+
+  const hostReleases = new Map<string, { state: 'active' | 'deleted'; generation: number; versionId: string; deploymentId: string; html: string }>();
+  let hostDeleteCalls = 0;
+  let holdPutOnce = false;
+  let putEntered!: () => void;
+  const putEnteredPromise = new Promise<void>(resolve => { putEntered = resolve; });
+
+  const publisher = new R2AppPublisher({
+    path: join(f.dir, 'pub-lifecycle-r2.sqlite'),
+    hostApiUrl: 'http://apps-host.briand.internal',
+    publicDomain: 'on.briand.app',
+    ownershipSecret: 'pub-lifecycle-r2-secret-min-32-ok',
+    fetch: async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const metaMatch = /^\/releases\/([^/]+)\/meta$/.exec(url.pathname);
+      if (metaMatch && method === 'GET') {
+        const slug = decodeURIComponent(metaMatch[1]!);
+        const cur = hostReleases.get(slug);
+        if (!cur) return new Response('Not found', { status: 404 });
+        if (cur.state === 'deleted') return Response.json({ error: 'Deleted', state: 'deleted', generation: cur.generation }, { status: 404 });
+        return Response.json({ slug, ...cur }, { status: 200 });
+      }
+      const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
+      if (!match) return new Response('Not found', { status: 404 });
+      const slug = decodeURIComponent(match[1]!);
+      if (method === 'HEAD') return new Response(null, { status: hostReleases.has(slug) ? 200 : 404 });
+      if (method === 'DELETE') {
+        hostDeleteCalls += 1;
+        const gen = Number(url.searchParams.get('generation') || '1');
+        hostReleases.set(slug, { state: 'deleted', generation: gen, versionId: '', deploymentId: '', html: '' });
+        return Response.json({ ok: true, slug, deleted: 1, generation: gen });
+      }
+      if (method === 'PUT') {
+        if (holdPutOnce) {
+          holdPutOnce = false;
+          putEntered();
+          await new Promise<void>((_resolve, reject) => {
+            const sig = init?.signal;
+            if (sig?.aborted) { reject(sig.reason ?? new Error('Aborted')); return; }
+            sig?.addEventListener('abort', () => reject(sig.reason ?? new Error('Aborted')), { once: true });
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const cur = hostReleases.get(slug);
+        if (cur && (cur.generation > body.generation || (cur.state === 'deleted' && cur.generation >= body.generation))) {
+          return Response.json({ ok: false, code: 'RELEASE_SUPERSEDED', currentGeneration: cur.generation, state: cur.state }, { status: 409 });
+        }
+        const deploymentId = `${slug}-g${body.generation}-${String(body.hostingDigest).slice(0, 8)}`;
+        const htmlFile = (body.files as Array<{ path: string; base64: string }>).find(file => file.path === 'index.html');
+        hostReleases.set(slug, {
+          state: 'active',
+          generation: body.generation,
+          versionId: body.versionId,
+          deploymentId,
+          html: htmlFile ? Buffer.from(htmlFile.base64, 'base64').toString('utf8') : '',
+        });
+        return Response.json({ ok: true, slug, deploymentId, publishedAt: body.publishedAt, generation: body.generation });
+      }
+      return new Response('Method Not Allowed', { status: 405 });
+    },
+  });
+
+  let buildNum = 0;
+  const inference: InferenceProvider = {
+    model: 'test-pub-lifecycle',
+    models: { chat: 'c', catalog: 'c', specialist: 'c', webSearch: 'c', appPlanning: 'p', appCode: 'code', appVisualQa: null },
+    run: async () => {
+      buildNum += 1;
+      return reply(JSON.stringify({
+        name: `Lifecycle App V${buildNum}`,
+        description: `Version ${buildNum}`,
+        dataSources: [],
+        workflow: { outcome: 'View watchlist.', interactions: [{ description: 'List watchlist.', uses: [{ module: STOCKS, path: 'watchlist', operation: 'read' }] }] },
+      }));
+    },
+    generate: async () => reply(JSON.stringify({
+      tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${STOCKS}','watchlist'));return <main><h1>Release V${buildNum}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+      css: `main{padding:${10 + buildNum}px}`,
+    })),
+  };
+
+  let failAppQueryOnce = false;
+  let failPublishedVersionOnceForJob: string | null = null;
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      if (op.operation === 'query' && op.module === APPS_PROTOCOL_URI && op.path === 'app' && failAppQueryOnce) {
+        failAppQueryOnce = false;
+        throw new Error('Simulated transient DWN query failure');
+      }
+      if (
+        op.operation === 'commit' &&
+        op.module === APPS_PROTOCOL_URI &&
+        op.path === 'appVersion' &&
+        failPublishedVersionOnceForJob &&
+        op.operationId === `${failPublishedVersionOnceForJob}:published-version`
+      ) {
+        failPublishedVersionOnceForJob = null;
+        throw new Error('Simulated crash after host upload before DWN commit');
+      }
+      return dwn.execute(op, options?.assertActive);
+    },
+    appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }) =>
+      req.operation === 'build' ? artifacts.build(req.package!) : artifacts.read(req.appId!, req.versionId!),
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference, publisher });
+  try {
+    workspace.start();
+
+    // 1. Build & publish v1 cleanly
+    const b1 = workspace.submit(owner, 'apps.build', { modules: [STOCKS], writeModules: [], publish: false }, 'life-b1');
+    await until(ledger, owner, b1.id, 'succeeded');
+    const appId = (ledger.get(owner, b1.id).result as any).app.appId as string;
+    const v1Id = (ledger.get(owner, b1.id).result as any).versionId as string;
+
+    const p1 = workspace.submit(owner, 'apps.publish', { appId, versionId: v1Id }, 'life-p1');
+    await until(ledger, owner, p1.id, 'succeeded');
+    const p1Pub = (ledger.get(owner, p1.id).result as any).publication as { url: string; deploymentId: string };
+    const slug = new URL(p1Pub.url).hostname.split('.')[0]!;
+    assert.equal(hostReleases.get(slug)?.versionId, v1Id);
+
+    // 2. Build v2, pause v2 publish before host admission, click Cancel + inject transient DWN query error (#2):
+    //    MUST produce ZERO host DELETEs and leave live v1 completely intact!
+    const b2 = workspace.submit(owner, 'apps.build', { appId, modules: [STOCKS], writeModules: [], publish: false, request: 'V2' }, 'life-b2');
+    await until(ledger, owner, b2.id, 'succeeded');
+    const v2Id = (ledger.get(owner, b2.id).result as any).versionId as string;
+
+    holdPutOnce = true;
+    const p2Cancel = workspace.submit(owner, 'apps.publish', { appId, versionId: v2Id }, 'life-p2-cancel');
+    await putEnteredPromise;
+    failAppQueryOnce = true;
+    runner.cancel(owner, p2Cancel.id);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(ledger.get(owner, p2Cancel.id).status, 'cancelled');
+    assert.equal(hostDeleteCalls, 0, 'Ordinary cancellation with transient DWN error MUST NEVER trigger host DELETE');
+    assert.equal(hostReleases.get(slug)?.state, 'active');
+    assert.equal(hostReleases.get(slug)?.versionId, v1Id);
+    assert.equal(hostReleases.get(slug)?.deploymentId, p1Pub.deploymentId);
+
+    // 3. Finding #3: Start a v1 republish that uploads to host then fails BEFORE DWN metadata write;
+    //    then publish v2 to completion; then resume the old failed v1 job -> DWN MUST stay on v2 (matching host)!
+    const oldV1Job = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'apps.publish',
+      title: 'Publish V1 interrupted',
+      input: { appId, versionId: v1Id },
+      idempotencyKey: 'life-p1-interrupted',
+      maxAttempts: 1,
+    });
+    failPublishedVersionOnceForJob = oldV1Job.id;
+    runner.tick();
+    await until(ledger, owner, oldV1Job.id, 'failed');
+
+    const p2 = workspace.submit(owner, 'apps.publish', { appId, versionId: v2Id }, 'life-p2-live');
+    await until(ledger, owner, p2.id, 'succeeded');
+    assert.equal(hostReleases.get(slug)?.versionId, v2Id);
+    const appAfterV2 = (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app')).find(r => r.data?.appId === appId)?.data as any;
+    assert.equal(appAfterV2.publishedVersion, v2Id);
+
+    // Resume old failed v1 job -> succeeds, preserves v1 historical version receipt, does NOT move DWN back to v1!
+    ledger.resume(owner, oldV1Job.id);
+    runner.tick();
+    await until(ledger, owner, oldV1Job.id, 'succeeded');
+    const appAfterOldResume = (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app')).find(r => r.data?.appId === appId)?.data as any;
+    assert.equal(hostReleases.get(slug)?.versionId, v2Id, 'Host stays on v2');
+    assert.equal(appAfterOldResume.publishedVersion, v2Id, 'Resuming superseded v1 publish MUST NOT regress DWN publishedVersion back to v1');
+
+    // 4. Deliberate rollback as a NEW publish job for v1 -> BOTH host and DWN move cleanly to v1!
+    const rollbackJob = workspace.submit(owner, 'apps.publish', { appId, versionId: v1Id }, 'life-p1-rollback');
+    await until(ledger, owner, rollbackJob.id, 'succeeded');
+    const appAfterRollback = (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app')).find(r => r.data?.appId === appId)?.data as any;
+    assert.equal(hostReleases.get(slug)?.versionId, v1Id, 'Deliberate rollback updates host to v1');
+    assert.equal(appAfterRollback.publishedVersion, v1Id, 'Deliberate rollback updates DWN publishedVersion to v1');
+  } finally {
+    publisher.close();
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('Step 8 (Topics 7, 10, 14, Items 4 & 5): auto-attaches files/v1, grants delete permission, keeps cross-module parent writable, and omits proxy for corsDirect sources', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: false });
+  const owner = f.owner.did.uri;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'step8-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'step8-jobs.sqlite'), secret: 'step8-features-secret-min-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+  const BELONGINGS = findModule('belongings')!.bundle.definition.module;
+  const DEVICES = findModule('devices')!.bundle.definition.module;
+  const FILES_URI = 'https://enbox.id/modules/files/v1';
+
+  const corsSources = new AppDataSources({
+    secret: 'step8-cors-direct-secret-32-bytes-minimum',
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async () => ({
+      body: JSON.stringify({ ok: true, items: ['a', 'b'] }),
+      contentType: 'application/json',
+      corsDirect: true,
+    }),
+  });
+
+  let plannerMayWriteBelongings = false;
+  const inference: InferenceProvider = {
+    model: 'test-step8',
+    models: { chat: 'c', catalog: 'c', specialist: 'c', webSearch: 'c', appPlanning: 'p', appCode: 'code', appVisualQa: null },
+    run: async input => {
+      const parsedModules = input.messages
+        .map(m => { try { return JSON.parse(m.content); } catch { return {}; } })
+        .flatMap(obj => Array.isArray(obj.modules) ? obj.modules : []);
+      const belongingsSpec = parsedModules.find((m: any) => m.module === BELONGINGS);
+      plannerMayWriteBelongings = Boolean(belongingsSpec?.mayRequestWrite);
+      return reply(JSON.stringify({
+        name: 'Device Inventory',
+        description: 'Manage belongings and devices.',
+        dataSources: [
+          { id: 'specs', label: 'Specs', purpose: 'Look up public hardware specs', url: 'https://specs.example.org/v1/list', format: 'json' },
+        ],
+        workflow: {
+          outcome: 'Track devices under belongings and remove retired ones.',
+          interactions: [
+            {
+              description: 'Create and list belongings items.',
+              uses: [
+                { module: BELONGINGS, path: 'item', operation: 'read' },
+                { module: BELONGINGS, path: 'item', operation: 'create' },
+              ],
+            },
+            {
+              description: 'List and delete device details under each belonging.',
+              uses: [
+                { module: DEVICES, path: 'item/device', operation: 'read' },
+                { module: DEVICES, path: 'item/device', operation: 'delete' },
+              ],
+            },
+          ],
+        },
+      }));
+    },
+    generate: async () => reply(JSON.stringify({
+      tsx: `import React from 'react';
+        import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
+        import { AppStore, useDataSource, useFileMedia } from './runtime';
+        export default function App() {
+          const conn = useEnboxConnection();
+          const app = useFeature(AppStore);
+          const itemsCol = app.collection('${BELONGINGS}', 'item');
+          const items = useStore(itemsCol);
+          const firstCtx = items.records[0]?.record.contextId;
+          const devCol = firstCtx ? app.collection('${DEVICES}', 'item/device').within(firstCtx) : null;
+          const devs = useStore(devCol, { fallback: { status: 'idle', records: [], hasMore: false, current: false, isLoadingMore: false } });
+          const photo = useFileMedia(items.records[0]?.value.photos?.[0]);
+          const specs = useDataSource('specs');
+          if (!conn.isConnected) return <main><button onClick={() => void conn.connect()}>Connect</button></main>;
+          return <main>
+            <button onClick={() => void itemsCol.create.run({ name: 'Laptop', state: 'owned' })}>Add item</button>
+            {devs.records.map(d => <button key={d.record.id} onClick={() => void devCol?.delete.run(d.record.id)}>Remove</button>)}
+            {photo.url && photo.isInlineImage ? <img src={photo.url} alt={photo.filename} /> : null}
+            <span>{String(Boolean(specs.data))}</span>
+          </main>;
+        }`,
+      css: 'main{padding:16px}',
+    })),
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
+      dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }) =>
+      req.operation === 'build' ? artifacts.build(req.package!) : artifacts.read(req.appId!, req.versionId!),
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, {
+    inference,
+    dataSources: corsSources,
+    dataSourceUrl: 'https://api.example.com/api/app-data',
+  });
+  try {
+    workspace.start();
+    // Pass writeModules: [DEVICES] (child only) — Topic 10 automatically keeps required parent BELONGINGS writable too!
+    const job = workspace.submit(
+      owner,
+      'apps.build',
+      { modules: [BELONGINGS, DEVICES], writeModules: [DEVICES], publish: false },
+      'step8-features-1',
+    );
+    await until(ledger, owner, job.id, 'succeeded');
+    assert.equal(plannerMayWriteBelongings, true, 'Required cross-module parent must stay write-eligible when child is writable');
+
+    const result = ledger.get(owner, job.id).result as { app: PersonalApp; versionId: string };
+    const manifest = result.app.manifest;
+    const belongingsBinding = manifest.bindings.find(b => b.module === BELONGINGS);
+    const devicesBinding = manifest.bindings.find(b => b.module === DEVICES);
+    const filesBinding = manifest.bindings.find(b => b.module === FILES_URI);
+
+    assert.deepEqual(belongingsBinding?.permissions, ['read', 'write']);
+    assert.deepEqual(devicesBinding?.permissions, ['read', 'delete']);
+    assert.ok(filesBinding, 'files/v1 must auto-attach when selected module links files/photos/manuals');
+    assert.deepEqual(filesBinding?.permissions, ['read']);
+    assert.deepEqual(filesBinding?.paths, ['file', 'file/content']);
+    assert.equal(manifest.dataSources[0]?.corsDirect, true);
+    assert.equal(manifest.services, undefined, 'CORS-direct sources must omit Briand proxy services for zero server dependency');
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
 });

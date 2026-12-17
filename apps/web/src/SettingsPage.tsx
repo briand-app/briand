@@ -39,6 +39,7 @@ import { InviteRedeemCard } from './InviteRedeemCard';
 import { CopyButton, PageHeader, PanelFallback, errorText } from './ui';
 import { ThemeChoiceControl } from './ThemeToggle';
 import { setAppAbEnabled, setAppAbVariant, useAppAb } from './app-ab';
+import { setModuleAuthoringOptIn, useModuleAuthoring } from './module-authoring';
 import type { UserProfile } from './profile-service';
 
 const UsagePanel = lazy(() => import('./UsagePanel'));
@@ -115,6 +116,7 @@ export default function SettingsPage({
   const [dreamNotice, setDreamNotice] = useState('');
   const [dreamError, setDreamError] = useState('');
   const ab = useAppAb();
+  const moduleAuthoring = useModuleAuthoring();
 
   const loadOverview = useCallback(async () => {
     if (!connected || !ownerDid || needsRenewal || tenantInactive) {
@@ -742,6 +744,25 @@ export default function SettingsPage({
             </div>
           );
         })()}
+        <div className="field" style={{ marginTop: 14 }}>
+          <label className="background-check" htmlFor="settings-module-authoring">
+            <input
+              id="settings-module-authoring"
+              type="checkbox"
+              checked={moduleAuthoring.serverMode === 'enabled' ? true : moduleAuthoring.serverMode === 'disabled' ? false : moduleAuthoring.optedIn}
+              disabled={moduleAuthoring.serverMode !== 'opt-in'}
+              onChange={event => setModuleAuthoringOptIn(event.target.checked)}
+            />
+            <span>Allow private collection proposals (experimental)</span>
+          </label>
+          <p className="field-hint">
+            {moduleAuthoring.serverMode === 'disabled'
+              ? 'New collection proposals are currently turned off by the server. Any private collections you already imported remain readable and editable.'
+              : moduleAuthoring.serverMode === 'enabled'
+                ? 'Briand can propose a private, owner-only collection when no built-in collection fits. Nothing is imported or saved until you review and approve it.'
+                : 'When turned on, Briand can propose a private, owner-only collection if no built-in collection fits your request. Every proposal pauses for your review before import or wallet approval. Saved in this browser.'}
+          </p>
+        </div>
         {(model || (models && MODEL_ROLE_LABELS.some(([key]) => models[key]))) && (
           <details className="settings-details">
             <summary>Model details</summary>

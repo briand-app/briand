@@ -151,7 +151,7 @@ describe('Wave 4 consumer hardening', () => {
     assert.match(errorText(inviteErr), /invalid, already used, or expired/i);
   });
 
-  it('prevents claimInviteAndSplitForWallet from double-peeling on retries and clears guard on owner migration', async () => {
+  it('prevents claimInviteAndSplitForWallet from double-peeling on retries and preserves unclaimed split on owner migration until claimed', async () => {
     clearMintConfigCache();
     const mint = await createWave4TestMint();
     const storage = createMemoryStorage();
@@ -181,10 +181,17 @@ describe('Wave 4 consumer hardening', () => {
 
     const migrated = migrateOnboardingTokensToOwner('did:dht:wave4owner', storage);
     assert.ok(migrated > 0);
-    assert.equal(hasOnboardingStorageSplit(storage), false);
+    // Unclaimed popup split must remain preserved until explicitly claimed or reclaimed so storage credits are never silently dropped.
+    assert.equal(hasOnboardingStorageSplit(storage), true);
     assert.equal(getSavedMintChangeCredits('did:dht:wave4owner', mint.config, storage), 84);
     assert.ok(planBriandAllocation(getSavedMintChangeCredits('did:dht:wave4owner', mint.config, storage), 'starter').creditsUsed > 0);
     assert.equal(planBriandAllocation(3, 'starter').creditsUsed, 0);
+
+    // Once the popup confirms claiming the split, owner migration clears the split guard cleanly.
+    const rawSplit = JSON.parse(storage.getItem('briand:onboarding-storage-split:v1') ?? '{}') as Record<string, unknown>;
+    storage.setItem('briand:onboarding-storage-split:v1', JSON.stringify({ ...rawSplit, openerClaimed: true }));
+    migrateOnboardingTokensToOwner('did:dht:wave4owner', storage);
+    assert.equal(hasOnboardingStorageSplit(storage), false);
   });
 
   it('classifies transient workspace connect errors without retrying entitlement, auth, or cancellation failures', () => {

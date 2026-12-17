@@ -118,22 +118,23 @@ test('sensitive catalog policy narrows review enforcement to genuinely sensitive
   const isSensitive = (id: string) => dir.find(m => m.bundle.id === id)?.capture.sensitive;
 
   // Everyday collections save directly on explicit requests with inline Undo.
-  for (const everyday of ['events', 'trips', 'workouts', 'learning-plans', 'subscriptions', 'time-entries', 'budgets', 'reservations', 'tasks', 'places']) {
+  for (const everyday of ['events', 'trips', 'workouts', 'goals', 'subscriptions', 'bookmarks', 'budgets', 'reservations', 'tasks', 'places']) {
     assert.equal(isSensitive(everyday), false, `Expected ${everyday} to be non-sensitive`);
     assert.equal(SENSITIVE_CATALOG_MODULE_IDS.has(everyday), false);
   }
   // Genuinely sensitive collections always stay sensitive.
-  for (const sensitive of ['identity-documents', 'medical-records', 'medications', 'symptoms', 'cycle-tracking', 'financial-accounts', 'transactions', 'insurance', 'debts-loans', 'bills', 'online-accounts', 'contacts', 'housing']) {
+  for (const sensitive of ['identity-documents', 'documents', 'income', 'medical-records', 'medications', 'symptoms', 'cycle-tracking', 'financial-accounts', 'transactions', 'insurance', 'debts-loans', 'bills', 'online-accounts', 'contacts', 'housing']) {
     assert.equal(isSensitive(sensitive), true, `Expected ${sensitive} to stay sensitive`);
   }
 });
 
 test('chatModuleDirectory inlines schemas for 1-2 writable path modules and combinedWait preserves per-module access levels', () => {
   const dir = moduleDirectory();
+  const expensesUri = dir.find(m => m.bundle.id === 'expenses')!.bundle.definition.module;
   const eventsUri = dir.find(m => m.bundle.id === 'events')!.bundle.definition.module;
   const tasksUri = dir.find(m => m.bundle.id === 'tasks')!.bundle.definition.module;
-  const eventsDetail = chatModuleDirectory(dir, [], { module: eventsUri }) as { paths: Array<{ path: string; schema?: unknown }> };
-  assert.ok(eventsDetail.paths.some(p => p.path === 'event' && p.schema), 'Single-path module inlines schema in module_directory({ module })');
+  const expensesDetail = chatModuleDirectory(dir, [], { module: expensesUri }) as { paths: Array<{ path: string; schema?: unknown }> };
+  assert.ok(expensesDetail.paths.some(p => p.path === 'expense' && p.schema), 'Single-path module inlines schema in module_directory({ module })');
 
   // Mixed delete + write wait emits per-module moduleAccess instead of over-escalating Events to delete.
   const mixedWait = combinedWait([

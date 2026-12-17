@@ -26,35 +26,37 @@ function pkg(source: string): AppBuildPackage {
 test.beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'briand-microapp-browser-'));
   store = new MicroAppArtifactStore({ rootDir: join(dir, 'artifacts'), sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }) });
-  const nested = pkg(`import React,{useState,useRef} from 'react';
-    import {useRecords,createRecord,updateRecord,type AppRecord} from './bridge';
+  const nested = pkg(`import React,{useState} from 'react';
+    import {useFeature,useStore} from '@enbox/react';
+    import {AppStore,EMPTY_COLLECTION_STATE} from './runtime';
     const moduleUri='${STOCKS_PROTOCOL_URI}';
     export default function App() {
-      const {records:holdings,refresh:refreshHoldings}=useRecords(moduleUri,'holding');
+      const app=useFeature(AppStore);
+      const holdingsCol=app.collection(moduleUri,'holding');
+      const notesFamily=app.collection(moduleUri,'holding/note');
+      const {records:holdings}=useStore(holdingsCol);
       const [parent,setParent]=useState<string>();
       const [feedback,setFeedback]=useState('');
-      const [prior,setPrior]=useState<AppRecord>();
-      const {records:notes,refresh:refreshNotes}=useRecords(moduleUri,'holding/note',parent);
-      const originalRefresh=useRef(refreshNotes);
-      const holding=holdings.find(row=>row.contextId===parent);
+      const notesCol=parent ? notesFamily.within(parent) : null;
+      const {records:notes}=useStore(notesCol, { fallback: EMPTY_COLLECTION_STATE });
+      const holding=holdings.find(row=>row.record.contextId===parent);
       const note=notes[0];
-      const run=async (action:()=>Promise<void>)=>{
+      const run=async (action:()=>Promise<unknown>)=>{
         try { await action(); setFeedback('Saved'); } catch(error) { setFeedback(error instanceof Error ? error.message : 'Save failed'); }
       };
-      return <main>{holdings.map(row=><button key={row.id} onClick={()=>setParent(row.contextId)}>{String(row.data.symbol)}</button>)}
-        <ul>{notes.map(row=><li key={row.id}>{holding?.data.symbol} note</li>)}</ul>
-        <button onClick={()=>void run(originalRefresh.current)}>Finish earlier refresh</button>
+      return <main>{holdings.map(row=><button key={row.record.id} onClick={()=>setParent(row.record.contextId)}>{String(row.value.symbol)}</button>)}
+        <ul>{notes.map(row=><li key={row.record.id}>{holding?.value.symbol} note</li>)}</ul>
         <button onClick={()=>void run(async()=>{
-          const added=await createRecord(moduleUri,'holding',{symbol:'TEST',status:'watching'});
-          await createRecord(moduleUri,'holding/note',{headline:'Research',body:'Review filings'},added.contextId);
-          await refreshHoldings(); setParent(added.contextId);
+          const added=await holdingsCol.create.run({symbol:'TEST',status:'watching'});
+          await notesFamily.within(added.contextId).create.run({headline:'Research',body:'Review filings'});
+          setParent(added.contextId);
         })}>Start research</button>
-        {holding && <button onClick={()=>void run(async()=>{await updateRecord(moduleUri,'holding',holding,{...holding.data,status:'sold'});})}>Edit position</button>}
-        {note && <section><p>{note.data.body}</p><button onClick={()=>void run(async()=>{
-          setPrior(note); await updateRecord(moduleUri,'holding/note',note,{...note.data,body:'Filings reviewed'}); await refreshNotes();
+        {holding && <button onClick={()=>void run(async()=>{await holdingsCol.patch.run({id:holding.record.id,patch:{status:'sold'}});})}>Edit position</button>}
+        {note && notesCol && <section><p>{String(note.value.body)}</p><button onClick={()=>void run(async()=>{
+          await notesCol.patch.run({id:note.record.id,patch:{body:'Filings reviewed'}});
         })}>Mark reviewed</button>
-        <button onClick={()=>void run(async()=>{await createRecord(moduleUri,'holding/note',note.data,note.contextId);})}>Attach note to note</button></section>}
-        {prior && <button onClick={()=>void run(async()=>{await updateRecord(moduleUri,'holding/note',prior,prior.data);})}>Apply previous edit</button>}
+        <button onClick={()=>void run(async()=>{await notesCol.delete.run(note.record.id);})}>Delete note</button>
+        <button onClick={()=>void run(async()=>{await notesFamily.within(note.record.contextId).create.run(note.value);})}>Attach note to note</button></section>}
         <p role="status">{feedback}</p></main>;
     }`);
   const nestedBundle = structuredClone(nested.modules[0]);
@@ -63,36 +65,39 @@ test.beforeAll(async () => {
   nested.modules = [nestedBundle];
   nested.manifest.bindings[0].fingerprint = createHash('sha256').update(moduleFingerprintSource(nestedBundle)).digest('hex');
   nested.manifest.bindings[0].paths.push('holding/note');
-  nested.manifest.bindings[0].permissions.push('write');
+  nested.manifest.bindings[0].permissions.push('write', 'delete');
   artifacts.set('nested', await store.build(nested));
   const pair = pkg("import React from 'react'; export default function App(){return <main>My lists</main>;}");
   const selected = ['tasks','groceries'].map(id => findModule(id)!.bundle);
   pair.manifest.bindings = selected.map((bundle, index) => ({
     module: bundle.definition.module, fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
-    paths: appBindingPaths(bundle), permissions: index === 0 ? ['read','write'] : ['read'],
+    paths: appBindingPaths(bundle), permissions: index === 0 ? ['read','write','delete'] : ['read'],
   }));
   pair.modules = [...selected,findModule('collaboration')!.bundle].map(bundle => ({ ...bundle, paths: protocolPaths(bundle) }));
   artifacts.set('pair', await store.build(pair));
   const notebook = findModule('notebook')!.bundle;
   const realtime = findModule('notebook-realtime')!.bundle;
-  const notebookApp = pkg(`import React, {useState} from 'react'; import {createRecord,useRecords,useChildRecords} from './bridge';
+  const notebookApp = pkg(`import React, {useState} from 'react';
+    import {useFeature,useStore} from '@enbox/react';
+    import {AppStore} from './runtime';
     const notebook=${JSON.stringify(notebook.definition.module)}, realtime=${JSON.stringify(realtime.definition.module)};
     export default function App() {
-      const books=useRecords(notebook,'notebook');
+      const app=useFeature(AppStore);
+      const books=useStore(app.collection(notebook,'notebook'));
       const [count,setCount]=useState(1);
-      const parents=books.records.slice(0,count);
-      const pages=useChildRecords(notebook,'notebook/page',[...parents,...parents,{}]);
+      const parents=books.records.slice(0,count).map(r=>r.record.contextId);
+      const pages=useStore(app.children(notebook,'notebook/page',[...parents,...parents]));
       const page=pages.records[0];
-      const sessions=useChildRecords(realtime,'page/live',pages.records);
+      const sessions=useStore(app.children(realtime,'page/live',pages.records.map(r=>r.record.contextId)));
       const [message,setMessage]=useState('');
       const add=async()=>{
         try {
-          const row=await createRecord(realtime,'page/live',{transport:'local', endpoint:'demo',topic:'Reading circle',topicKey:'sample',peerKey:'sample'},page?.contextId);
-          if (row.contextId !== page?.contextId+'/'+row.recordId) throw new Error('Incorrect parent in receipt');
-          await sessions.refresh(); setMessage('Session added');
+          const row=await app.collection(realtime,'page/live').within(page!.record.contextId).create.run({transport:'local', endpoint:'demo',topic:'Reading circle',topicKey:'sample',peerKey:'sample'});
+          if (row.contextId !== page!.record.contextId+'/'+row.id) throw new Error('Incorrect parent in receipt');
+          setMessage('Session added');
         } catch(error) { setMessage(error instanceof Error ? error.message : 'Save failed'); }
       };
-      return <main><p>{sessions.records.length} sessions</p><ul>{sessions.records.map(row=><li key={row.id}>{row.data.topic}</li>)}</ul>
+      return <main><p>{sessions.records.length} sessions</p><ul>{sessions.records.map(row=><li key={row.record.id}>{String(row.value.topic)}</li>)}</ul>
         <button onClick={()=>setCount(2)}>First two notebooks</button>
         <button onClick={()=>setCount(0)}>No notebooks</button>
         <button onClick={()=>setMessage('View checked')}>Check view</button>
@@ -104,7 +109,7 @@ test.beforeAll(async () => {
     paths: appBindingPaths(bundle), permissions: bundle.id === realtime.id ? ['read', 'write'] : ['read'],
   }));
   artifacts.set('notebook', await store.build(notebookApp));
-  artifacts.set('watchlist', await store.build(pkg(`import React,{useState} from 'react';import{useRecords}from './bridge';export default function App(){const{records,error}=useRecords('${STOCKS_PROTOCOL_URI}','holding');const[filter,setFilter]=useState('');return <main><h1>My watchlist</h1><label>Filter<input aria-label="Filter" value={filter} onChange={e=>setFilter(e.target.value)}/></label>{error?<p>{error}</p>:null}<ul>{records.filter(r=>String(r.data.symbol).includes(filter)).map(r=><li key={r.id}>{String(r.data.symbol)}</li>)}</ul></main>}`)));
+  artifacts.set('watchlist', await store.build(pkg(`import React,{useState} from 'react';import{useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const app=useFeature(AppStore);const{records,error}=useStore(app.collection('${STOCKS_PROTOCOL_URI}','holding'));const[filter,setFilter]=useState('');return <main><h1>My watchlist</h1><label>Filter<input aria-label="Filter" value={filter} onChange={e=>setFilter(e.target.value)}/></label>{error?<p>{error.message}</p>:null}<ul>{records.filter(r=>String(r.value.symbol).includes(filter)).map(r=><li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul></main>}`)));
   const tasksBundle = findModule('tasks')!.bundle;
   const tasksModuleUri = tasksBundle.definition.module;
   const formPkg: AppBuildPackage = {
@@ -120,11 +125,14 @@ test.beforeAll(async () => {
     modules: [{ ...tasksBundle, paths: protocolPaths(tasksBundle) }],
     source: {
       tsx: `import React, { useState } from 'react';
-        import { createRecord, useRecords } from './bridge';
+        import { useFeature, useStore } from '@enbox/react';
+        import { AppStore } from './runtime';
         const moduleUri = '${tasksModuleUri}';
         export default function App() {
-          const { records, refresh } = useRecords(moduleUri, 'task');
-          const { records: siblingRecords } = useRecords(moduleUri, 'task');
+          const app = useFeature(AppStore);
+          const col = app.collection(moduleUri, 'task');
+          const { records } = useStore(col);
+          const { records: siblingRecords } = useStore(col);
           const [title, setTitle] = useState('');
           const [state, setState] = useState('in-progress');
           const [dueAt, setDueAt] = useState('');
@@ -133,9 +141,8 @@ test.beforeAll(async () => {
           const submit = async (e: React.FormEvent) => {
             e.preventDefault();
             try {
-              await createRecord(moduleUri, 'task', { title, state, dueAt, description });
+              await col.create.run({ title, state, dueAt, description });
               setTitle(''); setDescription('');
-              await refresh();
               setMsg('Task saved');
             } catch (err) {
               setMsg(err instanceof Error ? err.message : 'Save failed');
@@ -155,7 +162,7 @@ test.beforeAll(async () => {
             </form>
             <p role="status">{msg}</p>
             <p>Total tasks: {siblingRecords.length}</p>
-            <ul>{records.map(r => <li key={r.id}>{String(r.data.title)} · {String(r.data.state)} · {String(r.data.dueAt ?? '')}</li>)}</ul>
+            <ul>{records.map(r => <li key={r.record.id}>{String(r.value.title)} · {String(r.value.state)} · {String(r.value.dueAt ?? '')}</li>)}</ul>
           </main>;
         }`,
       css: 'main{max-width:720px;margin:0 auto;padding:20px}form{display:grid;gap:10px}',
@@ -163,7 +170,7 @@ test.beforeAll(async () => {
   };
   artifacts.set('form', await store.build(formPkg));
   const stocksBundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
-  const stocksBinding = { module: STOCKS_PROTOCOL_URI, fingerprint: createHash('sha256').update(moduleFingerprintSource(stocksBundle)).digest('hex'), paths: ['holding'], permissions: ['read'] as Array<'read' | 'write'> };
+  const stocksBinding = { module: STOCKS_PROTOCOL_URI, fingerprint: createHash('sha256').update(moduleFingerprintSource(stocksBundle)).digest('hex'), paths: ['holding'], permissions: ['read'] as Array<'read' | 'write' | 'delete'> };
   const stocksModule = { ...stocksBundle, paths: protocolPaths(stocksBundle) };
   artifacts.set('splash', await store.build({
     manifest: {
@@ -179,14 +186,16 @@ test.beforeAll(async () => {
     requireWalletUi: true,
     source: {
       tsx: `import React from 'react';
-        import { useRecords, useWallet } from './bridge';
+        import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
+        import { AppStore, appMeta } from './runtime';
         export default function App() {
-          const wallet = useWallet();
-          const { records } = useRecords('${STOCKS_PROTOCOL_URI}', 'holding');
-          if (!wallet.connected && !wallet.demo) {
-            return <main className="splash-hero"><h1>Custom Studio Splash</h1><p>{wallet.appDescription}</p>{wallet.error ? <p role="alert">{wallet.error}</p> : null}<button type="button" onClick={() => wallet.connect()} disabled={wallet.connecting}>{wallet.connecting ? 'Connecting…' : 'Enter Studio'}</button></main>;
+          const conn = useEnboxConnection();
+          const app = useFeature(AppStore);
+          const { records } = useStore(app.collection('${STOCKS_PROTOCOL_URI}', 'holding'));
+          if (!conn.isConnected) {
+            return <main className="splash-hero"><h1>Custom Studio Splash</h1><p>{appMeta.description}</p>{conn.connectionError ? <p role="alert">{conn.connectionError.message}</p> : null}<button type="button" onClick={() => void conn.connect()} disabled={conn.isConnecting}>{conn.isConnecting ? 'Connecting…' : 'Enter Studio'}</button></main>;
           }
-          return <main><h1>Studio Workspace</h1><ul>{records.map(r => <li key={r.id}>{String(r.data.symbol)}</li>)}</ul></main>;
+          return <main><h1>Studio Workspace</h1><ul>{records.map(r => <li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul></main>;
         }`,
       css: 'main{min-height:100dvh;padding:32px;background:#101420;color:#eef2ff}button{padding:10px 18px}',
     },
@@ -205,25 +214,27 @@ test.beforeAll(async () => {
     requireWalletUi: true,
     source: {
       tsx: `import React, { useEffect } from 'react';
-        import { useWallet } from './bridge';
+        import { useEnboxConnection } from '@enbox/react';
         export default function App() {
-          const wallet = useWallet();
-          useEffect(() => { wallet.connect(); }, []);
-          return <main><h1>Autoconnect Guard</h1>{wallet.error ? <p role="alert">{wallet.error}</p> : null}<button type="button" onClick={() => wallet.connect()}>Manual Connect</button></main>;
+          const conn = useEnboxConnection();
+          useEffect(() => { void conn.connect().catch(() => {}); }, []);
+          return <main><h1>Autoconnect Guard</h1>{conn.connectionError ? <p role="alert">{conn.connectionError.message}</p> : null}<button type="button" onClick={() => void conn.connect()}>Manual Connect</button></main>;
         }`,
       css: 'main{min-height:100dvh;padding:32px}',
     },
   }));
   artifacts.set('drawer', await store.build(pkg(`import React,{useState}from'react';export default function App(){const[open,setOpen]=useState<'none'|'drawer'|'modal'>('none');const[cardClicks,setCardClicks]=useState(0);const[actionClicks,setActionClicks]=useState(0);const[title,setTitle]=useState('');return <main><button type="button" onClick={()=>setOpen('drawer')}>New Event</button><button type="button" onClick={()=>setOpen('modal')}>Open Modal</button><div role="button" tabIndex={0} onClick={()=>setCardClicks(c=>c+1)}><span>Event card ({cardClicks})</span><button type="button" onClick={e=>{e.stopPropagation();setActionClicks(c=>c+1);}}>Star ({actionClicks})</button></div>{open==='drawer'&&<div data-testid="drawer-backdrop" style={{position:'fixed',inset:0,padding:'64px'}} onClick={()=>setOpen('none')}><div role="dialog" aria-label="Event drawer" style={{padding:'24px'}} onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setOpen('none');}}><h2>Create Event</h2><input aria-label="Event title" autoFocus value={title} onChange={e=>setTitle(e.target.value)}/></div></div>}{open==='modal'&&<div data-testid="modal-backdrop" style={{position:'fixed',inset:0,padding:'64px'}} onClick={e=>{if(e.target===e.currentTarget)setOpen('none');}}><div role="dialog" aria-label="Confirm modal" style={{padding:'24px'}}><input aria-label="Modal input" autoFocus/></div></div>}</main>}`)));
-  // Even when a script probes runtime boundaries, host RPCs refuse undeclared Enbox modules/sources.
-  artifacts.set('isolated', await store.build(pkg(`import React,{useEffect,useState}from'react';import{request}from'./bridge';export default function App(){const[result,setResult]=useState('checking');useEffect(()=>{void(async()=>{const checks:string[]=[];try{await request('records.list',{module:'https://enbox.id/private/other',path:'secret'});checks.push('scope exposed')}catch{checks.push('scope blocked')}try{await request('source.read',{id:'undeclared'});checks.push('source exposed')}catch{checks.push('source blocked')}setResult(checks.join(' | '));})();},[]);return <main><h1>Isolation check</h1><p>{result}</p></main>}`)));
+  // Even when a script evades static checks with dynamic strings, AppStore and fetchDataSource refuse undeclared Enbox modules/sources at runtime.
+  artifacts.set('isolated', await store.build(pkg(`import React,{useEffect,useState}from'react';import{useFeature}from'@enbox/react';import{AppStore,fetchDataSource}from'./runtime';export default function App(){const app=useFeature(AppStore);const[result,setResult]=useState('checking');useEffect(()=>{void(async()=>{const checks:string[]=[];const mod:string=['https://enbox.id','private','other'].join('/');const path:string=['sec','ret'].join('');const src:string=['un','declared'].join('');try{app.collection(mod,path);checks.push('scope exposed')}catch{checks.push('scope blocked')}try{await fetchDataSource(src);checks.push('source exposed')}catch{checks.push('source blocked')}setResult(checks.join(' | '));})();},[app]);return <main><h1>Isolation check</h1><p>{result}</p></main>}`)));
   artifacts.set('leafletMap', await store.build(pkg(`import React,{useEffect,useRef,useState}from'react';
     import L from 'leaflet';
     import 'leaflet/dist/leaflet.css';
     import { MapPin } from 'lucide-react';
-    import { useRecords } from './bridge';
+    import { useFeature, useStore } from '@enbox/react';
+    import { AppStore } from './runtime';
     export default function App() {
-      const { records } = useRecords('${STOCKS_PROTOCOL_URI}', 'holding');
+      const app = useFeature(AppStore);
+      const { records } = useStore(app.collection('${STOCKS_PROTOCOL_URI}', 'holding'));
       const mapEl = useRef<HTMLDivElement>(null);
       const mapRef = useRef<L.Map | undefined>(undefined);
       const [status, setStatus] = useState('Geocoding…');
@@ -231,8 +242,8 @@ test.beforeAll(async () => {
       useEffect(() => {
         if (!mapEl.current) return;
         const map = L.map(mapEl.current).setView([28.4177, -81.5812], 12);
-        L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-          attribution: '© OpenStreetMap contributors © CARTO',
+        L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', {
+          attribution: '© Esri',
         }).addTo(map);
         mapRef.current = map;
         return () => { map.remove(); mapRef.current = undefined; };
@@ -268,7 +279,7 @@ test.beforeAll(async () => {
       schemaVersion: 1,
       appId: 'app-events75-test',
       name: 'Calendar Stress Test',
-      description: 'Validates batched child queries and local list rate limits',
+      description: 'Validates batched child queries and pagination',
       runtimeVersion: 1,
       bindings: [{ module: eventsUri, fingerprint: createHash('sha256').update(moduleFingerprintSource(eventsBundle)).digest('hex'), paths: ['event', 'state', 'event/response', 'event/exception'], permissions: ['read'] }],
       dataSources: [],
@@ -276,33 +287,31 @@ test.beforeAll(async () => {
     modules: [{ ...eventsBundle, paths: protocolPaths(eventsBundle) }],
     source: {
       tsx: `import React, { useState } from 'react';
-        import { useRecords, useChildRecords, request } from './bridge';
+        import { useFeature, useStore } from '@enbox/react';
+        import { AppStore } from './runtime';
         const moduleUri = ${JSON.stringify(eventsUri)};
         export default function App() {
-          const events = useRecords(moduleUri, 'event');
-          const states = useRecords(moduleUri, 'state');
-          const first75 = events.records.slice(0, 75);
-          const responses = useChildRecords(moduleUri, 'event/response', first75);
-          const exceptions = useChildRecords(moduleUri, 'event/exception', first75);
+          const app = useFeature(AppStore);
+          const eventsCol = app.collection(moduleUri, 'event', { loadAll: true });
+          const statesCol = app.collection(moduleUri, 'state');
+          const events = useStore(eventsCol);
+          const states = useStore(statesCol);
+          const first75 = events.records.slice(0, 75).map(r => r.record.contextId);
+          const responsesCol = app.children(moduleUri, 'event/response', first75);
+          const exceptionsCol = app.children(moduleUri, 'event/exception', first75);
+          const responses = useStore(responsesCol);
+          const exceptions = useStore(exceptionsCol);
           const [stress, setStress] = useState('');
-          const loading = events.loading || states.loading || responses.loading || exceptions.loading;
+          const loading = events.status === 'loading' || states.status === 'loading' || responses.status === 'loading' || exceptions.status === 'loading';
           const error = events.error || states.error || responses.error || exceptions.error;
           const refreshAll = async () => {
-            await Promise.all([events.refresh(), states.refresh(), responses.refresh(), exceptions.refresh()]);
+            await Promise.all([eventsCol.refresh(), statesCol.refresh(), responsesCol.refresh(), exceptionsCol.refresh()]);
+            setStress('refreshed');
           };
-          const burst130 = async () => {
-            try {
-              await Promise.all(Array.from({ length: 130 }, () => request('records.list', { module: moduleUri, path: 'event' })));
-              setStress('130 list RPCs ok');
-            } catch (err) {
-              setStress(err instanceof Error ? err.message : 'failed');
-            }
-          };
-          if (!loading && error) return <main role="alert"><h2>Failed</h2><p>{error}</p></main>;
+          if (!loading && error) return <main role="alert"><h2>Failed</h2><p>{error.message}</p></main>;
           return <main>
             <p>{events.records.length} events · {responses.records.length} responses · {exceptions.records.length} exceptions</p>
             <button type="button" onClick={() => void refreshAll()}>Refresh all</button>
-            <button type="button" onClick={() => void burst130()}>Burst 130 lists</button>
             <p role="status">{stress}</p>
           </main>;
         }`,
@@ -335,17 +344,57 @@ test.beforeAll(async () => {
       ? { ...file, data: Buffer.from(JSON.stringify(largeFixtures)).toString('base64') }
       : file),
   });
-  artifacts.set('silentProbe', await store.build(pkg(`import React from 'react';
-    import { useRecords } from './bridge';
-    export default function App() {
-      const { records, error, refresh } = useRecords('${STOCKS_PROTOCOL_URI}', 'holding');
-      return <main>
-        <p>{records.length} rows</p>
-        <ul>{records.map(row => <li key={row.id}>{String(row.data.symbol)}</li>)}</ul>
-        {error ? <p role="alert">{error}</p> : null}
-        <button type="button" onClick={() => void refresh()}>Explicit refresh</button>
-      </main>;
-    }`)));
+  const filesBundle = findModule('files')!.bundle;
+  const filesUri = filesBundle.definition.module;
+  const modernPkg: AppBuildPackage = {
+    manifest: {
+      schemaVersion: 1,
+      appId: 'app-modern-features',
+      name: 'Pagination Charts & Files',
+      description: 'Validates ModuleStore pagination, Recharts, and safe files/v1 rendering',
+      runtimeVersion: 1,
+      bindings: [
+        stocksBinding,
+        { module: filesUri, fingerprint: createHash('sha256').update(moduleFingerprintSource(filesBundle)).digest('hex'), paths: ['file', 'file/content'], permissions: ['read'] },
+      ],
+      dataSources: [],
+    },
+    modules: [stocksModule, { ...filesBundle, paths: protocolPaths(filesBundle) }],
+    source: {
+      tsx: `import React from 'react';
+        import { useFeature, useStore } from '@enbox/react';
+        import { BarChart, Bar } from 'recharts';
+        import { AppStore, useFileMedia } from './runtime';
+        export default function App() {
+          const app = useFeature(AppStore);
+          const col = app.collection('${STOCKS_PROTOCOL_URI}', 'holding', { pagination: { limit: 2 } });
+          const { records, hasMore } = useStore(col);
+          const pngMedia = useFileMedia({ recordId: 'file-png-1' });
+          const svgMedia = useFileMedia({ recordId: 'file-svg-1' });
+          const chartData = records.map((r, i) => ({ name: String(r.value.symbol ?? i), v: i + 1 }));
+          return <main>
+            <p>Visible: {records.length} · hasMore: {String(hasMore)}</p>
+            {hasMore && <button type="button" onClick={() => void col.loadMore()}>Load more</button>}
+            <BarChart width={240} height={120} data={chartData}><Bar dataKey="v" fill="#2563eb" /></BarChart>
+            {pngMedia.url && pngMedia.isInlineImage ? <img data-testid="safe-png" src={pngMedia.url} alt={pngMedia.filename} /> : null}
+            {svgMedia.url && !svgMedia.isInlineImage ? <a data-testid="safe-svg-download" href={svgMedia.url} download={svgMedia.filename}>Download {svgMedia.filename}</a> : null}
+          </main>;
+        }`,
+      css: 'main{padding:16px}',
+    },
+  };
+  const modernBuilt = await store.build(modernPkg);
+  const modernFixturesRaw = JSON.parse(Buffer.from(modernBuilt.files.find(f => f.path === 'fixtures.json')!.data, 'base64').toString('utf8'));
+  modernFixturesRaw[`${filesUri}#file`] = [
+    { id: 'file-png-1', contextId: 'file-png-1', data: { name: 'photo.png', mediaType: 'image/png', size: 68 }, dataCid: 'cid-png', createdAt: '2026-06-10T10:00:00Z', updatedAt: '2026-06-10T10:00:00Z' },
+    { id: 'file-svg-1', contextId: 'file-svg-1', data: { name: 'vector.svg', mediaType: 'image/svg+xml', size: 120 }, dataCid: 'cid-svg', createdAt: '2026-06-10T10:00:00Z', updatedAt: '2026-06-10T10:00:00Z' },
+  ];
+  artifacts.set('modern', {
+    ...modernBuilt,
+    files: modernBuilt.files.map(file => file.path === 'fixtures.json'
+      ? { ...file, data: Buffer.from(JSON.stringify(modernFixturesRaw)).toString('base64') }
+      : file),
+  });
   server = createServer((req, res) => {
     requests.push(req.url ?? '');
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -355,47 +404,6 @@ test.beforeAll(async () => {
       return;
     }
     const [, key, ...parts] = url.pathname.split('/');
-    if (key === 'silent-probe') {
-      const path = parts.join('/') || 'index.html';
-      const probeArtifact = artifacts.get('silentProbe')!;
-      const headerFile = Buffer.from(probeArtifact.files.find(file => file.path === '_headers')!.data, 'base64').toString('utf8');
-      for (const line of headerFile.split('\n').slice(1)) { const colon = line.indexOf(':'); if (colon > 0) res.setHeader(line.slice(0, colon).trim(), line.slice(colon + 1).trim()); }
-      if (path === 'index.html') {
-        res.setHeader('Content-Type', 'text/html');
-        res.end('<!doctype html><html><body><div id="controls"><button id="silent-fail" type="button">Silent fail</button><button id="silent-revoke" type="button">Silent revoke</button><button id="mode-ok" type="button">Mode OK</button><button id="mode-fail" type="button">Mode Fail</button></div><div id="app"></div><script type="module" src="./harness.js"></script></body></html>');
-        return;
-      }
-      if (path === 'harness.js') {
-        res.setHeader('Content-Type', 'application/javascript');
-        res.end(`
-          import { mountApp } from './app.js';
-          let mode = 'ok';
-          const root = document.getElementById('app');
-          const sample = { records: [
-            { id: '1', data: { symbol: 'AAPL' }, dataCid: 'c1', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
-            { id: '2', data: { symbol: 'MSFT' }, dataCid: 'c2', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
-          ] };
-          const mounted = mountApp(root, {
-            initialWallet: { connected: true, connecting: false, reapprovalRequired: false, demo: false, status: 'Live', appName: 'Probe', appDescription: '', externalHosts: [] },
-            async request() {
-              if (mode === 'fail-temp') throw new Error('Temporary sync glitch');
-              if (mode === 'fail-revoked') throw new Error('Wallet access has ended.');
-              return sample;
-            },
-          });
-          document.getElementById('silent-fail').onclick = () => { mode = 'fail-temp'; mounted.notifyRecordsChanged(); };
-          document.getElementById('silent-revoke').onclick = () => { mode = 'fail-revoked'; mounted.notifyRecordsChanged(); };
-          document.getElementById('mode-ok').onclick = () => { mode = 'ok'; };
-          document.getElementById('mode-fail').onclick = () => { mode = 'fail-temp'; };
-        `);
-        return;
-      }
-      const file = probeArtifact.files.find(file => file.path === path);
-      if (!file) { res.writeHead(404); res.end(); return; }
-      res.setHeader('Content-Type', path.endsWith('.js') ? 'application/javascript' : 'text/plain');
-      res.end(Buffer.from(file.data, 'base64'));
-      return;
-    }
     const artifact = artifacts.get(key);
     const path = parts.join('/') || 'index.html';
     const file = artifact?.files.find(file => file.path === path);
@@ -409,6 +417,13 @@ test.beforeAll(async () => {
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
 test.afterAll(async () => { if (server) await new Promise<void>(resolve => server.close(() => resolve())); if (dir) await rm(dir, { recursive: true, force: true }); });
+
+test.beforeEach(async ({ context }) => {
+  // Isolate local microapp wallet-popup tests from external DID DHT gateway publication requests.
+  await context.route('https://enbox-did-dht.fly.dev/**', route =>
+    route.fulfill({ status: 200, contentType: 'application/octet-stream', body: '' }),
+  );
+});
 
 test('the built React app renders and responds to input under the production CSP', async ({ page }) => {
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
@@ -478,7 +493,7 @@ test('one wallet popup requests edits only on the editable module and installs t
   const permissions = JSON.parse(await wallet.locator('body').innerText());
   expect(permissions.map((p:{module:string})=>p.module)).toEqual(['collaboration','tasks','groceries'].map(id=>findModule(id)!.bundle.definition.module));
   expect(permissions[0].scopes).toBe(0);
-  expect(permissions.slice(1).map((p:{recordMethods:string[]})=>p.recordMethods.sort())).toEqual([['Read','Write'],['Read']]);
+  expect(permissions.slice(1).map((p:{recordMethods:string[]})=>p.recordMethods.sort())).toEqual([['Delete','Read','Write'],['Read']]);
 });
 
 test('nested sample rows follow the selected parent in the standalone app', async ({ page }) => {
@@ -488,13 +503,9 @@ test('nested sample rows follow the selected parent in the standalone app', asyn
   await expect(app.locator('li')).toHaveText(['DEMO2 note']);
   await app.getByRole('button', {name:'DEMO1'}).click();
   await expect(app.locator('li')).toHaveText(['DEMO1 note']);
-  // An async workflow that started before the selection can still hold this callback.
-  await app.getByRole('button', {name:'Finish earlier refresh'}).click();
-  await expect(app.getByRole('status')).toHaveText('Saved');
-  await expect(app.locator('li')).toHaveText(['DEMO1 note']);
 });
 
-test('a preview can create a parent and child, edit the child, and reject stale or invalid changes', async ({page}) => {
+test('a preview can create a parent and child, edit and delete the child, and reject invalid changes', async ({page}) => {
   await page.goto(`${base}/nested/?demo=1`);
   const app = page.locator('#app');
   await app.getByRole('button', {name:'Start research'}).click();
@@ -502,8 +513,6 @@ test('a preview can create a parent and child, edit the child, and reject stale 
   await expect(app.getByText('Review filings', {exact:true})).toBeVisible();
   await app.getByRole('button', {name:'Mark reviewed'}).click();
   await expect(app.getByText('Filings reviewed', {exact:true})).toBeVisible();
-  await app.getByRole('button', {name:'Apply previous edit'}).click();
-  await expect(app.getByRole('status')).toContainText('This record changed.');
   await app.getByRole('button', {name:'Attach note to note'}).click();
   await expect(app.getByRole('status')).toContainText('The parent record is unavailable.');
   await app.getByRole('button', {name:'Edit position'}).click();
@@ -512,6 +521,8 @@ test('a preview can create a parent and child, edit the child, and reject stale 
   await app.getByRole('button', {name:'TEST', exact:true}).click();
   await expect(app.getByText('Filings reviewed', {exact:true})).toBeVisible();
   await expect(app.locator('li')).toHaveCount(1);
+  await app.getByRole('button', {name:'Delete note'}).click();
+  await expect(app.locator('li')).toHaveCount(0);
 });
 
 test('an app can attach a new child to a nested record from a selected read-only parent module', async ({page}) => {
@@ -589,7 +600,7 @@ test('published micro-dapp renders an interactive Leaflet map with direct Photon
       features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: [-81.5812, 28.4177] }, properties: { name: 'Magic Kingdom' } }],
     }),
   }));
-  await page.route('https://*.basemaps.cartocdn.com/**', route => route.fulfill({
+  await page.route('https://server.arcgisonline.com/**', route => route.fulfill({
     contentType: 'image/png',
     body: tilePng,
   }));
@@ -649,7 +660,7 @@ test('the Enbox worker controls the first wallet page, handles DRLs and caches o
     }
     return urls.sort();
   });
-  expect(entries).toEqual(['', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css'].map(file => origin + file).sort());
+  expect(entries).toEqual(['', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'icon-192.png', 'icon.svg'].map(file => origin + file).sort());
   await context.setOffline(true);
   await page.goto(origin + '?demo=1', { waitUntil: 'domcontentloaded' });
   await expect(page.locator('#app').getByText('DEMO1', { exact: true })).toBeVisible();
@@ -787,7 +798,7 @@ test('modals and nested interactive controls support stopPropagation, target ===
   await expect(app.getByText('Event card (0)')).toBeVisible();
 });
 
-test('batched useChildRecords and local list RPC caps handle 75+ events and rapid refreshes without rate-limit errors', async ({ page }) => {
+test('batched app.children handles 75+ events and rapid refreshes cleanly', async ({ page }) => {
   await page.goto(`${base}/events75/?demo=1`);
   const app = page.locator('#app');
   await expect(app.getByText('76 events · 2 responses · 1 exceptions')).toBeVisible();
@@ -795,32 +806,50 @@ test('batched useChildRecords and local list RPC caps handle 75+ events and rapi
     await app.getByRole('button', { name: 'Refresh all' }).click();
     await expect(app.getByText('76 events · 2 responses · 1 exceptions')).toBeVisible();
   }
-  await app.getByRole('button', { name: 'Burst 130 lists' }).click();
-  await expect(app.getByRole('status')).toHaveText('130 list RPCs ok');
+  await expect(app.getByRole('status')).toHaveText('refreshed');
 });
 
-test('silent background refresh failure preserves loaded records while explicit refresh or revocation surfaces errors', async ({ page }) => {
-  await page.goto(`${base}/silent-probe/`);
+test('ModuleStore pagination (loadMore), Recharts SVG rendering, and safe files/v1 raster-only inline media work under production CSP', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', err => errors.push(err.message));
+  await page.goto(`${base}/modern/?demo=1`);
   const app = page.locator('#app');
-  await expect(app.getByText('2 rows')).toBeVisible();
-  await expect(app.locator('li')).toHaveText(['AAPL', 'MSFT']);
+  await expect(app.getByText('Visible: 2 · hasMore: true')).toBeVisible();
+  await app.getByRole('button', { name: 'Load more' }).click();
+  await expect(app.getByText('Visible: 3 · hasMore: false')).toBeVisible();
+  await expect(app.locator('.recharts-surface')).toBeVisible();
+  await expect(app.getByTestId('safe-png')).toBeVisible();
+  const downloadLink = app.getByTestId('safe-svg-download');
+  await expect(downloadLink).toBeVisible();
+  await expect(downloadLink).toHaveAttribute('download', 'vector.svg');
+  expect(errors).toEqual([]);
+});
 
-  // Silent sync glitch leaves already-displayed records intact without flashing to an error state.
-  await page.getByRole('button', { name: 'Silent fail' }).click();
-  await expect(app.getByText('2 rows')).toBeVisible();
-  await expect(app.getByRole('alert')).toHaveCount(0);
+test('sample data mode (?demo=1) opens without wallet prompt, supports in-memory writes, and resets after reload', async ({ page }) => {
+  await page.goto(`${base}/form/?demo=1`);
+  const app = page.locator('#app');
+  await expect(page.locator('#runtime-welcome')).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Open wallet window' })).toHaveCount(0);
+  await expect(app.getByRole('button', { name: 'Add task' })).toBeVisible();
 
-  // Explicit refresh still reports errors cleanly.
-  await page.getByRole('button', { name: 'Mode Fail' }).click();
-  await app.getByRole('button', { name: 'Explicit refresh' }).click();
-  await expect(app.getByRole('alert')).toHaveText('Temporary sync glitch');
-  await expect(app.getByText('0 rows')).toBeVisible();
+  const initialCount = await app.locator('li').count();
+  await app.getByLabel('Title').fill('Keynote rehearsal');
+  await app.getByLabel('Description').fill('Walk through QR demo on stage');
+  await app.getByRole('button', { name: 'Add task' }).click();
 
-  // Recover records, then simulate wallet revocation during a silent notification -> surfaces error.
-  await page.getByRole('button', { name: 'Mode OK' }).click();
-  await app.getByRole('button', { name: 'Explicit refresh' }).click();
-  await expect(app.getByText('2 rows')).toBeVisible();
-  await page.getByRole('button', { name: 'Silent revoke' }).click();
-  await expect(app.getByRole('alert')).toHaveText('Wallet access has ended.');
-  await expect(app.getByText('0 rows')).toBeVisible();
+  await expect(app.getByRole('status')).toHaveText('Task saved');
+  await expect(app.locator('li')).toHaveCount(initialCount + 1);
+  await expect(app.getByText('Keynote rehearsal')).toBeVisible();
+  const demoWrites = await page.evaluate(() => document.documentElement.dataset.briandDemoWrites);
+  expect(demoWrites).toBe('1');
+  const demoWriteLog = await page.evaluate(() => JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]'));
+  expect(demoWriteLog).toHaveLength(1);
+  expect(demoWriteLog[0]).toMatchObject({ operation: 'create', path: 'task' });
+  expect(demoWriteLog[0].data.title).toBe('Keynote rehearsal');
+
+  // Reloading ?demo=1 resets in-memory demo writes back to the clean sample dataset.
+  await page.reload();
+  await expect(app.getByRole('button', { name: 'Add task' })).toBeVisible();
+  await expect(app.locator('li')).toHaveCount(initialCount);
+  await expect(app.getByText('Keynote rehearsal')).toHaveCount(0);
 });

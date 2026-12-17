@@ -41,7 +41,7 @@ const DEFAULT_JOB_TIMEOUT_MS = 3 * 60_000;
 const KIND_TIMEOUT_MS: Partial<Record<BackgroundJobKind, number>> = {
   'assistant.turn': 5 * 60_000,
   'capture.records': 4 * 60_000,
-  'apps.build': 8 * 60_000,
+  'apps.build': 12 * 60_000,
   'apps.suggest': 2 * 60_000,
   'apps.publish': 2 * 60_000,
   'apps.refresh': 3 * 60_000,

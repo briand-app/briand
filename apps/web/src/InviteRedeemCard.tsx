@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Check, ExternalLink, LoaderCircle, Lock, Ticket, X } from 'lucide-react';
 import { api, type AccountEntitlementOverview, type RedeemEntitlementsResponse } from './api';
 import { browserData } from './enbox-client';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 import {
   DEFAULT_MINT_URL,
+  PendingCreditsAmbiguousError,
+  PendingCreditsExpiredError,
+  clearUnresolvedPendingBriandTokens,
+  computePendingBriandBatchId,
+  getPendingBriandBatchId,
+  getPendingBriandStorageKey,
   getPendingBriandTokens,
   getPendingInviteCode,
   getSavedMintChangeCredits,
+  getSavedMintChangeStorageKey,
   planBriandAllocation,
   previewMintInvite,
   redeemInviteForBriand,
@@ -58,15 +65,53 @@ export function InviteRedeemCard({
   const [mode, setMode] = useState<BriandAllocationMode>(() => (vmSeatActive ? 'llm_only' : 'starter'));
   const [savedChangeCredits, setSavedChangeCredits] = useState(() => getSavedMintChangeCredits(ownerDid));
   const [pendingTokensCount, setPendingTokensCount] = useState(() => getPendingBriandTokens(ownerDid).length);
+  const [pendingBatchId, setPendingBatchId] = useState(() => getPendingBriandBatchId(ownerDid));
+  const [resolvableBatch, setResolvableBatch] = useState<{ batchId: string; reason: 'ambiguous' | 'expired' } | null>(null);
+  const inFlightRef = useRef(false);
+  const checkSeqRef = useRef(0);
+  const ownerDidRef = useRef(ownerDid);
+  ownerDidRef.current = ownerDid;
+
+  const syncLocalTokenState = useCallback((did: string) => {
+    const pending = getPendingBriandTokens(did);
+    const nextBatchId = computePendingBriandBatchId(pending);
+    setSavedChangeCredits(getSavedMintChangeCredits(did));
+    setPendingTokensCount(pending.length);
+    setPendingBatchId(nextBatchId);
+    setResolvableBatch(prev => (prev && prev.batchId === nextBatchId ? prev : null));
+    return { count: pending.length, batchId: nextBatchId };
+  }, []);
 
   useEffect(() => {
     setMode(vmSeatActive ? 'llm_only' : 'starter');
   }, [vmSeatActive]);
 
   useEffect(() => {
+    const pending = getPendingBriandTokens(ownerDid);
     setSavedChangeCredits(getSavedMintChangeCredits(ownerDid));
-    setPendingTokensCount(getPendingBriandTokens(ownerDid).length);
+    setPendingTokensCount(pending.length);
+    setPendingBatchId(computePendingBriandBatchId(pending));
+    setResolvableBatch(null);
+    setError('');
+    setSuccessNote('');
   }, [ownerDid]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !ownerDid) return;
+    const pendingKey = getPendingBriandStorageKey(ownerDid);
+    const changeKey = getSavedMintChangeStorageKey(ownerDid);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key && event.key !== pendingKey && event.key !== changeKey) return;
+      const beforeBatchId = pendingBatchId;
+      const next = syncLocalTokenState(ownerDid);
+      if (event.key === pendingKey || next.batchId !== beforeBatchId) {
+        setError('');
+        setSuccessNote('');
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [ownerDid, pendingBatchId, syncLocalTokenState]);
 
   const redeemOnGateway = useCallback(
     async (blindTokens: readonly BlindToken[]): Promise<RedeemEntitlementsResponse> => {
@@ -88,11 +133,13 @@ export function InviteRedeemCard({
         setError('Enter an invite code first.');
         return;
       }
+      const seq = ++checkSeqRef.current;
       setChecking(true);
       setError('');
       setSuccessNote('');
       try {
         const res = await previewMintInvite(trimmed, { mintUrl: activeMintUrl });
+        if (seq !== checkSeqRef.current) return;
         if (!res.valid || res.remainingUses <= 0) {
           setPreview(null);
           setCheckedCode('');
@@ -102,11 +149,12 @@ export function InviteRedeemCard({
         setPreview(res);
         setCheckedCode(trimmed);
       } catch (err) {
+        if (seq !== checkSeqRef.current) return;
         setPreview(null);
         setCheckedCode('');
         setError(errorText(err));
       } finally {
-        setChecking(false);
+        if (seq === checkSeqRef.current) setChecking(false);
       }
     },
     [activeMintUrl],
@@ -135,12 +183,21 @@ export function InviteRedeemCard({
 
   async function applyInvite(event: FormEvent) {
     event.preventDefault();
+    if (inFlightRef.current || applying) return;
+    const currentPending = getPendingBriandTokens(ownerDid).length;
+    if (currentPending > 0) {
+      setPendingTokensCount(currentPending);
+      setError('Finish applying your pending credits above before redeeming another invite.');
+      return;
+    }
     const trimmed = code.trim();
     if (!trimmed && savedChangeCredits < 4) {
       setError('Enter an invite code first.');
       return;
     }
 
+    const activeOwner = ownerDid;
+    inFlightRef.current = true;
     setApplying(true);
     setError('');
     setSuccessNote('');
@@ -150,6 +207,7 @@ export function InviteRedeemCard({
       let claimedCode = trimmed;
       if (trimmed && (!preview || checkedCode !== trimmed)) {
         const res = await previewMintInvite(trimmed, { mintUrl: activeMintUrl });
+        if (ownerDidRef.current !== activeOwner) return;
         if (!res.valid || res.remainingUses <= 0) {
           setError('That invite code is invalid, already used, or expired.');
           return;
@@ -157,8 +215,6 @@ export function InviteRedeemCard({
         setPreview(res);
         setCheckedCode(trimmed);
         if (res.credits + savedChangeCredits >= 4 && !compact) {
-          // Wait for explicit allocation confirm when user hadn't seen credit value yet?
-          // Better: apply immediately with smart default so 1-click redeem just works!
           claimedCode = trimmed;
         }
       }
@@ -167,15 +223,22 @@ export function InviteRedeemCard({
         mode === 'llm_only' ? 'llm_only' : vmSeatActive ? 'extend_vm' : 'starter';
 
       const result = await redeemInviteForBriand({
-        ownerDid,
+        ownerDid: activeOwner,
         inviteCode: claimedCode || undefined,
         mode: selectedMode,
         mintUrl: activeMintUrl,
         redeemOnGateway,
       });
 
+      if (ownerDidRef.current !== activeOwner) return;
+      syncLocalTokenState(activeOwner);
       setSavedChangeCredits(result.changeCredits);
-      setPendingTokensCount(getPendingBriandTokens(ownerDid).length);
+
+      if (result.pendingExisting) {
+        setError('Finish applying your pending credits above before redeeming another invite.');
+        return;
+      }
+
       if (claimedCode) {
         setCode('');
         setPreview(null);
@@ -197,21 +260,37 @@ export function InviteRedeemCard({
         );
       }
     } catch (err) {
-      setSavedChangeCredits(getSavedMintChangeCredits(ownerDid));
-      setPendingTokensCount(getPendingBriandTokens(ownerDid).length);
-      setError(errorText(err));
+      if (ownerDidRef.current !== activeOwner) return;
+      const synced = syncLocalTokenState(activeOwner);
+      if (err instanceof PendingCreditsAmbiguousError) {
+        const batchId = err.batchId || synced.batchId;
+        setResolvableBatch(batchId ? { batchId, reason: 'ambiguous' } : null);
+        setError(err.message);
+      } else if (err instanceof PendingCreditsExpiredError) {
+        const batchId = err.batchId || synced.batchId;
+        setResolvableBatch(batchId ? { batchId, reason: 'expired' } : null);
+        setError(err.message);
+      } else {
+        setError(errorText(err));
+      }
     } finally {
+      inFlightRef.current = false;
       setApplying(false);
     }
   }
 
   async function finishPending() {
+    if (inFlightRef.current || applying) return;
+    const activeOwner = ownerDid;
+    inFlightRef.current = true;
     setApplying(true);
     setError('');
     setSuccessNote('');
+    setResolvableBatch(null);
     try {
-      const response = await retryPendingBriandTokens({ ownerDid, redeemOnGateway });
-      setPendingTokensCount(getPendingBriandTokens(ownerDid).length);
+      const response = await retryPendingBriandTokens({ ownerDid: activeOwner, redeemOnGateway });
+      if (ownerDidRef.current !== activeOwner) return;
+      syncLocalTokenState(activeOwner);
       if (response) {
         const parts: string[] = [];
         if (response.redeemed.addedVmDays > 0) parts.push(`${response.redeemed.addedVmDays}-day Workspace Pass`);
@@ -222,9 +301,52 @@ export function InviteRedeemCard({
         onRedeemed({ status: response.status });
       }
     } catch (err) {
-      setPendingTokensCount(getPendingBriandTokens(ownerDid).length);
+      if (ownerDidRef.current !== activeOwner) return;
+      const synced = syncLocalTokenState(activeOwner);
+      if (err instanceof PendingCreditsAmbiguousError) {
+        const batchId = err.batchId || synced.batchId;
+        setResolvableBatch(batchId ? { batchId, reason: 'ambiguous' } : null);
+        setError(err.message);
+      } else if (err instanceof PendingCreditsExpiredError) {
+        const batchId = err.batchId || synced.batchId;
+        setResolvableBatch(batchId ? { batchId, reason: 'expired' } : null);
+        setError(err.message);
+      } else {
+        setError(errorText(err));
+      }
+    } finally {
+      inFlightRef.current = false;
+      setApplying(false);
+    }
+  }
+
+  async function resolvePendingBatch(expectedBatchId: string, reason: 'ambiguous' | 'expired') {
+    if (inFlightRef.current || applying || !expectedBatchId) return;
+    const activeOwner = ownerDid;
+    inFlightRef.current = true;
+    setApplying(true);
+    setError('');
+    setSuccessNote('');
+    try {
+      const outcome = await clearUnresolvedPendingBriandTokens(activeOwner, expectedBatchId);
+      if (ownerDidRef.current !== activeOwner) return;
+      syncLocalTokenState(activeOwner);
+      setResolvableBatch(null);
+      if (outcome.cleared) {
+        setSuccessNote(
+          reason === 'expired'
+            ? 'Dismissed expired pending batch. You can redeem another invite now.'
+            : 'Cleared pending batch after manual confirmation. You can redeem another invite now.',
+        );
+      } else if (outcome.remainingCount > 0) {
+        setError('A newer pending credit batch is waiting in storage. Finish applying that batch instead.');
+      }
+    } catch (err) {
+      if (ownerDidRef.current !== activeOwner) return;
+      syncLocalTokenState(activeOwner);
       setError(errorText(err));
     } finally {
+      inFlightRef.current = false;
       setApplying(false);
     }
   }
@@ -254,7 +376,7 @@ export function InviteRedeemCard({
       {pendingTokensCount > 0 && (
         <div className="invite-recovery-box" role="status">
           <span>
-            {pendingTokensCount} Briand credit {pendingTokensCount === 1 ? 'token is' : 'tokens are'} ready to apply.
+            {pendingTokensCount} Briand credit {pendingTokensCount === 1 ? 'token is' : 'tokens are'} waiting to be applied. Finish this batch before adding another invite.
           </span>
           <button
             type="button"
@@ -264,6 +386,16 @@ export function InviteRedeemCard({
           >
             {applying && <LoaderCircle size={13} className="spin" />} Finish applying
           </button>
+          {resolvableBatch && resolvableBatch.batchId === pendingBatchId && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={applying}
+              onClick={() => void resolvePendingBatch(resolvableBatch.batchId, resolvableBatch.reason)}
+            >
+              {resolvableBatch.reason === 'expired' ? 'Dismiss expired batch' : 'Mark as resolved'}
+            </button>
+          )}
         </div>
       )}
 
@@ -273,6 +405,7 @@ export function InviteRedeemCard({
             aria-label="Invite code"
             type="text"
             value={code}
+            disabled={applying || pendingTokensCount > 0}
             onChange={e => {
               const next = e.target.value;
               setCode(next);
@@ -287,7 +420,7 @@ export function InviteRedeemCard({
           <button
             type="button"
             className="button secondary small"
-            disabled={checking || applying || !code.trim()}
+            disabled={checking || applying || pendingTokensCount > 0 || !code.trim()}
             onClick={() => void checkCode(code)}
           >
             {checking ? <LoaderCircle size={13} className="spin" /> : 'Check'}
@@ -353,7 +486,7 @@ export function InviteRedeemCard({
           <button
             type="submit"
             className="button primary small"
-            disabled={applying || checking || (!code.trim() && savedChangeCredits < 4)}
+            disabled={applying || checking || pendingTokensCount > 0 || (!code.trim() && savedChangeCredits < 4)}
           >
             {applying && <LoaderCircle size={13} className="spin" />}
             {!code.trim() && savedChangeCredits >= 4

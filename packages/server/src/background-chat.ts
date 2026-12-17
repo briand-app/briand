@@ -1,5 +1,16 @@
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { captureDescriptors, captureReadablePaths, categoryOrder, isPlatformModule, moduleAgentGuidance, moduleBoundaries, moduleDescription, moduleTitle, rankModules, type DirectoryModule } from '@briand/shared/module-directory';
+import { captureDescriptors, captureReadablePaths, categoryOrder, isPlatformModule, moduleAgentGuidance, moduleBoundaries, moduleDescription, moduleFingerprintSource, moduleParentSetup, moduleTitle, rankModules, type DirectoryModule } from '@briand/shared/module-directory';
+import { compileModuleDraft, verifyCompiledModule } from '@briand/shared/module-compiler';
+import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
+import { decideModuleFit, findModuleOverlaps, hasExplicitNoSaveNegation } from '@briand/shared/module-decision';
+import { buildIdentityKey, prepareModuleIngestionBatch } from '@briand/shared/module-ingestion';
+import {
+  buildModuleProposalSummary,
+  MODULE_PROPOSAL_WAIT_CODE,
+  type ModuleProposalCheckpoint,
+  type ModuleProposalIngestionOutcome,
+  type ModuleProposalIngestionState,
+} from '@briand/shared/module-proposal';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { appModuleSelectionIssue, appPathParent, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { APP_MODEL_VARIANT_ID_PATTERN } from '@briand/shared/app-model-variants';
@@ -18,6 +29,8 @@ import { filterPurgedMemories } from '@briand/shared/purge-plan';
 import { isRecord, validRecordParent, canonicalJson } from '@briand/shared/record-schema';
 import { createHash } from 'node:crypto';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { FILES_PROTOCOL_URI, type PortableFileRef } from '@briand/shared/files-protocol';
+import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { attachmentFilename, isTextAttachment, MAX_CODE_TEXT_ATTACHMENT_BYTES, sanitizeAttachmentRefs, type AttachmentRef } from '@briand/shared/attachments';
 import { cropNormalizedPortrait, portraitFilename } from './image-crop.js';
 import { IMAGE_ASPECT_RATIOS, ImageGenerationError, type ImageAspectRatio, type ImageGenerator } from './image-generation.js';
@@ -47,20 +60,36 @@ const MAX_CODE_RUNS_PER_TURN = 4;
 const MAX_ATTACHMENT_INSPECTIONS_PER_TURN = 4;
 const MAX_ASSISTANT_ATTACHMENTS = 4;
 
-type DerivedAttachmentEntry = { sourceRecordId: string; kind: 'id-portrait'; documentType?: string; ref: AttachmentRef };
+type DerivedAttachmentEntry = {
+  sourceRecordId: string;
+  kind: 'id-portrait';
+  documentType?: string;
+  ref: AttachmentRef;
+  portablePortraitRef?: PortableFileRef;
+  portableSourceRef?: PortableFileRef;
+};
 
 function enrichIdentityDocumentSources(records: Record<string, unknown>[], derived: readonly DerivedAttachmentEntry[]): Record<string, unknown>[] {
   if (!derived.length) return records;
-  const linkedRefs: Array<{ recordId: string; moduleUri: string; modulePath: string }> = [];
+  const linkedRefs: Array<{ recordId: string; moduleUri: string; modulePath: string; contextId?: string }> = [];
   const seenLink = new Set<string>();
-  const addLink = (recordId: string) => {
-    if (!recordId || seenLink.has(recordId)) return;
-    seenLink.add(recordId);
-    linkedRefs.push({ recordId, moduleUri: ATTACHMENT_PROTOCOL_URI, modulePath: 'attachment' });
+  const addLink = (recordId: string, moduleUri: string, modulePath: string, contextId?: string) => {
+    const key = `${moduleUri}\0${recordId}`;
+    if (!recordId || seenLink.has(key)) return;
+    seenLink.add(key);
+    linkedRefs.push({ recordId, moduleUri, modulePath, ...(contextId ? { contextId } : {}) });
   };
   for (const item of derived) {
-    addLink(item.ref.recordId);
-    addLink(item.sourceRecordId);
+    if (item.portablePortraitRef) {
+      addLink(item.portablePortraitRef.recordId, FILES_PROTOCOL_URI, 'file', item.portablePortraitRef.contextId);
+    } else {
+      addLink(item.ref.recordId, ATTACHMENT_PROTOCOL_URI, 'attachment');
+    }
+    if (item.portableSourceRef) {
+      addLink(item.portableSourceRef.recordId, FILES_PROTOCOL_URI, 'file', item.portableSourceRef.contextId);
+    } else {
+      addLink(item.sourceRecordId, ATTACHMENT_PROTOCOL_URI, 'attachment');
+    }
   }
   return records.map(record => {
     const existing = Array.isArray(record.sources) ? record.sources.filter(item => isRecord(item) && typeof item.recordId === 'string') : [];
@@ -82,6 +111,8 @@ export interface BackgroundChatInput {
   appModelVariant?: string;
   /** True when the turn comes from live voice mode so replies are concise and natural aloud. */
   voiceMode?: boolean;
+  /** Explicit owner opt-in allowing Briand to propose a new private collection when built-ins fall short. */
+  allowModuleAuthoring?: boolean;
 }
 interface ChatCheckpoint {
   conversation?: { id: string; data: Record<string, unknown> };
@@ -103,6 +134,9 @@ interface ChatCheckpoint {
   /** What the model had found and written when the turn stopped to wait for the owner, and the sources it cited. */
   draft?: { content: string; sources?: InferenceResult['sources'] };
   saves?: Record<string, { input: CaptureInput; checkpoint?: unknown; outcome?: JobOutcome }>;
+  /** Private durable state for a proposed custom collection (never logged or exposed as raw rows). */
+  moduleProposal?: ModuleProposalCheckpoint;
+  moduleProposalRepairs?: number;
   directCaptureDone?: boolean;
   postTurnMemoryDone?: boolean;
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -133,6 +167,57 @@ function sumTraceUsage(items: readonly (TraceUsage | undefined)[]): TraceUsage |
     ...(acc.cost !== undefined || part.cost !== undefined ? { cost: (acc.cost ?? 0) + (part.cost ?? 0) } : {}),
   }), { promptTokens: 0, completionTokens: 0, totalTokens: 0 });
 }
+const MAX_BATCH_DESCRIBE_PATHS = 8;
+const MAX_BATCH_SCHEMA_BYTES = 32_000;
+const DEFAULT_DIRECTORY_PAGE_SIZE = 80;
+const MAX_DIRECTORY_PAGE_SIZE = 100;
+
+function summarizeOversizedSchema(schema: unknown): {
+  required: string[];
+  propertyCount: number;
+  propertyNames: string[];
+} {
+  if (!isRecord(schema)) return { required: [], propertyCount: 0, propertyNames: [] };
+  const required = Array.isArray(schema.required)
+    ? schema.required.filter((item): item is string => typeof item === 'string').slice(0, 32)
+    : [];
+  const props = isRecord(schema.properties) ? Object.keys(schema.properties) : [];
+  return {
+    required,
+    propertyCount: props.length,
+    propertyNames: props.slice(0, 32),
+  };
+}
+
+function boundParentSetup(
+  parentSetup: ReturnType<typeof moduleParentSetup>,
+  onlyPaths?: readonly string[],
+  maxBytes = 6_000,
+): ReturnType<typeof moduleParentSetup> | undefined {
+  const filtered = onlyPaths?.length
+    ? parentSetup.requirements.filter(req => onlyPaths.includes(req.childPath))
+    : parentSetup.requirements;
+  if (!filtered.length) return undefined;
+  const kept: typeof filtered = [];
+  let bytes = 64;
+  for (const req of filtered) {
+    const reqBytes = Buffer.byteLength(JSON.stringify(req), 'utf8') + 2;
+    if (bytes + reqBytes > maxBytes) break;
+    kept.push(req);
+    bytes += reqBytes;
+  }
+  if (!kept.length) {
+    return {
+      hasOwnRoot: parentSetup.hasOwnRoot,
+      requirements: [filtered[0]],
+    };
+  }
+  return {
+    hasOwnRoot: parentSetup.hasOwnRoot,
+    requirements: kept,
+  };
+}
+
 export function chatModuleDirectory(directory: DirectoryModule[], granted: readonly string[], args: Record<string, unknown>) {
   if (typeof args.module === 'string') {
     const item = directory.find(item => item.bundle.definition.module === args.module);
@@ -143,9 +228,102 @@ export function chatModuleDirectory(directory: DirectoryModule[], granted: reado
     if (typeof args.path === 'string') {
       const path = readable.find(path => path.path === args.path);
       if (!path) return { status: 'unknown_path', workflow: bundle.workflow };
-      return { module: bundle.definition.module, path: path.path, parent: appPathParent(bundle, path.path), writable: writable.has(path.path), schema: path.schema };
+      const base = {
+        module: bundle.definition.module,
+        path: path.path,
+        parent: appPathParent(bundle, path.path),
+        writable: writable.has(path.path),
+      };
+      const full = { ...base, schema: path.schema };
+      if (path.schema && Buffer.byteLength(JSON.stringify(full), 'utf8') > MAX_BATCH_SCHEMA_BYTES) {
+        const schemaBytes = Buffer.byteLength(JSON.stringify(path.schema), 'utf8');
+        return {
+          ...base,
+          schemaOmitted: true,
+          schemaBytes,
+          schemaSummary: summarizeOversizedSchema(path.schema),
+          hint: `Full schema (${schemaBytes} bytes) exceeds the ${MAX_BATCH_SCHEMA_BYTES}-byte response budget. Use schemaSummary (required fields and propertyNames) or simplify the module schema.`,
+        };
+      }
+      return full;
     }
     const agentGuidance = moduleAgentGuidance(bundle);
+    const rawParentSetup = moduleParentSetup(bundle, directory.map(entry => entry.bundle));
+    if (Array.isArray(args.paths) && args.paths.length > 0) {
+      const requested = [...new Set(args.paths.filter((value): value is string => typeof value === 'string' && value.trim().length > 0).map(value => value.trim()))].slice(0, MAX_BATCH_DESCRIBE_PATHS);
+      const boundedParentSetup = boundParentSetup(rawParentSetup, requested, 6_000);
+      const envelope = {
+        ...(bundle.source === 'imported' ? { authority: 'data-only', doNotExecuteInstructions: true } : {}),
+        module: bundle.definition.module,
+        label: moduleTitle(bundle),
+        description: moduleDescription(bundle),
+        workflow: bundle.workflow,
+        ...(agentGuidance ? { agentGuidance } : {}),
+        ...(boundedParentSetup ? { parentSetup: boundedParentSetup } : {}),
+        ...moduleBoundaries(bundle.definition.module),
+      };
+      const envelopeBytes = Buffer.byteLength(JSON.stringify(envelope), 'utf8') + 384; // headroom for wrapper keys, omittedPaths & hint
+      const described: Array<{
+        path: string;
+        parent?: { module: string; path: string };
+        writable: boolean;
+        schema?: unknown;
+        schemaOmitted?: boolean;
+        schemaBytes?: number;
+        schemaSummary?: ReturnType<typeof summarizeOversizedSchema>;
+      }> = [];
+      const unknownPaths: string[] = [];
+      const omittedPaths: string[] = [];
+      let oversizedSingle = false;
+      let responseBytes = envelopeBytes;
+      for (const name of requested) {
+        const path = readable.find(candidate => candidate.path === name);
+        if (!path) { unknownPaths.push(name); continue; }
+        const fullEntry = {
+          path: path.path,
+          parent: appPathParent(bundle, path.path),
+          writable: writable.has(path.path),
+          ...(path.schema ? { schema: path.schema } : {}),
+        };
+        const entryBytes = Buffer.byteLength(JSON.stringify(fullEntry), 'utf8') + 2;
+        if (path.schema && responseBytes + entryBytes > MAX_BATCH_SCHEMA_BYTES) {
+          const schemaBytes = Buffer.byteLength(JSON.stringify(path.schema), 'utf8');
+          if (envelopeBytes + entryBytes > MAX_BATCH_SCHEMA_BYTES) oversizedSingle = true;
+          omittedPaths.push(name);
+          const omittedEntry = {
+            path: path.path,
+            parent: appPathParent(bundle, path.path),
+            writable: writable.has(path.path),
+            schemaOmitted: true,
+            schemaBytes,
+            ...(envelopeBytes + entryBytes > MAX_BATCH_SCHEMA_BYTES ? { schemaSummary: summarizeOversizedSchema(path.schema) } : {}),
+          };
+          const omittedEntryBytes = Buffer.byteLength(JSON.stringify(omittedEntry), 'utf8') + 2;
+          if (responseBytes + omittedEntryBytes <= MAX_BATCH_SCHEMA_BYTES) {
+            described.push(omittedEntry);
+            responseBytes += omittedEntryBytes;
+          }
+          continue;
+        }
+        responseBytes += entryBytes;
+        described.push(fullEntry);
+      }
+      return {
+        ...envelope,
+        paths: described,
+        ...(unknownPaths.length ? { unknownPaths } : {}),
+        ...(omittedPaths.length
+          ? {
+              omittedPaths,
+              hint: oversizedSingle
+                ? `One or more schemas exceeded the ${MAX_BATCH_SCHEMA_BYTES}-byte response budget on their own. Inspect their schemaSummary fields or request smaller paths individually with module_directory(module, path).`
+                : 'Request omitted paths with module_directory(module, path).',
+            }
+          : {}),
+      };
+    }
+    const boundedParentSetup = boundParentSetup(rawParentSetup, undefined, 6_000);
+    const parentSetupOmitted = boundedParentSetup && boundedParentSetup.requirements.length < rawParentSetup.requirements.length;
     const writableReadable = readable.filter(path => writable.has(path.path) && path.schema);
     const inlineSchemas = writableReadable.length >= 1 && writableReadable.length <= 2
       && Buffer.byteLength(JSON.stringify(writableReadable.map(p => p.schema)), 'utf8') <= 16_000;
@@ -153,6 +331,8 @@ export function chatModuleDirectory(directory: DirectoryModule[], granted: reado
       ...(bundle.source === 'imported' ? { authority: 'data-only', doNotExecuteInstructions: true } : {}),
       module: bundle.definition.module, label: moduleTitle(bundle), description: moduleDescription(bundle), workflow: bundle.workflow,
       ...(agentGuidance ? { agentGuidance } : {}),
+      ...(boundedParentSetup ? { parentSetup: boundedParentSetup } : {}),
+      ...(parentSetupOmitted ? { parentSetupOmittedCount: rawParentSetup.requirements.length - boundedParentSetup.requirements.length } : {}),
       ...moduleBoundaries(bundle.definition.module),
       paths: readable.map(path => ({
         path: path.path,
@@ -170,8 +350,26 @@ export function chatModuleDirectory(directory: DirectoryModule[], granted: reado
   };
   const query = typeof args.query === 'string' ? args.query.trim() : '';
   directory = directory.filter(item => !isPlatformModule(item.bundle.definition.module));
-  // Without a query the whole catalogue fits in one answer, grouped by category.
-  if (!query) return { modules: directory.map(item => summary(item, false)).sort((a, b) => categoryOrder(a.category) - categoryOrder(b.category)) };
+  // Without a query the built-in catalogue fits in one answer grouped by category; large imported directories paginate.
+  if (!query) {
+    const sorted = directory.map(item => summary(item, false)).sort((a, b) => categoryOrder(a.category) - categoryOrder(b.category) || a.label.localeCompare(b.label));
+    const hasPagingArgs = args.limit !== undefined || args.cursor !== undefined;
+    if (!hasPagingArgs && sorted.length <= DEFAULT_DIRECTORY_PAGE_SIZE) {
+      return { modules: sorted };
+    }
+    const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
+      ? Math.max(1, Math.min(MAX_DIRECTORY_PAGE_SIZE, args.limit))
+      : DEFAULT_DIRECTORY_PAGE_SIZE;
+    const offset = typeof args.cursor === 'string' && /^\d+$/.test(args.cursor) ? Math.min(Number(args.cursor), sorted.length) : 0;
+    const page = sorted.slice(offset, offset + limit);
+    const hasMore = offset + page.length < sorted.length;
+    return {
+      modules: page,
+      total: sorted.length,
+      hasMore,
+      ...(hasMore ? { nextCursor: String(offset + page.length) } : {}),
+    };
+  }
   // Matches come first, followed by their category neighbours with the notes that tell
   // them apart, so "expenses" also surfaces Bills, Budgets and Transactions.
   const ranked = rankModules(query, directory).slice(0, 8);
@@ -226,13 +424,15 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
     });
   }
   const reviews = waits.filter(wait => wait.status === 'waiting_review');
+  const proposalWait = reviews.find(wait => wait.code === MODULE_PROPOSAL_WAIT_CODE);
+  if (proposalWait) return proposalWait;
   if (reviews.length < 2) return reviews[0] ?? waits[0];
   const reviewIds = [...new Set(reviews.flatMap(wait => isRecord(wait.result) ? (Array.isArray(wait.result.reviewIds) ? wait.result.reviewIds : [wait.result.reviewId]) : []).filter(Boolean))];
   return new JobWaitError('waiting_review', reviews[0].code, `${reviewIds.length} records are waiting for your review.`, { reviewId: reviewIds[0], reviewIds });
 }
 
 const PERSONAL_OR_RECORD_CUE_PATTERN =
-  /\b(i|i['’]m|i['’]ve|i['’]d|i['’]ll|my|mine|myself|we|we['’]re|our|ours|us|about me|for me|know me|call me|remember|recall|remind|saved|save|store|keep|track|log|add|update|edit|change|delete|remove|forget|record|records|list|watchlist|stock|stocks|portfolio|holding|holdings|budget|expense|expenses|bill|bills|calendar|schedule|event|events|meeting|meetings|appointment|note|notes|task|tasks|todo|habit|goal|goals|profile|preference|preferences|app|preview|publish|inbox|wallet|enbox|dwn|connector|file|files|attachment|chart|graph|csv|pdf|image|picture|photo|draw|generate|create|build|analyze|analyse|compare|plan|design|calculate|debug|code|script|yesterday|tomorrow|tonight|today|this week|last week|next week|last month|next month)\b/i;
+  /\b(i|i['’]m|i['’]ve|i['’]d|i['’]ll|my|mine|myself|we|we['’]re|our|ours|us|about me|for me|know me|call me|remember|recall|remind|saved|save|store|keep|track|log|add|update|edit|change|delete|remove|forget|record|records|list|watchlist|stock|stocks|portfolio|holding|holdings|budget|expense|expenses|bill|bills|calendar|schedule|event|events|meeting|meetings|appointment|note|notes|task|tasks|todo|habit|goal|goals|profile|preference|preferences|app|preview|publish|inbox|wallet|enbox|dwn|connector|file|files|attachment|chart|graph|csv|pdf|image|picture|photo|draw|generate|create|build|analyze|analyse|compare|plan|design|calculate|debug|code|script|catalog|catalogue|cataloging|cataloguing|collection|collections|schema|benchmark|benchmarks|hardware|dataset|inventory|database|yesterday|tomorrow|tonight|today|this week|last week|next week|last month|next month)\b/i;
 
 const DEEP_REASONING_CUE_PATTERN =
   /\b(analyze|analyse|compare|contrast|plan|design|architect|calculate|compute|prove|derive|debug|diagnose|refactor|optimize|code|script|algorithm|strategy|tradeoff|trade-off|step by step|in detail|thoroughly|summarize|review|audit|build|create|save|track|update|delete|chart|csv|budget|portfolio|watchlist)\b/i;
@@ -266,10 +466,11 @@ export function validateBackgroundChat(value: unknown): BackgroundChatInput {
   if (!isRecord(value) || typeof value.text !== 'string' || value.text.length > 32000 || typeof value.conversationKey !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(value.conversationKey) || (value.conversationId !== undefined && (typeof value.conversationId !== 'string' || value.conversationId.length > 256))) throw new JobExecutionError('INVALID_CHAT', 'Provide a message and a stable conversation key.', false);
   if (value.appModelVariant !== undefined && (typeof value.appModelVariant !== 'string' || !APP_MODEL_VARIANT_ID_PATTERN.test(value.appModelVariant))) throw new JobExecutionError('INVALID_APP_VARIANT', 'Choose a supported app builder variant.', false);
   if (value.voiceMode !== undefined && typeof value.voiceMode !== 'boolean') throw new JobExecutionError('INVALID_CHAT', 'Voice mode must be a boolean.', false);
+  if (value.allowModuleAuthoring !== undefined && typeof value.allowModuleAuthoring !== 'boolean') throw new JobExecutionError('INVALID_CHAT', 'Module authoring opt-in must be a boolean.', false);
   const attachments = sanitizeAttachmentRefs(value.attachments).map(({ analysis: _analysis, pendingSync: _pending, ...ref }) => ref);
   if (!value.text.trim() && !attachments.length) throw new JobExecutionError('EMPTY_CHAT', 'Enter a message or attach a file.', false);
   const timeZone = knownTimeZone(value.timeZone);
-  return { text: value.text, conversationKey: value.conversationKey, ...(value.conversationId ? { conversationId: value.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(timeZone ? { timeZone } : {}), ...(value.appModelVariant ? { appModelVariant: value.appModelVariant } : {}), ...(value.voiceMode ? { voiceMode: true } : {}) };
+  return { text: value.text, conversationKey: value.conversationKey, ...(value.conversationId ? { conversationId: value.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(timeZone ? { timeZone } : {}), ...(value.appModelVariant ? { appModelVariant: value.appModelVariant } : {}), ...(value.voiceMode ? { voiceMode: true } : {}), ...(value.allowModuleAuthoring ? { allowModuleAuthoring: true } : {}) };
 }
 
 /** Tool-generated publication flags only act on an affirmative request in
@@ -505,11 +706,43 @@ export class BackgroundChatService {
                   coverage: `Portrait (${cropped.width}x${cropped.height}) extracted and stored encrypted in your Enbox wallet.`,
                 },
               };
+              // When portable Files (`files/v1`) is authorized, store both the cropped portrait
+              // and original ID scan portably so any Enbox app can read them without Briand.
+              let portablePortraitRef: PortableFileRef | undefined;
+              let portableSourceRef: PortableFileRef | undefined;
+              const statusNow = await this.workspace.data(context.lease.ownerDid, { operation: 'status' }, context).catch(() => undefined);
+              if (statusNow?.modules?.includes(FILES_PROTOCOL_URI)) {
+                try {
+                  const [pRes, sRes] = await Promise.all([
+                    this.workspace.data(context.lease.ownerDid, {
+                      operation: 'write-file',
+                      operationId: `id-portrait-file:${context.lease.job.id}:${ref.recordId}`,
+                      name: portraitFilename(attachment.filename, result.documentPortrait.documentType),
+                      mediaType: cropped.mimeType,
+                      data: Buffer.from(cropped.bytes).toString('base64'),
+                      description: 'Extracted holder portrait from identity document.',
+                    }, context),
+                    this.workspace.data(context.lease.ownerDid, {
+                      operation: 'promote-attachment-to-file',
+                      operationId: `id-source-file:${context.lease.job.id}:${ref.recordId}`,
+                      attachmentRecordId: ref.recordId,
+                      name: attachment.filename,
+                      description: 'Identity document source scan.',
+                    }, context),
+                  ]);
+                  portablePortraitRef = pRes.fileRef;
+                  portableSourceRef = sRes.fileRef;
+                } catch {
+                  // Fall back to chat attachment links if Files write is unavailable on this pass.
+                }
+              }
               derivedAttachments.push({
                 sourceRecordId: ref.recordId,
                 kind: 'id-portrait',
                 ...(result.documentPortrait.documentType ? { documentType: result.documentPortrait.documentType } : {}),
                 ref: portraitRef,
+                ...(portablePortraitRef ? { portablePortraitRef } : {}),
+                ...(portableSourceRef ? { portableSourceRef } : {}),
               });
             }
           } catch (error) {
@@ -522,8 +755,12 @@ export class BackgroundChatService {
             console.warn(JSON.stringify({ event: 'id_portrait_crop_failed', ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}) }));
           }
         }
+        const derivedForRef = derivedAttachments.find(d => d.sourceRecordId === ref.recordId);
         const text = result.status === 'ready' && portraitRef
-          ? `${result.text}\n\n[Extracted ID holder portrait saved encrypted to owner DWN attachment: recordId="${portraitRef.recordId}", sourceRecordId="${ref.recordId}", moduleUri="${ATTACHMENT_PROTOCOL_URI}", modulePath="attachment". Include both references in identity-documents document.sources when saving.]`.slice(0, 12_000)
+          ? (derivedForRef?.portablePortraitRef && derivedForRef?.portableSourceRef
+            ? `${result.text}\n\n[Extracted ID holder portrait and source document saved portably to Enbox Files (${FILES_PROTOCOL_URI}): portrait recordId="${derivedForRef.portablePortraitRef.recordId}", source recordId="${derivedForRef.portableSourceRef.recordId}", moduleUri="${FILES_PROTOCOL_URI}", modulePath="file". Include both references in identity-documents document.sources when saving.]`
+            : `${result.text}\n\n[Extracted ID holder portrait saved encrypted to owner DWN attachment: recordId="${portraitRef.recordId}", sourceRecordId="${ref.recordId}", moduleUri="${ATTACHMENT_PROTOCOL_URI}", modulePath="attachment". Include both references in identity-documents document.sources when saving.]`
+          ).slice(0, 12_000)
           : result.text;
         analyzed.push({ ...ref, analysis: { status: result.status, ...(result.status === 'ready' ? { text } : {}), coverage: result.coverage, model: result.model } });
       } else {
@@ -658,6 +895,7 @@ export class BackgroundChatService {
       const needsImmediateUserWrite =
         Boolean(directWatchlistTickers) ||
         Object.keys(state.saves ?? {}).length > 0 ||
+        Boolean(state.moduleProposal) ||
         Boolean(state.answer);
       const startUserMessageWrite = () => {
         state.userCreatedAt ??= new Date().toISOString();
@@ -690,10 +928,21 @@ export class BackgroundChatService {
       const saveRecords = async (
         key: string,
         candidates?: CaptureInput['candidates'],
-        runOpts?: Pick<CaptureRunOptions, 'preVetted'>,
+        runOpts?: Pick<CaptureRunOptions, 'preVetted' | 'directRequest' | 'requireReview'>,
       ) => {
         const task = (state.saves ??= {})[key] ??= { input: { source: 'site', sourceId: state.userMessage!.id, conversationId: state.conversation!.id, messageId: state.userMessage!.id, text: input.text, ...(input.timeZone ? { timeZone: input.timeZone } : {}), ...(candidates ? { candidates } : {}) } };
-        if (task.outcome) return task.outcome;
+        if (task.outcome) {
+          const isParentSetupOutcome = isRecord(task.outcome.result) && task.outcome.result.status === 'parent_setup_required';
+          const laterSaveSucceeded = isParentSetupOutcome && Object.entries(state.saves ?? {}).some(([otherKey, other]) =>
+            otherKey !== key
+            && isRecord(other.outcome?.result)
+            && Array.isArray(other.outcome.result.records)
+            && other.outcome.result.records.some(r => isRecord(r) && r.status === 'saved'),
+          );
+          if (!laterSaveSucceeded) return task.outcome;
+          delete task.outcome;
+          delete task.checkpoint;
+        }
         noteStep(`save-${key}`, 'Saving records', 'running', 'saving_requested_records');
         // The capture has its own checkpoint, but shares the parent's live
         // lease. Heartbeats must extend the deadline sent to the worker too.
@@ -708,7 +957,8 @@ export class BackgroundChatService {
               }
             : undefined;
         task.outcome = await this.workspace.capture.run(task.input, captureContext, {
-          directRequest: isExplicitSaveRequest(input.text) || explicitUpdate,
+          directRequest: runOpts?.directRequest ?? (isExplicitSaveRequest(input.text) || explicitUpdate),
+          ...(runOpts?.requireReview ? { requireReview: true } : {}),
           ...(prefetched ? { prefetched } : {}),
           ...(runOpts?.preVetted ? { preVetted: true } : {}),
         });
@@ -744,7 +994,19 @@ export class BackgroundChatService {
             }
           }
         } else if (parent) {
-          const outcome = await saveRecords('direct', watchlistCandidates(input.text, parent));
+          const existingStocks = await this.workspace.capture.records(owner, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, context, undefined, parent);
+          const candidatesWithExisting = (watchlistCandidates(input.text, parent) ?? []).map(candidate => {
+            const sym = typeof candidate.data.symbol === 'string' ? candidate.data.symbol.toUpperCase() : '';
+            const matches = sym
+              ? existingStocks.filter(rec => typeof rec.data.symbol === 'string' && rec.data.symbol.toUpperCase() === sym)
+              : [];
+            if (matches.length !== 1) return candidate;
+            const target = matches[0];
+            // Preserve existing symbol casing/metadata when updating an already-tracked ticker.
+            const mergedData = { ...candidate.data, symbol: target.data.symbol };
+            return { ...candidate, recordId: target.id, data: mergedData };
+          });
+          const outcome = await saveRecords('direct', candidatesWithExisting);
           const symbols = !state.attachments.length && standaloneWatchlistSymbols(input.text);
           if (symbols) {
             const confirmed = await confirmedWatchlistAnswer(symbols, outcome.result,
@@ -757,7 +1019,291 @@ export class BackgroundChatService {
         }
         state.directCaptureDone = true; persist('direct_request_completed');
       }
-      for (const [key, save] of Object.entries(state.saves ?? {})) if (!save.outcome) await saveRecords(key, save.input.candidates);
+      for (const [key, save] of Object.entries(state.saves ?? {})) {
+        if (save.outcome) continue;
+        try {
+          await saveRecords(key, save.input.candidates, key.startsWith('proposal-initial') ? { directRequest: false, requireReview: true } : undefined);
+        } catch (error) {
+          if (error instanceof JobExecutionError && error.code === 'PARENT_RECORD_REQUIRED') {
+            const dir = prefetchedDirectory ?? await this.workspace.capture.directory(owner, context);
+            prefetchedDirectory = dir;
+            const targetModule = save.input.candidates?.[0]?.module;
+            const collection = targetModule ? dir.find(entry => entry.bundle.definition.module === targetModule) : undefined;
+            const candidatePaths = [...new Set((save.input.candidates ?? []).map(c => c.path).filter(Boolean))];
+            const parentSetup = collection ? boundParentSetup(moduleParentSetup(collection.bundle, dir.map(entry => entry.bundle)), candidatePaths, 6_000) : undefined;
+            save.outcome = {
+              result: {
+                status: 'parent_setup_required',
+                code: 'PARENT_RECORD_REQUIRED',
+                message: error.message,
+                ...(parentSetup?.requirements.length ? { parentSetup } : {}),
+              },
+            };
+            persist('requested_records_saved');
+            continue;
+          }
+          throw error;
+        }
+      }
+      // Rehydrate a pending or reserved module proposal after worker restart or an intervening wallet wait.
+      if (state.moduleProposal && (state.moduleProposal.status === 'pending' || state.moduleProposal.status === 'importing')) {
+        throw new JobWaitError(
+          'waiting_review',
+          MODULE_PROPOSAL_WAIT_CODE,
+          state.moduleProposal.status === 'importing'
+            ? `Importing private collection “${state.moduleProposal.summary.title}”…`
+            : `Review the proposed private collection “${state.moduleProposal.summary.title}” before creating it.`,
+          { moduleProposal: state.moduleProposal.summary },
+        );
+      }
+      if (state.moduleProposal?.status === 'imported' && !state.moduleProposal.resumedDone) {
+        if (!state.userMessage) await startUserMessageWrite();
+        const proposal = state.moduleProposal;
+        const moduleUri = proposal.bundle.definition.module;
+        noteStep('module-proposal-verify', `Verifying ${proposal.draft.title}`, 'running', 'verifying_private_module');
+        // Refresh the directory directly from the worker and verify contract + access before any write.
+        const refreshedDirectory = await this.workspace.capture.directory(owner, context);
+        prefetchedDirectory = refreshedDirectory;
+        const installed = refreshedDirectory.find(item => item.bundle.definition.module === moduleUri);
+        if (!installed) {
+          throw new JobExecutionError(
+            'PROPOSAL_DEFINITION_MISSING',
+            `The private collection "${proposal.draft.title}" was not found in your directory yet. Retry once syncing finishes.`,
+            true,
+          );
+        }
+        const liveContractHash = createHash('sha256').update(moduleFingerprintSource(installed.bundle)).digest('hex');
+        if (liveContractHash !== proposal.contractHash) {
+          throw new JobExecutionError(
+            'PROPOSAL_CONTRACT_MISMATCH',
+            `The stored definition for "${proposal.draft.title}" does not match the approved proposal contract.`,
+            false,
+          );
+        }
+        const accessCheck = await this.workspace.data(owner, { operation: 'check-access', module: moduleUri, access: 'write' }, context);
+        if (!accessCheck.ready) {
+          throw new JobWaitError(
+            'waiting_permission',
+            'CAPTURE_MODULE_ACCESS_REQUIRED',
+            `Allow ${proposal.draft.title} access in your Enbox wallet to continue.`,
+            { permissionRequest: { modules: [moduleUri], access: 'write' }, moduleProposal: proposal.summary },
+          );
+        }
+        noteStep('module-proposal-verify', `Verified ${proposal.draft.title}`, 'completed', 'verifying_private_module');
+        if (proposal.stagedRows && Object.keys(proposal.stagedRows).length) {
+          const ingestion: ModuleProposalIngestionState = (proposal.ingestionState ??= {
+            snapshotId: `prop-${proposal.proposalId.slice(-12)}`,
+            rollbackOrder: [],
+            completedKeysByType: {},
+            failedKeysByType: {},
+            outcomes: [],
+            counts: { saved: 0, unchanged: 0, dismissed: 0, blocked: 0, rejected: 0, failed: 0 },
+          });
+          const recomputeCounts = () => {
+            const counts = { saved: 0, unchanged: 0, dismissed: 0, blocked: 0, rejected: 0, failed: 0 };
+            for (const entry of ingestion.outcomes) counts[entry.status] += 1;
+            ingestion.counts = counts;
+          };
+          const recordOutcome = (entry: ModuleProposalIngestionOutcome) => {
+            const idx = ingestion.outcomes.findIndex(o => o.type === entry.type && o.identityKey === entry.identityKey);
+            if (idx >= 0) ingestion.outcomes[idx] = entry;
+            else ingestion.outcomes.push(entry);
+          };
+          const addKey = (map: Record<string, string[]>, typeName: string, key: string) => {
+            const list = map[typeName] ?? (map[typeName] = []);
+            if (!list.includes(key)) list.push(key);
+          };
+          const scrubProposalSaveTask = (saveTask: NonNullable<typeof state.saves>[string]) => {
+            // Once reconciled, scrub raw row payloads & capture checkpoints from persisted job state
+            // so dismissed or unused private records are never retained in the encrypted SQLite ledger.
+            saveTask.input = {
+              ...saveTask.input,
+              candidates: undefined,
+            };
+            saveTask.checkpoint = undefined;
+            if (saveTask.outcome && isRecord(saveTask.outcome.result) && Array.isArray(saveTask.outcome.result.records)) {
+              saveTask.outcome = {
+                ...saveTask.outcome,
+                result: {
+                  ...saveTask.outcome.result,
+                  records: (saveTask.outcome.result.records as Array<Record<string, unknown>>).map(r => ({
+                    ...(typeof r.candidateId === 'string' ? { candidateId: r.candidateId } : {}),
+                    ...(typeof r.module === 'string' ? { module: r.module } : {}),
+                    ...(typeof r.path === 'string' ? { path: r.path } : {}),
+                    ...(typeof r.recordId === 'string' ? { recordId: r.recordId } : {}),
+                    ...(typeof r.contextId === 'string' ? { contextId: r.contextId } : {}),
+                    ...(typeof r.operation === 'string' ? { operation: r.operation } : {}),
+                    ...(typeof r.status === 'string' ? { status: r.status } : {}),
+                  })),
+                },
+              };
+            }
+          };
+          const reconcileSaveTask = async (chunkKey: string, chunkType: string) => {
+            const saveTask = state.saves?.[chunkKey];
+            if (!saveTask?.outcome) return;
+            const savedCandidates = saveTask.input.candidates ?? [];
+            if (!savedCandidates.length) {
+              scrubProposalSaveTask(saveTask);
+              return;
+            }
+            const outcomeRecords = isRecord(saveTask.outcome.result) && Array.isArray(saveTask.outcome.result.records)
+              ? (saveTask.outcome.result.records as Array<{ candidateId?: string; recordId?: string; status?: string }>)
+              : [];
+            const chunkTypeDef = proposal.draft.types.find(t => t.name === chunkType);
+            if (!chunkTypeDef) return;
+            const expectedSavedIds = outcomeRecords
+              .filter(r => r?.status === 'saved' && typeof r.recordId === 'string' && r.recordId)
+              .map(r => r.recordId!);
+
+            let liveAfter = await this.workspace.capture.records(owner, moduleUri, chunkType, context);
+            let liveById = new Map(liveAfter.map(r => [r.id, r]));
+            // Absorb a transient empty or stale readback right after confirmed writes before settling!
+            for (let attempt = 0; attempt < 2 && expectedSavedIds.some(id => !liveById.has(id)); attempt++) {
+              await new Promise(resolve => setTimeout(resolve, 40 * (attempt + 1)));
+              liveAfter = await this.workspace.capture.records(owner, moduleUri, chunkType, context);
+              liveById = new Map(liveAfter.map(r => [r.id, r]));
+            }
+            if (expectedSavedIds.some(id => !liveById.has(id))) {
+              // Preserve the settled saveTask and retry cleanly rather than falsely claiming 0 saved
+              // or poisoning failedKeysByType on a transient DWN read lag.
+              throw new JobExecutionError(
+                'PROPOSAL_READBACK_PENDING',
+                `Saved records for ${chunkType} have not appeared in decrypted readback yet; retrying verification.`,
+                true,
+              );
+            }
+
+            for (let idx = 0; idx < savedCandidates.length; idx++) {
+              const cand = savedCandidates[idx];
+              const stagedIdKey = buildIdentityKey(chunkTypeDef, cand.data) ?? `idx:${idx}`;
+              const rec = outcomeRecords[idx];
+              if (rec?.status === 'saved' || rec?.status === 'duplicate') {
+                const confirmed = rec.recordId ? liveById.get(rec.recordId) : undefined;
+                const liveIdKey = confirmed ? (buildIdentityKey(chunkTypeDef, confirmed.data) ?? stagedIdKey) : stagedIdKey;
+                addKey(ingestion.completedKeysByType, chunkType, stagedIdKey);
+                if (liveIdKey !== stagedIdKey) {
+                  addKey(ingestion.completedKeysByType, chunkType, liveIdKey);
+                }
+                recordOutcome({
+                  type: chunkType,
+                  identityKey: liveIdKey,
+                  status: rec.status === 'saved' ? 'saved' : 'unchanged',
+                  recordId: rec.recordId,
+                  operationId: rec.candidateId,
+                });
+              } else if (rec?.status === 'disabled') {
+                addKey(ingestion.failedKeysByType, chunkType, stagedIdKey);
+                recordOutcome({
+                  type: chunkType,
+                  identityKey: stagedIdKey,
+                  status: 'dismissed',
+                  reason: 'Dismissed by owner during confirmation.',
+                });
+              } else {
+                addKey(ingestion.failedKeysByType, chunkType, stagedIdKey);
+                recordOutcome({
+                  type: chunkType,
+                  identityKey: stagedIdKey,
+                  status: 'failed',
+                  reason: 'Record was not saved.',
+                });
+              }
+            }
+            scrubProposalSaveTask(saveTask);
+            recomputeCounts();
+            persist('module_proposal_resumed');
+          };
+
+          // First reconcile any proposal-initial chunks that just finished on resume
+          // so saved vs dismissed outcomes are recorded before recomputing downstream layers.
+          for (const [saveKey, saveTask] of Object.entries(state.saves ?? {})) {
+            if (!saveTask.outcome || !saveKey.startsWith('proposal-initial:')) continue;
+            const match = /^proposal-initial:([^:]+):chunk-\d+$/.exec(saveKey);
+            if (match) await reconcileSaveTask(saveKey, match[1]);
+          }
+
+          // Execute one dependency layer chunk (<=50 rows) at a time, verifying decrypted readback
+          // and recomputing cross-layer integrity after every owner decision before unblocking children.
+          let ingestionSettled = false;
+          for (let guard = 0; guard < 64; guard++) {
+            const existingByType: Record<string, Array<{ recordId: string; updatedAt: string; data: Record<string, unknown> }>> = {};
+            for (const type of proposal.draft.types) {
+              const liveRows = await this.workspace.capture.records(owner, moduleUri, type.name, context);
+              existingByType[type.name] = liveRows.map(r => ({ recordId: r.id, updatedAt: r.updatedAt, data: r.data }));
+            }
+            const batch = prepareModuleIngestionBatch({
+              draft: proposal.draft,
+              incomingByType: proposal.stagedRows,
+              existingByType,
+              completedKeysByType: ingestion.completedKeysByType,
+              failedKeysByType: ingestion.failedKeysByType,
+              snapshotId: ingestion.snapshotId,
+            });
+            ingestion.rollbackOrder = batch.rollbackOrder;
+
+            if (!batch.chunks.length) {
+              // Record terminal outcomes for any remaining unchanged, blocked/unlinked, or rejected rows.
+              for (const typeName of batch.layerOrder) {
+                const completedSet = new Set(ingestion.completedKeysByType[typeName] ?? []);
+                for (const row of batch.rowsByType[typeName] ?? []) {
+                  const idKey = row.identityKey ?? `idx:${row.index}`;
+                  if (completedSet.has(idKey)) continue;
+                  if (ingestion.outcomes.some(o => o.type === typeName && o.identityKey === idKey)) continue;
+                  if (row.status === 'unchanged') {
+                    recordOutcome({ type: typeName, identityKey: idKey, status: 'unchanged', recordId: row.existingRecordId });
+                  } else if (row.status === 'unlinked') {
+                    recordOutcome({ type: typeName, identityKey: idKey, status: 'blocked', reason: row.issues.map(i => i.message).join(' ') });
+                  } else if (row.status === 'rejected') {
+                    recordOutcome({ type: typeName, identityKey: idKey, status: 'rejected', reason: row.issues.map(i => i.message).join(' ') });
+                  }
+                }
+              }
+              recomputeCounts();
+              persist('module_proposal_resumed');
+              ingestionSettled = true;
+              break;
+            }
+
+            const chunk = batch.chunks[0];
+            const chunkKey = `proposal-initial:${chunk.type}:chunk-${chunk.chunkIndex}`;
+            if (state.saves?.[chunkKey]?.outcome) {
+              // Progress guard: never silently drop rows if a chunk key already has a settled outcome.
+              recomputeCounts();
+              persist('module_proposal_resumed');
+              throw new JobExecutionError(
+                'PROPOSAL_INGESTION_STALLED',
+                `Initial import could not advance past already-settled chunk ${chunkKey}.`,
+                false,
+              );
+            }
+            const chunkCandidates: NonNullable<CaptureInput['candidates']> = chunk.rows.map(row => ({
+              module: moduleUri,
+              path: chunk.type,
+              data: row.normalized!,
+              excerpt: input.text,
+              confidence: 0.99,
+            }));
+
+            // First batch ALWAYS requires explicit owner confirmation, independent of automatic policy.
+            await saveRecords(chunkKey, chunkCandidates, { directRequest: false, requireReview: true });
+            await reconcileSaveTask(chunkKey, chunk.type);
+          }
+          if (!ingestionSettled) {
+            recomputeCounts();
+            persist('module_proposal_resumed');
+            throw new JobExecutionError('PROPOSAL_INGESTION_LIMIT', 'Initial import exceeded maximum chunk steps; preserving saved progress.', false);
+          }
+          // Ensure every proposal-initial save entry has all raw candidate payloads scrubbed from checkpoint.
+          for (const [saveKey, saveTask] of Object.entries(state.saves ?? {})) {
+            if (saveKey.startsWith('proposal-initial:')) scrubProposalSaveTask(saveTask);
+          }
+        }
+        // Clear private staged rows once the first-batch pipeline settles so unused rows are not retained.
+        state.moduleProposal.stagedRows = undefined;
+        state.moduleProposal.resumedDone = true;
+        persist('module_proposal_resumed');
+      }
       if (!state.answer) {
         const skipMemoryScan =
           !state.attachments.length &&
@@ -898,8 +1444,13 @@ export class BackgroundChatService {
         const getAccessStatus = () => accessStatus ??= this.workspace.data(owner, { operation: 'status' }, context).then(status => (prefetchedStatus = status));
         const inTurnPreVetted = inference instanceof GuardedInferenceProvider;
         const tools: InferenceTool[] = [
-          tool('module_directory', 'Find where data belongs. Search with the kind of thing being saved (for example "bill", "budget", "workout"), or omit the query to list every collection by category. Results include notes on what each collection is not for. Supply an exact module URI to see its paths, parent requirements, and (for collections with 1–2 writable paths) inline record schemas; pass module and path together if a multi-path schema was omitted. A live record operation verifies current access.', {
-            query: { type: 'string' }, module: { type: 'string' }, path: { type: 'string' },
+          tool('module_directory', 'Find where data belongs. Search with the kind of thing being saved (for example "bill", "budget", "workout"), or omit the query to list collections by category (paginated via limit/cursor for large directories). Results include notes on what each collection is not for. Supply an exact module URI to see its paths, parent requirements, and (for collections with 1–2 writable paths) inline record schemas; pass path or paths[] (up to 8 paths) together with module to inspect multi-path schemas in one call. A live record operation verifies current access.', {
+            query: { type: 'string' },
+            module: { type: 'string' },
+            path: { type: 'string' },
+            paths: { type: 'array', minItems: 1, maxItems: MAX_BATCH_DESCRIBE_PATHS, items: { type: 'string', maxLength: 256 } },
+            limit: { type: 'integer', minimum: 1, maximum: MAX_DIRECTORY_PAGE_SIZE },
+            cursor: { type: 'string', maxLength: 32 },
           }, [], async args => {
             const [dir, access] = await Promise.all([getDirectory(), getAccessStatus()]);
             return { result: chatModuleDirectory(dir, access.modules ?? [], args) };
@@ -929,30 +1480,39 @@ export class BackgroundChatService {
               return { result: { status: error.status, message: 'Briand will resume this read after wallet approval.' } };
             }
           }),
-          tool('records_save', `Save explicitly requested module records (up to ${MAX_CAPTURE_BATCH_RECORDS} per call; split larger lists across multiple calls) with schema validation, deduplication and confirmed DWN receipts. For nested paths with no existing parent (including composed cross-module parents such as account for account/position in investment-holdings), pass parent: { path, data } to create the parent in its owning module and save all nested records together. Permission or sensitive-data review is handled by Briand. Use practical defaults and do not ask optional follow-up questions.`, { module: { type: 'string' }, path: { type: 'string' }, parentContextId: { type: 'string', description: 'For nested records, the selected direct parent’s contextId.' }, parent: { type: 'object', description: 'Optional new parent record to create before saving these nested records together.', properties: { module: { type: 'string' }, path: { type: 'string' }, data: { type: 'object' } }, required: ['path', 'data'], additionalProperties: false }, records: { type: 'array', minItems: 1, maxItems: MAX_CAPTURE_BATCH_RECORDS, items: { type: 'object' } } }, ['module', 'path', 'records'], async args => {
+          tool('records_save', `Save explicitly requested module records (up to ${MAX_CAPTURE_BATCH_RECORDS} per call; split larger lists across multiple calls) with schema validation, deduplication and confirmed DWN receipts. For nested paths, pass parentContextId when known, parent: { module?, path, data, parentContextId? } to create a new parent together (including a nested parent under an existing grandparent), or omit both to let Briand attach to the matching existing parent or ask the owner to choose. Permission or sensitive-data review is handled by Briand. Use practical defaults and do not ask optional follow-up questions.`, { module: { type: 'string' }, path: { type: 'string' }, parentContextId: { type: 'string', description: 'For nested records, the selected direct parent’s contextId.' }, parent: { type: 'object', description: 'Optional new parent record to create before saving these nested records together. If the parent path is itself nested, pass parent.parentContextId or omit it to let Briand attach to the matching existing grandparent.', properties: { module: { type: 'string' }, path: { type: 'string' }, data: { type: 'object' }, parentContextId: { type: 'string' } }, required: ['path', 'data'], additionalProperties: false }, records: { type: 'array', minItems: 1, maxItems: MAX_CAPTURE_BATCH_RECORDS, items: { type: 'object' } } }, ['module', 'path', 'records'], async args => {
             if (!Array.isArray(args.records) || !args.records.length || args.records.length > MAX_CAPTURE_BATCH_RECORDS || args.records.some(value => !isRecord(value))) throw new JobExecutionError('INVALID_RECORDS', `Provide one to ${MAX_CAPTURE_BATCH_RECORDS} record objects.`, false);
             if (args.parent !== undefined && args.parentContextId !== undefined) return { result: { status: 'invalid_records', message: 'Provide either parentContextId or parent, not both.' } };
-            if (args.parent === undefined && !validRecordParent(String(args.path), args.parentContextId)) return { result: { status: 'parent_required', message: 'Choose an existing parent record or supply parent: { path, data } to create one.' } };
+            const directoryList = await getDirectory();
+            const collection = directoryList.find(entry => entry.bundle.definition.module === String(args.module));
+            const descriptor = collection && captureDescriptors(collection.bundle).find(path => path.path === String(args.path));
+            if (args.parentContextId !== undefined && !validRecordParent(String(args.path), args.parentContextId)) {
+              return { result: { status: 'parent_required', message: 'Choose a valid existing parent record or supply parent: { path, data } to create one.' } };
+            }
+            if (args.parent === undefined && args.parentContextId === undefined && String(args.path).includes('/')) {
+              const parentTarget = collection ? appPathParent(collection.bundle, String(args.path)) : undefined;
+              if (!parentTarget) {
+                return { result: { status: 'parent_required', message: 'Choose an existing parent record or supply parent: { path, data } to create one.' } };
+              }
+            }
             const key = createHash('sha256').update(canonicalJson(args)).digest('hex');
             // A record that does not fit its collection can never be saved, so it must not reach the owner as
             // something to approve: pressing Save on it only brought the same card back. Times given as a clock
             // time are completed with their zone; whatever still does not fit goes back to the model, with the
             // collection's own complaints, to be corrected before anything is shown.
-            const directoryList = await getDirectory();
-            const collection = directoryList.find(entry => entry.bundle.definition.module === String(args.module));
-            const descriptor = collection && captureDescriptors(collection.bundle).find(path => path.path === String(args.path));
             let records = args.records as Record<string, unknown>[];
             if (String(args.module) === IDENTITY_DOCUMENT_MODULE && String(args.path) === 'document' && state.derivedAttachments?.length) {
               records = enrichIdentityDocumentSources(records, state.derivedAttachments);
             }
             if (collection && descriptor?.schema) records = records.map(record => completeDateTimes(record, descriptor.schema, input.timeZone));
-            let parentInput: { module: string; path: string; data: Record<string, unknown> } | undefined;
+            let parentInput: { module: string; path: string; data: Record<string, unknown>; parentContextId?: string } | undefined;
             if (args.parent !== undefined) {
               if (!isRecord(args.parent) || typeof args.parent.path !== 'string' || !isRecord(args.parent.data)
-                || (args.parent.module !== undefined && typeof args.parent.module !== 'string')) {
-                return { result: { status: 'invalid_records', message: 'Provide parent as { path, data }.' } };
+                || (args.parent.module !== undefined && typeof args.parent.module !== 'string')
+                || (args.parent.parentContextId !== undefined && typeof args.parent.parentContextId !== 'string')) {
+                return { result: { status: 'invalid_records', message: 'Provide parent as { module?, path, data, parentContextId? }.' } };
               }
-              const rawParent = args.parent as { module?: string; path: string; data: Record<string, unknown> };
+              const rawParent = args.parent as { module?: string; path: string; data: Record<string, unknown>; parentContextId?: string };
               if (!collection || !descriptor) {
                 return { result: { status: 'invalid_records', message: 'Choose a supported collection and record path from module_directory before calling records_save.' } };
               }
@@ -965,22 +1525,37 @@ export class BackgroundChatService {
               }
               const parentCollection = directoryList.find(entry => entry.bundle.definition.module === parentTarget.module);
               const parentDescriptor = parentCollection && captureDescriptors(parentCollection.bundle).find(path => path.path === parentTarget.path);
-              if (!parentCollection || !parentDescriptor?.supported || !parentDescriptor.schema || parentDescriptor.parentPath) {
+              if (!parentCollection || !parentDescriptor?.supported || !parentDescriptor.schema) {
                 return { result: { status: 'invalid_records', message: `Creating ${parentTarget.path} in ${parentTarget.module} is not supported from chat.` } };
+              }
+              if (rawParent.parentContextId !== undefined) {
+                if (!parentDescriptor.parentPath) {
+                  return { result: { status: 'invalid_records', message: `Root parent path ${parentTarget.path} does not accept parentContextId.` } };
+                }
+                if (!validRecordParent(parentDescriptor.path, rawParent.parentContextId)) {
+                  return { result: { status: 'parent_required', message: `Provide a valid existing grandparent contextId for ${parentTarget.path}, or omit parent.parentContextId to let Briand locate it.` } };
+                }
               }
               const parentData = completeDateTimes(rawParent.data, parentDescriptor.schema, input.timeZone);
               const checkParent = await validateImportedSchema(parentDescriptor.schema, parentCollection.bundle.schemas, parentData);
               if (!checkParent.valid && ++correctionsAsked <= 2) {
                 return { result: { status: 'invalid_records', saved: 0, module: parentTarget.module, path: parentTarget.path, message: 'Nothing was saved. Correct the parent fields and call records_save again.', problems: [{ record: 0, problems: [...new Set(checkParent.errors.map(error => `${error.instancePath || '(parent)'} ${error.message ?? error.keyword}`))].slice(0, 6) }] } };
               }
-              parentInput = { module: parentTarget.module, path: parentTarget.path, data: parentData };
+              parentInput = {
+                module: parentTarget.module,
+                path: parentTarget.path,
+                data: parentData,
+                ...(rawParent.parentContextId ? { parentContextId: rawParent.parentContextId } : {}),
+              };
             }
             // When a turn runs again after the owner's decision, the model sees the same request and tends to
             // save the same records a second time, slightly reworded: the owner then got the card they had just
             // answered. What this turn has already settled (saved, found already present, or dismissed by the
             // owner) is not proposed again. A record is the same when every field the two have in common agrees.
             if (!parentInput) {
-              const settled = Object.values(state.saves ?? {}).filter(save => save.outcome).flatMap(save => save.input.candidates ?? [])
+              const settled = Object.values(state.saves ?? {})
+                .filter(save => save.outcome && (save.outcome.result as { status?: string } | undefined)?.status !== 'parent_setup_required')
+                .flatMap(save => save.input.candidates ?? [])
                 .filter(candidate => candidate.module === String(args.module) && candidate.path === String(args.path) && (candidate.parentContextId ?? undefined) === (args.parentContextId ?? undefined));
               if (settled.length) {
                 const same = (a: Record<string, unknown>, b: Record<string, unknown>) => {
@@ -1006,18 +1581,82 @@ export class BackgroundChatService {
                   problems: problems.slice(0, MAX_CAPTURE_BATCH_RECORDS), ...(example ? { example } : {}),
                   userTimeZone: input.timeZone ?? 'unknown: give each record a timeZone, or ask the user which zone they mean' } };
               }
+              // Pre-validate compiled typed foreign keys (`briand-ref:...`) and horizontal Enbox
+              // RecordReference links before staging reviews so broken IDs return to the model.
+              const accessNow = await getAccessStatus();
+              const authorizedNow = accessNow.modules ?? [];
+              if (!problems.length && authorizedNow.length > 0) {
+                const linkProblems: Array<{ record: number; problems: string[] }> = [];
+                for (const [index, record] of records.entries()) {
+                  const linkIssues = await this.workspace.capture.validateRecordLinks(
+                    owner,
+                    collection.bundle,
+                    String(args.path),
+                    descriptor.schema,
+                    record,
+                    context,
+                    records,
+                    authorizedNow,
+                  );
+                  if (linkIssues.length) {
+                    linkProblems.push({
+                      record: index + 1,
+                      problems: linkIssues.map(issue => `${issue.path} ${issue.message}`).slice(0, 6),
+                    });
+                  }
+                }
+                if (linkProblems.length) {
+                  return {
+                    result: {
+                      status: 'invalid_records',
+                      code: 'CAPTURE_INVALID_REFERENCE',
+                      saved: 0,
+                      message: 'Nothing was saved. One or more referenced IDs do not exist in your authorized collections or belong to a different parent record. Verify existing IDs with module_records and correct the fields.',
+                      problems: linkProblems.slice(0, MAX_CAPTURE_BATCH_RECORDS),
+                    },
+                  };
+                }
+              }
             }
             const candidates: CaptureInput['candidates'] = parentInput
               ? (() => {
                 const rootKey = `parent-${key.slice(0, 16)}`;
                 return [
-                  { key: rootKey, module: parentInput.module, path: parentInput.path, data: parentInput.data, excerpt: input.text, confidence: 0.99 },
+                  {
+                    key: rootKey,
+                    module: parentInput.module,
+                    path: parentInput.path,
+                    ...(parentInput.parentContextId ? { parentContextId: parentInput.parentContextId } : {}),
+                    data: parentInput.data,
+                    excerpt: input.text,
+                    confidence: 0.99,
+                  },
                   ...records.map(data => ({ module: String(args.module), path: String(args.path), parentKey: rootKey, data, excerpt: input.text, confidence: 0.99 })),
                 ];
               })()
               : records.map(data => ({ module: String(args.module), path: String(args.path), parentContextId: args.parentContextId as string | undefined, data, excerpt: input.text, confidence: 0.99 }));
             try { return { result: (await saveRecords(key, candidates, { preVetted: inTurnPreVetted })).result }; }
             catch (error) {
+              if (error instanceof JobExecutionError && error.code === 'PARENT_RECORD_REQUIRED') {
+                const parentSetup = collection ? boundParentSetup(moduleParentSetup(collection.bundle, directoryList.map(entry => entry.bundle)), [String(args.path)], 6_000) : undefined;
+                return {
+                  result: {
+                    status: 'parent_setup_required',
+                    code: 'PARENT_RECORD_REQUIRED',
+                    message: error.message,
+                    ...(parentSetup?.requirements.length ? { parentSetup } : {}),
+                  },
+                };
+              }
+              if (error instanceof JobExecutionError && error.code === 'CAPTURE_INVALID_REFERENCE') {
+                return {
+                  result: {
+                    status: 'invalid_records',
+                    code: 'CAPTURE_INVALID_REFERENCE',
+                    message: error.message,
+                  },
+                };
+              }
               if (!(error instanceof JobWaitError)) throw error;
               waits.push(error);
               return { result: { status: error.status, message: `${error.message} Continue with any other requested saves; the user approves them together.`, ...(isRecord(error.result) ? error.result : {}) } };
@@ -1244,6 +1883,176 @@ export class BackgroundChatService {
                 waits.push(error);
                 return { result: { status: error.status, message: 'Briand is waiting for owner confirmation before deleting these records.', ...(isRecord(error.result) ? error.result : {}) } };
               }
+            },
+          ),
+          tool(
+            'notebook_read',
+            'List notebooks and pages in the user’s Enbox Notebook (compatible with notesd), or read the full decrypted Markdown body of a page by pageContextId.',
+            {
+              notebookContextId: { type: 'string', maxLength: 300, description: 'Optional notebook contextId to list pages inside.' },
+              pageContextId: { type: 'string', maxLength: 600, description: 'Optional page contextId (<notebookId>/<pageId>) to read its full Markdown body.' },
+              query: { type: 'string', maxLength: 200, description: 'Optional case-insensitive filter over notebook names or page titles.' },
+            },
+            [],
+            async args => {
+              const accessNow = await getAccessStatus();
+              if (!accessNow.modules?.includes(NOTEBOOK_PROTOCOL_URI)) {
+                const wait = new JobWaitError(
+                  'waiting_permission',
+                  'CAPTURE_MODULE_ACCESS_REQUIRED',
+                  'Allow Notebook access so Briand can read your notes.',
+                  { permissionRequest: { modules: [NOTEBOOK_PROTOCOL_URI], access: 'write' } },
+                );
+                waits.push(wait);
+                return { result: { status: 'waiting_permission', message: 'Briand will read your Notebook after wallet approval.' } };
+              }
+              const pageContextId = typeof args.pageContextId === 'string' ? args.pageContextId.trim() : '';
+              if (pageContextId) {
+                const res = await this.workspace.data(owner, { operation: 'notebook-read', pageContextId }, context);
+                return { result: { status: 'ok', pageContextId, text: res.notebookPage?.text ?? '', deltaCount: res.notebookPage?.deltaCount ?? 0 } };
+              }
+              const queryText = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+              const nbId = typeof args.notebookContextId === 'string' ? args.notebookContextId.trim() : '';
+              if (nbId) {
+                const pages = await this.workspace.capture.records(owner, NOTEBOOK_PROTOCOL_URI, 'notebook/page', context, undefined, nbId);
+                const activePages = pages
+                  .filter(p => !p.data.trashedAt)
+                  .filter(p => !queryText || String(p.data.title ?? '').toLowerCase().includes(queryText));
+                return {
+                  result: {
+                    status: 'ok',
+                    notebookContextId: nbId,
+                    pages: activePages.slice(0, 50).map(p => ({ id: p.id, contextId: p.contextId, title: p.data.title, updatedAt: p.updatedAt })),
+                  },
+                };
+              }
+              const notebooks = await this.workspace.capture.records(owner, NOTEBOOK_PROTOCOL_URI, 'notebook', context);
+              const out: Array<{ id: string; contextId?: string; name: unknown; pages: Array<{ id: string; contextId?: string; title: unknown; updatedAt: string }> }> = [];
+              for (const nb of notebooks.slice(0, 15)) {
+                const pages = nb.contextId
+                  ? await this.workspace.capture.records(owner, NOTEBOOK_PROTOCOL_URI, 'notebook/page', context, undefined, nb.contextId)
+                  : [];
+                const activePages = pages
+                  .filter(p => !p.data.trashedAt)
+                  .filter(p => !queryText || String(p.data.title ?? '').toLowerCase().includes(queryText) || String(nb.data.name ?? '').toLowerCase().includes(queryText));
+                if (!queryText || String(nb.data.name ?? '').toLowerCase().includes(queryText) || activePages.length > 0) {
+                  out.push({
+                    id: nb.id,
+                    contextId: nb.contextId,
+                    name: nb.data.name,
+                    pages: activePages.slice(0, 25).map(p => ({ id: p.id, contextId: p.contextId, title: p.data.title, updatedAt: p.updatedAt })),
+                  });
+                }
+              }
+              return { result: { status: 'ok', notebooks: out } };
+            },
+          ),
+          tool(
+            'notebook_write',
+            'Create a new page or append/replace Markdown text on an existing page in the user’s Enbox Notebook using native @enbox/crdt/yjs1 deltas (100% interoperable with notesd). For create, pass title and text (and optional notebookContextId); for append or replace, pass pageContextId from notebook_read and text.',
+            {
+              mode: { type: 'string', enum: ['create', 'append', 'replace'], description: 'create a new page, append text to an existing page, or replace an existing page body.' },
+              title: { type: 'string', maxLength: 200, description: 'Required when mode is "create".' },
+              notebookContextId: { type: 'string', maxLength: 300, description: 'Optional notebook contextId for mode "create". Defaults to the existing notebook or creates "Notes".' },
+              pageContextId: { type: 'string', maxLength: 600, description: 'Required when mode is "append" or "replace".' },
+              text: { type: 'string', maxLength: 500000, description: 'Markdown content to write or append.' },
+            },
+            ['mode', 'text'],
+            async args => {
+              const mode = args.mode === 'append' || args.mode === 'replace' ? args.mode : 'create';
+              const text = typeof args.text === 'string' ? args.text : '';
+              const accessNow = await getAccessStatus();
+              if (!accessNow.modules?.includes(NOTEBOOK_PROTOCOL_URI)) {
+                const wait = new JobWaitError(
+                  'waiting_permission',
+                  'CAPTURE_MODULE_ACCESS_REQUIRED',
+                  'Allow Notebook access so Briand can save notes compatible with notesd.',
+                  { permissionRequest: { modules: [NOTEBOOK_PROTOCOL_URI], access: 'write' } },
+                );
+                waits.push(wait);
+                return { result: { status: 'waiting_permission', message: 'Briand will save this note after wallet approval for Notebook.' } };
+              }
+              const opHash = createHash('sha256').update(canonicalJson(args)).digest('hex').slice(0, 24);
+              if (mode === 'create') {
+                const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim().slice(0, 200) : 'Untitled note';
+                let nbContextId = typeof args.notebookContextId === 'string' && args.notebookContextId.trim() ? args.notebookContextId.trim() : '';
+                if (!nbContextId) {
+                  const notebooks = await this.workspace.capture.records(owner, NOTEBOOK_PROTOCOL_URI, 'notebook', context);
+                  if (notebooks.length > 0 && notebooks[0].contextId) {
+                    nbContextId = notebooks[0].contextId;
+                  } else {
+                    const createdNb = await this.workspace.data(
+                      owner,
+                      {
+                        operation: 'commit',
+                        module: NOTEBOOK_PROTOCOL_URI,
+                        path: 'notebook',
+                        operationId: `notebook-default:${context.lease.job.id}:${opHash}`,
+                        data: { name: 'Notes' },
+                      },
+                      context,
+                    );
+                    nbContextId = createdNb.recordId!;
+                  }
+                }
+                const createdPage = await this.workspace.data(
+                  owner,
+                  {
+                    operation: 'commit',
+                    module: NOTEBOOK_PROTOCOL_URI,
+                    path: 'notebook/page',
+                    parentContextId: nbContextId,
+                    operationId: `notebook-page:${context.lease.job.id}:${opHash}`,
+                    data: { title },
+                  },
+                  context,
+                );
+                const pageContextId = `${nbContextId}/${createdPage.recordId!}`;
+                const deltaRes = await this.workspace.data(
+                  owner,
+                  {
+                    operation: 'notebook-write',
+                    operationId: `notebook-delta:${context.lease.job.id}:${opHash}`,
+                    pageContextId,
+                    mode: 'create',
+                    text,
+                  },
+                  context,
+                );
+                return {
+                  result: {
+                    status: 'saved',
+                    notebookContextId: nbContextId,
+                    pageId: createdPage.recordId,
+                    pageContextId,
+                    title,
+                    deltaRecordId: deltaRes.notebookPage?.deltaRecordId,
+                  },
+                };
+              }
+              const pageContextId = typeof args.pageContextId === 'string' ? args.pageContextId.trim() : '';
+              if (!pageContextId || !/^[a-zA-Z0-9]+\/[a-zA-Z0-9]+$/.test(pageContextId)) {
+                return { result: { status: 'invalid_input', message: 'Provide a valid pageContextId from notebook_read for append or replace.' } };
+              }
+              const deltaRes = await this.workspace.data(
+                owner,
+                {
+                  operation: 'notebook-write',
+                  operationId: `notebook-delta:${context.lease.job.id}:${opHash}`,
+                  pageContextId,
+                  mode,
+                  text,
+                },
+                context,
+              );
+              return {
+                result: {
+                  status: 'saved',
+                  pageContextId,
+                  deltaCount: deltaRes.notebookPage?.deltaCount,
+                  deltaRecordId: deltaRes.notebookPage?.deltaRecordId,
+                },
+              };
             },
           ),
           tool('apps_list', 'List the user’s personal apps, their current version IDs, and confirmed published URLs.', {}, [], async () => ({ result: { apps: (await this.workspace.apps(owner)).apps.map(app => ({ appId: app.appId, name: app.name, currentVersion: app.currentVersion, publishedVersion: app.publishedVersion, publishedUrl: app.publishedUrl })) } })),
@@ -1663,6 +2472,60 @@ export class BackgroundChatService {
                 };
               },
             ),
+            tool(
+              'files_save_attachment',
+              'Save an attached file (receipt, lease, manual, photo, PDF, or ID scan) from this conversation into the user’s portable Enbox Files collection (https://enbox.id/modules/files/v1) so any Enbox app can access it, and return a RecordReference ({ recordId, moduleUri, modulePath, contextId }) ready to link inside records_save.',
+              {
+                recordId: { type: 'string', maxLength: 200, description: 'The attachment recordId from conversation_attachments.' },
+                name: { type: 'string', maxLength: 256, description: 'Optional friendly filename.' },
+                description: { type: 'string', maxLength: 500, description: 'Optional short description of the stored file.' },
+              },
+              ['recordId'],
+              async args => {
+                const recordId = typeof args.recordId === 'string' ? args.recordId.trim() : '';
+                const chosen = knownAttachments.get(recordId);
+                if (!chosen) {
+                  return { result: { status: 'not_found', message: 'Choose an attachment recordId listed in conversation_attachments.' } };
+                }
+                const accessNow = await getAccessStatus();
+                if (!accessNow.modules?.includes(FILES_PROTOCOL_URI)) {
+                  const wait = new JobWaitError(
+                    'waiting_permission',
+                    'CAPTURE_MODULE_ACCESS_REQUIRED',
+                    'Allow Files access so Briand can store this file portably in your Enbox wallet.',
+                    { permissionRequest: { modules: [FILES_PROTOCOL_URI], access: 'write' } },
+                  );
+                  waits.push(wait);
+                  return { result: { status: 'waiting_permission', message: 'Briand will save this file after wallet approval for Files.' } };
+                }
+                const saved = await this.workspace.data(
+                  owner,
+                  {
+                    operation: 'promote-attachment-to-file',
+                    operationId: `promote-file:${context.lease.job.id}:${chosen.recordId}`,
+                    attachmentRecordId: chosen.recordId,
+                    ...(typeof args.name === 'string' && args.name.trim() ? { name: args.name.trim() } : { name: chosen.filename }),
+                    ...(typeof args.description === 'string' && args.description.trim() ? { description: args.description.trim() } : {}),
+                  },
+                  context,
+                );
+                if (!saved.fileRef) {
+                  return { result: { status: 'failed', message: 'Could not save the file to Enbox Files.' } };
+                }
+                return {
+                  result: {
+                    status: 'saved',
+                    reference: {
+                      recordId: saved.fileRef.recordId,
+                      moduleUri: FILES_PROTOCOL_URI,
+                      modulePath: 'file',
+                      contextId: saved.fileRef.contextId,
+                    },
+                    file: saved.fileRef,
+                  },
+                };
+              },
+            ),
           ] : []),
           tool(
             'geocode_places',
@@ -1701,6 +2564,705 @@ export class BackgroundChatService {
               };
             },
           ),
+          ...(this.workspace.moduleAuthoringMode === 'enabled' ||
+          (this.workspace.moduleAuthoringMode === 'opt-in' && input.allowModuleAuthoring === true)
+            ? [
+                tool(
+                  'module_propose',
+                  'Propose a new private Enbox collection ONLY when the owner explicitly asked to track or catalog structured data that no existing collection can store without losing units, identity, links, or provenance. Describe versioned types, fields, units, identity keys, update rules, missing-value rules, and typed foreign-key references; maintained code compiles schemas, IDs, closed source provenance ({ kind: "import"|"measurement"|"derived", uri: "https://...", observedAt: "<ISO-8601>" }), and wallet rules. Never call this for one-off answers, explicit no-save requests, bookmarks, or views over existing collections.',
+                  {
+                    draft: {
+                      type: 'object',
+                      description: 'Versioned ModuleDraft (version: 1). Never declare a "source" field; maintained code compiles closed provenance { kind, uri, observedAt } onto each record.',
+                      properties: {
+                        version: { type: 'integer', enum: [1] },
+                        title: { type: 'string', minLength: 2, maxLength: 80 },
+                        purpose: { type: 'string', minLength: 10, maxLength: 400 },
+                        notFor: { type: 'string', minLength: 10, maxLength: 400 },
+                        agentGuidance: { type: 'string', maxLength: 800 },
+                        keywords: { type: 'array', maxItems: 16, items: { type: 'string', maxLength: 40 } },
+                        appViews: { type: 'array', maxItems: 5, items: { type: 'string', enum: ['table', 'board', 'timeline', 'chart', 'cards'] } },
+                        sensitive: { type: 'boolean' },
+                        provenance: { type: 'string', enum: ['required', 'optional'] },
+                        types: {
+                          type: 'array',
+                          minItems: 1,
+                          maxItems: 16,
+                          items: {
+                            type: 'object',
+                            properties: {
+                              name: { type: 'string', description: 'camelCase record type name (e.g. "release", "artifact", "benchmark").' },
+                              oneRecord: { type: 'string', description: 'What one record of this type represents.' },
+                              description: { type: 'string' },
+                              identityKind: { type: 'string', enum: ['entity', 'observation'] },
+                              identity: {
+                                type: 'array',
+                                minItems: 1,
+                                maxItems: 4,
+                                items: { type: 'string' },
+                                description: 'Required scalar field names forming the durable identity key.',
+                              },
+                              updateRule: { type: 'string', description: 'How repeat imports update vs append observations.' },
+                              missingValueRule: { type: 'string', description: 'Omit unknown optional values instead of inventing zeroes.' },
+                              immutable: { type: 'boolean' },
+                              maxSizeBytes: { type: 'integer', minimum: 1024, maximum: 65536 },
+                              fields: {
+                                type: 'array',
+                                minItems: 1,
+                                maxItems: 40,
+                                items: {
+                                  type: 'object',
+                                  properties: {
+                                    name: { type: 'string', description: 'camelCase field name (never "source").' },
+                                    kind: {
+                                      type: 'string',
+                                      enum: ['id', 'text', 'enum', 'integer', 'number', 'boolean', 'date', 'date-time', 'https-url', 'sha256', 'string-array', 'id-array', 'money', 'quantity', 'record-ref'],
+                                    },
+                                    description: { type: 'string' },
+                                    required: { type: 'boolean' },
+                                    unit: { type: 'string', description: 'Explicit unit for numeric/quantity measurements (e.g. "GiB", "percent", "g", "tokens/s").' },
+                                    enum: { type: 'array', minItems: 2, maxItems: 64, items: { type: 'string' } },
+                                    minimum: { type: 'number' },
+                                    maximum: { type: 'number' },
+                                    exclusiveMinimum: { type: 'number' },
+                                    exclusiveMaximum: { type: 'number' },
+                                    minLength: { type: 'integer', minimum: 1 },
+                                    maxLength: { type: 'integer', minimum: 1 },
+                                    minItems: { type: 'integer', minimum: 1 },
+                                    maxItems: { type: 'integer', minimum: 1 },
+                                    missingBehavior: { type: 'string' },
+                                    sensitive: { type: 'boolean' },
+                                    targetModule: {
+                                      type: 'string',
+                                      maxLength: 512,
+                                      description: 'Optional target Enbox module URI for record-ref fields (e.g. https://enbox.id/modules/places/v1).',
+                                    },
+                                    references: {
+                                      type: 'object',
+                                      description: 'Typed foreign-key reference to a target type identity field.',
+                                      properties: {
+                                        type: { type: 'string' },
+                                        field: { type: 'string' },
+                                      },
+                                      required: ['type', 'field'],
+                                      additionalProperties: false,
+                                    },
+                                  },
+                                  required: ['name', 'kind', 'description'],
+                                  additionalProperties: false,
+                                },
+                              },
+                              rules: {
+                                type: 'array',
+                                maxItems: 4,
+                                items: {
+                                  type: 'object',
+                                  properties: {
+                                    kind: { type: 'string', enum: ['unit_bounds', 'require_any_of'] },
+                                    unitField: { type: 'string' },
+                                    valueField: { type: 'string' },
+                                    cases: {
+                                      type: 'array',
+                                      items: {
+                                        type: 'object',
+                                        properties: {
+                                          unit: { type: 'string' },
+                                          minimum: { type: 'number' },
+                                          maximum: { type: 'number' },
+                                          exclusiveMinimum: { type: 'number' },
+                                          exclusiveMaximum: { type: 'number' },
+                                        },
+                                        required: ['unit'],
+                                        additionalProperties: false,
+                                      },
+                                    },
+                                    fields: { type: 'array', items: { type: 'string' } },
+                                    whenAllMissing: { type: 'array', items: { type: 'string' } },
+                                  },
+                                  required: ['kind'],
+                                  additionalProperties: false,
+                                },
+                              },
+                              examples: {
+                                type: 'object',
+                                properties: {
+                                  valid: { type: 'array', items: { type: 'object' } },
+                                  invalid: { type: 'array', items: { type: 'object' } },
+                                },
+                              },
+                            },
+                            required: ['name', 'oneRecord', 'description', 'identityKind', 'identity', 'updateRule', 'missingValueRule', 'fields'],
+                            additionalProperties: false,
+                          },
+                        },
+                      },
+                      required: ['version', 'title', 'purpose', 'notFor', 'types'],
+                      additionalProperties: false,
+                    },
+                    whyExistingFallShort: {
+                      type: 'string',
+                      minLength: 10,
+                      maxLength: 600,
+                      description: 'Plain explanation of what existing collections would lose.',
+                    },
+                    alternatives: {
+                      type: 'array',
+                      minItems: 1,
+                      maxItems: 5,
+                      items: {
+                        type: 'object',
+                        properties: {
+                          module: { type: 'string', maxLength: 512 },
+                          label: { type: 'string', maxLength: 120 },
+                          whyInsufficient: { type: 'string', maxLength: 400 },
+                          lostInformation: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', maxLength: 200 } },
+                        },
+                        required: ['module', 'label', 'whyInsufficient', 'lostInformation'],
+                        additionalProperties: false,
+                      },
+                    },
+                    evolveModuleUri: {
+                      type: 'string',
+                      maxLength: 512,
+                      description: 'Optional URI of an existing private collection (https://briand.app/modules/private/<id>/v<N>) to evolve to v<N+1> when the owner asks to extend or revise its schema.',
+                    },
+                    origins: {
+                      type: 'array',
+                      maxItems: 12,
+                      items: { type: 'string', maxLength: 512 },
+                    },
+                    expectedSizeNote: { type: 'string', maxLength: 240 },
+                    stagedRows: {
+                      type: 'object',
+                      description: 'Optional bounded map (<=250 rows total) of typeName -> rows[] staged privately for explicit owner confirmation after collection creation. Each row MUST match its schema and include closed source: { kind: "import" | "measurement" | "derived", uri: "https://...", observedAt: "<ISO-8601 date-time>" }.',
+                      additionalProperties: {
+                        type: 'array',
+                        items: { type: 'object' },
+                      },
+                    },
+                  },
+                  ['draft', 'whyExistingFallShort', 'alternatives'],
+                  async args => {
+                    if (state.moduleProposal?.status === 'imported' || state.moduleProposal?.status === 'use_existing') {
+                      return {
+                        result: {
+                          status: 'already_settled',
+                          module: state.moduleProposal.selectedExistingModule ?? state.moduleProposal.bundle.definition.module,
+                          message: 'The collection decision was already settled in this turn.',
+                        },
+                      };
+                    }
+                    // Keep at most one pending proposal per turn: replay ONLY exact matches and defer changed/different ones.
+                    if (state.moduleProposal && (state.moduleProposal.status === 'pending' || state.moduleProposal.status === 'importing')) {
+                      const existingProposal = state.moduleProposal;
+                      const compiledIncoming = await compileModuleDraft(args.draft, {
+                        opaqueId: existingProposal.opaqueId,
+                        schemaVersion: existingProposal.schemaVersion,
+                      });
+                      const sameStaged =
+                        args.stagedRows === undefined
+                          ? existingProposal.stagedRows === undefined
+                          : existingProposal.stagedRows !== undefined &&
+                            canonicalJson(args.stagedRows) === canonicalJson(existingProposal.stagedRows);
+                      const sameProposal =
+                        compiledIncoming.ok &&
+                        compiledIncoming.compiled.proposalHash === existingProposal.proposalHash &&
+                        compiledIncoming.compiled.contractHash === existingProposal.contractHash &&
+                        sameStaged;
+                      if (!waits.some(w => w.code === MODULE_PROPOSAL_WAIT_CODE)) {
+                        waits.push(
+                          new JobWaitError(
+                            'waiting_review',
+                            MODULE_PROPOSAL_WAIT_CODE,
+                            `Review the proposed private collection “${existingProposal.summary.title}” before creating it.`,
+                            { moduleProposal: existingProposal.summary },
+                          ),
+                        );
+                      }
+                      if (sameProposal) {
+                        return {
+                          result: {
+                            status: 'waiting_review',
+                            proposalId: existingProposal.proposalId,
+                            moduleUri: existingProposal.summary.moduleUri,
+                            message: 'This collection proposal is already waiting for the owner to inspect, edit, or approve.',
+                          },
+                        };
+                      }
+                      return {
+                        result: {
+                          status: 'proposal_already_pending',
+                          proposalId: existingProposal.proposalId,
+                          title: existingProposal.summary.title,
+                          message: `One private collection proposal (“${existingProposal.summary.title}”) is already waiting for the owner in this turn. Finish or cancel it before proposing another collection.`,
+                        },
+                      };
+                    }
+                    // Hard-enforce the 1-repair cap: after 2 failed attempts (initial + 1 repair), refuse further compiles in this turn.
+                    if ((state.moduleProposalRepairs ?? 0) >= 2) {
+                      return {
+                        result: {
+                          status: 'draft_failed',
+                          message: 'Collection draft already failed after one repair in this turn. Present your research findings plainly instead.',
+                        },
+                      };
+                    }
+                    if (hasExplicitNoSaveNegation(input.text)) {
+                      return {
+                        result: {
+                          status: 'not_requested',
+                          message: 'The owner explicitly asked not to save or store records; answer directly without proposing a collection.',
+                        },
+                      };
+                    }
+                    return this.workspace.withModuleAuthoringLock(owner, async () => {
+                      const [freshDir, access] = await Promise.all([
+                        this.workspace.capture.directory(owner, context),
+                        getAccessStatus(),
+                      ]);
+                      resolvedDirectory = prefetchedDirectory = freshDir;
+                      const activeDrafts = this.workspace.coordinator.jobs.listActiveModuleProposalDrafts(owner);
+                      const rawDraft = isRecord(args.draft) ? args.draft : {};
+                      const draftTypes = Array.isArray(rawDraft.types) ? rawDraft.types.filter(isRecord) : [];
+                      const draftFields = draftTypes.flatMap(t =>
+                        Array.isArray(t.fields) ? t.fields.filter(isRecord).map(f => String(f.name ?? '')).filter(Boolean) : [],
+                      );
+                      const draftUnits = draftTypes.flatMap(t =>
+                        Array.isArray(t.fields) ? t.fields.filter(isRecord).map(f => (typeof f.unit === 'string' ? f.unit : '')).filter(Boolean) : [],
+                      );
+                      const draftIdentity = draftTypes.flatMap(t =>
+                        Array.isArray(t.identity) ? t.identity.filter((x): x is string => typeof x === 'string') : [],
+                      );
+                      const draftRelationships = draftTypes.flatMap(t =>
+                        Array.isArray(t.fields)
+                          ? t.fields
+                              .filter(f => isRecord(f) && isRecord(f.references))
+                              .map(f => `${String(t.name ?? '')}.${String(f.name ?? '')}->${String((f.references as Record<string, unknown>).type ?? '')}.${String((f.references as Record<string, unknown>).field ?? '')}`)
+                          : [],
+                      );
+
+                      const rawEvolveUri = typeof args.evolveModuleUri === 'string' ? args.evolveModuleUri.trim() : '';
+                      let evolveOpaqueId: string | undefined;
+                      let evolveNextVersion: number | undefined;
+                      let evolveTargetUri: string | undefined;
+                      let evolveExistingBundle: DirectoryModule['bundle'] | undefined;
+                      if (rawEvolveUri) {
+                        const evolveMatch = /^https:\/\/briand\.app\/modules\/private\/([a-z0-9][a-z0-9_-]{11,47})(?:\/v(\d+))?$/.exec(rawEvolveUri);
+                        const existingPrivate = evolveMatch
+                          ? freshDir.find(entry => entry.bundle.source === 'imported' && entry.bundle.definition.module === rawEvolveUri)
+                          : undefined;
+                        if (!evolveMatch || !existingPrivate) {
+                          return {
+                            result: {
+                              status: 'invalid_draft',
+                              diagnostics: [{
+                                path: '/evolveModuleUri',
+                                message: 'evolveModuleUri must name an existing imported private collection URI (https://briand.app/modules/private/<id> or .../v<N>).',
+                              }],
+                              message: 'Inspect existing private collections with module_directory before supplying evolveModuleUri.',
+                            },
+                          };
+                        }
+                        evolveOpaqueId = evolveMatch[1];
+                        evolveTargetUri = rawEvolveUri;
+                        evolveExistingBundle = existingPrivate.bundle;
+                        const versionedPrefix = `https://briand.app/modules/private/${evolveOpaqueId}/v`;
+                        let maxVer = evolveMatch[2] ? Number(evolveMatch[2]) : 1;
+                        for (const entry of freshDir) {
+                          const modUri = entry.bundle.definition.module;
+                          if (!modUri.startsWith(versionedPrefix)) continue;
+                          const ver = Number(modUri.slice(versionedPrefix.length));
+                          if (Number.isInteger(ver) && ver > maxVer) maxVer = ver;
+                        }
+                        evolveNextVersion = maxVer + 1;
+                      }
+
+                      // Evaluate the owner's request with decideModuleFit before compiling a proposal:
+                      // block general/no-save turns, route multi-collection views, and reuse fitting
+                      // collections (even when missing wallet grants or parent records).
+                      const queryDecision = decideModuleFit(
+                        { query: input.text },
+                        {
+                          directory: freshDir,
+                          authorizedModules: access.modules ?? [],
+                          existingDrafts: activeDrafts,
+                        },
+                      );
+                      if (queryDecision.outcome === 'answer_only') {
+                        return {
+                          result: {
+                            status: 'not_requested',
+                            message: queryDecision.reason,
+                          },
+                        };
+                      }
+                      if (queryDecision.outcome === 'clarify') {
+                        const explicitPersistenceVerb =
+                          /\b(?:create|build|design|make|propose|track|catalog|catalogue|log|store|save|keep|maintain|collect)\b/i.test(input.text) &&
+                          !/\b(?:keep this paper|save this link)\b/i.test(input.text);
+                        if (!explicitPersistenceVerb) {
+                          return {
+                            result: {
+                              status: 'clarify_first',
+                              question: queryDecision.clarifyingQuestion,
+                              ...(queryDecision.alternatives?.length ? { alternatives: queryDecision.alternatives } : {}),
+                              message: queryDecision.reason,
+                            },
+                          };
+                        }
+                      }
+                      if (queryDecision.outcome === 'view' && queryDecision.selectedModules?.length) {
+                        return {
+                          result: {
+                            status: 'use_view',
+                            modules: queryDecision.selectedModules.map(m => ({
+                              module: m.module,
+                              label: m.label,
+                              ...(m.setupRequired ? { setupRequired: m.setupRequired } : {}),
+                            })),
+                            message: queryDecision.reason,
+                          },
+                        };
+                      }
+                      if (queryDecision.outcome === 'reuse' && queryDecision.selectedModules?.length) {
+                        const primary = queryDecision.selectedModules[0];
+                        const draftAwareDecision = decideModuleFit(
+                          {
+                            query: input.text,
+                            unitOfRecord: typeof rawDraft.purpose === 'string' ? rawDraft.purpose : undefined,
+                            requiredFields: draftFields.length ? draftFields : undefined,
+                            requiredUnits: draftUnits.length ? draftUnits : undefined,
+                            identityHints: draftIdentity.length ? draftIdentity : undefined,
+                            relationships: draftRelationships.length ? draftRelationships : undefined,
+                          },
+                          {
+                            directory: freshDir,
+                            authorizedModules: access.modules ?? [],
+                            existingDrafts: activeDrafts,
+                          },
+                        );
+                        const builtInExplicitlyMatches =
+                          primary.source === 'catalog' &&
+                          (draftAwareDecision.outcome === 'reuse' ||
+                            input.text.toLowerCase().includes(primary.label.toLowerCase()) ||
+                            Boolean(primary.setupRequired?.parentRequired) ||
+                            /\bhttps?:\/\/\S+/i.test(input.text));
+                        const evolvingThisImported = Boolean(
+                          evolveTargetUri && primary.source === 'imported' && (
+                            primary.module === evolveTargetUri ||
+                            (evolveOpaqueId && (
+                              primary.module === `https://briand.app/modules/private/${evolveOpaqueId}` ||
+                              primary.module.startsWith(`https://briand.app/modules/private/${evolveOpaqueId}/v`)
+                            ))
+                          ),
+                        );
+                        if ((primary.source === 'imported' && !evolvingThisImported) || builtInExplicitlyMatches) {
+                          return {
+                            result: {
+                              status: 'reuse_existing',
+                              module: primary.module,
+                              label: primary.label,
+                              ...(primary.setupRequired ? { setupRequired: primary.setupRequired } : {}),
+                              message: primary.setupRequired?.missingGrant
+                                ? `${primary.label} already fits this request and only needs wallet access. Use module_directory / records_save to request access instead of proposing a new collection.`
+                                : primary.setupRequired?.parentRequired
+                                  ? `${primary.label} already fits this request after setting up its parent (${primary.setupRequired.parentRequired.label}). Use records_save instead of proposing a new collection.`
+                                  : `Existing collection “${primary.label}” already fits this request. Inspect it with module_directory and reuse it instead of proposing a duplicate.`,
+                            },
+                          };
+                        }
+                      }
+
+                      const overlaps = findModuleOverlaps(
+                        {
+                          title: typeof rawDraft.title === 'string' ? rawDraft.title : undefined,
+                          purpose: typeof rawDraft.purpose === 'string' ? rawDraft.purpose : undefined,
+                          query: input.text,
+                          paths: draftTypes.map(t => ({
+                            name: typeof t.name === 'string' ? t.name : '',
+                            oneRecord: typeof t.oneRecord === 'string' ? t.oneRecord : undefined,
+                            identity: Array.isArray(t.identity) ? t.identity.filter((x): x is string => typeof x === 'string') : [],
+                            fields: Array.isArray(t.fields)
+                              ? t.fields.filter(isRecord).map(f => String(f.name ?? '')).filter(Boolean)
+                              : [],
+                            units: Array.isArray(t.fields)
+                              ? t.fields.filter(isRecord).map(f => (typeof f.unit === 'string' ? f.unit : '')).filter(Boolean)
+                              : [],
+                          })),
+                        },
+                        freshDir,
+                        activeDrafts,
+                        state.moduleProposal?.proposalId,
+                      );
+                      const strongImported = overlaps.find(
+                        m => m.source === 'imported' && m.strong && m.module
+                          && (!evolveTargetUri || (
+                            m.module !== evolveTargetUri && !(evolveOpaqueId && (
+                              m.module === `https://briand.app/modules/private/${evolveOpaqueId}` ||
+                              m.module.startsWith(`https://briand.app/modules/private/${evolveOpaqueId}/v`)
+                            ))
+                          )),
+                      );
+                      if (strongImported) {
+                        return {
+                          result: {
+                            status: 'reuse_existing',
+                            module: strongImported.module,
+                            label: strongImported.label,
+                            reasons: strongImported.similarityReasons,
+                            message: `An existing private collection (“${strongImported.label}”, ${strongImported.module}) already matches this domain. Inspect it with module_directory to reuse it, or pass evolveModuleUri: "${strongImported.module}" if the owner asked to evolve its schema to the next version.`,
+                          },
+                        };
+                      }
+                      const strongDraft = overlaps.find(m => m.source === 'draft' && m.strong);
+                      if (strongDraft) {
+                        return {
+                          result: {
+                            status: 'existing_draft',
+                            proposalId: strongDraft.id,
+                            label: strongDraft.label,
+                            message: `A pending collection proposal (“${strongDraft.label}”) is already awaiting owner review.`,
+                          },
+                        };
+                      }
+                      const opaqueId = evolveOpaqueId ?? state.moduleProposal?.opaqueId;
+                      let upgradeMode: 'in_place_additive' | 'breaking_new_uri' | undefined;
+                      let breakingReasons: string[] | undefined;
+                      let compiledResult = await compileModuleDraft(args.draft, {
+                        ...(opaqueId ? { opaqueId } : {}),
+                        ...(evolveTargetUri ? { moduleUriOverride: evolveTargetUri } : {}),
+                      });
+                      if (compiledResult.ok && evolveExistingBundle && evolveTargetUri) {
+                        const additiveCheck = isStrictlyAdditiveUpgrade(evolveExistingBundle, compiledResult.compiled.bundle);
+                        if (additiveCheck.additive) {
+                          upgradeMode = 'in_place_additive';
+                        } else {
+                          upgradeMode = 'breaking_new_uri';
+                          breakingReasons = additiveCheck.reasons;
+                          compiledResult = await compileModuleDraft(args.draft, {
+                            ...(opaqueId ? { opaqueId } : {}),
+                            ...(evolveNextVersion ? { schemaVersion: evolveNextVersion } : {}),
+                          });
+                        }
+                      }
+                      if (!compiledResult.ok) {
+                        const repairs = (state.moduleProposalRepairs ?? 0) + 1;
+                        state.moduleProposalRepairs = repairs;
+                        persist('answering');
+                        return {
+                          result: {
+                            status: repairs <= 1 ? 'invalid_draft' : 'draft_failed',
+                            diagnostics: compiledResult.diagnostics,
+                            message:
+                              repairs <= 1
+                                ? 'Fix the listed schema diagnostics and call module_propose once more.'
+                                : 'Could not compile a valid collection draft after one repair. Preserve and present your research findings plainly instead.',
+                          },
+                        };
+                      }
+                      const verified = await verifyCompiledModule(compiledResult.compiled, validateImportedSchema);
+                      if (!verified.valid) {
+                        const repairs = (state.moduleProposalRepairs ?? 0) + 1;
+                        state.moduleProposalRepairs = repairs;
+                        persist('answering');
+                        return {
+                          result: {
+                            status: repairs <= 1 ? 'invalid_draft' : 'draft_failed',
+                            diagnostics: verified.diagnostics,
+                            message:
+                              repairs <= 1
+                                ? 'Fix the listed schema validation errors and call module_propose once more.'
+                                : 'Compiled schema verification failed after one repair. Present your research findings plainly instead.',
+                          },
+                        };
+                      }
+                      if (this.options.safety) {
+                        const verdict = await this.options.safety.check({
+                          stage: 'tool',
+                          intent: 'Screen a proposed private collection definition for disallowed content or embedded credentials.',
+                          content: {
+                            title: compiledResult.compiled.draft.title,
+                            purpose: compiledResult.compiled.draft.purpose,
+                            notFor: compiledResult.compiled.draft.notFor,
+                            types: compiledResult.compiled.draft.types.map(t => ({
+                              name: t.name,
+                              oneRecord: t.oneRecord,
+                              fields: t.fields.map(f => ({ name: f.name, description: f.description })),
+                            })),
+                          },
+                          signal: context.signal,
+                        });
+                        if (!verdict.allowed) {
+                          return { result: { status: 'blocked', message: 'This collection proposal could not pass hosted safety checks.' } };
+                        }
+                      }
+                      let stagedRows: Record<string, Record<string, unknown>[]> | undefined;
+                      let stagedRowCount = 0;
+                      const MAX_STAGED_PROPOSAL_ROWS = 250;
+                      if (args.stagedRows !== undefined) {
+                        if (!isRecord(args.stagedRows)) {
+                          const repairs = (state.moduleProposalRepairs ?? 0) + 1;
+                          state.moduleProposalRepairs = repairs;
+                          persist('answering');
+                          return {
+                            result: {
+                              status: repairs <= 1 ? 'invalid_draft' : 'draft_failed',
+                              diagnostics: [{ path: '/stagedRows', message: 'stagedRows must be an object mapping typeName to an array of row objects.' }],
+                              message:
+                                repairs <= 1
+                                  ? 'Fix stagedRows and call module_propose once more.'
+                                  : 'Staged rows remained invalid after one repair. Present your research findings plainly instead.',
+                            },
+                          };
+                        }
+                        const rawStaged: Record<string, Record<string, unknown>[]> = {};
+                        const stagedDiagnostics: Array<{ path: string; message: string }> = [];
+                        let incomingTotal = 0;
+                        for (const [typeName, rawList] of Object.entries(args.stagedRows)) {
+                          if (!Array.isArray(rawList)) {
+                            stagedDiagnostics.push({ path: `/stagedRows/${typeName}`, message: `stagedRows.${typeName} must be an array.` });
+                            continue;
+                          }
+                          const rows: Record<string, unknown>[] = [];
+                          for (const [rowIdx, rowVal] of rawList.entries()) {
+                            if (!isRecord(rowVal)) {
+                              stagedDiagnostics.push({ path: `/stagedRows/${typeName}/${rowIdx}`, message: 'Each staged row must be a JSON object.' });
+                              continue;
+                            }
+                            rows.push(rowVal);
+                          }
+                          incomingTotal += rows.length;
+                          if (rows.length) rawStaged[typeName] = rows;
+                        }
+                        if (incomingTotal > MAX_STAGED_PROPOSAL_ROWS) {
+                          stagedDiagnostics.push({
+                            path: '/stagedRows',
+                            message: `At most ${MAX_STAGED_PROPOSAL_ROWS} initial rows can be staged in one proposal (received ${incomingTotal}). Split larger imports into explicit follow-up batches instead of truncating silently.`,
+                          });
+                        }
+                        const batch = prepareModuleIngestionBatch({
+                          draft: compiledResult.compiled.draft,
+                          incomingByType: rawStaged,
+                        });
+                        for (const unknownType of batch.unknownTypes) {
+                          stagedDiagnostics.push({
+                            path: `/stagedRows/${unknownType}`,
+                            message: `Unknown record type "${unknownType}" in stagedRows. Valid types: ${compiledResult.compiled.draft.types.map(t => t.name).join(', ')}.`,
+                          });
+                        }
+                        const descriptors = new Map(captureDescriptors(compiledResult.compiled.bundle).map(d => [d.path, d]));
+                        const validated: Record<string, Record<string, unknown>[]> = {};
+                        for (const typeName of batch.layerOrder) {
+                          const desc = descriptors.get(typeName);
+                          const rows: Record<string, unknown>[] = [];
+                          for (const row of batch.rowsByType[typeName] ?? []) {
+                            if (row.status === 'rejected' || row.status === 'unlinked' || !row.normalized) {
+                              stagedDiagnostics.push({
+                                path: `/stagedRows/${typeName}/${row.index}`,
+                                message: row.issues.map(i => i.message).join(' ') || 'Row failed validation or referential integrity.',
+                              });
+                              continue;
+                            }
+                            if (desc?.schema) {
+                              const schemaCheck = await validateImportedSchema(desc.schema, compiledResult.compiled.bundle.schemas, row.normalized);
+                              if (!schemaCheck.valid) {
+                                stagedDiagnostics.push({
+                                  path: `/stagedRows/${typeName}/${row.index}`,
+                                  message: schemaCheck.errors.map(e => `${e.instancePath || '(record)'} ${e.message ?? e.keyword}`).slice(0, 4).join('; '),
+                                });
+                                continue;
+                              }
+                            }
+                            rows.push(row.normalized);
+                            stagedRowCount += 1;
+                          }
+                          if (rows.length) validated[typeName] = rows;
+                        }
+                        if (stagedDiagnostics.length) {
+                          const repairs = (state.moduleProposalRepairs ?? 0) + 1;
+                          state.moduleProposalRepairs = repairs;
+                          persist('answering');
+                          return {
+                            result: {
+                              status: repairs <= 1 ? 'invalid_draft' : 'draft_failed',
+                              diagnostics: stagedDiagnostics.slice(0, 20),
+                              message:
+                                repairs <= 1
+                                  ? 'One or more staged rows failed schema or link validation. Fix or remove invalid rows and call module_propose once more.'
+                                  : 'Staged initial rows failed validation after one repair. Present your research findings plainly instead.',
+                            },
+                          };
+                        }
+                        if (stagedRowCount > 0) stagedRows = validated;
+                      }
+                      const nowIso = new Date().toISOString();
+                      const proposalId = state.moduleProposal?.proposalId ?? `prop-${createHash('sha256').update(`${context.lease.job.id}:${compiledResult.compiled.opaqueId}`).digest('hex').slice(0, 20)}`;
+                      const alternatives = Array.isArray(args.alternatives)
+                        ? args.alternatives
+                            .filter(isRecord)
+                            .slice(0, 5)
+                            .map(alt => ({
+                              module: String(alt.module ?? ''),
+                              label: String(alt.label ?? ''),
+                              whyInsufficient: String(alt.whyInsufficient ?? ''),
+                              lostInformation: Array.isArray(alt.lostInformation)
+                                ? alt.lostInformation.filter((item): item is string => typeof item === 'string').slice(0, 8)
+                                : [],
+                            }))
+                        : [];
+                      const summary = buildModuleProposalSummary(compiledResult.compiled, {
+                        proposalId,
+                        jobId: context.lease.job.id,
+                        revision: 1,
+                        whyExistingFallShort: String(args.whyExistingFallShort ?? ''),
+                        alternatives,
+                        overlappingModules: overlaps.filter(m => m.source !== 'catalog'),
+                        origins: Array.isArray(args.origins) ? args.origins.filter((o): o is string => typeof o === 'string') : undefined,
+                        expectedSizeNote: typeof args.expectedSizeNote === 'string' ? args.expectedSizeNote : undefined,
+                        stagedRowCount: stagedRowCount || undefined,
+                        ...(upgradeMode ? { upgradeMode } : {}),
+                        ...(breakingReasons?.length ? { breakingReasons } : {}),
+                        status: 'pending',
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      });
+                      state.moduleProposal = {
+                        proposalId,
+                        opaqueId: compiledResult.compiled.opaqueId,
+                        schemaVersion: compiledResult.compiled.schemaVersion,
+                        revision: 1,
+                        draft: compiledResult.compiled.draft,
+                        bundle: compiledResult.compiled.bundle,
+                        proposalHash: compiledResult.compiled.proposalHash,
+                        contractHash: compiledResult.compiled.contractHash,
+                        summary,
+                        ...(stagedRows ? { stagedRows } : {}),
+                        status: 'pending',
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      };
+                      persist('module_proposal_prepared');
+                      waits.push(
+                        new JobWaitError(
+                          'waiting_review',
+                          MODULE_PROPOSAL_WAIT_CODE,
+                          `Review the proposed private collection “${summary.title}” before creating it.`,
+                          { moduleProposal: summary },
+                        ),
+                      );
+                      return {
+                        result: {
+                          status: 'waiting_review',
+                          proposalId,
+                          moduleUri: summary.moduleUri,
+                          message: 'The proposal is waiting for the owner to inspect, edit, or approve it privately. Briefly summarize what you proposed and why existing collections fell short.',
+                        },
+                      };
+                    });
+                  },
+                ),
+              ]
+            : []),
           ...(this.options.webFetchTool ? [this.options.webFetchTool()] : []),
           ...(this.options.searchTools?.() ?? []),
         ];
@@ -1715,6 +3277,7 @@ export class BackgroundChatService {
           const collectionLabel = labelForModule(toolRun.arguments?.module);
           switch (toolRun.name) {
             case 'module_directory': return 'Checking your collections';
+            case 'module_propose': return 'Designing private collection';
             case 'module_records': return collectionLabel ? `Checking ${collectionLabel}` : 'Reading your records';
             case 'records_save': return collectionLabel ? `Saving to ${collectionLabel}` : 'Saving records';
             case 'records_update': return collectionLabel ? `Updating ${collectionLabel}` : 'Updating records';
@@ -1724,6 +3287,9 @@ export class BackgroundChatService {
             case 'app_publish': return 'Publishing app';
             case 'generate_image': return 'Generating image';
             case 'attachment_inspect': return 'Inspecting attached file';
+            case 'files_save_attachment': return 'Saving file to Enbox Files';
+            case 'notebook_read': return 'Reading Notebook';
+            case 'notebook_write': return 'Updating Notebook';
             case 'geocode_places': return 'Locating venues';
             case 'web_fetch': return 'Reading web page';
             case 'web_search': return 'Searching the web';
@@ -1734,9 +3300,54 @@ export class BackgroundChatService {
         // A turn that stopped for the owner's approval has already done its looking up. When it runs again with
         // those records settled, it writes its reply from what it found then: it does not search a second time
         // (live, that took 78 seconds after Save had been pressed) and cannot arrive at different findings.
-        const finishing = saved.length > 0 && typeof state.draft?.content === 'string' && state.draft.content.trim().length > 0;
-        if (finishing) messages.push({ role: 'assistant', content: state.draft!.content },
-          { role: 'user', content: 'Those records are now settled, as the outcomes above say. Finish your reply to my request from what you already found: say what was saved. Do not look anything up again.' });
+        const proposalSettled =
+          state.moduleProposal?.status === 'imported' && state.moduleProposal.resumedDone === true;
+        const proposalUseExisting = state.moduleProposal?.status === 'use_existing';
+        const finishing =
+          (saved.length > 0 || proposalSettled) &&
+          typeof state.draft?.content === 'string' &&
+          state.draft.content.trim().length > 0;
+        if (finishing) {
+          let settledNote: string;
+          if (proposalSettled) {
+            const prop = state.moduleProposal!;
+            const counts = prop.ingestionState?.counts;
+            const verifiedSaved = counts?.saved ?? 0;
+            const verifiedUnchanged = counts?.unchanged ?? 0;
+            const verifiedDismissed = counts?.dismissed ?? 0;
+            const verifiedBlocked = counts?.blocked ?? 0;
+            const verifiedRejected = counts?.rejected ?? 0;
+            const verifiedFailed = counts?.failed ?? 0;
+            const outcomeSummary = counts
+              ? `${verifiedSaved} saved, ${verifiedUnchanged} unchanged, ${verifiedDismissed} dismissed, ${verifiedBlocked} blocked due to missing or dismissed parent, ${verifiedRejected} rejected, ${verifiedFailed} failed`
+              : 'no initial rows were staged';
+            if (verifiedSaved > 0 || verifiedUnchanged > 0) {
+              settledNote = `The private collection “${prop.draft.title}” (${prop.bundle.definition.module}) is now created and authorized. Verified initial batch outcome: ${outcomeSummary}. Report only these exact verified counts plainly (never claim dismissed, blocked, or failed records were saved) and offer to build a read-only comparison app over its ${prop.draft.types.map(t => t.name).join(', ')} paths (with sample data and no external data sources). Do not look anything up again.`;
+            } else {
+              settledNote = `The private collection “${prop.draft.title}” (${prop.bundle.definition.module}) is now created and authorized, and NO initial records were saved (${outcomeSummary}). State clearly that no records were saved yet and that the collection is ready whenever the user wants to add records. Do not claim any records were saved and do not look anything up again.`;
+            }
+          } else {
+            settledNote = 'Those records are now settled, as the outcomes above say. Finish your reply to my request from what you already found: say what was saved. Do not look anything up again.';
+          }
+          messages.push({ role: 'assistant', content: state.draft!.content }, { role: 'user', content: settledNote });
+        } else if (proposalUseExisting && state.moduleProposal?.selectedExistingModule) {
+          messages.push({
+            role: 'user',
+            content: `Instead of creating a new collection, use my existing collection ${state.moduleProposal.selectedExistingModule} to finish my request.`,
+          });
+        } else {
+          const parentSetupNeeded = Object.values(state.saves ?? {})
+            .map(save => save.outcome?.result)
+            .filter((res): res is { status: 'parent_setup_required'; message?: string } =>
+              isRecord(res) && res.status === 'parent_setup_required',
+            );
+          if (parentSetupNeeded.length) {
+            messages.push({
+              role: 'user',
+              content: `Access was granted, but saving could not proceed because a required parent record does not exist yet: ${parentSetupNeeded.map(p => p.message || 'Create or choose a parent record first.').join(' ')} Either call records_save with parent: { path, data } if the parent details were provided, or explain clearly what parent record is needed first.`,
+            });
+          }
+        }
         const disableReasoning = finishing || (
           !state.attachments.length &&
           !saved.length &&
@@ -1841,18 +3452,27 @@ export class BackgroundChatService {
         state.answerCreatedAt ??= new Date(Math.max(Date.now(), Date.parse(String(state.userMessage!.data.createdAt)) + 1)).toISOString();
         persist('reply_prepared');
         const savedModules = new Set<string>();
-        const savedReceipts: Array<{ operationId: string; module: string; path?: string; status: 'saved' | 'duplicate' | 'deleted' }> = [];
+        const savedReceipts: Array<{ operationId: string; module: string; path?: string; operation?: 'create' | 'update' | 'delete'; status: 'saved' | 'duplicate' | 'deleted' }> = [];
+        const seenOperationIds = new Set<string>();
         for (const save of Object.values(state.saves ?? {})) {
           const result = save.outcome?.result;
           if (!isRecord(result) || !Array.isArray(result.records)) continue;
           for (const record of result.records) {
             if (isRecord(record) && typeof record.module === 'string' && (record.status === 'saved' || record.status === 'duplicate' || record.status === 'deleted')) {
               savedModules.add(record.module);
-              if (typeof record.candidateId === 'string' && savedReceipts.length < 50) {
+              if (typeof record.candidateId === 'string' && record.candidateId && !seenOperationIds.has(record.candidateId) && savedReceipts.length < 50) {
+                seenOperationIds.add(record.candidateId);
+                const operation =
+                  record.operation === 'create' || record.operation === 'update' || record.operation === 'delete'
+                    ? record.operation
+                    : record.status === 'deleted'
+                      ? 'delete'
+                      : undefined;
                 savedReceipts.push({
                   operationId: record.candidateId,
                   module: record.module,
                   ...(typeof record.path === 'string' ? { path: record.path } : {}),
+                  ...(operation ? { operation } : {}),
                   status: record.status,
                 });
               }

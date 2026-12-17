@@ -66,11 +66,21 @@ test('routine capture saves under consent, deduplicates across channels, and req
     const repeat = submit('mcp-message-1', { symbol: 'EXAMPLE', status: 'watching' }, 'Add EXAMPLE to my watchlist.', 'mcp');
     await until(() => ledger.get(f.owner.did.uri, repeat.id).status === 'succeeded');
     assert.equal((ledger.get(f.owner.did.uri, repeat.id).result as any).records[0].status, 'duplicate');
-    // Changing the permitted capture paths expires the original automatic-consent fingerprint.
-    const revised = { ...imported, capturePaths: ['holding'] };
+    // Changing the schema contract expires the original automatic-consent fingerprint.
+    const holdingSchemaUri = Object.keys(imported.schemas)[0];
+    const revised = {
+      ...imported,
+      schemas: {
+        ...imported.schemas,
+        [holdingSchemaUri]: {
+          ...(imported.schemas[holdingSchemaUri] as Record<string, unknown>),
+          description: 'Revised holding schema contract.',
+        },
+      },
+    };
     await capture.upsertModule(f.owner.did.uri, DATA_PROTOCOL_URI, 'catalog', 'private-stock-fixture', {
       key: 'private-stock-fixture', value: revised, updatedAt: new Date().toISOString(),
-    }, 'revise-private-capture-paths');
+    }, 'revise-private-schema-contract');
     const changed = submit('changed-fingerprint', { symbol: 'RECHECK', status: 'watching' }, 'Watch RECHECK.');
     await until(() => ledger.get(f.owner.did.uri, changed.id).status === 'waiting_review');
     const changeReview = (await capture.reviews(f.owner.did.uri)).find(item => item.jobId === changed.id)!;
@@ -483,11 +493,11 @@ test('extraction sends clock, timeZone, utterances, distinguish notes, examples 
     assert.equal(prompts.length, 3, 'Stage 1 + Stage 2 + 1-shot schema repair');
     const stage1 = JSON.parse(prompts[0].prompt);
     assert.ok(stage1.recentContext?.length === 1);
-    assert.ok(stage1.directory.some((entry: { utterance?: string }) => Boolean(entry.utterance)));
+    assert.ok(stage1.directory.some((entry: { distinguish?: string }) => Boolean(entry.distinguish)));
     assert.match(prompts[1].system, /Current server UTC time:/);
     assert.match(prompts[1].system, /America\/Los_Angeles/);
     const stage2 = JSON.parse(prompts[1].prompt);
-    assert.ok(stage2.modules[0].paths[0].distinguish);
+    assert.ok(stage2.modules[0].agentGuidance);
     assert.ok(stage2.modules[0].paths[0].example);
     assert.match(prompts[2].system, /^Fix schema validation errors/);
     const saved = await capture.records(owner, EVENTS, 'event');
@@ -689,4 +699,73 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
     const badReview = (await capture.reviews(owner)).find(r => r.jobId === invalidJob.id)!;
     assert.ok(Array.isArray(badReview.validationIssues) && badReview.validationIssues.length >= 1, 'validationIssues persisted on CaptureReview');
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('O(1) exists check and validateRecordReferences verify real RecordReferences, reject fabricated IDs, and skip cross-tenant/unauthorized targets', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const owner = f.owner.did.uri;
+  const placesBundle = findModule('places')!.bundle;
+  const PLACES = placesBundle.definition.module;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'refcheck-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const capture = new CaptureService({ data: async (_owner, op, context) => dwn.execute(op, context?.assertActive) });
+  const fakeContext = {
+    lease: { job: { id: 'job-ref', createdAt: new Date().toISOString() }, ownerDid: owner, generation: 1 },
+    assertActive: () => {},
+    checkpoint: () => {},
+  } as any;
+  try {
+    await f.approveModule(placesBundle);
+    const saved = await dwn.execute({
+      operation: 'commit',
+      module: PLACES,
+      path: 'place',
+      operationId: 'place-ref-1',
+      data: { name: 'Blue Bottle Coffee' },
+    });
+    assert.ok(saved.recordId);
+
+    // O(1) exists finds real record and returns false for fabricated ID.
+    assert.equal((await dwn.execute({ operation: 'exists', module: PLACES, recordId: saved.recordId!, path: 'place' })).exists, true);
+    assert.equal((await dwn.execute({ operation: 'exists', module: PLACES, recordId: 'bafyreifakefabricatedid000000000000000000000000000000000', path: 'place' })).exists, false);
+
+    // Valid owner-local RecordReference passes.
+    const validIssues = await capture.validateRecordReferences(
+      owner,
+      { title: 'Coffee chat', locationRef: { recordId: saved.recordId!, moduleUri: PLACES, modulePath: 'place' } },
+      [PLACES],
+      fakeContext,
+    );
+    assert.deepEqual(validIssues, []);
+
+    // Fabricated RecordReference on an authorized module fails cleanly.
+    const invalidIssues = await capture.validateRecordReferences(
+      owner,
+      { title: 'Coffee chat', locationRef: { recordId: 'bafyreifake000', moduleUri: PLACES, modulePath: 'place' } },
+      [PLACES],
+      fakeContext,
+    );
+    assert.equal(invalidIssues.length, 1);
+    assert.equal(invalidIssues[0].path, '/locationRef');
+    assert.match(invalidIssues[0].message, /does not exist/);
+
+    // Cross-tenant RecordReference and unauthorized module are skipped (never false-rejected).
+    const skippedIssues = await capture.validateRecordReferences(
+      owner,
+      {
+        sharedRef: { recordId: 'bafyreiremote000', moduleUri: PLACES, tenantDid: 'did:jwk:someone-else' },
+        unauthRef: { recordId: 'bafyreiunauth000', moduleUri: 'https://enbox.id/modules/contacts/v1' },
+      },
+      [PLACES],
+      fakeContext,
+    );
+    assert.deepEqual(skippedIssues, []);
+  } finally {
+    dwn.close();
+    await f.close();
+  }
 });

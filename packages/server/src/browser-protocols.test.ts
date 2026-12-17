@@ -24,7 +24,7 @@ import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { DataProtocol } from '@briand/shared/data-protocol';
 import type { ModuleAccess, ProtocolBundle } from '@briand/shared/record-schema';
 import { validateImportedSchema } from './schema-validation.js';
-import { moduleDirectory } from '@briand/shared/module-directory';
+import { captureDescriptors, captureReadablePaths, moduleDirectory } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { RESERVED_MODULE_URIS } from '@briand/shared/reserved-modules';
 
@@ -137,8 +137,8 @@ test('browser imports and generic nested edits are remote and usable without any
     const reopened = h.recreate();
     assert.equal((await reopened.describe(detail.id)).label, 'Browser notebook');
     const choices = await reopened.appModules();
-    const goals = choices.find(choice => choice.protocol.endsWith('/goals/v1'))!;
-    assert.deepEqual(choices.find(choice => choice.protocol.endsWith('/learning-plans/v1'))?.parentOptions, [[goals.protocol]]);
+    const belongings = choices.find(choice => choice.protocol.endsWith('/belongings/v1'))!;
+    assert.deepEqual(choices.find(choice => choice.protocol.endsWith('/warranties/v1'))?.parentOptions, [[belongings.protocol]]);
     assert.equal(choices.find(choice => choice.protocol.endsWith('/tasks/v1'))?.parentOptions, undefined, 'Root tasks can be used without collaboration spaces.');
     assert.ok(choices.some(choice => choice.protocol === detail.protocol && choice.label === 'Browser notebook'), 'An imported encrypted collection can be selected before granting access to its data.');
     assert.ok(!choices.some(choice => choice.protocol === ProfileDefinition.module), 'The app bridge cannot read public-only Profile paths.');
@@ -307,7 +307,7 @@ test('incremental BrowserDataClient.connect(additions) requests only newly added
     const ownerDid = h.api.connectedDid;
     const delegateDid = ownerDid;
     const refreshRequests: Array<Array<{ definition: { module: string }; permissions: ModuleAccess[] }>> = [];
-    const watchlistBundle = await h.service.bundle('https://enbox.id/modules/stock-watchlists/v2');
+    const watchlistBundle = await h.service.bundle('https://enbox.id/modules/stock-watchlists/v1');
 
     const mockSession = {
       did: ownerDid,
@@ -410,11 +410,11 @@ test('appModules keeps packaged collections available if imports fail and marks 
   const service = new BrowserProtocolService({
     getEnbox: async () => { throw new Error('Network temporarily unavailable'); },
     authorizeProtocol: async () => {},
-    approvedProtocols: async () => ['https://enbox.id/modules/stock-watchlists/v2'],
+    approvedProtocols: async () => ['https://enbox.id/modules/stock-watchlists/v1'],
   });
   const choices = await service.appModules();
   assert.ok(choices.length > 0);
-  const watchlist = choices.find(choice => choice.protocol === 'https://enbox.id/modules/stock-watchlists/v2');
+  const watchlist = choices.find(choice => choice.protocol === 'https://enbox.id/modules/stock-watchlists/v1');
   assert.equal(watchlist?.authorized, true);
   const tasks = choices.find(choice => choice.protocol === 'https://enbox.id/modules/tasks/v1');
   assert.equal(tasks?.authorized, undefined);
@@ -552,7 +552,7 @@ test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized gr
     }
 
     // 4. Incremental connect(additions) while previous.connection === 'expiring-soon' proactively includes BRIAND_PROTOCOL_URI.
-    const watchlistBundle = await h.service.bundle('https://enbox.id/modules/stock-watchlists/v2');
+    const watchlistBundle = await h.service.bundle('https://enbox.id/modules/stock-watchlists/v1');
     const requestedModules: string[][] = [];
     const mockSession = {
       did: ownerDid,
@@ -630,6 +630,138 @@ test('importing a bare ModuleDefinition uses definition.metadata defaults and ac
     assert.equal(updated.label, 'Reading Club');
     assert.equal(updated.description, 'Updated club reading list.');
     assert.equal(updated.definition.metadata?.agentGuidance, 'Store one pick record per monthly session.');
+  } finally {
+    await h.close();
+  }
+});
+
+test('Finding #14a: chat capture eligibility requires application/json explicitly while preserving manual text/plain reads and legacy omitted-list JSON imports', async () => {
+  const h = await harness();
+  try {
+    const uri = 'https://example.org/modules/plain-and-json/v1';
+    const noteSchemaUri = `${uri}/schemas/note`;
+    const entrySchemaUri = `${uri}/schemas/entry`;
+    const schemas = {
+      [noteSchemaUri]: { type: 'string', minLength: 1, maxLength: 500 },
+      [entrySchemaUri]: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'], additionalProperties: false },
+    };
+    const definition = {
+      module: uri,
+      published: false,
+      metadata: { title: 'Plain and JSON', description: 'Mixed plain-text notes and JSON entries.' },
+      types: {
+        note: { schema: noteSchemaUri, dataFormats: ['text/plain'], encryptionRequired: true },
+        entry: { schema: entrySchemaUri, dataFormats: ['application/json'], encryptionRequired: true },
+      },
+      structure: { note: {}, entry: {} },
+    };
+
+    // 1. Import succeeds so manual text/plain reads/writes stay intact,
+    //    while derived JSON chat capture excludes `note` and exposes ONLY `entry`!
+    const imported = await h.service.import({ definition, schemas });
+    const stored = await h.service.bundle(imported.id);
+    assert.deepEqual(captureDescriptors(stored).map(p => p.path), ['entry']);
+    assert.deepEqual(captureReadablePaths(stored).map(p => p.path), ['entry']);
+
+    // Manual save + read of the encrypted text/plain `note` path still works cleanly!
+    await h.service.authorize(imported.id);
+    const saved = await h.service.save(imported.id, {
+      path: 'note',
+      data: 'Plain text manual note',
+      dataFormat: 'text/plain',
+      idempotencyKey: 'plain-note-manual-1',
+    });
+    assert.equal(saved.committed, true);
+    if (!saved.committed) return;
+    const loaded = await h.service.getRecord(imported.id, { path: 'note', recordId: saved.record.id });
+    assert.equal(loaded.data, 'Plain text manual note');
+
+    // 3. Legacy omitted capturePaths AND omitted dataFormats (defaults to application/json) remains eligible!
+    const legacyUri = 'https://example.org/modules/legacy-default-json/v1';
+    const legacySchemaUri = `${legacyUri}/schemas/item`;
+    const legacyBundle: ProtocolBundle = {
+      id: 'custom_legacy_default',
+      label: 'Legacy Default JSON',
+      description: 'Omitted dataFormats and capturePaths.',
+      source: 'imported',
+      definition: {
+        module: legacyUri,
+        published: false,
+        types: { item: { schema: legacySchemaUri, encryptionRequired: true } },
+        structure: { item: {} },
+      },
+      schemas: {
+        [legacySchemaUri]: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+      },
+    };
+    assert.deepEqual(captureDescriptors(legacyBundle).map(p => p.path), ['item']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('Recheck #2 & #S4: concurrent browser importers collapse identical catalog writes to one entry, allow later metadata edits, and abort on mid-import wallet switch', async () => {
+  const h = await harness();
+  try {
+    const uri = 'https://briand.app/modules/private/mconcurrent0000000000001/v1';
+    const schemaUri = `${uri}/schemas/entry`;
+    const schemas = {
+      [schemaUri]: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+    };
+    const definition = {
+      module: uri,
+      published: false,
+      metadata: { title: 'Concurrent Catalog', description: 'Initial description.' },
+      types: { entry: { schema: schemaUri, dataFormats: ['application/json'], encryptionRequired: true } },
+      structure: { entry: {} },
+    };
+
+    // Simulate two separate tabs / BrowserProtocolService instances racing against the same DWN.
+    const tabA = new BrowserProtocolService(h.options);
+    const tabB = new BrowserProtocolService(h.options);
+    const [resA, resB] = await Promise.all([
+      tabA.import({ definition, schemas }),
+      tabB.import({ definition, schemas }),
+    ]);
+    assert.equal(resA.id, resB.id);
+    assert.equal(resA.label, 'Concurrent Catalog');
+
+    // Verify only ONE physical catalog record remains in the DWN for this URI!
+    const hashed = await (await import('@briand/shared/capability-contract')).sha256Hex('import:' + uri);
+    const physical = await h.api.using(DataProtocol).records.query('catalog', {
+      from: h.api.connectedDid,
+      filter: { tags: { key: hashed } },
+      pagination: { limit: 10 },
+    });
+    assert.equal(physical.records.length, 1, 'concurrent identical imports must leave exactly one physical catalog entry');
+
+    // A subsequent metadata-only edit succeeds cleanly without 409 conflict!
+    const edited = await tabB.import({
+      definition: { ...definition, metadata: { title: 'Concurrent Catalog Renamed', description: 'Updated description.' } },
+      schemas,
+    });
+    assert.equal(edited.label, 'Concurrent Catalog Renamed');
+
+    // Mid-import wallet switch MUST abort with 409 before writing to the new wallet!
+    let switched = false;
+    const otherWallet = { connectedDid: 'did:jwk:switched-owner', delegateDid: 'did:jwk:switched-delegate' } as Enbox;
+    const switchService = new BrowserProtocolService({
+      ...h.options,
+      getEnbox: async () => (switched ? otherWallet : h.api),
+      validateSchema: async (...args) => {
+        const out = await validateImportedSchema(...args);
+        switched = true;
+        return out;
+      },
+    });
+    await assert.rejects(
+      () =>
+        switchService.import({
+          definition: { ...definition, module: 'https://briand.app/modules/private/mswitched000000000000001/v1' },
+          schemas,
+        }),
+      /connected wallet changed/,
+    );
   } finally {
     await h.close();
   }

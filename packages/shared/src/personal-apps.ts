@@ -81,7 +81,7 @@ export interface PersonalAppBinding {
   module: string;
   fingerprint: string;
   paths: string[];
-  permissions: Array<'read' | 'write'>;
+  permissions: Array<'read' | 'write' | 'delete'>;
 }
 export interface PersonalAppManifest {
   schemaVersion: 1;
@@ -95,6 +95,11 @@ export interface PersonalAppManifest {
   services?: { dataSources: string; sourceToken: string };
   cache?: { module: string; path: 'cache' };
 }
+export interface PersonalAppSchemaUpdate {
+  module: string;
+  label: string;
+  currentFingerprint: string;
+}
 export interface PersonalApp {
   schemaVersion: 1;
   appId: string;
@@ -105,6 +110,10 @@ export interface PersonalApp {
   currentVersion?: string;
   publishedVersion?: string;
   publishedUrl?: string;
+  /** Verification summary for `currentVersion` (omitted for historical versions predating structured verification). */
+  verification?: import('./app-artifacts.js').AppVerificationSummary;
+  /** Transient API-only hint populated when a bound module's schema contract upgraded after this app was built. */
+  schemaUpdates?: PersonalAppSchemaUpdate[];
   createdAt: string;
   updatedAt: string;
   createdByActor?: string;
@@ -176,5 +185,6 @@ export interface PersonalAppVersion {
   parentVersion?: string;
   modelVariant?: string;
   buildModels?: { appPlanning: string; appCode: string };
+  verification?: import('./app-artifacts.js').AppVerificationSummary;
   deployment?: { url: string; deploymentId: string; publishedAt: string };
 }

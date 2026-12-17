@@ -4,6 +4,7 @@ import test from 'node:test';
 import express from 'express';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { captureDescriptors } from '@briand/shared/module-directory';
 import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { syntheticAccountProof } from '@briand/shared/synthetic-account';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
@@ -208,7 +209,7 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
   assert.ok((detailPath.module.agentGuidance?.length ?? 0) <= 1_000);
 
   // Multi-path module (>3 paths) omits tail shapes unless path is specified
-  const multiPathBundle = PROTOCOL_CATALOG.find(b => (b.capturePaths?.length ?? 0) > 3);
+  const multiPathBundle = PROTOCOL_CATALOG.find(b => captureDescriptors(b).length > 3);
   if (multiPathBundle) {
     const multiDetail = (await mcp.callTool('protocol_list', { module: multiPathBundle.definition.module })) as {
       next?: string;

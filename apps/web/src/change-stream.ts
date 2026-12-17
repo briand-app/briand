@@ -1,8 +1,8 @@
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { backgroundApi, openChangeStream } from './background-client';
 
-/** Gateway state a view can watch: jobs, the connector queue, reviews, save receipts, or apps. */
-export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps';
+/** Gateway state a view can watch: jobs, the connector queue, reviews, save receipts, apps, or the module directory. */
+export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps' | 'directory';
 /**
  * What a change carried: the jobs that changed, or the reviews now waiting. Undefined means
  * "read the endpoint": the data was too large, not in the Gateway's memory, or possibly
@@ -11,7 +11,7 @@ export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps
 export type ChangeDetail = { jobs?: BackgroundJob[]; reviews?: unknown[] } | undefined;
 type Listener = (detail: ChangeDetail) => void;
 
-const TOPICS: readonly ChangeTopic[] = ['jobs', 'connectors', 'reviews', 'receipts', 'apps'];
+const TOPICS: readonly ChangeTopic[] = ['jobs', 'connectors', 'reviews', 'receipts', 'apps', 'directory'];
 /** Only while the stream is down (visible tabs only): a cheap check for job events, and the connector queue. */
 const FALLBACK_MS = { jobs: 3000, connectors: 6000 } as const;
 /** The Gateway pings every 25 s; silence this long means the connection is dead. */
@@ -216,7 +216,7 @@ class ChangeStream {
             // through jobs, so they are read only when job events actually arrived.
             const jobs = await jobsChanged();
             if (jobs !== 'same') this.emit('jobs');
-            if (jobs === 'changed') for (const topic of ['reviews', 'receipts', 'apps'] as const) this.emit(topic);
+            if (jobs === 'changed') for (const topic of ['reviews', 'receipts', 'apps', 'directory'] as const) this.emit(topic);
           }
         }
       })();

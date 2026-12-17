@@ -1,0 +1,192 @@
+{
+  "release": [
+    {
+      "releaseId": "example/Orchid-4B@r1",
+      "publisher": "Example Lab",
+      "family": "Orchid",
+      "name": "Orchid 4B",
+      "revision": "r1",
+      "variant": "instruct",
+      "license": "example-terms",
+      "access": "public",
+      "parameters": 4000000000,
+      "contextTokens": 8192,
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "tool-use",
+        "structured-output"
+      ],
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/1",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    },
+    {
+      "releaseId": "example/Orchid-8B@r1",
+      "publisher": "Example Lab",
+      "family": "Orchid",
+      "name": "Orchid 8B",
+      "revision": "r1",
+      "variant": "instruct",
+      "license": "example-terms",
+      "access": "public",
+      "parameters": 8000000000,
+      "contextTokens": 32768,
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "tool-use",
+        "structured-output"
+      ],
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/2",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    }
+  ],
+  "artifact": [
+    {
+      "artifactId": "example/Orchid-4B@r1#gguf-q4",
+      "releaseId": "example/Orchid-4B@r1",
+      "format": "GGUF",
+      "precision": "Q4_K_M",
+      "sizeBytes": 2800000000,
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/1",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    },
+    {
+      "artifactId": "example/Orchid-8B@r1#gguf-q4",
+      "releaseId": "example/Orchid-8B@r1",
+      "format": "GGUF",
+      "precision": "Q4_K_M",
+      "sizeBytes": 5200000000,
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/2",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    }
+  ],
+  "benchmark": [
+    {
+      "resultId": "example-eval-1",
+      "releaseId": "example/Orchid-4B@r1",
+      "artifactId": "example/Orchid-4B@r1#gguf-q4",
+      "suite": "ExampleQA",
+      "suiteVersion": "1.1",
+      "split": "test",
+      "metric": "accuracy",
+      "protocol": "zero-shot-greedy-v1",
+      "unit": "percent",
+      "direction": "higher",
+      "score": 71,
+      "evaluator": "Example Lab",
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/1",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    },
+    {
+      "resultId": "example-eval-2",
+      "releaseId": "example/Orchid-8B@r1",
+      "artifactId": "example/Orchid-8B@r1#gguf-q4",
+      "suite": "ExampleQA",
+      "suiteVersion": "1.1",
+      "split": "test",
+      "metric": "accuracy",
+      "protocol": "zero-shot-greedy-v1",
+      "unit": "percent",
+      "direction": "higher",
+      "score": 78,
+      "evaluator": "Example Lab",
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/2",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    }
+  ],
+  "runtime": [
+    {
+      "runId": "example-run-1",
+      "artifactId": "example/Orchid-4B@r1#gguf-q4",
+      "kind": "measured",
+      "engine": "Example Engine",
+      "engineVersion": "1.2",
+      "device": "Demo GPU",
+      "deviceCount": 1,
+      "deviceMemoryGiB": 8,
+      "contextTokens": 4096,
+      "batchSize": 1,
+      "inputTokens": 512,
+      "outputTokens": 128,
+      "peakDeviceMemoryGiB": 4.2,
+      "decodeTokensPerSecond": 65.5,
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/1",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    },
+    {
+      "runId": "example-run-2",
+      "artifactId": "example/Orchid-8B@r1#gguf-q4",
+      "kind": "measured",
+      "engine": "Example Engine",
+      "engineVersion": "1.2",
+      "device": "Demo GPU",
+      "deviceCount": 1,
+      "deviceMemoryGiB": 8,
+      "contextTokens": 4096,
+      "batchSize": 1,
+      "inputTokens": 512,
+      "outputTokens": 128,
+      "peakDeviceMemoryGiB": 7.1,
+      "decodeTokensPerSecond": 41,
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/2",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    }
+  ],
+  "ranking": [
+    {
+      "entryId": "example-ranking-1",
+      "releaseId": "example/Orchid-4B@r1",
+      "leaderboard": "Example Board",
+      "category": "reasoning",
+      "snapshot": "2026-12-01",
+      "rank": 2,
+      "cohortSize": 2,
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/1",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    },
+    {
+      "entryId": "example-ranking-2",
+      "releaseId": "example/Orchid-8B@r1",
+      "leaderboard": "Example Board",
+      "category": "reasoning",
+      "snapshot": "2026-12-01",
+      "rank": 1,
+      "cohortSize": 2,
+      "source": {
+        "kind": "import",
+        "uri": "https://catalog.example.org/orchid/2",
+        "observedAt": "2026-12-01T00:00:00Z"
+      }
+    }
+  ]
+}

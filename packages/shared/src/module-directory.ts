@@ -1,7 +1,14 @@
 import type { ModuleMetadata } from '@enbox/dwn-sdk-js';
+import {
+  BRIAND_MODULE_CATEGORIES,
+  BRIAND_MODULE_KEYWORDS,
+  BRIAND_MODULE_WORKFLOWS,
+  EXTRA_SENSITIVE_FIELDS,
+  SENSITIVE_CATALOG_MODULE_IDS,
+} from './briand-catalog-meta.js';
 import { PROTOCOL_CATALOG } from './protocol-catalog.js';
-import captureIndex from '@briand/modules/chat-index.json' with { type: 'json' };
 import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle, type ProtocolDefinition } from './record-schema.js';
+import { appPathParent } from './personal-apps.js';
 import { isReservedModule } from './reserved-modules.js';
 
 const MAX_TITLE_CP = 100;
@@ -81,12 +88,11 @@ export function stripModuleAgentGuidance<T extends { metadata?: unknown }>(defin
 
 export interface ModuleCaptureHints {
   keywords?: readonly string[];
-  /** JSON field names for identity matching; every key must be present. */
+  /** Internal to Briand-created custom modules for multi-table batch staging; never used for Enbox catalog modules. */
   identityFields?: Readonly<Record<string, readonly string[]>>;
   sensitive?: boolean;
   sensitiveFields?: readonly string[];
   appViews?: readonly ('table' | 'board' | 'timeline' | 'chart' | 'cards')[];
-  publicLookupFields?: readonly string[];
 }
 export interface DirectoryModule {
   bundle: ProtocolBundle;
@@ -97,8 +103,8 @@ export function validateCaptureHints(value: unknown): ModuleCaptureHints | undef
   if (value === undefined) return undefined;
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Capture hints must be an object.');
   const hints = value as Record<string, unknown>;
-  if (Object.keys(hints).some(key => !['keywords', 'identityFields', 'sensitive', 'sensitiveFields', 'appViews', 'publicLookupFields'].includes(key))) throw new Error('Unsupported capture hint fields.');
-  for (const key of ['keywords', 'sensitiveFields', 'appViews', 'publicLookupFields']) if (hints[key] !== undefined && (!Array.isArray(hints[key]) || hints[key].length > 60 || hints[key].some(value => typeof value !== 'string' || !value || value.length > 100))) throw new Error(`Invalid ${key} capture hints.`);
+  if (Object.keys(hints).some(key => !['keywords', 'identityFields', 'sensitive', 'sensitiveFields', 'appViews'].includes(key))) throw new Error('Unsupported capture hint fields.');
+  for (const key of ['keywords', 'sensitiveFields', 'appViews']) if (hints[key] !== undefined && (!Array.isArray(hints[key]) || hints[key].length > 60 || hints[key].some(value => typeof value !== 'string' || !value || value.length > 100))) throw new Error(`Invalid ${key} capture hints.`);
   if (hints.sensitive !== undefined && typeof hints.sensitive !== 'boolean') throw new Error('The sensitive hint must be a boolean.');
   if (hints.appViews && (hints.appViews as string[]).some(view => !['table', 'board', 'timeline', 'chart', 'cards'].includes(view))) throw new Error('Unsupported app view hint.');
   if (hints.identityFields !== undefined) {
@@ -108,122 +114,170 @@ export function validateCaptureHints(value: unknown): ModuleCaptureHints | undef
   return structuredClone(hints) as ModuleCaptureHints;
 }
 
-export const captureIndexByUri = new Map(captureIndex.modules.map(entry => [entry.module, entry]));
+const catalogByUri = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle]));
 
 /** Directory categories in display order; a user's own imported modules come last. */
 export const MODULE_CATEGORIES = ['Money', 'Home', 'Health', 'Food and shopping', 'Plans and tasks', 'Notes and media',
   'Work and learning', 'Travel', 'People and identity', 'Imported'] as const;
-export const moduleCategory = (module: string): string => captureIndexByUri.get(module)?.category ?? 'Imported';
+export const moduleCategory = (module: string): string => BRIAND_MODULE_CATEGORIES[module] ?? 'Imported';
 /** Platform modules serve wallets, social and editing apps. They stay resolvable as
  * dependencies but are never offered as a personal collection. */
 export const isPlatformModule = (module: string) => moduleCategory(module) === 'Platform';
 export const categoryOrder = (category: string) => { const index = MODULE_CATEGORIES.indexOf(category as typeof MODULE_CATEGORIES[number]); return index < 0 ? MODULE_CATEGORIES.length : index; };
 
-/** Generic writes require both a safe concrete path and the published allowlist.
- * Private imports have their own schema and consent workflow. */
-export function captureDescriptors(bundle: ProtocolBundle) {
-  const allowed = bundle.capturePaths;
-  return protocolPaths(bundle).filter(path => path.supported && path.encrypted && !path.role && path.schema &&
-    (allowed ? allowed.includes(path.path) : bundle.source === 'imported'));
+/** Briand-owned search keywords for a module (catalog vocabulary or imported capture keywords). */
+export function moduleKeywords(bundleOrUri: Pick<ProtocolBundle, 'id' | 'source' | 'capture'> | string): readonly string[] {
+  if (typeof bundleOrUri === 'string') {
+    const catalog = catalogByUri.get(bundleOrUri);
+    return catalog ? (BRIAND_MODULE_KEYWORDS[catalog.id] ?? []) : [];
+  }
+  if (bundleOrUri.source === 'imported') {
+    return bundleOrUri.capture?.keywords ?? [];
+  }
+  return BRIAND_MODULE_KEYWORDS[bundleOrUri.id] ?? [];
+}
+
+/** Derive eligible encrypted JSON capture paths directly from the DWN definition.
+ * Platform modules and dedicated-workflow modules expose no generic JSON targets. */
+export function captureDescriptors(bundle: Pick<ProtocolBundle, 'definition' | 'schemas' | 'workflow' | 'source'>) {
+  if (isPlatformModule(bundle.definition.module) || bundle.workflow || BRIAND_MODULE_WORKFLOWS[bundle.definition.module]) {
+    return [];
+  }
+  return protocolPaths(bundle).filter(path =>
+    path.supported &&
+    path.encrypted &&
+    !path.role &&
+    path.schema &&
+    path.dataFormats.includes('application/json'),
+  );
 }
 
 /** Capture paths can live beneath a private container that is read to choose the
  * destination, even when creating that container needs its dedicated app. */
 export function captureReadablePaths(bundle: ProtocolBundle) {
   const targets = captureDescriptors(bundle).map(path => path.path);
-  return protocolPaths(bundle).filter(path => path.supported && path.encrypted && !path.role && path.schema &&
-    targets.some(target => target === path.path || target.startsWith(path.path + '/')));
+  return protocolPaths(bundle).filter(path =>
+    path.supported &&
+    path.encrypted &&
+    !path.role &&
+    path.schema &&
+    path.dataFormats.includes('application/json') &&
+    targets.some(target => target === path.path || target.startsWith(path.path + '/')),
+  );
 }
 
-/**
- * Catalog collections that hold genuinely sensitive personal, medical, financial,
- * identity, credential, or private-residence records and therefore always require
- * explicit review before saving. Everyday planning/tracking collections (such as
- * Events, Trips, Workouts, Learning Plans, Subscriptions, Budgets, Time Entries)
- * commit on explicit user save requests with an inline Undo receipt, while
- * field-level `sensitiveFields` and credential/PII field heuristics still guard
- * sensitive fields inside any collection.
- */
-export const SENSITIVE_CATALOG_MODULE_IDS = new Set([
-  'identity-documents',
-  'online-accounts',
-  'credentials',
-  'contacts',
-  'profile',
-  'health-profile',
-  'medical-records',
-  'medications',
-  'symptoms',
-  'cycle-tracking',
-  'measurements',
-  'mood',
-  'sleep',
-  'financial-accounts',
-  'transactions',
-  'investment-holdings',
-  'insurance',
-  'debts-loans',
-  'bills',
-  'cards-passes',
-  'housing',
-  'vehicles',
-  'utilities',
-]);
+export { SENSITIVE_CATALOG_MODULE_IDS };
 
 const SENSITIVE_URI_PATTERN = /passport|licen[cs]e|identity.document|government.id|medical|health|bank|payment|tax|insurance/i;
 
 export function moduleDirectory(imported: readonly ProtocolBundle[] = []): DirectoryModule[] {
-  const merged = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle]));
+  const merged = new Map(catalogByUri);
   for (const bundle of imported) {
     if (bundle.source === 'imported' && !isReservedModule(bundle.definition.module) && !merged.has(bundle.definition.module)) {
       merged.set(bundle.definition.module, bundle);
     }
   }
-  return [...merged.values()].filter(bundle => !isReservedModule(bundle.definition.module)).map(bundle => ({
-    bundle,
-    capture: {
-      ...bundle.capture,
-      sensitive:
-        (bundle.source === 'imported'
-          ? bundle.capture?.sensitive === true
-          : SENSITIVE_CATALOG_MODULE_IDS.has(bundle.id)) ||
-        SENSITIVE_URI_PATTERN.test(bundle.id + ' ' + bundle.definition.module),
-    },
-  }));
+  return [...merged.values()].filter(bundle => !isReservedModule(bundle.definition.module)).map(bundle => {
+    const extraSensitive = bundle.source !== 'imported' ? EXTRA_SENSITIVE_FIELDS[bundle.id] : undefined;
+    const mergedSensitiveFields = extraSensitive?.length
+      ? [...new Set([...(bundle.capture?.sensitiveFields ?? []), ...extraSensitive])]
+      : bundle.capture?.sensitiveFields;
+    const keywords = moduleKeywords(bundle);
+    return {
+      bundle,
+      capture: {
+        ...bundle.capture,
+        ...(keywords.length ? { keywords } : {}),
+        ...(mergedSensitiveFields ? { sensitiveFields: mergedSensitiveFields } : {}),
+        sensitive:
+          (bundle.source === 'imported'
+            ? bundle.capture?.sensitive === true
+            : SENSITIVE_CATALOG_MODULE_IDS.has(bundle.id)) ||
+          SENSITIVE_URI_PATTERN.test(bundle.id + ' ' + bundle.definition.module),
+      },
+    };
+  });
 }
 
 export function findModule(id: string, imported: readonly ProtocolBundle[] = []): DirectoryModule | undefined {
   return moduleDirectory(imported).find(item => item.bundle.id === id || item.bundle.definition.module === id);
 }
 
-/** Canonical source used for schema fingerprints in both browser and server (excludes non-normative top-level metadata). */
-export function moduleFingerprintSource(bundle: ProtocolBundle): string {
+/** Pure schema contract source used for module fingerprints in both browser and server
+ * (hashes only the normative DWN definition + JSON Schemas, excluding metadata & Briand UI hints). */
+export function moduleFingerprintSource(bundle: Pick<ProtocolBundle, 'definition' | 'schemas'>): string {
   const { metadata: _metadata, ...policyDefinition } = bundle.definition;
-  return canonicalJson({ directoryVersion: 2, capturePaths: bundle.capturePaths ?? null, workflow: bundle.workflow ?? null, definition: policyDefinition, schemas: bundle.schemas, capture: bundle.capture ?? null });
+  return canonicalJson({ directoryVersion: 3, definition: policyDefinition, schemas: bundle.schemas });
 }
 
 const IGNORED_WORDS = new Set(['the', 'and', 'for', 'with', 'my', 'our', 'your', 'this', 'that', 'these', 'those', 'keep', 'track', 'save', 'add',
   'record', 'records', 'list', 'please', 'month', 'monthly', 'per', 'about', 'from', 'into', 'some', 'all', 'want', 'need', 'like']);
-/** Lower-cased words with plural and other common endings folded, so "expenses" meets "expense" and "utilities" meets "utility". */
-const searchWords = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u)
-  .filter(word => word.length > 2 && !IGNORED_WORDS.has(word)).map(word => word.replace(/(?:ies|es|s|e|y)$/, ''));
+// Generic conversational words inside multi-word keyword phrases ("today I", "took my dose", "serial number",
+// "i had for lunch") must not fire as standalone strong keyword hits for unrelated requests.
+const PHRASE_NOISE_WORDS = new Set([
+  'today', 'yesterday', 'tomorrow', 'took', 'take', 'had', 'went', 'got', 'number', 'code',
+  'new', 'old', 'good', 'bad', 'time', 'day', 'week', 'year', 'entry', 'item', 'thing',
+  'visit', 'plan', 'change', 'state', 'status', 'update', 'check', 'log', 'due', 'window',
+]);
 
-/** Ranks modules for a free-text request. Any query word counts; a module's name weighs
- * more than its keywords, and its keywords more than its descriptions and examples. */
+/** Data and the app picker share the same user-facing terms. */
+export function matchesModuleSearch(item: { protocol: string; label: string; description?: string }, term: string): boolean {
+  const query = term.trim().toLowerCase();
+  if (!query) return true;
+  return [item.label, item.description, moduleCategory(item.protocol), item.protocol,
+    ...moduleKeywords(item.protocol)]
+    .some(value => value?.toLowerCase().includes(query));
+}
+
+// Fold common English plurals, but never turn pay into pa or pass into pas.
+function singular(word: string): string {
+  if (word.length <= 3) return word;
+  if (word.endsWith('ies') && word !== 'movies') return word.slice(0, -3) + 'y';
+  if (/(?:ss|sh|ch|x|z)es$/.test(word)) return word.slice(0, -2);
+  return /[^su]s$/.test(word) ? word.slice(0, -1) : word;
+}
+const searchWords = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u)
+  .filter(word => (word.length > 2 || word === 'ai' || word === 'tv') && !IGNORED_WORDS.has(word)).map(singular);
+
+/** Prefer exact labels, then title words and authored keywords, then context.
+ * Prefix completion is for a single search fragment, never for each word of a sentence. */
 export function rankModules(query: string, directory: readonly DirectoryModule[]): DirectoryModule[] {
   const terms = [...new Set(searchWords(query))];
   if (!terms.length) return [];
-  const hit = (words: string[], term: string) => words.some(word => word.startsWith(term) || (word.length >= 4 && term.startsWith(word)));
+  const fragment = terms.length === 1 && terms[0].length >= 4;
+  const phrase = (text: string) => ' ' + text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
+  const input = phrase(query);
+  const hits = (words: string[]) => terms.reduce((score, term) => {
+    if (words.includes(term)) return score + 1;
+    return fragment && words.some(word => word.startsWith(term)) ? score + 0.5 : score;
+  }, 0);
   return directory.map(item => {
-    const hints = captureIndexByUri.get(item.bundle.definition.module);
-    const fields: Array<[weight: number, words: string[]]> = [
-      [3, searchWords(moduleTitle(item.bundle))],
-      [2, searchWords((item.capture.keywords ?? []).join(' '))],
-      [1, searchWords([moduleDescription(item.bundle), ...(hints?.paths ?? []).map(path => `${path.path} ${path.utterance ?? ''}`)].join(' '))],
-    ];
-    return { item, score: terms.reduce((sum, term) => sum + fields.reduce((total, [weight, words]) => total + (hit(words, term) ? weight : 0), 0), 0) };
-  }).filter(entry => entry.score > 0)
-    .sort((a, b) => b.score - a.score || moduleTitle(a.item.bundle).localeCompare(moduleTitle(b.item.bundle)))
+    const title = moduleTitle(item.bundle);
+    const keywords = [...new Set([...(item.capture.keywords ?? []), ...moduleKeywords(item.bundle)])];
+    const singleKeywords = keywords.filter(key => !key.includes(' '));
+    const multiKeywords = keywords.filter(key => key.includes(' '));
+    const singleKeywordWords = searchWords(singleKeywords.join(' '));
+    // Non-noise tokens from multi-word phrases contribute modestly, while full phrase matches
+    // score strongly — preventing "today I" or "took my dose" from hijacking unrelated prompts.
+    const multiSpecificWords = searchWords(multiKeywords.join(' ')).filter(word => !PHRASE_NOISE_WORDS.has(word));
+    const paths = captureDescriptors(item.bundle).map(p => p.path).join(' ');
+    const context = [moduleDescription(item.bundle), paths].join(' ');
+    const phraseMatches = multiKeywords.filter(key => {
+      const stripped = key.replace(/^(?:my|i)\s+/i, '').trim();
+      if (input.includes(phrase(key))) return true;
+      return stripped.includes(' ') && input.includes(phrase(stripped));
+    }).length;
+    const strong = 3 * hits(searchWords(title))
+      + 2 * hits(singleKeywordWords)
+      + 3 * phraseMatches
+      + hits(multiSpecificWords);
+    const weak = hits(searchWords(context));
+    // A single word in descriptive prose is poor evidence for a long request.
+    const score = !strong && terms.length >= 5 && weak < 2 ? 0 : strong + weak;
+    const exact = title.toLowerCase() === query.trim().toLowerCase();
+    return { item, title, score, exact };
+  }).filter(entry => entry.exact || entry.score > 0)
+    .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || a.title.localeCompare(b.title))
     .map(entry => entry.item);
 }
 
@@ -233,12 +287,21 @@ export function searchModules(query: string, imported: readonly ProtocolBundle[]
   return (ranked.length || searchWords(query).length ? ranked : directory).slice(0, limit);
 }
 
-/** What a model needs to tell neighbouring modules apart: the published boundary notes. */
-export function moduleBoundaries(module: string): { category?: string; notFor?: string; distinguish?: string } {
-  const hints = captureIndexByUri.get(module);
-  if (!hints) return {};
-  const distinguish = [...new Set(hints.paths.map(path => path.distinguish).filter(Boolean))].join(' ');
-  return { category: hints.category, ...(hints.exclude?.length ? { notFor: hints.exclude.join(' ').slice(0, 300) } : {}), ...(distinguish ? { distinguish: distinguish.slice(0, 400) } : {}) };
+/** What a model needs to tell neighbouring modules apart, derived directly from DWN definition.metadata.agentGuidance. */
+export function moduleBoundaries(module: string, imported?: readonly ProtocolBundle[]): { category?: string; notFor?: string; distinguish?: string } {
+  const bundle = catalogByUri.get(module) ?? imported?.find(item => item.definition.module === module);
+  const category = BRIAND_MODULE_CATEGORIES[module];
+  if (!bundle) return category ? { category } : {};
+  const guidance = moduleAgentGuidance(bundle);
+  if (!guidance) return category ? { category } : {};
+  const splitIdx = guidance.search(/\bOut of scope:\s*/i);
+  const distinguish = (splitIdx >= 0 ? guidance.slice(0, splitIdx) : guidance).trim();
+  const notFor = splitIdx >= 0 ? guidance.slice(splitIdx).replace(/^Out of scope:\s*/i, '').trim() : '';
+  return {
+    ...(category ? { category } : {}),
+    ...(notFor ? { notFor: notFor.slice(0, 300) } : {}),
+    ...(distinguish ? { distinguish: distinguish.slice(0, 400) } : {}),
+  };
 }
 
 export function hasSensitiveFields(data: unknown, hints: ModuleCaptureHints): boolean {
@@ -251,4 +314,84 @@ export function hasSensitiveFields(data: unknown, hints: ModuleCaptureHints): bo
       sensitive.has(field.toLowerCase()) || /password|secret|privatekey|recoveryphrase|ssn|socialsecurity|passportnumber|licensenumber|accountnumber|routingnumber|cardnumber|diagnosis/i.test(field.replace(/[_-]/g, '')) || visit(child, depth + 1));
   };
   return visit(data, 0);
+}
+
+export interface ModuleParentRequirement {
+  childPath: string;
+  parentModule: string;
+  parentLabel: string;
+  parentPath: string;
+  crossModule: boolean;
+  canCreateParentFromChat: boolean;
+  requiresDedicatedSetup: boolean;
+  explanation: string;
+}
+
+export interface ModuleParentSetup {
+  hasOwnRoot: boolean;
+  requirements: ModuleParentRequirement[];
+  summary?: string;
+}
+
+/** Describe parent collections or containers a module's paths depend on before first use. */
+export function moduleParentSetup(
+  bundle: Pick<ProtocolBundle, 'definition' | 'schemas' | 'workflow' | 'source' | 'label'>,
+  directory: readonly Pick<ProtocolBundle, 'definition' | 'schemas' | 'workflow' | 'source' | 'label'>[] = PROTOCOL_CATALOG,
+): ModuleParentSetup {
+  const byUri = new Map<string, Pick<ProtocolBundle, 'definition' | 'schemas' | 'workflow' | 'source' | 'label'>>(
+    directory.map(item => [item.definition.module, item]),
+  );
+  byUri.set(bundle.definition.module, bundle);
+  const paths = captureDescriptors(bundle);
+  const ownLabel = moduleTitle(bundle as ProtocolBundle);
+  const hasOwnRoot = paths.some(path => !path.parentPath);
+  const requirements: ModuleParentRequirement[] = [];
+  for (const descriptor of paths) {
+    if (!descriptor.parentPath) continue;
+    const parent = appPathParent(bundle as ProtocolBundle, descriptor.path);
+    if (!parent) continue;
+    const parentBundle = byUri.get(parent.module);
+    const parentLabel = parentBundle ? moduleTitle(parentBundle as ProtocolBundle) : parent.module;
+    const crossModule = parent.module !== bundle.definition.module;
+    const parentCapture = parentBundle ? captureDescriptors(parentBundle).find(entry => entry.path === parent.path) : undefined;
+    const canCreateParentFromChat = Boolean(parentCapture);
+    const requiresDedicatedSetup = !canCreateParentFromChat && (isPlatformModule(parent.module) || !parentCapture);
+    const parentTypeName = parent.path.split('/').at(-1) ?? parent.path;
+    const childTypeName = descriptor.path.split('/').at(-1) ?? descriptor.path;
+    let explanation: string;
+    if (crossModule && isPlatformModule(parent.module)) {
+      explanation = `${ownLabel} (${descriptor.path}) requires an existing ${parentTypeName} in ${parentLabel}. Open its shared workspace before saving here.`;
+    } else if (crossModule) {
+      explanation = `${ownLabel} (${childTypeName}) attaches to an existing ${parentTypeName} in ${parentLabel}. Choose or create a ${parentTypeName} in ${parentLabel} first.`;
+    } else if (requiresDedicatedSetup) {
+      explanation = `${ownLabel} (${descriptor.path}) needs an existing ${parent.path} container first. Create or choose it in ${ownLabel} before saving ${childTypeName} records.`;
+    } else if (parentCapture?.parentPath) {
+      explanation = `${ownLabel} (${descriptor.path}) lives inside a ${parentTypeName} in ${ownLabel} (under an existing ${parentCapture.parentPath}). Choose an existing ${parentTypeName} or pass parent to create one under its parent.`;
+    } else {
+      explanation = `${ownLabel} (${descriptor.path}) lives inside a ${parentTypeName} in ${ownLabel}. Choose an existing ${parentTypeName} or create one first.`;
+    }
+    requirements.push({
+      childPath: descriptor.path,
+      parentModule: parent.module,
+      parentLabel,
+      parentPath: parent.path,
+      crossModule,
+      canCreateParentFromChat,
+      requiresDedicatedSetup,
+      explanation,
+    });
+  }
+  let summary: string | undefined;
+  if (!hasOwnRoot && requirements.length) {
+    const distinctParents = [...new Set(requirements.map(req => `${req.parentLabel} (${req.parentPath})`))];
+    const first = requirements[0];
+    if (first.crossModule && !isPlatformModule(first.parentModule)) {
+      summary = `${ownLabel} records live under an existing item in ${distinctParents.join(' or ')}. Create or choose the parent first.`;
+    } else if (first.requiresDedicatedSetup) {
+      summary = `${ownLabel} needs an existing ${first.parentPath} container before saving records.`;
+    } else {
+      summary = first.explanation;
+    }
+  }
+  return { hasOwnRoot, requirements, ...(summary ? { summary } : {}) };
 }

@@ -1,0 +1,74 @@
+import { isRecord, type ProtocolBundle } from './record-schema.js';
+
+/** Canonical Enbox Files module URI (2-record protocol: `file` JSON metadata + immutable `file/content` encrypted bytes). */
+export const FILES_PROTOCOL_URI = 'https://enbox.id/modules/files/v1';
+
+/** Only safe raster image MIME types may render inline in `<img>` elements; SVG, HTML, PDF, and all other files must download only. */
+export const SAFE_INLINE_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
+export function isSafeInlineImageMime(mediaType?: string): boolean {
+  if (!mediaType) return false;
+  const normalized = mediaType.split(';')[0].trim().toLowerCase();
+  return SAFE_INLINE_IMAGE_MIMES.has(normalized);
+}
+
+/** Max binary file size accepted over background worker RPC (16 MiB). */
+export const MAX_BACKGROUND_FILE_BYTES = 16 * 1024 * 1024;
+
+export interface PortableFileRef {
+  recordId: string;
+  contentRecordId: string;
+  moduleUri: typeof FILES_PROTOCOL_URI;
+  modulePath: 'file';
+  contextId: string;
+  name: string;
+  mediaType: string;
+  byteLength: number;
+  sha256: string;
+}
+
+const FILE_LINK_FIELD_RE = /^(?:sources|files|file|attachments?|documents?|receiptFile|documentFile|geometryFile|photos?|images?|scans?|evidence|manuals?)$/i;
+
+/**
+ * Detect whether a module's JSON Schemas declare file/evidence `RecordReference` links
+ * (used to auto-attach hidden platform module `files/v1` in wallet approvals and app manifests).
+ */
+export function moduleUsesFileLinks(bundle: Pick<ProtocolBundle, 'schemas'>): boolean {
+  const visit = (node: unknown, fieldName: string | undefined, depth: number): boolean => {
+    if (depth > 14 || !node || typeof node !== 'object') return false;
+    const obj = node as Record<string, unknown>;
+    if (typeof obj.description === 'string' && /files\/v1|file record|uploaded file|receipt image|document scan/i.test(obj.description)) {
+      return true;
+    }
+    if (isRecord(obj.properties) && Object.hasOwn(obj.properties, 'recordId')) {
+      if (fieldName && FILE_LINK_FIELD_RE.test(fieldName)) return true;
+      const modProp = obj.properties.moduleUri;
+      if (isRecord(modProp) && (modProp.const === FILES_PROTOCOL_URI || (Array.isArray(modProp.enum) && modProp.enum.includes(FILES_PROTOCOL_URI)))) {
+        return true;
+      }
+    }
+    if (typeof obj.$ref === 'string' && /RecordReference/i.test(obj.$ref) && fieldName && FILE_LINK_FIELD_RE.test(fieldName)) {
+      return true;
+    }
+    if (isRecord(obj.properties)) {
+      for (const [k, v] of Object.entries(obj.properties)) {
+        if (visit(v, k, depth + 1)) return true;
+      }
+    }
+    if (obj.items !== undefined) {
+      if (visit(obj.items, fieldName, depth + 1)) return true;
+    }
+    for (const kw of ['allOf', 'anyOf', 'oneOf'] as const) {
+      if (Array.isArray(obj[kw]) && (obj[kw] as unknown[]).some(branch => visit(branch, fieldName, depth + 1))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return Object.values(bundle.schemas ?? {}).some(schema => visit(schema, undefined, 0));
+}
