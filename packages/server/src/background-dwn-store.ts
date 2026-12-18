@@ -8,6 +8,9 @@ import { ENCRYPTION_CONTROL_AUDIENCE_PATH, getRoleAudienceContextId, resolveModu
 import type { BackgroundDataOperation, BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import { canonicalJson, isRecord, orderBySchema, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { hasCurrentModuleGrants } from './mcp/delegated-dwn-store.js';
+import { isCrdtDeltaPath } from './mcp/record-cursor.js';
+import { readSessionSnapshotsFromEnbox } from './mcp/session-reader.js';
+import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import { validateImportedSchema } from './schema-validation.js';
 import { AttachmentProtocol, ATTACHMENT_PROTOCOL_URI, attachmentCodec } from '@briand/shared/attachment-protocol';
 import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, type PortableFileRef } from '@briand/shared/files-protocol';
@@ -259,6 +262,13 @@ export class BackgroundDwnStore {
       try { return await promise; }
       finally { if (this.inFlight.get(key) === promise) this.inFlight.delete(key); }
     }
+    if (op.operation === 'session-snapshots') {
+      if (!allowedModules.includes(SESSION_PROTOCOL_URI)) {
+        throw new BackgroundDwnError('Authorize session access in your wallet to read conversation history.', 'BACKGROUND_PERMISSION_REQUIRED', 403);
+      }
+      const { snapshots } = await readSessionSnapshotsFromEnbox(enbox, op.conversationIds);
+      return { sessionSnapshots: snapshots };
+    }
     if (!allowedModules.includes(op.module)) throw new BackgroundDwnError('Authorize background access to this module in your wallet.', 'BACKGROUND_PERMISSION_REQUIRED', 403);
     const bundle = await this.options.resolveBundle(op.module, enbox);
     if (!bundle || bundle.definition.module !== op.module) throw new BackgroundDwnError('This module definition is not available.', 'BACKGROUND_MODULE_MISSING', 409);
@@ -285,8 +295,55 @@ export class BackgroundDwnStore {
       if (result.status.code !== 200) throw this.remoteError(result.status.code);
       return { exists: result.record?.rawMessage?.descriptor?.method === 'Write' };
     }
+    if (op.operation === 'read-record') {
+      if (!op.recordId || op.recordId.length > 256) throw new BackgroundDwnError('Provide a record ID to read.', 'INVALID_RECORD_ID', 400);
+      const requestedPath = op.path && op.path !== '*' ? op.path : undefined;
+      if (requestedPath && isCrdtDeltaPath(op.module, requestedPath)) {
+        throw new BackgroundDwnError('This record path needs a specialized application.', 'BACKGROUND_PATH_UNSUPPORTED', 422);
+      }
+      const result = await enbox.dwn.records.read({
+        from: enbox.connectedDid,
+        filter: { recordId: op.recordId, module: op.module, ...(requestedPath ? { modulePath: requestedPath } : {}) },
+      });
+      if (result.status.code === 404) return {};
+      if (result.status.code !== 200 || !result.record) throw this.remoteError(result.status.code);
+      const record = result.record;
+      if (record.rawMessage?.descriptor?.method !== 'Write') return {};
+      const resolvedPath = String(record.modulePath ?? requestedPath ?? '');
+      if (!resolvedPath || isCrdtDeltaPath(op.module, resolvedPath)) {
+        throw new BackgroundDwnError('This record path needs a specialized application.', 'BACKGROUND_PATH_UNSUPPORTED', 422);
+      }
+      const pathDesc = protocolPaths(bundle).find(p => p.path === resolvedPath);
+      if (!pathDesc || !pathDesc.supported || pathDesc.role || !pathDesc.dataFormats.includes('application/json')) {
+        throw new BackgroundDwnError('This record path needs a specialized application.', 'BACKGROUND_PATH_UNSUPPORTED', 422);
+      }
+      const derivedParent = record.contextId && record.parentId ? record.contextId.split('/').slice(0, -1).join('/') : undefined;
+      if (op.parentContextId && derivedParent !== op.parentContextId && !(record.contextId?.startsWith(`${op.parentContextId}/`))) {
+        return {};
+      }
+      let data = await record.data.json();
+      if (bundle.storage === 'broker-catalog-v1') {
+        if (!isRecord(data) || data.schemaVersion !== 1 || data.inputDigest !== digest(bundle.id + '\0' + JSON.stringify(orderBySchema(pathDesc.schema, data.data)))) {
+          throw new BackgroundDwnError('A stored record failed integrity validation.', 'INVALID_RECORD_ENVELOPE', 422);
+        }
+        data = data.data;
+      }
+      if (!isRecord(data)) throw new BackgroundDwnError('The stored record is not an object.', 'INVALID_RECORD_DATA', 422);
+      return {
+        record: {
+          id: record.id,
+          module: op.module,
+          path: resolvedPath,
+          data,
+          dataCid: record.dataCid!,
+          createdAt: record.dateCreated,
+          updatedAt: record.timestamp,
+          ...(record.contextId ? { contextId: record.contextId, ...(derivedParent ? { parentContextId: derivedParent } : {}) } : {}),
+        },
+      };
+    }
     const path = protocolPaths(bundle).find(path => path.path === op.path);
-    if (!path || !path.supported || path.role || !path.dataFormats.includes('application/json')) throw new BackgroundDwnError('This record path needs a specialized application.', 'BACKGROUND_PATH_UNSUPPORTED', 422);
+    if (!path || !path.supported || path.role || !path.dataFormats.includes('application/json') || isCrdtDeltaPath(op.module, op.path)) throw new BackgroundDwnError('This record path needs a specialized application.', 'BACKGROUND_PATH_UNSUPPORTED', 422);
     if (op.operation === 'query') {
       if (path.parentPath && !op.parentContextId) throw new BackgroundDwnError('Choose the parent record for this collection.', 'PARENT_REQUIRED', 400);
       const limit = Math.max(1, Math.min(100, Math.floor(op.limit ?? 50)));

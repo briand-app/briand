@@ -266,7 +266,7 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
   assert.deepEqual(page1.records.map(r => r.id), ['task-1', 'task-2']);
   assert.equal(page1.matchedCount, 5);
   assert.equal(page1.hasMore, true);
-  assert.equal(page1.nextCursor, '2');
+  assert.ok(page1.nextCursor && page1.nextCursor.startsWith('rc_') && page1.nextCursor.length <= 64, 'issues opaque cursor <= 64 chars');
 
   const page2 = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, cursor: page1.nextCursor })) as {
     records: Array<{ id: string }>;
@@ -275,6 +275,12 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
   };
   assert.deepEqual(page2.records.map(r => r.id), ['task-3', 'task-4']);
   assert.equal(page2.hasMore, true);
+
+  // Legacy numeric offset cursor remains accepted during migration
+  const page2Legacy = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, cursor: '2' })) as {
+    records: Array<{ id: string }>;
+  };
+  assert.deepEqual(page2Legacy.records.map(r => r.id), ['task-3', 'task-4']);
 
   const byId = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', recordId: 'task-3' })) as {
     record: { id: string; data: { title: string } };

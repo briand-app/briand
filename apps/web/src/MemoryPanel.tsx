@@ -44,6 +44,9 @@ export interface MemoryPanelProps {
   loading?: boolean;
   busy: boolean;
   memoryBusy: boolean;
+  focusedMemoryId?: string;
+  focusedReviewId?: string;
+  onSelectMemory?(memoryId?: string): void;
   onConnect: () => void;
   onConfirm: (memory: Memory) => void;
   onEdit: (memory: Memory) => void;
@@ -135,6 +138,9 @@ export default function MemoryPanel({
   loading = false,
   busy,
   memoryBusy,
+  focusedMemoryId,
+  focusedReviewId,
+  onSelectMemory,
   onConnect,
   onConfirm,
   onEdit,
@@ -212,6 +218,56 @@ export default function MemoryPanel({
   const activeMemories = useMemo(() => normalized.filter(isActiveMemory), [normalized]);
   const supersededMemories = useMemo(() => normalized.filter(item => item.status === 'superseded'), [normalized]);
   const unreviewedCount = useMemo(() => activeMemories.filter(item => item.status === 'unreviewed').length, [activeMemories]);
+  const targetMemoryId = focusedReviewId || focusedMemoryId;
+  const targetActive = useMemo(
+    () => (targetMemoryId ? activeMemories.find(item => item.id === targetMemoryId) : undefined),
+    [activeMemories, targetMemoryId],
+  );
+  const targetSuperseded = useMemo(
+    () => (targetMemoryId && !targetActive ? supersededMemories.find(item => item.id === targetMemoryId) : undefined),
+    [supersededMemories, targetActive, targetMemoryId],
+  );
+  const replacementMemory = useMemo(() => {
+    if (!targetSuperseded) return undefined;
+    if (targetSuperseded.supersededById) {
+      const direct = activeMemories.find(item => item.id === targetSuperseded.supersededById);
+      if (direct) return direct;
+    }
+    return targetSuperseded.slotKey
+      ? activeMemories.find(item => item.slotKey === targetSuperseded.slotKey)
+      : undefined;
+  }, [activeMemories, targetSuperseded]);
+  const targetUnavailable = Boolean(
+    connected && !loading && targetMemoryId && !targetActive && !targetSuperseded,
+  );
+
+  // Ensure a cited memory is visible in the current filter / history section, then scroll and move focus to it.
+  useEffect(() => {
+    if (!connected || loading || !targetMemoryId) return;
+    if (targetActive) {
+      if (query) setQuery('');
+      if (focusedReviewId && targetActive.status === 'unreviewed') {
+        if (filter !== 'all' && filter !== 'review') setFilter('review');
+      } else if (filter !== 'all') {
+        setFilter('all');
+      }
+    } else if (targetSuperseded) {
+      if (!showHistory) setShowHistory(true);
+    }
+  }, [connected, loading, targetMemoryId, targetActive, targetSuperseded, focusedReviewId]);
+
+  useEffect(() => {
+    if (!connected || loading || !targetMemoryId) return;
+    if (!targetActive && !targetSuperseded) return;
+    const frame = window.requestAnimationFrame(() => {
+      const node = document.querySelector<HTMLElement>(`[data-memory-id="${CSS.escape(targetMemoryId)}"]`);
+      if (node) {
+        node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        node.focus({ preventScroll: false });
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [connected, loading, targetMemoryId, targetActive?.id, targetSuperseded?.id, showHistory, filter]);
   const conflictSlots = useMemo(
     () => new Set(detectSlotConflicts(normalized, undefined, { alreadyResolved: true }).map(conflict => conflict.slotKey)),
     [normalized],
@@ -360,6 +416,27 @@ export default function MemoryPanel({
         </div>
       </div>
 
+      {targetUnavailable && (
+        <div className="inline-warning" role="status" data-testid="citation-unavailable">
+          <strong>This cited memory is no longer available.</strong>
+          <p className="field-hint">It may have been forgotten, hidden, or belongs to a different wallet account.</p>
+        </div>
+      )}
+      {targetSuperseded && (
+        <div className="inline-warning" role="status" data-testid="citation-revision-changed">
+          <strong>This cited memory was updated to a newer version.</strong>
+          {replacementMemory && (
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => onSelectMemory?.(replacementMemory.id)}
+            >
+              Jump to current version
+            </button>
+          )}
+        </div>
+      )}
+
       {filteredActive.length > 0 ? <div className="memory-list">
         {filteredActive.map(memory => {
           const sourceConvId = memory.sourceConversationId || memory.evidence?.find(ev => ev.conversationId)?.conversationId;
@@ -367,7 +444,14 @@ export default function MemoryPanel({
           const extBadge = connectorBadge(memory);
           const hasConflict = !!memory.slotKey && conflictSlots.has(memory.slotKey);
           const unreviewed = memory.status === 'unreviewed';
-          return <article className={`memory-card ${unreviewed ? 'needs-review' : ''}`} key={memory.id}>
+          const cited = memory.id === targetMemoryId;
+          return <article
+            className={`memory-card ${unreviewed ? 'needs-review' : ''}${cited ? ' is-cited' : ''}`}
+            key={memory.id}
+            data-memory-id={memory.id}
+            data-cited={cited ? 'true' : undefined}
+            tabIndex={cited ? -1 : undefined}
+          >
             <div className="memory-meta">
               <span className="memory-kind-pill">{kindLabel(memory.kind, memory.category)}</span>
               <span className={`memory-status-badge ${unreviewed ? 'needs-review' : 'confirmed'}`}>
@@ -406,7 +490,15 @@ export default function MemoryPanel({
           <span>{showHistory ? 'Hide past changes' : `Show past changes (${supersededMemories.length})`}</span>
         </button>
         {showHistory && <div className="memory-history-list" aria-label="Past versions">
-          {supersededMemories.map(past => <article className="memory-card memory-card-past" key={past.id}>
+          {supersededMemories.map(past => {
+            const cited = past.id === targetMemoryId;
+            return <article
+              className={`memory-card memory-card-past${cited ? ' is-cited' : ''}`}
+              key={past.id}
+              data-memory-id={past.id}
+              data-cited={cited ? 'true' : undefined}
+              tabIndex={cited ? -1 : undefined}
+            >
             <div className="memory-meta">
               <span className="memory-kind-pill">
                 {past.archiveReason === 'expired' ? 'Archived · Expired' : past.archiveReason === 'merged' ? 'Archived · Merged' : past.archiveReason === 'reconciled' ? 'Updated' : 'Past version'}
@@ -422,7 +514,8 @@ export default function MemoryPanel({
               )}
               <button type="button" onClick={() => onForget(past)} disabled={disabled}><Trash2 size={14} /> Forget</button>
             </div></div>
-          </article>)}
+          </article>;
+          })}
         </div>}
       </div>}
     </> : (

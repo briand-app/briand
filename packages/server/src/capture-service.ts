@@ -346,6 +346,49 @@ export class CaptureService {
     return all.length > maxRecords ? all.slice(0, maxRecords) : all;
   }
 
+  /**
+   * Direct authoritative exact-ID read for update/delete preparation so large (>10,000 row)
+   * collections do not require a full scan when the caller already names a specific recordId.
+   * Falls back to a recordId-filtered query for mocked test transports that only implement `query`.
+   */
+  async readRecordById(
+    owner: string,
+    module: string,
+    path: string,
+    recordId: string,
+    context?: JobExecutionContext,
+    parentContextId?: string,
+  ): Promise<BackgroundDataRecord | undefined> {
+    try {
+      const direct = await this.options.data(owner, {
+        operation: 'read-record',
+        module,
+        path,
+        recordId,
+        ...(parentContextId ? { parentContextId } : {}),
+      }, context);
+      if (direct.record) return direct.record;
+      if (Array.isArray(direct.records)) return direct.records.find(r => r.id === recordId);
+      // Confirm via empty direct read result when `read-record` was handled authoritatively.
+      if (direct && typeof direct === 'object' && !('ready' in direct)) return undefined;
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      if (code && ['BACKGROUND_PERMISSION_REQUIRED', 'NO_DELEGATED_SESSION', 'REVOKED', 'DWN_UNAVAILABLE', 'JOB_LEASE_LOST', 'BACKGROUND_PATH_UNSUPPORTED'].includes(code)) {
+        throw error;
+      }
+      // Fall through to recordId-filtered query for mock data providers that only handle `query`.
+    }
+    const queried = await this.options.data(owner, {
+      operation: 'query',
+      module,
+      path,
+      recordId,
+      limit: 1,
+      ...(parentContextId ? { parentContextId } : {}),
+    }, context);
+    return (queried.records ?? []).find(r => r.id === recordId);
+  }
+
   async directory(owner: string, context?: JobExecutionContext): Promise<DirectoryModule[]> {
     const records = await this.records(owner, DATA_PROTOCOL_URI, 'catalog', context);
     const imported: ProtocolBundle[] = [];
@@ -1518,8 +1561,7 @@ export class CaptureService {
           const candidateDigest = hash(canonicalJson({ operation: 'delete', recordId: candidate.recordId }));
           if (resolved?.candidateDigest !== candidateDigest || !first) resolved = undefined;
           if (!resolved) {
-            const existing = await collection(candidate, first);
-            const target = existing.find(record => record.id === candidate.recordId);
+            const target = await this.readRecordById(owner, candidate.module, candidate.path, candidate.recordId, context, candidate.parentContextId);
             if (!target) {
               if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: candidate.recordId, updatedAt: context.lease.job.createdAt }), `review-delete-missing:${candidate.id}`, context, reviewRecord ?? null);
               activeCheckpoint.results.push({ candidateId: candidate.id, module: candidate.module, path: candidate.path, recordId: candidate.recordId, status: 'deleted' });
@@ -1575,7 +1617,9 @@ export class CaptureService {
             if ((error as { code?: string }).code !== 'BACKGROUND_RECORD_CONFLICT') throw error;
             delete activeCheckpoint.resolved[candidate.id];
             context.checkpoint('record_changed', activeCheckpoint);
-            const refreshed = (await collection(candidate, false)).find(record => record.id === candidate.recordId);
+            const refreshed = candidate.recordId
+              ? await this.readRecordById(owner, candidate.module, candidate.path, candidate.recordId, context, candidate.parentContextId)
+              : undefined;
             const proposal: CaptureReview = {
               schemaVersion: 1,
               reviewId,
@@ -1792,8 +1836,11 @@ export class CaptureService {
         // was worked out on an earlier pass (before either existed) would save the same thing twice.
         if (resolved?.candidateDigest !== candidateDigest || !first) resolved = undefined;
         if (!resolved) {
-          const existing = await collection(candidate, first);
-          const exact = existing.find(record => canonicalJson(record.data) === canonicalJson(candidate.data));
+          const existing = candidate.recordId
+            ? (() => this.readRecordById(owner, candidate.module, candidate.path, candidate.recordId!, context, candidate.parentContextId).then(r => (r ? [r] : [])))()
+            : collection(candidate, first);
+          const resolvedExisting = await existing;
+          const exact = resolvedExisting.find(record => canonicalJson(record.data) === canonicalJson(candidate.data));
           if (exact && (!candidate.recordId || candidate.recordId === exact.id)) {
             if (review) await this.upsert(owner, 'review', reviewId, asData({ ...review, status: 'committed', committedRecordId: exact.id, updatedAt: context.lease.job.createdAt }), `review-duplicate:${candidate.id}`, context, reviewRecord ?? null);
             activeCheckpoint.results.push({ candidateId: candidate.id, module: candidate.module, path: candidate.path, recordId: exact.id, ...(exact.contextId ? { contextId: exact.contextId } : {}), status: 'duplicate' });
@@ -1814,11 +1861,11 @@ export class CaptureService {
               ? candidate.data.symbol.trim().toUpperCase()
               : undefined;
           const matches = candidate.recordId
-            ? existing.filter(record => record.id === candidate.recordId)
+            ? resolvedExisting.filter(record => record.id === candidate.recordId)
             : watchlistSymbol
-              ? existing.filter(record => typeof record.data.symbol === 'string' && record.data.symbol.trim().toUpperCase() === watchlistSymbol)
+              ? resolvedExisting.filter(record => typeof record.data.symbol === 'string' && record.data.symbol.trim().toUpperCase() === watchlistSymbol)
               : identityFields.length && identityFields.every(field => candidate.data[field] !== undefined && candidate.data[field] !== '')
-                ? existing.filter(record => identityFields.every(field => canonicalJson(record.data[field] ?? null) === canonicalJson(candidate.data[field])))
+                ? resolvedExisting.filter(record => identityFields.every(field => canonicalJson(record.data[field] ?? null) === canonicalJson(candidate.data[field])))
                 : [];
           if (matches.length > 1 || (candidate.recordId && matches.length !== 1)) {
             const proposal: CaptureReview = { schemaVersion: 1, reviewId, jobId: context.lease.job.id, candidate, reason: 'Several records match, or the earlier target is no longer available. Choose which record to update, or correct the fields.', status: 'pending', createdAt: context.lease.job.createdAt, updatedAt: context.lease.job.createdAt,

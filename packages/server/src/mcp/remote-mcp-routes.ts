@@ -223,6 +223,7 @@ export class RemoteMcpBridgeRegistry {
         sessionPool: this.sessionPool,
         enclaveReadExecutor: this.enclaveReadExecutor,
         readOwnerRecords: background ? (module, path) => background.capture.records(ownerDid, module, path) : undefined,
+        executeOwnerData: background ? op => background.readOwnerData(ownerDid, op) : undefined,
       });
       this.connectorStores.set(entryId, store);
     }

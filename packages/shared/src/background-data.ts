@@ -10,6 +10,8 @@ export type BackgroundDataOperation = (
   | { operation: 'read-file'; recordId: string; maxBytes?: number }
   | { operation: 'notebook-read'; pageContextId: string }
   | { operation: 'notebook-write'; operationId: string; pageContextId: string; mode: 'create' | 'append' | 'replace'; text: string }
+  | { operation: 'session-snapshots'; conversationIds?: string[] }
+  | { operation: 'read-record'; module: string; path?: string; recordId: string; parentContextId?: string }
   | { operation: 'query'; module: string; path: string; limit?: number; cursor?: unknown; recordId?: string; parentContextId?: string; tags?: Record<string, string> }
   | { operation: 'exists'; module: string; recordId: string; path?: string }
   | { operation: 'delete'; module: string; path: string; operationId: string; recordId: string; expectedDataCid: string }
@@ -32,7 +34,9 @@ export interface BackgroundDataResult {
   exists?: boolean;
   modules?: string[];
   records?: BackgroundDataRecord[];
+  record?: BackgroundDataRecord;
   cursor?: unknown;
+  sessionSnapshots?: Record<string, import('./session-crdt.js').SessionSnapshot>;
   recordId?: string;
   dataCid?: string;
   committed?: true;

@@ -270,6 +270,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [loadingChat, setLoadingChat] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
+  const [dataLoadedOwner, setDataLoadedOwner] = useState<string | null>(null);
+  const dataSyncedForOwner = Boolean(browser.did && dataLoadedOwner === browser.did && !loadingData);
   const [error, setError] = useState('');
   const [errorCode, setErrorCode] = useState<string | undefined>();
   const setAppError = useCallback((problem: unknown) => {
@@ -557,33 +559,104 @@ export default function App() {
   const dataOpen = activeView === 'data';
   const appsOpen = activeView === 'apps';
   const inboxOpen = activeView === 'activity';
-  const [focusedJobId, setFocusedJobId] = useState(() => {
+  const parseUrlLocators = () => {
     const params = new URLSearchParams(window.location.search);
-    return params.get('view') === 'activity' ? params.get('job') || undefined : undefined;
-  });
+    const view = initialView();
+    return {
+      view,
+      jobId: view === 'activity' ? params.get('job')?.trim() || undefined : undefined,
+      memoryId: view === 'memory' ? params.get('memory')?.trim() || undefined : undefined,
+      reviewId: view === 'memory' ? params.get('review')?.trim() || undefined : undefined,
+      moduleUri: view === 'data' ? params.get('module')?.trim() || undefined : undefined,
+      recordId: view === 'data' ? params.get('record')?.trim() || undefined : undefined,
+      recordPath: view === 'data' ? params.get('path')?.trim() || undefined : undefined,
+      recordParent: view === 'data' ? params.get('parent')?.trim() || undefined : undefined,
+      conversationId: view === 'chat' ? params.get('conversation')?.trim() || undefined : undefined,
+      messageId: view === 'chat' ? params.get('message')?.trim() || undefined : undefined,
+    };
+  };
+  const initialLocators = useRef(parseUrlLocators()).current;
+  const [focusedJobId, setFocusedJobId] = useState<string | undefined>(initialLocators.jobId);
+  const [focusedMemoryId, setFocusedMemoryId] = useState<string | undefined>(initialLocators.memoryId);
+  const [focusedReviewId, setFocusedReviewId] = useState<string | undefined>(initialLocators.reviewId);
+  const [focusedModuleUri, setFocusedModuleUri] = useState<string | undefined>(initialLocators.moduleUri);
+  const [focusedRecordId, setFocusedRecordId] = useState<string | undefined>(initialLocators.recordId);
+  const [focusedRecordPath, setFocusedRecordPath] = useState<string | undefined>(initialLocators.recordPath);
+  const [focusedRecordParent, setFocusedRecordParent] = useState<string | undefined>(initialLocators.recordParent);
+  const [focusedMessageId, setFocusedMessageId] = useState<string | undefined>(initialLocators.messageId);
+  const [pendingConversationId, setPendingConversationId] = useState<string | undefined>(initialLocators.conversationId);
+  const suppressHistoryRef = useRef(false);
+  const prevWorkspaceViewRef = useRef<WorkspaceView>(workspaceView);
+
+  const pushOrReplaceUrl = useCallback((url: URL, mode: 'push' | 'replace' = 'push') => {
+    if (url.href === window.location.href) return;
+    if (mode === 'push' && !suppressHistoryRef.current) {
+      window.history.pushState(null, '', url);
+    } else {
+      window.history.replaceState(null, '', url);
+    }
+  }, []);
+
   useEffect(() => {
+    const prev = prevWorkspaceViewRef.current;
+    prevWorkspaceViewRef.current = workspaceView;
+    if (suppressHistoryRef.current) return;
     const url = new URL(window.location.href);
     const target = url.searchParams.get('view');
     if (workspaceView === target || (!target && workspaceView === 'chat')) return;
+    // Clear incompatible selection locators when switching views.
     url.searchParams.delete('app');
     url.searchParams.delete('version');
-    if (workspaceView !== 'chat') url.searchParams.delete('conversation');
-    url.searchParams.delete('job');
-    url.searchParams.delete('module');
+    if (workspaceView !== 'chat') {
+      url.searchParams.delete('conversation');
+      url.searchParams.delete('message');
+      setFocusedMessageId(undefined);
+      setPendingConversationId(undefined);
+    }
+    if (workspaceView !== 'activity') {
+      url.searchParams.delete('job');
+      setFocusedJobId(undefined);
+    }
+    if (workspaceView !== 'memory') {
+      url.searchParams.delete('memory');
+      url.searchParams.delete('review');
+      setFocusedMemoryId(undefined);
+      setFocusedReviewId(undefined);
+    }
+    if (workspaceView !== 'data') {
+      url.searchParams.delete('module');
+      url.searchParams.delete('record');
+      url.searchParams.delete('path');
+      url.searchParams.delete('parent');
+      setFocusedModuleUri(undefined);
+      setFocusedRecordId(undefined);
+      setFocusedRecordPath(undefined);
+      setFocusedRecordParent(undefined);
+    }
     if (workspaceView === 'chat') url.searchParams.delete('view');
     else url.searchParams.set('view', workspaceView);
-    window.history.replaceState(null, '', url);
-    setFocusedJobId(undefined);
-  }, [workspaceView]);
+    pushOrReplaceUrl(url, prev !== workspaceView ? 'push' : 'replace');
+  }, [workspaceView, pushOrReplaceUrl]);
+
   function openActivity(jobId?: string) {
     stopReadAloudRef.current();
     const url = new URL(window.location.href);
     url.searchParams.set('view', 'activity');
-    url.searchParams.delete('module');
+    for (const k of ['module', 'record', 'path', 'parent', 'memory', 'review', 'conversation', 'message', 'app', 'version']) {
+      url.searchParams.delete(k);
+    }
     if (jobId) url.searchParams.set('job', jobId);
     else url.searchParams.delete('job');
-    window.history.replaceState(null, '', url);
+    pushOrReplaceUrl(url, 'push');
     setFocusedJobId(jobId);
+    setFocusedMemoryId(undefined);
+    setFocusedReviewId(undefined);
+    setFocusedModuleUri(undefined);
+    setFocusedRecordId(undefined);
+    setFocusedRecordPath(undefined);
+    setFocusedRecordParent(undefined);
+    setFocusedMessageId(undefined);
+    setPendingConversationId(undefined);
     setDetailsOpen(false);
     setWorkspaceView('activity');
     setSidebar(false);
@@ -615,8 +688,14 @@ export default function App() {
     const url = new URL(window.location.href);
     url.searchParams.set('view', 'data');
     url.searchParams.set('module', module);
-    url.searchParams.delete('job');
-    window.history.replaceState(null, '', url);
+    for (const k of ['job', 'memory', 'review', 'conversation', 'message', 'record', 'path', 'parent']) {
+      url.searchParams.delete(k);
+    }
+    pushOrReplaceUrl(url, 'push');
+    setFocusedModuleUri(module);
+    setFocusedRecordId(undefined);
+    setFocusedRecordPath(undefined);
+    setFocusedRecordParent(undefined);
     setDataEditorModule(undefined);
     setProtocolAction(null);
     setDetailsOpen(false);
@@ -1306,6 +1385,7 @@ export default function App() {
       if (browserData.getSnapshot().did === owner && dataGeneration.current === generation) {
         setConversations(c);
         setMemories(m);
+        setDataLoadedOwner(owner);
         void refreshInboxBadge();
       }
     } finally {
@@ -1430,7 +1510,21 @@ export default function App() {
     // Leave that destination in place. Clear it when leaving an actual owner.
     if (previous) {
       conversationLink.current = null;
-      rememberConversation(null);
+      setPendingConversationId(undefined);
+      setFocusedMessageId(undefined);
+      setFocusedMemoryId(undefined);
+      setFocusedReviewId(undefined);
+      setFocusedModuleUri(undefined);
+      setFocusedRecordId(undefined);
+      setFocusedRecordPath(undefined);
+      setFocusedRecordParent(undefined);
+      setFocusedJobId(undefined);
+      setDataLoadedOwner(null);
+      const cleanUrl = new URL(window.location.href);
+      for (const k of ['view', 'conversation', 'message', 'memory', 'review', 'module', 'record', 'path', 'parent', 'job', 'app', 'version']) {
+        cleanUrl.searchParams.delete(k);
+      }
+      window.history.replaceState(null, '', cleanUrl);
       setWorkspaceView('chat');
     }
     setProtocolAction(null);
@@ -1585,19 +1679,95 @@ export default function App() {
     };
   }, [browser.did, selected]);
 
-  const conversationLink = useRef(new URLSearchParams(window.location.search).get('conversation'));
-  function rememberConversation(id: string | null) {
+  const conversationLink = useRef(initialLocators.conversationId ?? null);
+  function rememberConversation(id: string | null, options?: { messageId?: string; mode?: 'push' | 'replace' }) {
     const url = new URL(window.location.href);
-    if (id) url.searchParams.set('conversation', id);
-    else url.searchParams.delete('conversation');
-    window.history.replaceState(null, '', url);
+    if (id) {
+      url.searchParams.delete('view');
+      url.searchParams.set('conversation', id);
+      if (options?.messageId) url.searchParams.set('message', options.messageId);
+      else url.searchParams.delete('message');
+    } else {
+      url.searchParams.delete('conversation');
+      url.searchParams.delete('message');
+    }
+    pushOrReplaceUrl(url, options?.mode ?? 'push');
   }
   useEffect(() => {
-    const id = conversationLink.current;
+    const id = pendingConversationId ?? conversationLink.current;
     if (!id || workspaceView !== 'chat' || !browser.did || !conversations.some(conversation => conversation.id === id)) return;
     conversationLink.current = null;
-    void selectConversation(id);
-  }, [workspaceView, browser.did, conversations]);
+    if (selected === id) return;
+    void selectConversation(id, false, { keepMessageFocus: true, historyMode: 'replace' });
+  }, [workspaceView, browser.did, conversations, pendingConversationId, selected]);
+
+  // Restore exact view and citation selection on browser Back / Forward navigation.
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseUrlLocators();
+      suppressHistoryRef.current = true;
+      setWorkspaceView(next.view);
+      setFocusedJobId(next.jobId);
+      setFocusedMemoryId(next.memoryId);
+      setFocusedReviewId(next.reviewId);
+      setFocusedModuleUri(next.moduleUri);
+      setFocusedRecordId(next.recordId);
+      setFocusedRecordPath(next.recordPath);
+      setFocusedRecordParent(next.recordParent);
+      setFocusedMessageId(next.messageId);
+      setPendingConversationId(next.conversationId);
+      conversationLink.current = next.conversationId ?? null;
+      if (next.view === 'chat') {
+        if (next.conversationId) {
+          if (conversations.some(c => c.id === next.conversationId)) {
+            void selectConversation(next.conversationId, false, { keepMessageFocus: true, historyMode: 'replace' });
+          } else {
+            setSelected(null);
+            setMessages([]);
+          }
+        } else {
+          setSelected(null);
+          setMessages([]);
+        }
+      }
+      queueMicrotask(() => { suppressHistoryRef.current = false; });
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [conversations]);
+
+  // Scroll and move keyboard focus to a cited message once CRDT projection finishes.
+  const citedConversationMissing = Boolean(
+    workspaceView === 'chat' &&
+    dataSyncedForOwner &&
+    pendingConversationId &&
+    !conversations.some(c => c.id === pendingConversationId),
+  );
+  const citedMessageVisible = Boolean(
+    focusedMessageId &&
+    shownMessages.some(m => m.id === focusedMessageId || (Boolean(m.logicalId) && m.logicalId === focusedMessageId)),
+  );
+  const citedMessageMissing = Boolean(
+    workspaceView === 'chat' &&
+    dataSyncedForOwner &&
+    !loadingChat &&
+    selected &&
+    focusedMessageId &&
+    !citedMessageVisible,
+  );
+  useEffect(() => {
+    if (!focusedMessageId || !selected || loadingChat || !citedMessageVisible) return;
+    const match = shownMessages.find(m => m.id === focusedMessageId || (Boolean(m.logicalId) && m.logicalId === focusedMessageId));
+    if (!match) return;
+    const frame = window.requestAnimationFrame(() => {
+      const node = document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(match.id)}"]`);
+      if (node) {
+        node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        node.focus({ preventScroll: false });
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [focusedMessageId, selected, loadingChat, citedMessageVisible, shownMessages]);
 
   const trackingStart = busy ? turnStartedAt : null;
   useEffect(() => {
@@ -1608,9 +1778,18 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [trackingStart]);
 
-  async function selectConversation(id: string | null, force = false) {
+  async function selectConversation(
+    id: string | null,
+    force = false,
+    options?: { keepMessageFocus?: boolean; messageId?: string; historyMode?: 'push' | 'replace' },
+  ) {
     conversationLink.current = null;
-    rememberConversation(id);
+    const nextMessageId = options?.messageId ?? (options?.keepMessageFocus ? focusedMessageId : undefined);
+    if (!options?.keepMessageFocus) {
+      setFocusedMessageId(options?.messageId);
+    }
+    setPendingConversationId(id ?? undefined);
+    rememberConversation(id, { messageId: nextMessageId, mode: options?.historyMode ?? 'push' });
     if (id && id === selected && !force) {
       setWorkspaceView('chat');
       setSidebar(false);
@@ -2828,7 +3007,18 @@ export default function App() {
     const isThisReading = isAssistant && readingMessageId === m.id && readingState !== 'idle';
     const isThisBuffering = isThisReading && readingState === 'buffering';
     const isThisSpeaking = isThisReading && readingState === 'speaking';
-    return <article key={m.id} className={`message message-${m.role}${isThisReading ? ' is-reading' : ''}${isThisSpeaking ? ' is-speaking' : ''}`}>
+    const isCitedMessage = Boolean(
+      focusedMessageId &&
+      (m.id === focusedMessageId || (Boolean(m.logicalId) && m.logicalId === focusedMessageId)),
+    );
+    return <article
+      key={m.id}
+      data-message-id={m.id}
+      data-logical-id={m.logicalId}
+      data-cited={isCitedMessage ? 'true' : undefined}
+      tabIndex={isCitedMessage ? -1 : undefined}
+      className={`message message-${m.role}${isThisReading ? ' is-reading' : ''}${isThisSpeaking ? ' is-speaking' : ''}${isCitedMessage ? ' is-cited' : ''}`}
+    >
       {isAssistant && (
         <div className="message-avatar">
           <BriandMark
@@ -3129,6 +3319,16 @@ export default function App() {
               onCatalogChanged={async () => { setProtocolRevision(value => value + 1); }}
               onUpdateBlockedChange={setProtocolUpdateBlocked}
             /> : <DataDirectoryPanel key={browser.did} connected={dataConnected} ownerDid={browser.did}
+              focusedModuleUri={focusedModuleUri}
+              focusedRecordId={focusedRecordId}
+              focusedRecordPath={focusedRecordPath}
+              focusedRecordParent={focusedRecordParent}
+              onSelectModuleUri={uri => {
+                setFocusedModuleUri(uri);
+                setFocusedRecordId(undefined);
+                setFocusedRecordPath(undefined);
+                setFocusedRecordParent(undefined);
+              }}
               onConnect={() => void startConnection()}
               renderApp={module => browser.did && <CollectionApp key={module} owner={browser.did} modules={[module]} jobs={backgroundWork.jobs} reload={backgroundWork.reload} />}
               onEditModule={id => setDataEditorModule(id ?? '')}
@@ -3163,9 +3363,21 @@ export default function App() {
             conversations={conversations}
             connected={!!status?.connected}
             ownerDid={browser.did}
-            loading={loadingData}
+            loading={loadingData || (!!status?.connected && !dataSyncedForOwner)}
             busy={busy}
             memoryBusy={memoryBusy}
+            focusedMemoryId={focusedMemoryId}
+            focusedReviewId={focusedReviewId}
+            onSelectMemory={memoryId => {
+              setFocusedMemoryId(memoryId);
+              setFocusedReviewId(undefined);
+              const url = new URL(window.location.href);
+              url.searchParams.set('view', 'memory');
+              url.searchParams.delete('review');
+              if (memoryId) url.searchParams.set('memory', memoryId);
+              else url.searchParams.delete('memory');
+              pushOrReplaceUrl(url, 'push');
+            }}
             onConnect={() => void startConnection()}
             onConfirm={memory => void confirmMemory(memory)}
             onEdit={memory => { setEditingMemory(memory); setEditText(memory.content); }}
@@ -3302,6 +3514,12 @@ export default function App() {
                       setInviteAppliedNote('');
                     }}
                   />
+                  {citedConversationMissing && (
+                    <div className="inline-warning" role="status" data-testid="citation-unavailable">
+                      <strong>This cited conversation is no longer available.</strong>
+                      <p className="field-hint">It may have been deleted, forgotten, or belongs to a different wallet account.</p>
+                    </div>
+                  )}
                   {status?.connected && !applyingInvite && !inviteApplyError && backgroundConnection.phase !== 'connecting' && backgroundConnection.phase !== 'error' && (
                     <div className="chat-starters">
                       {prompts.map(({ icon: Icon, title, hint, text }) => <button key={title} type="button" onClick={() => { setDraft(text); composer.current?.focus(); }}>
@@ -3311,6 +3529,12 @@ export default function App() {
                   )}
                 </section>
                   : <div className="messages">
+                    {citedMessageMissing && (
+                      <div className="inline-warning" role="status" data-testid="citation-unavailable">
+                        <strong>This cited message is no longer available.</strong>
+                        <p className="field-hint">It may have been deleted, forgotten, or belongs to another conversation.</p>
+                      </div>
+                    )}
                     {shownMessages.map(renderMessage)}
                     {/* A turn back at work after its approval: what it is doing, and its reply as it is written. */}
                     {!busy && conversationWork.map(job => <article key={job.id} className="message message-assistant" aria-label="Briand is working">

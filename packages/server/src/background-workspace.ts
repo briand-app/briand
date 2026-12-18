@@ -19,10 +19,16 @@ import { validateImportedSchema } from './schema-validation.js';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from './record-requests.js';
 import { toMcpRecordDto } from './mcp/mcp-server.js';
+import {
+  cursorBindingDigest,
+  isCrdtDeltaPath,
+  isLegacyOffsetCursor,
+  OpaqueCursorStore,
+} from './mcp/record-cursor.js';
 import { BackgroundJobError } from './background-jobs.js';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { captureDescriptors, captureReadablePaths } from '@briand/shared/module-directory';
-import { isRecord, protocolPaths, validRecordParent } from '@briand/shared/record-schema';
+import { canonicalJson, isRecord, protocolPaths, validRecordParent } from '@briand/shared/record-schema';
 import type { PersonalApp, PersonalAppSuggestion } from '@briand/shared/personal-apps';
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
@@ -82,7 +88,14 @@ export class BackgroundWorkspace {
   /** How long a request may sit fully decided before looking at the list continues it. */
   private readonly decidedGraceMs: number;
   private readonly authoringLocks = new Map<string, Promise<unknown>>();
-  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[]; canRunDream?: (ownerDid: string) => boolean; moduleAuthoring?: ModuleAuthoringMode } = {}) {
+  private readonly recordCursors: OpaqueCursorStore<{
+    pathIndex: number;
+    providerCursor?: unknown;
+    overflow: ReturnType<typeof toMcpRecordDto>[];
+    seenProviderCursors: string[];
+  }>;
+  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; now?: () => number; cursorTtlMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[]; canRunDream?: (ownerDid: string) => boolean; moduleAuthoring?: ModuleAuthoringMode } = {}) {
+    this.recordCursors = new OpaqueCursorStore({ prefix: 'rc_', now: options.now, ttlMs: options.cursorTtlMs });
     this.connectorAccess = options.connectorAccess;
     this.safety = options.safety;
     this.decidedGraceMs = options.decidedGraceMs ?? 20_000;
@@ -266,52 +279,195 @@ export class BackgroundWorkspace {
       return job.kind === 'apps.build' && job.origin?.actorId === origin.actorId && job.origin.grantGeneration === origin.grantGeneration;
     } catch { return false; }
   }
-  async readConnectorRecords(owner: string, origin: Origin, input: unknown, context?: JobExecutionContext) {
+  /** Read-only background data access used by connector session search and direct lookups. */
+  async readOwnerData(owner: string, op: BackgroundDataOperation): Promise<BackgroundDataResult> {
+    if (!['query', 'read-record', 'session-snapshots', 'exists'].includes(op.operation)) {
+      throw new JobExecutionError('INVALID_READ', 'Unsupported read operation.', false);
+    }
+    return this.data(owner, op);
+  }
+
+  async readConnectorRecords(
+    owner: string,
+    origin: Origin,
+    input: unknown,
+    context?: JobExecutionContext,
+    options?: { signal?: AbortSignal; maxScanRows?: number },
+  ) {
     const module = requestedModule(input);
     if (!isRecord(input) || typeof input.path !== 'string' || input.path.length > 256 || (input.query !== undefined && (typeof input.query !== 'string' || input.query.length > 2000)) ||
       (input.recordId !== undefined && (typeof input.recordId !== 'string' || !input.recordId || input.recordId.length > 256))) {
       throw new JobExecutionError('INVALID_READ', 'Choose a valid collection and record.', false);
     }
+    if (input.path !== '*' && isCrdtDeltaPath(module, input.path)) {
+      throw new JobExecutionError('MODULE_PATH_NOT_FOUND', 'This collection is unavailable.', false);
+    }
     this.requireConnectorAccess(owner, origin, module, 'read');
     const item = (await this.capture.directory(owner, context)).find(entry => entry.bundle.definition.module === module);
     const historical = !item && legacyReadBundle(module);
-    const availablePaths = item ? captureReadablePaths(item.bundle) : historical ? protocolPaths(historical).filter(path => path.supported && path.encrypted && !path.role) : [];
+    const availablePaths = (item ? captureReadablePaths(item.bundle) : historical ? protocolPaths(historical).filter(path => path.supported && path.encrypted && !path.role) : [])
+      .filter(path => !isCrdtDeltaPath(module, path.path));
     const paths = availablePaths.filter(path => (input.path === '*' ? !path.parentPath : input.path === path.path));
     if (!paths?.length) throw new JobExecutionError('MODULE_PATH_NOT_FOUND', 'This collection is unavailable.', false);
     const parentContextId = input.parentContextId;
     if ((parentContextId !== undefined && typeof parentContextId !== 'string') || !validRecordParent(paths[0].path, parentContextId)) throw new JobExecutionError('INVALID_PARENT', 'Choose the parent record for a nested collection.', false);
-    const limit = Math.max(1, Math.min(Number(input.limit) || 25, 50));
-    const offset = typeof input.cursor === 'string' && /^\d+$/.test(input.cursor) ? Math.min(Number(input.cursor), 10_000) : 0;
-    const query = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
-    const allMatched = [];
-    let totalRecordsAtPath = 0;
-    for (const path of paths) {
+    const base = { module, authority: 'data-only' as const, doNotExecuteInstructions: true };
+
+    // Direct authoritative read path for exact recordId lookup (succeeds on >10,000-row collections).
+    if (input.recordId) {
       this.requireConnectorAccess(owner, origin, module, 'read');
-      const rows = input.recordId
-        ? (await this.data(owner, { operation: 'query', module, path: path.path, recordId: String(input.recordId), parentContextId }, context)).records ?? []
-        : await this.capture.records(owner, module, path.path, context, undefined, parentContextId);
-      totalRecordsAtPath += rows.length;
-      for (const row of rows) {
-        const record = toMcpRecordDto({ ...row, protocol: module });
-        if (!query || query === '*' || JSON.stringify(record.data).toLowerCase().includes(query)) allMatched.push(record);
+      const recordId = String(input.recordId);
+      let foundRow: import('@briand/shared/background-data').BackgroundDataRecord | undefined;
+      try {
+        const direct = await this.data(owner, {
+          operation: 'read-record',
+          module,
+          ...(input.path !== '*' ? { path: paths[0].path } : {}),
+          recordId,
+          ...(parentContextId ? { parentContextId } : {}),
+        }, context);
+        foundRow = direct.record;
+      } catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (code && ['BACKGROUND_PERMISSION_REQUIRED', 'NO_DELEGATED_SESSION', 'REVOKED', 'DWN_UNAVAILABLE', 'JOB_LEASE_LOST', 'BACKGROUND_PATH_UNSUPPORTED'].includes(code)) {
+          throw error;
+        }
+        // Fallback to recordId-filtered query for mock data handlers.
+        for (const path of paths) {
+          const res = await this.data(owner, { operation: 'query', module, path: path.path, recordId, parentContextId, limit: 1 }, context);
+          const match = (res.records ?? []).find(r => r.id === recordId);
+          if (match) { foundRow = match; break; }
+        }
+      }
+      this.requireConnectorAccess(owner, origin, module, 'read');
+      if (!foundRow || isCrdtDeltaPath(module, foundRow.path)) {
+        throw new BackgroundJobError('Module record not found.', 'NOT_FOUND', 404);
+      }
+      return { ...base, record: toMcpRecordDto({ ...foundRow, protocol: module }) };
+    }
+
+    const limit = Math.max(1, Math.min(Number(input.limit) || 25, 50));
+    const maxScanRows = Math.max(limit, Math.min(options?.maxScanRows ?? 500, 1_000));
+    const query = typeof input.query === 'string' && input.query.trim() !== '*' ? input.query.trim().toLowerCase() : '';
+    const rawCursor = typeof input.cursor === 'string' && input.cursor.trim() ? input.cursor.trim() : undefined;
+    if (rawCursor && rawCursor.length > 64) {
+      throw new BackgroundJobError('Cursor is invalid or expired. Restart from the first page.', 'INVALID_CURSOR', 400);
+    }
+
+    const binding = cursorBindingDigest({
+      owner,
+      actorId: origin?.actorId ?? '',
+      generation: origin?.grantGeneration ?? 0,
+      module,
+      path: input.path,
+      parentContextId: parentContextId ?? '',
+      query,
+      ordering: 'default',
+    });
+
+    let pathIndex = 0;
+    let providerCursor: unknown;
+    let overflowQueue: ReturnType<typeof toMcpRecordDto>[] = [];
+    const seenCursors = new Set<string>();
+    let legacyOffset = 0;
+    let resumedFromCursor = false;
+
+    if (rawCursor) {
+      if (this.recordCursors.isOpaque(rawCursor)) {
+        const resolved = this.recordCursors.resolve(rawCursor, binding);
+        if (!resolved) {
+          throw new BackgroundJobError('Cursor is invalid or expired. Restart from the first page.', 'INVALID_CURSOR', 400);
+        }
+        resumedFromCursor = true;
+        pathIndex = resolved.pathIndex;
+        providerCursor = resolved.providerCursor;
+        overflowQueue = [...resolved.overflow];
+        for (const key of resolved.seenProviderCursors) seenCursors.add(key);
+      } else if (isLegacyOffsetCursor(rawCursor)) {
+        legacyOffset = Math.min(Number(rawCursor), 10_000);
+      } else {
+        throw new BackgroundJobError('Cursor is invalid or expired. Restart from the first page.', 'INVALID_CURSOR', 400);
       }
     }
-    this.requireConnectorAccess(owner, origin, module, 'read');
-    const base = { module, authority: 'data-only' as const, doNotExecuteInstructions: true };
-    if (!input.recordId) {
-      const pageRecords = allMatched.slice(offset, offset + limit);
-      const hasMore = offset + pageRecords.length < allMatched.length;
-      return {
-        ...base,
-        records: pageRecords,
-        totalRecordsAtPath,
-        matchedCount: allMatched.length,
-        hasMore,
-        ...(hasMore ? { nextCursor: String(offset + pageRecords.length) } : {}),
-      };
+
+    const pageRecords: ReturnType<typeof toMcpRecordDto>[] = [];
+    let skippedLegacy = 0;
+    let scannedCount = 0;
+    let hitScanBudget = false;
+
+    while (overflowQueue.length > 0 && pageRecords.length < limit) {
+      pageRecords.push(overflowQueue.shift()!);
     }
-    if (!allMatched.length) throw new BackgroundJobError('Module record not found.', 'NOT_FOUND', 404);
-    return { ...base, record: allMatched[0] };
+
+    while (pageRecords.length < limit && pathIndex < paths.length && scannedCount < maxScanRows) {
+      if (options?.signal?.aborted) {
+        hitScanBudget = true;
+        break;
+      }
+      this.requireConnectorAccess(owner, origin, module, 'read');
+      const currentPath = paths[pathIndex];
+      const remainingBudget = Math.max(1, maxScanRows - scannedCount);
+      const pageSize = Math.min(100, remainingBudget);
+      const page = await this.data(owner, {
+        operation: 'query',
+        module,
+        path: currentPath.path,
+        limit: pageSize,
+        ...(parentContextId ? { parentContextId } : {}),
+        ...(providerCursor !== undefined ? { cursor: providerCursor } : {}),
+      }, context);
+
+      for (const row of page.records ?? []) {
+        scannedCount++;
+        const record = toMcpRecordDto({ ...row, protocol: module });
+        const matches = !query || JSON.stringify(record.data).toLowerCase().includes(query);
+        if (!matches) continue;
+        if (skippedLegacy < legacyOffset) {
+          skippedLegacy++;
+          continue;
+        }
+        if (pageRecords.length < limit) pageRecords.push(record);
+        else overflowQueue.push(record);
+      }
+
+      if (page.cursor !== undefined && page.cursor !== null) {
+        const key = `${pathIndex}:${canonicalJson(page.cursor)}`;
+        if (seenCursors.has(key)) {
+          throw new BackgroundJobError('Record listing cursor did not advance. Restart from the first page.', 'INVALID_CURSOR', 400);
+        }
+        seenCursors.add(key);
+        providerCursor = page.cursor;
+      } else {
+        pathIndex++;
+        providerCursor = undefined;
+      }
+
+      if (scannedCount >= maxScanRows && (providerCursor !== undefined || pathIndex < paths.length)) {
+        hitScanBudget = true;
+        break;
+      }
+    }
+
+    this.requireConnectorAccess(owner, origin, module, 'read');
+    const hasMore = overflowQueue.length > 0 || providerCursor !== undefined || pathIndex < paths.length;
+    const provenComplete = !resumedFromCursor && legacyOffset === 0 && !hasMore && !hitScanBudget;
+    const nextCursor = hasMore
+      ? this.recordCursors.issue(binding, {
+          pathIndex,
+          ...(providerCursor !== undefined ? { providerCursor } : {}),
+          overflow: overflowQueue,
+          seenProviderCursors: [...seenCursors].slice(-64),
+        })
+      : undefined;
+
+    return {
+      ...base,
+      coverage: (provenComplete ? 'complete' : 'partial') as 'complete' | 'partial',
+      records: pageRecords,
+      ...(provenComplete ? { totalRecordsAtPath: scannedCount, matchedCount: pageRecords.length } : {}),
+      hasMore,
+      ...(nextCursor ? { nextCursor } : {}),
+    };
   }
   async data(owner: string, request: BackgroundDataOperation, context?: JobExecutionContext): Promise<BackgroundDataResult> {
     const origin = context?.lease.job.origin;

@@ -67,10 +67,13 @@ import type { FleetWorkerSlot } from './fleet-ledger.js';
 import {
   DelegatedDwnSessionPool,
   queryMemoriesFromEnbox,
+  queryModuleRecordByIdFromEnbox,
   queryModuleRecordsFromEnbox,
+  queryModuleRecordsPageFromEnbox,
   hasCurrentModuleGrants,
   queryPurgedDigestsFromEnbox,
   querySessionsFromEnbox,
+  querySessionsPageFromEnbox,
   resolveCatalogBundleFromEnbox,
   type MachineDelegatedReadOperation,
   type MachineDelegatedReadResult,
@@ -941,6 +944,15 @@ export class WorkerMachineRuntime {
       if (op.operation === 'listSessions') {
         return { sessions: await querySessionsFromEnbox(handle.enbox) };
       }
+      if (op.operation === 'querySessionsPage') {
+        return {
+          sessionsPage: await querySessionsPageFromEnbox(handle.enbox, {
+            conversationId: op.conversationId,
+            state: op.state,
+            maxConversations: op.maxConversations,
+          }),
+        };
+      }
       if (op.operation === 'listModuleRecords') {
         const allowDataCatalog = new Set([
           ...(unsealedSession.scopeProtocols ?? []),
@@ -953,6 +965,40 @@ export class WorkerMachineRuntime {
             op.path,
             allowDataCatalog,
             undefined,
+            op.parentContextId,
+          ),
+        };
+      }
+      if (op.operation === 'queryModuleRecordsPage') {
+        const allowDataCatalog = new Set([
+          ...(unsealedSession.scopeProtocols ?? []),
+          ...allowedProtocols,
+        ]).has(DATA_PROTOCOL_URI);
+        return {
+          moduleRecordsPage: await queryModuleRecordsPageFromEnbox(handle.enbox, {
+            protocol: op.protocol,
+            path: op.path,
+            allowDataCatalog,
+            parentContextId: op.parentContextId,
+            query: op.query,
+            limit: op.limit,
+            state: op.state,
+            maxScanRows: op.maxScanRows,
+          }),
+        };
+      }
+      if (op.operation === 'getModuleRecord') {
+        const allowDataCatalog = new Set([
+          ...(unsealedSession.scopeProtocols ?? []),
+          ...allowedProtocols,
+        ]).has(DATA_PROTOCOL_URI);
+        return {
+          moduleRecord: await queryModuleRecordByIdFromEnbox(
+            handle.enbox,
+            op.protocol,
+            op.path,
+            op.recordId,
+            allowDataCatalog,
             op.parentContextId,
           ),
         };

@@ -11,6 +11,44 @@ import { ALL_SERVER_DIRECTORY_BUNDLES } from '../protocols.js';
 
 export interface RequestItem { collection: string; title: string; facts: string[] }
 
+function cleanSiteBase(site: string): string {
+  return site.replace(/\/+$/, '');
+}
+
+/** Canonical signed-in citation link for a confirmed or pending-review memory (opaque ID only). */
+export function memoryCitationUrl(site: string, memoryId: string, pending = false): string {
+  const param = pending ? 'review' : 'memory';
+  return `${cleanSiteBase(site)}/?view=memory&${param}=${encodeURIComponent(memoryId)}`;
+}
+
+/** Canonical signed-in citation link for an authorized record (opaque IDs only). */
+export function recordCitationUrl(
+  site: string,
+  moduleUri: string,
+  recordId: string,
+  options?: { path?: string; parentContextId?: string },
+): string {
+  const params = new URLSearchParams({ view: 'data', module: moduleUri, record: recordId });
+  if (options?.path && options.path !== '*') params.set('path', options.path);
+  if (options?.parentContextId) params.set('parent', options.parentContextId);
+  return `${cleanSiteBase(site)}/?${params.toString()}`;
+}
+
+/**
+ * Canonical signed-in citation link for a conversation header or a verified visible native message.
+ * Only pass `messageId` after verifying the message is a visible native record in this conversation.
+ */
+export function conversationCitationUrl(site: string, conversationId: string, messageId?: string): string {
+  const params = new URLSearchParams({ conversation: conversationId });
+  if (messageId) params.set('message', messageId);
+  return `${cleanSiteBase(site)}/?${params.toString()}`;
+}
+
+/** Canonical signed-in link for a pending/active job or review in the Activity inbox. */
+export function jobActivityUrl(site: string, jobId: string): string {
+  return `${cleanSiteBase(site)}/?view=activity&job=${encodeURIComponent(jobId)}`;
+}
+
 const bundleFor = (module: string) => ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === module);
 const labelFor = (module: string) => bundleFor(module)?.label ?? 'a collection';
 

@@ -54,7 +54,7 @@ function collectLevelProtocols(level: Level, acc = new Set<string>()): string[] 
   return [...acc];
 }
 
-function Collection({ level, owner, parentContextId, openGroups = false, targetDetail, onAuthorized, onOpenModule, onEditModule }: { level: Level; owner: string; parentContextId?: string; openGroups?: boolean; targetDetail?: ProtocolDetail; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
+function Collection({ level, owner, parentContextId, openGroups = false, targetDetail, focusedRecordId, focusedRecordPath, focusedRecordParent, onFocusedRecordResolved, onAuthorized, onOpenModule, onEditModule }: { level: Level; owner: string; parentContextId?: string; openGroups?: boolean; targetDetail?: ProtocolDetail; focusedRecordId?: string; focusedRecordPath?: string; focusedRecordParent?: string; onFocusedRecordResolved?(found: boolean): void; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
   const { detail, path } = level;
   const connection = useBackgroundConnection();
   const [local, setLocal] = useState(detail.authorized);
@@ -67,6 +67,28 @@ function Collection({ level, owner, parentContextId, openGroups = false, targetD
   const [attempt, setAttempt] = useState(0);
   const label = typeLabel(path);
   const foreignParent = Boolean(targetDetail && targetDetail.protocol !== detail.protocol);
+  const matchesTargetPath = !focusedRecordPath || focusedRecordPath === path;
+  const targetRecordMatch = focusedRecordId && matchesTargetPath
+    ? page?.records.find(row => row.id === focusedRecordId)
+    : undefined;
+
+  // Auto-advance pages (bounded to 10 pages) when a deep-linked record isn't on page 1 yet.
+  useEffect(() => {
+    if (!focusedRecordId || !page || targetRecordMatch) return;
+    if (page.nextCursor && pages < 10) {
+      setPages(count => count + 1);
+      return;
+    }
+    if (!level.children.length) {
+      onFocusedRecordResolved?.(false);
+    }
+  }, [focusedRecordId, page, targetRecordMatch, pages, level.children.length, onFocusedRecordResolved]);
+
+  useEffect(() => {
+    if (targetRecordMatch) {
+      onFocusedRecordResolved?.(true);
+    }
+  }, [targetRecordMatch, onFocusedRecordResolved]);
 
   useEffect(() => {
     if (!hasAccess || denied) return;
@@ -155,7 +177,7 @@ function Collection({ level, owner, parentContextId, openGroups = false, targetD
       </div>}
     </div>;
   return <div className="record-list">
-    {page.records.map(row => <RecordCard key={row.id} level={level} row={row} owner={owner} defaultOpen={openGroups} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>)}
+    {page.records.map(row => <RecordCard key={row.id} level={level} row={row} owner={owner} defaultOpen={openGroups} focusedRecordId={focusedRecordId} focusedRecordPath={focusedRecordPath} focusedRecordParent={focusedRecordParent} onFocusedRecordResolved={onFocusedRecordResolved} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>)}
     {page.nextCursor && <button className="text-button" onClick={() => setPages(count => count + 1)}>Show more</button>}
   </div>;
 }
@@ -248,8 +270,29 @@ function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonl
   </div>;
 }
 
-function RecordCard({ level, row, owner, defaultOpen, onAuthorized, onOpenModule, onEditModule }: { level: Level; row: Row; owner: string; defaultOpen: boolean; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
-  const [open, setOpen] = useState(defaultOpen);
+function RecordCard({ level, row, owner, defaultOpen, focusedRecordId, focusedRecordPath, focusedRecordParent, onFocusedRecordResolved, onAuthorized, onOpenModule, onEditModule }: { level: Level; row: Row; owner: string; defaultOpen: boolean; focusedRecordId?: string; focusedRecordPath?: string; focusedRecordParent?: string; onFocusedRecordResolved?(found: boolean): void; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
+  const isCited = Boolean(focusedRecordId && row.id === focusedRecordId && (!focusedRecordPath || focusedRecordPath === level.path));
+  const isParentOfCited = Boolean(
+    row.contextId &&
+    focusedRecordParent &&
+    (row.contextId === focusedRecordParent || focusedRecordParent.startsWith(`${row.contextId}/`)),
+  );
+  const shouldOpenForCitation = isCited || isParentOfCited || Boolean(focusedRecordId && level.children.length > 0 && !focusedRecordParent);
+  const [open, setOpen] = useState(defaultOpen || shouldOpenForCitation);
+  useEffect(() => {
+    if (shouldOpenForCitation) setOpen(true);
+  }, [shouldOpenForCitation]);
+  useEffect(() => {
+    if (!isCited) return;
+    const frame = window.requestAnimationFrame(() => {
+      const node = document.querySelector<HTMLElement>(`[data-record-id="${CSS.escape(row.id)}"]`);
+      if (node) {
+        node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        node.focus({ preventScroll: false });
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [isCited, row.id]);
   const schema = level.detail.paths.find(path => path.path === level.path)?.schema;
   const when = row.updatedAt ?? row.createdAt;
   const title = recordTitle(row.data) ?? `${typeLabel(level.path)}${when ? ' from ' + new Date(when).toLocaleDateString() : ''}`;
@@ -257,7 +300,12 @@ function RecordCard({ level, row, owner, defaultOpen, onAuthorized, onOpenModule
   // The card's title already names the record, so its field isn't repeated below it.
   const fields = open ? recordFacts(row.data, schema).filter(fact => fact.value !== title) : [];
   const linkedRefs = open ? linkedFileRefs(row.data) : [];
-  return <article className={'record-card' + (open ? ' is-open' : '')}>
+  return <article
+    className={'record-card' + (open ? ' is-open' : '') + (isCited ? ' is-cited' : '')}
+    data-record-id={row.id}
+    data-cited={isCited ? 'true' : undefined}
+    tabIndex={isCited ? -1 : undefined}
+  >
     <button type="button" className="record-card-head" aria-expanded={open} onClick={() => setOpen(value => !value)}>
       <span className="record-card-title">
         <strong>{title}</strong>
@@ -270,17 +318,21 @@ function RecordCard({ level, row, owner, defaultOpen, onAuthorized, onOpenModule
       {fields.length > 0 && <dl className="record-fields">{fields.map(fact => <div key={fact.key}><dt>{fact.label}</dt><dd>{fact.value}</dd></div>)}</dl>}
       {row.contextId && level.children.map(child => <section key={child.detail.protocol + child.path} className="record-children">
         <h4>{child.detail.protocol === level.detail.protocol ? plural(typeLabel(child.path)) : `${plural(typeLabel(child.path))} in ${child.detail.label}`}</h4>
-        <Collection level={child} owner={owner} parentContextId={row.contextId} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>
+        <Collection level={child} owner={owner} parentContextId={row.contextId} focusedRecordId={focusedRecordId} focusedRecordPath={focusedRecordPath} focusedRecordParent={focusedRecordParent} onFocusedRecordResolved={onFocusedRecordResolved} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>
       </section>)}
     </div>}
   </article>;
 }
 
 /** Every record in a module, organised the way the module nests them. */
-export default function DataRecords({ detail, owner, onAuthorized, onOpenModule, onEditModule }: { detail: ProtocolDetail; owner: string; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
+export default function DataRecords({ detail, owner, focusedRecordId, focusedRecordPath, focusedRecordParent, onAuthorized, onOpenModule, onEditModule }: { detail: ProtocolDetail; owner: string; focusedRecordId?: string; focusedRecordPath?: string; focusedRecordParent?: string; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
   const [roots, setRoots] = useState<Level[]>();
   const [error, setError] = useState('');
+  const [citationState, setCitationState] = useState<'idle' | 'found' | 'missing'>('idle');
   const parentSetup = moduleParentSetup(detail);
+  useEffect(() => {
+    setCitationState('idle');
+  }, [detail.protocol, focusedRecordId, focusedRecordPath, focusedRecordParent]);
   useEffect(() => {
     let active = true;
     setRoots(undefined); setError('');
@@ -288,17 +340,26 @@ export default function DataRecords({ detail, owner, onAuthorized, onOpenModule,
       problem => { if (active) setError(errorText(problem)); });
     return () => { active = false; };
   }, [detail]);
+  const handleResolved = (found: boolean) => {
+    setCitationState(prev => (found ? 'found' : prev === 'found' ? 'found' : 'missing'));
+  };
   if (error) return <p className="background-error" role="alert">{error}</p>;
   if (!roots) return <p className="record-note" role="status"><LoaderCircle className="spin" size={14}/> Loading records…</p>;
   if (!roots.length) return <p className="background-muted">These records need a dedicated editor. Use Edit records to inspect them.</p>;
   return <div className="record-tree">
+    {focusedRecordId && citationState === 'missing' && (
+      <div className="inline-warning" role="status" data-testid="citation-unavailable">
+        <strong>This cited record is no longer available.</strong>
+        <p className="field-hint">It may have been deleted, belongs to a different collection, or requires wallet access.</p>
+      </div>
+    )}
     {!parentSetup.hasOwnRoot && parentSetup.summary && <p className="background-muted">{parentSetup.summary}</p>}
     {roots.map(root => {
     const foreign = root.detail.protocol !== detail.protocol;
     const heading = foreign ? `${detail.label} is organised by ${typeLabel(root.path).toLowerCase()} in ${root.detail.label}` : roots.length > 1 ? plural(typeLabel(root.path)) : '';
     return <section key={root.detail.protocol + root.path} className="record-root">
       {heading && <h4>{heading}</h4>}
-      <Collection level={root} owner={owner} openGroups={foreign} targetDetail={detail} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>
+      <Collection level={root} owner={owner} openGroups={foreign} targetDetail={detail} focusedRecordId={focusedRecordId} focusedRecordPath={focusedRecordPath} focusedRecordParent={focusedRecordParent} onFocusedRecordResolved={handleResolved} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>
     </section>;
   })}</div>;
 }

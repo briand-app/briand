@@ -19,17 +19,25 @@ import { isRecord, canonicalJson, orderBySchema, protocolPaths, type ProtocolBun
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../protocols.js';
-import type { BackgroundDataRecord } from '@briand/shared/background-data';
+import type { BackgroundDataOperation, BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../dwn-endpoints.js';
 import { PublicDwnRpcClient } from '../dwn-rpc-client.js';
 import type { SealedDelegatePayload, WorkloadKeySealer } from '../wallet-oauth/workload-sealer.js';
 import {
   MemoryMcpError,
+  toMcpRecordDto,
   type McpModuleRecord,
+  type McpModuleRecordPageResult,
+  type McpModuleRecordPageState,
+  type McpSearchCoverage,
   type McpSessionMessage,
   type McpSessionRecord,
+  type McpSessionsPageResult,
+  type McpSessionsPageState,
   type MemoryMcpDataStore,
 } from './mcp-server.js';
+import { isCrdtDeltaPath } from './record-cursor.js';
+import { isPermissionError, projectConversationForSearch, readSessionSnapshotsFromEnbox } from './session-reader.js';
 import { OwnerChangeListeners } from '../change-feed.js';
 
 export type StagedVerdictStatus = 'pending' | 'confirmed' | 'dismissed';
@@ -1129,13 +1137,19 @@ export type MachineDelegatedReadOperation =
   | { operation: 'listMemories' }
   | { operation: 'listPurgedDigests' }
   | { operation: 'listSessions' }
-  | { operation: 'listModuleRecords'; protocol: string; path: string; parentContextId?: string };
+  | { operation: 'querySessionsPage'; conversationId?: string; state?: McpSessionsPageState; maxConversations?: number }
+  | { operation: 'listModuleRecords'; protocol: string; path: string; parentContextId?: string }
+  | { operation: 'queryModuleRecordsPage'; protocol: string; path: string; parentContextId?: string; query?: string; limit: number; state?: McpModuleRecordPageState; maxScanRows?: number }
+  | { operation: 'getModuleRecord'; protocol: string; path: string; recordId: string; parentContextId?: string };
 
 export interface MachineDelegatedReadResult {
   memories?: MemoryRecord[];
   purgedDigests?: string[];
   sessions?: McpSessionRecord[];
+  sessionsPage?: McpSessionsPageResult;
   moduleRecords?: McpModuleRecord[];
+  moduleRecordsPage?: McpModuleRecordPageResult;
+  moduleRecord?: McpModuleRecord;
 }
 
 export interface EnclaveDelegatedReadExecutor {
@@ -1180,69 +1194,290 @@ export async function queryPurgedDigestsFromEnbox(enbox: Enbox): Promise<string[
   return [...digests];
 }
 
-export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRecord[]> {
-  const out: McpSessionRecord[] = [];
-  const page = await enbox
-    .using(AssistantProtocol)
-    .records.query('conversation', {
-      from: enbox.connectedDid,
-      dateSort: DateSort.CreatedDescending,
-      pagination: { limit: 50 },
-    });
-  for await (const record of iterateRecordPage(page)) {
-    const val = (await record.value()) as {
-      title?: string;
-      summary?: string;
-      updatedAt?: string;
-    };
-    out.push({
-      id: record.id,
-      title: String(val.title || 'Conversation'),
-      summary: String(val.summary || ''),
-      updatedAt: String(val.updatedAt || record.timestamp || new Date().toISOString()),
-    });
-    if (out.length >= 200) break;
-  }
-  // Hydrate bounded recent messages (newest-first, then reversed per conversation) so
-  // session_search searches recent conversation content even when conversations lack summaries.
-  if (out.length) {
-    try {
-      const byConv = new Map<string, McpSessionMessage[]>();
-      const msgPage = await enbox
-        .using(AssistantProtocol)
-        .records.query('message', {
-          from: enbox.connectedDid,
-          dateSort: DateSort.CreatedDescending,
-          pagination: { limit: 100 },
-        });
-      let seen = 0;
-      for await (const rec of iterateRecordPage(msgPage)) {
-        const val = (await rec.value()) as { conversationId?: string; role?: string; content?: string; createdAt?: string };
-        const convId = typeof val?.conversationId === 'string' ? val.conversationId : '';
-        const role = val?.role === 'assistant' ? 'assistant' : val?.role === 'user' ? 'user' : undefined;
-        const content = typeof val?.content === 'string' ? val.content.trim().slice(0, 600) : '';
-        if (convId && role && content) {
-          const list = byConv.get(convId) ?? [];
-          if (list.length < 12) list.push({ role, content, ...(typeof val.createdAt === 'string' ? { createdAt: val.createdAt } : {}) });
-          byConv.set(convId, list);
-        }
-        if (++seen >= 300) break;
-      }
-      for (const session of out) {
-        const msgs = byConv.get(session.id);
-        if (msgs?.length) {
-          msgs.reverse();
-          session.messages = msgs;
-          if (!session.summary) {
-            session.summary = msgs.slice(-3).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 140)}`).join(' | ').slice(0, 300);
+interface NativeSessionMessage {
+  id: string;
+  logicalId?: string;
+  conversationId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+  replyTo?: string;
+}
+
+const DEFAULT_CONVERSATIONS_PER_PAGE = 100;
+const MAX_MESSAGES_PER_SESSION_QUERY = 10_000;
+
+export async function querySessionsPageFromEnbox(
+  enbox: Enbox,
+  options: {
+    conversationId?: string;
+    state?: McpSessionsPageState;
+    maxConversations?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<McpSessionsPageResult> {
+  const maxConversations = Math.max(1, Math.min(options.maxConversations ?? DEFAULT_CONVERSATIONS_PER_PAGE, 200));
+  const rawConvs: Array<{ id: string; title: string; summary: string; updatedAt: string; source?: McpSessionRecord['source']; externalId?: string }> = [];
+  let hasMoreConversations = false;
+  let nextProviderCursor: unknown;
+  const seenCursors = new Set<string>(options.state?.seenProviderCursors ?? []);
+
+  if (options.state?.overflow?.length) {
+    const taken = options.state.overflow.slice(0, maxConversations);
+    const rest = options.state.overflow.slice(taken.length);
+    const hasMore = rest.length > 0 || options.state.providerCursor !== undefined;
+    return {
+      sessions: taken,
+      hasMore,
+      coverage: hasMore ? 'partial' : 'complete',
+      ...(hasMore
+        ? {
+            nextState: {
+              ...(options.state.providerCursor !== undefined ? { providerCursor: options.state.providerCursor } : {}),
+              overflow: rest,
+              seenProviderCursors: [...seenCursors],
+            },
           }
+        : {}),
+    };
+  }
+
+  if (options.conversationId) {
+    const readRes = await enbox.dwn.records.read({
+      from: enbox.connectedDid,
+      filter: {
+        recordId: options.conversationId,
+        module: ASSISTANT_PROTOCOL_URI,
+        modulePath: 'conversation',
+      },
+    });
+    if (readRes.status.code === 401 || readRes.status.code === 403) {
+      throw Object.assign(new Error(readRes.status.detail || 'Unauthorized'), { status: { code: readRes.status.code } });
+    }
+    if (readRes.status.code !== 404 && readRes.status.code !== 200) {
+      throw new MemoryMcpError('The DWN could not confirm this conversation read.', 503, 'DWN_UNAVAILABLE');
+    }
+    if (readRes.status.code === 200 && readRes.record && readRes.record.rawMessage?.descriptor?.method === 'Write') {
+      const val = (await readRes.record.data.json()) as Record<string, unknown>;
+      rawConvs.push({
+        id: readRes.record.id,
+        title: String(val?.title || 'Conversation'),
+        summary: String(val?.summary || ''),
+        updatedAt: String(val?.updatedAt || readRes.record.timestamp || new Date().toISOString()),
+        ...(typeof val?.source === 'string' && ['claude', 'chatgpt', 'mcp', 'enbox'].includes(val.source)
+          ? { source: val.source as McpSessionRecord['source'] }
+          : {}),
+        ...(typeof val?.externalId === 'string' && val.externalId ? { externalId: val.externalId } : {}),
+      });
+    }
+  } else {
+    let cursor: unknown = options.state?.providerCursor;
+    let pages = 0;
+    do {
+      if (options.signal?.aborted) break;
+      const page = await enbox.dwn.records.query({
+        from: enbox.connectedDid,
+        filter: {
+          module: ASSISTANT_PROTOCOL_URI,
+          modulePath: 'conversation',
+        },
+        dateSort: DateSort.CreatedDescending,
+        pagination: { limit: Math.min(50, maxConversations - rawConvs.length), ...(cursor ? { cursor: cursor as any } : {}) },
+      });
+      if (page.status.code >= 300) {
+        if (page.status.code === 401 || page.status.code === 403) {
+          throw Object.assign(new Error(page.status.detail || 'Unauthorized'), { status: { code: page.status.code } });
         }
+        throw new MemoryMcpError('The DWN could not confirm this conversation read.', 503, 'DWN_UNAVAILABLE');
       }
-    } catch {
-      // Fall back to conversation metadata if message read isn't available on this grant.
+      for (const record of page.records ?? []) {
+        const val = (await record.data.json()) as Record<string, unknown>;
+        rawConvs.push({
+          id: record.id,
+          title: String(val?.title || 'Conversation'),
+          summary: String(val?.summary || ''),
+          updatedAt: String(val?.updatedAt || record.timestamp || new Date().toISOString()),
+          ...(typeof val?.source === 'string' && ['claude', 'chatgpt', 'mcp', 'enbox'].includes(val.source)
+            ? { source: val.source as McpSessionRecord['source'] }
+            : {}),
+          ...(typeof val?.externalId === 'string' && val.externalId ? { externalId: val.externalId } : {}),
+        });
+      }
+      cursor = page.cursor;
+      pages++;
+      if (cursor) {
+        const key = canonicalJson(cursor);
+        if (seenCursors.has(key)) {
+          cursor = undefined;
+          break;
+        }
+        seenCursors.add(key);
+      }
+    } while (cursor && rawConvs.length < maxConversations && pages < 5);
+
+    if (cursor) {
+      hasMoreConversations = true;
+      nextProviderCursor = cursor;
     }
   }
-  return out;
+
+  if (!rawConvs.length) {
+    return {
+      sessions: [],
+      hasMore: hasMoreConversations,
+      coverage: hasMoreConversations ? 'partial' : 'complete',
+      ...(hasMoreConversations
+        ? { nextState: { providerCursor: nextProviderCursor, overflow: [], seenProviderCursors: [...seenCursors] } }
+        : {}),
+    };
+  }
+
+  const targetIds = new Set(rawConvs.map(c => c.id));
+  const byConv = new Map<string, NativeSessionMessage[]>();
+  let metadataOnly = false;
+  let messagesTruncated = false;
+
+  // Hydrate full message bodies (never truncating at 600 chars, 300 messages, or 12 messages/thread).
+  // Distinguish permission denials (metadata_only) from transient provider errors (503 DWN_UNAVAILABLE).
+  try {
+    let msgCursor: unknown;
+    const seenMsgCursors = new Set<string>();
+    let totalMsgs = 0;
+    do {
+      if (options.signal?.aborted) { messagesTruncated = true; break; }
+      const msgPage = await enbox.dwn.records.query({
+        from: enbox.connectedDid,
+        filter: {
+          module: ASSISTANT_PROTOCOL_URI,
+          modulePath: 'message',
+        },
+        dateSort: DateSort.CreatedAscending,
+        pagination: { limit: 100, ...(msgCursor ? { cursor: msgCursor as any } : {}) },
+      });
+      if (msgPage.status.code >= 300) {
+        if (msgPage.status.code === 401 || msgPage.status.code === 403) {
+          metadataOnly = true;
+          break;
+        }
+        throw new MemoryMcpError('The DWN could not confirm this message read.', 503, 'DWN_UNAVAILABLE');
+      }
+      for (const rec of msgPage.records ?? []) {
+        const val = (await rec.data.json()) as Record<string, unknown>;
+        const convId = typeof val?.conversationId === 'string' ? val.conversationId : '';
+        const role = val?.role === 'assistant' ? 'assistant' : val?.role === 'user' ? 'user' : undefined;
+        const content = typeof val?.content === 'string' ? val.content.trim() : '';
+        if (convId && targetIds.has(convId) && role && content) {
+          const list = byConv.get(convId) ?? [];
+          list.push({
+            id: rec.id,
+            ...(typeof val.logicalId === 'string' && val.logicalId ? { logicalId: val.logicalId } : {}),
+            conversationId: convId,
+            role,
+            content,
+            createdAt: typeof val.createdAt === 'string' ? val.createdAt : rec.dateCreated || rec.timestamp || new Date().toISOString(),
+            ...(typeof val.replyTo === 'string' && val.replyTo ? { replyTo: val.replyTo } : {}),
+          });
+          byConv.set(convId, list);
+        }
+        if (++totalMsgs >= MAX_MESSAGES_PER_SESSION_QUERY) {
+          messagesTruncated = Boolean(msgPage.cursor);
+          break;
+        }
+      }
+      if (totalMsgs >= MAX_MESSAGES_PER_SESSION_QUERY) break;
+      msgCursor = msgPage.cursor;
+      if (msgCursor) {
+        const key = canonicalJson(msgCursor);
+        if (seenMsgCursors.has(key)) { messagesTruncated = true; break; }
+        seenMsgCursors.add(key);
+      }
+    } while (msgCursor);
+  } catch (error) {
+    if (error instanceof MemoryMcpError) throw error;
+    if (isPermissionError(error)) {
+      metadataOnly = true;
+    } else {
+      throw new MemoryMcpError('The DWN could not confirm this message read.', 503, 'DWN_UNAVAILABLE');
+    }
+  }
+
+  // Read durable Session CRDT snapshots when available (same anchor validation + SessionDocument replay as browser).
+  let snapshots: Record<string, import('@briand/shared/session-crdt').SessionSnapshot> = {};
+  if (!metadataOnly) {
+    try {
+      const crdtResult = await readSessionSnapshotsFromEnbox(enbox, [...targetIds]);
+      snapshots = crdtResult.snapshots;
+    } catch (error) {
+      if (!isPermissionError(error)) {
+        throw new MemoryMcpError('The DWN could not confirm session history.', 503, 'DWN_UNAVAILABLE');
+      }
+    }
+  }
+
+  const sessions: McpSessionRecord[] = [];
+  for (const conv of rawConvs) {
+    const snapshot = snapshots[conv.id];
+    if (metadataOnly) {
+      if (snapshot?.deleted) continue;
+      sessions.push({
+        id: conv.id,
+        title: snapshot?.hasExplicitTitle && snapshot.title ? snapshot.title : conv.title,
+        summary: conv.summary,
+        updatedAt: conv.updatedAt,
+        ...(conv.source ? { source: conv.source } : {}),
+        ...(conv.externalId ? { externalId: conv.externalId } : {}),
+      });
+      continue;
+    }
+    const nativeMsgs = byConv.get(conv.id) ?? [];
+    const projected = projectConversationForSearch(conv, nativeMsgs, snapshot);
+    if (projected.deleted) continue;
+    const msgs: McpSessionMessage[] = projected.messages.map(m => ({
+      id: m.id,
+      ...(m.logicalId ? { logicalId: m.logicalId } : {}),
+      role: m.role,
+      content: m.content,
+      createdAt: m.createdAt,
+      ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+    }));
+    sessions.push({
+      id: conv.id,
+      title: projected.title,
+      summary: conv.summary,
+      ...(msgs.length ? { messages: msgs } : {}),
+      ...(projected.crdtBacked ? { crdtBacked: true } : {}),
+      ...(conv.source ? { source: conv.source } : {}),
+      ...(conv.externalId ? { externalId: conv.externalId } : {}),
+      updatedAt: conv.updatedAt,
+    });
+  }
+
+  const coverage: McpSearchCoverage = metadataOnly
+    ? 'metadata_only'
+    : (hasMoreConversations || messagesTruncated)
+      ? 'partial'
+      : 'complete';
+
+  return {
+    sessions,
+    hasMore: hasMoreConversations,
+    coverage,
+    ...(hasMoreConversations
+      ? { nextState: { providerCursor: nextProviderCursor, overflow: [], seenProviderCursors: [...seenCursors] } }
+      : {}),
+  };
+}
+
+export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRecord[]> {
+  const all: McpSessionRecord[] = [];
+  let state: McpSessionsPageState | undefined;
+  for (let i = 0; i < 10; i++) {
+    const page = await querySessionsPageFromEnbox(enbox, { state, maxConversations: 100 });
+    all.push(...page.sessions);
+    if (!page.hasMore || !page.nextState) break;
+    state = page.nextState;
+  }
+  return all;
 }
 
 export async function resolveCatalogBundleFromEnbox(
@@ -1306,32 +1541,142 @@ export async function hasCurrentModuleGrants(enbox: Enbox, module: string, modul
   }
 }
 
-export async function queryModuleRecordsFromEnbox(
+export async function queryModuleRecordByIdFromEnbox(
   enbox: Enbox,
   protocol: string,
   path: string,
+  recordId: string,
   allowDataCatalog: boolean,
-  maxRecords = 500,
   parentContextId?: string,
-): Promise<McpModuleRecord[]> {
+): Promise<McpModuleRecord | undefined> {
   const bundle = await resolveCatalogBundleFromEnbox(enbox, protocol, allowDataCatalog);
-  if (!bundle) return [];
-  const allPaths = protocolPaths(bundle);
-  const pathDesc =
-    allPaths.find(p => p.path === path) ??
-    allPaths.find(p => matchesModulePath(p.path, path));
-  if (!pathDesc) return [];
-  const canonicalPath = pathDesc.path;
-
-  if (pathDesc.parentPath && !parentContextId) throw new MemoryMcpError('Choose the parent record for this collection.', 400, 'INVALID_PARENT_CONTEXT');
-  if (enbox.delegateDid && !await hasCurrentModuleGrants(enbox, protocol, canonicalPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead])) {
+  if (!bundle) return undefined;
+  const allPaths = protocolPaths(bundle).filter(p => !isCrdtDeltaPath(protocol, p.path));
+  const requestedWildcard = !path || path === '*';
+  const pathDesc = requestedWildcard
+    ? undefined
+    : allPaths.find(p => p.path === path) ?? allPaths.find(p => matchesModulePath(p.path, path));
+  if (!requestedWildcard && !pathDesc) return undefined;
+  const canonicalPath = pathDesc?.path;
+  if (pathDesc?.parentPath && !parentContextId) {
+    throw new MemoryMcpError('Choose the parent record for this collection.', 400, 'INVALID_PARENT_CONTEXT');
+  }
+  if (enbox.delegateDid && !(await hasCurrentModuleGrants(enbox, protocol, canonicalPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead]))) {
     throw new MemoryMcpError('Renew module access in your wallet.', 403, 'REVOKED');
   }
-  const pageSize = Math.min(100, Math.max(1, maxRecords));
-  const items: McpModuleRecord[] = [];
-  let cursor: any = undefined;
-  let pages = 0;
-  do {
+  const readRes = await enbox.dwn.records.read({
+    from: enbox.connectedDid,
+    filter: {
+      recordId,
+      module: protocol,
+      ...(canonicalPath ? { modulePath: canonicalPath } : {}),
+    },
+  });
+  if (readRes.status.code === 404) return undefined;
+  if (readRes.status.code >= 300) {
+    if (readRes.status.code === 401 || readRes.status.code === 403) {
+      throw Object.assign(new Error(readRes.status.detail || 'Unauthorized'), {
+        status: { code: readRes.status.code },
+      });
+    }
+    throw new MemoryMcpError('The DWN could not confirm this read.', 503, 'DWN_UNAVAILABLE');
+  }
+  const rec = readRes.record;
+  if (!rec || rec.rawMessage?.descriptor?.method !== 'Write') return undefined;
+  const resolvedPath = String(rec.modulePath ?? canonicalPath ?? '');
+  if (!resolvedPath || isCrdtDeltaPath(protocol, resolvedPath)) return undefined;
+  if (!allPaths.some(p => p.path === resolvedPath)) return undefined;
+  const derivedParent = rec.parentId && rec.contextId ? rec.contextId.split('/').slice(0, -1).join('/') : undefined;
+  if (parentContextId && derivedParent !== parentContextId && !(rec.contextId?.startsWith(`${parentContextId}/`))) {
+    return undefined;
+  }
+  const raw = rec.dataFormat === 'text/plain'
+    ? { text: await rec.data.text() }
+    : await rec.data.json();
+  return {
+    id: rec.id,
+    protocol,
+    path: resolvedPath,
+    ...(rec.contextId ? { contextId: rec.contextId } : {}),
+    ...(derivedParent ? { parentContextId: derivedParent } : {}),
+    data: unwrapCatalogRecordData(bundle, resolvedPath, raw),
+    updatedAt: rec.timestamp || rec.dateCreated,
+  };
+}
+
+export async function queryModuleRecordsPageFromEnbox(
+  enbox: Enbox,
+  options: {
+    protocol: string;
+    path: string;
+    allowDataCatalog: boolean;
+    parentContextId?: string;
+    query?: string;
+    limit: number;
+    state?: McpModuleRecordPageState;
+    maxScanRows?: number;
+    signal?: AbortSignal;
+  },
+): Promise<McpModuleRecordPageResult> {
+  const { protocol, path, allowDataCatalog, parentContextId, signal } = options;
+  const limit = Math.max(1, Math.min(50, Math.floor(options.limit || 25)));
+  const maxScanRows = Math.max(limit, Math.min(options.maxScanRows ?? 500, 1_000));
+  const query = options.query && options.query !== '*' ? options.query.trim().toLowerCase() : '';
+
+  const bundle = await resolveCatalogBundleFromEnbox(enbox, protocol, allowDataCatalog);
+  if (!bundle) {
+    return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
+  }
+  const allPaths = protocolPaths(bundle).filter(p => p.supported && !p.role && !isCrdtDeltaPath(protocol, p.path));
+  const selectedPaths = path === '*'
+    ? allPaths.filter(p => !p.parentPath)
+    : (() => {
+        const match = allPaths.find(p => p.path === path) ?? allPaths.find(p => matchesModulePath(p.path, path));
+        return match ? [match] : [];
+      })();
+  if (!selectedPaths.length) {
+    return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
+  }
+  if (selectedPaths.some(p => p.parentPath) && !parentContextId) {
+    throw new MemoryMcpError('Choose the parent record for this collection.', 400, 'INVALID_PARENT_CONTEXT');
+  }
+
+  let pathIndex = options.state?.pathIndex ?? 0;
+  let providerCursor: unknown = options.state?.providerCursor;
+  const overflowQueue: McpModuleRecord[] = [...(options.state?.overflow ?? [])];
+  const seenCursors = new Set<string>(options.state?.seenProviderCursors ?? []);
+
+  const matched: McpModuleRecord[] = [];
+  let scannedCount = 0;
+
+  // Drain any unconsumed matched overflow from the prior page first.
+  while (overflowQueue.length > 0 && matched.length < limit) {
+    matched.push(overflowQueue.shift()!);
+  }
+
+  // Always re-verify active grants before returning or querying.
+  if (enbox.delegateDid) {
+    const checkPath = selectedPaths[Math.min(pathIndex, selectedPaths.length - 1)]?.path;
+    if (!(await hasCurrentModuleGrants(enbox, protocol, checkPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead]))) {
+      throw new MemoryMcpError('Renew module access in your wallet.', 403, 'REVOKED');
+    }
+  }
+
+  let hitScanBudget = false;
+  while (matched.length < limit && pathIndex < selectedPaths.length && scannedCount < maxScanRows) {
+    if (signal?.aborted) {
+      hitScanBudget = true;
+      break;
+    }
+    const pathDesc = selectedPaths[pathIndex];
+    const canonicalPath = pathDesc.path;
+    if (enbox.delegateDid && pathIndex > (options.state?.pathIndex ?? 0)) {
+      if (!(await hasCurrentModuleGrants(enbox, protocol, canonicalPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead]))) {
+        throw new MemoryMcpError('Renew module access in your wallet.', 403, 'REVOKED');
+      }
+    }
+    const remainingBudget = Math.max(1, maxScanRows - scannedCount);
+    const pageSize = Math.min(100, remainingBudget);
     const page = await enbox.dwn.records.query({
       from: enbox.connectedDid,
       filter: {
@@ -1340,7 +1685,7 @@ export async function queryModuleRecordsFromEnbox(
         ...(parentContextId ? { contextId: parentContextId } : {}),
         ...(pathDesc.schemaUri ? { schema: pathDesc.schemaUri } : {}),
       },
-      pagination: { limit: pageSize, ...(cursor ? { cursor } : {}) },
+      pagination: { limit: pageSize, ...(providerCursor ? { cursor: providerCursor as any } : {}) },
     });
     if (page.status.code >= 300) {
       if (page.status.code === 401 || page.status.code === 403) {
@@ -1350,26 +1695,95 @@ export async function queryModuleRecordsFromEnbox(
       }
       throw new MemoryMcpError('The DWN could not confirm this read.', 503, 'DWN_UNAVAILABLE');
     }
-    for (const rec of page.records) {
-      const raw =
-        rec.dataFormat === 'text/plain'
-          ? { text: await rec.data.text() }
-          : await rec.data.json();
-      items.push({
+
+    for (const rec of page.records ?? []) {
+      scannedCount++;
+      const raw = rec.dataFormat === 'text/plain'
+        ? { text: await rec.data.text() }
+        : await rec.data.json();
+      const item: McpModuleRecord = {
         id: rec.id,
         protocol,
         path: canonicalPath,
         ...(rec.contextId ? { contextId: rec.contextId } : {}),
-        ...(rec.parentId && rec.contextId ? { parentContextId: rec.contextId.split('/').slice(0,-1).join('/') } : {}),
+        ...(rec.parentId && rec.contextId ? { parentContextId: rec.contextId.split('/').slice(0, -1).join('/') } : {}),
         data: unwrapCatalogRecordData(bundle, canonicalPath, raw),
         updatedAt: rec.timestamp || rec.dateCreated,
-      });
-      if (items.length >= maxRecords) break;
+      };
+      // Apply the same scrubbed projection before matching/counting.
+      const scrubbed = toMcpRecordDto(item);
+      const isMatch = !query || JSON.stringify(scrubbed.data).toLowerCase().includes(query);
+      if (isMatch) {
+        if (matched.length < limit) matched.push(item);
+        else overflowQueue.push(item);
+      }
     }
-    cursor = page.cursor;
+
+    const nextCursor = page.cursor;
+    if (nextCursor) {
+      const key = `${pathIndex}:${canonicalJson(nextCursor)}`;
+      if (seenCursors.has(key)) {
+        // Non-advancing provider cursor: stop rather than looping indefinitely.
+        throw new MemoryMcpError('Record listing cursor did not advance. Restart from the first page.', 400, 'INVALID_CURSOR');
+      }
+      seenCursors.add(key);
+      providerCursor = nextCursor;
+    } else {
+      pathIndex++;
+      providerCursor = undefined;
+    }
+
+    if (scannedCount >= maxScanRows && (providerCursor !== undefined || pathIndex < selectedPaths.length)) {
+      hitScanBudget = true;
+      break;
+    }
+  }
+
+  const hasMore = overflowQueue.length > 0 || providerCursor !== undefined || pathIndex < selectedPaths.length;
+  return {
+    records: matched,
+    hasMore,
+    coverage: hasMore || hitScanBudget ? 'partial' : 'complete',
+    scannedCount,
+    ...(hasMore
+      ? {
+          nextState: {
+            pathIndex,
+            ...(providerCursor !== undefined ? { providerCursor } : {}),
+            overflow: overflowQueue,
+            seenProviderCursors: [...seenCursors].slice(-64),
+          },
+        }
+      : {}),
+  };
+}
+
+export async function queryModuleRecordsFromEnbox(
+  enbox: Enbox,
+  protocol: string,
+  path: string,
+  allowDataCatalog: boolean,
+  maxRecords = 500,
+  parentContextId?: string,
+): Promise<McpModuleRecord[]> {
+  const items: McpModuleRecord[] = [];
+  let state: McpModuleRecordPageState | undefined;
+  let pages = 0;
+  do {
+    const page = await queryModuleRecordsPageFromEnbox(enbox, {
+      protocol,
+      path,
+      allowDataCatalog,
+      parentContextId,
+      limit: Math.min(50, Math.max(1, maxRecords - items.length)),
+      state,
+      maxScanRows: 500,
+    });
+    items.push(...page.records);
+    state = page.nextState;
     pages++;
-  } while (cursor && items.length < maxRecords && pages < 20);
-  return items;
+  } while (state && items.length < maxRecords && pages < 20);
+  return items.slice(0, maxRecords);
 }
 
 export interface DelegatedConnectorMcpStoreOptions {
@@ -1385,6 +1799,7 @@ export interface DelegatedConnectorMcpStoreOptions {
    * the MCP server still applies the connector's memory and session scopes.
    */
   readOwnerRecords?: (module: string, path: string) => Promise<BackgroundDataRecord[]>;
+  executeOwnerData?: (op: BackgroundDataOperation) => Promise<BackgroundDataResult>;
 }
 
 /**
@@ -1508,47 +1923,293 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     return new Set(digests);
   }
 
-  async listSessions(): Promise<McpSessionRecord[]> {
+  async querySessionsPage(input: {
+    conversationId?: string;
+    state?: McpSessionsPageState;
+    maxConversations?: number;
+    signal?: AbortSignal;
+  } = {}): Promise<McpSessionsPageResult> {
     const live = await this.resolveLiveDelegate();
     if (!live) {
-      const [conversations, messages] = await Promise.all([
-        this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'conversation'),
-        this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'message').catch(() => [] as BackgroundDataRecord[]),
-      ]);
-      const byConv = new Map<string, McpSessionMessage[]>();
-      for (const msg of messages.slice(-400)) {
-        const convId = typeof msg.data.conversationId === 'string' ? msg.data.conversationId : '';
-        const role = msg.data.role === 'assistant' ? 'assistant' : msg.data.role === 'user' ? 'user' : undefined;
-        const content = typeof msg.data.content === 'string' ? msg.data.content.trim().slice(0, 600) : '';
-        if (!convId || !role || !content) continue;
-        const list = byConv.get(convId) ?? [];
-        list.push({ role, content, ...(typeof msg.data.createdAt === 'string' ? { createdAt: msg.data.createdAt } : {}) });
-        if (list.length > 12) list.shift();
-        byConv.set(convId, list);
+      return this.queryOwnerSessionsPage(input);
+    }
+    if (live.mode === 'enclave') {
+      const result = await this.options.enclaveReadExecutor!.executeDelegatedRead({
+        ownerDid: this.options.ownerDid,
+        entry: live.entry,
+        unsealed: live.unsealed,
+        request: {
+          operation: 'querySessionsPage',
+          ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+          ...(input.state ? { state: input.state } : {}),
+          ...(input.maxConversations ? { maxConversations: input.maxConversations } : {}),
+        },
+      });
+      return result.sessionsPage ?? { sessions: result.sessions ?? [], hasMore: false, coverage: 'complete' };
+    }
+    return this.withRemoteEnbox(live, enbox => querySessionsPageFromEnbox(enbox, input));
+  }
+
+  private async queryOwnerSessionsPage(input: {
+    conversationId?: string;
+    state?: McpSessionsPageState;
+    maxConversations?: number;
+    signal?: AbortSignal;
+  }): Promise<McpSessionsPageResult> {
+    const maxConversations = Math.max(1, Math.min(input.maxConversations ?? DEFAULT_CONVERSATIONS_PER_PAGE, 200));
+    const seenCursors = new Set<string>(input.state?.seenProviderCursors ?? []);
+
+    if (input.state?.overflow?.length) {
+      const taken = input.state.overflow.slice(0, maxConversations);
+      const rest = input.state.overflow.slice(taken.length);
+      const hasMore = rest.length > 0 || input.state.providerCursor !== undefined;
+      return {
+        sessions: taken,
+        hasMore,
+        coverage: hasMore ? 'partial' : 'complete',
+        ...(hasMore
+          ? {
+              nextState: {
+                ...(input.state.providerCursor !== undefined ? { providerCursor: input.state.providerCursor } : {}),
+                overflow: rest,
+                seenProviderCursors: [...seenCursors],
+              },
+            }
+          : {}),
+      };
+    }
+
+    const executeData = this.options.executeOwnerData;
+    const mapError = (error: unknown): never => {
+      if (['NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'REVOKED'].includes((error as { code?: string }).code ?? '')) {
+        throw new MemoryMcpError('Open Briand and allow background access so connected tools can read your data.', 403, 'NO_DELEGATED_SESSION');
       }
-      return conversations.map(record => {
-        const msgs = byConv.get(record.id);
-        const existingSummary = String(record.data.summary || '').trim();
-        const summary = existingSummary || (msgs?.length
-          ? msgs.slice(-3).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 140)}`).join(' | ').slice(0, 300)
-          : '');
-        return {
-          id: record.id,
-          title: String(record.data.title || 'Conversation'),
-          summary,
-          ...(msgs?.length ? { messages: msgs } : {}),
-          updatedAt: String(record.data.updatedAt || record.updatedAt),
-        };
+      throw error;
+    };
+
+    let convRecords: BackgroundDataRecord[] = [];
+    let hasMoreConvs = false;
+    let nextConvCursor: unknown;
+
+    if (executeData) {
+      try {
+        if (input.conversationId) {
+          const read = await executeData({
+            operation: 'read-record',
+            module: ASSISTANT_PROTOCOL_URI,
+            path: 'conversation',
+            recordId: input.conversationId,
+          });
+          if (read.record) convRecords = [read.record];
+        } else {
+          let cursor: unknown = input.state?.providerCursor;
+          let pages = 0;
+          do {
+            if (input.signal?.aborted) break;
+            const page = await executeData({
+              operation: 'query',
+              module: ASSISTANT_PROTOCOL_URI,
+              path: 'conversation',
+              limit: Math.min(50, maxConversations - convRecords.length),
+              ...(cursor ? { cursor } : {}),
+            });
+            convRecords.push(...(page.records ?? []));
+            cursor = page.cursor;
+            pages++;
+            if (cursor) {
+              const key = canonicalJson(cursor);
+              if (seenCursors.has(key)) { cursor = undefined; break; }
+              seenCursors.add(key);
+            }
+          } while (cursor && convRecords.length < maxConversations && pages < 5);
+          if (cursor) {
+            hasMoreConvs = true;
+            nextConvCursor = cursor;
+          }
+        }
+      } catch (error) {
+        mapError(error);
+      }
+    } else {
+      const allConvs = await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'conversation');
+      convRecords = input.conversationId
+        ? allConvs.filter(c => c.id === input.conversationId)
+        : allConvs;
+    }
+
+    if (!convRecords.length) {
+      return {
+        sessions: [],
+        hasMore: hasMoreConvs,
+        coverage: hasMoreConvs ? 'partial' : 'complete',
+        ...(hasMoreConvs
+          ? { nextState: { providerCursor: nextConvCursor, overflow: [], seenProviderCursors: [...seenCursors] } }
+          : {}),
+      };
+    }
+
+    const targetIds = new Set(convRecords.map(c => c.id));
+    const byConv = new Map<string, NativeSessionMessage[]>();
+    let metadataOnly = false;
+    let messagesTruncated = false;
+
+    try {
+      if (executeData) {
+        let msgCursor: unknown;
+        const seenMsgCursors = new Set<string>();
+        let totalMsgs = 0;
+        do {
+          if (input.signal?.aborted) { messagesTruncated = true; break; }
+          const page = await executeData({
+            operation: 'query',
+            module: ASSISTANT_PROTOCOL_URI,
+            path: 'message',
+            limit: 100,
+            ...(msgCursor ? { cursor: msgCursor } : {}),
+          });
+          for (const msg of page.records ?? []) {
+            const convId = typeof msg.data.conversationId === 'string' ? msg.data.conversationId : '';
+            const role = msg.data.role === 'assistant' ? 'assistant' : msg.data.role === 'user' ? 'user' : undefined;
+            const content = typeof msg.data.content === 'string' ? msg.data.content.trim() : '';
+            if (convId && targetIds.has(convId) && role && content) {
+              const list = byConv.get(convId) ?? [];
+              list.push({
+                id: msg.id,
+                ...(typeof msg.data.logicalId === 'string' && msg.data.logicalId ? { logicalId: msg.data.logicalId } : {}),
+                conversationId: convId,
+                role,
+                content,
+                createdAt: typeof msg.data.createdAt === 'string' ? msg.data.createdAt : msg.createdAt || msg.updatedAt,
+                ...(typeof msg.data.replyTo === 'string' && msg.data.replyTo ? { replyTo: msg.data.replyTo } : {}),
+              });
+              byConv.set(convId, list);
+            }
+            if (++totalMsgs >= MAX_MESSAGES_PER_SESSION_QUERY) {
+              messagesTruncated = Boolean(page.cursor);
+              break;
+            }
+          }
+          if (totalMsgs >= MAX_MESSAGES_PER_SESSION_QUERY) break;
+          msgCursor = page.cursor;
+          if (msgCursor) {
+            const key = canonicalJson(msgCursor);
+            if (seenMsgCursors.has(key)) { messagesTruncated = true; break; }
+            seenMsgCursors.add(key);
+          }
+        } while (msgCursor);
+      } else {
+        const messages = await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'message');
+        for (const msg of messages) {
+          const convId = typeof msg.data.conversationId === 'string' ? msg.data.conversationId : '';
+          const role = msg.data.role === 'assistant' ? 'assistant' : msg.data.role === 'user' ? 'user' : undefined;
+          const content = typeof msg.data.content === 'string' ? msg.data.content.trim() : '';
+          if (!convId || !targetIds.has(convId) || !role || !content) continue;
+          const list = byConv.get(convId) ?? [];
+          list.push({
+            id: msg.id,
+            ...(typeof msg.data.logicalId === 'string' && msg.data.logicalId ? { logicalId: msg.data.logicalId } : {}),
+            conversationId: convId,
+            role,
+            content,
+            createdAt: typeof msg.data.createdAt === 'string' ? msg.data.createdAt : msg.createdAt || msg.updatedAt,
+            ...(typeof msg.data.replyTo === 'string' && msg.data.replyTo ? { replyTo: msg.data.replyTo } : {}),
+          });
+          byConv.set(convId, list);
+        }
+      }
+    } catch (error) {
+      if (isPermissionError(error)) {
+        metadataOnly = true;
+      } else {
+        throw new MemoryMcpError('The DWN could not confirm this message read.', 503, 'DWN_UNAVAILABLE');
+      }
+    }
+
+    let snapshots: Record<string, import('@briand/shared/session-crdt').SessionSnapshot> = {};
+    if (!metadataOnly && executeData) {
+      try {
+        const res = await executeData({ operation: 'session-snapshots', conversationIds: [...targetIds] });
+        snapshots = res.sessionSnapshots ?? {};
+      } catch (error) {
+        if (!isPermissionError(error)) {
+          throw new MemoryMcpError('The DWN could not confirm session history.', 503, 'DWN_UNAVAILABLE');
+        }
+      }
+    }
+
+    const sessions: McpSessionRecord[] = [];
+    for (const record of convRecords) {
+      const conv = {
+        id: record.id,
+        title: String(record.data.title || 'Conversation'),
+        summary: String(record.data.summary || ''),
+        updatedAt: String(record.data.updatedAt || record.updatedAt),
+        ...(typeof record.data.source === 'string' && ['claude', 'chatgpt', 'mcp', 'enbox'].includes(record.data.source)
+          ? { source: record.data.source as McpSessionRecord['source'] }
+          : {}),
+        ...(typeof record.data.externalId === 'string' && record.data.externalId ? { externalId: record.data.externalId } : {}),
+      };
+      const snapshot = snapshots[conv.id];
+      if (metadataOnly) {
+        if (snapshot?.deleted) continue;
+        sessions.push({
+          id: conv.id,
+          title: snapshot?.hasExplicitTitle && snapshot.title ? snapshot.title : conv.title,
+          summary: conv.summary,
+          updatedAt: conv.updatedAt,
+          ...(conv.source ? { source: conv.source } : {}),
+          ...(conv.externalId ? { externalId: conv.externalId } : {}),
+        });
+        continue;
+      }
+      const projected = projectConversationForSearch(conv, byConv.get(conv.id) ?? [], snapshot);
+      if (projected.deleted) continue;
+      const msgs: McpSessionMessage[] = projected.messages.map(m => ({
+        id: m.id,
+        ...(m.logicalId ? { logicalId: m.logicalId } : {}),
+        role: m.role,
+        content: m.content,
+        createdAt: m.createdAt,
+        ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+      }));
+      sessions.push({
+        id: conv.id,
+        title: projected.title,
+        summary: conv.summary,
+        ...(msgs.length ? { messages: msgs } : {}),
+        ...(projected.crdtBacked ? { crdtBacked: true } : {}),
+        ...(conv.source ? { source: conv.source } : {}),
+        ...(conv.externalId ? { externalId: conv.externalId } : {}),
+        updatedAt: conv.updatedAt,
       });
     }
-    return live.mode === 'enclave'
-      ? (await this.options.enclaveReadExecutor!.executeDelegatedRead({
-          ownerDid: this.options.ownerDid,
-          entry: live.entry,
-          unsealed: live.unsealed,
-          request: { operation: 'listSessions' },
-        })).sessions ?? []
-      : await this.withRemoteEnbox(live, enbox => querySessionsFromEnbox(enbox));
+
+    const coverage: McpSearchCoverage = metadataOnly
+      ? 'metadata_only'
+      : (hasMoreConvs || messagesTruncated)
+        ? 'partial'
+        : 'complete';
+
+    return {
+      sessions,
+      hasMore: hasMoreConvs,
+      coverage,
+      ...(hasMoreConvs
+        ? { nextState: { providerCursor: nextConvCursor, overflow: [], seenProviderCursors: [...seenCursors] } }
+        : {}),
+    };
+  }
+
+  async listSessions(): Promise<McpSessionRecord[]> {
+    const all: McpSessionRecord[] = [];
+    let state: McpSessionsPageState | undefined;
+    for (let i = 0; i < 10; i++) {
+      const page = await this.querySessionsPage({ state, maxConversations: 100 });
+      all.push(...page.sessions);
+      if (!page.hasMore || !page.nextState) break;
+      state = page.nextState;
+    }
+    return all;
   }
 
   /** The background `conversation.sync` job writes the session to the owner's DWN; the Gateway keeps no copy. */
@@ -1563,6 +2224,88 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     return live.entry.allowedProtocols.filter(uri => scopes.includes(uri));
   }
 
+  async queryLiveModuleRecordsPage(input: {
+    protocol: string;
+    path: string;
+    parentContextId?: string;
+    query?: string;
+    limit: number;
+    state?: McpModuleRecordPageState;
+    maxScanRows?: number;
+    signal?: AbortSignal;
+  }): Promise<McpModuleRecordPageResult | undefined> {
+    const live = await this.resolveLiveDelegate();
+    if (!live) return undefined;
+    const scopes = live.unsealed.scopeProtocols ?? live.unsealed.delegatedSession?.scopeProtocols ?? [];
+    if (!live.entry.allowedProtocols.includes(input.protocol) || !scopes.includes(input.protocol)) return undefined;
+    if (live.mode === 'enclave') {
+      const result = await this.options.enclaveReadExecutor!.executeDelegatedRead({
+        ownerDid: this.options.ownerDid,
+        entry: live.entry,
+        unsealed: live.unsealed,
+        request: {
+          operation: 'queryModuleRecordsPage',
+          protocol: input.protocol,
+          path: input.path,
+          ...(input.parentContextId ? { parentContextId: input.parentContextId } : {}),
+          ...(input.query ? { query: input.query } : {}),
+          limit: input.limit,
+          ...(input.state ? { state: input.state } : {}),
+          ...(input.maxScanRows ? { maxScanRows: input.maxScanRows } : {}),
+        },
+      });
+      return result.moduleRecordsPage ?? {
+        records: result.moduleRecords ?? [],
+        hasMore: false,
+        coverage: 'complete',
+        scannedCount: result.moduleRecords?.length ?? 0,
+      };
+    }
+    return this.withRemoteEnbox(live, enbox =>
+      queryModuleRecordsPageFromEnbox(enbox, {
+        protocol: input.protocol,
+        path: input.path,
+        allowDataCatalog: scopes.includes(DATA_PROTOCOL_URI),
+        parentContextId: input.parentContextId,
+        query: input.query,
+        limit: input.limit,
+        state: input.state,
+        maxScanRows: input.maxScanRows,
+        signal: input.signal,
+      }),
+    );
+  }
+
+  async getLiveModuleRecord(
+    protocol: string,
+    path: string,
+    recordId: string,
+    parentContextId?: string,
+  ): Promise<McpModuleRecord | undefined> {
+    const live = await this.resolveLiveDelegate();
+    if (!live) return undefined;
+    const scopes = live.unsealed.scopeProtocols ?? live.unsealed.delegatedSession?.scopeProtocols ?? [];
+    if (!live.entry.allowedProtocols.includes(protocol) || !scopes.includes(protocol)) return undefined;
+    if (live.mode === 'enclave') {
+      const result = await this.options.enclaveReadExecutor!.executeDelegatedRead({
+        ownerDid: this.options.ownerDid,
+        entry: live.entry,
+        unsealed: live.unsealed,
+        request: {
+          operation: 'getModuleRecord',
+          protocol,
+          path,
+          recordId,
+          ...(parentContextId ? { parentContextId } : {}),
+        },
+      });
+      return result.moduleRecord;
+    }
+    return this.withRemoteEnbox(live, enbox =>
+      queryModuleRecordByIdFromEnbox(enbox, protocol, path, recordId, scopes.includes(DATA_PROTOCOL_URI), parentContextId),
+    );
+  }
+
   async listLiveModuleRecords(protocol: string, path: string, parentContextId?: string): Promise<McpModuleRecord[] | undefined> {
     const live = await this.resolveLiveDelegate();
     if (!live) return undefined;
@@ -1571,7 +2314,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     if (live.mode === 'enclave') {
       const result = await this.options.enclaveReadExecutor!.executeDelegatedRead({
         ownerDid: this.options.ownerDid, entry: live.entry, unsealed: live.unsealed,
-        request: { operation: 'listModuleRecords', protocol, path, ...(parentContextId ? {parentContextId} : {}) },
+        request: { operation: 'listModuleRecords', protocol, path, ...(parentContextId ? { parentContextId } : {}) },
       });
       return result.moduleRecords ?? [];
     }
@@ -1587,6 +2330,10 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     path: string,
     recordId: string,
   ): Promise<McpModuleRecord | undefined> {
+    const direct = await this.getLiveModuleRecord(protocol, path, recordId);
+    if (direct !== undefined) return direct;
+    const live = await this.resolveLiveDelegate();
+    if (live) return undefined;
     const all = await this.listModuleRecords(protocol, path);
     return all.find(r => r.id === recordId);
   }

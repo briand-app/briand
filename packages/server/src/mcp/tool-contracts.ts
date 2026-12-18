@@ -156,6 +156,15 @@ export function validateMcpToolArguments(
       if (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isFinite(args.limit) || args.limit < 1 || args.limit > 50)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'limit must be a number between 1 and 50.' } };
       }
+      if (args.cursor !== undefined && (typeof args.cursor !== 'string' || !args.cursor.trim() || args.cursor.length > 64)) {
+        return { ok: false, issue: { code: 'INVALID_CURSOR', message: 'cursor must be a non-empty string up to 64 characters.' } };
+      }
+      if (args.conversationId !== undefined && !nonEmptyString(args.conversationId, 256)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'conversationId must be a non-empty string up to 256 characters.' } };
+      }
+      if (args.messageId !== undefined && !nonEmptyString(args.messageId, 256)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'messageId must be a non-empty string up to 256 characters.' } };
+      }
       return { ok: true, args };
 
     case 'protocol_list':
@@ -173,6 +182,9 @@ export function validateMcpToolArguments(
       }
       if (args.recordId !== undefined && !nonEmptyString(args.recordId, 256)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a valid recordId.' } };
+      }
+      if (args.cursor !== undefined && (typeof args.cursor !== 'string' || !args.cursor.trim() || args.cursor.length > 64)) {
+        return { ok: false, issue: { code: 'INVALID_CURSOR', message: 'cursor must be a non-empty string up to 64 characters.' } };
       }
       return { ok: true, args };
 

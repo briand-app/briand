@@ -15,14 +15,13 @@ import { InitialTile, errorText, timeAgo } from './ui';
 import './background-workspace.css';
 import { withApprovalReason } from './wallet-approval';
 
-export default function DataDirectoryPanel({ connected, ownerDid, onConnect, renderApp, legacy, revision = 0, onCatalogChanged, onEditModule, onEditProfile }: { connected: boolean; ownerDid?: string; onConnect(): void; renderApp(module: string): ReactNode; legacy?: ReactNode; revision?: number; onCatalogChanged?(): void; onEditModule?(id?: string): void; onEditProfile?(): void }) {
+export default function DataDirectoryPanel({ connected, ownerDid, onConnect, renderApp, legacy, revision = 0, focusedModuleUri, focusedRecordId, focusedRecordPath, focusedRecordParent, onSelectModuleUri, onCatalogChanged, onEditModule, onEditProfile }: { connected: boolean; ownerDid?: string; onConnect(): void; renderApp(module: string): ReactNode; legacy?: ReactNode; revision?: number; focusedModuleUri?: string; focusedRecordId?: string; focusedRecordPath?: string; focusedRecordParent?: string; onSelectModuleUri?(moduleUri?: string): void; onCatalogChanged?(): void; onEditModule?(id?: string): void; onEditProfile?(): void }) {
   const backgroundConnection = useBackgroundConnection();
   const [modules, setModules] = useState<ProtocolSummary[]>([]);
   const [policies, setPolicies] = useState<CapturePolicy[]>([]);
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
   const [selected, setSelected] = useState<ProtocolDetail>();
-  const linkedModule = useRef(new URLSearchParams(window.location.search).get('module'));
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
@@ -62,31 +61,58 @@ export default function DataDirectoryPanel({ connected, ownerDid, onConnect, ren
       }
     }
   }, [refresh, onCatalogChanged]);
-  const select = useCallback(async (module: ProtocolSummary) => {
+  const select = useCallback(async (module: ProtocolSummary, options?: { fromDeepLink?: boolean }) => {
     const generation = ++selection.current;
     setBusy(module.id); setError(''); setNotice('');
     try {
       const detail = await browserProtocols.describe(module.id);
       if (generation !== selection.current) return;
-      const url = new URL(window.location.href);
-      url.searchParams.set('view', 'data'); url.searchParams.set('module', module.protocol);
-      window.history.replaceState(null, '', url);
+      if (!options?.fromDeepLink) {
+        onSelectModuleUri?.(module.protocol);
+        const url = new URL(window.location.href);
+        url.searchParams.set('view', 'data');
+        url.searchParams.set('module', module.protocol);
+        url.searchParams.delete('record');
+        url.searchParams.delete('path');
+        url.searchParams.delete('parent');
+        if (url.href !== window.location.href) window.history.pushState(null, '', url);
+      }
       setSelected(detail);
     } catch (problem) { if (generation === selection.current) setError(errorText(problem)); }
     finally { if (generation === selection.current) setBusy(''); }
-  }, []);
+  }, [onSelectModuleUri]);
+  const lastResolvedModule = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!connected || !linkedModule.current || !modules.length) return;
-    const module = modules.find(item => item.id === linkedModule.current || item.protocol === linkedModule.current);
-    linkedModule.current = null;
-    if (module) void select(module);
+    if (!connected || loadingDirectory) return;
+    const targetUri = focusedModuleUri ?? new URLSearchParams(window.location.search).get('module') ?? undefined;
+    if (!targetUri) {
+      if (lastResolvedModule.current) {
+        lastResolvedModule.current = undefined;
+        setSelected(undefined);
+      }
+      return;
+    }
+    if (selected?.protocol === targetUri || selected?.id === targetUri) {
+      lastResolvedModule.current = targetUri;
+      return;
+    }
+    if (!modules.length) return;
+    const module = modules.find(item => item.id === targetUri || item.protocol === targetUri);
+    lastResolvedModule.current = targetUri;
+    if (module) void select(module, { fromDeepLink: true });
     else setError('This module is unavailable in your directory.');
-  }, [connected, modules, select]);
+  }, [connected, loadingDirectory, modules, focusedModuleUri, selected?.protocol, selected?.id, select]);
   function showDirectory() {
     selection.current++;
-    linkedModule.current = null;
+    lastResolvedModule.current = undefined;
+    onSelectModuleUri?.(undefined);
     setSelected(undefined); setError(''); setNotice('');
-    const url = new URL(window.location.href); url.searchParams.delete('module'); window.history.replaceState(null, '', url);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('module');
+    url.searchParams.delete('record');
+    url.searchParams.delete('path');
+    url.searchParams.delete('parent');
+    if (url.href !== window.location.href) window.history.pushState(null, '', url);
     requestAnimationFrame(() => searchInput.current?.focus());
   }
   const act = async (key: string, work: () => Promise<void>) => {
@@ -247,6 +273,9 @@ export default function DataDirectoryPanel({ connected, ownerDid, onConnect, ren
             key={selected.protocol}
             detail={selected}
             owner={ownerDid}
+            focusedRecordId={selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordId : undefined}
+            focusedRecordPath={selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordPath : undefined}
+            focusedRecordParent={selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordParent : undefined}
             onAuthorized={() => void refreshSelection(selected)}
             onOpenModule={protocol => {
               const target = modules.find(item => item.protocol === protocol);
