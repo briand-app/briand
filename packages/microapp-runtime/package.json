@@ -17,9 +17,9 @@
     "./record-normalize.js": "./template/src/record-normalize.ts"
   },
   "dependencies": {
-    "@enbox/api": "0.6.100",
-    "@enbox/browser": "0.3.95",
-    "@enbox/react": "0.0.13",
+    "@enbox/api": "0.6.103",
+    "@enbox/browser": "0.3.98",
+    "@enbox/react": "0.0.14",
     "esbuild": "0.28.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
