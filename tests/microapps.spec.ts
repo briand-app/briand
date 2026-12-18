@@ -68,12 +68,12 @@ test.beforeAll(async () => {
   nested.manifest.bindings[0].permissions.push('write', 'delete');
   artifacts.set('nested', await store.build(nested));
   const pair = pkg("import React from 'react'; export default function App(){return <main>My lists</main>;}");
-  const selected = ['tasks','groceries'].map(id => findModule(id)!.bundle);
+  const selected = ['devices','warranties'].map(id => findModule(id)!.bundle);
   pair.manifest.bindings = selected.map((bundle, index) => ({
     module: bundle.definition.module, fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
     paths: appBindingPaths(bundle), permissions: index === 0 ? ['read','write','delete'] : ['read'],
   }));
-  pair.modules = [...selected,findModule('collaboration')!.bundle].map(bundle => ({ ...bundle, paths: protocolPaths(bundle) }));
+  pair.modules = [...selected,findModule('belongings')!.bundle].map(bundle => ({ ...bundle, paths: protocolPaths(bundle) }));
   artifacts.set('pair', await store.build(pair));
   const notebook = findModule('notebook')!.bundle;
   const realtime = findModule('notebook-realtime')!.bundle;
@@ -491,7 +491,7 @@ test('one wallet popup requests edits only on the editable module and installs t
   const wallet = await opened;
   await expect(wallet.locator('body')).toContainText('recordMethods');
   const permissions = JSON.parse(await wallet.locator('body').innerText());
-  expect(permissions.map((p:{module:string})=>p.module)).toEqual(['collaboration','tasks','groceries'].map(id=>findModule(id)!.bundle.definition.module));
+  expect(permissions.map((p:{module:string})=>p.module)).toEqual(['belongings','devices','warranties'].map(id=>findModule(id)!.bundle.definition.module));
   expect(permissions[0].scopes).toBe(0);
   expect(permissions.slice(1).map((p:{recordMethods:string[]})=>p.recordMethods.sort())).toEqual([['Delete','Read','Write'],['Read']]);
 });

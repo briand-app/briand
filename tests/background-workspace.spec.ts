@@ -602,7 +602,8 @@ test('a save to two modules preselects both, then builds, previews and publishes
   await page.getByRole('button', {name:'Close preview'}).click();
   await build.getByRole('button',{name:'Publish app'}).click();
   await expect(build).toContainText('Publishing');
-  const publication = mock.jobs[0];
+  await expect.poll(() => mock.jobs.some(job => job.kind === 'apps.publish')).toBe(true);
+  const publication = mock.jobs.find(job => job.kind === 'apps.publish')!;
   expect(publication.appContext).toEqual({buildJobId:'job-1'});
   const publicUrl = 'https://my-watchlist.example/';
   publication.status = 'succeeded'; publication.result = {app:mock.app,publication:{url:publicUrl}};

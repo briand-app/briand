@@ -17,7 +17,7 @@ import { FILES_PROTOCOL_URI, moduleUsesFileLinks } from '@briand/shared/files-pr
 import { APP_MODEL_VARIANT_ID_PATTERN, type AppModelVariant } from '@briand/shared/app-model-variants';
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { findModule, moduleAgentGuidance, moduleDescription, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
-import { canonicalJson, isRecord, protocolPaths } from '@briand/shared/record-schema';
+import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { humanize } from '@briand/shared/record-display';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { JobExecutionError, JobWaitError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
@@ -159,6 +159,33 @@ export function parseAppSource(content: string): { tsx: string; css: string } | 
 }
 const appIdPattern = /^[a-z0-9][a-z0-9-]{8,79}$/;
 const versionIdPattern = /^v-[a-f0-9]{40}$/;
+/** Attaches bounded schema snapshots ONLY onto DWN-persisted PersonalApp/PersonalAppVersion manifests for upgrade checks (Plan 18). */
+function manifestWithSchemaSnapshots(manifest: PersonalAppManifest, bundles: readonly ProtocolBundle[]): PersonalAppManifest {
+  const byUri = new Map(bundles.map(b => [b.definition.module, b]));
+  let remainingBudget = 128_000;
+  return {
+    ...manifest,
+    bindings: manifest.bindings.map(binding => {
+      const { schemaSnapshot: _existing, ...clean } = binding;
+      const bundle = byUri.get(binding.module);
+      if (!bundle) return clean;
+      const snapshot = { definition: bundle.definition, schemas: bundle.schemas };
+      const size = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+      if (size > 65_536 || size > remainingBudget) return clean;
+      remainingBudget -= size;
+      return { ...clean, schemaSnapshot: snapshot };
+    }),
+  };
+}
+
+/** Removes internal build-time schema snapshots before serializing a manifest into prompts or portable artifacts. */
+function portableManifest(manifest: PersonalAppManifest): PersonalAppManifest {
+  return {
+    ...manifest,
+    bindings: manifest.bindings.map(({ schemaSnapshot: _snapshot, ...binding }) => binding),
+  };
+}
+
 function appContext(value: unknown): AppJobContext | undefined {
   if (value === undefined) return;
   if (!isRecord(value) || Object.keys(value).some(key => !['conversationId', 'module', 'messageId', 'buildJobId'].includes(key)) ||
@@ -473,17 +500,12 @@ export class MicroAppService {
         state.repairDiagnostics = undefined; state.repairSource = undefined; state.planningFailures = 0; state.planningDiagnostics = undefined;
         persistCheckpoint('module_changed');
       }
-      const bindings = selected.map(({ bundle }) => {
-        const snapshotCandidate = { definition: bundle.definition, schemas: bundle.schemas };
-        const snapshotFits = Buffer.byteLength(JSON.stringify(snapshotCandidate), 'utf8') <= 65_536;
-        return {
-          module: bundle.definition.module,
-          fingerprint: hash(moduleFingerprintSource(bundle)),
-          paths: state.manifest?.bindings.find(binding => binding.module === bundle.definition.module)?.paths ?? reachableAppPaths(bundle, selectedBundles),
-          permissions: ['read'] as Array<'read' | 'write' | 'delete'>,
-          ...(snapshotFits ? { schemaSnapshot: snapshotCandidate } : {}),
-        };
-      });
+      const bindings = selected.map(({ bundle }) => ({
+        module: bundle.definition.module,
+        fingerprint: hash(moduleFingerprintSource(bundle)),
+        paths: state.manifest?.bindings.find(binding => binding.module === bundle.definition.module)?.paths ?? reachableAppPaths(bundle, selectedBundles),
+        permissions: ['read'] as Array<'read' | 'write' | 'delete'>,
+      }));
       if (bindings.some(binding => !binding.paths.length)) throw new JobExecutionError('APP_MODULE_UNSUPPORTED', 'This app needs encrypted JSON module paths with bundled schemas.', false);
       if (state.manifest?.bindings.some(binding => (binding.permissions.includes('write') || binding.permissions.includes('delete')) && !allowedWrites.has(binding.module))) throw new JobExecutionError('APP_ACCESS_CHANGED', 'App permissions changed during this build. Start a new build with the current access.', false);
       while (!state.manifest) {
@@ -863,7 +885,7 @@ export class MicroAppService {
             const requiredWritesForFallback = state.workflow?.interactions.flatMap(interaction => interaction.uses.flatMap(use =>
               use.operation === 'read' ? [] : [{ module: use.module, path: use.path, operation: use.operation }]));
             const rebuilt = await this.workspace.coordinator.appArtifact(owner, { operation: 'build', package: {
-              manifest: state.manifest!, modules, source: saved.source, requireWalletUi: true,
+              manifest: portableManifest(state.manifest!), modules, source: saved.source, requireWalletUi: true,
               ...(requiredWritesForFallback?.length ? { requiredWrites: requiredWritesForFallback } : {}),
               ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}),
             } }, context.signal);
@@ -900,7 +922,7 @@ export class MicroAppService {
               ...(isRepair ? { reasoningEffort: 'medium' as const } : {}),
               ...(variant ? { modelOverride: variant.appCode } : {}),
               system: isRepair ? APP_REPAIR_INSTRUCTIONS : APP_GENERATION_INSTRUCTIONS,
-              prompt: appGenerationPrompt({ request: input.request, clarifications: input.clarifications ?? [], workflow: state.workflow, ...(state.design ? { design: state.design } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}), manifest: { ...state.manifest, services: undefined }, modules: selected.map(({ bundle }, index) => {
+              prompt: appGenerationPrompt({ request: input.request, clarifications: input.clarifications ?? [], workflow: state.workflow, ...(state.design ? { design: state.design } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}), manifest: { ...portableManifest(state.manifest!), services: undefined }, modules: selected.map(({ bundle }, index) => {
                 const binding = state.manifest!.bindings.find(binding => binding.module === bundle.definition.module);
                 const description = moduleDescription(bundle);
                 const agentGuidance = moduleAgentGuidance(bundle);
@@ -994,7 +1016,7 @@ export class MicroAppService {
         const requiredWrites = state.workflow?.interactions.flatMap(interaction => interaction.uses.flatMap(use =>
           use.operation === 'read' ? [] : [{ module: use.module, path: use.path, operation: use.operation }]));
         const buildPkg = {
-          manifest: state.manifest, modules, source: state.source, requireWalletUi: true,
+          manifest: portableManifest(state.manifest), modules, source: state.source, requireWalletUi: true,
           ...(requiredWrites?.length ? { requiredWrites } : {}),
           ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}),
         };
@@ -1130,7 +1152,7 @@ export class MicroAppService {
             if (isPlannerTargetOnly && state.source) {
               try {
                 const structuralArtifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'build', package: {
-                  manifest: state.manifest, modules, source: state.source, requireWalletUi: true, ...(requiredWrites?.length ? { requiredWrites } : {}),
+                  manifest: portableManifest(state.manifest), modules, source: state.source, requireWalletUi: true, ...(requiredWrites?.length ? { requiredWrites } : {}),
                 } }, context.signal);
                 const structuralViews = structuralArtifact.verification?.requiredViews?.length
                   ? structuralArtifact.verification.requiredViews
@@ -1308,11 +1330,12 @@ export class MicroAppService {
         formatRepairs: state.formatRepairs ?? 0,
         verificationStatus: finalVerification?.status ?? 'legacy',
       });
+      const persistedManifest = manifestWithSchemaSnapshots(state.manifest!, selectedBundles);
       const version: PersonalAppVersion = {
         schemaVersion: 1,
         appId: state.appId,
         versionId: artifact.versionId,
-        manifest: state.manifest,
+        manifest: persistedManifest,
         createdAt,
         artifactDigest: artifact.digest,
         sourceArchive: artifact.sourceArchive,
@@ -1359,7 +1382,7 @@ export class MicroAppService {
               appId: state.appId,
               name: initial.name,
               description: initial.description,
-              manifest: state.manifest!,
+              manifest: persistedManifest,
               createdAt: existing?.createdAt ?? initial.createdAt,
               updatedAt: readyAt,
               status: existing?.publishedVersion ? 'published' : 'preview',

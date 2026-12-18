@@ -353,6 +353,7 @@ test('the agent builds and publishes from schemas, keeps private values out of a
         assert.deepEqual(payload.workflow, taskWorkflow(edit), 'Every repair and generation receives the validated interactions.');
         assert.deepEqual(payload.manifest.bindings.map((binding: { permissions: string[] }) => binding.permissions), [edit ? ['read', 'write'] : ['read'], ['read']]);
         assert.equal(payload.manifest.workflow, undefined, 'The private workflow does not enter the portable manifest.');
+        assert.equal(payload.manifest.bindings.some((binding: Record<string, unknown>) => 'schemaSnapshot' in binding), false, 'Internal schema snapshots must never bloat generation prompts.');
       }
       const module = payload.manifest.bindings[0].module;
       const path = module === TASKS_PROTOCOL_URI ? 'task' : 'watchlist';

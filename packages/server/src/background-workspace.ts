@@ -1257,7 +1257,14 @@ export class BackgroundWorkspace {
           }
         }
       }
-      return updates.length ? { ...app, schemaUpdates: updates } : app;
+      const cleanApp: PersonalApp = {
+        ...app,
+        manifest: {
+          ...app.manifest,
+          bindings: app.manifest.bindings.map(({ schemaSnapshot: _snapshot, ...binding }) => binding),
+        },
+      };
+      return updates.length ? { ...cleanApp, schemaUpdates: updates } : cleanApp;
     });
     return { apps: enrichedApps, suggestions: [...suggestions.values()], ...(accessRequired ? { accessRequired: true } : {}) };
   }
