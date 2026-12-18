@@ -679,26 +679,35 @@ test('a connector preview link opens the requested saved app version', async ({p
   await expect(page.locator('iframe')).toHaveCount(0);
 });
 
-for (const access of ['existing', 'automatic']) {
+for (const access of ['existing', 'automatic', 'read-only']) {
   test(`revising an app with ${access} access submits the selected permission ceiling`, async ({page}) => {
     const mock = await mockWorkspace(page);
     mock.app.manifest.bindings.push({module:tasks.protocol, fingerprint:'example-tasks', paths:['task'], permissions:['read','write']});
     await page.goto(`/?view=apps&app=${mock.app.appId}&version=${mock.versionId}`);
     await page.getByRole('button', {name:'Edit app', exact:true}).click();
-    const form = page.getByRole('dialog', {name:'Edit My watchlist'});
+    const form = page.getByRole('dialog', {name:'Request changes to My watchlist'});
+    await expect(form.getByRole('button', { name: 'Update app' })).toBeDisabled();
+    await form.getByRole('button', { name: '+ Collections' }).click();
     await expect(form.getByRole('checkbox', {name:watchlist.label,exact:true})).toBeChecked();
     await expect(form.getByRole('checkbox', {name:tasks.label,exact:true})).toBeChecked();
     await form.getByRole('checkbox', {name:'Bookmarks',exact:true}).check();
-    await nextStep(form);
-    await nextStep(form);
+    await form.getByRole('button', { name: 'Done', exact: true }).click();
+    await form.getByLabel('What should change or improve?').fill('Add a ticker filter and include Bookmarks.');
+    await form.getByText('Advanced options', { exact: true }).click();
     const keepCurrent = form.getByRole('radio', { name: /Keep current access/ });
     await expect(keepCurrent).toBeChecked();
     if (access === 'automatic') await form.getByRole('radio', { name: /Choose based on app features/ }).check();
-    await form.getByRole('button', {name:'Build new version',exact:true}).click();
+    if (access === 'read-only') await form.getByRole('radio', { name: /Read only/ }).check();
+    await form.getByRole('button', { name: 'Update app', exact: true }).click();
     await expect(page.getByRole('article',{name:'App build'})).toContainText('Building your app');
     const submitted = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
     const modules = [watchlist.protocol, tasks.protocol, appModules[2].protocol].sort();
-    expect(submitted).toMatchObject({appId:mock.app.appId, modules, writeModules:access === 'automatic' ? modules : [tasks.protocol], publish:false});
+    expect(submitted).toMatchObject({
+      appId: mock.app.appId, modules, interactive: 'auto', publish: false,
+      revisionAccess: access === 'existing' ? 'keep' : access,
+    });
+    if (access === 'existing') expect(submitted.writeModules).toBeUndefined();
+    else expect(submitted.writeModules).toEqual(access === 'automatic' ? modules : []);
   });
 }
 
@@ -1681,30 +1690,29 @@ test('launched apps can be edited directly from Your apps library with added mod
   await expect(page.getByText(/1 live source/)).toBeVisible();
 
   await page.getByRole('button', { name: `Edit ${mock.app.name}`, exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: `Edit ${mock.app.name}` });
-  await expect(dialog.getByText(/Updating calm-lynx\.on\.briand\.app/)).toBeVisible();
-
-  // Add Tasks module -> shows read-only warning + 1-click button to allow edits on newly added collection.
-  await dialog.getByRole('checkbox', { name: tasks.label, exact: true }).check();
-  await expect(dialog.getByText(/1 added collection will stay read-only/)).toBeVisible();
-  await dialog.getByRole('button', { name: 'Allow edits on added collections' }).click();
-
-  // Step 2 reveals existing live sources on the launched app and change description.
-  await nextStep(dialog);
+  const dialog = page.getByRole('dialog', { name: `Request changes to ${mock.app.name}` });
+  await expect(dialog.getByText(/calm-lynx.*stays unchanged/)).toBeVisible();
   await expect(dialog.getByText('Daily Quotes')).toBeVisible();
-
-  await dialog.getByLabel('What should change or improve? (optional)').fill('Fix focus loss on modal inputs and integrate tasks.');
-  await nextStep(dialog);
-  await expect(dialog.getByRole('radio', { name: /Choose based on app features/ })).toBeChecked();
-  await dialog.getByRole('button', { name: 'Build new version', exact: true }).click();
+  await dialog.getByRole('button', { name: '+ Collections' }).click();
+  await dialog.getByRole('checkbox', { name: tasks.label, exact: true }).check();
+  await expect(dialog.getByText(/1 added .*read-only until allowed/)).toBeVisible();
+  await dialog.getByRole('button', { name: 'Allow edits on added' }).click();
+  await expect(dialog.getByRole('button', { name: 'Keep added read-only' })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+  await dialog.getByLabel('What should change or improve?').fill('Fix focus loss on modal inputs and integrate tasks.');
+  await dialog.getByText('Advanced options', { exact: true }).click();
+  await expect(dialog.getByRole('radio', { name: /Keep current access/ })).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: /Update live app automatically/ })).not.toBeChecked();
+  await dialog.getByRole('button', { name: 'Update app', exact: true }).click();
   await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
 
   const submitted = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
-  expect(submitted.appId).toBe(mock.app.appId);
-  expect(submitted.modules.sort()).toEqual([STOCKS_PROTOCOL_URI, tasks.protocol].sort());
-  expect(submitted.writeModules.sort()).toEqual([STOCKS_PROTOCOL_URI, tasks.protocol].sort());
-  expect(submitted.request).toBe('Fix focus loss on modal inputs and integrate tasks.');
-  expect(submitted.interactive).toBeUndefined();
+  expect(submitted).toMatchObject({
+    appId: mock.app.appId, modules: [STOCKS_PROTOCOL_URI, tasks.protocol].sort(),
+    request: 'Fix focus loss on modal inputs and integrate tasks.',
+    revisionAccess: 'allow-added', interactive: 'auto', publish: false,
+  });
+  expect(submitted.writeModules).toBeUndefined();
 });
 
 test('screenshot-only app preview works under strict production CSP with zero iframes or violations', async ({ page }) => {

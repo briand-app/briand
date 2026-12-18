@@ -116,7 +116,8 @@ test('resumable private module proposal: opt-in gate, 1-repair compile, CAS edit
         reuseAttemptResult = dup.result as Record<string, unknown>;
         return reply('Reusing existing private collection.');
       }
-      if (input.research === false && lastUser.includes('read-only comparison app')) {
+      const resumeSummary = input.resumeContext?.settlementSummary ?? '';
+      if (input.research === false && resumeSummary.includes('read-only comparison app')) {
         finishingPromptSawComparisonOffer = true;
         return reply('Created Open-weight AI models, saved your 10 verified rows, and I can build a read-only comparison app next.');
       }
@@ -459,9 +460,9 @@ test('module proposal cancel prevents further work and use_existing switches cle
     model: 'scripted',
     generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
     run: async input => {
-      const last = input.messages.at(-1)?.content ?? '';
-      if (last.includes('use my existing collection')) {
-        resumedWithExistingUri = last;
+      const resumeSummary = input.resumeContext?.settlementSummary ?? '';
+      if (resumeSummary.includes('existing collection')) {
+        resumedWithExistingUri = resumeSummary;
         return reply('Switched to your existing Bookmarks collection.');
       }
       const propose = input.tools!.find(t => t.definition.function.name === 'module_propose')!;
@@ -826,8 +827,9 @@ test('Wave 3 regressions (#1, #6, #12): partial dismissal blocks dependents, inv
     run: async input => {
       const last = input.messages.at(-1)?.content ?? '';
       if (input.research === false) {
-        if (last.includes('NO initial records were saved')) finishingPromptAllDismissed = last;
-        else finishingPromptPartial = last;
+        const resumeSummary = input.resumeContext?.settlementSummary ?? '';
+        if (resumeSummary.includes('NO initial records were saved')) finishingPromptAllDismissed = resumeSummary;
+        else finishingPromptPartial = resumeSummary;
         return reply('Reported verified outcome.');
       }
       const propose = input.tools!.find(t => t.definition.function.name === 'module_propose')!;

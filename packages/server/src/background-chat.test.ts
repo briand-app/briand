@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
-import { combinedWait, confirmedWatchlistAnswer, isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, requestedAppChange, requestedPublication } from './background-chat.js';
+import { combinedWait, confirmedWatchlistAnswer, describeAppBuildStatusForResume, isSimpleGeneralTurn, matchesPriorQueuedBuildIntent, needsDeepReasoning, needsLiveWebLookup, requestedAppChange, requestedPublication, requiresFreshRecordSaveForBuild } from './background-chat.js';
 import { moduleDirectory } from '@briand/shared/module-directory';
 import { ATTACHMENT_PROTOCOL_URI, AttachmentProtocol } from '@briand/shared/attachment-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
@@ -396,12 +396,161 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(isExplicitSaveRequest('I paid $40 for lunch today.'), false);
   assert.equal(isExplicitSaveRequest("Find them, don't save them."), false);
 
+  assert.equal(isDirectRecordRequest('Add a dark mode toggle to my Events app.'), false);
+  assert.equal(isExplicitSaveRequest('Add a dark mode toggle to my Events app.'), false);
+  assert.equal(isExplicitSaveRequest('Add a search bar and dark mode toggle to my Events app.'), false);
+  assert.equal(isExplicitSaveRequest('Create an interactive calendar from my saved events.'), false);
+  assert.equal(isExplicitSaveRequest('Create a calendar from my saved events.'), false);
+
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', true), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my calendar app.', true), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle.', true), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Create an interactive calendar from my saved events.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Create a calendar from my saved events.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Build two separate apps for my events: an upcoming agenda and a venue breakdown.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Save these 3 events and build an interactive calendar app.', false), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Save these 3 events into an interactive calendar app.', false), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Add AAPL and NVDA to my watchlist and build a stock tracker.', false), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Add AAPL to my watchlist and update my stock app.', true), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Add the new conference to my calendar and update my Events app to show it.', true), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Schedule a dentist appointment tomorrow and update my Events app.', true), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app and save my dentist appointment tomorrow at 2pm.', true), true);
+
   assert.equal(requestedAppChange('Build an app from my watchlist', false, false), true);
+  assert.equal(requestedAppChange('Build an interactive map app', false, false), true);
+  assert.equal(requestedAppChange('Build me an interactive calendar for my events', false, false), true);
+  assert.equal(requestedAppChange('Create an interactive calendar from my saved events.', false, false), true);
+  assert.equal(requestedAppChange('Add a dark mode toggle to my Events app.', true, false), true);
+  assert.equal(requestedAppChange('Would you add a dark mode toggle to my Events app?', true, false), true);
+  assert.equal(requestedAppChange('Create a venue explorer for my saved places', false, false), true);
   assert.equal(requestedAppChange('Make one from my bookmarks', false, true), true);
   assert.equal(requestedAppChange('Turn these into an interactive workspace', false, true), true);
   assert.equal(requestedAppChange('Find the Art Basel events in Miami and make me an event calendar from it.', false, true), false);
+  assert.equal(requestedAppChange('Show me a map', false, true), false);
+  assert.equal(requestedAppChange('Make a schedule for dinner', false, true), false);
+  assert.equal(requestedAppChange("Don't build an interactive map", false, true), false);
   assert.equal(requestedAppChange('Show me it', false, true), false);
   assert.equal(requestedAppChange('Revise the filters', true, true), true);
+});
+
+test('feature additions in a new app request do not require new records', () => {
+  for (const text of [
+    'Build a dashboard for my existing events and add a map.',
+    'Build a calendar app for my saved events and add search and filters.',
+    'Build a calendar app from my saved events and add a weekly view.',
+  ]) {
+    assert.equal(isExplicitSaveRequest(text), false, text);
+    assert.equal(requiresFreshRecordSaveForBuild(text, false), false, text);
+  }
+  for (const text of [
+    'Add a conference to my calendar and build a dashboard.',
+    'Save these events and build a dashboard and add a map.',
+    'Build a dashboard and add a map to my bookmarks.',
+  ]) {
+    assert.equal(isExplicitSaveRequest(text), true, text);
+    assert.equal(requiresFreshRecordSaveForBuild(text, false), true, text);
+  }
+});
+
+test('matchesPriorQueuedBuildIntent distinguishes distinct apps over identical collections while collapsing reworded duplicates', () => {
+  const EVENTS = 'https://enbox.id/modules/events/v1';
+  const PLACES = 'https://enbox.id/modules/places/v1';
+  const priorCalendar = { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Build a Miami events calendar.' };
+
+  // Reworded duplicates of the same calendar collapse:
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a Miami events calendar again.' }), true);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Create an interactive schedule for my events.' }), true);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS] }), true);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, {}), true);
+
+  // Distinct apps over the exact same collection do NOT collapse:
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a Miami venue map.' }), false);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a venue analytics breakdown chart.' }), false);
+  // Distinct apps of the SAME type over the same collection compare meaningful subjects first:
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
+      { explicitModules: [EVENTS], request: 'Family calendar' },
+    ),
+    false,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
+      { explicitModules: [EVENTS], request: 'Personal calendar' },
+    ),
+    false,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Build a work calendar for upcoming events.' },
+      { explicitModules: [EVENTS], request: 'Build a family calendar for upcoming events.' },
+    ),
+    false,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Art Basel talks calendar.' },
+      { explicitModules: [EVENTS], request: 'Art Basel parties calendar.' },
+    ),
+    false,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Events calendar' },
+      { explicitModules: [EVENTS], request: 'Family calendar' },
+      'Build two separate calendars: one for work and one for family.',
+    ),
+    false,
+  );
+  // Same-subject reworded duplicate still collapses:
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
+      { explicitModules: [EVENTS], request: 'Create an interactive work calendar for my saved events.' },
+    ),
+    true,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Calendar of Art Basel talks.' },
+      { explicitModules: [EVENTS], request: 'Calendar of family birthdays.' },
+    ),
+    false,
+  );
+  // Different modules or different appId never collapse:
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS, PLACES], request: 'Build a Miami events calendar.' }), false);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { appId: 'app-existing123', explicitModules: [EVENTS], request: 'Build a Miami events calendar.' }), false);
+});
+
+test('describeAppBuildStatusForResume maps every BackgroundJobStatus exhaustively without misreporting waiting_configuration as building', () => {
+  const allStatuses = [
+    'queued',
+    'running',
+    'waiting_permission',
+    'waiting_review',
+    'waiting_configuration',
+    'succeeded',
+    'failed',
+    'cancelled',
+  ] as const;
+
+  const outputs = Object.fromEntries(
+    allStatuses.map(status => [status, describeAppBuildStatusForResume(status, status === 'failed' || status === 'waiting_configuration' ? 'missing key' : undefined)]),
+  );
+  assert.match(outputs.queued, /building/i);
+  assert.match(outputs.running, /building/i);
+  assert.match(outputs.succeeded, /preview is ready/i);
+  assert.match(outputs.waiting_permission, /waiting for a quick decision/i);
+  assert.match(outputs.waiting_review, /waiting for a quick decision/i);
+  assert.match(outputs.waiting_configuration, /server configuration/i);
+  assert.match(outputs.waiting_configuration, /missing key/i);
+  assert.doesNotMatch(outputs.waiting_configuration, /confirm the app preview is building/i);
+  assert.match(outputs.failed, /failed \(missing key\)/i);
+  assert.doesNotMatch(outputs.failed, /building/i);
+  assert.match(outputs.cancelled, /cancelled/i);
+  assert.doesNotMatch(outputs.cancelled, /building/i);
 });
 
 test('explicit non-prefix saves pass directRequest and app_build falls back to confirmed conversation receipts', async () => {
@@ -1420,4 +1569,752 @@ test('assistant.turn caps INFERENCE_TIMEOUT retries at 2 attempts and reports JO
     assert.equal(attemptsSeen, 2, 'deterministic timeout retries at most once instead of 4×');
     assert.equal(failed.attempts, 2);
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-without-draft, app-before-save, dismissal, partial approval, unrelated read wait, and crash-retry idempotency', async () => {
+  const f = await createBackgroundDwnHarness();
+  const eventsBundle = moduleDirectory().find(item => item.bundle.id === 'events')!.bundle;
+  const placesBundle = moduleDirectory().find(item => item.bundle.id === 'places')!.bundle;
+  const bookmarksBundle = moduleDirectory().find(item => item.bundle.id === 'bookmarks')!.bundle;
+  const EVENTS = eventsBundle.definition.module;
+  const PLACES = placesBundle.definition.module;
+  const BOOKMARKS = bookmarksBundle.definition.module;
+  let eventsAllowed = false;
+  let placesAllowed = false;
+  let bookmarksAllowed = false;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'phase1-handoff-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module =>
+      internalWorkspaceBundle(module)
+      ?? (module === EVENTS ? eventsBundle : module === PLACES ? placesBundle : module === BOOKMARKS ? bookmarksBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'phase1-handoff-jobs.sqlite'), secret: 'phase1-handoff-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+
+  type Scenario = 'approve' | 'dismiss_with_other_saved' | 'partial_missing' | 'timeout_no_draft' | 'app_before_save' | 'unrelated_read_wait';
+  let scenario: Scenario = 'approve';
+  const observedResumes: Array<{ research?: boolean; lastUserMsg: string; settlement?: string; dupResult?: unknown }> = [];
+  const observedUnrelatedBuild: Array<unknown> = [];
+
+  const inference: InferenceProvider = {
+    model: 'phase1-handoff-model',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+    run: async input => {
+      const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+      const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
+      const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
+      const signal = new AbortController().signal;
+
+      if (input.resumeContext) {
+        let dupResult: unknown;
+        if (scenario === 'approve') {
+          // Simulate model trying to call app_build again on resume; must suppress duplicate.
+          dupResult = (await appTool.execute({ modules: [EVENTS], request: 'Build an interactive event app.' }, { signal, callId: 'dup-app' })).result;
+        }
+        observedResumes.push({
+          research: input.research,
+          lastUserMsg: input.messages.at(-1)?.content ?? '',
+          settlement: input.resumeContext.settlementSummary,
+          dupResult,
+        });
+        return {
+          content: 'Settled records and app status confirmed.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      if (scenario === 'approve' || scenario === 'timeout_no_draft') {
+        await saveTool.execute({
+          module: EVENTS,
+          path: 'event',
+          records: [
+            { title: 'Existing Conf', startsAt: '2027-05-01T09:00:00-07:00', location: 'SF, CA' },
+            { title: 'New Conf', startsAt: '2027-05-02T10:00:00-07:00', location: 'SF, CA' },
+          ],
+        }, { signal, callId: 's1' });
+        const buildRes = await appTool.execute({
+          modules: [EVENTS],
+          request: 'Build an interactive event app.',
+          publish: true, // User did NOT request publish; must stay preview-only!
+        }, { signal, callId: 'a1' });
+        assert.equal((buildRes.result as { status: string }).status, 'deferred_until_saved');
+        if (scenario === 'timeout_no_draft') {
+          throw new InferenceError('Timed out after tool calls.', 408, 'INFERENCE_TIMEOUT');
+        }
+        return {
+          content: 'Found Existing Conf and New Conf.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      if (scenario === 'app_before_save') {
+        const buildRes = await appTool.execute({ modules: [EVENTS], request: 'Events app.' }, { signal, callId: 'a-first' });
+        assert.equal((buildRes.result as { status: string }).status, 'deferred_until_saved');
+        await saveTool.execute({
+          module: EVENTS,
+          path: 'event',
+          records: [{ title: 'Ordered Conf', startsAt: '2027-06-01T09:00:00-07:00', location: 'NYC' }],
+        }, { signal, callId: 's-second' });
+        return {
+          content: 'Found Ordered Conf.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      if (scenario === 'dismiss_with_other_saved') {
+        await saveTool.execute({
+          module: BOOKMARKS,
+          path: 'bookmark',
+          records: [{ title: 'Conference Guide', url: 'https://conf.example.com' }],
+        }, { signal, callId: 's-bm' });
+        await saveTool.execute({
+          module: EVENTS,
+          path: 'event',
+          records: [{ title: 'Dismissed Conf', startsAt: '2027-07-01T09:00:00-07:00', location: 'Austin' }],
+        }, { signal, callId: 's-ev' });
+        await appTool.execute({ modules: [EVENTS], request: 'Events app.' }, { signal, callId: 'a-ev' });
+        return {
+          content: 'Proposed bookmark and event.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      if (scenario === 'partial_missing') {
+        await saveTool.execute({
+          module: EVENTS,
+          path: 'event',
+          records: [{ title: 'Partial Conf', startsAt: '2027-08-01T09:00:00-07:00', location: 'Miami' }],
+        }, { signal, callId: 's-ev2' });
+        await saveTool.execute({
+          module: PLACES,
+          path: 'place',
+          records: [{ name: 'Miami Venue', category: 'venue' }],
+        }, { signal, callId: 's-pl2' });
+        await appTool.execute({ modules: [EVENTS, PLACES], request: 'Events + Places map app.' }, { signal, callId: 'a-both' });
+        return {
+          content: 'Proposed event and venue.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      // scenario === 'unrelated_read_wait'
+      await readTool.execute({ module: BOOKMARKS, path: 'bookmark' }, { signal, callId: 'r-unauth' });
+      const buildRes = await appTool.execute({ modules: [EVENTS], request: 'Events dashboard app.' }, { signal, callId: 'a-direct' });
+      observedUnrelatedBuild.push(buildRes.result);
+      return {
+        content: 'Started Events app; allow Bookmarks access to read bookmarks.',
+        model: 'phase1-handoff-model',
+        reasoningDetails: [],
+        usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+        subagents: [],
+        durationMs: 2,
+        generationIds: [],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+      };
+    },
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      const mod = 'module' in op ? op.module : undefined;
+      if (mod === EVENTS && !eventsAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events.', { permissionRequest: { modules: [EVENTS], access: 'write' } });
+      }
+      if (mod === PLACES && !placesAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Places.', { permissionRequest: { modules: [PLACES], access: 'write' } });
+      }
+      if (mod === BOOKMARKS && !bookmarksAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Bookmarks.', { permissionRequest: { modules: [BOOKMARKS], access: 'read' } });
+      }
+      const res = await dwn.execute(op, options?.assertActive);
+      return op.operation === 'status'
+        ? {
+            ...res,
+            modules: res.modules?.filter(uri =>
+              (uri !== EVENTS || eventsAllowed) && (uri !== PLACES || placesAllowed) && (uri !== BOOKMARKS || bookmarksAllowed)),
+          }
+        : res;
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+
+  const waitFor = async (id: string, status: string) => {
+    const end = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, id).status !== status) {
+      const snap = ledger.get(f.owner.did.uri, id);
+      if (snap.status === 'failed' || Date.now() > end) assert.fail(`Expected ${status}, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    return ledger.get(f.owner.did.uri, id);
+  };
+  const capturedBuildInputs = new Map<string, Record<string, unknown>>();
+  const appJobsForParent = (parentJobId: string) =>
+    ((ledger as unknown as { db: { prepare: (sql: string) => { all: (...params: unknown[]) => unknown[] } } }).db
+      .prepare("SELECT id, kind, idempotency_key, parent_job_id FROM background_jobs WHERE owner_did = ? AND parent_job_id = ? AND kind IN ('apps.build', 'apps.publish')")
+      .all(f.owner.did.uri, parentJobId) as Array<{ id: string; kind: string; idempotency_key: string | null; parent_job_id: string | null }>)
+      .map(row => ({
+        id: row.id,
+        kind: row.kind,
+        idempotencyKey: row.idempotency_key ?? undefined,
+        input: capturedBuildInputs.get(row.id) ?? {},
+        job: ledger.get(f.owner.did.uri, row.id),
+      }));
+
+  try {
+    await f.approveModule(eventsBundle);
+    await f.approveModule(placesBundle);
+    await f.approveModule(bookmarksBundle);
+    // Seed 1 pre-existing event so approval yields 1 saved + 1 duplicate.
+    await dwn.execute({
+      operation: 'commit',
+      module: EVENTS,
+      path: 'event',
+      operationId: 'pre-existing-conf',
+      data: { title: 'Existing Conf', startsAt: '2027-05-01T09:00:00-07:00', location: 'SF, CA' },
+    });
+    workspace.start();
+    runner.register('apps.build', async (rawInput, ctx) => {
+      capturedBuildInputs.set(ctx.lease.job.id, rawInput as Record<string, unknown>);
+      return { result: { ok: true } };
+    });
+
+    // 1) Approved (1 saved + 1 duplicate): exactly 1 build, 0 publish, duplicate Pass-2 call suppressed, original intent preserved!
+    scenario = 'approve';
+    const userPrompt = 'Find conferences, save them, and build an interactive event app.';
+    const j1 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: userPrompt, conversationKey: 'phase1-approve-conv' }, 'p1-approve');
+    await waitFor(j1.id, 'waiting_review');
+    assert.equal(appJobsForParent(j1.id).length, 0, 'no app build before user approves save');
+    const r1 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j1.id);
+    assert.equal(r1.length, 2);
+    eventsAllowed = true;
+    await workspace.decideReviews(f.owner.did.uri, r1.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'p1-approve-dec');
+    const done1 = await waitFor(j1.id, 'succeeded');
+    const children1 = appJobsForParent(j1.id);
+    assert.equal(children1.filter(c => c.kind === 'apps.build').length, 1, 'exactly 1 build queued on save approval');
+    assert.equal(children1.filter(c => c.kind === 'apps.publish').length, 0, 'no publication job when preview requested');
+    await waitFor(children1[0].id, 'succeeded');
+    assert.equal((capturedBuildInputs.get(children1[0].id) as { publish?: boolean } | undefined)?.publish, false);
+    assert.equal(observedResumes[0].research, false);
+    assert.equal(observedResumes[0].lastUserMsg, userPrompt, 'original user prompt preserved as last message (policy intent)');
+    assert.equal((observedResumes[0].dupResult as { status: string }).status, 'already_queued', 'Pass 2 duplicate app_build suppressed');
+    assert.equal((done1.result as { assistantMessage: { appBuildJobIds?: string[] } }).assistantMessage.appBuildJobIds?.length, 1);
+
+    // 2) Crash after submission, then retry: same idempotencyKey returns exact same jobId!
+    const existingBuild = children1[0];
+    const existingRequestId = existingBuild.idempotencyKey!.replace(/^apps\.build:/, '');
+    const retried = workspace.submit(f.owner.did.uri, 'apps.build', capturedBuildInputs.get(existingBuild.id)!, existingRequestId, undefined, j1.id);
+    assert.equal(retried.id, existingBuild.id, 'crash-retry with deterministic idempotencyKey returns same job ID');
+    assert.equal(appJobsForParent(j1.id).filter(c => c.kind === 'apps.build').length, 1);
+
+    // 3) Timeout after tool calls (empty draft): still resumes with research:false and queues 1 build!
+    scenario = 'timeout_no_draft';
+    eventsAllowed = false;
+    observedResumes.length = 0;
+    const j2 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: userPrompt, conversationKey: 'phase1-timeout-conv' }, 'p1-timeout');
+    await waitFor(j2.id, 'waiting_review');
+    const r2 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j2.id);
+    eventsAllowed = true;
+    await workspace.decideReviews(f.owner.did.uri, r2.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'p1-timeout-dec');
+    await waitFor(j2.id, 'succeeded');
+    assert.equal(observedResumes[0].research, false, 'empty-draft timeout resume still disables research');
+    assert.equal(appJobsForParent(j2.id).filter(c => c.kind === 'apps.build').length, 1);
+
+    // 4) app_build called BEFORE records_save: deferred until approval, then queued once!
+    scenario = 'app_before_save';
+    eventsAllowed = false;
+    const j3 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Find Ordered Conf, save it, and build an app.', conversationKey: 'phase1-order-conv' }, 'p1-order');
+    await waitFor(j3.id, 'waiting_review');
+    assert.equal(appJobsForParent(j3.id).length, 0);
+    const r3 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j3.id);
+    eventsAllowed = true;
+    await workspace.decideReviews(f.owner.did.uri, r3.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'p1-order-dec');
+    await waitFor(j3.id, 'succeeded');
+    assert.equal(appJobsForParent(j3.id).filter(c => c.kind === 'apps.build').length, 1);
+
+    // 5) Relevant save dismissed even though another collection (Bookmarks) was saved: 0 builds!
+    scenario = 'dismiss_with_other_saved';
+    eventsAllowed = false;
+    bookmarksAllowed = false;
+    const j4 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Save this bookmark and event, and build an Events app.', conversationKey: 'phase1-dismiss-conv' }, 'p1-dismiss');
+    await waitFor(j4.id, 'waiting_review');
+    const r4 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j4.id);
+    bookmarksAllowed = true;
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r4.map(r => ({
+        reviewId: r.reviewId,
+        verdict: r.candidate.module === BOOKMARKS ? ('approved' as const) : ('dismissed' as const),
+        ...(r.candidate.module === BOOKMARKS ? { data: r.candidate.data } : {}),
+      })),
+      'p1-dismiss-dec',
+    );
+    await waitFor(j4.id, 'succeeded');
+    assert.equal(appJobsForParent(j4.id).length, 0, 'no build when relevant collection (Events) was dismissed even though Bookmarks saved');
+
+    // 6) Partial approval (Events approved, Places dismissed when app needs [Events, Places]): 0 builds + explains gap!
+    scenario = 'partial_missing';
+    eventsAllowed = false;
+    placesAllowed = false;
+    observedResumes.length = 0;
+    const j5 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Save the event and venue and build a map app.', conversationKey: 'phase1-partial-conv' }, 'p1-partial');
+    await waitFor(j5.id, 'waiting_review');
+    const r5 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j5.id);
+    eventsAllowed = true;
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r5.map(r => ({
+        reviewId: r.reviewId,
+        verdict: r.candidate.module === EVENTS ? ('approved' as const) : ('dismissed' as const),
+        ...(r.candidate.module === EVENTS ? { data: r.candidate.data } : {}),
+      })),
+      'p1-partial-dec',
+    );
+    await waitFor(j5.id, 'succeeded');
+    assert.equal(appJobsForParent(j5.id).length, 0, 'no build when required Places collection was dismissed');
+    assert.match(observedResumes[0].settlement ?? '', /Places/i, 'settlement explains missing collection');
+
+    // 7) Unrelated read permission pending does NOT falsely block app_build as "waiting for save"!
+    scenario = 'unrelated_read_wait';
+    bookmarksAllowed = false;
+    eventsAllowed = true;
+    const j6 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Check my bookmarks and build an Events dashboard app.', conversationKey: 'phase1-readwait-conv' }, 'p1-readwait');
+    await waitFor(j6.id, 'waiting_permission');
+    assert.ok(typeof (observedUnrelatedBuild[0] as { jobId?: string })?.jobId === 'string', 'app_build submits cleanly despite unrelated read wait');
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('PR #23 regressions: partial-approval reworded bypass, missing save prerequisite, and multi-app dedup over same collection', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const eventsBundle = moduleDirectory().find(m => m.bundle.definition.module === 'https://enbox.id/modules/events/v1')!.bundle;
+  const placesBundle = moduleDirectory().find(m => m.bundle.definition.module === 'https://enbox.id/modules/places/v1')!.bundle;
+  const EVENTS = eventsBundle.definition.module;
+  const PLACES = placesBundle.definition.module;
+  await f.approveModule(eventsBundle);
+  await f.approveModule(placesBundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'pr23-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? moduleDirectory().find(m => m.bundle.definition.module === module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'pr23-jobs.sqlite'), secret: 'pr23-review-regression-secret-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+
+  let mode: 'partial_reword_bypass' | 'missing_save_prereq' | 'two_distinct_apps' | 'turn1_save_only' | 'multiturn_prior_save_dismiss' | 'resumed_two_apps' | 'failed_build_status' | 'ordinary_revision_dark_mode' | 'ordinary_interactive_calendar' | 'cross_pass_calendar_then_map' | 'record_dependent_revision' | 'cross_pass_work_then_family_calendar' = 'partial_reword_bypass';
+  let eventsAllowed = false;
+  let placesAllowed = false;
+  const pass2AppResults: unknown[] = [];
+  const crossPassResults: unknown[] = [];
+  const crossPassSameTypeResults: unknown[] = [];
+  const observedResumes: string[] = [];
+
+  const inference: InferenceProvider = {
+    model: 'pr23-test',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
+    run: async input => {
+      const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+      const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
+      const signal = input.signal ?? new AbortController().signal;
+
+      if (mode === 'partial_reword_bypass') {
+        if (input.research === false) {
+          // Pass 2 tries to bypass the partial-approval block both by rewording the request
+          // for [EVENTS, PLACES] AND by narrowing to [EVENTS] without asking the user.
+          const r1 = await appTool.execute({ modules: [EVENTS, PLACES], request: 'Reworded Miami map explorer.' }, { signal, callId: 'bypass-1' });
+          const r2 = await appTool.execute({ modules: [EVENTS], request: 'Events-only fallback without asking.' }, { signal, callId: 'bypass-2' });
+          pass2AppResults.push(r1.result, r2.result);
+          return { content: 'Places was dismissed; how would you like to proceed?', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Art Talk', startsAt: '2027-09-01T10:00:00-04:00', location: 'Miami' }] }, { signal, callId: 's-ev' });
+        await saveTool.execute({ module: PLACES, path: 'place', records: [{ name: 'Bass Museum', category: 'museum' }] }, { signal, callId: 's-pl' });
+        await appTool.execute({ modules: [EVENTS, PLACES], request: 'Original Miami map app.' }, { signal, callId: 'a-orig' });
+        return { content: 'Proposed event and place.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'missing_save_prereq') {
+        // Explicit save + build turn where the model calls app_build and NEVER performs records_save!
+        await appTool.execute({ modules: [EVENTS], request: 'Events calendar app.' }, { signal, callId: 'a-nosave' });
+        return { content: 'Tried to start app without saving.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'turn1_save_only') {
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Turn 1 Saved Talk', startsAt: '2027-09-15T10:00:00-04:00', location: 'Boston' }] }, { signal, callId: 's-t1' });
+        return { content: 'Saved Turn 1 talk.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'multiturn_prior_save_dismiss') {
+        if (input.research === false) {
+          return { content: 'Dismissed new save; no app started.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        // Call app_build BEFORE records_save in Turn 2 of a conversation that already saved Events in Turn 1!
+        await appTool.execute({ modules: [EVENTS], request: 'Turn 2 Events app.' }, { signal, callId: 'a-t2' });
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Turn 2 Event', startsAt: '2027-10-01T10:00:00-04:00', location: 'NYC' }] }, { signal, callId: 's-t2' });
+        return { content: 'Proposed Turn 2 event.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'resumed_two_apps') {
+        if (input.research === false) {
+          // Pass 1 saved only; Pass 2 creates TWO distinct apps over Events.
+          await appTool.execute({ modules: [EVENTS], request: 'Resumed agenda app.' }, { signal, callId: 'a-r1' });
+          await appTool.execute({ modules: [EVENTS], request: 'Resumed stats app.' }, { signal, callId: 'a-r2' });
+          return { content: 'Queued both apps after approval.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Resumed Dual Event', startsAt: '2027-11-01T10:00:00-04:00', location: 'LA' }] }, { signal, callId: 's-rdual' });
+        return { content: 'Proposed event.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'failed_build_status') {
+        if (input.research === false) {
+          observedResumes.push(input.resumeContext?.settlementSummary ?? '');
+          return { content: 'Saved event; app build failed.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Failed Build Event', startsAt: '2027-12-01T10:00:00-04:00', location: 'SF' }] }, { signal, callId: 's-fb' });
+        await appTool.execute({ modules: [EVENTS], request: 'Failing app.' }, { signal, callId: 'a-fb' });
+        return { content: 'Proposed event and app.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'ordinary_revision_dark_mode') {
+        await appTool.execute({ appId: 'app-existing-events123', modules: [EVENTS], request: 'Add a dark mode toggle.' }, { signal, callId: 'a-darkmode' });
+        return { content: 'Started revising your Events app with dark mode.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'ordinary_interactive_calendar') {
+        await appTool.execute({ modules: [EVENTS], request: 'Create an interactive calendar from saved events.' }, { signal, callId: 'a-cal' });
+        return { content: 'Started building your interactive calendar.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'cross_pass_calendar_then_map') {
+        if (input.research === false) {
+          // Pass 2 tries both a reworded duplicate of the calendar (must collapse) AND a distinct map (must build!).
+          const dup = await appTool.execute({ modules: [EVENTS], request: 'Create an interactive calendar for the saved events.' }, { signal, callId: 'a-cp-dup' });
+          const map = await appTool.execute({ modules: [EVENTS], request: 'Build a Miami venue map showing these events.' }, { signal, callId: 'a-cp-map' });
+          crossPassResults.push(dup.result, map.result);
+          return { content: 'Calendar and map queued.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Art Opening', startsAt: '2027-12-05T18:00:00-05:00', location: 'Wynwood' }] }, { signal, callId: 's-cp' });
+        await appTool.execute({ modules: [EVENTS], request: 'Build an interactive calendar for these events.' }, { signal, callId: 'a-cp-cal' });
+        return { content: 'Proposed event and calendar.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'record_dependent_revision') {
+        if (input.research === false) {
+          return { content: 'Finished handling conference save and Events app update.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        // Call app_build (revision with appId) BEFORE records_save on "Add the new conference to my calendar and update my Events app to show it."
+        await appTool.execute({ appId: 'app-existing-events123', modules: [EVENTS], request: 'Show the new conference in the Events app.' }, { signal, callId: 'a-rev-dep' });
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Cloud Conference', startsAt: '2027-12-10T09:00:00-05:00', location: 'Miami' }] }, { signal, callId: 's-rev-dep' });
+        return { content: 'Proposed conference event and Events app revision.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'cross_pass_work_then_family_calendar') {
+        if (input.research === false) {
+          const dupWork = await appTool.execute({ modules: [EVENTS], request: 'Interactive work calendar for my saved events.' }, { signal, callId: 'a-cp-work-dup' });
+          const familyCal = await appTool.execute({ modules: [EVENTS], request: 'Family calendar.' }, { signal, callId: 'a-cp-family' });
+          crossPassSameTypeResults.push(dupWork.result, familyCal.result);
+          return { content: 'Queued work and family calendars.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Team Offsite', startsAt: '2027-12-12T10:00:00-05:00', location: 'Austin' }] }, { signal, callId: 's-cp-wf' });
+        await appTool.execute({ modules: [EVENTS], request: 'Work calendar.' }, { signal, callId: 'a-cp-work' });
+        return { content: 'Proposed event and work calendar.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      // mode === 'two_distinct_apps': fresh pass requests two distinct apps over the same Events collection.
+      await appTool.execute({ modules: [EVENTS], request: 'Upcoming agenda timeline.' }, { signal, callId: 'a-agenda' });
+      await appTool.execute({ modules: [EVENTS], request: 'Venue category breakdown.' }, { signal, callId: 'a-venues' });
+      return { content: 'Queued both apps.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+    },
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      const mod = 'module' in op ? op.module : undefined;
+      if (mod === EVENTS && !eventsAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events.', { permissionRequest: { modules: [EVENTS], access: 'write' } });
+      }
+      if (mod === PLACES && !placesAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Places.', { permissionRequest: { modules: [PLACES], access: 'write' } });
+      }
+      const res = await dwn.execute(op, options?.assertActive);
+      return op.operation === 'status'
+        ? {
+            ...res,
+            modules: res.modules?.filter(uri => (uri !== EVENTS || eventsAllowed) && (uri !== PLACES || placesAllowed)),
+          }
+        : res;
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+
+  const waitFor = async (id: string, status: string) => {
+    const end = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, id).status !== status) {
+      const snap = ledger.get(f.owner.did.uri, id);
+      if (snap.status === 'failed' || Date.now() > end) assert.fail(`Expected ${status}, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+  };
+  const childBuilds = (parentId: string) =>
+    ((ledger as unknown as { db: { prepare: (sql: string) => { all: (...p: unknown[]) => unknown[] } } }).db
+      .prepare("SELECT id FROM background_jobs WHERE owner_did = ? AND parent_job_id = ? AND kind = 'apps.build'")
+      .all(f.owner.did.uri, parentId) as Array<{ id: string }>);
+
+  try {
+    workspace.start();
+    runner.register('apps.build', async () => ({ result: { ok: true } }));
+
+    // 1) P1: Partial approval bypass blocked even when Pass 2 rewords request or drops missing module.
+    mode = 'partial_reword_bypass';
+    const j1 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save this event and place and build a map app.',
+      conversationKey: 'pr23-partial-bypass-conv',
+    }, 'pr23-partial-bypass');
+    await waitFor(j1.id, 'waiting_review');
+    const reviews = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j1.id);
+    eventsAllowed = true;
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      reviews.map(r => ({
+        reviewId: r.reviewId,
+        verdict: r.candidate.module === EVENTS ? ('approved' as const) : ('dismissed' as const),
+        ...(r.candidate.module === EVENTS ? { data: r.candidate.data } : {}),
+      })),
+      'pr23-partial-dec',
+    );
+    await waitFor(j1.id, 'succeeded');
+    assert.equal(childBuilds(j1.id).length, 0, 'reworded or narrowed Pass-2 app_build must not bypass partial-approval block');
+    assert.equal((pass2AppResults[0] as { status?: string })?.status, 'blocked_missing_modules');
+    assert.equal((pass2AppResults[1] as { status?: string })?.status, 'blocked_missing_modules');
+
+    // 2) P1: Missing save prerequisite blocks deferred build if model never saves.
+    mode = 'missing_save_prereq';
+    eventsAllowed = true;
+    const j2 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save these 3 events and build an interactive calendar app.',
+      conversationKey: 'pr23-missing-save-conv',
+    }, 'pr23-missing-save');
+    await waitFor(j2.id, 'succeeded');
+    assert.equal(childBuilds(j2.id).length, 0, 'deferred build must not start when explicit save prerequisite never ran');
+
+    // 3) P2: Two distinct apps over the same Events collection in a fresh pass queue both builds.
+    mode = 'two_distinct_apps';
+    const j3 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Build two separate apps for my events: an upcoming agenda and a venue breakdown.',
+      conversationKey: 'pr23-two-apps-conv',
+    }, 'pr23-two-apps');
+    await waitFor(j3.id, 'succeeded');
+    assert.equal(childBuilds(j3.id).length, 2, 'two distinct apps over Events in a fresh pass must both queue');
+
+    // 4) P1 follow-up: A previous save in the SAME conversation does NOT let a new explicit save+build turn
+    //    start its build before the current save is approved (or when the current save is dismissed!).
+    const multiConvId = 'pr23-multiturn-prior-save-conv';
+    // Turn 1: Save an Event in multiConvId so recentMods includes EVENTS.
+    await workspace.setPolicy(f.owner.did.uri, EVENTS, 'automatic', 'pr23-auto-ev');
+    eventsAllowed = true;
+    mode = 'turn1_save_only';
+    const t1 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save my Talk on 2027-09-15.',
+      conversationKey: multiConvId,
+    }, 'pr23-mt-t1');
+    await waitFor(t1.id, 'succeeded');
+    // Turn 2: Switch Events to review policy so Turn 2's save waits for owner approval, and call app_build BEFORE records_save.
+    await workspace.setPolicy(f.owner.did.uri, EVENTS, 'review', 'pr23-rev-ev');
+    mode = 'multiturn_prior_save_dismiss';
+    const t2 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save this new conference event and build an interactive calendar app.',
+      conversationKey: multiConvId,
+    }, 'pr23-mt-t2');
+    await waitFor(t2.id, 'waiting_review');
+    assert.equal(childBuilds(t2.id).length, 0, 'build must NOT start before Turn 2 save is approved even though Turn 1 saved Events');
+    const t2Reviews = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === t2.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      t2Reviews.map(r => ({ reviewId: r.reviewId, verdict: 'dismissed' as const })),
+      'pr23-mt-t2-dismiss',
+    );
+    await waitFor(t2.id, 'succeeded');
+    assert.equal(childBuilds(t2.id).length, 0, 'dismissing Turn 2 save must prevent the deferred build from starting');
+
+    // 5) Resumed pass (when Pass 1 did not queue builds) can queue two distinct apps over the same collection.
+    mode = 'resumed_two_apps';
+    const j5 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save this event and build two separate apps: an agenda and a stats view.',
+      conversationKey: 'pr23-resumed-two-apps-conv',
+    }, 'pr23-resumed-two');
+    await waitFor(j5.id, 'waiting_review');
+    const r5 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j5.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r5.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'pr23-resumed-two-approve',
+    );
+    await waitFor(j5.id, 'succeeded');
+    assert.equal(childBuilds(j5.id).length, 2, 'resumed Pass 2 can still queue two distinct apps when Pass 1 queued none');
+
+    // 6) Failed child build status is reported truthfully as failed (never "building").
+    mode = 'failed_build_status';
+    runner.register('apps.build', async () => { throw new Error('Build check failed.'); });
+    const j6 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save this event and build an events app.',
+      conversationKey: 'pr23-failed-build-report-conv',
+    }, 'pr23-failed-report');
+    await waitFor(j6.id, 'waiting_review');
+    const r6 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j6.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r6.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'pr23-failed-report-approve',
+    );
+    await waitFor(j6.id, 'succeeded');
+    // Note: if the child build ran before Pass 2 checked liveStatus, settlementSummary reports 'failed';
+    // verify it NEVER misreports a failed job as 'building'.
+    const fbChild = childBuilds(j6.id)[0];
+    assert.ok(fbChild);
+    await waitFor(fbChild.id, 'failed');
+    if (observedResumes[0]?.includes('App build status: failed')) {
+      assert.doesNotMatch(observedResumes[0], /confirm the app preview is building/i);
+      assert.match(observedResumes[0], /app build failed/i);
+    }
+
+    // 7) P1 #1a & #1b: Ordinary app revisions and app creations over saved records must NOT require a fresh record save.
+    runner.register('apps.build', async () => ({ result: { ok: true } }));
+    mode = 'ordinary_revision_dark_mode';
+    const j7 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Add a dark mode toggle to my Events app.',
+      conversationKey: 'pr23-ordinary-darkmode-conv',
+    }, 'pr23-ordinary-darkmode');
+    await waitFor(j7.id, 'succeeded');
+    assert.equal(childBuilds(j7.id).length, 1, 'ordinary app revision ("Add a dark mode toggle to my Events app.") must queue a build without requiring records_save');
+
+    mode = 'ordinary_interactive_calendar';
+    const j8 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Create an interactive calendar from my saved events.',
+      conversationKey: 'pr23-ordinary-calendar-conv',
+    }, 'pr23-ordinary-calendar');
+    await waitFor(j8.id, 'succeeded');
+    assert.equal(childBuilds(j8.id).length, 1, 'ordinary app creation ("Create an interactive calendar from my saved events.") must queue a build without requiring records_save');
+
+    // 8) P2 #3: A calendar queued before approval and a separate map requested afterward over the SAME Events collection
+    //    must produce TWO builds, while a reworded calendar duplicate still collapses!
+    mode = 'cross_pass_calendar_then_map';
+    const j9 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save this event and build an interactive calendar and a venue map.',
+      conversationKey: 'pr23-cross-pass-two-apps-conv',
+    }, 'pr23-cross-pass-two-apps');
+    await waitFor(j9.id, 'waiting_review');
+    const r9 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j9.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r9.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'pr23-cross-pass-approve',
+    );
+    await waitFor(j9.id, 'succeeded');
+    assert.equal((crossPassResults[0] as { status?: string })?.status, 'already_queued', 'reworded calendar duplicate still collapses across passes');
+    assert.notEqual((crossPassResults[1] as { status?: string })?.status, 'already_queued', 'separate map app over the same Events collection must NOT collapse into calendar');
+    assert.equal(childBuilds(j9.id).length, 2, 'calendar before approval + map after approval must produce two distinct builds');
+
+    // 9) P1: Record-dependent app revision ("Add the new conference to my calendar and update my Events app to show it.")
+    //    must wait for save approval and MUST NOT build if the save is dismissed, while building once approved.
+    mode = 'record_dependent_revision';
+    const j10 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Add the new conference to my calendar and update my Events app to show it.',
+      conversationKey: 'pr23-rec-dep-rev-dismiss-conv',
+    }, 'pr23-rec-dep-rev-dismiss');
+    await waitFor(j10.id, 'waiting_review');
+    assert.equal(childBuilds(j10.id).length, 0, 'record-dependent revision must produce 0 builds before save approval');
+    const r10 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j10.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r10.map(r => ({ reviewId: r.reviewId, verdict: 'dismissed' as const })),
+      'pr23-rec-dep-rev-dismiss-dec',
+    );
+    await waitFor(j10.id, 'succeeded');
+    assert.equal(childBuilds(j10.id).length, 0, 'record-dependent revision must produce 0 builds after save dismissal');
+
+    const j10b = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Add the new conference to my calendar and update my Events app to show it.',
+      conversationKey: 'pr23-rec-dep-rev-approve-conv',
+    }, 'pr23-rec-dep-rev-approve');
+    await waitFor(j10b.id, 'waiting_review');
+    assert.equal(childBuilds(j10b.id).length, 0, 'record-dependent revision waits before approval');
+    const r10b = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j10b.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r10b.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'pr23-rec-dep-rev-approve-dec',
+    );
+    await waitFor(j10b.id, 'succeeded');
+    assert.equal(childBuilds(j10b.id).length, 1, 'record-dependent revision starts once the conference save is approved');
+
+    // 10) P2: Distinct apps of the SAME type across the approval boundary ("Work calendar" vs "Family calendar")
+    //     must produce TWO builds, while a reworded "Work calendar" duplicate still collapses!
+    mode = 'cross_pass_work_then_family_calendar';
+    const j11 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save this event and build two separate interactive calendars: a work calendar and a family calendar.',
+      conversationKey: 'pr23-work-family-cal-conv',
+    }, 'pr23-work-family-cal');
+    await waitFor(j11.id, 'waiting_review');
+    const r11 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j11.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r11.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'pr23-work-family-cal-approve',
+    );
+    await waitFor(j11.id, 'succeeded');
+    assert.equal((crossPassSameTypeResults[0] as { status?: string })?.status, 'already_queued', 'reworded work calendar duplicate still collapses');
+    assert.notEqual((crossPassSameTypeResults[1] as { status?: string })?.status, 'already_queued', 'separate family calendar must NOT collapse into work calendar');
+    assert.equal(childBuilds(j11.id).length, 2, 'work calendar before approval + family calendar after approval must produce two distinct builds');
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
 });

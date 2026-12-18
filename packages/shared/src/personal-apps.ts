@@ -177,6 +177,8 @@ export interface AppBuildQuestion {
   placeholder?: string;
 }
 
+export type AppRevisionAccess = 'keep' | 'allow-added' | 'automatic' | 'read-only';
+
 export interface AppBuildInput {
   /** Optional requirements for the workflow inferred from the selected modules. */
   request?: string;
@@ -186,8 +188,27 @@ export interface AppBuildInput {
   publish?: boolean;
   /** Caps editable modules. Omission lets the planner choose, within existing scope on revisions. */
   writeModules?: string[];
-  /** Opt-in two-step planning: analyze selected collections first, then ask tailored product questions before generating code. */
-  interactive?: boolean;
+  /**
+   * Explicit permission mode for app revisions (`appId` set); ignored on new builds.
+   * - `'keep'` (default when `writeModules` is omitted on a revision): preserve each existing
+   *   collection's exact prior read/write/delete operations; newly added collections stay read-only.
+   * - `'allow-added'`: preserve each existing collection's exact prior read/write/delete operations
+   *   independently (so an existing `['read', 'write']` binding never gains `'delete'`, an existing
+   *   `['read', 'delete']` binding never gains `'write'`, and existing read-only collections stay
+   *   read-only), while allowing write/delete on newly added collections only.
+   * - `'automatic'`: reconsider read/write/delete permissions across all selected collections based
+   *   on requested app features.
+   * - `'read-only'`: lock all selected collections to read-only.
+   */
+  revisionAccess?: AppRevisionAccess;
+  /**
+   * Controls planning clarification behavior across four distinct modes:
+   * - `true`: analyze selected collections first, then ask 2–4 tailored product questions before generating code.
+   * - `'auto'`: build concrete requests directly; ask 1–3 focused questions only when genuinely ambiguous (never repeats once answered).
+   * - `false`: strict direct mode — reject both structured `{ questions }` arrays and singular `{ question }` pauses, replanning directly into code.
+   * - omitted (`undefined`): direct by default (rejects proactive `{ questions }` arrays), while intentionally allowing at most one blocking singular `{ question }` when a required user decision is genuinely missing (used by MCP `app_build` / `job_answer`; never repeats once answered).
+   */
+  interactive?: boolean | 'auto';
   clarifications?: string[];
   /** Optional allowlisted A/B variant ID resolved on the server. */
   modelVariant?: string;

@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { sha256Hex } from '@briand/shared/capability-contract';
 import type { AppJobContext, BackgroundJob } from '@briand/shared/background-jobs';
-import { MAX_APP_REQUEST_LENGTH, type PersonalApp } from '@briand/shared/personal-apps';
+import { MAX_APP_REQUEST_LENGTH, type AppRevisionAccess, type PersonalApp } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { MODULE_CATEGORIES, isPlatformModule, matchesModuleSearch, moduleCategory } from '@briand/shared/module-directory';
 import { browserData, browserProtocols } from './enbox-client';
@@ -73,13 +73,21 @@ function FeatureIcon({ icon }: { icon: 'charts' | 'map' | 'filters' | 'crud' | '
 }
 
 export function draftFromApp(app: PersonalApp): AppDraft {
+  const allModules = app.manifest.bindings.map(binding => binding.module);
+  const userModules = allModules.filter(uri => !isPlatformModule(uri));
+  const modules = userModules.length ? userModules : allModules;
+  const userSet = new Set(modules);
   return {
     appId: app.appId,
     appName: app.name,
     appDescription: app.description,
     publishedUrl: app.publishedUrl,
-    modules: app.manifest.bindings.map(binding => binding.module),
-    writeModules: app.manifest.bindings.filter(binding => binding.permissions.includes('write')).map(binding => binding.module),
+    modules,
+    // Track writable bindings separately; revisions using "Keep current access" omit writeModules
+    // so the server preserves exact existing write and delete-only bindings without promoting delete to write.
+    writeModules: app.manifest.bindings
+      .filter(binding => userSet.has(binding.module) && binding.permissions.includes('write'))
+      .map(binding => binding.module),
     dataSources: app.manifest.dataSources.map(({ id, label, url }) => ({ id, label, url })),
   };
 }
@@ -142,8 +150,10 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
   const [request, setRequest] = useState(() => (draft.initialRequest ?? '').slice(0, MAX_APP_REQUEST_LENGTH));
   const [selectedFeatures, setSelectedFeatures] = useState<string[]>([]);
   const [externalData, setExternalData] = useState('');
-  const [interactive, setInteractive] = useState(!draft.appId);
+  const [interactive, setInteractive] = useState<boolean | 'auto'>(draft.appId ? 'auto' : true);
+  const [showEditCollections, setShowEditCollections] = useState(false);
   const [access, setAccess] = useState<AppAccess>(draft.appId ? 'existing' : 'automatic');
+  const [allowAddedWrites, setAllowAddedWrites] = useState(false);
   const [publish, setPublish] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -237,6 +247,7 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
   }, [step, canAdvance, busy]);
 
   const addedModules = isEditing ? selected.filter(uri => !initialModules.has(uri)) : [];
+  const removedModules = isEditing ? [...initialModules].filter(uri => !selectedUris.has(uri)) : [];
   const visibleChips = showAllChips || selected.length <= 6 ? selected : selected.slice(0, 6);
 
   const toggle = (uri: string) => setSelected(current =>
@@ -268,10 +279,23 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
       assertOwner();
       const modules = [...selected].sort();
       let writeModules: string[] | undefined;
-      if (access === 'read-only') writeModules = [];
-      else if (access === 'existing') writeModules = modules.filter(uri => draft.writeModules?.includes(uri));
-      // Revising with automatic access explicitly lets the planner reconsider the current scope.
-      else if (draft.appId) writeModules = modules;
+      let revisionAccess: AppRevisionAccess | undefined;
+      if (draft.appId) {
+        if (access === 'read-only') {
+          revisionAccess = 'read-only';
+          writeModules = [];
+        } else if (access === 'existing') {
+          // Explicit revisionAccess preserves each existing module's exact per-operation permissions
+          // (read-only, write-only, delete-only, or read+write+delete) without expanding existing
+          // write-only bindings to include delete when allowing edits on newly added collections.
+          revisionAccess = allowAddedWrites && addedModules.length > 0 ? 'allow-added' : 'keep';
+        } else {
+          revisionAccess = 'automatic';
+          writeModules = modules;
+        }
+      } else if (access === 'read-only') {
+        writeModules = [];
+      }
       const parts: string[] = [];
       const trimmedRequest = request.trim();
       if (trimmedRequest) parts.push(trimmedRequest);
@@ -287,8 +311,9 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
       const selectedVariant = ab.enabled && modelVariant && ab.variants.some(v => v.id === modelVariant) ? modelVariant : undefined;
       const input = {
         modules, request: combinedRequest, publish,
-        ...(interactive ? { interactive: true } : {}),
+        interactive,
         ...(writeModules !== undefined ? { writeModules } : {}),
+        ...(revisionAccess ? { revisionAccess } : {}),
         ...(selectedVariant ? { modelVariant: selectedVariant } : {}),
         ...(draft.appId ? { appId: draft.appId } : {}),
         ...(draft.suggestionId ? { suggestionId: draft.suggestionId } : {}),
@@ -309,14 +334,199 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
   }
 
   const publishedHost = draft.publishedUrl ? formatHost(draft.publishedUrl) : undefined;
-  const dialogTitle = isEditing ? (draft.appName ? `Edit ${draft.appName}` : 'Edit your app') : 'Create a personal app';
-  const dialogSubtitle = isEditing && publishedHost
-    ? `Updating ${publishedHost} — preview before updating live.`
+  const dialogTitle = isEditing ? (draft.appName ? `Request changes to ${draft.appName}` : 'Request changes') : 'Create a personal app';
+  const dialogSubtitle = isEditing
+    ? (publishedHost
+        ? `Creates a private preview first — ${publishedHost} stays unchanged until you publish.`
+        : 'Describe what to change. Briand will build directly or ask a quick question only if needed.')
     : step === 1
       ? 'Pick the collections this app should work with.'
       : step === 2
-        ? (isEditing ? 'Describe changes or extra features to include.' : 'Describe what you want and pick helpful capabilities.')
+        ? 'Describe what you want and pick helpful capabilities.'
         : 'Review your choices and choose what the app may access.';
+
+  const canSubmitEdit = canAdvance && !busy && (request.trim().length > 0 || addedModules.length > 0 || removedModules.length > 0);
+
+  if (isEditing) {
+    return <AppDialog title={dialogTitle} subtitle={dialogSubtitle} closeLabel="Close app form" className="app-creator app-creator-edit" busy={busy} onClose={onClose}>
+      <form className="app-creator-form" onSubmit={event => {
+        event.preventDefault();
+        if (canSubmitEdit) void build();
+      }}>
+        <div className="app-creator-body" ref={bodyRef}>
+          <div className="wizard-step-pane">
+            <div className="wizard-context-bar">
+              <div className="wizard-context-copy">
+                <span className="wizard-context-label">Collections</span>
+                <div className="wizard-context-pills">
+                  {selected.map(uri => {
+                    const label = optionByUri.get(uri)?.label ?? uri;
+                    const isNew = !initialModules.has(uri);
+                    return <span key={uri} className={`wizard-mini-pill${isNew ? ' is-added' : ''}`}>
+                      {label}{isNew ? ' · Added' : ''}
+                    </span>;
+                  })}
+                  {selected.length === 0 && <span className="background-muted">Select at least one collection</span>}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="text-button"
+                disabled={busy}
+                aria-expanded={showEditCollections}
+                onClick={() => setShowEditCollections(v => !v)}
+              >
+                {showEditCollections ? 'Done' : '+ Collections'}
+              </button>
+            </div>
+
+            {(addedModules.length > 0 || removedModules.length > 0) && (
+              <div className="app-added-access-hint" role="status">
+                <span>
+                  {addedModules.length > 0 && `${addedModules.length} added (${access === 'read-only' ? 'read-only' : access === 'automatic' || allowAddedWrites ? 'edits allowed if needed' : 'read-only until allowed'})`}
+                  {addedModules.length > 0 && removedModules.length > 0 && ' · '}
+                  {removedModules.length > 0 && `${removedModules.length} removed`}
+                </span>
+                {addedModules.length > 0 && access === 'existing' && (
+                  <button type="button" className="text-button" disabled={busy} onClick={() => setAllowAddedWrites(v => !v)}>
+                    {allowAddedWrites ? 'Keep added read-only' : 'Allow edits on added'}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {showEditCollections && <fieldset disabled={busy} aria-label="Collections" className="app-module-picker app-edit-collections-picker">
+              <legend className="sr-only">Collections</legend>
+              <label className="app-module-search">
+                <Search size={15} aria-hidden="true"/>
+                <input type="search" aria-label="Search modules" placeholder="Search collections…" value={query} onChange={event => setQuery(event.target.value)}/>
+                {query && <button type="button" className="app-search-clear" aria-label="Clear search" onClick={() => setQuery('')}><X size={14} aria-hidden="true"/></button>}
+              </label>
+              {pending ? <p role="status" className="background-muted">Loading modules…</p>
+                : loadError ? <p role="alert" className="background-error">{loadError} <button type="button" className="text-button" onClick={() => setAttempt(n => n + 1)}>Retry</button></p>
+                : visible.length ? <div className="module-option-groups">{sections.map(section => (
+                  <section key={section.name} className="module-option-group" aria-label={section.name}>
+                    <header><h4>{section.name}</h4></header>
+                    <div className="module-options">{section.items.map(option => {
+                      const cardMissing = missingParentsFor(option, selectedUris);
+                      const cardParentHint = cardMissing.map(uri => optionByUri.get(uri)?.label ?? uri).join(' and ');
+                      return <label key={option.protocol} className="module-option-card">
+                        <input type="checkbox" aria-label={option.label} checked={selectedUris.has(option.protocol)} onChange={() => toggle(option.protocol)}/>
+                        <span className="module-option-body">
+                          <span className="module-option-title">
+                            <span>{option.label}</span>
+                            {option.authorized ? <em className="module-option-badge">In wallet</em> : option.installed ? <em className="module-option-badge">On node</em> : null}
+                          </span>
+                          {cardParentHint && <small className="module-option-meta">Needs {cardParentHint}</small>}
+                        </span>
+                      </label>;
+                    })}</div>
+                  </section>
+                ))}</div> : <p className="background-muted">No matching modules.</p>}
+            </fieldset>}
+
+            <label className="app-brief-label">
+              What should change or improve?
+              <textarea
+                rows={4}
+                autoFocus
+                maxLength={MAX_APP_REQUEST_LENGTH}
+                disabled={busy}
+                value={request}
+                onChange={event => setRequest(event.target.value)}
+                onKeyDown={event => {
+                  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && canSubmitEdit) {
+                    event.preventDefault();
+                    void build();
+                  }
+                }}
+                placeholder="e.g. Add a neighborhood filter, fix dark mode contrast, show a weekly summary chart, or connect live weather…"
+              />
+            </label>
+
+            {draft.dataSources && draft.dataSources.length > 0 && (
+              <div className="app-edit-sources">
+                <span>Connected live sources ({draft.dataSources.length})</span>
+                <ul>{draft.dataSources.map(src => <li key={src.id}><strong>{src.label}</strong> · {formatHost(src.url)}</li>)}</ul>
+              </div>
+            )}
+
+            <details className="app-edit-advanced">
+              <summary>Advanced options</summary>
+              <div className="app-edit-advanced-body">
+                <fieldset className="wizard-access-group" disabled={busy}>
+                  <legend><ShieldCheck size={15} aria-hidden="true"/> Wallet access for this app</legend>
+                  <label className="wizard-choice-card">
+                    <input type="radio" name="app-access" value="existing" checked={access === 'existing'} onChange={() => setAccess('existing')}/>
+                    <span>
+                      <strong>Keep current access</strong>
+                      <small>{addedModules.length > 0 ? (allowAddedWrites ? 'Preserves existing permissions; newly added collections may edit records if needed.' : 'Preserves existing permissions; newly added collections stay read-only.') : 'Keeps the existing read, write, and delete permissions for this app.'}</small>
+                    </span>
+                  </label>
+                  <label className="wizard-choice-card">
+                    <input type="radio" name="app-access" value="automatic" checked={access === 'automatic'} onChange={() => setAccess('automatic')}/>
+                    <span>
+                      <strong>Choose based on app features</strong>
+                      <small>Lets the app add or edit records where needed. Approved in Enbox Wallet when connecting.</small>
+                    </span>
+                  </label>
+                  <label className="wizard-choice-card">
+                    <input type="radio" name="app-access" value="read-only" checked={access === 'read-only'} onChange={() => setAccess('read-only')}/>
+                    <span>
+                      <strong>Read only</strong>
+                      <small>Browsing and charts only — never modifies records in your wallet.</small>
+                    </span>
+                  </label>
+                </fieldset>
+
+                <label className="app-interactive-toggle wizard-publish-toggle">
+                  <input type="checkbox" checked={publish} disabled={busy} onChange={event => setPublish(event.target.checked)}/>
+                  <span>
+                    <strong>{draft.publishedUrl ? 'Update live app automatically when the build passes' : 'Publish automatically when the build passes'}</strong>
+                    <small>Leave unchecked to inspect a private preview first.</small>
+                  </span>
+                </label>
+
+                {ab.enabled && ab.variants.length > 0 && (
+                  <label className="app-access-option">App builder A/B variant
+                    <select disabled={busy} value={modelVariant} onChange={event => { setVariantTouched(true); setModelVariant(event.target.value); }}>
+                      <option value="">Server default</option>
+                      {ab.variants.map(variant => (
+                        <option key={variant.id} value={variant.id}>{variant.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <div className="app-creator-footer-wrap">
+          {needsParent && <div className="app-parent-hint" role="status">
+            <AlertCircle size={16} aria-hidden="true" className="app-parent-hint-icon"/>
+            <div className="app-parent-hint-copy">
+              <strong>{parentLabels} required</strong>
+              <span>{needsParent.label} needs {parentLabels} to open its records.</span>
+            </div>
+            <button type="button" className="button secondary app-parent-add" disabled={busy}
+              onClick={() => setSelected(current => [...new Set([...current, ...missing])])}>
+              Add {parentLabels}
+            </button>
+          </div>}
+          {error && <p role="alert" className="background-error">{error}</p>}
+          <footer className="app-creator-footer">
+            <button type="button" className="button secondary" disabled={busy} onClick={onClose}>Cancel</button>
+            <div className="app-creator-actions">
+              <button key="edit-submit" type="submit" className="button primary" disabled={!canSubmitEdit}>
+                {busy ? <LoaderCircle className="spin" size={16}/> : <Sparkles size={16}/>} Update app
+              </button>
+            </div>
+          </footer>
+        </div>
+      </form>
+    </AppDialog>;
+  }
 
   const wizardSteps: ReadonlyArray<{ num: WizardStep; label: string }> = [
     { num: 1, label: 'Your data' },
@@ -522,7 +732,7 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
             </div>
 
             <label className="app-interactive-toggle">
-              <input type="checkbox" checked={interactive} disabled={busy} onChange={event => setInteractive(event.target.checked)}/>
+              <input type="checkbox" checked={interactive === true} disabled={busy} onChange={event => setInteractive(event.target.checked)}/>
               <span>
                 <strong>Ask a few quick questions before building</strong>
                 <small>Briand analyzes your collections and asks short questions one at a time before writing code.</small>

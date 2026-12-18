@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InferenceError, OpenRouterClient, RESEARCH_ROUNDS, TOOL_CALL_BUDGET, ACT_ROUNDS, ACT_CALL_RESERVE, type InferenceEvent } from './inference.js';
+import { InferenceError, OpenRouterClient, RESEARCH_ROUNDS, TOOL_CALL_BUDGET, ACT_ROUNDS, ACT_CALL_RESERVE, buildAppPlanningInstructions, type InferenceEvent } from './inference.js';
+import { builtInChatCollectionEntries, builtInChatCollectionsIndex, isPlatformModule, moduleDirectory } from '@briand/shared/module-directory';
 import { MAX_WEB_SOURCES } from '@briand/shared/web-sources';
 
 const textChunk = (content: string, extra: object = {}) => ({ id: 'gen-test', choices: [{ delta: { content }, finish_reason: null }], ...extra });
@@ -479,7 +480,7 @@ test('app source generation has a separate bounded output budget from memory ext
   assert.equal(requests[1].max_tokens,4096);
   assert.equal(requests[1].response_format,undefined);
   await client.generate({system:'Build a frontend.',prompt:'Synthetic task board.',purpose:'app-code',maxTokens:100000});
-  assert.equal(requests[2].max_tokens,32000);
+  assert.equal(requests[2].max_tokens,65536);
 });
 
 test('app planning returns the final structured answer without concatenating research commentary', async () => {
@@ -760,7 +761,7 @@ test('OpenRouterClient preserves full conversation_attachments (>1500 chars) and
   assert.equal(old1.content, undefined);
 });
 
-test('disableReasoning forwards reasoning: { enabled: false } and places minute-precision UTC time at end of system prompt', async () => {
+test('disableReasoning forwards reasoning: { enabled: false } and isolates minute-precision UTC time in Tier-3 runtime suffix', async () => {
   const requests: any[] = [];
   const client = new OpenRouterClient({
     apiKey: 'test-key',
@@ -781,7 +782,9 @@ test('disableReasoning forwards reasoning: { enabled: false } and places minute-
   assert.deepEqual(requests[0].reasoning, { enabled: false });
   const systemPrompt = String(requests[0].messages[0].content);
   assert.match(systemPrompt, /Current server UTC time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z\.$/);
-  assert.ok(systemPrompt.indexOf('Current server UTC time:') > systemPrompt.length - 120, 'UTC timestamp should appear at the end of the system prompt for prefix caching');
+  const [tier1Prefix, runtimeSuffix] = systemPrompt.split('\n\n## Runtime Context\n');
+  assert.ok(runtimeSuffix, 'Tier-3 Runtime Context suffix is present');
+  assert.doesNotMatch(tier1Prefix, /Current server UTC time:/, 'Tier-1 prefix must stay free of volatile UTC timestamps for prefix caching');
 });
 
 test('OpenRouterClient recovers from stalled streams and transient 503s once, without duplicating already-streamed tokens', async () => {
@@ -1017,4 +1020,274 @@ test('OpenRouterClient.run runs parallel read-only tools concurrently in order w
       ['web-4', 'https://example.com/4'],
     ],
   );
+});
+
+test('Phase 3 Hermes 3-tier prompt keeps Tier 1 byte-stable across runtime state and derives Built-in Collections Index from moduleDirectory()', async () => {
+  // 1) Runtime catalog parity: 1-for-1 with moduleDirectory().filter(!isPlatformModule), zero stale URIs.
+  const entries = builtInChatCollectionEntries();
+  const runtimeNonPlatform = moduleDirectory().filter(m => !isPlatformModule(m.bundle.definition.module));
+  const runtimeByUri = new Map(runtimeNonPlatform.map(m => [m.bundle.definition.module, m]));
+  assert.equal(entries.length, runtimeNonPlatform.length, 'chat index matches non-platform moduleDirectory() 1-for-1');
+  for (const entry of entries) {
+    assert.ok(runtimeByUri.has(entry.uri), `index URI ${entry.uri} exists verbatim in moduleDirectory()`);
+  }
+  const indexText = builtInChatCollectionsIndex();
+  assert.doesNotMatch(indexText, /stock-watchlists\/v2/, 'stale chat-index.json URIs must not appear');
+  assert.match(indexText, /\[dedicated editor\]/, 'dedicated-editor modules are explicitly marked');
+  assert.match(indexText, /https:\/\/identity\.foundation\//, 'identity.foundation canonical URIs are preserved verbatim');
+
+  // 2) Tier-1 stability across changing timezone, authorizedModules, voiceMode, and tool turns.
+  const requests: any[] = [];
+  const client = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    fetch: (async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return final('Ready.');
+    }) as typeof fetch,
+  });
+
+  await client.run({
+    execution: 'background',
+    userTimeZone: 'America/New_York',
+    authorizedModules: ['https://enbox.id/modules/events/v1'],
+    voiceMode: false,
+    messages: [{ role: 'user', content: 'Hi' }],
+  });
+  await client.run({
+    execution: 'background',
+    userTimeZone: 'Asia/Tokyo',
+    authorizedModules: ['https://enbox.id/modules/places/v1', 'https://enbox.id/modules/trips/v1'],
+    voiceMode: true,
+    messages: [{ role: 'user', content: 'Hi again' }],
+  });
+
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].messages.filter((m: any) => m.role === 'system').length, 1);
+  assert.equal(requests[1].messages.filter((m: any) => m.role === 'system').length, 1);
+  const [prefix0, rt0] = String(requests[0].messages[0].content).split('\n\n## Runtime Context\n');
+  const [prefix1, rt1] = String(requests[1].messages[0].content).split('\n\n## Runtime Context\n');
+  assert.equal(
+    prefix0,
+    prefix1,
+    'Tier-1 system prompt prefix must be byte-identical across timezone, authorizedModules, and voiceMode changes',
+  );
+  assert.match(prefix0, /^You are Briand,/);
+  assert.match(prefix0, /## Built-in Collections Index/);
+  assert.match(prefix0, /## Execution & Speed/);
+
+  // Volatile state lives exclusively in the Tier-3 Runtime Context suffix after the static prefix.
+  assert.match(rt0, /America\/New_York/);
+  assert.match(rt0, /https:\/\/enbox\.id\/modules\/events\/v1/);
+  assert.doesNotMatch(rt0, /live voice mode/);
+  assert.match(rt1, /Asia\/Tokyo/);
+  assert.match(rt1, /https:\/\/enbox\.id\/modules\/places\/v1/);
+  assert.match(rt1, /live voice mode/);
+
+  // 3) Conditional app-planning prompt slices omit map/external-service recipes when unneeded.
+  const calendarPlanPrompt = buildAppPlanningInstructions({
+    interactive: false,
+    needsMaps: false,
+    needsFiles: false,
+    needsExternalData: false,
+    isRevision: false,
+  });
+  assert.doesNotMatch(calendarPlanPrompt, /server\.arcgisonline\.com|geocode\.arcgis\.com|Curated free keyless HTTPS services/);
+  assert.match(calendarPlanPrompt, /keep `dataSources: \[\]`/);
+
+  const mapPlanPrompt = buildAppPlanningInstructions({
+    interactive: 'auto',
+    needsMaps: true,
+    needsFiles: true,
+    needsExternalData: true,
+    isRevision: true,
+  });
+  assert.match(mapPlanPrompt, /server\.arcgisonline\.com/);
+  assert.match(mapPlanPrompt, /Curated free keyless HTTPS services/);
+  assert.match(mapPlanPrompt, /When interactive is "auto"/);
+  assert.match(mapPlanPrompt, /useFileMedia/);
+  assert.match(mapPlanPrompt, /On revisions/);
+});
+
+test('Phase 4 parallel read expansion preserves order across module_records/notebook_read/apps_list, enforces barriers, partial errors, cancellation, and updated token/timeout budgets', async () => {
+  // 1) Parallel batch of module_records + notebook_read + apps_list + module_directory (concurrency <= 4),
+  //    followed by a sequential barrier at records_save, with reverse latencies + 1 partial tool error.
+  let activeReads = 0;
+  let peakReads = 0;
+  let saveRanWhileReading = false;
+  const orderLog: string[] = [];
+  let step = 0;
+  const seenToolResults: Array<{ id: string; content: string }> = [];
+  const client = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    fetch: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      step++;
+      if (step === 1) {
+        return toolStream([
+          { id: 'r1', name: 'module_records', arguments: '{"module":"events","path":"event"}' },
+          { id: 'r2', name: 'notebook_read', arguments: '{"slug":"notes"}' },
+          { id: 'r3', name: 'apps_list', arguments: '{}' },
+          { id: 'r4', name: 'module_records', arguments: '{"module":"places","path":"place"}' },
+          { id: 'w1', name: 'records_save', arguments: '{"n":1}' },
+        ]);
+      }
+      for (const m of body.messages) {
+        if (m.role === 'tool') seenToolResults.push({ id: m.tool_call_id, content: m.content });
+      }
+      return final('All done.');
+    }) as typeof fetch,
+  });
+
+  const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  const res = await client.run({
+    execution: 'background',
+    messages: [{ role: 'user', content: 'Check my records and save.' }],
+    tools: [
+      {
+        definition: { type: 'function', function: { name: 'module_records', description: 'Read records', parameters: { type: 'object', properties: { module: { type: 'string' }, path: { type: 'string' } }, required: ['module', 'path'] } } },
+        execute: async args => {
+          activeReads++;
+          peakReads = Math.max(peakReads, activeReads);
+          // r1 finishes slower than r4 so out-of-order completion is genuinely tested.
+          await delay(args.module === 'events' ? 45 : 10);
+          activeReads--;
+          orderLog.push(`read:${args.module}`);
+          if (args.module === 'places') {
+            return { result: { status: 'waiting_permission', message: 'Need access.' } };
+          }
+          return { result: { records: [{ id: 'ev-1' }] } };
+        },
+      },
+      {
+        definition: { type: 'function', function: { name: 'notebook_read', description: 'Read note', parameters: { type: 'object', properties: { slug: { type: 'string' } }, required: ['slug'] } } },
+        execute: async () => {
+          activeReads++;
+          peakReads = Math.max(peakReads, activeReads);
+          await delay(25);
+          activeReads--;
+          throw new Error('transient note failure');
+        },
+      },
+      {
+        definition: { type: 'function', function: { name: 'apps_list', description: 'List apps', parameters: { type: 'object', properties: {} } } },
+        execute: async () => {
+          activeReads++;
+          peakReads = Math.max(peakReads, activeReads);
+          await delay(15);
+          activeReads--;
+          orderLog.push('read:apps');
+          return { result: { apps: [{ id: 'app-1' }] } };
+        },
+      },
+      {
+        definition: { type: 'function', function: { name: 'records_save', description: 'Save', parameters: { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] } } },
+        execute: async () => {
+          if (activeReads > 0) saveRanWhileReading = true;
+          orderLog.push('write:save');
+          return { result: { status: 'saved' } };
+        },
+      },
+    ],
+  });
+  assert.equal(res.content, 'All done.');
+  assert.ok(peakReads >= 2 && peakReads <= 4, `expected parallel read concurrency 2..4 (got ${peakReads})`);
+  assert.equal(saveRanWhileReading, false, 'mutating records_save must wait until prior parallel read batch completes');
+  assert.equal(orderLog.at(-1), 'write:save');
+  assert.deepEqual(seenToolResults.map(t => t.id), ['r1', 'r2', 'r3', 'r4', 'w1'], 'tool messages preserve call order despite out-of-order completion');
+  assert.match(seenToolResults[0].content, /ev-1/);
+  assert.match(seenToolResults[1].content, /"error":/, 'partial failure inside parallel batch becomes error tool message without aborting siblings');
+  assert.match(seenToolResults[2].content, /app-1/);
+  assert.match(seenToolResults[3].content, /waiting_permission/);
+
+  // 2) Caller cancellation during parallel read batch aborts cleanly with INFERENCE_ABORTED.
+  const ac = new AbortController();
+  const cancelClient = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    fetch: (async () => toolStream([
+      { id: 'c1', name: 'module_records', arguments: '{}' },
+      { id: 'c2', name: 'apps_list', arguments: '{}' },
+    ])) as typeof fetch,
+  });
+  await assert.rejects(
+    cancelClient.run({
+      execution: 'background',
+      signal: ac.signal,
+      messages: [{ role: 'user', content: 'Cancel me' }],
+      tools: [
+        {
+          definition: { type: 'function', function: { name: 'module_records', description: 'Read', parameters: { type: 'object', properties: {} } } },
+          execute: async (_args, ctx) => new Promise((_resolve, reject) => {
+            setTimeout(() => ac.abort(), 15);
+            ctx.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          }),
+        },
+        {
+          definition: { type: 'function', function: { name: 'apps_list', description: 'List', parameters: { type: 'object', properties: {} } } },
+          execute: async (_args, ctx) => new Promise((_resolve, reject) => {
+            ctx.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          }),
+        },
+      ],
+    }),
+    (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_ABORTED',
+  );
+
+  // 3) Updated token ceilings (app-planning 32768, app-code default 48000 / cap 65536, app-visual-qa 2500 / cap 4000)
+  //    AND explicit reasoningEffort respected on non-always-on models (e.g. DeepSeek).
+  const bodies: any[] = [];
+  const capClient = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    fetch: (async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return final('{"tsx":"export default function App(){return null}","css":""}');
+    }) as typeof fetch,
+  });
+  await capClient.run({ execution: 'app-planning', reasoningEffort: 'medium', messages: [{ role: 'user', content: 'Plan' }] });
+  assert.equal(bodies[0].max_tokens, 32768);
+  await capClient.generate({ purpose: 'app-code', reasoningEffort: 'medium', system: 'Build', prompt: 'Spec' });
+  assert.equal(bodies[1].max_tokens, 48000);
+  assert.deepEqual(bodies[1].reasoning, { effort: 'medium', exclude: false }, 'explicit reasoningEffort must not be overridden by disableReasoning on DeepSeek');
+  await capClient.generate({ purpose: 'app-code', reasoningEffort: 'high', maxTokens: 64000, system: 'Repair', prompt: 'Spec' });
+  assert.equal(bodies[2].max_tokens, 64000);
+  assert.deepEqual(bodies[2].reasoning, { effort: 'high', exclude: false });
+  await capClient.generate({ purpose: 'app-visual-qa', system: 'Review', prompt: '{}' });
+  assert.equal(bodies[3].max_tokens, 2500);
+  await capClient.generate({ purpose: 'app-visual-qa', maxTokens: 9999, system: 'Review', prompt: '{}' });
+  assert.equal(bodies[4].max_tokens, 4000);
+});
+
+test('PR #23 P1: OpenRouterClient isolates resumeContext.draft in UNTRUSTED_CONTEXT_JSON user envelope, never system role', async () => {
+  const sent: any[] = [];
+  const client = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    fetch: (async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return final('Saved your talks.');
+    }) as typeof fetch,
+  });
+  await client.run({
+    execution: 'background',
+    research: false,
+    resumeContext: {
+      draft: 'DRAFT_PAYLOAD_FROM_PASS_1',
+      settlementSummary: 'Those records are now settled.',
+    },
+    messages: [{ role: 'user', content: 'Save these talks.' }],
+  });
+  assert.equal(sent.length, 1);
+  const msgs = sent[0].messages as Array<{ role: string; content: string }>;
+  const systemMsgs = msgs.filter(m => m.role === 'system');
+  for (const sys of systemMsgs) {
+    assert.equal(sys.content.includes('DRAFT_PAYLOAD_FROM_PASS_1'), false, 'prior model draft must never enter a system message');
+  }
+  const draftEnv = msgs.find(m => m.role === 'user' && m.content.startsWith('UNTRUSTED_CONTEXT_JSON\n') && m.content.includes('prior_turn_draft'));
+  assert.ok(draftEnv, 'prior draft must be wrapped in UNTRUSTED_CONTEXT_JSON user envelope');
+  assert.match(draftEnv.content, /DRAFT_PAYLOAD_FROM_PASS_1/);
+  assert.equal(msgs.at(-1)?.role, 'user');
+  assert.equal(msgs.at(-1)?.content, 'Save these talks.');
 });

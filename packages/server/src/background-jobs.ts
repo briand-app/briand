@@ -193,6 +193,7 @@ export class BackgroundJobLedger {
     const checkpoint = row.kind === 'assistant.turn' && row.checkpoint ? this.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) : undefined;
     const appCheckpoint = row.kind === 'apps.build' && row.checkpoint && row.stage !== 'forgotten'
       ? this.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) as {
+          sourceRepairs?: unknown;
           repairs?: unknown;
           formatRepairs?: unknown;
           visualRepairs?: unknown;
@@ -201,7 +202,12 @@ export class BackgroundJobLedger {
           verification?: unknown;
         } | undefined
       : undefined;
-    const appRepairs = typeof appCheckpoint?.repairs === 'number' && appCheckpoint.repairs > 0 ? Math.floor(appCheckpoint.repairs) : undefined;
+    const rawSourceRepairs = typeof appCheckpoint?.sourceRepairs === 'number'
+      ? appCheckpoint.sourceRepairs
+      : typeof appCheckpoint?.repairs === 'number'
+        ? appCheckpoint.repairs
+        : undefined;
+    const appRepairs = rawSourceRepairs !== undefined && rawSourceRepairs > 0 ? Math.floor(rawSourceRepairs) : undefined;
     const appFormatRepairs = typeof appCheckpoint?.formatRepairs === 'number' && appCheckpoint.formatRepairs > 0 ? Math.floor(appCheckpoint.formatRepairs) : undefined;
     const appVisualRepairs = typeof appCheckpoint?.visualRepairs === 'number' && appCheckpoint.visualRepairs > 0 ? Math.floor(appCheckpoint.visualRepairs) : undefined;
     const appName = typeof appCheckpoint?.manifest?.name === 'string' && appCheckpoint.manifest.name.trim()

@@ -11,6 +11,16 @@ export class JobExecutionError extends Error {
 export interface JobExecutionContext {
   readonly lease: JobLease;
   readonly signal: AbortSignal;
+  /** Epoch ms when the runner's per-kind execution deadline aborts this attempt. */
+  readonly deadlineAt?: number;
+  /** True when this attempt aborted due to the runner's execution deadline (not user cancellation or lease loss). */
+  readonly deadlineExceeded?: () => boolean;
+  /** Signal that aborts only on lease loss, explicit cancellation, or shutdown (stays live after deadline expiry for bounded cleanup). */
+  readonly cleanupSignal?: AbortSignal;
+  /** Verifies that the job lease is still held without throwing on execution-deadline expiry. */
+  readonly assertLeaseActive?: () => void;
+  /** Persists a final cleanup checkpoint while the lease is still held after execution-deadline expiry. */
+  readonly cleanupCheckpoint?: (stage: string, value: unknown) => void;
   /** A save may first need to read the existing record for deduplication. */
   readonly savingRecords?: boolean;
   assertActive(): void;
@@ -129,10 +139,16 @@ export class BackgroundJobRunner {
       catch { controller.abort(new JobLeaseLostError()); }
     }, Math.max(250, Math.floor(this.leaseMs / 3)));
     heartbeat.unref();
-    const deadlineSignal = AbortSignal.timeout(KIND_TIMEOUT_MS[lease.job.kind] ?? DEFAULT_JOB_TIMEOUT_MS);
+    const timeoutMs = KIND_TIMEOUT_MS[lease.job.kind] ?? DEFAULT_JOB_TIMEOUT_MS;
+    const deadlineAt = Date.now() + timeoutMs;
+    const deadlineSignal = AbortSignal.timeout(timeoutMs);
     const signal = AbortSignal.any([controller.signal, deadlineSignal]);
     const context: JobExecutionContext = {
-      lease, signal,
+      lease, signal, deadlineAt,
+      deadlineExceeded: () => deadlineSignal.aborted && !controller.signal.aborted,
+      cleanupSignal: controller.signal,
+      assertLeaseActive: () => { controller.signal.throwIfAborted(); this.ledger.assertLease(lease); },
+      cleanupCheckpoint: (stage, value) => { controller.signal.throwIfAborted(); this.ledger.assertLease(lease); this.ledger.checkpoint(lease, stage, value); },
       assertActive: () => { signal.throwIfAborted(); this.ledger.assertLease(lease); },
       checkpoint: (stage, value) => { context.assertActive(); this.ledger.checkpoint(lease, stage, value); },
     };

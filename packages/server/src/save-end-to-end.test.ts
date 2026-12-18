@@ -193,7 +193,7 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
   const clock = [['Standup', '09:00'], ['Lunch with Sam', '13:00'], ['Dentist', '15:00']] as const;
   const reply = (content: string) => ({ content, reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, subagents: [], model: 'scripted', durationMs: 1, generationIds: [], finishReason: 'stop' as const, toolRuns: [], actions: [] });
   const toolResults: any[] = [];
-  let zoneTold: string | undefined, resaved: string | undefined, resumedWith: { research?: boolean; draft?: unknown; asked: string } | undefined;
+  let zoneTold: string | undefined, resaved: string | undefined, resumedWith: { research?: boolean; draft?: unknown; asked: string; lastUser?: string } | undefined;
   const inference: InferenceProvider = {
     model: 'scripted',
     generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
@@ -202,7 +202,12 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
       const save = input.tools!.find(item => item.definition.function.name === 'records_save')!;
       const call = (records: Record<string, unknown>[]) => save.execute({ module: EVENTS, path: 'event', records }, {} as never).then(outcome => { toolResults.push((outcome as { result: unknown }).result); return (outcome as { result: any }).result; });
       if (input.recordResults?.length) {
-        resumedWith = { research: (input as { research?: boolean }).research, draft: input.messages.at(-2)?.content, asked: String(input.messages.at(-1)?.content ?? '') };
+        resumedWith = {
+          research: (input as { research?: boolean }).research,
+          draft: input.resumeContext?.draft,
+          asked: String(input.resumeContext?.settlementSummary ?? ''),
+          lastUser: String(input.messages.at(-1)?.content ?? ''),
+        };
         // Run again after the owner's decision, the model sees the same request and saves the same things once
         // more, reworded a little (seen live: the owner got the card they had just answered).
         const repeat = await call([...clock.map(([title, time]) => ({ title, startsAt: `2026-11-23T${time}:00`, state: 'planned' })), { title: 'Team offsite', startsOn: '2026-11-27', state: 'confirmed' }]);
@@ -248,10 +253,12 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
     const done = ledger.get(owner, job.id);
     assert.equal(done.status, 'succeeded', `the turn ended ${done.status}: ${done.error?.code} ${done.error?.message}`);
     assert.equal(resaved, 'already_settled', 'what the turn has saved is not proposed to the owner a second time');
-    // Run again after approval, the turn finishes from what it had already found: no second round of looking up.
+    // Run again after approval, the turn finishes from what it had already found: no second round of looking up,
+    // and the original user prompt stays in messages.at(-1) while draft + settlement live in server-owned resumeContext.
     assert.equal(resumedWith?.research, false);
     assert.equal(resumedWith?.draft, 'I have put these on your calendar for you to review.');
-    assert.match(resumedWith!.asked, /Finish your reply to my request from what you already found/);
+    assert.match(resumedWith!.asked, /Those records are now settled/);
+    assert.match(resumedWith!.lastUser ?? '', /Put these on my calendar for Monday/);
     assert.deepEqual((await workspace.reviews(owner)).filter(review => review.jobId === job.id), [], 'no card comes back');
     const saved = await workspace.capture.records(owner, EVENTS, 'event');
     assert.deepEqual(saved.map(record => `${record.data.title} ${record.data.startsAt ?? record.data.startsOn}`).sort(),
