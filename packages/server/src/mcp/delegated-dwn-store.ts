@@ -84,6 +84,9 @@ export class PersistentMcpStagingStore {
   private readonly updateDraftVerdictStmt: StatementSync;
   private readonly insertBatchKeyStmt: StatementSync;
   private readonly selectBatchKeyStmt: StatementSync;
+  private readonly upsertContinuationStmt: StatementSync;
+  private readonly selectContinuationStmt: StatementSync;
+  private readonly settleContinuationStmt: StatementSync;
 
 
   constructor(
@@ -140,6 +143,23 @@ export class PersistentMcpStagingStore {
         created_at TEXT NOT NULL,
         PRIMARY KEY(owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key)
       );
+
+      CREATE TABLE IF NOT EXISTS mcp_input_continuations (
+        continuation_key TEXT PRIMARY KEY,
+        owner_did TEXT NOT NULL,
+        actor_spiffe_id TEXT NOT NULL,
+        grant_generation INTEGER NOT NULL,
+        tool_name TEXT NOT NULL,
+        input_digest TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        decision_type TEXT NOT NULL,
+        decision_round TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        outcome_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_continuations_owner ON mcp_input_continuations(owner_did, actor_spiffe_id, grant_generation);
 
       -- Earlier releases kept plaintext copies of memories, records and chats here.
       -- Connected tools now read the owner's DWN live, so the copies are deleted.
@@ -218,6 +238,103 @@ export class PersistentMcpStagingStore {
       SELECT payload_digest, result_json FROM mcp_idempotency_keys
       WHERE owner_did = ? AND actor_spiffe_id = ? AND grant_generation = ? AND operation = ? AND idempotency_key = ?
     `);
+    this.upsertContinuationStmt = this.db.prepare(`
+      INSERT INTO mcp_input_continuations (
+        continuation_key, owner_did, actor_spiffe_id, grant_generation, tool_name,
+        input_digest, job_id, decision_type, decision_round, status, outcome_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)
+      ON CONFLICT(continuation_key) DO UPDATE SET
+        job_id = excluded.job_id,
+        decision_type = excluded.decision_type,
+        decision_round = excluded.decision_round,
+        status = 'pending',
+        outcome_json = NULL,
+        updated_at = excluded.updated_at
+    `);
+    this.selectContinuationStmt = this.db.prepare(`
+      SELECT * FROM mcp_input_continuations WHERE continuation_key = ?
+    `);
+    this.settleContinuationStmt = this.db.prepare(`
+      UPDATE mcp_input_continuations
+      SET status = ?, outcome_json = ?, updated_at = ?
+      WHERE continuation_key = ?
+    `);
+  }
+
+  saveInputContinuation(input: {
+    continuationKey: string;
+    ownerDid: string;
+    actorSpiffeId: string;
+    grantGeneration: number;
+    toolName: string;
+    inputDigest: string;
+    jobId: string;
+    decisionType: string;
+    decisionRound: string;
+  }): void {
+    const nowIso = new Date(this.now()).toISOString();
+    this.runTx(() => {
+      this.upsertContinuationStmt.run(
+        input.continuationKey,
+        input.ownerDid,
+        input.actorSpiffeId,
+        input.grantGeneration,
+        input.toolName,
+        input.inputDigest,
+        input.jobId,
+        input.decisionType,
+        input.decisionRound,
+        nowIso,
+        nowIso,
+      );
+    });
+  }
+
+  getInputContinuation(continuationKey: string): {
+    continuationKey: string;
+    ownerDid: string;
+    actorSpiffeId: string;
+    grantGeneration: number;
+    toolName: string;
+    inputDigest: string;
+    jobId: string;
+    decisionType: string;
+    decisionRound: string;
+    status: 'pending' | 'accepted' | 'declined' | 'cancelled';
+    outcome?: Record<string, unknown>;
+    createdAt: string;
+    updatedAt: string;
+  } | undefined {
+    const row = this.selectContinuationStmt.get(continuationKey) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      continuationKey: String(row.continuation_key),
+      ownerDid: String(row.owner_did),
+      actorSpiffeId: String(row.actor_spiffe_id),
+      grantGeneration: Number(row.grant_generation),
+      toolName: String(row.tool_name),
+      inputDigest: String(row.input_digest),
+      jobId: String(row.job_id),
+      decisionType: String(row.decision_type),
+      decisionRound: String(row.decision_round),
+      status: String(row.status) as 'pending' | 'accepted' | 'declined' | 'cancelled',
+      ...(typeof row.outcome_json === 'string' && row.outcome_json
+        ? { outcome: JSON.parse(row.outcome_json) as Record<string, unknown> }
+        : {}),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  settleInputContinuation(
+    continuationKey: string,
+    status: 'accepted' | 'declined' | 'cancelled',
+    outcome: Record<string, unknown>,
+  ): void {
+    const nowIso = new Date(this.now()).toISOString();
+    this.runTx(() => {
+      this.settleContinuationStmt.run(status, JSON.stringify(outcome), nowIso, continuationKey);
+    });
   }
 
   private runTx<T>(fn: () => T): T {

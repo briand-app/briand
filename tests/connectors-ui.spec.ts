@@ -121,6 +121,30 @@ async function setupConnectorsMock(page: Page) {
       if (path === '/api/connectors' && method === 'GET') {
         return json({
           connectors,
+          setup: {
+            mcpUrl: 'https://api.briand.app/mcp',
+            baseMcpUrl: 'https://api.briand.app/mcp',
+            openApiUrl: 'https://api.briand.app/openapi.json',
+            claudeDesktopBundleUrl: 'https://api.briand.app/mcp/briand.mcpb',
+            claudeCodeCommand: 'claude mcp add --transport http briand https://api.briand.app/mcp',
+            codexCommand: 'codex mcp add briand --url https://api.briand.app/mcp',
+            openCodeCommand: 'opencode mcp add briand --url https://api.briand.app/mcp',
+            cursorDeepLink: 'cursor://anysphere.cursor-deeplink/mcp/install?name=briand&config=e30=',
+            vscodeDeepLink: 'vscode:mcp/install?%7B%7D',
+            claudeWebSettingsUrl: 'https://claude.ai/settings/connectors',
+            chatGptWebSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
+          },
+          impacts: {
+            'dcr-9988776655443322': {
+              clientId: 'dcr-9988776655443322',
+              displayName: 'Claude Code',
+              grantGeneration: 1,
+              pendingJobs: 2,
+              ownedApps: 1,
+              collectionCount: 1,
+              collections: ['https://briand.app/modules/briand/v1'],
+            },
+          },
           unreviewedProposals: records.memory.filter(
             m => m.status === 'unreviewed' && m.originClass === 'agent',
           ),
@@ -186,4 +210,40 @@ test('Connected tools panel distinguishes verified CIMD domains from unverified 
   await unverifiedCard.getByRole('button', { name: 'Revoke access' }).click();
   await expect(unverifiedCard).toContainText('Access revoked');
   expect(mock.revokedEntryIds).toEqual(['conn-dcr-spoof']);
+});
+
+test('Connected tools panel renders credential-free OAuth setup and warns before replacing an active Tool ID (Plan 02)', async ({
+  page,
+}) => {
+  await setupConnectorsMock(page);
+  await page.goto('/');
+  await openNavigation(page);
+  await page.getByRole('button', { name: 'Connected tools' }).click();
+
+  const panel = page.getByRole('region', { name: 'Connected tools' });
+  await expect(panel).toBeVisible();
+
+  // Open manual wallet enrollment and enter an active clientId -> replacement impact warning appears
+  await panel.getByRole('button', { name: /Approve new tool with Enbox Wallet/i }).click();
+  const clientIdInput = panel.getByLabel('Tool client ID');
+  await clientIdInput.fill('dcr-9988776655443322');
+
+  const warning = panel.getByTestId('connector-replacement-impact');
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText('generation v1 → v2');
+  await expect(warning).toContainText('2 pending job(s), 1 tool-owned app(s), and 1 approved collection(s)');
+  await expect(warning).toContainText('Normal OAuth token refresh keeps the same generation');
+
+  // Choosing a parallel separate Tool ID clears the replacement collision
+  await warning.getByRole('button', { name: /Use a separate parallel Tool ID instead/i }).click();
+  await expect(clientIdInput).toHaveValue('dcr-9988776655443322-2');
+  await expect(panel.getByTestId('connector-replacement-impact')).toHaveCount(0);
+
+  // Public OAuth setup bar surfaces credential-free public /mcp endpoint without personal bearer tokens
+  const setupBar = panel.getByTestId('public-oauth-setup-bar');
+  await expect(setupBar).toBeVisible();
+  await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toHaveValue('https://api.briand.app/mcp');
+  const html = await panel.innerHTML();
+  expect(html).not.toContain('/mcp/c/');
+  expect(html).not.toContain('enbox_mcp_');
 });

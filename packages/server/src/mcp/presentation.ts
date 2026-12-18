@@ -106,10 +106,32 @@ export function statusSentence(job: { status: string; kind?: string; result?: un
  *   `app_list`), emits compact JSON once.
  */
 export function resultText(output: Record<string, unknown>, options?: { uiCard?: boolean }): string {
+  if (output.status === 'batch-staged' && Array.isArray(output.results)) {
+    const summaryLines = [typeof output.message === 'string' ? output.message : `Staged ${output.results.length} memories for review in Briand.`];
+    for (const [idx, item] of output.results.entries()) {
+      if (!isRecord(item)) continue;
+      const state = typeof item.memoryState === 'string' ? item.memoryState : typeof item.status === 'string' ? item.status : 'staged';
+      const idPart = typeof item.jobId === 'string' ? `jobId: ${item.jobId}` : isRecord(item.memory) && typeof item.memory.id === 'string' ? `memoryId: ${item.memory.id}` : `item ${idx + 1}`;
+      const urlPart = typeof item.citationUrl === 'string' ? ` (${item.citationUrl})` : typeof item.reviewUrl === 'string' ? ` (review: ${item.reviewUrl})` : '';
+      summaryLines.push(`- ${idPart} · ${state}${urlPart}`);
+    }
+    return summaryLines.join('\n');
+  }
   const lines: string[] = [];
   if (typeof output.headline === 'string') lines.push(output.headline + (Array.isArray(output.items) && output.items.length
     ? ': ' + (output.items as RequestItem[]).map(item => [item.title, ...item.facts].join(', ')).join('; ') : '') + '.');
   if (typeof output.message === 'string') lines.push(output.message);
+  if (typeof output.memoryState === 'string') {
+    const stateLabel =
+      output.memoryState === 'confirmed'
+        ? `Confirmed memory${typeof output.citationUrl === 'string' ? `: ${output.citationUrl}` : ''}`
+        : output.memoryState === 'saved_for_review'
+          ? `Saved for owner review${typeof output.reviewUrl === 'string' ? `: ${output.reviewUrl}` : ''}`
+          : output.memoryState === 'dismissed'
+            ? 'Dismissed in Briand.'
+            : `Queued for review${typeof output.reviewUrl === 'string' ? `: ${output.reviewUrl}` : ''}`;
+    lines.push(stateLabel);
+  }
   const ownerOnlyDecision = isRecord(output.moduleProposal) || Array.isArray(output.sharingApprovals);
   if (!ownerOnlyDecision && typeof output.question === 'string' && typeof output.jobId === 'string') {
     lines.push(`Ask the user this, then call job_respond with jobId "${output.jobId}", action "answer", and their answer.${typeof output.approvalUrl === 'string' ? ` They can also answer in Briand: ${output.approvalUrl}` : ''}`);

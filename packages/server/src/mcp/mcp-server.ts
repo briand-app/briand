@@ -392,12 +392,10 @@ export function mergeSessionIntoList(
   sessions: McpSessionRecord[],
   incoming: McpSessionRecord,
 ): McpSessionRecord {
-  const normTitle = incoming.title.trim().toLowerCase();
   const idx = sessions.findIndex(
     s =>
       s.id === incoming.id ||
-      (incoming.externalId && s.externalId === incoming.externalId) ||
-      (incoming.source && s.source === incoming.source && s.title.trim().toLowerCase() === normTitle),
+      (Boolean(incoming.externalId) && s.externalId === incoming.externalId),
   );
   if (idx === -1) {
     const created = structuredClone(incoming);
@@ -410,10 +408,11 @@ export function mergeSessionIntoList(
     const cleanContent = msg.content.trim();
     if (!cleanContent) continue;
     const alreadyExists = mergedMessages.some(
-      m => m.role === msg.role && m.content.trim() === cleanContent,
+      m => (msg.id && m.id === msg.id) || (m.role === msg.role && m.content.trim() === cleanContent),
     );
     if (!alreadyExists) {
       mergedMessages.push({
+        ...(msg.id ? { id: msg.id } : {}),
         role: msg.role,
         content: msg.content,
         ...(msg.createdAt ? { createdAt: msg.createdAt } : {}),
@@ -1374,10 +1373,17 @@ export class MemoryMcpServer {
     const evidence: MemoryEvidence[] = Array.isArray(args.evidence)
       ? (args.evidence as MemoryEvidence[]).map(item => ({ ...item }))
       : [];
-    const conversationExternalId =
+    const rawConvExt =
       typeof args.conversationExternalId === 'string' && args.conversationExternalId.trim()
-        ? args.conversationExternalId.trim().slice(0, 200)
+        ? args.conversationExternalId.trim()
         : undefined;
+    if (rawConvExt && rawConvExt.length > 160) {
+      throw new MemoryMcpError('conversationExternalId must be at most 160 characters.', 400);
+    }
+    const conversationExternalId = rawConvExt;
+    if (conversationExternalId && this.options.background?.coordinator.jobs.isForgottenSource(entry.ownerDid, conversationExternalId)) {
+      throw new MemoryMcpError('This conversation was forgotten. Start a new conversation before saving new information.', 410, 'SOURCE_FORGOTTEN');
+    }
     if (conversationExternalId && !evidence.some(ev => ev.conversationId === conversationExternalId)) {
       evidence.unshift({ conversationId: conversationExternalId });
     }
@@ -1530,23 +1536,43 @@ export class MemoryMcpServer {
     entry: ConnectorRegistrationEntry,
     raw: Record<string, unknown>,
     syncOptions?: { skipBackgroundSubmit?: boolean; effectiveScopes?: readonly string[] },
-  ): Promise<McpSessionRecord | undefined> {
+  ): Promise<(McpSessionRecord & { acceptedCount?: number; duplicateCount?: number; omittedCount?: number }) | undefined> {
     if (!this.options.store.upsertSession) return undefined;
     const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
     const messages: McpSessionMessage[] = [];
+    const seenIds = new Set<string>();
+    let duplicateCount = 0;
+    let omittedCount = Math.max(0, rawMessages.length - 100);
     for (const item of rawMessages.slice(0, 100)) {
-      if (!item || typeof item !== 'object') continue;
+      if (!item || typeof item !== 'object') {
+        omittedCount += 1;
+        continue;
+      }
       const rec = item as Record<string, unknown>;
       const role = rec.role === 'assistant' ? 'assistant' : rec.role === 'user' ? 'user' : undefined;
       const content = typeof rec.content === 'string' ? rec.content.trim().slice(0, 16000) : '';
-      if (!role || !content) continue;
-      if (detectCredentialLeak(content).leaked) continue;
+      if (!role || !content) {
+        omittedCount += 1;
+        continue;
+      }
+      if (detectCredentialLeak(content).leaked) {
+        omittedCount += 1;
+        continue;
+      }
       if (role === 'user') this.checkProposalTextSync(content);
+      const msgId = typeof rec.id === 'string' && rec.id.trim() && rec.id.length <= 160 ? rec.id.trim() : undefined;
+      if (msgId) {
+        if (seenIds.has(msgId)) {
+          duplicateCount += 1;
+          continue;
+        }
+        seenIds.add(msgId);
+      }
       const createdAt =
         typeof rec.createdAt === 'string' && rec.createdAt.trim()
           ? rec.createdAt.trim().slice(0, 64)
           : undefined;
-      messages.push({ role, content, ...(typeof rec.id === 'string' && rec.id.length <= 160 ? { id: rec.id } : {}), ...(createdAt ? { createdAt } : {}) });
+      messages.push({ role, content, ...(msgId ? { id: msgId } : {}), ...(createdAt ? { createdAt } : {}) });
     }
     if (messages.length === 0) return undefined;
     if (this.options.background) {
@@ -1559,16 +1585,64 @@ export class MemoryMcpServer {
       typeof raw.title === 'string' && raw.title.trim()
         ? raw.title.trim().slice(0, 140)
         : messages[0].content.slice(0, 72);
-    const rawExtId =
+    const suppliedExtRaw =
       typeof raw.externalId === 'string' && raw.externalId.trim()
-        ? raw.externalId.trim().slice(0, 160)
+        ? raw.externalId.trim()
         : typeof raw.sessionId === 'string' && raw.sessionId.trim()
-          ? raw.sessionId.trim().slice(0, 160)
+          ? raw.sessionId.trim()
           : undefined;
-    const stableSeed = rawExtId || `${source}:${rawTitle.toLowerCase()}`;
+    if (suppliedExtRaw && suppliedExtRaw.length > 160) {
+      throw new MemoryMcpError('externalId must be at most 160 characters.', 400);
+    }
+    let resolvedExtId = suppliedExtRaw;
+    if (!resolvedExtId) {
+      // Hosts without a stable thread ID get a server-issued identity bound to their initial retry key
+      // so identically titled threads stay distinct while retries map to the same conversation.
+      const retryKey =
+        typeof raw.idempotencyKey === 'string' && raw.idempotencyKey.trim()
+          ? raw.idempotencyKey.trim().slice(0, 240)
+          : undefined;
+      if (retryKey) {
+        const threadDigest = createHash('sha256')
+          .update(canonicalJson({ source, title: rawTitle, firstMessage: messages[0]?.content ?? '' }))
+          .digest('hex');
+        const existingBinding = this.options.store.checkIdempotencyBatch?.({
+          actorSpiffeId: entry.spiffeId,
+          grantGeneration: entry.grantGeneration,
+          operation: 'conversation_sync_thread',
+          idempotencyKey: retryKey,
+          payloadDigest: threadDigest,
+        });
+        if (existingBinding?.existingResult && typeof existingBinding.existingResult.externalId === 'string') {
+          resolvedExtId = existingBinding.existingResult.externalId;
+        } else {
+          resolvedExtId = `thread-${randomUUID()}`;
+          this.options.store.checkIdempotencyBatch?.({
+            actorSpiffeId: entry.spiffeId,
+            grantGeneration: entry.grantGeneration,
+            operation: 'conversation_sync_thread',
+            idempotencyKey: retryKey,
+            payloadDigest: threadDigest,
+            result: { externalId: resolvedExtId },
+          });
+        }
+      } else {
+        resolvedExtId = `thread-${randomUUID()}`;
+      }
+    }
+    const stableSeed = `${entry.entryId}\0${source}\0${resolvedExtId}`;
     const digest = createHash('sha256').update(stableSeed).digest('hex').slice(0, 20);
+    const legacySeed = `${source}\0${resolvedExtId}`;
+    const legacySessionId = `sync-${source}-${createHash('sha256').update(legacySeed).digest('hex').slice(0, 20)}`;
     const sessionId = `sync-${source}-${digest}`;
-    if (this.options.background && [sessionId, rawExtId].some(id => id && this.options.background!.coordinator.jobs.isForgottenSource(entry.ownerDid, id))) throw new MemoryMcpError('This conversation was forgotten. Start a new conversation before saving new information.', 410, 'SOURCE_FORGOTTEN');
+    if (
+      this.options.background &&
+      [sessionId, legacySessionId, resolvedExtId].some(
+        id => id && this.options.background!.coordinator.jobs.isForgottenSource(entry.ownerDid, id),
+      )
+    ) {
+      throw new MemoryMcpError('This conversation was forgotten. Start a new conversation before saving new information.', 410, 'SOURCE_FORGOTTEN');
+    }
     const summaryText =
       typeof raw.summary === 'string' && raw.summary.trim()
         ? raw.summary.trim().slice(0, 1500)
@@ -1580,7 +1654,7 @@ export class MemoryMcpServer {
     const nowIso = new Date(this.now()).toISOString();
     const synced = await this.options.store.upsertSession({
       id: sessionId,
-      externalId: rawExtId || sessionId,
+      externalId: resolvedExtId,
       title: rawTitle,
       summary: summaryText,
       source,
@@ -1591,9 +1665,9 @@ export class MemoryMcpServer {
       const { updatedAt: _updated, backgroundJobId: _previousJob, ...semantic } = synced;
       const idempotencyKey = createHash('sha256').update(canonicalJson(semantic)).digest('hex');
       const job = this.options.background.submit(entry.ownerDid, 'conversation.sync', { session: semantic }, this.backgroundKey(entry, idempotencyKey), this.origin(entry, syncOptions?.effectiveScopes));
-      return { ...synced, backgroundJobId: job.id };
+      return { ...synced, backgroundJobId: job.id, acceptedCount: messages.length, duplicateCount, omittedCount };
     }
-    return synced;
+    return { ...synced, acceptedCount: messages.length, duplicateCount, omittedCount };
   }
 
   private origin(entry: ConnectorRegistrationEntry, effectiveScopes?: readonly string[]) {
@@ -1790,11 +1864,44 @@ export class MemoryMcpServer {
         moduleProposal: {
           proposalId: mp.proposalId,
           revision: mp.revision,
+          ...(typeof mp.proposalHash === 'string' ? { proposalHash: mp.proposalHash } : {}),
+          ...(typeof mp.contractHash === 'string' ? { contractHash: mp.contractHash } : {}),
           moduleUri: mp.moduleUri,
           title: mp.title,
           purpose: mp.purpose,
           status: mp.status,
         },
+      };
+    }
+    if (visible.kind === 'memory.propose') {
+      if (visible.status === 'queued' || visible.status === 'running') {
+        return {
+          ...base,
+          memoryState: 'queued',
+          reviewUrl: `${this.site()}/?view=memory`,
+        };
+      }
+      if (visible.status === 'succeeded' && jobResult) {
+        const memoryId = typeof jobResult.memoryId === 'string' ? jobResult.memoryId : undefined;
+        const reviewUrl = memoryId ? `${this.site()}/?view=memory&memory=${encodeURIComponent(memoryId)}` : `${this.site()}/?view=memory`;
+        return {
+          ...base,
+          memoryState: jobResult.status === 'source-forgotten' ? 'dismissed' : 'saved_for_review',
+          ...(memoryId ? { memoryId } : {}),
+          reviewUrl,
+          message: jobResult.status === 'source-forgotten' ? 'This source was forgotten in Briand.' : 'Saved for owner review in Briand.',
+        };
+      }
+    }
+    if (visible.kind === 'conversation.sync' && visible.status === 'succeeded' && jobResult) {
+      return {
+        ...base,
+        ...(typeof jobResult.conversationId === 'string' ? { conversationId: jobResult.conversationId } : {}),
+        ...(typeof jobResult.externalId === 'string' ? { externalId: jobResult.externalId } : {}),
+        ...(typeof jobResult.messageCount === 'number' ? { messageCount: jobResult.messageCount } : {}),
+        ...(typeof jobResult.acceptedCount === 'number' ? { acceptedCount: jobResult.acceptedCount } : {}),
+        ...(typeof jobResult.duplicateCount === 'number' ? { duplicateCount: jobResult.duplicateCount } : {}),
+        ...(typeof jobResult.omittedCount === 'number' ? { omittedCount: jobResult.omittedCount } : {}),
       };
     }
     if (visible.kind === 'capture.records' && visible.status === 'succeeded' && jobResult && Array.isArray(jobResult.records)) {
@@ -2411,7 +2518,46 @@ export class MemoryMcpServer {
           const result = await this.options.background.readConnectorRecords(entry.ownerDid, this.origin(entry, effectiveScopes), waited.result.readRequest);
           return this.presentJobOutcome(waited, result as Record<string, unknown>);
         }
-        return this.presentJobOutcome(waited);
+        const outcome = this.presentJobOutcome(waited);
+        if (waited.kind === 'memory.propose' && waited.status === 'succeeded' && typeof outcome.memoryId === 'string') {
+          try {
+            const live = await this.options.background.data(entry.ownerDid, {
+              operation: 'query',
+              module: ASSISTANT_PROTOCOL_URI,
+              path: 'memory',
+              recordId: outcome.memoryId,
+            });
+            const row = live.records?.[0];
+            if (row && isRecord(row.data)) {
+              const liveStatus = String(row.data.status || 'unreviewed');
+              const link = `${this.site()}/?view=memory&memory=${encodeURIComponent(outcome.memoryId)}`;
+              if (liveStatus === 'confirmed') {
+                return {
+                  ...outcome,
+                  memoryState: 'confirmed',
+                  citationUrl: link,
+                  message: 'Confirmed in Briand memory.',
+                };
+              }
+              if (liveStatus === 'hidden') {
+                return {
+                  ...outcome,
+                  memoryState: 'dismissed',
+                  message: 'Dismissed by the owner in Briand.',
+                };
+              }
+              return {
+                ...outcome,
+                memoryState: 'saved_for_review',
+                reviewUrl: link,
+                message: 'Saved for owner review in Briand.',
+              };
+            }
+          } catch {
+            /* Keep saved_for_review fallback when live status check is unavailable */
+          }
+        }
+        return outcome;
       }
       case 'app_list': {
         if (!this.options.background) throw new MemoryMcpError('Background apps are unavailable.', 503);
@@ -2697,7 +2843,15 @@ export class MemoryMcpServer {
             400,
           );
         }
-        if (synced.backgroundJobId && this.options.background) return this.presentJobOutcome(this.options.background.coordinator.jobs.get(entry.ownerDid, synced.backgroundJobId));
+        if (synced.backgroundJobId && this.options.background) {
+          return {
+            ...this.presentJobOutcome(this.options.background.coordinator.jobs.get(entry.ownerDid, synced.backgroundJobId)),
+            externalId: synced.externalId,
+            acceptedCount: synced.acceptedCount ?? synced.messages?.length ?? 0,
+            duplicateCount: synced.duplicateCount ?? 0,
+            omittedCount: synced.omittedCount ?? 0,
+          };
+        }
         return {
           status: 'conversation-synced',
           sessionId: synced.id,
@@ -2705,6 +2859,9 @@ export class MemoryMcpServer {
           title: synced.title,
           source: synced.source,
           messageCount: synced.messages?.length ?? 0,
+          acceptedCount: synced.acceptedCount ?? synced.messages?.length ?? 0,
+          duplicateCount: synced.duplicateCount ?? 0,
+          omittedCount: synced.omittedCount ?? 0,
           updatedAt: synced.updatedAt,
           message: `Synced "${synced.title}" (${synced.messages?.length ?? 0} messages) to Briand. It is now visible in Briand’s chat sidebar and can be continued there anytime.`,
         };

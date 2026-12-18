@@ -49,7 +49,7 @@ const iso = (time: number) => new Date(time).toISOString();
 const MAX_INPUT_BYTES = 512 * 1024;
 const MAX_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 const MAX_QUEUED_PER_OWNER = 100;
-const referenceKeys = new Set(['id', 'sourceId', 'recordId', 'conversationId', 'sourceConversationId', 'messageId', 'sourceMessageId', 'memoryId', 'conversationKey', 'externalId', 'parentId']);
+const referenceKeys = new Set(['id', 'sourceId', 'recordId', 'conversationId', 'sourceConversationId', 'conversationExternalId', 'messageId', 'sourceMessageId', 'memoryId', 'conversationKey', 'externalId', 'parentId']);
 function sourceReferences(value: unknown, found = new Set<string>()): Set<string> {
   if (Array.isArray(value)) { for (const item of value) sourceReferences(item, found); }
   else if (value && typeof value === 'object') for (const [key, item] of Object.entries(value)) {

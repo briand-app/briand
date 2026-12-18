@@ -122,6 +122,7 @@ export const BRIAND_MCP_PROMPTS: readonly McpPromptSpec[] = [
       const items = clipArg(args.items);
       const canPrepareRecords = scopeAllowsRequirement(grantedScopes, 'module:prepare');
       const canProposeMemory = scopeAllowsRequirement(grantedScopes, 'memory:propose');
+      const canSyncConversations = scopeAllowsRequirement(grantedScopes, 'conversation:sync');
       const parts: string[] = [
         items ? `Save this to Briand: ${items}.` : 'Save the key items or personal facts from our recent messages to Briand.',
       ];
@@ -132,7 +133,12 @@ export const BRIAND_MCP_PROMPTS: readonly McpPromptSpec[] = [
       }
       if (canProposeMemory) {
         parts.push(
-          'For selected durable personal facts, preferences, decisions, or constraints (never raw full transcripts): call memory_propose with items[] and a stable idempotencyKey.',
+          'For selected durable personal facts, preferences, decisions, or constraints (never raw full transcripts; keep a summary with no durable facts as a draft): call memory_propose with items[] and a stable batch idempotencyKey.',
+        );
+      }
+      if (canSyncConversations) {
+        parts.push(
+          'Only use conversation_sync if I explicitly asked to mirror native conversation messages.',
         );
       }
       parts.push(

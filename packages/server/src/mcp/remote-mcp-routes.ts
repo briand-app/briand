@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
@@ -42,7 +42,7 @@ import {
 } from './mcp-server.js';
 import { resultText } from './presentation.js';
 import { BRIAND_MARK_SVG } from './brand.js';
-import { isRecord } from '@briand/shared/record-schema';
+import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 
 /** Handshake versions we answer on initialize; 2026-07-28 clients instead send their version on every request. */
 const HANDSHAKE_MCP_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
@@ -281,17 +281,25 @@ function extractBearerOnly(req: Request): string {
 }
 
 export interface ConnectorConnectionBundle {
-  token: string;
-  expiresAt: string;
   mcpUrl: string;
   baseMcpUrl: string;
   openApiUrl: string;
   claudeCodeCommand: string;
+  codexCommand: string;
+  openCodeCommand: string;
   claudeWebSettingsUrl: string;
   chatGptWebSettingsUrl: string;
   claudeDesktopBundleUrl: string;
   cursorDeepLink: string;
   vscodeDeepLink: string;
+}
+
+export interface ConnectorReplacementImpact {
+  grantGeneration: number;
+  pendingJobs: number;
+  ownedApps: number;
+  collectionCount: number;
+  collections: string[];
 }
 
 function crc32Bytes(buf: Buffer): number {
@@ -369,14 +377,15 @@ function buildStoredZipArchive(files: ReadonlyArray<{ name: string; content: Buf
 }
 
 function buildClaudeDesktopBundleZip(
-  mcpUrl: string,
-  displayName: string,
+  baseUrl: string,
   ext: 'mcpb' | 'dxt',
   tools: ReadonlyArray<{ name: string; description: string }>,
 ): Buffer {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const publicMcpUrl = `${cleanBase}/mcp`;
   const baseFields = {
     name: 'briand',
-    display_name: `Briand (${displayName})`,
+    display_name: 'Briand',
     version: '2.0.0',
     description:
       'Briand, your AI sidekick: your memories and collections from your own Enbox Node, in Claude Desktop.',
@@ -391,7 +400,7 @@ function buildClaudeDesktopBundleZip(
         command: 'node',
         args: ['${__dirname}/server/index.js'],
         env: {
-          ENBOX_MCP_URL: mcpUrl,
+          ENBOX_MCP_URL: publicMcpUrl,
         },
       },
     },
@@ -417,20 +426,116 @@ function buildClaudeDesktopBundleZip(
           ...baseFields,
         };
 
+  // Credential-free OAuth 2.1 PKCE stdio bridge for Claude Desktop (stores user's own tokens locally at 0600).
   const bridgeScript = [
     '#!/usr/bin/env node',
+    'const crypto = require("node:crypto");',
+    'const fs = require("node:fs");',
+    'const http = require("node:http");',
+    'const os = require("node:os");',
+    'const path = require("node:path");',
     'const readline = require("node:readline");',
-    `const MCP_URL = process.env.ENBOX_MCP_URL || ${JSON.stringify(mcpUrl)};`,
+    'const { spawn } = require("node:child_process");',
+    `const MCP_URL = (process.env.ENBOX_MCP_URL || ${JSON.stringify(publicMcpUrl)}).replace(/\\/+$/, "");`,
+    'const ORIGIN = new URL(MCP_URL).origin;',
+    'const STATE_DIR = path.join(os.homedir(), ".briand");',
+    'const TOKEN_PATH = path.join(STATE_DIR, "claude-desktop-oauth.json");',
+    'function loadState() { try { return JSON.parse(fs.readFileSync(TOKEN_PATH, "utf8")); } catch { return null; } }',
+    'function saveState(st) { fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 }); fs.writeFileSync(TOKEN_PATH, JSON.stringify(st, null, 2), { mode: 0o600 }); }',
+    'function openBrowser(url) {',
+    '  const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";',
+    '  const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];',
+    '  try { spawn(cmd, args, { detached: true, stdio: "ignore" }).unref(); } catch {}',
+    '}',
+    'async function discoverOAuth() {',
+    '  const res = await fetch(`${ORIGIN}/.well-known/oauth-authorization-server`);',
+    '  if (!res.ok) throw new Error(`OAuth metadata unavailable (${res.status}).`);',
+    '  return res.json();',
+    '}',
+    'async function refreshTokens(state) {',
+    '  if (!state || !state.refresh_token || !state.client_id) return null;',
+    '  const meta = await discoverOAuth();',
+    '  const res = await fetch(meta.token_endpoint, {',
+    '    method: "POST",',
+    '    headers: { "Content-Type": "application/json" },',
+    '    body: JSON.stringify({ grant_type: "refresh_token", refresh_token: state.refresh_token, client_id: state.client_id, resource: MCP_URL }),',
+    '  });',
+    '  if (!res.ok) return null;',
+    '  const tok = await res.json();',
+    '  const next = { ...state, access_token: tok.access_token, refresh_token: tok.refresh_token || state.refresh_token, expires_at: Date.now() + Number(tok.expires_in || 3600) * 1000 };',
+    '  saveState(next);',
+    '  return next;',
+    '}',
+    'async function runOAuthSignIn() {',
+    '  const meta = await discoverOAuth();',
+    '  const verifier = crypto.randomBytes(32).toString("base64url");',
+    '  const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");',
+    '  const oauthState = crypto.randomBytes(16).toString("base64url");',
+    '  let resolveCode; let rejectCode;',
+    '  const codePromise = new Promise((res, rej) => { resolveCode = res; rejectCode = rej; });',
+    '  const srv = http.createServer((req, res) => {',
+    '    const u = new URL(req.url || "/", "http://127.0.0.1");',
+    '    if (u.pathname !== "/callback") { res.writeHead(404); res.end(); return; }',
+    '    const code = u.searchParams.get("code"); const st = u.searchParams.get("state");',
+    '    if (!code || st !== oauthState) { res.writeHead(400); res.end("Invalid OAuth callback."); rejectCode(new Error("Invalid OAuth state.")); return; }',
+    '    res.writeHead(200, { "Content-Type": "text/plain" }); res.end("Briand is connected. You can close this tab.");',
+    '    resolveCode(code);',
+    '  });',
+    '  await new Promise(r => srv.listen(0, "127.0.0.1", r));',
+    '  const redirectUri = `http://127.0.0.1:${srv.address().port}/callback`;',
+    '  try {',
+    '    const regRes = await fetch(meta.registration_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_name: "Claude Desktop", redirect_uris: [redirectUri] }) });',
+    '    if (!regRes.ok) throw new Error(`OAuth client registration failed (${regRes.status}).`);',
+    '    const reg = await regRes.json();',
+    '    const authUrl = new URL(meta.authorization_endpoint);',
+    '    authUrl.searchParams.set("client_id", reg.client_id);',
+    '    authUrl.searchParams.set("redirect_uri", redirectUri);',
+    '    authUrl.searchParams.set("response_type", "code");',
+    '    authUrl.searchParams.set("code_challenge", challenge);',
+    '    authUrl.searchParams.set("code_challenge_method", "S256");',
+    '    authUrl.searchParams.set("resource", MCP_URL);',
+    '    authUrl.searchParams.set("state", oauthState);',
+    '    openBrowser(authUrl.href);',
+    '    const code = await codePromise;',
+    '    const tokRes = await fetch(meta.token_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ grant_type: "authorization_code", code, client_id: reg.client_id, redirect_uri: redirectUri, code_verifier: verifier, resource: MCP_URL }) });',
+    '    if (!tokRes.ok) throw new Error(`OAuth token exchange failed (${tokRes.status}).`);',
+    '    const tok = await tokRes.json();',
+    '    const next = { client_id: reg.client_id, access_token: tok.access_token, refresh_token: tok.refresh_token, expires_at: Date.now() + Number(tok.expires_in || 3600) * 1000 };',
+    '    saveState(next);',
+    '    return next;',
+    '  } finally { srv.close(); }',
+    '}',
+    'let authPromise = null;',
+    'async function ensureAccessToken(forceRefresh = false) {',
+    '  let st = loadState();',
+    '  if (!forceRefresh && st && st.access_token && Number(st.expires_at || 0) > Date.now() + 30000) return st.access_token;',
+    '  if (!authPromise) {',
+    '    authPromise = (async () => {',
+    '      const refreshed = await refreshTokens(st);',
+    '      if (refreshed) return refreshed.access_token;',
+    '      const signedIn = await runOAuthSignIn();',
+    '      return signedIn.access_token;',
+    '    })().finally(() => { authPromise = null; });',
+    '  }',
+    '  return authPromise;',
+    '}',
     'async function fetchWithRetry(body) {',
+    '  let token = await ensureAccessToken(false);',
     '  for (let attempt = 1; ; attempt++) {',
     '    const res = await fetch(MCP_URL, {',
     '      method: "POST",',
-    '      headers: { "Content-Type": "application/json", "Accept": "application/json" },',
+    '      headers: { "Content-Type": "application/json", "Accept": "application/json", "Authorization": `Bearer ${token}` },',
     '      body,',
     '    });',
-    '    if (res.status === 503 && attempt < 3) {',
+    '    if (res.status === 401 && attempt === 1) {',
     '      await res.arrayBuffer().catch(() => {});',
-    '      await new Promise(r => setTimeout(r, attempt * 1000));',
+    '      token = await ensureAccessToken(true);',
+    '      continue;',
+    '    }',
+    '    if (res.status === 503 && attempt < 3) {',
+    '      const waitSec = Math.min(10, Math.max(1, Number(res.headers.get("retry-after") || attempt)));',
+    '      await res.arrayBuffer().catch(() => {});',
+    '      await new Promise(r => setTimeout(r, waitSec * 1000));',
     '      continue;',
     '    }',
     '    return res;',
@@ -484,31 +589,23 @@ function buildClaudeDesktopBundleZip(
   ]);
 }
 
-async function buildConnectorConnectionBundle(
-  oauthIssuer: OAuthIssuer,
-  baseUrl: string,
-  entry: ConnectorRegistrationEntry,
-): Promise<ConnectorConnectionBundle> {
+function buildPublicOAuthSetupBundle(baseUrl: string): ConnectorConnectionBundle {
   const cleanBase = baseUrl.replace(/\/+$/, '');
-  const minted = await oauthIssuer.mintConnectorAccessToken({
-    entry,
-    resource: `${cleanBase}/mcp`,
-  });
-  const mcpUrl = `${cleanBase}/mcp/c/${minted.accessToken}`;
+  const mcpUrl = `${cleanBase}/mcp`;
   const cursorConfigBase64 = Buffer.from(JSON.stringify({ url: mcpUrl }), 'utf8').toString('base64');
   const vscodePayload = encodeURIComponent(
     JSON.stringify({ name: 'briand', type: 'http', url: mcpUrl }),
   );
   return {
-    token: minted.accessToken,
-    expiresAt: minted.expiresAt,
     mcpUrl,
-    baseMcpUrl: `${cleanBase}/mcp`,
-    openApiUrl: `${mcpUrl}/openapi.json`,
+    baseMcpUrl: mcpUrl,
+    openApiUrl: `${cleanBase}/openapi.json`,
     claudeCodeCommand: `claude mcp add --transport http briand ${mcpUrl}`,
+    codexCommand: `codex mcp add briand --url ${mcpUrl}`,
+    openCodeCommand: `opencode mcp add briand --url ${mcpUrl}`,
     claudeWebSettingsUrl: 'https://claude.ai/settings/connectors',
     chatGptWebSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
-    claudeDesktopBundleUrl: `${mcpUrl}/briand.mcpb`,
+    claudeDesktopBundleUrl: `${cleanBase}/mcp/briand.mcpb`,
     cursorDeepLink: `cursor://anysphere.cursor-deeplink/mcp/install?name=Briand&config=${cursorConfigBase64}`,
     vscodeDeepLink: `vscode:mcp/install?${vscodePayload}`,
   };
@@ -987,20 +1084,11 @@ export function mountRemoteMcpAndOAuthRoutes(
     }),
   );
 
-  // RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC Discovery
+  // RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC Discovery (never embeds personal tokens)
   const sendProtectedResourceMeta = (req: Request, res: Response) => {
     setOAuthCorsHeaders(res);
     const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    const meta = oauthIssuer.getProtectedResourceMetadata(baseUrl);
-    const rawToken = typeof req.params.connectorToken === 'string' ? req.params.connectorToken.trim() : '';
-    if (rawToken && VALID_CONNECTOR_TOKEN_RE.test(rawToken)) {
-      res.json({
-        ...meta,
-        resource: `${baseUrl.replace(/\/+$/, '')}/mcp/c/${rawToken}`,
-      });
-      return;
-    }
-    res.json(meta);
+    res.json(oauthIssuer.getProtectedResourceMetadata(baseUrl));
   };
   const sendOAuthCorsPreflight = (_req: Request, res: Response) => {
     setOAuthCorsHeaders(res);
@@ -2066,11 +2154,165 @@ export function mountRemoteMcpAndOAuthRoutes(
     const toolName = params.name.trim();
     const toolArgs = isRecord(params.arguments) ? params.arguments : {};
 
+    const deriveDecisionDescriptor = (resObj: Record<string, unknown>): { decisionType: string; decisionRound: string } => {
+      if (resObj.status === 'waiting_permission') {
+        return { decisionType: 'permission', decisionRound: canonicalJson(resObj.permissionRequest ?? 'renew') };
+      }
+      if (isRecord(resObj.moduleProposal)) {
+        const mp = resObj.moduleProposal;
+        return {
+          decisionType: 'module_proposal',
+          decisionRound: `${String(mp.proposalId ?? '')}:${String(mp.revision ?? '')}:${String(mp.proposalHash ?? '')}:${String(mp.contractHash ?? '')}`,
+        };
+      }
+      if (Array.isArray(resObj.sharingApprovals)) {
+        return { decisionType: 'sharing', decisionRound: resObj.sharingApprovals.map(String).join(',') };
+      }
+      if (typeof resObj.question === 'string') {
+        return {
+          decisionType: 'clarification',
+          decisionRound: `${String(resObj.questionRound ?? 1)}:${createHash('sha256').update(resObj.question).digest('hex').slice(0, 16)}`,
+        };
+      }
+      return { decisionType: 'review', decisionRound: String(resObj.approvalUrl ?? '') };
+    };
+
+    const inputDigest = createHash('sha256').update(canonicalJson(toolArgs)).digest('hex');
+    const continuationKey = createHash('sha256')
+      .update(
+        canonicalJson({
+          ownerDid: connectorEntry.ownerDid,
+          actorSpiffeId: connectorEntry.spiffeId,
+          grantGeneration: claims.grant_generation,
+          toolName,
+          inputDigest,
+        }),
+      )
+      .digest('hex');
+
     const controller = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) controller.abort();
     };
     res.on('close', onClose);
+
+    // Plan 05: Resolve inputResponses BEFORE invoking the original tool so approvals
+    // never silently re-run side-effecting tools or settle edited proposals / newer questions.
+    if (params.inputResponses !== undefined) {
+      try {
+        const approveResp =
+          isRecord(params.inputResponses) && isRecord(params.inputResponses.approve)
+            ? params.inputResponses.approve
+            : undefined;
+        const action = typeof approveResp?.action === 'string' ? approveResp.action : 'accept';
+        const stored = registry.staging.getInputContinuation(continuationKey);
+        if (
+          !stored ||
+          stored.ownerDid !== connectorEntry.ownerDid ||
+          stored.actorSpiffeId !== connectorEntry.spiffeId ||
+          stored.grantGeneration !== claims.grant_generation
+        ) {
+          if (action === 'decline' || action === 'cancel') {
+            const declined = {
+              status: 'declined',
+              declinedPrompt: true,
+              message: 'Approval prompt closed. Any pending request remains available in Briand Inbox.',
+            };
+            return reply({
+              content: [{ type: 'text', text: declined.message }],
+              structuredContent: declined,
+            });
+          }
+          return reply({
+            isError: true,
+            content: [{ type: 'text', text: 'This approval continuation is no longer active. Check job_status or open the approval link in Briand.' }],
+            structuredContent: { error: 'STALE_CONTINUATION', message: 'This approval continuation is no longer active.' },
+          });
+        }
+
+        if ((stored.status === 'declined' || stored.status === 'cancelled') && stored.outcome) {
+          return reply({
+            content: [{ type: 'text', text: resultText(stored.outcome, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+            structuredContent: stored.outcome,
+          });
+        }
+
+        if (action === 'decline' || action === 'cancel') {
+          const live = await mcpServer.callTool(
+            'job_status',
+            { jobId: stored.jobId, waitSeconds: 0 },
+            { expectedGrantGeneration: claims.grant_generation, grantedScopes, signal: controller.signal },
+          );
+          const declinedOutcome: Record<string, unknown> = {
+            ...live,
+            declinedPrompt: true,
+            message: 'Approval prompt closed. The unsettled request remains visible in Briand Inbox until you approve or cancel it.',
+          };
+          registry.staging.settleInputContinuation(
+            continuationKey,
+            action === 'cancel' ? 'cancelled' : 'declined',
+            declinedOutcome,
+          );
+          return reply({
+            content: [{ type: 'text', text: resultText(declinedOutcome, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+            structuredContent: declinedOutcome,
+          });
+        }
+
+        if (stored.status === 'accepted' && stored.outcome) {
+          return reply({
+            content: [{ type: 'text', text: resultText(stored.outcome, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+            structuredContent: stored.outcome,
+          });
+        }
+
+        const live = await mcpServer.callTool(
+          'job_status',
+          { jobId: stored.jobId, waitSeconds: 0 },
+          { expectedGrantGeneration: claims.grant_generation, grantedScopes, signal: controller.signal },
+        );
+        const liveStatus = String(live.status ?? '');
+        if (liveStatus === 'waiting_permission' || liveStatus === 'waiting_review') {
+          const liveDecision = deriveDecisionDescriptor(live);
+          const stale =
+            liveDecision.decisionType !== stored.decisionType ||
+            liveDecision.decisionRound !== stored.decisionRound;
+          const pendingOutcome: Record<string, unknown> = stale
+            ? {
+                ...live,
+                staleContinuation: true,
+                message: 'The pending request changed before this response arrived. Review the updated request in Briand.',
+              }
+            : {
+                ...live,
+                pendingOwnerDecision: true,
+              };
+          return reply({
+            content: [{ type: 'text', text: resultText(pendingOutcome, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+            structuredContent: pendingOutcome,
+          });
+        }
+
+        if (['succeeded', 'failed', 'cancelled'].includes(liveStatus)) {
+          registry.staging.settleInputContinuation(continuationKey, 'accepted', live);
+        }
+        return reply({
+          content: [{ type: 'text', text: resultText(live, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+          structuredContent: live,
+        });
+      } catch (error) {
+        if (!(error instanceof MemoryMcpError) || error.status === 401 || error.code === 'INSUFFICIENT_SCOPE') {
+          throw error;
+        }
+        return reply({
+          isError: true,
+          content: [{ type: 'text', text: error.message }],
+          structuredContent: { error: error.code ?? 'tool_error', message: error.message },
+        });
+      } finally {
+        res.off('close', onClose);
+      }
+    }
 
     let output: Record<string, unknown>;
     try {
@@ -2094,10 +2336,29 @@ export function mountRemoteMcpAndOAuthRoutes(
       res.off('close', onClose);
     }
 
-    // A client that can open a URL for the user does it now and retries this same call,
-    // which is idempotent; the retry returns the outcome so far instead of asking again.
+    // A client that can open a URL for the user does it now and returns inputResponses;
+    // persist continuation correlation so resume reads authoritative state without repeating the tool.
+    // Never prompt the owner for operator-only waiting_configuration states.
     const urlElicitation = isRecord(clientCapabilities.elicitation) && isRecord(clientCapabilities.elicitation.url);
-    if (stateless && urlElicitation && typeof output.approvalUrl === 'string' && params.inputResponses === undefined) {
+    if (
+      stateless &&
+      urlElicitation &&
+      typeof output.approvalUrl === 'string' &&
+      typeof output.jobId === 'string' &&
+      output.status !== 'waiting_configuration'
+    ) {
+      const decision = deriveDecisionDescriptor(output);
+      registry.staging.saveInputContinuation({
+        continuationKey,
+        ownerDid: connectorEntry.ownerDid,
+        actorSpiffeId: connectorEntry.spiffeId,
+        grantGeneration: claims.grant_generation,
+        toolName,
+        inputDigest,
+        jobId: output.jobId,
+        decisionType: decision.decisionType,
+        decisionRound: decision.decisionRound,
+      });
       return res.json({
         jsonrpc: '2.0',
         id: requestId,
@@ -2240,6 +2501,28 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   });
 
+  const servePublicClaudeDesktopBundle = (req: Request, res: Response, ext: 'dxt' | 'mcpb') => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    if (!applyMcpCorsAndCheckOrigin(req, res)) {
+      return res.status(403).json({
+        error: 'invalid_origin',
+        error_description: 'Request Origin is not allowed for MCP requests.',
+      });
+    }
+    checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
+    const visibleTools = listVisibleMcpTools({
+      background: Boolean(options.background),
+    });
+    const zipBuf = buildClaudeDesktopBundleZip(baseUrl, ext, visibleTools);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="briand.${ext}"`);
+    res.setHeader('Content-Length', String(zipBuf.length));
+    return res.status(200).send(zipBuf);
+  };
+
+  app.get('/mcp/briand.mcpb', (req, res) => servePublicClaudeDesktopBundle(req, res, 'mcpb'));
+  app.get('/mcp/briand.dxt', (req, res) => servePublicClaudeDesktopBundle(req, res, 'dxt'));
+
   const serveClaudeDesktopBundle = async (req: Request, res: Response, ext: 'dxt' | 'mcpb') => {
     const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
     if (!applyMcpCorsAndCheckOrigin(req, res)) {
@@ -2251,15 +2534,14 @@ export function mountRemoteMcpAndOAuthRoutes(
     try {
       checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
       const token = String(req.params.connectorToken || '').trim();
-      const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      const { claims } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
       const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
       const visibleTools = listVisibleMcpTools({
         grantedScopes,
         background: Boolean(options.background),
       });
-      const cleanBase = baseUrl.replace(/\/+$/, '');
-      const mcpUrl = `${cleanBase}/mcp/c/${token}`;
-      const zipBuf = buildClaudeDesktopBundleZip(mcpUrl, connectorEntry.displayName, ext, visibleTools);
+      // Never embed personal bearer tokens inside downloaded desktop archives.
+      const zipBuf = buildClaudeDesktopBundleZip(baseUrl, ext, visibleTools);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Content-Disposition', `attachment; filename="briand.${ext}"`);
       res.setHeader('Content-Length', String(zipBuf.length));
@@ -2348,20 +2630,36 @@ export function mountRemoteMcpAndOAuthRoutes(
           : requireBrowserAccount(req);
       const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
       const connectors = oauthIssuer.connectController.listConnectorsForOwner(ownerDid);
-      // Personal connector URLs embed a fresh bearer token, so mint them only for
-      // the page that shows them (`?connections=1`), never for background refreshes.
+      const publicSetup = buildPublicOAuthSetupBundle(baseUrl);
+      // Credential-free OAuth setup bundle: never mint bearer tokens during listing or UI refresh.
       const connections: Record<string, ConnectorConnectionBundle> = {};
-      for (const conn of req.query.connections === '1' ? connectors : []) {
+      const impacts: Record<string, ConnectorReplacementImpact> = {};
+      const ownerApps = options.background
+        ? await options.background.apps(ownerDid).then(r => r.apps).catch(() => [])
+        : [];
+      for (const conn of connectors) {
         if (!conn.revokedAt) {
-          try {
-            connections[conn.clientId] = await buildConnectorConnectionBundle(
-              oauthIssuer,
-              baseUrl,
-              conn,
-            );
-          } catch {
-            /* Skip if bundle cannot be minted */
-          }
+          connections[conn.clientId] = publicSetup;
+          const pendingJobs = options.background
+            ? options.background.coordinator.jobs.actorJobs(ownerDid, conn.spiffeId).length
+            : 0;
+          const ownedApps = options.background
+            ? ownerApps.filter(app =>
+                options.background!.connectorOwnsApp(
+                  ownerDid,
+                  { channel: 'mcp', actorId: conn.spiffeId, grantGeneration: conn.grantGeneration },
+                  app,
+                ),
+              ).length
+            : 0;
+          const collections = Object.keys(conn.moduleAccess ?? {});
+          impacts[conn.clientId] = {
+            grantGeneration: conn.grantGeneration,
+            pendingJobs,
+            ownedApps,
+            collectionCount: collections.length,
+            collections,
+          };
         }
       }
       const serverProposals = registry.staging.listProposalsForOwner(ownerDid, {
@@ -2372,7 +2670,9 @@ export function mountRemoteMcpAndOAuthRoutes(
       });
       res.json({
         connectors,
+        setup: publicSetup,
         connections,
+        impacts,
         unreviewedProposals: serverProposals.map(p => p.memory),
         serverProposals,
         preparedDrafts,
@@ -2415,8 +2715,8 @@ export function mountRemoteMcpAndOAuthRoutes(
             ? (body.delegatedGrant as Record<string, unknown>)
             : { scope: 'connector-delegated' },
       });
-      const connection = await buildConnectorConnectionBundle(oauthIssuer, baseUrl, entry);
-      res.status(201).json({ connector: entry, connection });
+      const connection = buildPublicOAuthSetupBundle(baseUrl);
+      res.status(201).json({ connector: entry, connection, setup: connection });
     } catch (err) {
       if (err instanceof OAuthEnrollmentError) {
         return next(new TurnError(err.status, err.message));
@@ -2434,8 +2734,8 @@ export function mountRemoteMcpAndOAuthRoutes(
       if (!entry || entry.ownerDid !== ownerDid || entry.revokedAt) {
         throw new TurnError(404, 'Active connector registration entry not found.');
       }
-      const connection = await buildConnectorConnectionBundle(oauthIssuer, baseUrl, entry);
-      res.json({ connector: entry, connection });
+      const connection = buildPublicOAuthSetupBundle(baseUrl);
+      res.json({ connector: entry, connection, setup: connection });
     } catch (err) {
       next(err);
     }
@@ -2565,8 +2865,8 @@ export function mountRemoteMcpAndOAuthRoutes(
         },
       });
 
-      const connection = await buildConnectorConnectionBundle(oauthIssuer, baseUrl, connector);
-      res.json({ connector, connection });
+      const connection = buildPublicOAuthSetupBundle(baseUrl);
+      res.json({ connector, connection, setup: connection });
     } catch (err) {
       if (err instanceof WalletConnectError) {
         return res.status(err.status).json({ error: err.message, code: err.code });

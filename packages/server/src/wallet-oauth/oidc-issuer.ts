@@ -109,6 +109,8 @@ export interface OAuthIssuerOptions {
   didResolver?: ConnectAuthenticationResolver;
   didDhtNetwork?: DidDhtNetworkConfig;
   now?: () => number;
+  /** Access-token lifetime in seconds, tuned independently of the underlying wallet grant (no 30-day floor). */
+  accessTokenTtlSeconds?: number;
   fetchImpl?: typeof fetch;
   fetchFn?: typeof fetch;
   lookupImpl?: DnsLookupFn;
@@ -129,6 +131,7 @@ export class OAuthIssuer {
   readonly production: boolean;
   readonly hasPinnedIssuerUrl: boolean;
   private readonly now: () => number;
+  private readonly accessTokenTtlSeconds?: number;
   readonly issuerUrl: string;
   private inSyncTx = false;
   private readonly revocationListeners = new Set<(ownerDid: string, entryId: string) => void>();
@@ -160,6 +163,7 @@ export class OAuthIssuer {
   constructor(options: OAuthIssuerOptions = {}) {
     this.production = Boolean(options.production);
     this.now = options.now ?? Date.now;
+    this.accessTokenTtlSeconds = options.accessTokenTtlSeconds;
     this.hasPinnedIssuerUrl = Boolean(options.issuerUrl && options.issuerUrl.trim());
     this.issuerUrl = (options.issuerUrl || 'https://enbox.id').replace(/\/+$/, '');
 
@@ -1017,7 +1021,8 @@ export class OAuthIssuer {
     grantFamilyId: string;
   }): Promise<TokenResponse> {
     const nowSec = Math.floor(this.now() / 1000);
-    const expiresIn = Math.max(input.entry.defaultTtlSeconds || 0, 30 * 86_400);
+    const configuredTtl = this.accessTokenTtlSeconds ?? (input.entry.defaultTtlSeconds > 0 ? input.entry.defaultTtlSeconds : 3600);
+    const expiresIn = Math.max(60, Math.min(configuredTtl, 86_400));
     const effectiveClientId = input.oauthClientId || input.entry.clientId;
     const claims: OAuthAccessTokenClaims = {
       iss: this.issuerUrl,

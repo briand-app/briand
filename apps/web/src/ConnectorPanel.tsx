@@ -58,17 +58,25 @@ interface PreparedModuleDraft {
 }
 
 interface ConnectorConnectionBundle {
-  token: string;
-  expiresAt: string;
   mcpUrl: string;
   baseMcpUrl: string;
   openApiUrl: string;
   claudeCodeCommand: string;
+  codexCommand?: string;
+  openCodeCommand?: string;
   claudeWebSettingsUrl?: string;
   chatGptWebSettingsUrl?: string;
   claudeDesktopBundleUrl?: string;
   cursorDeepLink?: string;
   vscodeDeepLink?: string;
+}
+
+interface ConnectorReplacementImpact {
+  grantGeneration: number;
+  pendingJobs: number;
+  ownedApps: number;
+  collectionCount: number;
+  collections: string[];
 }
 
 interface QuickConnectPreset {
@@ -131,7 +139,9 @@ const QUICK_CONNECT_PRESETS: readonly QuickConnectPreset[] = [
 
 interface ConnectorsApiResponse {
   connectors: ConnectorRegistrationEntry[];
+  setup?: ConnectorConnectionBundle;
   connections?: Record<string, ConnectorConnectionBundle>;
+  impacts?: Record<string, ConnectorReplacementImpact>;
   unreviewedProposals?: Memory[];
   serverProposals?: ServerStagedProposal[];
   preparedDrafts?: PreparedModuleDraft[];
@@ -244,6 +254,9 @@ export function ConnectorPanel({
   const [enrollBusy, setEnrollBusy] = useState(false);
 
   const [quickBusyClientId, setQuickBusyClientId] = useState<string | null>(null);
+  const [publicSetup, setPublicSetup] = useState<ConnectorConnectionBundle | null>(null);
+  const [impactsByClient, setImpactsByClient] = useState<Record<string, ConnectorReplacementImpact>>({});
+  const [replaceConfirmed, setReplaceConfirmed] = useState(false);
   const [connectionBundlesByClient, setConnectionBundlesByClient] = useState<
     Record<string, ConnectorConnectionBundle>
   >({});
@@ -256,9 +269,9 @@ export function ConnectorPanel({
 
   const defaultEnboxPromptSnippet = [
     'Use my Briand connector as my default memory and personal data layer:',
-    '1. Call `memory_recall` when personal context helps, and `memory_propose` whenever I share a durable fact, preference, decision, or constraint.',
+    '1. Call `memory_recall` when personal context helps. When I share durable facts, preferences, decisions, or constraints, propose only those selected items with `memory_propose` (`items` + a stable batch `idempotencyKey`; never send raw transcripts).',
     '2. To save or update structured items (bills, tasks, events, contacts, workouts, watchlists, documents), call `protocol_list` to find the collection and its fields, then send one `record_prepare` batch with my words as `sourceText`.',
-    '3. Mirror substantial conversations to Briand with `conversation_sync` so I can search and continue them later.',
+    '3. Only call `conversation_sync` when I explicitly ask to mirror a conversation transcript to Briand.',
   ].join('\n');
 
   async function copyValue(key: string, text: string): Promise<boolean> {
@@ -394,6 +407,10 @@ export function ConnectorPanel({
       // setup links are minted on demand via POST /connectors/:entryId/token.
       const data = await gatewayApi<ConnectorsApiResponse>('/connectors');
       setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
+      if (data.setup) setPublicSetup(data.setup);
+      if (data.impacts && typeof data.impacts === 'object') {
+        setImpactsByClient(data.impacts);
+      }
       if (data.connections && typeof data.connections === 'object') {
         setConnectionBundlesByClient(prev => ({
           ...prev,
@@ -686,15 +703,20 @@ export function ConnectorPanel({
     return <section className="page-section" aria-labelledby="add-tool-heading">
       <div className="section-heading"><div>
         <h2 id="add-tool-heading">Add Briand to your AI tools</h2>
-        <p>One click creates a personal link for that tool. Paste it once and your memory comes with you.</p>
+        <p>Connect with OAuth 2.1 using the public Briand MCP endpoint — no bearer tokens embedded in setup links or files.</p>
       </div></div>
+      {publicSetup && (
+        <div className="card" style={{ marginBottom: '1rem' }} data-testid="public-oauth-setup-bar">
+          {renderCopyField('Briand MCP server URL (OAuth 2.1)', publicSetup.baseMcpUrl, 'public-mcp-url', 'Copy URL', 'Public OAuth MCP Server URL')}
+        </div>
+      )}
       <div className="card-grid">
         {QUICK_CONNECT_PRESETS.map(preset => {
           const existing = activeConnectors.find(c => c.clientId === preset.clientId);
-          const bundle = connectionBundlesByClient[preset.clientId];
+          const bundle = connectionBundlesByClient[preset.clientId] ?? publicSetup ?? undefined;
           const isBusy = quickBusyClientId === preset.clientId;
           const justCopied = copiedKey === `quick-${preset.clientId}`;
-          const dxtUrl = bundle?.claudeDesktopBundleUrl || (bundle?.mcpUrl ? `${bundle.mcpUrl}/briand.mcpb` : undefined);
+          const dxtUrl = bundle?.claudeDesktopBundleUrl;
           return <div key={preset.clientId} className={`tool-card ${existing ? 'connected' : ''}`} data-testid={`quick-connect-${preset.clientId}`}>
             <div className="tool-card-header">
               <strong>{preset.displayName}</strong>
@@ -743,52 +765,52 @@ export function ConnectorPanel({
     const isClaude = connector.clientId.toLowerCase().includes('claude');
     const isCursor = connector.clientId.toLowerCase().includes('cursor');
     const client = connector.clientId.toLowerCase();
-    const openCodeCommand = `opencode mcp add briand --url ${connection.mcpUrl}`;
+    const mcpEndpoint = connection.baseMcpUrl || connection.mcpUrl;
+    const openCodeCommand = connection.openCodeCommand || `opencode mcp add briand --url ${mcpEndpoint}`;
+    const codexCommand = connection.codexCommand || `codex mcp add briand --url ${mcpEndpoint}`;
     const webTargetUrl = isClaude
       ? connection.claudeWebSettingsUrl || 'https://claude.ai/settings/connectors'
       : isChatGpt
         ? connection.chatGptWebSettingsUrl || 'https://chatgpt.com/#settings/Connectors'
         : QUICK_CONNECT_PRESETS.find(preset => preset.clientId === client)?.webSettingsUrl;
-    const dxtUrl = connection.claudeDesktopBundleUrl || `${connection.mcpUrl}/briand.mcpb`;
-    const desktopJson = JSON.stringify({ mcpServers: { briand: { url: connection.mcpUrl } } }, null, 2);
+    const dxtUrl = connection.claudeDesktopBundleUrl || `${mcpEndpoint.replace(/\/+$/, '')}/briand.mcpb`;
+    const desktopJson = JSON.stringify({ mcpServers: { briand: { url: mcpEndpoint } } }, null, 2);
     const urlCopied = setupCopied || copiedKey === 'mcp-url' || copiedKey === `quick-${connector.clientId}`;
 
     return <section className="setup-card" data-testid="connector-setup-card" aria-label={`Finish setting up ${connector.displayName}`}>
       <div className="setup-card-header">
-        <strong><Check size={16} /> {urlCopied ? `${connector.displayName} is ready — your link is copied` : `${connector.displayName} is ready — copy your link below`}</strong>
+        <strong><Check size={16} /> {urlCopied ? `${connector.displayName} is ready — Briand server URL copied` : `${connector.displayName} is ready — connect with OAuth below`}</strong>
         <button type="button" className="text-button" onClick={() => { setActiveConnection(null); setSetupCopied(false); }}>Done</button>
       </div>
       {isClaude ? <ol>
         <li>In Claude, choose <strong>Add custom connector</strong> and name it <strong>Briand</strong>.</li>
-        <li>Paste the link into <strong>MCP Server URL</strong>. Leave authentication and request headers empty — your sign-in is already part of the link.</li>
-        <li>Select <strong>Add</strong>.</li>
+        <li>Paste the Briand MCP URL below and select <strong>Add</strong>.</li>
+        <li>Sign in with your Enbox Wallet when Claude opens Briand&apos;s OAuth prompt.</li>
       </ol> : isChatGpt ? <ol>
         <li>In ChatGPT open <strong>Settings → Apps → Advanced settings</strong> and turn on <strong>Developer mode</strong>.</li>
-        <li>Back in <strong>Apps</strong>, choose <strong>Create app</strong>, name it <strong>Briand</strong> and paste the link as the MCP server URL.</li>
-        <li>Choose <strong>No authentication</strong> (your sign-in is in the link), confirm you trust it, and create it.</li>
-        <li>In a chat, turn on <strong>Briand</strong> from the <strong>+</strong> menu.</li>
+        <li>Back in <strong>Apps</strong>, choose <strong>Create app</strong>, name it <strong>Briand</strong>, paste the Briand MCP URL, and choose <strong>OAuth</strong>.</li>
+        <li>Complete wallet approval when prompted, then turn on <strong>Briand</strong> in a chat from the <strong>+</strong> menu.</li>
       </ol> : client === 'gemini' ? <ol>
-        <li>In Gemini on the web, open <strong>Settings &amp; help → Connected apps</strong> (under Personal Intelligence on some accounts).</li>
-        <li>Choose <strong>Add a custom app</strong>, paste the link and select <strong>Next</strong>.</li>
-        <li>In a prompt, type <strong>@Briand</strong> to use it. Custom apps aren't available on every Google account yet.</li>
+        <li>In Gemini on the web, open <strong>Settings &amp; help → Connected apps</strong>.</li>
+        <li>Choose <strong>Add a custom app</strong>, paste the Briand MCP URL, and complete OAuth sign-in.</li>
       </ol> : client === 'grok' ? <ol>
-        <li>In Grok's connectors page, choose <strong>New connector → Custom</strong>.</li>
-        <li>Name it <strong>Briand</strong> and paste the link as the server URL. No other sign-in is needed.</li>
+        <li>In Grok&apos;s connectors page, choose <strong>New connector → Custom</strong>.</li>
+        <li>Name it <strong>Briand</strong>, paste the Briand MCP URL, and finish OAuth sign-in.</li>
       </ol> : client === 'opencode' ? <ol>
         <li>Run this in your terminal: <code>{openCodeCommand}</code></li>
-        <li>Or add it to <code>opencode.json</code> under <code>mcp.servers.briand</code> with <code>"type": "remote"</code>, the link as <code>"url"</code> and <code>"oauth": false</code>.</li>
+        <li>Complete OAuth sign-in in your browser; OpenCode stores and refreshes its own token.</li>
       </ol> : isCursor ? <ol>
-        <li>Select <strong>Install in Cursor</strong> below, or paste the link into your editor's MCP settings.</li>
+        <li>Select <strong>Install in Cursor</strong> below (or copy the MCP URL), then approve OAuth sign-in when Cursor connects.</li>
       </ol> : <ol>
-        <li>Paste the link below into {connector.displayName}'s MCP settings.</li>
+        <li>Paste the Briand MCP URL below into {connector.displayName}&apos;s MCP settings and complete OAuth sign-in.</li>
       </ol>}
 
       <label className="field">
-        Your personal connector link
+        Briand MCP server URL (OAuth 2.1 — no embedded secrets)
         <span className="code-field">
-          <input readOnly aria-label="Personal MCP URL" value={connection.mcpUrl} onClick={e => e.currentTarget.select()} />
-          <button type="button" className="button primary small" onClick={() => void copyValue('mcp-url', connection.mcpUrl)}>
-            {urlCopied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}
+          <input readOnly aria-label="Briand MCP URL" value={mcpEndpoint} onClick={e => e.currentTarget.select()} />
+          <button type="button" className="button primary small" onClick={() => void copyValue('mcp-url', mcpEndpoint)}>
+            {urlCopied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy URL</>}
           </button>
         </span>
       </label>
@@ -802,27 +824,28 @@ export function ConnectorPanel({
         </span>
       </label>}
       <div className="card-actions">
-        {webTargetUrl && <a href={webTargetUrl} target="_blank" rel="noopener noreferrer" className="button secondary" onClick={() => void copyValue('mcp-url', connection.mcpUrl)}>
+        {webTargetUrl && <a href={webTargetUrl} target="_blank" rel="noopener noreferrer" className="button secondary" onClick={() => void copyValue('mcp-url', mcpEndpoint)}>
           <ExternalLink size={14} /> Open {connector.displayName}
         </a>}
-        {isClaude && <a href={dxtUrl} download="briand.mcpb" className="button secondary"><Download size={14} /> Claude Desktop extension</a>}
+        {isClaude && <a href={dxtUrl} download="briand.mcpb" className="button secondary"><Download size={14} /> Claude Desktop extension (.mcpb)</a>}
         {isCursor && connection.cursorDeepLink && <a href={connection.cursorDeepLink} className="button secondary"><ExternalLink size={14} /> Install in Cursor</a>}
         {isCursor && connection.vscodeDeepLink && <a href={connection.vscodeDeepLink} className="button secondary"><ExternalLink size={14} /> Install in VS Code</a>}
       </div>
       {isChatGpt && <details>
         <summary>Use a Custom GPT instead</summary>
-        <p className="field-hint">Create a GPT, open Configure → Actions → Import from URL, paste this link and set authentication to None. Then mention @Briand in any chat.</p>
-        {renderCopyField('Custom GPT action URL', connection.openApiUrl, 'openapi-url', 'Copy', 'OpenAPI Action URL')}
+        <p className="field-hint">Create a GPT, open Configure → Actions → Import from URL, paste this public OpenAPI URL, and choose OAuth 2.1 authentication.</p>
+        {renderCopyField('Custom GPT OpenAPI URL', connection.openApiUrl, 'openapi-url', 'Copy', 'OpenAPI Action URL')}
       </details>}
       <details>
-        <summary>Developer options</summary>
+        <summary>CLI &amp; editor setup (OAuth 2.1)</summary>
         {renderCopyField('Claude Code command', connection.claudeCodeCommand, 'cli-cmd', 'Copy', 'Claude Code CLI command')}
-        {renderCopyField('OAuth server URL (sign in each time instead)', connection.baseMcpUrl, 'oauth-mcp-url', 'Copy', 'OAuth MCP Server URL')}
+        {renderCopyField('Codex command', codexCommand, 'codex-cmd', 'Copy', 'Codex CLI command')}
+        {renderCopyField('OpenCode command', openCodeCommand, 'opencode-dev-cmd', 'Copy', 'OpenCode CLI command')}
         <div className="card-actions">
           <button type="button" className="text-button" onClick={() => void copyValue('desktop-json', desktopJson)}>{copyLabel('desktop-json', 'Copy JSON config for Cursor or Claude Desktop')}</button>
         </div>
       </details>
-      <p className="field-hint">Anyone with this link can use Briand with your memory. Disconnect the tool below to turn the link off immediately.</p>
+      <p className="field-hint">This URL contains no personal tokens. Each tool signs in with OAuth 2.1 PKCE and refreshes automatically; revoking below cuts off access immediately.</p>
     </section>;
   }
 
@@ -833,12 +856,42 @@ export function ConnectorPanel({
       </button>;
     }
     if (!enrollChallenge) {
+      const normalizedClientId = enrollClientId.trim();
+      const existingSameClient = activeConnectors.find(c => c.clientId === normalizedClientId);
+      const impact = existingSameClient ? impactsByClient[existingSameClient.clientId] : undefined;
       return <form onSubmit={e => void handleStartWalletEnroll(e)} className="form-stack">
         <h3>Approve a tool with your wallet</h3>
         <div className="form-row">
-          <label className="field">Tool ID<input aria-label="Tool client ID" placeholder="claude-code" value={enrollClientId} onChange={e => setEnrollClientId(e.target.value)} maxLength={64} /></label>
+          <label className="field">Tool ID<input aria-label="Tool client ID" placeholder="claude-code" value={enrollClientId} onChange={e => { setEnrollClientId(e.target.value); setReplaceConfirmed(false); }} maxLength={64} /></label>
           <label className="field">Display name<input aria-label="Tool display name" placeholder="Claude Code" value={enrollDisplayName} onChange={e => setEnrollDisplayName(e.target.value)} maxLength={120} /></label>
         </div>
+        {existingSameClient && (
+          <div className="inline-warning" role="alert" data-testid="connector-replacement-impact">
+            <strong>Replacing active connection “{existingSameClient.displayName}” (generation v{existingSameClient.grantGeneration} → v{existingSameClient.grantGeneration + 1})</strong>
+            <p className="field-hint">
+              Normal OAuth token refresh keeps the same generation without disrupting running work. Re-enrolling the same Tool ID changes its generation:
+              {' '}{impact ? `${impact.pendingJobs} pending job(s), ${impact.ownedApps} tool-owned app(s), and ${impact.collectionCount} approved collection(s)` : 'existing pending jobs and collection approvals'} will belong to the previous generation.
+              You keep full access to all prior apps in Briand, and the replacement cannot claim earlier generation work.
+            </p>
+            <div className="card-actions">
+              <label className="checkbox-field">
+                <input type="checkbox" checked={replaceConfirmed} onChange={e => setReplaceConfirmed(e.target.checked)} />
+                <span>I understand and want to replace {existingSameClient.displayName}</span>
+              </label>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  setEnrollClientId(`${normalizedClientId}-2`.slice(0, 64));
+                  setEnrollDisplayName(`${enrollDisplayName.trim() || normalizedClientId} (2)`.slice(0, 120));
+                  setReplaceConfirmed(false);
+                }}
+              >
+                Use a separate parallel Tool ID instead
+              </button>
+            </div>
+          </div>
+        )}
         <details>
           <summary className="text-button">Permissions &amp; memory kinds</summary>
           <div className="module-checklist" data-testid="enroll-scope-checklist">
@@ -896,7 +949,7 @@ export function ConnectorPanel({
           </div>
         </details>
         <div className="card-actions">
-          <button type="submit" className="button primary" disabled={enrollBusy}>
+          <button type="submit" className="button primary" disabled={enrollBusy || (Boolean(existingSameClient) && !replaceConfirmed)}>
             {enrollBusy ? <LoaderCircle size={14} className="spin" /> : <Wallet size={14} />} Start wallet approval
           </button>
           <button type="button" className="text-button" onClick={() => setShowEnrollForm(false)}>Cancel</button>

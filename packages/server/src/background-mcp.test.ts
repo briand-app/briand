@@ -67,8 +67,12 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const bundleResponse = await jsonPost(base+'/api/connectors/'+entry.entryId+'/token',{},token);
     assert.equal(bundleResponse.status,200);
     const { connection } = await bundleResponse.json();
+    assert.equal(connection.mcpUrl, `${base}/mcp`, 'setup bundle returns credential-free public /mcp endpoint');
+    assert.equal(connection.token, undefined, 'setup bundle embeds no bearer token');
+    const minted = await issuer.mintConnectorAccessToken({ entry, resource: `${base}/mcp` });
+    const mcpToken = minted.accessToken;
     const rpcCall = async (name: string, args: Record<string,unknown>) => {
-      const response = await jsonPost(connection.mcpUrl,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}});
+      const response = await jsonPost(connection.mcpUrl,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},mcpToken);
       const body = await response.json();
       assert.equal(response.status, 200, String(body.error_description ?? body.error ?? 'MCP read').slice(0, 500));
       return body.result.structuredContent;
@@ -229,7 +233,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       { protocol: budgets, data: { name: 'Food', repeats: 'monthly', currency: 'USD', limit: { amount: '1200', currency: 'USD' } } },
     ];
     const call = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>) =>
-      (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) } })).json();
+      (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) } }, mcpToken)).json();
     const bad = await call('record_prepare', { items: [{ ...items[0], data: { ...items[0].data, state: 'overdue' } }], sourceText: expenses, idempotencyKey: 'bad-bill' });
     assert.equal(bad.result.isError, true);
     assert.match(bad.result.content[0].text, /Nothing was saved.*state must be one of due, partially-paid, paid/);
@@ -253,24 +257,25 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     assert.equal(asked.result.inputRequests.approve.params.mode, 'url');
     assert.equal(asked.result.inputRequests.approve.params.url, waiting.structuredContent.approvalUrl);
     const retried = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'record_prepare',
-      arguments: { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' }, inputResponses: { approve: { action: 'accept' } }, _meta: modern } })).json();
+      arguments: { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' }, inputResponses: { approve: { action: 'accept' } }, _meta: modern } }, mcpToken)).json();
     assert.equal(retried.result.resultType, 'complete');
     assert.equal(retried.result.structuredContent.jobId, mixed.jobId, 'the retry reports the same request, never a second save');
+    assert.equal(retried.result.structuredContent.pendingOwnerDecision, true, 'acceptance before wallet decision still shows pending');
 
     // Hosts that render MCP Apps find the card; every tool has a human title.
-    const listed = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 9, method: 'tools/list' })).json();
+    const listed = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 9, method: 'tools/list' }, mcpToken)).json();
     const prepare = listed.result.tools.find((tool: { name: string }) => tool.name === 'record_prepare');
     assert.equal(prepare.title, 'Save to Enbox');
     assert.ok(listed.result.tools.every((tool: { title?: string }) => tool.title));
     assert.equal(JSON.stringify(prepare.inputSchema).includes('oneOf'), false, 'no top-level oneOf, which some hosts reject');
-    const card = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 10, method: 'resources/read', params: { uri: prepare._meta.ui.resourceUri } })).json();
+    const card = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 10, method: 'resources/read', params: { uri: prepare._meta.ui.resourceUri } }, mcpToken)).json();
     assert.equal(card.result.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.match(card.result.contents[0].text, /ui\/update-model-context/);
-    const init = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 11, method: 'initialize', params: { protocolVersion: '2025-11-25' } })).json();
+    const init = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 11, method: 'initialize', params: { protocolVersion: '2025-11-25' } }, mcpToken)).json();
     assert.equal(init.result.protocolVersion, '2025-11-25');
     assert.ok(init.result.capabilities.extensions['io.modelcontextprotocol/ui']);
     assert.ok(init.result.instructions.indexOf('record_prepare') < 512, 'the save flow is in the part every client keeps');
-    const discover = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 12, method: 'server/discover', params: { _meta: modern } })).json();
+    const discover = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 12, method: 'server/discover', params: { _meta: modern } }, mcpToken)).json();
     assert.ok(discover.result.supportedVersions.includes('2026-07-28'));
     assert.equal(discover.result.resultType, 'complete');
   } finally {
