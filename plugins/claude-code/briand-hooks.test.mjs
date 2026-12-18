@@ -1,0 +1,436 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import {
+  computeStatus,
+  coordinateAccessTokenRefresh,
+  flushPendingProposals,
+  readTranscriptEntriesDelta,
+  runHookFromPayload,
+} from './scripts/briand-hooks.mjs';
+
+function makeJwt(claims) {
+  const header = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'at+jwt' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  return `${header}.${payload}.sig`;
+}
+
+function writeJson(path, value) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify(value, null, 2), { mode: 0o600 });
+}
+
+test('computeStatus reports disabled, recall-only, capture-enabled, expired, and reconnect-required states', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-status-'));
+  try {
+    const now = 1_800_000_000_000;
+    const baseAuth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'c1',
+      authEpoch: 'e1',
+      ownerDid: 'did:example:u1',
+      connectorEntryId: 'conn-1',
+      grantGeneration: 1,
+      accessToken: makeJwt({ sub: 'did:example:u1', scope: 'memory:read', exp: Math.floor(now / 1000) + 600 }),
+      scope: 'memory:read',
+    };
+
+    // 1. Disabled & unauthenticated
+    const s0 = computeStatus(dir, now);
+    assert.equal(s0.enabled, false);
+    assert.equal(s0.authenticated, false);
+    assert.equal(s0.recallReady, false);
+    assert.equal(s0.captureReady, false);
+
+    // 2. Recall-only enabled
+    writeJson(join(dir, 'config.json'), { enabled: true });
+    writeJson(join(dir, 'auth.json'), baseAuth);
+    const s1 = computeStatus(dir, now);
+    assert.equal(s1.recallReady, true);
+    assert.equal(s1.captureReady, false);
+    assert.deepEqual(s1.missingScopes, ['memory:propose', 'offline_access']);
+
+    // 3. Capture-enabled
+    writeJson(join(dir, 'auth.json'), {
+      ...baseAuth,
+      accessToken: makeJwt({ sub: 'did:example:u1', scope: 'memory:read memory:propose offline_access', exp: Math.floor(now / 1000) + 600 }),
+      scope: 'memory:read memory:propose offline_access',
+    });
+    const s2 = computeStatus(dir, now);
+    assert.equal(s2.recallReady, true);
+    assert.equal(s2.captureReady, true);
+    assert.deepEqual(s2.missingScopes, []);
+
+    // 4. Expired
+    writeJson(join(dir, 'auth.json'), {
+      ...baseAuth,
+      accessToken: makeJwt({ sub: 'did:example:u1', scope: 'memory:read memory:propose', exp: Math.floor(now / 1000) - 60 }),
+      scope: 'memory:read memory:propose',
+    });
+    const s3 = computeStatus(dir, now);
+    assert.equal(s3.tokenExpired, true);
+
+    // 5. Reconnect required
+    writeJson(join(dir, 'auth.json'), {
+      ...baseAuth,
+      reconnectRequired: true,
+      reconnectReason: 'interrupted_refresh',
+    });
+    const s4 = computeStatus(dir, now);
+    assert.equal(s4.reconnectRequired, true);
+    assert.equal(s4.recallReady, false);
+    assert.equal(s4.captureReady, false);
+    assert.match(s4.nextStep, /interrupted_refresh/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cross-process refresh lock serializes refresh, reuses result, bounds waiter, handles pre-send vs interrupted_refresh, stale lock, logout, and epoch change', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-refresh-'));
+  try {
+    const authPath = join(dir, 'auth.json');
+    const now = 1_800_000_000_000;
+    const oldToken = makeJwt({ sub: 'did:example:u1', exp: Math.floor(now / 1000) + 10 });
+    const newToken = makeJwt({ sub: 'did:example:u1', exp: Math.floor(now / 1000) + 3600 });
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'client-r1',
+      authEpoch: 'epoch-A',
+      accessToken: oldToken,
+      refreshToken: 'rt-1',
+      scope: 'memory:read memory:propose offline_access',
+    };
+    writeJson(authPath, auth);
+
+    // 1. Two simultaneous calls perform exactly one refresh; second reuses rotated credentials
+    let fetchCalls = 0;
+    const slowOnceFetch = async () => {
+      fetchCalls += 1;
+      await new Promise(r => setTimeout(r, 80));
+      return new Response(JSON.stringify({ access_token: newToken, refresh_token: 'rt-2' }), { status: 200 });
+    };
+    const [r1, r2] = await Promise.all([
+      coordinateAccessTokenRefresh(authPath, auth, { stateDir: dir, now: () => now, fetchImpl: slowOnceFetch }),
+      coordinateAccessTokenRefresh(authPath, auth, { stateDir: dir, now: () => now, fetchImpl: slowOnceFetch }),
+    ]);
+    assert.equal(fetchCalls, 1);
+    assert.deepEqual([r1.status, r2.status].sort(), ['refreshed', 'reused']);
+
+    // 2. Foreground waiter times out without cancelling owner
+    const realNow = () => Date.now();
+    const realExpToken = makeJwt({ sub: 'did:example:u1', exp: Math.floor(Date.now() / 1000) + 10 });
+    const realNewToken = makeJwt({ sub: 'did:example:u1', exp: Math.floor(Date.now() / 1000) + 3600 });
+    const realAuth = { ...auth, accessToken: realExpToken };
+    writeJson(authPath, realAuth);
+    let ownerFinished = false;
+    const ownerFetch = async () => {
+      await new Promise(r => setTimeout(r, 250));
+      ownerFinished = true;
+      return new Response(JSON.stringify({ access_token: realNewToken, refresh_token: 'rt-3' }), { status: 200 });
+    };
+    const ownerPromise = coordinateAccessTokenRefresh(authPath, realAuth, {
+      stateDir: dir,
+      now: realNow,
+      fetchImpl: ownerFetch,
+      ownerTimeoutMs: 5_000,
+    });
+    await new Promise(r => setTimeout(r, 20));
+    const waiterRes = await coordinateAccessTokenRefresh(authPath, realAuth, {
+      stateDir: dir,
+      now: realNow,
+      fetchImpl: ownerFetch,
+      waiterTimeoutMs: 60,
+    });
+    assert.equal(waiterRes.status, 'wait_timeout');
+    const ownerRes = await ownerPromise;
+    assert.equal(ownerFinished, true);
+    assert.equal(ownerRes.status, 'refreshed');
+
+    // 3. Definite pre-send failure clears refreshInFlight without reconnectRequired
+    writeJson(authPath, auth);
+    const preSendRes = await coordinateAccessTokenRefresh(authPath, auth, {
+      stateDir: dir,
+      now: () => now,
+      fetchImpl: async () => {
+        const err = new Error('dns failed');
+        err.code = 'ENOTFOUND';
+        throw err;
+      },
+    });
+    assert.equal(preSendRes.status, 'pre_send_failed');
+    const afterPreSend = JSON.parse(readFileSync(authPath, 'utf8'));
+    assert.equal(afterPreSend.refreshInFlight, undefined);
+    assert.notEqual(afterPreSend.reconnectRequired, true);
+
+    // 4. Uncertain outcome (connection reset / timeout) marks interrupted_refresh and stops retries
+    const resetRes = await coordinateAccessTokenRefresh(authPath, auth, {
+      stateDir: dir,
+      now: () => now,
+      fetchImpl: async () => {
+        const err = new Error('socket hang up');
+        err.code = 'ECONNRESET';
+        throw err;
+      },
+    });
+    assert.equal(resetRes.status, 'reconnect_required');
+    assert.equal(resetRes.reason, 'interrupted_refresh');
+    const afterReset = JSON.parse(readFileSync(authPath, 'utf8'));
+    assert.equal(afterReset.reconnectRequired, true);
+    assert.equal(afterReset.reconnectReason, 'interrupted_refresh');
+
+    // 5. Recovered stale lock with unresolved refreshInFlight marks interrupted_refresh without calling fetch
+    const lockHash = createHash('sha256').update('https://api.briand.app/mcp\0client-r1').digest('hex').slice(0, 16);
+    writeJson(authPath, {
+      ...auth,
+      refreshInFlight: { refreshDigest: 'abc', startedAt: now - 30_000, pid: 999999 },
+    });
+    writeJson(join(dir, `refresh-${lockHash}.lock`), { pid: 999999, lockId: 'dead', startedAt: now - 30_000, expiresAt: now - 10_000 });
+    let neverCalled = false;
+    const recoveredRes = await coordinateAccessTokenRefresh(authPath, auth, {
+      stateDir: dir,
+      now: () => now,
+      fetchImpl: async () => {
+        neverCalled = true;
+        return new Response('{}', { status: 200 });
+      },
+    });
+    assert.equal(neverCalled, false);
+    assert.equal(recoveredRes.status, 'reconnect_required');
+    assert.equal(recoveredRes.reason, 'interrupted_refresh');
+
+    // 6. Concurrent logout/account replacement (authEpoch change) cannot be overwritten by a late refresh
+    writeJson(authPath, auth);
+    const lateEpochRes = await coordinateAccessTokenRefresh(authPath, auth, {
+      stateDir: dir,
+      now: () => now,
+      fetchImpl: async () => {
+        writeJson(authPath, { ...auth, authEpoch: 'epoch-B', accessToken: 'replacement-token' });
+        return new Response(JSON.stringify({ access_token: newToken, refresh_token: 'rt-old' }), { status: 200 });
+      },
+    });
+    assert.equal(lateEpochRes.status, 'aborted_connection_changed');
+    assert.equal(JSON.parse(readFileSync(authPath, 'utf8')).accessToken, 'replacement-token');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('streaming transcript reader handles 600 KiB non-user line, large user text+image, 2 MiB transcript, split UTF-8, partial line, and no-newline final object', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-stream-'));
+  try {
+    // 1. 600 KiB non-user line followed by user fact
+    const largeAsst = JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: 'A'.repeat(620 * 1024) },
+    });
+    const f1 = join(dir, 'large-nonuser.jsonl');
+    writeFileSync(f1, `${largeAsst}\n${JSON.stringify({ type: 'user', message: { role: 'user', content: 'I live in Seattle.' } })}\n`);
+    const d1 = readTranscriptEntriesDelta(f1, 0);
+    assert.equal(d1.messageCount, 1);
+    assert.equal(d1.entries.at(-1)?.userText, 'I live in Seattle.');
+
+    // 2. Large user message containing text and a large base64 image block
+    const f2 = join(dir, 'user-image.jsonl');
+    const bigImgLine = JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Remember that my dog is Barnaby.' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'B'.repeat(400 * 1024) } },
+        ],
+      },
+    });
+    writeFileSync(f2, `${bigImgLine}\n`);
+    const d2 = readTranscriptEntriesDelta(f2, 0);
+    assert.equal(d2.messageCount, 1);
+    assert.equal(d2.entries[0]?.userText, 'Remember that my dog is Barnaby.');
+
+    // 3. 2 MiB transcript with final fact
+    const f3 = join(dir, 'two-mb.jsonl');
+    const fillerLine = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'x'.repeat(10_000) } }) + '\n';
+    const count = Math.ceil((2 * 1024 * 1024) / fillerLine.length);
+    writeFileSync(f3, fillerLine.repeat(count) + JSON.stringify({ type: 'user', message: { role: 'user', content: 'I prefer warm coffee.' } }) + '\n');
+    const d3 = readTranscriptEntriesDelta(f3, 0);
+    assert.equal(d3.messageCount, 1);
+    assert.equal(d3.entries.at(-1)?.userText, 'I prefer warm coffee.');
+
+    // 4. Split multi-byte UTF-8 across 64 KiB chunk boundary
+    const f4 = join(dir, 'utf8-split.jsonl');
+    const prefix = JSON.stringify({ type: 'user', message: { role: 'user', content: '' } });
+    const padLen = 65_534 - prefix.indexOf('""') - 1;
+    const utf8Line = JSON.stringify({ type: 'user', message: { role: 'user', content: `${'a'.repeat(padLen)}東京 café` } }) + '\n';
+    writeFileSync(f4, utf8Line);
+    const d4 = readTranscriptEntriesDelta(f4, 0);
+    assert.equal(d4.messageCount, 1);
+    assert.ok(d4.entries[0]?.userText?.endsWith('東京 café'));
+
+    // 5. Partial trailing line left for next read, then completed later
+    const f5 = join(dir, 'partial.jsonl');
+    const first = JSON.stringify({ type: 'user', message: { role: 'user', content: 'I live in Austin.' } }) + '\n';
+    const secondFull = JSON.stringify({ type: 'user', message: { role: 'user', content: 'I prefer dark mode.' } });
+    writeFileSync(f5, first + secondFull.slice(0, 20));
+    const p1 = readTranscriptEntriesDelta(f5, 0);
+    assert.equal(p1.messageCount, 1);
+    assert.equal(p1.nextOffset, Buffer.byteLength(first));
+
+    // Complete second object WITHOUT trailing newline
+    writeFileSync(f5, first + secondFull);
+    const p2 = readTranscriptEntriesDelta(f5, p1.nextOffset);
+    assert.equal(p2.messageCount, 1);
+    assert.equal(p2.entries[0]?.userText, 'I prefer dark mode.');
+    assert.equal(p2.nextOffset, Buffer.byteLength(first + secondFull));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('durable queue handles 199+2 inter-line pause, 201 single-line intra-line resume, 61 markers, delayed Stop merge, and 429 Retry-After', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-queue-'));
+  try {
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'q-client',
+      authEpoch: 'q-e1',
+      accessToken: 'tok',
+      ownerDid: 'did:example:q1',
+      connectorEntryId: 'conn-q1',
+      grantGeneration: 1,
+      scope: 'memory:read memory:propose offline_access',
+    };
+    const connKey = createHash('sha256').update('https://api.briand.app/mcp\0q-client\0did:example:q1\0conn-q1').digest('hex').slice(0, 16);
+
+    // 1. 199 queued items + line with 2 new markers -> stops BEFORE the line, flush delivers all 201 exactly once
+    const s1Dir = join(dir, 's1');
+    writeJson(join(s1Dir, 'config.json'), { enabled: true });
+    writeJson(join(s1Dir, 'auth.json'), auth);
+    const prequeued = Array.from({ length: 199 }, (_, i) => ({
+      itemKey: `hook:${String(i).padStart(32, '0')}`,
+      digest: `dig-${i}`,
+      content: `Decision: Existing rule number ${i} stays queued.`,
+      category: 'project',
+      kind: 'decision',
+    }));
+    const t1 = join(dir, 't1.jsonl');
+    const twoMarkerLine = JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: 'Decision: New rule alpha stays enabled.\nDecision: New rule beta stays enabled.' },
+    }) + '\n';
+    writeFileSync(t1, twoMarkerLine);
+    writeJson(join(s1Dir, 'hook-sessions.json'), {
+      [`${connKey}::sess-199`]: {
+        transcriptPath: t1,
+        transcriptOffset: 0,
+        lineMarkerOffset: 0,
+        pendingProposals: prequeued,
+        capturedDigests: [],
+        updatedAt: 100,
+      },
+    });
+    const deliveredKeys = new Set();
+    const recordCall = async (_name, args) => {
+      for (const item of args.items) deliveredKeys.add(item.idempotencyKey);
+      return { stagedCount: args.items.length, results: args.items.map(() => ({ deduplicated: false })) };
+    };
+    await runHookFromPayload(
+      'PreCompact',
+      { session_id: 'sess-199', transcript_path: t1 },
+      { stateDir: s1Dir, auth, forceEnabled: true, callTool: async () => { throw new Error('offline'); } },
+    );
+    const pausedState = JSON.parse(readFileSync(join(s1Dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-199`];
+    assert.equal(pausedState.transcriptOffset, 0, 'offset stops BEFORE overflowing 2-marker line');
+    assert.equal(pausedState.pendingProposals.length, 199);
+
+    const f1Res = await flushPendingProposals({ stateDir: s1Dir, auth, callTool: recordCall });
+    assert.equal(f1Res.remainingCount, 0);
+    assert.equal(deliveredKeys.size, 201, 'all 199 + 2 markers delivered exactly once');
+
+    // 2. Single line with 201 markers makes bounded forward progress via intra-line offset
+    const s2Dir = join(dir, 's2');
+    writeJson(join(s2Dir, 'config.json'), { enabled: true });
+    writeJson(join(s2Dir, 'auth.json'), auth);
+    const t2 = join(dir, 't2.jsonl');
+    const content201 = Array.from({ length: 201 }, (_, i) => `Decision: Single-line rule number ${i}.`).join('\n');
+    writeFileSync(t2, JSON.stringify({ type: 'user', message: { role: 'user', content: content201 } }) + '\n');
+    const seen201 = new Set();
+    await runHookFromPayload(
+      'PreCompact',
+      { session_id: 'sess-201', transcript_path: t2 },
+      { stateDir: s2Dir, auth, forceEnabled: true, callTool: async () => { throw new Error('offline'); } },
+    );
+    const mid201 = JSON.parse(readFileSync(join(s2Dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-201`];
+    assert.equal(mid201.transcriptOffset, 0);
+    assert.equal(mid201.lineMarkerOffset, 200);
+    await flushPendingProposals({
+      stateDir: s2Dir,
+      auth,
+      callTool: async (_name, args) => {
+        for (const item of args.items) seen201.add(item.idempotencyKey);
+        return { stagedCount: args.items.length, results: args.items.map(() => ({ deduplicated: false })) };
+      },
+    });
+    assert.equal(seen201.size, 201, 'all 201 single-line markers delivered via intra-line resume');
+
+    // 3. Delayed Stop after newer UserPromptSubmit + PreCompact never regresses prompt or offset
+    const s3Dir = join(dir, 's3');
+    writeJson(join(s3Dir, 'config.json'), { enabled: true });
+    writeJson(join(s3Dir, 'auth.json'), auth);
+    await runHookFromPayload(
+      'UserPromptSubmit',
+      { session_id: 'sess-merge', prompt: 'Newer prompt content', timestamp: 2000 },
+      { stateDir: s3Dir, auth, forceEnabled: true, callTool: async () => ({ memories: [] }) },
+    );
+    const t3 = join(dir, 't3.jsonl');
+    writeFileSync(t3, JSON.stringify({ type: 'user', message: { role: 'user', content: 'I live in Denver.' } }) + '\n');
+    await runHookFromPayload(
+      'PreCompact',
+      { session_id: 'sess-merge', transcript_path: t3 },
+      { stateDir: s3Dir, auth, forceEnabled: true, now: () => 2500, callTool: async () => { throw new Error('offline'); } },
+    );
+    // Older prompt arrives late
+    await runHookFromPayload(
+      'UserPromptSubmit',
+      { session_id: 'sess-merge', prompt: 'Stale older prompt', timestamp: 1000 },
+      { stateDir: s3Dir, auth, forceEnabled: true, callTool: async () => ({ memories: [] }) },
+    );
+    // Delayed Stop completes
+    await runHookFromPayload(
+      'Stop',
+      { session_id: 'sess-merge', prompt: 'Plain chat line.' },
+      { stateDir: s3Dir, auth, forceEnabled: true, now: () => 2600, callTool: async () => { throw new Error('offline'); } },
+    );
+    const merged = JSON.parse(readFileSync(join(s3Dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-merge`];
+    assert.equal(merged.lastPrompt, 'Newer prompt content');
+    assert.ok(merged.transcriptOffset > 0);
+    assert.equal(merged.pendingProposals.length, 1);
+
+    // 4. HTTP 429 Retry-After persists nextRetryAt and exits promptly
+    const now429 = 1_800_000_000_000;
+    const rateRes = await runHookFromPayload(
+      'PreCompact',
+      { session_id: 'sess-merge', transcript_path: t3 },
+      {
+        stateDir: s3Dir,
+        auth,
+        forceEnabled: true,
+        now: () => now429,
+        callTool: async () => {
+          const err = new Error('rate limited');
+          err.status = 429;
+          err.retryAfter = '42';
+          throw err;
+        },
+      },
+    );
+    assert.equal(rateRes.rateLimited, true);
+    assert.equal(rateRes.nextRetryAt, now429 + 42_000);
+    const state429 = JSON.parse(readFileSync(join(s3Dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-merge`];
+    assert.equal(state429.nextRetryAt, now429 + 42_000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

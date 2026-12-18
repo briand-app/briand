@@ -3,13 +3,13 @@
  * Briand opt-in automatic memory hooks CLI & Claude Code plugin script.
  *
  * - Off by default until the user explicitly enables hooks (`briand-hooks enable`).
- * - Signs in via OAuth 2.1 PKCE against Briand's remote `/mcp` endpoint (`memory:read memory:propose`).
- * - `SessionStart` / `UserPromptSubmit`: recalls confirmed memories (<10,000 chars) to stdout, exit 0.
- * - `Stop`: honors `stop_hook_active`, pairs saved turn prompt + `last_assistant_message`, deduplicates, never exits 2.
- * - `PreCompact`: reads `transcript_path` JSONL from saved byte offset, stages user + assistant markers.
- * - `SessionEnd`: spawns a detached worker immediately so Claude Code's 1.5 s exit budget is never blocked.
- * - Recall cache is optional, short-TTL, stored `0600`, strictly keyed by
- *   `(ownerDid, connectorEntryId, grantGeneration, workspacePath, queryDigest)`, and cleared on any 401/403/revocation.
+ * - Signs in via OAuth 2.1 PKCE against Briand's remote `/mcp` endpoint (`memory:read memory:propose offline_access`).
+ * - Coordinates cross-process token refreshes with exclusive lock, independent 5 s owner budget,
+ *   1,200 ms waiter cap, durable `refreshInFlight` marker, and `interrupted_refresh` protection.
+ * - Extracts strictly user-authored text using shared pure-JS Option 2A rules (`./memory-extraction-rules.mjs`).
+ * - Streams transcripts in 64 KiB chunks, skipping >256 KiB non-user lines without full buffering,
+ *   preserving split UTF-8 and incomplete trailing JSON, and durably queueing up to 200 proposals
+ *   per (connection, session) with inter-line & intra-line resume and `hook:<32-hex>` item keys.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -20,6 +20,8 @@ import {
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -28,28 +30,65 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import {
+  computeHookItemIdempotencyKey,
+  computeMarkerDigest,
+  extractHookMemoryMarkers,
+  extractUserTextFromInlineTranscript,
+  extractUserTextFromTranscriptEntry,
+  MEMORY_CONTEXT_CLOSE_TAG,
+  MEMORY_CONTEXT_OPEN_TAG,
+  stripInjectedMemoryContext,
+} from './memory-extraction-rules.mjs';
+
+export { stripInjectedMemoryContext };
 
 const DEFAULT_MCP_URL = 'https://api.briand.app/mcp';
 const DEFAULT_LOGIN_SCOPES = 'memory:read memory:propose offline_access';
+const EXPECTED_SCOPES = ['memory:read', 'memory:propose', 'offline_access'];
 const PROTOCOL_VERSION = '2026-07-28';
 const USER_AGENT = 'briand-hooks/1.0.0';
-const MEMORY_CONTEXT_OPEN_TAG = '<!-- ENBOX_MEMORY_CONTEXT_START';
-const MEMORY_CONTEXT_CLOSE_TAG = '<!-- ENBOX_MEMORY_CONTEXT_END -->';
 const MAX_STDIN_BYTES = 65_536;
 const MAX_INJECTED_CONTEXT_CHARS = 9_500;
-const MAX_TRANSCRIPT_READ_BYTES = 512 * 1024;
+const TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
+const LARGE_LINE_BYTES = 256 * 1024;
+const MAX_USER_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_STOP_TURN_MARKERS = 5;
 const MAX_PROPOSE_BATCH_ITEMS = 20;
+const MAX_PENDING_PROPOSALS = 200;
+const MAX_CAPTURED_DIGESTS = 500;
 const DEFAULT_CACHE_TTL_MS = 60_000;
+const REFRESH_PROACTIVE_WINDOW_MS = 60_000;
+const REFRESH_OWNER_TIMEOUT_MS = 5_000;
+const REFRESH_WAITER_TIMEOUT_MS = 1_200;
+const LOCK_STALE_MS = 15_000;
+
+const DEFINITE_PRE_SEND_ERROR_CODES = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+  'BRIAND_PRE_SEND_FAILURE',
+]);
 
 export function getStateDir(override) {
   return resolve(override || process.env.BRIAND_HOOKS_DIR || join(homedir(), '.config', 'briand-hooks'));
 }
 
-function writeSecureJson(filePath, data) {
+function writeSecureJsonAtomic(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  writeFileSync(filePath, JSON.stringify(data, null, 2), { mode: 0o600 });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+  try {
+    chmodSync(tmpPath, 0o600);
+  } catch {
+    /* Ignore chmod failures on non-POSIX filesystems */
+  }
+  renameSync(tmpPath, filePath);
   try {
     chmodSync(filePath, 0o600);
   } catch {
@@ -76,12 +115,336 @@ function decodeJwtPayload(token) {
   }
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function sleepMs(ms) {
+  return new Promise(r => {
+    const t = setTimeout(r, ms);
+    t.unref?.();
+  });
+}
+
+function connectionKeyFor(auth) {
+  if (!auth?.mcpUrl) return 'default';
+  const raw = `${String(auth.mcpUrl).replace(/\/+$/, '')}\0${auth.clientId || ''}\0${auth.ownerDid || ''}\0${auth.connectorEntryId || ''}`;
+  return createHash('sha256').update(raw).digest('hex').slice(0, 16);
+}
+
+function refreshLockPath(stateDir, mcpUrl, clientId) {
+  const hash = createHash('sha256')
+    .update(`${String(mcpUrl || '').replace(/\/+$/, '')}\0${String(clientId || '')}`)
+    .digest('hex')
+    .slice(0, 16);
+  return join(stateDir, `refresh-${hash}.lock`);
+}
+
+function tryAcquireFileLock(lockPath, nowFn, staleMs) {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const now = nowFn();
+  const lockId = randomBytes(8).toString('hex');
+  try {
+    const fd = openSync(lockPath, 'wx', 0o600);
+    try {
+      const payload = JSON.stringify({
+        pid: process.pid,
+        lockId,
+        startedAt: now,
+        expiresAt: now + staleMs,
+      });
+      writeFileSync(fd, payload);
+    } finally {
+      closeSync(fd);
+    }
+    return { lockPath, lockId };
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+    const existing = readJsonSafe(lockPath, null);
+    const expired =
+      !existing ||
+      typeof existing.expiresAt !== 'number' ||
+      existing.expiresAt <= now ||
+      typeof existing.startedAt !== 'number' ||
+      now - existing.startedAt >= staleMs ||
+      !isProcessAlive(existing.pid);
+    if (expired) {
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        /* Lost stale-lock race; caller retries */
+      }
+      return tryAcquireFileLockOnce(lockPath, now, lockId, staleMs);
+    }
+    return undefined;
+  }
+}
+
+function tryAcquireFileLockOnce(lockPath, now, lockId, staleMs) {
+  try {
+    const fd = openSync(lockPath, 'wx', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, lockId, startedAt: now, expiresAt: now + staleMs }));
+    } finally {
+      closeSync(fd);
+    }
+    return { lockPath, lockId };
+  } catch (err) {
+    if (err?.code === 'EEXIST') return undefined;
+    throw err;
+  }
+}
+
+function releaseFileLock(handle) {
+  if (!handle) return;
+  try {
+    const cur = readJsonSafe(handle.lockPath, null);
+    if (cur?.lockId === handle.lockId) {
+      unlinkSync(handle.lockPath);
+    }
+  } catch {
+    /* Already removed */
+  }
+}
+
+async function withExclusiveFileLock(lockPath, fn, options = {}) {
+  const nowFn = options.now || Date.now;
+  const staleMs = options.staleMs ?? LOCK_STALE_MS;
+  const waitBudgetMs = options.waitBudgetMs ?? REFRESH_WAITER_TIMEOUT_MS;
+  const deadline = nowFn() + waitBudgetMs;
+  let handle;
+  while (!handle) {
+    handle = tryAcquireFileLock(lockPath, nowFn, staleMs);
+    if (handle) break;
+    if (nowFn() >= deadline) {
+      return { acquired: false };
+    }
+    await sleepMs(20 + Math.floor(Math.random() * 20));
+  }
+  try {
+    const value = await fn();
+    return { acquired: true, value };
+  } finally {
+    releaseFileLock(handle);
+  }
+}
+
+function getAuthScopes(auth) {
+  if (!auth) return [];
+  const claims = decodeJwtPayload(auth.accessToken);
+  const raw = [
+    ...(typeof auth.scope === 'string' ? auth.scope.split(/\s+/) : []),
+    ...(typeof claims.scope === 'string' ? claims.scope.split(/\s+/) : []),
+  ];
+  return [...new Set(raw.map(s => s.trim()).filter(Boolean))].sort();
+}
+
+function getTokenExpiryMs(auth) {
+  if (!auth?.accessToken) return undefined;
+  const claims = decodeJwtPayload(auth.accessToken);
+  if (typeof claims.exp === 'number' && Number.isFinite(claims.exp)) {
+    return claims.exp * 1000;
+  }
+  return undefined;
+}
+
+function isTokenNearExpiry(auth, nowMs, windowMs = REFRESH_PROACTIVE_WINDOW_MS) {
+  const expMs = getTokenExpiryMs(auth);
+  if (expMs === undefined) return false;
+  return expMs - nowMs <= windowMs;
+}
+
+function authConnectionMatches(a, b) {
+  if (!a || !b) return false;
+  return (
+    String(a.mcpUrl || '').replace(/\/+$/, '') === String(b.mcpUrl || '').replace(/\/+$/, '') &&
+    String(a.clientId || '') === String(b.clientId || '') &&
+    String(a.authEpoch || '') === String(b.authEpoch || '')
+  );
+}
+
+function isDefinitePreSendError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const codes = [err.code, err.cause?.code].filter(Boolean);
+  return codes.some(code => DEFINITE_PRE_SEND_ERROR_CODES.has(String(code)));
+}
+
+/**
+ * Coordinates cross-process OAuth token refresh for a single connection.
+ * Persists `refreshInFlight` before sending, gives the lock owner an independent 5 s budget,
+ * caps foreground waiters at 1,200 ms without cancelling the owner, and marks uncertain
+ * rotations as `reconnectRequired: true` (`interrupted_refresh`) instead of retrying old tokens.
+ */
+export async function coordinateAccessTokenRefresh(authPath, expectedAuth, options = {}) {
+  const stateDir = options.stateDir || dirname(authPath);
+  const nowFn = options.now || Date.now;
+  const fetchFn = options.fetchImpl || globalThis.fetch;
+  const ownerTimeoutMs = options.ownerTimeoutMs ?? REFRESH_OWNER_TIMEOUT_MS;
+  const waiterTimeoutMs = options.waiterTimeoutMs ?? REFRESH_WAITER_TIMEOUT_MS;
+  const lockPath = refreshLockPath(stateDir, expectedAuth?.mcpUrl, expectedAuth?.clientId);
+
+  const result = await withExclusiveFileLock(
+    lockPath,
+    async () => {
+      const diskAuth = readJsonSafe(authPath, null);
+      if (!diskAuth || !authConnectionMatches(diskAuth, expectedAuth)) {
+        return { status: 'aborted_connection_changed' };
+      }
+      if (diskAuth.reconnectRequired) {
+        return { status: 'reconnect_required', reason: diskAuth.reconnectReason || 'interrupted_refresh' };
+      }
+      // Reuse refresh already completed by another process
+      if (
+        diskAuth.accessToken &&
+        diskAuth.accessToken !== expectedAuth.accessToken &&
+        !diskAuth.refreshInFlight &&
+        !isTokenNearExpiry(diskAuth, nowFn(), REFRESH_PROACTIVE_WINDOW_MS)
+      ) {
+        return { status: 'reused', auth: diskAuth };
+      }
+      // Recovered lock while `refreshInFlight` is still set => previous owner crashed or outcome unknown
+      if (diskAuth.refreshInFlight) {
+        const latest = readJsonSafe(authPath, null);
+        if (latest && authConnectionMatches(latest, diskAuth)) {
+          writeSecureJsonAtomic(authPath, {
+            ...latest,
+            refreshInFlight: undefined,
+            reconnectRequired: true,
+            reconnectReason: 'interrupted_refresh',
+            updatedAt: new Date(nowFn()).toISOString(),
+          });
+        }
+        return { status: 'reconnect_required', reason: 'interrupted_refresh' };
+      }
+      if (!diskAuth.refreshToken || !diskAuth.clientId || !diskAuth.mcpUrl) {
+        return { status: 'no_refresh_token' };
+      }
+
+      const refreshDigest = createHash('sha256').update(String(diskAuth.refreshToken)).digest('hex').slice(0, 24);
+      const inFlightMarker = {
+        refreshDigest,
+        startedAt: nowFn(),
+        pid: process.pid,
+      };
+      writeSecureJsonAtomic(authPath, {
+        ...diskAuth,
+        refreshInFlight: inFlightMarker,
+        updatedAt: new Date(nowFn()).toISOString(),
+      });
+
+      const ownerController = new AbortController();
+      const ownerTimer = setTimeout(() => ownerController.abort(new Error('refresh_timeout')), ownerTimeoutMs);
+      ownerTimer.unref?.();
+
+      const clearMarkerIfSameEpoch = (patch = {}) => {
+        const latest = readJsonSafe(authPath, null);
+        if (!latest || !authConnectionMatches(latest, diskAuth)) return undefined;
+        const next = {
+          ...latest,
+          refreshInFlight: undefined,
+          ...patch,
+          updatedAt: new Date(nowFn()).toISOString(),
+        };
+        writeSecureJsonAtomic(authPath, next);
+        return next;
+      };
+
+      try {
+        const baseUrl = new URL(diskAuth.mcpUrl).origin;
+        const res = await fetchFn(`${baseUrl}/oauth/token`, {
+          method: 'POST',
+          signal: ownerController.signal,
+          headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
+          body: JSON.stringify({
+            grant_type: 'refresh_token',
+            refresh_token: diskAuth.refreshToken,
+            client_id: diskAuth.clientId,
+            resource: diskAuth.mcpUrl,
+          }),
+        });
+
+        if (res.ok) {
+          let data;
+          try {
+            data = await res.json();
+          } catch {
+            clearMarkerIfSameEpoch({ reconnectRequired: true, reconnectReason: 'interrupted_refresh' });
+            return { status: 'reconnect_required', reason: 'interrupted_refresh' };
+          }
+          if (!data?.access_token) {
+            clearMarkerIfSameEpoch({ reconnectRequired: true, reconnectReason: 'interrupted_refresh' });
+            return { status: 'reconnect_required', reason: 'interrupted_refresh' };
+          }
+          const claims = decodeJwtPayload(data.access_token);
+          const rotated = clearMarkerIfSameEpoch({
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token || diskAuth.refreshToken,
+            scope: data.scope || claims.scope || diskAuth.scope,
+            ownerDid: claims.sub || diskAuth.ownerDid,
+            connectorEntryId: claims.entry_id || diskAuth.connectorEntryId,
+            grantGeneration: Number.isInteger(claims.grant_generation) ? claims.grant_generation : diskAuth.grantGeneration,
+            reconnectRequired: false,
+            reconnectReason: undefined,
+          });
+          if (!rotated) return { status: 'aborted_connection_changed' };
+          return { status: 'refreshed', auth: rotated };
+        }
+
+        if (res.status === 400 || res.status === 401) {
+          let errBody = {};
+          try {
+            errBody = await res.json();
+          } catch {
+            errBody = {};
+          }
+          if (errBody?.error === 'invalid_grant' || res.status === 401) {
+            clearMarkerIfSameEpoch({ reconnectRequired: true, reconnectReason: 'invalid_grant' });
+            return { status: 'reconnect_required', reason: 'invalid_grant' };
+          }
+        }
+        // Any 5xx or unexpected response after sending leaves rotation outcome uncertain
+        clearMarkerIfSameEpoch({ reconnectRequired: true, reconnectReason: 'interrupted_refresh' });
+        return { status: 'reconnect_required', reason: 'interrupted_refresh' };
+      } catch (err) {
+        if (isDefinitePreSendError(err)) {
+          clearMarkerIfSameEpoch({});
+          return { status: 'pre_send_failed' };
+        }
+        clearMarkerIfSameEpoch({ reconnectRequired: true, reconnectReason: 'interrupted_refresh' });
+        return { status: 'reconnect_required', reason: 'interrupted_refresh' };
+      } finally {
+        clearTimeout(ownerTimer);
+      }
+    },
+    { now: nowFn, waitBudgetMs: waiterTimeoutMs, staleMs: options.staleMs ?? LOCK_STALE_MS },
+  );
+
+  if (!result.acquired) {
+    return { status: 'wait_timeout' };
+  }
+  return result.value;
+}
+
 export function computeMemoryContextDigest(text) {
   return createHash('sha256').update(`enbox:mcp-hook-context:v1\0${String(text || '').trim()}`).digest('hex');
 }
 
 export function computeScopedRecallCacheKey(scope, queryDigest) {
-  if (!scope || !scope.ownerDid || !scope.connectorEntryId || !Number.isInteger(scope.grantGeneration) || scope.grantGeneration < 0 || !scope.workspacePath || !queryDigest) {
+  if (
+    !scope ||
+    !scope.ownerDid ||
+    !scope.connectorEntryId ||
+    !Number.isInteger(scope.grantGeneration) ||
+    scope.grantGeneration < 0 ||
+    !scope.workspacePath ||
+    !queryDigest
+  ) {
     return undefined;
   }
   const normalizedWorkspace = resolve(scope.workspacePath);
@@ -90,20 +453,6 @@ export function computeScopedRecallCacheKey(scope, queryDigest) {
       `briand:hook-recall-cache:v1\0${scope.ownerDid}\0${scope.connectorEntryId}\0${scope.grantGeneration}\0${normalizedWorkspace}\0${queryDigest}`,
     )
     .digest('hex');
-}
-
-export function stripInjectedMemoryContext(text) {
-  if (typeof text !== 'string' || !text.includes(MEMORY_CONTEXT_OPEN_TAG)) {
-    return { cleaned: text || '', removedDigests: [] };
-  }
-  const removedDigests = [];
-  const pattern =
-    /<!-- ENBOX_MEMORY_CONTEXT_START(?:\s+digest="([a-f0-9]{64})")?\s*-->[\s\S]*?<!-- ENBOX_MEMORY_CONTEXT_END -->/g;
-  const cleaned = text.replace(pattern, (_m, digest) => {
-    if (typeof digest === 'string' && digest) removedDigests.push(digest);
-    return '';
-  });
-  return { cleaned: cleaned.trim(), removedDigests };
 }
 
 export function formatInjectedMemoryContext(memories, maxChars = MAX_INJECTED_CONTEXT_CHARS) {
@@ -128,152 +477,459 @@ export function formatInjectedMemoryContext(memories, maxChars = MAX_INJECTED_CO
   return { block, digest };
 }
 
-function extractTextFromJsonlEntry(entry) {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
-  const nested =
-    entry.message && typeof entry.message === 'object' && !Array.isArray(entry.message)
-      ? entry.message
-      : undefined;
-  const rawRole = String(nested?.role ?? entry.role ?? entry.type ?? '').toLowerCase();
-  if (rawRole !== 'user' && rawRole !== 'assistant') return undefined;
-  const content = nested ? nested.content : entry.content ?? entry.text;
-  let text = '';
-  if (typeof content === 'string') {
-    text = content.trim();
-  } else if (Array.isArray(content)) {
-    const parts = [];
-    for (const part of content) {
-      if (typeof part === 'string' && part.trim()) parts.push(part.trim());
-      else if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
-        parts.push(part.text.trim());
-      }
-    }
-    text = parts.join('\n').trim();
+/**
+ * Memory-bounded extractor for JSONL lines exceeding 256 KiB.
+ * Avoids buffering binary/base64 image payloads while preserving user text blocks up to 2 MiB.
+ * Returns `{ userText, clipped }`.
+ */
+function extractUserTextFromLargeJsonlLine(lineText) {
+  // Fast non-user rejection if explicit non-user type/role/meta appears at top-level or message.role
+  if (
+    /"isMeta"\s*:\s*true/.test(lineText.slice(0, 2048)) ||
+    /"isCompactSummary"\s*:\s*true/.test(lineText.slice(0, 2048))
+  ) {
+    return { userText: undefined, clipped: false };
   }
-  if (!text) return undefined;
-  return text;
+  const roleMatches = [...lineText.matchAll(/"role"\s*:\s*"([^"]+)"/g)].map(m => m[1].toLowerCase());
+  const topTypeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(lineText.slice(0, 4096));
+  const declaredRole = roleMatches.find(r => r === 'user' || r === 'assistant' || r === 'system' || r === 'tool');
+  if (declaredRole && declaredRole !== 'user') {
+    return { userText: undefined, clipped: false };
+  }
+  if (!declaredRole && (!topTypeMatch || topTypeMatch[1].toLowerCase() !== 'user')) {
+    return { userText: undefined, clipped: false };
+  }
+
+  // Extract only `"type":"text","text":"..."` or `"text":"...","type":"text"` blocks without binary blobs.
+  const textParts = [];
+  let totalBytes = 0;
+  let clipped = false;
+  let idx = 0;
+  while (idx < lineText.length) {
+    const keyPos = lineText.indexOf('"text"', idx);
+    if (keyPos < 0) break;
+    idx = keyPos + 6;
+    // Skip whitespace & colon
+    let p = idx;
+    while (p < lineText.length && /\s/.test(lineText[p])) p += 1;
+    if (lineText[p] !== ':') continue;
+    p += 1;
+    while (p < lineText.length && /\s/.test(lineText[p])) p += 1;
+    if (lineText[p] !== '"') continue;
+    // Verify nearby block is not a tool_result or image payload
+    const ctxBefore = lineText.slice(Math.max(0, keyPos - 160), keyPos);
+    const ctxAfterStart = lineText.slice(Math.max(0, keyPos - 60), Math.min(lineText.length, keyPos + 60));
+    if (/"type"\s*:\s*"(?:image|document|tool_result|tool_use|thinking)"/i.test(ctxBefore)) continue;
+    if (/"source"\s*:\s*\{/.test(ctxAfterStart)) continue;
+    // Parse JSON string literal cleanly
+    let end = p + 1;
+    let escaped = false;
+    while (end < lineText.length) {
+      const ch = lineText[end];
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') break;
+      end += 1;
+    }
+    if (end >= lineText.length) break;
+    idx = end + 1;
+    try {
+      const val = JSON.parse(lineText.slice(p, end + 1));
+      if (typeof val === 'string' && val.trim()) {
+        const valBytes = Buffer.byteLength(val, 'utf8');
+        if (totalBytes + valBytes > MAX_USER_TEXT_BYTES) {
+          const allowed = Math.max(0, MAX_USER_TEXT_BYTES - totalBytes);
+          if (allowed > 0) textParts.push(Buffer.from(val, 'utf8').subarray(0, allowed).toString('utf8'));
+          clipped = true;
+          break;
+        }
+        textParts.push(val.trim());
+        totalBytes += valBytes;
+      }
+    } catch {
+      /* Skip malformed string literal */
+    }
+  }
+  const joined = textParts.join('\n').trim();
+  return { userText: joined || undefined, clipped };
 }
 
-export function readTranscriptJsonlDelta(transcriptPath, fromOffset = 0) {
+function classifyLargeLinePrefix(prefix) {
+  if (/"isMeta"\s*:\s*true/.test(prefix) || /"isCompactSummary"\s*:\s*true/.test(prefix)) {
+    return 'skip';
+  }
+  const roleMatch = /"role"\s*:\s*"(assistant|system|tool|user)"/i.exec(prefix);
+  if (roleMatch) {
+    return roleMatch[1].toLowerCase() === 'user' ? 'user' : 'skip';
+  }
+  const typeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(prefix);
+  if (typeMatch) {
+    return typeMatch[1].toLowerCase() === 'user' ? 'unknown' : 'skip';
+  }
+  return 'unknown';
+}
+
+function parseCompletedLineRecord(rawLineText, lineStartOffset, lineEndOffset, isLargeLine) {
+  const trimmed = rawLineText.trim();
+  if (!trimmed) {
+    return { lineStartOffset, lineEndOffset, userText: undefined, clipped: false };
+  }
+  if (isLargeLine) {
+    const res = extractUserTextFromLargeJsonlLine(trimmed);
+    return { lineStartOffset, lineEndOffset, userText: res.userText, clipped: res.clipped };
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    const userText = extractUserTextFromTranscriptEntry(parsed);
+    return { lineStartOffset, lineEndOffset, userText, clipped: false };
+  } catch {
+    return { lineStartOffset, lineEndOffset, userText: undefined, clipped: false };
+  }
+}
+
+/**
+ * Streams JSONL transcript entries in 64 KiB chunks starting at `fromOffset`.
+ * - Tracks file identity `(path, dev, ino)` and resets on replacement or truncation.
+ * - Preserves split multibyte UTF-8 across chunk boundaries using `StringDecoder`.
+ * - Skips >256 KiB non-user lines directly through the next newline without buffering.
+ * - Processes a valid final JSON object even without a trailing newline.
+ */
+export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, priorIdentity = undefined) {
   const safeOffset = Number.isFinite(fromOffset) && fromOffset >= 0 ? Math.floor(fromOffset) : 0;
+  let fd;
   try {
     const stat = statSync(transcriptPath);
-    if (!stat.isFile()) return { text: '', nextOffset: safeOffset, messageCount: 0 };
-    const startOffset = safeOffset > stat.size ? 0 : safeOffset;
-    if (startOffset >= stat.size) return { text: '', nextOffset: startOffset, messageCount: 0 };
-    const bytesToRead = Math.min(stat.size - startOffset, MAX_TRANSCRIPT_READ_BYTES);
-    const buf = Buffer.alloc(bytesToRead);
-    const fd = openSync(transcriptPath, 'r');
-    let bytesRead = 0;
-    try {
-      bytesRead = readSync(fd, buf, 0, bytesToRead, startOffset);
-    } finally {
-      closeSync(fd);
+    if (!stat.isFile()) {
+      return { entries: [], nextOffset: safeOffset, messageCount: 0, reset: false, clipped: false };
     }
-    const slice = buf.subarray(0, bytesRead);
-    const lastNewline = slice.lastIndexOf(0x0a);
-    let completeBuf;
-    let consumedBytes;
-    if (lastNewline >= 0) {
-      completeBuf = slice.subarray(0, lastNewline + 1);
-      consumedBytes = lastNewline + 1;
-    } else if (startOffset + bytesRead === stat.size) {
-      try {
-        JSON.parse(slice.toString('utf8'));
-        completeBuf = slice;
-        consumedBytes = bytesRead;
-      } catch {
-        return { text: '', nextOffset: startOffset, messageCount: 0 };
-      }
-    } else {
-      return { text: '', nextOffset: startOffset, messageCount: 0 };
-    }
-    const lines = completeBuf.toString('utf8').split(/\r?\n/);
-    const extracted = [];
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const msg = extractTextFromJsonlEntry(JSON.parse(trimmed));
-        if (msg) extracted.push(msg);
-      } catch {
-        /* Skip malformed lines */
-      }
-    }
-    return {
-      text: extracted.join('\n'),
-      nextOffset: startOffset + consumedBytes,
-      messageCount: extracted.length,
+    const identity = {
+      transcriptPath,
+      transcriptIno: Number(stat.ino),
+      transcriptDev: Number(stat.dev),
+      transcriptSize: Number(stat.size),
     };
+    const identityChanged =
+      priorIdentity &&
+      ((priorIdentity.transcriptPath && priorIdentity.transcriptPath !== transcriptPath) ||
+        (priorIdentity.transcriptIno !== undefined && priorIdentity.transcriptIno !== identity.transcriptIno) ||
+        (priorIdentity.transcriptDev !== undefined && priorIdentity.transcriptDev !== identity.transcriptDev));
+    const reset = Boolean(identityChanged || safeOffset > stat.size);
+    const startOffset = reset ? 0 : safeOffset;
+    if (startOffset >= stat.size) {
+      return { entries: [], nextOffset: startOffset, messageCount: 0, identity, reset, clipped: false };
+    }
+
+    fd = openSync(transcriptPath, 'r');
+    const chunkBuf = Buffer.alloc(TRANSCRIPT_CHUNK_BYTES);
+    const entries = [];
+    let filePos = startOffset;
+    let lineStartOffset = startOffset;
+    let lineBytes = 0;
+    let lineParts = [];
+    let lineDecoder = new StringDecoder('utf8');
+    let skippingLargeLine = false;
+    let largeLineMode = false;
+    let userTextBudgetHit = false;
+    let prefixBuf = '';
+    let clippedAny = false;
+
+    const resetLineAccum = nextStart => {
+      lineStartOffset = nextStart;
+      lineBytes = 0;
+      lineParts = [];
+      lineDecoder = new StringDecoder('utf8');
+      skippingLargeLine = false;
+      largeLineMode = false;
+      userTextBudgetHit = false;
+      prefixBuf = '';
+    };
+
+    const appendLineSlice = (bufSlice) => {
+      if (skippingLargeLine) return;
+      lineBytes += bufSlice.length;
+      if (!largeLineMode && lineBytes > LARGE_LINE_BYTES) {
+        largeLineMode = true;
+        prefixBuf = lineParts.join('').slice(0, 4096);
+        const cls = classifyLargeLinePrefix(prefixBuf);
+        if (cls === 'skip') {
+          skippingLargeLine = true;
+          lineParts = [];
+          return;
+        }
+      }
+      if (largeLineMode && userTextBudgetHit) return;
+      if (largeLineMode) {
+        // Keep only non-base64 text segments safely capped at MAX_USER_TEXT_BYTES + headroom
+        const decoded = lineDecoder.write(bufSlice);
+        // Drop huge base64 data runs inside large user image lines early
+        const scrubbed = decoded.replace(/"data"\s*:\s*"[A-Za-z0-9+/=]{256,}"/g, '"data":""');
+        if (Buffer.byteLength(lineParts.join(''), 'utf8') + Buffer.byteLength(scrubbed, 'utf8') > MAX_USER_TEXT_BYTES + 256 * 1024) {
+          const curStr = lineParts.join('') + scrubbed;
+          const partial = extractUserTextFromLargeJsonlLine(curStr);
+          lineParts = partial.userText ? [JSON.stringify({ role: 'user', content: partial.userText })] : [];
+          userTextBudgetHit = true;
+          clippedAny = true;
+          return;
+        }
+        lineParts.push(scrubbed);
+        return;
+      }
+      lineParts.push(lineDecoder.write(bufSlice));
+    };
+
+    while (filePos < stat.size) {
+      const toRead = Math.min(TRANSCRIPT_CHUNK_BYTES, stat.size - filePos);
+      const bytesRead = readSync(fd, chunkBuf, 0, toRead, filePos);
+      if (bytesRead <= 0) break;
+      const chunk = chunkBuf.subarray(0, bytesRead);
+      let cursor = 0;
+      while (cursor < bytesRead) {
+        const nlIdx = chunk.indexOf(0x0a, cursor);
+        if (nlIdx < 0) {
+          appendLineSlice(chunk.subarray(cursor, bytesRead));
+          cursor = bytesRead;
+        } else {
+          appendLineSlice(chunk.subarray(cursor, nlIdx));
+          const lineEndOffset = filePos + nlIdx + 1;
+          if (!skippingLargeLine) {
+            const tail = lineDecoder.end();
+            if (tail) lineParts.push(tail);
+            const rec = parseCompletedLineRecord(lineParts.join(''), lineStartOffset, lineEndOffset, largeLineMode);
+            if (rec.clipped) clippedAny = true;
+            entries.push(rec);
+          } else {
+            entries.push({ lineStartOffset, lineEndOffset, userText: undefined, clipped: false });
+          }
+          cursor = nlIdx + 1;
+          resetLineAccum(lineEndOffset);
+        }
+      }
+      filePos += bytesRead;
+    }
+
+    // Handle trailing final JSON object without a trailing newline
+    let nextOffset = lineStartOffset;
+    if (lineStartOffset < stat.size && !skippingLargeLine && (lineParts.length > 0 || lineBytes > 0)) {
+      const tail = lineDecoder.end();
+      if (tail) lineParts.push(tail);
+      const trailing = lineParts.join('').trim();
+      if (trailing) {
+        if (largeLineMode) {
+          const parsedLarge = extractUserTextFromLargeJsonlLine(trailing);
+          if (parsedLarge.userText || trailing.endsWith('}')) {
+            entries.push({
+              lineStartOffset,
+              lineEndOffset: stat.size,
+              userText: parsedLarge.userText,
+              clipped: parsedLarge.clipped || userTextBudgetHit,
+            });
+            nextOffset = stat.size;
+          }
+        } else {
+          try {
+            const parsed = JSON.parse(trailing);
+            entries.push({
+              lineStartOffset,
+              lineEndOffset: stat.size,
+              userText: extractUserTextFromTranscriptEntry(parsed),
+              clipped: false,
+            });
+            nextOffset = stat.size;
+          } catch {
+            // Incomplete trailing JSON; leave nextOffset at lineStartOffset for next read
+            nextOffset = lineStartOffset;
+          }
+        }
+      }
+    } else if (skippingLargeLine) {
+      // Unterminated >256 KiB non-user line: leave offset at line start until newline arrives
+      nextOffset = lineStartOffset;
+    } else {
+      nextOffset = filePos;
+    }
+
+    const messageCount = entries.filter(e => Boolean(e.userText)).length;
+    return { entries, nextOffset, messageCount, identity, reset, clipped: clippedAny };
   } catch {
-    return { text: '', nextOffset: safeOffset, messageCount: 0 };
+    return { entries: [], nextOffset: safeOffset, messageCount: 0, reset: false, clipped: false };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
-const SECRET_RE = /(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{24,})/i;
-const MARKER_PATTERNS = [
-  { kind: 'decision', category: 'project', re: /\b(?:we decided to|decision:|let's standardize on|we will use|we chose to|going forward we(?:'ll| will))\b/i },
-  { kind: 'constraint', category: 'project', re: /\b(?:constraint:|must never|do not ever|never use|always require|hard requirement:|cannot use)\b/i },
-  { kind: 'preference', category: 'preference', re: /\b(?:i prefer|my preference is|please always|i like to use|i always prefer)\b/i },
-  { kind: 'fact', category: 'fact', re: /\b(?:remember that|my (?:primary |main )?(?:email|timezone|city|home|role|stack|editor|dog|cat|name) is|i live in|i work (?:at|on)|our repo uses|the production domain is)\b/i },
-];
+export function readTranscriptJsonlDelta(transcriptPath, fromOffset = 0, priorIdentity = undefined) {
+  const delta = readTranscriptEntriesDelta(transcriptPath, fromOffset, priorIdentity);
+  return {
+    text: delta.entries
+      .map(e => e.userText)
+      .filter(Boolean)
+      .join('\n'),
+    nextOffset: delta.nextOffset,
+    messageCount: delta.messageCount,
+    identity: delta.identity,
+    reset: delta.reset,
+    clipped: delta.clipped,
+  };
+}
 
-/** Extracts concise durable facts, preferences, decisions, and constraints from cleaned conversation text. */
 export function extractMemoryMarkers(cleanedText, maxMarkers = 20) {
-  const chunks = String(cleanedText || '')
-    .split(/\r?\n+/)
-    .flatMap(line => line.replace(/^(?:User|Assistant):\s*/i, '').split(/(?<=[.!?])\s+/))
-    .map(s => s.replace(/\s+/g, ' ').trim())
-    .filter(s => s.length >= 12 && s.length <= 500);
+  return extractHookMemoryMarkers(cleanedText, { maxMarkers }).markers.map(m => ({
+    content: m.content,
+    kind: m.kind,
+    category: m.category,
+    ...(m.slotKey ? { slotKey: m.slotKey } : {}),
+    digest: m.digest,
+  }));
+}
 
-  const seen = new Set();
-  const markers = [];
-  for (const sentence of chunks) {
-    if (markers.length >= maxMarkers) break;
-    if (SECRET_RE.test(sentence)) continue;
-    for (const rule of MARKER_PATTERNS) {
-      if (rule.re.test(sentence)) {
-        const key = `${rule.kind}:${sentence.toLowerCase()}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          markers.push({
-            content: sentence.slice(0, 1400),
-            kind: rule.kind,
-            category: rule.category,
-          });
-        }
-        break;
-      }
+function mergeSessionState(existing, patch) {
+  const cur = existing && typeof existing === 'object' ? existing : {};
+  const next = { ...cur };
+
+  // Prompt: keep newest by timestamp
+  if (patch.lastPrompt !== undefined) {
+    const incomingAt = typeof patch.lastPromptAt === 'number' ? patch.lastPromptAt : 0;
+    const existingAt = typeof cur.lastPromptAt === 'number' ? cur.lastPromptAt : -1;
+    if (incomingAt >= existingAt) {
+      next.lastPrompt = patch.lastPrompt;
+      next.lastPromptAt = incomingAt;
     }
   }
-  return markers;
+
+  // Transcript identity & offset: keep highest valid (offset, lineMarkerOffset) for same file identity
+  if (patch.transcriptIdentity) {
+    const sameFile =
+      cur.transcriptPath === patch.transcriptIdentity.transcriptPath &&
+      cur.transcriptIno === patch.transcriptIdentity.transcriptIno &&
+      cur.transcriptDev === patch.transcriptIdentity.transcriptDev;
+    if (!sameFile || patch.transcriptReset) {
+      next.transcriptPath = patch.transcriptIdentity.transcriptPath;
+      next.transcriptIno = patch.transcriptIdentity.transcriptIno;
+      next.transcriptDev = patch.transcriptIdentity.transcriptDev;
+      next.transcriptSize = patch.transcriptIdentity.transcriptSize;
+      next.transcriptOffset = patch.transcriptOffset ?? 0;
+      next.lineMarkerOffset = patch.lineMarkerOffset ?? 0;
+    } else {
+      next.transcriptSize = Math.max(cur.transcriptSize ?? 0, patch.transcriptIdentity.transcriptSize ?? 0);
+      const curOff = Number.isFinite(cur.transcriptOffset) ? cur.transcriptOffset : 0;
+      const curLineOff = Number.isFinite(cur.lineMarkerOffset) ? cur.lineMarkerOffset : 0;
+      const incOff = Number.isFinite(patch.transcriptOffset) ? patch.transcriptOffset : curOff;
+      const incLineOff = Number.isFinite(patch.lineMarkerOffset) ? patch.lineMarkerOffset : 0;
+      if (incOff > curOff || (incOff === curOff && incLineOff > curLineOff)) {
+        next.transcriptOffset = incOff;
+        next.lineMarkerOffset = incLineOff;
+      }
+    }
+  } else if (patch.transcriptOffset !== undefined) {
+    const curOff = Number.isFinite(cur.transcriptOffset) ? cur.transcriptOffset : 0;
+    const curLineOff = Number.isFinite(cur.lineMarkerOffset) ? cur.lineMarkerOffset : 0;
+    const incOff = patch.transcriptOffset;
+    const incLineOff = Number.isFinite(patch.lineMarkerOffset) ? patch.lineMarkerOffset : 0;
+    if (patch.transcriptReset || incOff > curOff || (incOff === curOff && incLineOff > curLineOff)) {
+      next.transcriptOffset = incOff;
+      next.lineMarkerOffset = incLineOff;
+    }
+  }
+
+  // Union of captured digests, capped to MAX_CAPTURED_DIGESTS (500)
+  if (Array.isArray(patch.addCapturedDigests) || Array.isArray(patch.capturedDigests)) {
+    const merged = [];
+    const seen = new Set();
+    for (const d of [
+      ...(Array.isArray(cur.capturedDigests) ? cur.capturedDigests : []),
+      ...(Array.isArray(patch.capturedDigests) ? patch.capturedDigests : []),
+      ...(Array.isArray(patch.addCapturedDigests) ? patch.addCapturedDigests : []),
+    ]) {
+      if (typeof d === 'string' && d && !seen.has(d)) {
+        seen.add(d);
+        merged.push(d);
+      }
+    }
+    next.capturedDigests = merged.slice(-MAX_CAPTURED_DIGESTS);
+  }
+
+  if (patch.pendingProposals !== undefined) {
+    next.pendingProposals = patch.pendingProposals.slice(0, MAX_PENDING_PROPOSALS);
+  }
+  if (patch.nextRetryAt !== undefined) {
+    if (patch.nextRetryAt === null) {
+      delete next.nextRetryAt;
+      delete next.retryAttempts;
+    } else {
+      next.nextRetryAt = patch.nextRetryAt;
+    }
+  }
+  if (patch.retryAttempts !== undefined) {
+    if (patch.retryAttempts === null) delete next.retryAttempts;
+    else next.retryAttempts = patch.retryAttempts;
+  }
+  if (patch.lastClipped !== undefined) {
+    next.lastClipped = Boolean(patch.lastClipped);
+  }
+  next.updatedAt = Math.max(cur.updatedAt ?? 0, patch.updatedAt ?? Date.now());
+  return next;
 }
 
-function markerDigest(kind, content) {
-  return createHash('sha256')
-    .update(`briand:hook-marker:v1\0${String(kind).toLowerCase()}\0${String(content).trim().toLowerCase().replace(/\s+/g, ' ')}`)
-    .digest('hex')
-    .slice(0, 24);
+function sessionStorageKey(connectionKey, sessionId) {
+  return connectionKey ? `${connectionKey}::${sessionId}` : sessionId;
 }
 
-function createDiskStateStore(stateDir) {
+function createDiskStateStore(stateDir, nowFn = Date.now) {
   const sessionsPath = join(stateDir, 'hook-sessions.json');
+  const sessionsLockPath = join(stateDir, 'sessions.lock');
   const cachePath = join(stateDir, 'recall-cache.json');
+
+  const readAllSessions = () => readJsonSafe(sessionsPath, {});
+  const writeAllSessions = all => {
+    const entries = Object.entries(all)
+      .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      .slice(0, 200);
+    writeSecureJsonAtomic(sessionsPath, Object.fromEntries(entries));
+  };
+
   return {
-    getSession(sessionId) {
-      const all = readJsonSafe(sessionsPath, {});
-      return all[sessionId];
+    getSession(sessionId, connectionKey) {
+      const all = readAllSessions();
+      return all[sessionStorageKey(connectionKey, sessionId)] || all[sessionId];
     },
-    setSession(sessionId, state) {
-      const all = readJsonSafe(sessionsPath, {});
-      all[sessionId] = {
-        ...state,
-        capturedDigests: Array.isArray(state.capturedDigests) ? state.capturedDigests.slice(-200) : undefined,
-      };
-      const entries = Object.entries(all)
-        .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
-        .slice(0, 200);
-      writeSecureJson(sessionsPath, Object.fromEntries(entries));
+    listSessions(connectionKey) {
+      const all = readAllSessions();
+      const prefix = connectionKey ? `${connectionKey}::` : '';
+      return Object.entries(all)
+        .filter(([k]) => !prefix || k.startsWith(prefix))
+        .map(([k, v]) => ({
+          sessionId: prefix && k.startsWith(prefix) ? k.slice(prefix.length) : k,
+          storageKey: k,
+          state: v,
+        }));
+    },
+    setSession(sessionId, state, connectionKey) {
+      const key = sessionStorageKey(connectionKey, sessionId);
+      const all = readAllSessions();
+      all[key] = mergeSessionState(all[key], state);
+      writeAllSessions(all);
+      return all[key];
+    },
+    async updateSessionAtomic(sessionId, updater, connectionKey) {
+      const res = await withExclusiveFileLock(
+        sessionsLockPath,
+        () => {
+          const key = sessionStorageKey(connectionKey, sessionId);
+          const all = readAllSessions();
+          const cur = all[key];
+          const next = updater(cur);
+          if (next) {
+            all[key] = next;
+            writeAllSessions(all);
+          }
+          return next ?? cur;
+        },
+        { now: nowFn, waitBudgetMs: 2_500, staleMs: 10_000 },
+      );
+      if (res.acquired) return res.value;
+      // Fallback fail-open merge when lock is momentarily saturated
+      const key = sessionStorageKey(connectionKey, sessionId);
+      return updater(readAllSessions()[key]);
     },
     getCachedRecall(cacheKey, nowMs) {
       const all = readJsonSafe(cachePath, {});
@@ -288,11 +944,11 @@ function createDiskStateStore(stateDir) {
         if (v && typeof v.expiresAt === 'number' && v.expiresAt > nowMs) pruned[k] = v;
       }
       pruned[cacheKey] = { ...value, expiresAt: nowMs + ttlMs };
-      writeSecureJson(cachePath, Object.fromEntries(Object.entries(pruned).slice(-100)));
+      writeSecureJsonAtomic(cachePath, Object.fromEntries(Object.entries(pruned).slice(-100)));
     },
     clearRecallCache() {
       try {
-        writeSecureJson(cachePath, {});
+        writeSecureJsonAtomic(cachePath, {});
       } catch {
         /* Best-effort clear */
       }
@@ -300,39 +956,51 @@ function createDiskStateStore(stateDir) {
   };
 }
 
-async function refreshAccessToken(auth, authPath) {
-  if (!auth.refreshToken || !auth.clientId || !auth.mcpUrl) return undefined;
-  const baseUrl = new URL(auth.mcpUrl).origin;
-  const res = await fetch(`${baseUrl}/oauth/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
-    body: JSON.stringify({
-      grant_type: 'refresh_token',
-      refresh_token: auth.refreshToken,
-      client_id: auth.clientId,
-      resource: auth.mcpUrl,
-    }),
-  });
-  if (!res.ok) return undefined;
-  const data = await res.json();
-  if (!data?.access_token) return undefined;
-  const claims = decodeJwtPayload(data.access_token);
-  const updated = {
-    ...auth,
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token || auth.refreshToken,
-    ownerDid: claims.sub || auth.ownerDid,
-    connectorEntryId: claims.entry_id || auth.connectorEntryId,
-    grantGeneration: Number.isInteger(claims.grant_generation) ? claims.grant_generation : auth.grantGeneration,
-    updatedAt: new Date().toISOString(),
-  };
-  writeSecureJson(authPath, updated);
-  return updated;
+function parseRetryAfterMs(headerValue, nowMs, fallbackAttempt = 0) {
+  if (typeof headerValue === 'string' && headerValue.trim()) {
+    const trimmed = headerValue.trim();
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(300_000, Math.max(1_000, Math.round(seconds * 1000)));
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      return Math.min(300_000, Math.max(1_000, parsedDate - nowMs));
+    }
+  }
+  return Math.min(300_000, 5_000 * 2 ** Math.min(6, fallbackAttempt));
 }
 
-async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, stateStore) {
-  const sendOnce = async token => {
-    const res = await fetch(auth.mcpUrl, {
+async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, stateStore, options = {}) {
+  const nowFn = options.now || Date.now;
+  const fetchFn = options.fetchImpl || globalThis.fetch;
+
+  const ensureFreshBeforeCall = async () => {
+    if (auth.reconnectRequired) {
+      const err = new Error(`Reconnect required (${auth.reconnectReason || 'interrupted_refresh'}).`);
+      err.status = 401;
+      err.reconnectRequired = true;
+      throw err;
+    }
+    if (auth.refreshToken && isTokenNearExpiry(auth, nowFn(), REFRESH_PROACTIVE_WINDOW_MS)) {
+      const refreshed = await coordinateAccessTokenRefresh(authPath, auth, {
+        now: nowFn,
+        fetchImpl: fetchFn,
+        waiterTimeoutMs: REFRESH_WAITER_TIMEOUT_MS,
+      });
+      if ((refreshed.status === 'refreshed' || refreshed.status === 'reused') && refreshed.auth) {
+        Object.assign(auth, refreshed.auth);
+      } else if (refreshed.status === 'reconnect_required') {
+        auth.reconnectRequired = true;
+        auth.reconnectReason = refreshed.reason;
+      }
+    }
+  };
+
+  await ensureFreshBeforeCall();
+
+  const sendOnce = async token =>
+    fetchFn(auth.mcpUrl, {
       method: 'POST',
       signal,
       headers: {
@@ -346,7 +1014,7 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
       },
       body: JSON.stringify({
         jsonrpc: '2.0',
-        id: `hook-${Date.now()}`,
+        id: `hook-${nowFn()}`,
         method: 'tools/call',
         params: {
           name: toolName,
@@ -359,26 +1027,30 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
         },
       }),
     });
-    return res;
-  };
 
   let res = await sendOnce(auth.accessToken);
   if (res.status === 401) {
     stateStore.clearRecallCache();
-    const refreshed = await refreshAccessToken(auth, authPath);
-    if (refreshed?.accessToken) {
-      auth.accessToken = refreshed.accessToken;
-      auth.refreshToken = refreshed.refreshToken;
-      auth.ownerDid = refreshed.ownerDid;
-      auth.connectorEntryId = refreshed.connectorEntryId;
-      auth.grantGeneration = refreshed.grantGeneration;
-      res = await sendOnce(refreshed.accessToken);
+    const refreshed = await coordinateAccessTokenRefresh(authPath, auth, {
+      now: nowFn,
+      fetchImpl: fetchFn,
+      waiterTimeoutMs: REFRESH_WAITER_TIMEOUT_MS,
+    });
+    if ((refreshed.status === 'refreshed' || refreshed.status === 'reused') && refreshed.auth?.accessToken) {
+      Object.assign(auth, refreshed.auth);
+      res = await sendOnce(refreshed.auth.accessToken);
     }
   }
   if (res.status === 401 || res.status === 403) {
     stateStore.clearRecallCache();
     const err = new Error(`Briand MCP HTTP ${res.status}`);
     err.status = res.status;
+    throw err;
+  }
+  if (res.status === 429) {
+    const err = new Error('Briand MCP HTTP 429');
+    err.status = 429;
+    err.retryAfter = res.headers?.get?.('retry-after') ?? undefined;
     throw err;
   }
   if (!res.ok) {
@@ -388,12 +1060,207 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
   }
   const body = await res.json();
   if (body?.error) {
-    throw new Error(body.error.message || 'MCP error');
+    const err = new Error(body.error.message || 'MCP error');
+    err.code = body.error.code;
+    throw err;
   }
   if (body?.result?.isError) {
-    throw new Error(body.result.content?.[0]?.text || 'MCP tool error');
+    const err = new Error(body.result.content?.[0]?.text || 'MCP tool error');
+    err.code = body.result.structuredContent?.error;
+    throw err;
   }
   return body?.result?.structuredContent || {};
+}
+
+/**
+ * Queues markers from a transcript line or inline user text into `pendingProposals`
+ * with deduplication before the 200-item cap, inter-line stop when a line would overflow
+ * remaining space, and intra-line resume when a single line alone has >200 markers.
+ */
+function enqueueMarkersFromEntries(sessionId, currentState, entries, nowMs) {
+  const capturedSet = new Set(Array.isArray(currentState?.capturedDigests) ? currentState.capturedDigests : []);
+  const pending = Array.isArray(currentState?.pendingProposals) ? [...currentState.pendingProposals] : [];
+  const pendingKeys = new Set(pending.map(p => p.itemKey));
+  let curOffset = Number.isFinite(currentState?.transcriptOffset) ? currentState.transcriptOffset : 0;
+  let curLineMarkerOffset = Number.isFinite(currentState?.lineMarkerOffset) ? currentState.lineMarkerOffset : 0;
+  let enqueuedCount = 0;
+  let paused = false;
+
+  for (const entry of entries) {
+    if (!entry.userText) {
+      if (entry.lineEndOffset > curOffset) {
+        curOffset = entry.lineEndOffset;
+        curLineMarkerOffset = 0;
+      }
+      continue;
+    }
+    const { markers } = extractHookMemoryMarkers(entry.userText);
+    const startIdx = entry.lineStartOffset === curOffset ? curLineMarkerOffset : 0;
+    const freeSlots = MAX_PENDING_PROPOSALS - pending.length;
+    const toAdd = [];
+    let consumedIdx = startIdx;
+
+    while (consumedIdx < markers.length) {
+      const m = markers[consumedIdx];
+      const itemKey = computeHookItemIdempotencyKey(sessionId, m.digest);
+      if (capturedSet.has(m.digest) || pendingKeys.has(itemKey)) {
+        consumedIdx += 1;
+        continue;
+      }
+      if (toAdd.length < freeSlots) {
+        toAdd.push({
+          itemKey,
+          digest: m.digest,
+          content: m.content,
+          category: m.category,
+          kind: m.kind,
+          ...(m.slotKey ? { slotKey: m.slotKey } : {}),
+        });
+        pendingKeys.add(itemKey);
+        consumedIdx += 1;
+      } else {
+        break;
+      }
+    }
+
+    if (consumedIdx === markers.length) {
+      pending.push(...toAdd);
+      enqueuedCount += toAdd.length;
+      curOffset = entry.lineEndOffset;
+      curLineMarkerOffset = 0;
+    } else if (markers.length > MAX_PENDING_PROPOSALS) {
+      // Single line alone exceeds 200 markers: take bounded slice and store intra-line resume offset
+      pending.push(...toAdd);
+      enqueuedCount += toAdd.length;
+      curOffset = entry.lineStartOffset;
+      curLineMarkerOffset = consumedIdx;
+      paused = true;
+      break;
+    } else {
+      // Inter-line overflow: stop BEFORE this line so neither marker is lost
+      for (const item of toAdd) pendingKeys.delete(item.itemKey);
+      curOffset = entry.lineStartOffset;
+      curLineMarkerOffset = 0;
+      paused = true;
+      break;
+    }
+  }
+
+  return {
+    pendingProposals: pending,
+    transcriptOffset: curOffset,
+    lineMarkerOffset: curLineMarkerOffset,
+    enqueuedCount,
+    paused,
+    updatedAt: nowMs,
+  };
+}
+
+async function deliverPendingProposals({
+  sessionId,
+  connectionKey,
+  stateStore,
+  callTool,
+  signal,
+  nowFn,
+}) {
+  const initial = stateStore.getSession(sessionId, connectionKey);
+  if (!initial?.pendingProposals?.length) {
+    return { stagedCount: 0, remainingCount: 0, rateLimited: false };
+  }
+  if (typeof initial.nextRetryAt === 'number' && initial.nextRetryAt > nowFn()) {
+    return {
+      stagedCount: 0,
+      remainingCount: initial.pendingProposals.length,
+      rateLimited: true,
+      nextRetryAt: initial.nextRetryAt,
+    };
+  }
+
+  let stagedCount = 0;
+  let rateLimited = false;
+  let nextRetryAt;
+
+  while (!signal?.aborted) {
+    const snap = stateStore.getSession(sessionId, connectionKey);
+    const queue = Array.isArray(snap?.pendingProposals) ? snap.pendingProposals : [];
+    if (queue.length === 0) break;
+    const slice = queue.slice(0, MAX_PROPOSE_BATCH_ITEMS);
+    const itemKeys = slice.map(item => item.itemKey);
+    const batchKey = `batch:${createHash('sha256')
+      .update(`${sessionId}\0${itemKeys.join(',')}`)
+      .digest('hex')
+      .slice(0, 32)}`;
+
+    let res;
+    try {
+      res = await callTool(
+        'memory_propose',
+        {
+          idempotencyKey: batchKey,
+          conversationExternalId: sessionId,
+          items: slice.map(m => ({
+            idempotencyKey: m.itemKey,
+            content: m.content,
+            category: m.category,
+            kind: m.kind,
+            ...(m.slotKey ? { slotKey: m.slotKey } : {}),
+            evidence: [{ conversationId: sessionId, excerpt: m.content.slice(0, 280) }],
+          })),
+        },
+        signal,
+      );
+    } catch (err) {
+      if (err?.status === 429) {
+        const attempts = (snap?.retryAttempts ?? 0) + 1;
+        const waitMs = parseRetryAfterMs(err.retryAfter, nowFn(), attempts - 1);
+        nextRetryAt = nowFn() + waitMs;
+        await stateStore.updateSessionAtomic(
+          sessionId,
+          cur => mergeSessionState(cur, { nextRetryAt, retryAttempts: attempts, updatedAt: nowFn() }),
+          connectionKey,
+        );
+        rateLimited = true;
+        break;
+      }
+      throw err;
+    }
+
+    const ackedKeys = new Set(itemKeys);
+    const ackedDigests = slice.map(m => m.digest);
+    await stateStore.updateSessionAtomic(
+      sessionId,
+      cur => {
+        const remaining = (Array.isArray(cur?.pendingProposals) ? cur.pendingProposals : []).filter(
+          p => !ackedKeys.has(p.itemKey),
+        );
+        return mergeSessionState(cur, {
+          pendingProposals: remaining,
+          addCapturedDigests: ackedDigests,
+          nextRetryAt: null,
+          retryAttempts: null,
+          updatedAt: nowFn(),
+        });
+      },
+      connectionKey,
+    );
+
+    if (Array.isArray(res?.results)) {
+      stagedCount += res.results.filter(r => !r?.deduplicated).length;
+    } else if (typeof res?.stagedCount === 'number') {
+      stagedCount += res.stagedCount;
+    } else {
+      stagedCount += slice.length;
+    }
+  }
+
+  const finalState = stateStore.getSession(sessionId, connectionKey);
+  return {
+    stagedCount,
+    remainingCount: Array.isArray(finalState?.pendingProposals) ? finalState.pendingProposals.length : 0,
+    rateLimited,
+    ...(nextRetryAt !== undefined ? { nextRetryAt } : {}),
+  };
 }
 
 export async function runHookFromPayload(eventName, payload, options = {}) {
@@ -406,14 +1273,22 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
   if (!enabled) {
     return { exitCode: 0, skippedDisabled: true };
   }
-  const auth = options.auth || readJsonSafe(authPath, null);
+  const auth = options.auth ? { ...options.auth } : readJsonSafe(authPath, null);
   if (!auth?.accessToken || !auth?.mcpUrl) {
     return { exitCode: 0, skippedUnauthenticated: true };
   }
-  const stateStore = options.stateStore || createDiskStateStore(stateDir);
+  if (auth.reconnectRequired) {
+    return { exitCode: 0, reconnectRequired: true, reconnectReason: auth.reconnectReason };
+  }
+  const connectionKey = connectionKeyFor(auth);
+  const stateStore = options.stateStore || createDiskStateStore(stateDir, nowFn);
   const callTool =
     options.callTool ||
-    ((name, args, signal) => callRemoteMcpTool(auth, authPath, name, args, signal, stateStore));
+    ((name, args, signal) =>
+      callRemoteMcpTool(auth, authPath, name, args, signal, stateStore, {
+        now: nowFn,
+        fetchImpl: options.fetchImpl,
+      }));
 
   const sessionId = String(payload?.session_id || payload?.sessionId || 'default-session').trim().slice(0, 160);
   const cwd = typeof payload?.cwd === 'string' && payload.cwd.trim() ? payload.cwd.trim() : process.cwd();
@@ -425,16 +1300,17 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
 
   try {
     if (eventName === 'SessionStart' || eventName === 'UserPromptSubmit') {
-      const rawPrompt = String(payload?.prompt || payload?.user_prompt || 'What decisions and preferences apply to this session?');
+      const rawPrompt = String(
+        payload?.prompt || payload?.user_prompt || 'What decisions and preferences apply to this session?',
+      );
       const { cleaned } = stripInjectedMemoryContext(rawPrompt);
       if (eventName === 'UserPromptSubmit' && payload?.prompt) {
-        const prev = stateStore.getSession(sessionId);
-        stateStore.setSession(sessionId, {
-          ...prev,
-          lastPrompt: cleaned.slice(0, 16_000),
-          lastPromptAt: nowFn(),
-          updatedAt: nowFn(),
-        });
+        const promptAt = typeof payload?.timestamp === 'number' ? payload.timestamp : nowFn();
+        await stateStore.updateSessionAtomic(
+          sessionId,
+          cur => mergeSessionState(cur, { lastPrompt: cleaned.slice(0, 16_000), lastPromptAt: promptAt, updatedAt: nowFn() }),
+          connectionKey,
+        );
       }
       if (!cleaned) return { exitCode: 0 };
 
@@ -459,11 +1335,7 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
         }
       }
 
-      const recalled = await callTool(
-        'memory_recall',
-        { query, mode: 'current', limit: 6 },
-        controller.signal,
-      );
+      const recalled = await callTool('memory_recall', { query, mode: 'current', limit: 6 }, controller.signal);
       const memories = Array.isArray(recalled?.memories) ? recalled.memories : [];
       if (memories.length === 0) return { exitCode: 0 };
       const formatted = formatInjectedMemoryContext(memories, MAX_INJECTED_CONTEXT_CHARS);
@@ -477,86 +1349,135 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
       if (eventName === 'Stop' && payload?.stop_hook_active === true) {
         return { exitCode: 0, stagedCount: 0, skippedStopHookActive: true };
       }
-      const prev = stateStore.getSession(sessionId);
-      let sourceText = '';
-      let nextOffset = prev?.transcriptOffset;
+
+      let nextOffset;
+      let clipped = false;
 
       if (eventName === 'Stop') {
-        const parts = [];
-        const turnPrompt = payload?.prompt ?? prev?.lastPrompt;
-        if (typeof turnPrompt === 'string' && turnPrompt.trim()) parts.push(turnPrompt.trim());
-        const lastAssistant = payload?.last_assistant_message ?? payload?.lastAssistantMessage ?? payload?.transcriptText;
-        if (typeof lastAssistant === 'string' && lastAssistant.trim()) parts.push(lastAssistant.trim());
-        sourceText = parts.join('\n');
+        // Option 2A: strictly user-authored text only! Never extract from last_assistant_message.
+        const prev = stateStore.getSession(sessionId, connectionKey);
+        const turnPrompt =
+          payload?.prompt !== undefined
+            ? String(payload.prompt)
+            : payload?.transcriptText !== undefined
+              ? extractUserTextFromInlineTranscript(String(payload.transcriptText))
+              : prev?.lastPrompt;
+        const { cleaned } = stripInjectedMemoryContext(String(turnPrompt || ''));
+        if (cleaned.trim()) {
+          const markers = extractHookMemoryMarkers(cleaned, { maxMarkers: MAX_STOP_TURN_MARKERS }).markers;
+          if (markers.length > 0) {
+            await stateStore.updateSessionAtomic(
+              sessionId,
+              cur => {
+                const capturedSet = new Set(Array.isArray(cur?.capturedDigests) ? cur.capturedDigests : []);
+                const pending = Array.isArray(cur?.pendingProposals) ? [...cur.pendingProposals] : [];
+                const pendingKeys = new Set(pending.map(p => p.itemKey));
+                for (const m of markers) {
+                  if (pending.length >= MAX_PENDING_PROPOSALS) break;
+                  const itemKey = computeHookItemIdempotencyKey(sessionId, m.digest);
+                  if (capturedSet.has(m.digest) || pendingKeys.has(itemKey)) continue;
+                  pending.push({
+                    itemKey,
+                    digest: m.digest,
+                    content: m.content,
+                    category: m.category,
+                    kind: m.kind,
+                    ...(m.slotKey ? { slotKey: m.slotKey } : {}),
+                  });
+                  pendingKeys.add(itemKey);
+                }
+                return mergeSessionState(cur, { pendingProposals: pending, updatedAt: nowFn() });
+              },
+              connectionKey,
+            );
+          }
+        }
       } else {
         const transcriptPath = payload?.transcript_path || payload?.transcriptPath;
         if (typeof transcriptPath === 'string' && transcriptPath.trim()) {
-          const delta = readTranscriptJsonlDelta(transcriptPath.trim(), prev?.transcriptOffset ?? 0);
-          sourceText = delta.text;
-          nextOffset = delta.nextOffset;
+          const cleanPath = transcriptPath.trim();
+          const saved = await stateStore.updateSessionAtomic(
+            sessionId,
+            cur => {
+              const priorId =
+                cur?.transcriptPath !== undefined
+                  ? {
+                      transcriptPath: cur.transcriptPath,
+                      transcriptIno: cur.transcriptIno,
+                      transcriptDev: cur.transcriptDev,
+                    }
+                  : undefined;
+              const delta = readTranscriptEntriesDelta(cleanPath, cur?.transcriptOffset ?? 0, priorId);
+              if (delta.clipped) clipped = true;
+              const baseState = delta.reset
+                ? { ...cur, transcriptOffset: 0, lineMarkerOffset: 0 }
+                : cur;
+              const queued = enqueueMarkersFromEntries(sessionId, baseState, delta.entries, nowFn());
+              return mergeSessionState(cur, {
+                pendingProposals: queued.pendingProposals,
+                transcriptOffset: queued.transcriptOffset,
+                lineMarkerOffset: queued.lineMarkerOffset,
+                transcriptIdentity: delta.identity,
+                transcriptReset: delta.reset,
+                lastClipped: delta.clipped,
+                updatedAt: nowFn(),
+              });
+            },
+            connectionKey,
+          );
+          nextOffset = saved?.transcriptOffset;
         } else {
-          sourceText = String(payload?.transcriptText || payload?.transcript_text || payload?.prompt || '');
+          const inlineUserText = extractUserTextFromInlineTranscript(
+            String(payload?.transcriptText || payload?.transcript_text || payload?.prompt || ''),
+          );
+          const { cleaned } = stripInjectedMemoryContext(inlineUserText);
+          if (cleaned.trim()) {
+            const markers = extractHookMemoryMarkers(cleaned).markers;
+            await stateStore.updateSessionAtomic(
+              sessionId,
+              cur => {
+                const capturedSet = new Set(Array.isArray(cur?.capturedDigests) ? cur.capturedDigests : []);
+                const pending = Array.isArray(cur?.pendingProposals) ? [...cur.pendingProposals] : [];
+                const pendingKeys = new Set(pending.map(p => p.itemKey));
+                for (const m of markers) {
+                  if (pending.length >= MAX_PENDING_PROPOSALS) break;
+                  const itemKey = computeHookItemIdempotencyKey(sessionId, m.digest);
+                  if (capturedSet.has(m.digest) || pendingKeys.has(itemKey)) continue;
+                  pending.push({
+                    itemKey,
+                    digest: m.digest,
+                    content: m.content,
+                    category: m.category,
+                    kind: m.kind,
+                    ...(m.slotKey ? { slotKey: m.slotKey } : {}),
+                  });
+                  pendingKeys.add(itemKey);
+                }
+                return mergeSessionState(cur, { pendingProposals: pending, updatedAt: nowFn() });
+              },
+              connectionKey,
+            );
+          }
         }
       }
 
-      const { cleaned } = stripInjectedMemoryContext(sourceText);
-      if (!cleaned) {
-        if (nextOffset !== prev?.transcriptOffset) {
-          stateStore.setSession(sessionId, { ...prev, transcriptOffset: nextOffset, updatedAt: nowFn() });
-        }
-        return { exitCode: 0, stagedCount: 0, transcriptOffset: nextOffset };
-      }
-
-      const priorDigests = new Set(prev?.capturedDigests || []);
-      const extracted = extractMemoryMarkers(cleaned, eventName === 'Stop' ? MAX_STOP_TURN_MARKERS : 60);
-      const fresh = extracted.filter(m => !priorDigests.has(markerDigest(m.kind, m.content)));
-      if (fresh.length === 0) {
-        if (nextOffset !== prev?.transcriptOffset) {
-          stateStore.setSession(sessionId, { ...prev, transcriptOffset: nextOffset, updatedAt: nowFn() });
-        }
-        return { exitCode: 0, stagedCount: 0, transcriptOffset: nextOffset };
-      }
-
-      const eventDigest = computeMemoryContextDigest(cleaned).slice(0, 24);
-      let totalStaged = 0;
-      const nextDigests = [...priorDigests];
-      for (let i = 0, chunkIdx = 0; i < fresh.length; i += MAX_PROPOSE_BATCH_ITEMS, chunkIdx += 1) {
-        if (controller.signal.aborted) break;
-        const slice = fresh.slice(i, i + MAX_PROPOSE_BATCH_ITEMS);
-        const rawKey = `${sessionId}:${eventName}:${eventDigest}:c${chunkIdx}`;
-        const batchKey =
-          rawKey.length <= 128
-            ? rawKey
-            : `hook:${createHash('sha256').update(rawKey).digest('hex').slice(0, 48)}:c${chunkIdx}`;
-        const res = await callTool(
-          'memory_propose',
-          {
-            idempotencyKey: batchKey,
-            conversationExternalId: sessionId,
-            items: slice.map(m => ({
-              content: m.content,
-              category: m.category,
-              kind: m.kind,
-              evidence: [{ conversationId: sessionId, excerpt: m.content.slice(0, 280) }],
-            })),
-          },
-          controller.signal,
-        );
-        for (const m of slice) nextDigests.push(markerDigest(m.kind, m.content));
-        if (Array.isArray(res?.results)) {
-          totalStaged += res.results.filter(r => !r?.deduplicated).length;
-        } else if (typeof res?.stagedCount === 'number') {
-          totalStaged += res.stagedCount;
-        }
-      }
-
-      stateStore.setSession(sessionId, {
-        ...prev,
-        ...(nextOffset !== undefined ? { transcriptOffset: nextOffset } : {}),
-        capturedDigests: nextDigests.slice(-200),
-        updatedAt: nowFn(),
+      const delivered = await deliverPendingProposals({
+        sessionId,
+        connectionKey,
+        stateStore,
+        callTool,
+        signal: controller.signal,
+        nowFn,
       });
-      return { exitCode: 0, stagedCount: totalStaged, transcriptOffset: nextOffset };
+
+      return {
+        exitCode: 0,
+        stagedCount: delivered.stagedCount,
+        remainingCount: delivered.remainingCount,
+        ...(delivered.rateLimited ? { rateLimited: true, nextRetryAt: delivered.nextRetryAt } : {}),
+        ...(nextOffset !== undefined ? { transcriptOffset: nextOffset } : {}),
+        ...(clipped ? { clipped: true } : {}),
+      };
     }
 
     return { exitCode: 0 };
@@ -565,6 +1486,159 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function flushPendingProposals(options = {}) {
+  const stateDir = getStateDir(options.stateDir);
+  const nowFn = options.now || Date.now;
+  const authPath = join(stateDir, 'auth.json');
+  const auth = options.auth ? { ...options.auth } : readJsonSafe(authPath, null);
+  if (!auth?.accessToken || !auth?.mcpUrl) {
+    throw new Error('Not signed in. Run "briand-hooks login" first.');
+  }
+  if (auth.reconnectRequired) {
+    throw new Error(`Reconnect required (${auth.reconnectReason || 'interrupted_refresh'}). Run "briand-hooks login".`);
+  }
+  const connectionKey = connectionKeyFor(auth);
+  const stateStore = options.stateStore || createDiskStateStore(stateDir, nowFn);
+  const callTool =
+    options.callTool ||
+    ((name, args, signal) =>
+      callRemoteMcpTool(auth, authPath, name, args, signal, stateStore, {
+        now: nowFn,
+        fetchImpl: options.fetchImpl,
+      }));
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000);
+  timeout.unref?.();
+  let totalStaged = 0;
+  let totalRemaining = 0;
+  let rateLimited = false;
+
+  try {
+    const sessions = stateStore.listSessions(connectionKey);
+    for (const { sessionId } of sessions) {
+      if (controller.signal.aborted) break;
+      // Loop draining pending items and resuming paused transcript offsets until caught up
+      for (let pass = 0; pass < 50; pass += 1) {
+        if (controller.signal.aborted) break;
+        const delivered = await deliverPendingProposals({
+          sessionId,
+          connectionKey,
+          stateStore,
+          callTool,
+          signal: controller.signal,
+          nowFn,
+        });
+        totalStaged += delivered.stagedCount;
+        if (delivered.rateLimited) {
+          rateLimited = true;
+          totalRemaining += delivered.remainingCount;
+          break;
+        }
+        const curState = stateStore.getSession(sessionId, connectionKey);
+        if (!curState?.transcriptPath || !existsSync(curState.transcriptPath)) {
+          totalRemaining += delivered.remainingCount;
+          break;
+        }
+        const beforeOffset = curState.transcriptOffset ?? 0;
+        const beforeLineOff = curState.lineMarkerOffset ?? 0;
+        const beforePending = curState.pendingProposals?.length ?? 0;
+        const updated = await stateStore.updateSessionAtomic(
+          sessionId,
+          cur => {
+            const priorId = {
+              transcriptPath: cur.transcriptPath,
+              transcriptIno: cur.transcriptIno,
+              transcriptDev: cur.transcriptDev,
+            };
+            const delta = readTranscriptEntriesDelta(cur.transcriptPath, cur.transcriptOffset ?? 0, priorId);
+            const baseState = delta.reset ? { ...cur, transcriptOffset: 0, lineMarkerOffset: 0 } : cur;
+            const queued = enqueueMarkersFromEntries(sessionId, baseState, delta.entries, nowFn());
+            return mergeSessionState(cur, {
+              pendingProposals: queued.pendingProposals,
+              transcriptOffset: queued.transcriptOffset,
+              lineMarkerOffset: queued.lineMarkerOffset,
+              transcriptIdentity: delta.identity,
+              transcriptReset: delta.reset,
+              lastClipped: delta.clipped,
+              updatedAt: nowFn(),
+            });
+          },
+          connectionKey,
+        );
+        const afterOffset = updated?.transcriptOffset ?? 0;
+        const afterLineOff = updated?.lineMarkerOffset ?? 0;
+        const afterPending = updated?.pendingProposals?.length ?? 0;
+        if (afterPending === 0 && afterOffset === beforeOffset && afterLineOff === beforeLineOff) {
+          break;
+        }
+        if (afterPending === beforePending && afterOffset === beforeOffset && afterLineOff === beforeLineOff) {
+          totalRemaining += afterPending;
+          break;
+        }
+      }
+    }
+    return { stagedCount: totalStaged, remainingCount: totalRemaining, rateLimited };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export function computeStatus(stateDir, nowMs = Date.now()) {
+  const config = readJsonSafe(join(stateDir, 'config.json'), { enabled: false });
+  const auth = readJsonSafe(join(stateDir, 'auth.json'), null);
+  const enabled = Boolean(config.enabled);
+  const authenticated = Boolean(auth?.accessToken);
+  const expMs = getTokenExpiryMs(auth);
+  const tokenExpired = authenticated && expMs !== undefined ? expMs <= nowMs : false;
+  const reconnectRequired = Boolean(auth?.reconnectRequired);
+  const reconnectReason = auth?.reconnectReason || undefined;
+  const grantedScopes = getAuthScopes(auth);
+  const missingScopes = EXPECTED_SCOPES.filter(s => !grantedScopes.includes(s));
+  const recallReady = enabled && authenticated && !reconnectRequired && grantedScopes.includes('memory:read');
+  const captureReady = enabled && authenticated && !reconnectRequired && grantedScopes.includes('memory:propose');
+  const connectionKey = authenticated ? connectionKeyFor(auth) : undefined;
+  const stateStore = createDiskStateStore(stateDir, () => nowMs);
+  const pendingProposalCount = connectionKey
+    ? stateStore
+        .listSessions(connectionKey)
+        .reduce((acc, s) => acc + (Array.isArray(s.state?.pendingProposals) ? s.state.pendingProposals.length : 0), 0)
+    : 0;
+
+  let nextStep = 'Ready for automatic memory recall and capture.';
+  if (!authenticated) {
+    nextStep = 'Run: briand-hooks login';
+  } else if (reconnectRequired) {
+    nextStep = `Session needs reconnect (${reconnectReason || 'interrupted_refresh'}). Run: briand-hooks login`;
+  } else if (tokenExpired && !auth?.refreshToken) {
+    nextStep = 'Access token expired without refresh_token. Run: briand-hooks login';
+  } else if (!enabled) {
+    nextStep = 'Run: briand-hooks enable';
+  } else if (!recallReady && !captureReady) {
+    nextStep = 'Granted permissions lack memory:read and memory:propose. Run: briand-hooks login';
+  } else if (recallReady && !captureReady) {
+    nextStep = 'Recall-only mode (memory:propose not granted). Re-run "briand-hooks login" and check memory:propose to enable capture.';
+  } else if (pendingProposalCount > 0) {
+    nextStep = `Run "briand-hooks flush" to deliver ${pendingProposalCount} pending proposal(s).`;
+  }
+
+  return {
+    enabled,
+    authenticated,
+    tokenExpired,
+    reconnectRequired,
+    ...(reconnectReason ? { reconnectReason } : {}),
+    recallReady,
+    captureReady,
+    grantedScopes,
+    missingScopes,
+    pendingProposalCount,
+    nextStep,
+    mcpUrl: auth?.mcpUrl || DEFAULT_MCP_URL,
+    stateDir,
+  };
 }
 
 function openBrowser(url) {
@@ -668,17 +1742,32 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
     if (!tokenRes.ok) throw new Error(`Token exchange failed (${tokenRes.status}).`);
     const tokens = await tokenRes.json();
     const claims = decodeJwtPayload(tokens.access_token);
-    writeSecureJson(authPath, {
-      mcpUrl: cleanMcpUrl,
-      clientId,
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token,
-      scope: tokens.scope || scope,
-      ownerDid: claims.sub || '',
-      connectorEntryId: claims.entry_id || '',
-      grantGeneration: Number.isInteger(claims.grant_generation) ? claims.grant_generation : 1,
-      updatedAt: new Date().toISOString(),
-    });
+    const lockPath = refreshLockPath(stateDir, cleanMcpUrl, clientId);
+    await withExclusiveFileLock(
+      lockPath,
+      () => {
+        writeSecureJsonAtomic(authPath, {
+          mcpUrl: cleanMcpUrl,
+          clientId,
+          authEpoch: randomBytes(12).toString('hex'),
+          accessToken: tokens.access_token,
+          refreshToken: tokens.refresh_token,
+          scope: tokens.scope || claims.scope || '',
+          ownerDid: claims.sub || '',
+          connectorEntryId: claims.entry_id || '',
+          grantGeneration: Number.isInteger(claims.grant_generation) ? claims.grant_generation : 1,
+          reconnectRequired: false,
+          updatedAt: new Date().toISOString(),
+        });
+      },
+      { waitBudgetMs: 6_000 },
+    );
+    const granted = getAuthScopes(readJsonSafe(authPath, {}));
+    if (!granted.includes('memory:propose')) {
+      console.warn(
+        'Warning: memory:propose was left unchecked during consent. Automatic capture is unavailable (recall-only mode) until you re-run "briand-hooks login" and approve memory:propose.',
+      );
+    }
     console.log('Signed in to Briand. Automatic hooks remain OFF by default until you run: briand-hooks enable');
   } finally {
     callbackServer.close();
@@ -714,8 +1803,7 @@ async function readBoundedStdin(maxBytes = MAX_STDIN_BYTES, timeoutMs = 80) {
   });
 }
 
-async function main() {
-  const args = process.argv.slice(2);
+export async function runCli(args = process.argv.slice(2)) {
   const command = args[0] || 'status';
   const flag = name => {
     const idx = args.indexOf(name);
@@ -729,50 +1817,60 @@ async function main() {
     const url = flag('--url') || process.env.BRIAND_MCP_URL || DEFAULT_MCP_URL;
     const scope = flag('--scope') || DEFAULT_LOGIN_SCOPES;
     await runOAuthLogin(url, scope, stateDir);
-    return;
+    return 0;
   }
 
   if (command === 'enable') {
-    writeSecureJson(configPath, { enabled: true, updatedAt: new Date().toISOString() });
+    writeSecureJsonAtomic(configPath, { enabled: true, updatedAt: new Date().toISOString() });
     console.log('Briand automatic memory hooks enabled.');
-    return;
+    return 0;
   }
 
   if (command === 'disable') {
-    writeSecureJson(configPath, { enabled: false, updatedAt: new Date().toISOString() });
+    writeSecureJsonAtomic(configPath, { enabled: false, updatedAt: new Date().toISOString() });
     createDiskStateStore(stateDir).clearRecallCache();
     console.log('Briand automatic memory hooks disabled.');
-    return;
+    return 0;
   }
 
   if (command === 'logout') {
-    for (const file of ['auth.json', 'recall-cache.json', 'hook-sessions.json']) {
-      try {
-        unlinkSync(join(stateDir, file));
-      } catch {
-        /* Ignore missing files */
+    const existing = readJsonSafe(authPath, null);
+    if (existing?.mcpUrl && existing?.clientId) {
+      await withExclusiveFileLock(
+        refreshLockPath(stateDir, existing.mcpUrl, existing.clientId),
+        () => {
+          for (const file of ['auth.json', 'recall-cache.json', 'hook-sessions.json']) {
+            try {
+              unlinkSync(join(stateDir, file));
+            } catch {
+              /* Ignore missing files */
+            }
+          }
+        },
+        { waitBudgetMs: 6_000 },
+      );
+    } else {
+      for (const file of ['auth.json', 'recall-cache.json', 'hook-sessions.json']) {
+        try {
+          unlinkSync(join(stateDir, file));
+        } catch {
+          /* Ignore missing files */
+        }
       }
     }
     console.log('Cleared Briand hook credentials and cache.');
-    return;
+    return 0;
+  }
+
+  if (command === 'flush') {
+    const result = await flushPendingProposals({ stateDir });
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
   }
 
   if (command === 'status') {
-    const config = readJsonSafe(configPath, { enabled: false });
-    const auth = readJsonSafe(authPath, null);
-    console.log(
-      JSON.stringify(
-        {
-          enabled: Boolean(config.enabled),
-          authenticated: Boolean(auth?.accessToken),
-          mcpUrl: auth?.mcpUrl || DEFAULT_MCP_URL,
-          stateDir,
-        },
-        null,
-        2,
-      ),
-    );
-    return;
+    console.log(JSON.stringify(computeStatus(stateDir), null, 2));
+    return 0;
   }
 
   if (command === 'hook') {
@@ -784,7 +1882,7 @@ async function main() {
         rawInput = readFileSync(workerPayloadPath, 'utf8');
         unlinkSync(workerPayloadPath);
       } catch {
-        process.exit(0);
+        return 0;
       }
     } else {
       rawInput = await readBoundedStdin();
@@ -812,7 +1910,7 @@ async function main() {
         });
         child.unref();
       }
-      process.exit(0);
+      return 0;
     }
 
     let parsed = {};
@@ -826,15 +1924,28 @@ async function main() {
     if (result.injectedContext) {
       process.stdout.write(`${result.injectedContext}\n`);
     }
-    process.exit(0);
+    return 0;
   }
 
-  console.error('Usage: briand-hooks <login|enable|disable|status|logout|hook <Event>>');
-  process.exit(1);
+  throw new Error('Usage: briand-hooks <login|enable|disable|status|flush|logout|hook <Event>>');
 }
 
-const isEntrypoint =
-  process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
-if (isEntrypoint) {
-  main().catch(() => process.exit(0));
+function checkIsDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (checkIsDirectEntrypoint()) {
+  runCli(process.argv.slice(2)).then(
+    code => process.exit(code ?? 0),
+    err => {
+      if (process.argv[2] === 'hook') process.exit(0);
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    },
+  );
 }

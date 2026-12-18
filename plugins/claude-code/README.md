@@ -2,12 +2,33 @@
 
 Connects Claude Code to [Briand](https://briand.app) on Enbox with:
 
+- **Remote MCP server (`.mcp.json`)** pointing to `https://api.briand.app/mcp`.
 - **Agent Skill (`skills/briand/SKILL.md`)** teaching Claude when to recall memories, propose durable context, save structured records via `protocol_list` -> `record_prepare`, and follow `approvalUrl` links.
-- **Opt-in automatic memory hooks (`hooks/hooks.json`)** for `SessionStart`, `UserPromptSubmit`, `Stop`, `PreCompact`, and `SessionEnd`.
+- **Opt-in automatic memory hooks (`hooks/hooks.json`)** for `SessionStart`, `UserPromptSubmit`, `Stop`, `PreCompact`, and `SessionEnd` (user-authored text only).
 
-## Setup
+## Install First
 
-Automatic hooks are **off by default**.
+Install the plugin or CLI before signing in:
+
+```bash
+# Option A: Install CLI globally from the package
+npm install -g @briand/hooks
+
+# Option B: Add the marketplace & plugin in Claude Code
+/plugin marketplace add briand-app/briand
+/plugin install briand@briand-marketplace
+
+# Option C: Load directly from a local checkout
+claude --plugin-dir ./plugins/claude-code
+```
+
+### Avoiding Duplicate MCP Servers
+
+This plugin registers `https://api.briand.app/mcp` via `.mcp.json` under the server name `briand`. If you previously added `https://api.briand.app/mcp` manually (for example with `claude mcp add`), remove the duplicate manual entry (`claude mcp remove briand`) so tools are not advertised twice.
+
+## Sign In & Enable (Opt-In)
+
+Automatic hooks are **off by default** and never open an interactive login on their own.
 
 ```bash
 # 1. Sign in via OAuth 2.1 PKCE against Briand's remote MCP server
@@ -16,13 +37,15 @@ briand-hooks login
 # 2. Explicitly enable automatic memory hooks for this machine
 briand-hooks enable
 
-# Check status or disable anytime
+# Inspect recall/capture readiness and queued proposal count
 briand-hooks status
+
+# Deliver any queued proposals or resume paused transcript reads
+briand-hooks flush
+
+# Disable or sign out anytime
 briand-hooks disable
+briand-hooks logout
 ```
 
-To load as a local Claude Code plugin:
-
-```bash
-claude --plugin-dir ./plugins/claude-code
-```
+`memory:propose` is left unchecked by default during OAuth consent; leave it unchecked for recall-only use, or check it when signing in if you want automatic capture of user-authored facts, preferences, decisions, and constraints.
