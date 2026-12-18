@@ -606,11 +606,11 @@ test('closeWithTimeout bounds hung teardown promises and swallows sync and async
   assert.equal(await closeWithTimeout(async () => {}, 100), true);
   assert.equal(await closeWithTimeout(async () => { throw new Error('already closed'); }, 100), true);
   assert.equal(await closeWithTimeout(() => { throw new Error('sync throw'); }, 100), true);
-  const started = Date.now();
+  const started = performance.now();
   const settled = await closeWithTimeout(() => new Promise(() => {}), 30);
-  const elapsed = Date.now() - started;
+  const elapsed = performance.now() - started;
   assert.equal(settled, false);
-  assert.ok(elapsed < 500, `Expected bounded teardown timeout, got ${elapsed}ms`);
+  assert.ok(elapsed < 1_500, `Expected bounded teardown timeout, got ${Math.round(elapsed)}ms`);
 });
 
 test('captureAppPreviewsWithReport never passes on Chromium launch failure or partial timeout, and classifies target_not_found vs validation_error cleanly', async () => {

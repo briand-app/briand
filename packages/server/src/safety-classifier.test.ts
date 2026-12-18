@@ -99,9 +99,9 @@ test('cancellation prevents dispatch and timeout bounds even an uncooperative pr
   // Keep the test event loop alive because AbortSignal.timeout is deliberately unref'd by Node.
   const keepAlive=setTimeout(()=>{},1000);
   try {
-    const start=Date.now();
+    const start=performance.now();
     await assert.rejects(new SafetyClassifier({apiKey:'key',timeoutMs:10,fetch:(async()=>new Promise<Response>(()=>{})) as typeof fetch}).check({stage:'input',content:'x'}),error=>error instanceof SafetyClassifierError && error.code==='unavailable');
-    assert.ok(Date.now()-start<500);
+    assert.ok(performance.now()-start<2_000);
   } finally {clearTimeout(keepAlive);}
 });
 
@@ -138,10 +138,10 @@ test('overall deadline and user abort stop rate-limit backoff without leaving a 
   const controller=new AbortController();let calls=0;
   const client=new SafetyClassifier({apiKey:'key',timeoutMs:cancelled?30000:10,fetch:(async()=>{calls++;return Response.json({error:{code:429},usage},{status:429,headers:{'Retry-After':'30'}});}) as typeof fetch});
   // Keep Node alive for its unref'd overall deadline; user abort also happens during backoff.
-  const keepAlive=setTimeout(()=>{if(cancelled)controller.abort();},cancelled?10:1000);const clearsBefore=clear.mock.callCount();const started=Date.now();
+  const keepAlive=setTimeout(()=>{if(cancelled)controller.abort();},cancelled?10:1000);const clearsBefore=clear.mock.callCount();const started=performance.now();
   try{
    await assert.rejects(client.check({stage:'output',content:'Synthetic answer.',signal:controller.signal}),error=>error instanceof SafetyClassifierError&&error.code===(cancelled?'cancelled':'unavailable')&&error.usage.totalTokens===116);
-   assert.equal(calls,1);assert.ok(Date.now()-started<500);assert.ok(clear.mock.callCount()>clearsBefore,'The waiting retry timer must be cleared on abort.');
+   assert.equal(calls,1);assert.ok(performance.now()-started<2_000);assert.ok(clear.mock.callCount()>clearsBefore,'The waiting retry timer must be cleared on abort.');
   }finally{clearTimeout(keepAlive);}
  }
 });

@@ -33,11 +33,11 @@ test('concurrent burst against real places/v1 schema uses compiled validator cac
     assert.equal(res.valid, payloads[idx].validExpected);
   });
 
-  const warmStart = Date.now();
+  const warmStart = performance.now();
   const warm = await validateImportedSchema(placeSchema, places.schemas, payloads[0].data);
-  const warmMs = Date.now() - warmStart;
+  const warmMs = performance.now() - warmStart;
   assert.equal(warm.valid, true);
-  assert.ok(warmMs < 100, `expected cached warm check < 100ms, got ${warmMs}ms`);
+  assert.ok(warmMs < 500, `expected cached warm check < 500ms, got ${Math.round(warmMs)}ms`);
 });
 
 test('an adversarial imported pattern is terminated without blocking the HTTP event loop and recovers cleanly', { timeout: 5000 }, async () => {

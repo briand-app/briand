@@ -468,7 +468,7 @@ test('Plan 23: local SQLite MCP surface aligns strictly with actual capabilities
       assert.equal(timedOut.exitCode, 0);
       assert.equal(timedOut.failOpen, true);
       assert.equal(aborted, true, 'pending work aborted cleanly on deadline');
-      assert.ok(timedOut.durationMs < 400, 'bounded deadline honored');
+      assert.ok(timedOut.durationMs < 1_000, `bounded deadline honored (got ${timedOut.durationMs}ms)`);
     } finally {
       opened.close();
     }

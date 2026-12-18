@@ -745,12 +745,27 @@ export async function captureAppPreviewsWithReport(
     server = started.server;
 
     const executablePath = resolveChromiumExecutable();
-    browser = await chromium.launch({
-      headless: true,
-      timeout: Math.min(30_000, timeoutMs),
-      ...(executablePath ? { executablePath } : {}),
-      args: CHROMIUM_ARGS,
-    });
+    const launchStarted = Date.now();
+    const launchBrowser = () => {
+      const remaining = Math.max(5_000, timeoutMs - (Date.now() - launchStarted));
+      return chromium.launch({
+        headless: true,
+        timeout: Math.min(45_000, remaining),
+        ...(executablePath ? { executablePath } : {}),
+        args: CHROMIUM_ARGS,
+      });
+    };
+    try {
+      browser = await launchBrowser();
+    } catch (launchError) {
+      const launchMsg = launchError instanceof Error ? launchError.message : String(launchError);
+      const remaining = timeoutMs - (Date.now() - launchStarted);
+      if (!timedOut && /Timeout \d+ms exceeded/i.test(launchMsg) && remaining >= 15_000) {
+        browser = await launchBrowser();
+      } else {
+        throw launchError;
+      }
+    }
     if (timedOut) return buildReport();
 
     const seenHashes = new Set<string>();

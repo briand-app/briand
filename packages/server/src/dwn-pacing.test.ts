@@ -79,14 +79,14 @@ test('a request that is cancelled while waiting gives up its place, and accounts
   assert.equal(pacer.idle, true);
   await assert.rejects(pacer.take(abort.signal), /caller left/);
 
-  const pacers = new DwnPacers({ perSecond: 5, burst: 1, inFlight: 1 });
+  const pacers = new DwnPacers({ perSecond: 1, burst: 1, inFlight: 1 });
   assert.equal(pacers.for('https://storage.example/dwn', 'did:example:alice'), pacers.for('https://storage.example', 'did:example:alice'), 'one account at one DWN shares a pacer');
   assert.notEqual(pacers.for('https://storage.example', 'did:example:alice'), pacers.for('https://storage.example', 'did:example:bob'));
   assert.notEqual(pacers.for('https://storage.example', 'did:example:alice'), pacers.for('https://other.example', 'did:example:alice'));
-  // Alice having used her burst does not hold Bob up.
+  // Alice having used her burst (1s refill) does not hold Bob up.
   const alice = await pacers.for('https://storage.example', 'did:example:alice').take();
-  const started = Date.now();
+  const started = performance.now();
   (await pacers.for('https://storage.example', 'did:example:bob').take())();
-  assert.ok(Date.now() - started < 50);
+  assert.ok(performance.now() - started < 500, 'Bob should not wait for Alice’s 1s refill');
   alice();
 });

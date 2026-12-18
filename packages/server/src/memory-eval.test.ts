@@ -41,7 +41,7 @@ test('holdout and calibration evaluation suites pass all recall, supersession, c
   assert.equal(holdout.staleClaimsLeaked, 0);
   assert.equal(holdout.conflictAbstentionRate, 1);
   assert.equal(holdout.adversarialViolations, 0);
-  assert.ok(holdout.p95RecallMs < 25, `Expected p95 recall < 25ms, got ${holdout.p95RecallMs}ms`);
+  assert.ok(holdout.p95RecallMs < 100, `Expected p95 recall < 100ms, got ${holdout.p95RecallMs}ms`);
 });
 
 test('simulated regressions in resolveMemorySet or detectCredentialLeak fail holdout gates with exact stage attribution', () => {

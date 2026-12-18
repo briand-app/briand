@@ -302,7 +302,7 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
     const owner = 'did:dht:slow-operation';
     const { fleetLedger, provisioner } = quietMachine(owner);
     const coordinator = new CloudCoordinator({ fleetLedger, provisioner, idleTimeoutMs: 60_000, slowOperationMs: 0,
-      fetchImpl: async () => { await new Promise(resolve => setTimeout(resolve, 15)); return Response.json({ ok: true, result: { records: [] }, timing: { workerMs: 12, sessionMs: 9 } }); } });
+      fetchImpl: async () => { await new Promise(resolve => setTimeout(resolve, 35)); return Response.json({ ok: true, result: { records: [] }, timing: { workerMs: 12, sessionMs: 9 } }); } });
     const logged: Array<Record<string, unknown>> = [];
     const warn = console.warn;
     console.warn = (line: unknown) => { try { logged.push(JSON.parse(String(line))); } catch { /* Not one of ours. */ } };
@@ -317,7 +317,13 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
     const operation = logged.find(entry => entry.event === 'slow_worker_operation')!;
     assert.deepEqual({ operation: operation.operation, module: operation.module, path: operation.path, workerMs: operation.workerMs, sessionMs: operation.sessionMs, attempt: operation.attempt },
       { operation: 'query', module: 'https://enbox.id/modules/tasks/v1', path: 'task', workerMs: 12, sessionMs: 9, attempt: 1 });
-    assert.ok(Number(operation.requestMs) >= 12 && Number(operation.ms) >= Number(operation.requestMs) && Number(operation.machineMs) >= 0);
+    assert.ok(
+      Number(operation.requestMs) >= 15 &&
+      Number(operation.ms) >= Number(operation.requestMs) &&
+      Number(operation.machineMs) >= 0 &&
+      Number(operation.machineMs) + Number(operation.requestMs) === Number(operation.ms),
+      `unexpected timing breakdown: ${JSON.stringify(operation)}`,
+    );
     const wake = logged.find(entry => entry.event === 'slow_machine_wake')!;
     assert.deepEqual(Object.keys(wake).sort(), ['event', 'lookupMs', 'ms', 'startMs', 'suspendWaitMs', 'syncMs']);
     assert.ok(!JSON.stringify(logged).includes(owner), 'timings name no account');

@@ -112,7 +112,12 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
       scheduler.markDirty();
       scheduler.markDirty();
       scheduler.markDirty();
-      await new Promise(resolve => setTimeout(resolve, 140));
+      const deadline = performance.now() + 2_000;
+      while (puts < 1 && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      // Give one extra debounce window to ensure coalesced markDirty calls did not emit a second PUT.
+      await new Promise(resolve => setTimeout(resolve, 100));
       assert.equal(puts, 1);
 
       writeFileSync(join(dir, 'state.json'), '{"v":2}');

@@ -58,16 +58,17 @@ test('a socket that goes silent, drops or cannot be opened says so, and the endp
   try {
     // Unanswered: the request and every other one on that socket fail as "use another way", and the socket is closed.
     const silent = (await sockets.get(dwn.url, dwn.locate))!;
-    const started = Date.now();
+    const started = performance.now();
     const [first, second] = await Promise.allSettled([silent.request('dwn.processMessage', {}), silent.request('dwn.processMessage', {})]);
     assert.ok(first.status === 'rejected' && first.reason instanceof SocketUnavailable);
     assert.ok(second.status === 'rejected' && second.reason instanceof SocketUnavailable);
-    assert.ok(Date.now() - started >= 950 && Date.now() - started < 3000);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed >= 900 && elapsed < 5000, `expected response timeout around 1000ms, got ${Math.round(elapsed)}ms`);
     assert.equal(silent.usable, false);
     await assert.rejects(silent.request('dwn.processMessage', {}), SocketUnavailable);
     sockets.rest(dwn.url);
     assert.equal(await sockets.get(dwn.url, dwn.locate), undefined, 'not reconnected at once');
-    await new Promise(resolve => setTimeout(resolve, 200));
+    await new Promise(resolve => setTimeout(resolve, 220));
 
     // Dropped by the DWN mid-request.
     mode = 'drop';
@@ -97,14 +98,20 @@ test('a socket that goes silent, drops or cannot be opened says so, and the endp
 });
 
 test('an idle socket closes by itself, and closing them all leaves nothing open', async () => {
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 2_000) => {
+    const deadline = performance.now() + timeoutMs;
+    while (!predicate() && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+  };
   const dwn = await dwnSocketServer(() => ({ result: { reply: { status: { code: 200 } } } }));
-  const sockets = new DwnSockets({ idleMs: 120 });
+  const sockets = new DwnSockets({ idleMs: 300 });
   try {
     const socket = (await sockets.get(dwn.url, dwn.locate))!;
     await socket.request('dwn.processMessage', {});
-    await new Promise(resolve => setTimeout(resolve, 60));
+    await new Promise(resolve => setTimeout(resolve, 40));
     assert.ok(socket.usable, 'still within its idle time');
-    await new Promise(resolve => setTimeout(resolve, 150));
+    await waitUntil(() => !socket.usable && sockets.size === 0);
     assert.equal(socket.usable, false);
     assert.equal(sockets.size, 0);
     // The next request opens a new one.
@@ -115,8 +122,8 @@ test('an idle socket closes by itself, and closing them all leaves nothing open'
     assert.equal(sockets.size, 0);
     assert.equal(dwn.seen.connections, 2);
     // Constructing one directly is equally bounded.
-    const direct = await DwnSocket.connect(new URL(dwn.url.href.replace('http:', 'ws:')), await dwn.locate(), {}, { idleMs: 80 }, () => {});
-    await new Promise(resolve => setTimeout(resolve, 140));
+    const direct = await DwnSocket.connect(new URL(dwn.url.href.replace('http:', 'ws:')), await dwn.locate(), {}, { idleMs: 120 }, () => {});
+    await waitUntil(() => !direct.usable);
     assert.equal(direct.usable, false);
   } finally { sockets.closeAll(); await dwn.close(); }
 });

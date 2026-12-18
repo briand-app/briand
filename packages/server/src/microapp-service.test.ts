@@ -2337,9 +2337,17 @@ test('deleteApp cancels in-progress initial build, revision build, and in-flight
     await workspace.deleteApp(owner, initAppId);
     assert.equal((await workspace.apps(owner)).apps.length, 0);
 
+    const waitUntil = async (predicate: () => boolean, timeoutMs = 2_000) => {
+      const deadline = performance.now() + timeoutMs;
+      while (!predicate() && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+    };
+
     // Release delayed generation -> cancelled build must NOT recreate app, write version, enqueue publish, or publish host release
     releaseGenerate();
-    await new Promise(resolve => setTimeout(resolve, 120));
+    await waitUntil(() => ledger.get(owner, initJob.id).status === 'cancelled');
+    await new Promise(resolve => setTimeout(resolve, 50));
     assert.equal(ledger.get(owner, initJob.id).status, 'cancelled');
     assert.equal((await workspace.apps(owner)).apps.length, 0);
     assert.equal((await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === initAppId).length, 0);
@@ -2358,7 +2366,8 @@ test('deleteApp cancels in-progress initial build, revision build, and in-flight
     await generateEnteredPromise;
     await workspace.deleteApp(owner, revAppId);
     releaseGenerate();
-    await new Promise(resolve => setTimeout(resolve, 120));
+    await waitUntil(() => ledger.get(owner, revJob.id).status === 'cancelled');
+    await new Promise(resolve => setTimeout(resolve, 50));
     assert.equal(ledger.get(owner, revJob.id).status, 'cancelled');
     assert.equal((await workspace.apps(owner)).apps.filter(a => a.appId === revAppId).length, 0);
     assert.equal((await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === revAppId).length, 0);
@@ -2376,7 +2385,8 @@ test('deleteApp cancels in-progress initial build, revision build, and in-flight
     await publishEnteredPromise;
     await workspace.deleteApp(owner, pubAppId);
     releasePublish();
-    await new Promise(resolve => setTimeout(resolve, 120));
+    await waitUntil(() => ledger.get(owner, pubJob.id).status === 'cancelled' && activeReleases.size === 0);
+    await new Promise(resolve => setTimeout(resolve, 50));
     assert.equal(ledger.get(owner, pubJob.id).status, 'cancelled');
     assert.equal((await workspace.apps(owner)).apps.filter(a => a.appId === pubAppId).length, 0);
     assert.equal((await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === pubAppId).length, 0);

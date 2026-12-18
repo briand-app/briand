@@ -86,7 +86,7 @@ test('paceBrowserRpcClient pauses all callers on RateLimitError / 429 and retrie
 
   paceBrowserRpcClient(rpc, pacers);
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const [first, second] = await Promise.all([
     rpc.sendDwnRequest({ kind: 'first', dwnUrl: 'https://cf-east.dwn.enbox.id', targetDid: 'did:dht:alice' }),
     rpc.sendDwnRequest({ kind: 'status429', dwnUrl: 'https://cf-east.dwn.enbox.id', targetDid: 'did:dht:alice' }),
@@ -95,7 +95,7 @@ test('paceBrowserRpcClient pauses all callers on RateLimitError / 429 and retrie
   assert.equal(refused, true);
   assert.equal(first.status.code, 200);
   assert.equal(second.status.code, 200);
-  assert.ok(Date.now() - startedAt >= 450, 'wait window from 429 backoff is respected');
+  assert.ok(performance.now() - startedAt >= 420, 'wait window from 429 backoff is respected');
 });
 
 test('paceBrowserRpcClient never replays non-replayable ReadableStream or subscription requests on 429', async () => {

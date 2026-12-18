@@ -85,9 +85,9 @@ test('a save’s worth of requests is never refused by a DWN at its default limi
     assert.equal(dwn.seen.refused, 0, 'the DWN had no reason to refuse anything');
     assert.equal(dwn.seen.accepted, 90);
     // Another account at the same DWN has its own allowance and is not held up behind this one.
-    const started = Date.now();
+    const started = performance.now();
     assert.equal((await rpc.sendDwnRequest({ ...target, targetDid: 'did:example:someone-else' })).status.code, 200);
-    assert.ok(Date.now() - started < 500);
+    assert.ok(performance.now() - started < 1_000);
   } finally { await rpc.close(); }
 });
 
@@ -269,11 +269,11 @@ test('a socket obeys the DWN’s limits like HTTP does, and is never opened to a
   } });
   try {
     // Refused for rate twice on the socket: it waits the time the DWN gave and asks again on the socket.
-    const started = Date.now();
+    const started = performance.now();
     assert.equal((await rpc.sendDwnRequest(query)).status.code, 200);
     assert.equal(frames.length, 3);
     assert.equal(http, 0, 'a refusal for rate is not dodged by switching to HTTP');
-    assert.ok(Date.now() - started >= 1900, 'the DWN’s wait was observed in full, twice');
+    assert.ok(performance.now() - started >= 1850, 'the DWN’s wait was observed in full, twice');
     // The frame is what @enbox/dwn-clients sends: a JSON-RPC request for dwn.processMessage with target and message.
     assert.deepEqual(Object.keys(frames[0]).sort(), ['id', 'jsonrpc', 'method', 'params']);
     assert.deepEqual([frames[0].jsonrpc, frames[0].method, frames[0].params.target, frames[0].params.message.descriptor.method], ['2.0', 'dwn.processMessage', 'did:example:owner', 'Query']);

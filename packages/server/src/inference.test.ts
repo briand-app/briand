@@ -914,7 +914,7 @@ test('OpenRouterClient.run wraps up into final no-tools reply when soft time bud
   const client = new OpenRouterClient({
     apiKey: 'test-key',
     model: 'test-model',
-    timeoutMs: 360,
+    timeoutMs: 1_200,
     fetch: (async (_url, init) => {
       seenBodies.push(JSON.parse(String(init?.body)));
       round++;
@@ -931,8 +931,8 @@ test('OpenRouterClient.run wraps up into final no-tools reply when soft time bud
       {
         definition: { type: 'function', function: { name: 'web_search', description: 'Search', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } } },
         execute: async () => {
-          // Cross both 55% (~198ms) and 78% (~280ms) soft cutoffs while staying safely below 360ms hard deadline.
-          await new Promise(resolve => setTimeout(resolve, 290));
+          // Cross both 55% (~660ms) and 78% (~936ms) soft cutoffs with >200ms margin below 1200ms hard deadline.
+          await new Promise(resolve => setTimeout(resolve, 970));
           return { result: { status: 'ok', sources: [{ id: 'w1', url: 'https://iiw.idcommons.net', title: 'IIW', excerpt: 'Internet Identity Workshop', retrievedAt: '2026-12-18T00:00:00Z' }] } };
         },
       },

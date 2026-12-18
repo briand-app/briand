@@ -341,9 +341,9 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     const timeoutMs = request.operation === 'status' || request.operation === 'check-access' ? this.requestTimeouts.check : this.requestTimeouts.data;
     return this.whileActive(accountId, async () => {
       for (let attempt = 1; ; attempt++) {
-        const began = Date.now();
+        const began = performance.now();
         const machine = await this.wakeMachine(accountId);
-        const sent = Date.now();
+        const sent = performance.now();
         options.signal?.throwIfAborted(); options.assertActive?.();
         try {
           const response = await this.sendSignedMachineRequest<{ result: BackgroundDataResult; timing?: { workerMs?: number; sessionMs?: number } }>(
@@ -353,10 +353,13 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
           // Where a slow one spent its time: getting the machine ready (machineMs), the round trip to it
           // (requestMs), of which the worker took workerMs, of which checking the wallet session took sessionMs.
           // The rest of workerMs is the wallet operation itself. Durations and the collection only.
-          const ms = Date.now() - began;
+          const ended = performance.now();
+          const ms = Math.max(0, Math.round(ended - began));
+          const machineMs = Math.max(0, Math.round(sent - began));
+          const requestMs = Math.max(0, ms - machineMs);
           if (ms >= this.slowOperationMs) console.warn(JSON.stringify({ event: 'slow_worker_operation', operation: request.operation,
             ...('module' in request ? { module: request.module } : {}), ...('path' in request ? { path: request.path } : {}),
-            ms, machineMs: sent - began, requestMs: Date.now() - sent, workerMs: response.timing?.workerMs, sessionMs: response.timing?.sessionMs, attempt }));
+            ms, machineMs, requestMs, workerMs: response.timing?.workerMs, sessionMs: response.timing?.sessionMs, attempt }));
           return response.result;
         } catch (error) {
           // The worker went quiet or the connection broke. Nothing was changed by a read, so ask once more
