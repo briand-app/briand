@@ -186,8 +186,12 @@ export interface AppBuildInput {
   publish?: boolean;
   /** Caps editable modules. Omission lets the planner choose, within existing scope on revisions. */
   writeModules?: string[];
-  /** Opt-in two-step planning: analyze selected collections first, then ask tailored product questions before generating code. */
-  interactive?: boolean;
+  /**
+   * Optional two-step planning:
+   * - `true`: analyze selected collections first, then ask tailored product questions before generating code.
+   * - `'auto'`: analyze the request and build directly when concrete, asking 1–3 focused questions only when genuinely ambiguous.
+   */
+  interactive?: boolean | 'auto';
   clarifications?: string[];
   /** Optional allowlisted A/B variant ID resolved on the server. */
   modelVariant?: string;

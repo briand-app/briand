@@ -188,8 +188,91 @@ export function planningModule({ bundle, capture }: DirectoryModule, binding: Pe
   };
 }
 
+export interface AppPromptCapabilities {
+  needsMaps: boolean;
+  needsFiles: boolean;
+  needsExternalData: boolean;
+  isRevision: boolean;
+}
+
+const MAP_INTENT_RE = /\b(?:leaflet|map|maps|mapped|mapping|pins?|markers?|route|routes|directions|itinerary|nearby|geolocat\w*|geocode\w*|coordinates)\b/i;
+const EXTERNAL_DATA_INTENT_RE = /\b(?:live|real[- ]?time|price|prices|quote|quotes|stock|stocks|ticker|tickers|crypto|weather|forecast|exchange\s+rate|currency|fx|holiday|holidays|rss|feed|feeds|news|api|flight|flights|transit|external|route|routes|directions|wikipedia|cover\s+art|artwork|sunrise|sunset)\b/i;
+const MAP_NATIVE_MODULES = new Set([
+  'https://enbox.id/modules/places/v1',
+  'https://enbox.id/modules/trips/v1',
+]);
+const EXTERNAL_DATA_MODULES = new Set([
+  'https://enbox.id/modules/stock-watchlists/v1',
+  'https://enbox.id/modules/investments/v1',
+  'https://enbox.id/modules/trips/v1',
+]);
+const FILES_MODULE_URI = 'https://enbox.id/modules/files/v1';
+
+/**
+ * Deterministically selects which conditional domain prompt slices an app build needs.
+ * - `needsMaps` requires explicit map/pin/route/itinerary intent, a map-native module
+ *   (`places/v1`, `trips/v1`), a retained Leaflet/map feature in `previousApp`/`previousSource`,
+ *   or map-related repair diagnostics. A plain `location` field on `events/v1` alone does NOT
+ *   force the full Leaflet recipe onto a calendar-only app.
+ * - `needsFiles` triggers when `files/v1` is bound or any selected schema references `files/v1`.
+ * - `needsExternalData` triggers when `dataSources` are declared, live-feed intent is present,
+ *   or retained `previousSource` uses `fetch(` / `useDataSource`.
+ */
+export function detectAppPromptCapabilities(input: {
+  request?: string;
+  clarifications?: readonly string[];
+  moduleUris: readonly string[];
+  schemaText?: string;
+  workflowText?: string;
+  designPrimaryView?: string;
+  dataSourceCount?: number;
+  previousApp?: { description?: string; dataSources?: readonly unknown[] };
+  previousSource?: { tsx?: string; css?: string };
+  repairDiagnostics?: string;
+  stage: 'planning' | 'generation' | 'repair';
+}): AppPromptCapabilities {
+  const isRevision = Boolean(input.previousApp || input.previousSource);
+  const textParts = [
+    input.request ?? '',
+    ...(input.clarifications ?? []),
+    input.workflowText ?? '',
+    input.designPrimaryView ?? '',
+    input.previousApp?.description ?? '',
+  ].join('\n');
+  const prevTsx = input.previousSource?.tsx ?? '';
+  const retainedMap =
+    /\bfrom\s+['"]leaflet['"]|\bL\.(?:map|tileLayer|marker|divIcon|circleMarker)\b/i.test(prevTsx) ||
+    MAP_INTENT_RE.test(input.previousApp?.description ?? '');
+  const mapDiagnostic = Boolean(
+    input.repairDiagnostics &&
+    /\[(?:EMPTY_MAP|COLLAPSED_MAP|VISUAL_MAP)\]|leaflet|cartocdn|arcgis|photon|geocod/i.test(input.repairDiagnostics),
+  );
+  const needsMaps =
+    MAP_INTENT_RE.test(textParts) ||
+    input.moduleUris.some(uri => MAP_NATIVE_MODULES.has(uri)) ||
+    retainedMap ||
+    mapDiagnostic;
+
+  const needsFiles =
+    input.moduleUris.includes(FILES_MODULE_URI) ||
+    Boolean(input.schemaText && /files\/v1|useFileMedia|document\.sources/i.test(input.schemaText)) ||
+    Boolean(input.repairDiagnostics && /files\/v1|\buseFileMedia\b/i.test(input.repairDiagnostics)) ||
+    /\buseFileMedia\b/.test(prevTsx);
+
+  const retainedExternal =
+    (input.previousApp?.dataSources?.length ?? 0) > 0 ||
+    /\b(?:useDataSource|fetchDataSource|fetch\s*\()\b/.test(prevTsx);
+  const needsExternalData =
+    (input.dataSourceCount ?? 0) > 0 ||
+    retainedExternal ||
+    EXTERNAL_DATA_INTENT_RE.test(textParts) ||
+    (input.stage === 'planning' && input.moduleUris.some(uri => EXTERNAL_DATA_MODULES.has(uri)));
+
+  return { needsMaps, needsFiles, needsExternalData, isRevision };
+}
+
 export function appPlanningMessages(input: {
-  request: string; clarifications: string[]; previousApp?: unknown; repairDiagnostics?: string; interactive?: boolean;
+  request: string; clarifications: string[]; previousApp?: unknown; repairDiagnostics?: string; interactive?: boolean | 'auto';
   currentDate?: string;
   modules: ReturnType<typeof planningModule>[];
 }) {
@@ -228,7 +311,7 @@ export function appPlanningMessages(input: {
       ...(input.repairDiagnostics ? [message({ repairDiagnostics: input.repairDiagnostics })] : []),
       message({
         request: input.request,
-        interactive: input.interactive === true,
+        interactive: input.interactive === true || input.interactive === 'auto' ? input.interactive : false,
         currentDate,
         ...(demoDateWindow ? { demoDateWindow } : {}),
         context: contextNote,

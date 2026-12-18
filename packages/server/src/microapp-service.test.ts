@@ -32,9 +32,9 @@ import { AppDataSources } from './app-data-sources.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { InMemoryMcpStore, MemoryMcpServer } from './mcp/mcp-server.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
-import { APP_GENERATION_INSTRUCTIONS, APP_REPAIR_INSTRUCTIONS, MicroAppService, parseAppSource, validateAppBuild } from './microapp-service.js';
+import { APP_GENERATION_INSTRUCTIONS, APP_REPAIR_INSTRUCTIONS, buildAppGenerationInstructions, buildAppRepairInstructions, MicroAppService, parseAppSource, validateAppBuild } from './microapp-service.js';
 import { resolveAppModelVariants } from '@briand/shared/app-model-variants';
-import { appGenerationPrompt, appPathCapabilities, appPlanningMessages, planningModule, sanitizeAppQuestions, validateAppWorkflow } from './microapp-planning.js';
+import { appGenerationPrompt, appPathCapabilities, appPlanningMessages, detectAppPromptCapabilities, planningModule, sanitizeAppQuestions, validateAppWorkflow } from './microapp-planning.js';
 import { appBindingPaths, appModuleParentOptions, reachableAppPaths, type PersonalApp } from '@briand/shared/personal-apps';
 
 const reply = (content: string): InferenceResult => ({ content, model: 'test-app-builder', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, durationMs: 10, subagents: [], generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] });
@@ -905,10 +905,10 @@ test('planning exposes required/oneOf constraints, app_module_details returns fu
     const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'repair-flow');
     await until(ledger, owner, job.id, 'succeeded');
     assert.equal(calls[0].reasoningEffort, 'medium');
-    assert.equal(calls[1].system, APP_GENERATION_INSTRUCTIONS);
-    assert.equal(calls[1].reasoningEffort, undefined);
+    assert.equal(calls[1].system, buildAppGenerationInstructions({ needsMaps: false, needsFiles: false, needsExternalData: false, isRevision: false }));
+    assert.equal(calls[1].reasoningEffort, 'medium');
     assert.deepEqual(calls[1].prompt.design, { layout: 'top-bar', primaryView: 'timeline', accentHint: 'indigo' });
-    assert.equal(calls[2].system, APP_REPAIR_INSTRUCTIONS);
+    assert.equal(calls[2].system, buildAppRepairInstructions({ needsMaps: false }));
     assert.equal(calls[2].reasoningEffort, 'medium');
 
     const traces = await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'trace');
@@ -1257,7 +1257,7 @@ test('MicroAppService runs multimodal visual QA on preview screenshots, self-hea
       codeCalls++;
       const payload = JSON.parse(input.prompt);
       if (payload.repairSource) {
-        assert.equal(input.system, APP_REPAIR_INSTRUCTIONS);
+        assert.equal(input.system, buildAppRepairInstructions({ needsMaps: false }));
         seenRepairPrompts.push(payload);
       }
       return reply(JSON.stringify({
@@ -2897,6 +2897,475 @@ test('Step 8 (Topics 7, 10, 14, Items 4 & 5): auto-attaches files/v1, grants del
     assert.deepEqual(filesBinding?.paths, ['file', 'file/content']);
     assert.equal(manifest.dataSources[0]?.corsDirect, true);
     assert.equal(manifest.services, undefined, 'CORS-direct sources must omit Briand proxy services for zero server dependency');
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when ambiguous, and refreshes fixtureDate after delayed clarification', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
+
+  // 1) validateAppBuild preserves true, 'auto', and rejects invalid interactive values.
+  assert.equal(validateAppBuild({ modules: [EVENTS], interactive: 'auto', request: 'Add filter' }).interactive, 'auto');
+  assert.equal(validateAppBuild({ modules: [EVENTS], interactive: true, request: 'Build' }).interactive, true);
+  assert.equal(validateAppBuild({ modules: [EVENTS], interactive: false, request: 'Build' }).interactive, undefined);
+  assert.equal(validateAppBuild({ modules: [EVENTS], request: 'Build' }).interactive, undefined);
+  assert.throws(() => validateAppBuild({ modules: [EVENTS], interactive: 'sometimes' }), /Invalid app build options/);
+
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'phase2-auto-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'phase2-auto-jobs.sqlite'), secret: 'phase2-auto-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'phase2-auto-lots'), useBwrap: false });
+  const artifacts = new MicroAppArtifactStore({ rootDir: join(f.dir, 'phase2-auto-artifacts'), sandbox });
+
+  const observedInteractiveFlags: Array<unknown> = [];
+  const observedFixtureDates: string[] = [];
+  let planCall = 0;
+
+  const validPlan = JSON.stringify({
+    name: 'Events Filter',
+    description: 'Browse and filter saved events.',
+    dataSources: [],
+    workflow: {
+      outcome: 'Filter upcoming events by neighborhood.',
+      interactions: [{ description: 'Browse and filter events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }],
+    },
+  });
+  const validCode = JSON.stringify({
+    tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>Events</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+    css: 'main{padding:16px}',
+  });
+
+  const inference: InferenceProvider = {
+    model: 'phase2-auto-test',
+    models: { chat: 'c', catalog: 'c', specialist: 'c', webSearch: 'c', appPlanning: 'p', appCode: 'code', appVisualQa: null },
+    run: async input => {
+      planCall++;
+      const lastPayload = JSON.parse(input.messages.at(-1)!.content);
+      observedInteractiveFlags.push(lastPayload.interactive);
+      if (typeof lastPayload.currentDate === 'string') observedFixtureDates.push(lastPayload.currentDate);
+      // Call 1 (concrete edit): direct plan without questions.
+      if (planCall === 1) return reply(validPlan);
+      // Call 2 (ambiguous edit, first pass): ask 1 focused question round.
+      if (planCall === 2) {
+        return reply(JSON.stringify({
+          proposal: { name: 'Events Redesign', summary: 'Tailor the layout to your preference.' },
+          questions: [{ id: 'view', prompt: 'Which primary view do you prefer?', kind: 'single', options: [{ label: 'Calendar grid', recommended: true }, { label: 'Timeline list' }] }],
+        }));
+      }
+      // Call 3 (after clarification): returns concrete plan directly.
+      return reply(validPlan);
+    },
+    generate: async () => reply(validCode),
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
+      dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }) =>
+      req.operation === 'build' ? artifacts.build(req.package!) : artifacts.read(req.appId!, req.versionId!),
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    // A) Concrete edit with interactive: 'auto' builds directly with zero question pause.
+    const directJob = workspace.submit(owner, 'apps.build', {
+      modules: [EVENTS],
+      writeModules: [],
+      request: 'Add a neighborhood filter bar.',
+      interactive: 'auto',
+      publish: false,
+    }, 'phase2-auto-direct');
+    await until(ledger, owner, directJob.id, 'succeeded');
+    assert.equal(observedInteractiveFlags[0], 'auto', 'planner receives literal "auto" without boolean coercion');
+
+    // B) Ambiguous edit with interactive: 'auto' pauses once, then refreshes stale fixtureDate on delayed answer.
+    const ambiguousJob = workspace.submit(owner, 'apps.build', {
+      modules: [EVENTS],
+      writeModules: [],
+      request: 'Make this nicer.',
+      interactive: 'auto',
+      publish: false,
+    }, 'phase2-auto-ambiguous');
+    await until(ledger, owner, ambiguousJob.id, 'waiting_review');
+    assert.equal(observedInteractiveFlags[1], 'auto');
+    // Simulate a multi-day owner wait by backdating the persisted checkpoint's fixtureDate.
+    const ledgerDb = (ledger as unknown as { db: { prepare: (sql: string) => { get: (...p: unknown[]) => unknown; run: (...p: unknown[]) => unknown } } }).db;
+    const rawRow = ledgerDb.prepare('SELECT checkpoint FROM background_jobs WHERE id = ?').get(ambiguousJob.id) as { checkpoint: string };
+    assert.ok(rawRow?.checkpoint);
+    const cp = (ledger as unknown as { unseal: (o: string, id: string, f: string, v: string) => Record<string, unknown> }).unseal(owner, ambiguousJob.id, 'checkpoint', rawRow.checkpoint);
+    cp.fixtureDate = '2025-01-15';
+    const reEncrypted = (ledger as unknown as { seal: (o: string, id: string, f: string, v: unknown) => string }).seal(owner, ambiguousJob.id, 'checkpoint', cp);
+    ledgerDb.prepare('UPDATE background_jobs SET checkpoint = ? WHERE id = ?').run(reEncrypted, ambiguousJob.id);
+
+    ledger.answer(owner, ambiguousJob.id, 'Calendar grid', false);
+    runner.tick();
+    await until(ledger, owner, ambiguousJob.id, 'succeeded');
+    assert.equal(observedInteractiveFlags[2], false, 'clarified pass switches interactive off so it builds directly');
+    assert.equal(observedFixtureDates[2], new Date().toISOString().slice(0, 10), 'delayed clarification refreshes fixtureDate to today');
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('Phase 3 conditional app prompt slices omit unused map/API bloat and preserve retained features across revisions', async () => {
+  // 1) Unit checks on detectAppPromptCapabilities:
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const PLACES = findModule('places')!.bundle.definition.module;
+  const RECEIPTS = findModule('receipts')!.bundle.definition.module;
+
+  // (a) Calendar-only Events app: location field alone must NOT force Leaflet maps or public services.
+  const calendarCaps = detectAppPromptCapabilities({
+    request: 'Build a clean upcoming schedule calendar.',
+    moduleUris: [EVENTS],
+    workflowText: 'Browse upcoming events by week and filter by category.',
+    designPrimaryView: 'calendar',
+    dataSourceCount: 0,
+    stage: 'generation',
+  });
+  assert.equal(calendarCaps.needsMaps, false);
+  assert.equal(calendarCaps.needsFiles, false);
+  assert.equal(calendarCaps.needsExternalData, false);
+  assert.equal(calendarCaps.isRevision, false);
+  const calendarSystem = buildAppGenerationInstructions(calendarCaps);
+  assert.doesNotMatch(calendarSystem, /server\.arcgisonline\.com|geocode\.arcgis\.com|useFileMedia|Curated free keyless HTTPS services/);
+  assert.ok(calendarSystem.length < APP_GENERATION_INSTRUCTIONS.length - 5000, 'slicing trims >5 KB of unused domain instructions');
+
+  // (b) Map revision whose edit prompt never mentions maps still retains Leaflet via previousSource.
+  const mapRevisionCaps = detectAppPromptCapabilities({
+    request: 'Change the accent color to forest green.',
+    moduleUris: [EVENTS],
+    previousApp: { description: 'Explore events in Miami.' },
+    previousSource: { tsx: `import L from 'leaflet'; export default function App() { const m = L.map(ref.current); return <div />; }`, css: '' },
+    stage: 'planning',
+  });
+  assert.equal(mapRevisionCaps.needsMaps, true, 'retained Leaflet import in previousSource preserves needsMaps');
+  assert.equal(mapRevisionCaps.isRevision, true);
+  assert.match(buildAppGenerationInstructions(mapRevisionCaps), /server\.arcgisonline\.com/);
+
+  // (c) Direct live-feed request with dataSources: [] still gets curated public services slice.
+  const weatherCaps = detectAppPromptCapabilities({
+    request: 'Show upcoming events alongside a 5-day weather forecast.',
+    moduleUris: [EVENTS],
+    dataSourceCount: 0,
+    stage: 'generation',
+  });
+  assert.equal(weatherCaps.needsExternalData, true);
+  assert.match(buildAppGenerationInstructions(weatherCaps), /Curated free keyless HTTPS services/);
+
+  // (d) Map diagnostic on repair flips needsMaps back on even for a non-map module.
+  const repairMapCaps = detectAppPromptCapabilities({
+    request: 'Simple event board.',
+    moduleUris: [EVENTS],
+    repairDiagnostics: '1. [EMPTY_MAP] Leaflet map rendered zero markers.',
+    stage: 'repair',
+  });
+  assert.equal(repairMapCaps.needsMaps, true);
+  assert.match(buildAppRepairInstructions(repairMapCaps), /basemaps\.cartocdn\.com/);
+
+  // 2) Full MicroAppService build + revision flow:
+  // Build 1: Receipts (auto-attaches files/v1) + Places (map-native) -> both files & maps slices included.
+  // Build 2: Events revision whose prior version uses Leaflet while edit prompt never mentions maps -> retains needsMaps in planning AND codegen!
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  await f.approveModule(findModule('events')!.bundle);
+  await f.approveModule(findModule('places')!.bundle);
+  await f.approveModule(findModule('receipts')!.bundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'phase3-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'phase3-jobs.sqlite'), secret: 'phase3-test-secret-minimum-32-bytes!!' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'phase3-lots'), useBwrap: false });
+  const artifacts = new MicroAppArtifactStore({ rootDir: join(f.dir, 'phase3-artifacts'), sandbox });
+
+  const recordedPlanOpts: Array<Record<string, unknown> | undefined> = [];
+  const recordedGenSystems: string[] = [];
+  let runIdx = 0;
+  const inference: InferenceProvider = {
+    model: 'test-phase3',
+    run: async input => {
+      runIdx++;
+      recordedPlanOpts.push(input.appPromptOptions as Record<string, unknown> | undefined);
+      if (runIdx === 1) {
+        return reply(JSON.stringify({
+          name: 'Receipts & Places',
+          description: 'Track receipts and places.',
+          dataSources: [],
+          workflow: {
+            outcome: 'Track receipts and places.',
+            interactions: [
+              { description: 'View receipts.', uses: [{ module: RECEIPTS, path: 'receipt', operation: 'read' }] },
+              { description: 'Pin places.', uses: [{ module: PLACES, path: 'place', operation: 'read' }] },
+            ],
+          },
+        }));
+      }
+      return reply(JSON.stringify({
+        name: 'Events Explorer',
+        description: 'Explore upcoming events.',
+        dataSources: [],
+        workflow: { outcome: 'Explore events.', interactions: [{ description: 'Browse events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+      }));
+    },
+    generate: async input => {
+      recordedGenSystems.push(input.system);
+      const isEvents = input.prompt.includes(EVENTS);
+      if (isEvents && recordedGenSystems.length === 2) {
+        // First Events build embeds a Leaflet map (mentioning leaflet in TSX so revision detects retained map).
+        return reply(JSON.stringify({
+          tsx: `import React from 'react';import L from 'leaflet';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));void L;return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+          css: 'main{padding:16px}',
+        }));
+      }
+      const mod = isEvents ? EVENTS : RECEIPTS;
+      const path = isEvents ? 'event' : 'receipt';
+      return reply(JSON.stringify({
+        tsx: `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${mod}','${path}'));return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`,
+        css: 'main{padding:16px}',
+      }));
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
+      dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }) =>
+      req.operation === 'build' ? artifacts.build(req.package!) : artifacts.read(req.appId!, req.versionId!),
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    // Build 1: Receipts (file links) + Places (map-native) -> needsFiles=true & needsMaps=true.
+    const job1 = workspace.submit(owner, 'apps.build', { modules: [RECEIPTS, PLACES], writeModules: [], publish: false }, 'p3-files-maps');
+    await until(ledger, owner, job1.id, 'succeeded');
+    assert.equal(recordedPlanOpts[0]?.needsFiles, true, 'Receipts triggers needsFiles in planning');
+    assert.equal(recordedPlanOpts[0]?.needsMaps, true, 'Places triggers needsMaps in planning');
+    assert.match(recordedGenSystems[0], /useFileMedia/, 'Receipts build includes files/v1 useFileMedia slice');
+    assert.match(recordedGenSystems[0], /server\.arcgisonline\.com/, 'Places build includes Leaflet map slice');
+
+    // Build 2: Initial Events map app.
+    const job2 = workspace.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [], request: 'Build an interactive event map', publish: false }, 'p3-events-map');
+    await until(ledger, owner, job2.id, 'succeeded');
+    const done2 = ledger.get(owner, job2.id);
+    const eventsAppId = (done2?.result as { app: { appId: string } }).app.appId;
+    assert.equal(recordedPlanOpts[1]?.needsMaps, true);
+
+    // Build 3: Revise that Events app with a prompt that NEVER mentions maps -> previousSource preserves needsMaps!
+    const job3 = workspace.submit(owner, 'apps.build', {
+      appId: eventsAppId,
+      modules: [EVENTS],
+      writeModules: [],
+      request: 'Switch the accent color to emerald.',
+      interactive: 'auto',
+      publish: false,
+    }, 'p3-events-rev');
+    await until(ledger, owner, job3.id, 'succeeded');
+    assert.equal(recordedPlanOpts[2]?.isRevision, true);
+    assert.equal(recordedPlanOpts[2]?.needsMaps, true, 'planning retains needsMaps from previousSource even when edit prompt omits map keywords');
+    assert.match(recordedGenSystems[2], /server\.arcgisonline\.com/, 'codegen retains Leaflet map slice during revision');
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('Phase 4 separate attempt counters, escalation schedule (medium->high, truncation->low), visual polish isolation, and 720s build deadline budgeting', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  await f.approveModule(findModule('events')!.bundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'phase4-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'phase4-jobs.sqlite'), secret: 'phase4-test-secret-minimum-32-bytes!!' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'phase4-lots'), useBwrap: false });
+  const artifacts = new MicroAppArtifactStore({ rootDir: join(f.dir, 'phase4-artifacts'), sandbox });
+
+  const validTsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main><h1>Events</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`;
+  const brokenTsx = `import React from 'react'; export default function App() { return <main>{missingSymbol}</main>; }`;
+  const samplePreviews = [
+    { id: 'desktop-overview', caption: 'Desktop', mimeType: 'image/jpeg' as const, width: 1280, height: 800, viewport: 'desktop' as const, data: Buffer.from('shot').toString('base64') },
+  ];
+
+  // Scenario A: Escalation + Truncation Precedence + Visual Polish Isolation
+  // Attempt 1 (initial): medium / 48000 -> broken TSX -> sourceRepairs becomes 1
+  // Attempt 2 (1st source repair): medium / 48000 -> broken TSX -> sourceRepairs becomes 2
+  // Attempt 3 (2nd source repair): high / 64000 -> truncated (finishReason='length') -> formatRepairs becomes 1, lastCodeTruncated=true
+  // Attempt 4 (truncation retry): low / 48000 (precedence!) -> valid TSX -> compiles!
+  // Visual QA fails -> visualRepairs becomes 1, sourceRepairs stays 2!
+  // Attempt 5 (visual polish): medium / 48000 (NOT high, because visual polish is isolated!) -> valid TSX -> succeeds!
+  const recordedCodeCalls: Array<{ reasoningEffort?: string; maxTokens?: number; timeoutMs?: number }> = [];
+  let codeAttemptIdx = 0;
+  let vqaTriggered = false;
+  const inferenceA: InferenceProvider = {
+    model: 'test-phase4-a',
+    run: async () => reply(JSON.stringify({
+      name: 'Schedule App',
+      description: 'Browse upcoming events.',
+      dataSources: [],
+      workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+    })),
+    generate: async input => {
+      if (input.purpose === 'app-visual-qa') {
+        vqaTriggered = true;
+        return {
+          content: JSON.stringify({
+            pass: false,
+            summary: 'Fix header contrast.',
+            issues: [{ severity: 'blocking', screenshotId: 'desktop-overview', category: 'contrast', message: 'Low header contrast.' }],
+          }),
+          model: 'deepseek/deepseek-v4.1-flash-1214',
+          reasoningDetails: [],
+          toolCalls: [],
+          usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
+          finishReason: 'stop',
+        };
+      }
+      codeAttemptIdx++;
+      recordedCodeCalls.push({ reasoningEffort: input.reasoningEffort, maxTokens: input.maxTokens, timeoutMs: input.timeoutMs });
+      if (codeAttemptIdx <= 2) {
+        return reply(JSON.stringify({ tsx: brokenTsx, css: 'main{padding:16px}' }));
+      }
+      if (codeAttemptIdx === 3) {
+        return {
+          ...reply('{"tsx":"truncated...'),
+          finishReason: 'length',
+        };
+      }
+      return reply(JSON.stringify({ tsx: validTsx, css: 'main{padding:16px}' }));
+    },
+  };
+  const coordinatorA = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
+      dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }) => {
+      if (req.operation === 'build') {
+        const built = await artifacts.build(req.package!);
+        return { ...built, previews: samplePreviews };
+      }
+      return artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+  const workspaceA = new BackgroundWorkspace(coordinatorA, { inference: inferenceA });
+  try {
+    workspaceA.start();
+    const jobA = workspaceA.submit(owner, 'apps.build', { modules: [EVENTS], writeModules: [], publish: false }, 'p4-escalation');
+    await until(ledger, owner, jobA.id, 'succeeded');
+    assert.equal(vqaTriggered, true, 'visual QA runs even after 2 source repairs');
+    assert.equal(recordedCodeCalls.length, 5);
+    assert.deepEqual(
+      recordedCodeCalls.map(c => [c.reasoningEffort, c.maxTokens]),
+      [
+        ['medium', 48_000], // initial
+        ['medium', 48_000], // 1st source repair
+        ['high', 64_000],   // 2nd source repair
+        ['low', 48_000],    // truncation retry takes precedence over 2nd+ source repair
+        ['medium', 48_000], // visual polish stays at medium/48k, never escalates to high
+      ],
+    );
+    for (const c of recordedCodeCalls) {
+      assert.ok(typeof c.timeoutMs === 'number' && c.timeoutMs > 0 && c.timeoutMs <= 240_000, 'bounded timeoutMs passed to codegen');
+    }
+    const jobSummary = ledger.get(owner, jobA.id);
+    assert.equal(jobSummary.progress?.repairs, 2, 'sourceRepairs stays 2 (visual polish did not inflate sourceRepairs)');
+    assert.equal(jobSummary.progress?.visualRepairs, 1);
+    assert.equal(jobSummary.progress?.formatRepairs, 1);
+
+    // Scenario B1: Expired build deadline before planning fails immediately with APP_BUILD_DEADLINE (zero replan loop).
+    const micro = new MicroAppService(workspaceA, {});
+    const deadlineJob = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'apps.build',
+      title: 'Deadline test',
+      input: { modules: [EVENTS], writeModules: [], publish: false },
+      idempotencyKey: 'p4-deadline',
+    });
+    const lease = ledger.claim(30_000, ['apps.build'])!;
+    assert.equal(lease.job.id, deadlineJob.id);
+    const ac = new AbortController();
+    await assert.rejects(
+      micro.build(lease.input, {
+        lease,
+        signal: ac.signal,
+        deadlineAt: Date.now() + 30_000,
+        assertActive: () => {},
+        checkpoint: (stage, val) => ledger.checkpoint(lease, stage, val),
+      }),
+      (err: unknown) => err instanceof JobExecutionError && err.code === 'APP_BUILD_DEADLINE' && err.retryable === false,
+    );
+    ledger.fail(lease, { code: 'APP_BUILD_DEADLINE', message: 'deadline' }, { retryable: false });
+
+    // Scenario B2: Expired build deadline AFTER :app-started marks persisted app 'failed' (never stuck 'building').
+    let clockDeadline = Date.now() + 200_000;
+    const deadlineAfterStartInference: InferenceProvider = {
+      model: 'test-phase4-b2',
+      run: async () => {
+        // After planning succeeds, advance deadline inside the 90s finalize reserve so codegen stops cleanly.
+        clockDeadline = Date.now() + 30_000;
+        return reply(JSON.stringify({
+          name: 'Deadline Guard App',
+          description: 'Browse upcoming events.',
+          dataSources: [],
+          workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+        }));
+      },
+      generate: async () => { throw new Error('codegen must not run once deadline reserve is reached'); },
+    };
+    const workspaceB2 = new BackgroundWorkspace(coordinatorA, { inference: deadlineAfterStartInference });
+    const microB2 = new MicroAppService(workspaceB2, {});
+    const deadlineJob2 = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'apps.build',
+      title: 'Deadline after start test',
+      input: { modules: [EVENTS], writeModules: [], publish: false },
+      idempotencyKey: 'p4-deadline-b2',
+    });
+    const lease2 = ledger.claim(30_000, ['apps.build'])!;
+    assert.equal(lease2.job.id, deadlineJob2.id);
+    const ac2 = new AbortController();
+    await assert.rejects(
+      microB2.build(lease2.input, {
+        lease: lease2,
+        signal: ac2.signal,
+        get deadlineAt() { return clockDeadline; },
+        assertActive: () => {},
+        checkpoint: (stage, val) => ledger.checkpoint(lease2, stage, val),
+      }),
+      (err: unknown) => err instanceof JobExecutionError && err.code === 'APP_BUILD_DEADLINE' && err.retryable === false,
+    );
+    const persistedApps = (await workspaceB2.apps(owner)).apps;
+    const failedApp = persistedApps.find(a => a.name === 'Deadline Guard App');
+    assert.ok(failedApp, 'started app record exists');
+    assert.equal(failedApp.status, 'failed', 'terminal deadline cleanup flips started app from building to failed');
   } finally {
     await runner.close();
     ledger.close();

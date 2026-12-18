@@ -401,6 +401,11 @@
 .app-edit-sources span { font-weight: 600; color: var(--ink-2); }
 .app-edit-sources ul { margin: 5px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; }
 .app-edit-sources li strong { color: var(--ink); font-weight: 600; }
+.app-edit-collections-picker { max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; background: var(--surface-2); }
+.app-edit-advanced { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; background: var(--surface-2); }
+.app-edit-advanced > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink-2); list-style: none; display: flex; align-items: center; justify-content: space-between; }
+.app-edit-advanced > summary::-webkit-details-marker { display: none; }
+.app-edit-advanced-body { margin-top: 12px; display: flex; flex-direction: column; gap: 12px; }
 .app-external-data-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; color: var(--ink); }
 .app-external-data-field .app-field-label { display: inline-flex; align-items: center; gap: 6px; }
 .wizard-preset-pills { display: flex; flex-wrap: wrap; gap: 6px; }

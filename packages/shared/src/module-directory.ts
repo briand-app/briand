@@ -395,3 +395,60 @@ export function moduleParentSetup(
   }
   return { hasOwnRoot, requirements, ...(summary ? { summary } : {}) };
 }
+
+export interface BuiltInChatCollectionEntry {
+  uri: string;
+  label: string;
+  category: string;
+  dedicatedEditorOnly: boolean;
+}
+
+let cachedBuiltInChatEntries: readonly BuiltInChatCollectionEntry[] | undefined;
+let cachedBuiltInChatIndexText: string | undefined;
+
+/**
+ * Runtime-derived list of built-in collections exposed to chat (excluding platform modules,
+ * matching `chatModuleDirectory` exactly). Preserves canonical URIs and versions verbatim.
+ */
+export function builtInChatCollectionEntries(): readonly BuiltInChatCollectionEntry[] {
+  if (cachedBuiltInChatEntries) return cachedBuiltInChatEntries;
+  const order = (category: string): number => {
+    const idx = MODULE_CATEGORIES.indexOf(category as (typeof MODULE_CATEGORIES)[number]);
+    return idx >= 0 ? idx : MODULE_CATEGORIES.length;
+  };
+  const entries: BuiltInChatCollectionEntry[] = moduleDirectory()
+    .filter(item => !isPlatformModule(item.bundle.definition.module))
+    .map(item => ({
+      uri: item.bundle.definition.module,
+      label: moduleTitle(item.bundle),
+      category: moduleCategory(item.bundle.definition.module),
+      dedicatedEditorOnly: captureDescriptors(item.bundle).length === 0,
+    }))
+    .sort((a, b) => order(a.category) - order(b.category) || a.label.localeCompare(b.label) || a.uri.localeCompare(b.uri));
+  cachedBuiltInChatEntries = entries;
+  return entries;
+}
+
+/**
+ * Compact, 100% static Markdown index of built-in collections for Tier 1 (prefix-cached)
+ * chat system prompts. Never includes owner-specific grants or imported modules.
+ */
+export function builtInChatCollectionsIndex(): string {
+  if (cachedBuiltInChatIndexText !== undefined) return cachedBuiltInChatIndexText;
+  const entries = builtInChatCollectionEntries();
+  const byCategory = new Map<string, BuiltInChatCollectionEntry[]>();
+  for (const entry of entries) {
+    const list = byCategory.get(entry.category) ?? [];
+    list.push(entry);
+    byCategory.set(entry.category, list);
+  }
+  const lines: string[] = [
+    'Built-in collections (canonical URIs; call module_directory with the exact module URI for authoritative schemas and parent rules; entries marked [dedicated editor] are browse-only from chat):',
+  ];
+  for (const [category, items] of byCategory) {
+    const formatted = items.map(item => `${item.label} (${item.uri})${item.dedicatedEditorOnly ? ' [dedicated editor]' : ''}`).join(', ');
+    lines.push(`- ${category}: ${formatted}`);
+  }
+  cachedBuiltInChatIndexText = lines.join('\n');
+  return cachedBuiltInChatIndexText;
+}

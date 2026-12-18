@@ -397,9 +397,15 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(isExplicitSaveRequest("Find them, don't save them."), false);
 
   assert.equal(requestedAppChange('Build an app from my watchlist', false, false), true);
+  assert.equal(requestedAppChange('Build an interactive map app', false, false), true);
+  assert.equal(requestedAppChange('Build me an interactive calendar for my events', false, false), true);
+  assert.equal(requestedAppChange('Create a venue explorer for my saved places', false, false), true);
   assert.equal(requestedAppChange('Make one from my bookmarks', false, true), true);
   assert.equal(requestedAppChange('Turn these into an interactive workspace', false, true), true);
   assert.equal(requestedAppChange('Find the Art Basel events in Miami and make me an event calendar from it.', false, true), false);
+  assert.equal(requestedAppChange('Show me a map', false, true), false);
+  assert.equal(requestedAppChange('Make a schedule for dinner', false, true), false);
+  assert.equal(requestedAppChange("Don't build an interactive map", false, true), false);
   assert.equal(requestedAppChange('Show me it', false, true), false);
   assert.equal(requestedAppChange('Revise the filters', true, true), true);
 });
@@ -1419,5 +1425,363 @@ test('assistant.turn caps INFERENCE_TIMEOUT retries at 2 attempts and reports JO
     assert.equal(failed.error?.code, 'JOB_TIMED_OUT');
     assert.equal(attemptsSeen, 2, 'deterministic timeout retries at most once instead of 4×');
     assert.equal(failed.attempts, 2);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-without-draft, app-before-save, dismissal, partial approval, unrelated read wait, and crash-retry idempotency', async () => {
+  const f = await createBackgroundDwnHarness();
+  const eventsBundle = moduleDirectory().find(item => item.bundle.id === 'events')!.bundle;
+  const placesBundle = moduleDirectory().find(item => item.bundle.id === 'places')!.bundle;
+  const bookmarksBundle = moduleDirectory().find(item => item.bundle.id === 'bookmarks')!.bundle;
+  const EVENTS = eventsBundle.definition.module;
+  const PLACES = placesBundle.definition.module;
+  const BOOKMARKS = bookmarksBundle.definition.module;
+  let eventsAllowed = false;
+  let placesAllowed = false;
+  let bookmarksAllowed = false;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'phase1-handoff-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module =>
+      internalWorkspaceBundle(module)
+      ?? (module === EVENTS ? eventsBundle : module === PLACES ? placesBundle : module === BOOKMARKS ? bookmarksBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'phase1-handoff-jobs.sqlite'), secret: 'phase1-handoff-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+
+  type Scenario = 'approve' | 'dismiss_with_other_saved' | 'partial_missing' | 'timeout_no_draft' | 'app_before_save' | 'unrelated_read_wait';
+  let scenario: Scenario = 'approve';
+  const observedResumes: Array<{ research?: boolean; lastUserMsg: string; settlement?: string; dupResult?: unknown }> = [];
+  const observedUnrelatedBuild: Array<unknown> = [];
+
+  const inference: InferenceProvider = {
+    model: 'phase1-handoff-model',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+    run: async input => {
+      const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+      const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
+      const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
+      const signal = new AbortController().signal;
+
+      if (input.resumeContext) {
+        let dupResult: unknown;
+        if (scenario === 'approve') {
+          // Simulate model trying to call app_build again on resume; must suppress duplicate.
+          dupResult = (await appTool.execute({ modules: [EVENTS], request: 'Build an interactive event app.' }, { signal, callId: 'dup-app' })).result;
+        }
+        observedResumes.push({
+          research: input.research,
+          lastUserMsg: input.messages.at(-1)?.content ?? '',
+          settlement: input.resumeContext.settlementSummary,
+          dupResult,
+        });
+        return {
+          content: 'Settled records and app status confirmed.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      if (scenario === 'approve' || scenario === 'timeout_no_draft') {
+        await saveTool.execute({
+          module: EVENTS,
+          path: 'event',
+          records: [
+            { title: 'Existing Conf', startsAt: '2027-05-01T09:00:00-07:00', location: 'SF, CA' },
+            { title: 'New Conf', startsAt: '2027-05-02T10:00:00-07:00', location: 'SF, CA' },
+          ],
+        }, { signal, callId: 's1' });
+        const buildRes = await appTool.execute({
+          modules: [EVENTS],
+          request: 'Build an interactive event app.',
+          publish: true, // User did NOT request publish; must stay preview-only!
+        }, { signal, callId: 'a1' });
+        assert.equal((buildRes.result as { status: string }).status, 'deferred_until_saved');
+        if (scenario === 'timeout_no_draft') {
+          throw new InferenceError('Timed out after tool calls.', 408, 'INFERENCE_TIMEOUT');
+        }
+        return {
+          content: 'Found Existing Conf and New Conf.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      if (scenario === 'app_before_save') {
+        const buildRes = await appTool.execute({ modules: [EVENTS], request: 'Events app.' }, { signal, callId: 'a-first' });
+        assert.equal((buildRes.result as { status: string }).status, 'deferred_until_saved');
+        await saveTool.execute({
+          module: EVENTS,
+          path: 'event',
+          records: [{ title: 'Ordered Conf', startsAt: '2027-06-01T09:00:00-07:00', location: 'NYC' }],
+        }, { signal, callId: 's-second' });
+        return {
+          content: 'Found Ordered Conf.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      if (scenario === 'dismiss_with_other_saved') {
+        await saveTool.execute({
+          module: BOOKMARKS,
+          path: 'bookmark',
+          records: [{ title: 'Conference Guide', url: 'https://conf.example.com' }],
+        }, { signal, callId: 's-bm' });
+        await saveTool.execute({
+          module: EVENTS,
+          path: 'event',
+          records: [{ title: 'Dismissed Conf', startsAt: '2027-07-01T09:00:00-07:00', location: 'Austin' }],
+        }, { signal, callId: 's-ev' });
+        await appTool.execute({ modules: [EVENTS], request: 'Events app.' }, { signal, callId: 'a-ev' });
+        return {
+          content: 'Proposed bookmark and event.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      if (scenario === 'partial_missing') {
+        await saveTool.execute({
+          module: EVENTS,
+          path: 'event',
+          records: [{ title: 'Partial Conf', startsAt: '2027-08-01T09:00:00-07:00', location: 'Miami' }],
+        }, { signal, callId: 's-ev2' });
+        await saveTool.execute({
+          module: PLACES,
+          path: 'place',
+          records: [{ name: 'Miami Venue', category: 'venue' }],
+        }, { signal, callId: 's-pl2' });
+        await appTool.execute({ modules: [EVENTS, PLACES], request: 'Events + Places map app.' }, { signal, callId: 'a-both' });
+        return {
+          content: 'Proposed event and venue.',
+          model: 'phase1-handoff-model',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 2,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+
+      // scenario === 'unrelated_read_wait'
+      await readTool.execute({ module: BOOKMARKS, path: 'bookmark' }, { signal, callId: 'r-unauth' });
+      const buildRes = await appTool.execute({ modules: [EVENTS], request: 'Events dashboard app.' }, { signal, callId: 'a-direct' });
+      observedUnrelatedBuild.push(buildRes.result);
+      return {
+        content: 'Started Events app; allow Bookmarks access to read bookmarks.',
+        model: 'phase1-handoff-model',
+        reasoningDetails: [],
+        usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+        subagents: [],
+        durationMs: 2,
+        generationIds: [],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+      };
+    },
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      const mod = 'module' in op ? op.module : undefined;
+      if (mod === EVENTS && !eventsAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events.', { permissionRequest: { modules: [EVENTS], access: 'write' } });
+      }
+      if (mod === PLACES && !placesAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Places.', { permissionRequest: { modules: [PLACES], access: 'write' } });
+      }
+      if (mod === BOOKMARKS && !bookmarksAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Bookmarks.', { permissionRequest: { modules: [BOOKMARKS], access: 'read' } });
+      }
+      const res = await dwn.execute(op, options?.assertActive);
+      return op.operation === 'status'
+        ? {
+            ...res,
+            modules: res.modules?.filter(uri =>
+              (uri !== EVENTS || eventsAllowed) && (uri !== PLACES || placesAllowed) && (uri !== BOOKMARKS || bookmarksAllowed)),
+          }
+        : res;
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+
+  const waitFor = async (id: string, status: string) => {
+    const end = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, id).status !== status) {
+      const snap = ledger.get(f.owner.did.uri, id);
+      if (snap.status === 'failed' || Date.now() > end) assert.fail(`Expected ${status}, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    return ledger.get(f.owner.did.uri, id);
+  };
+  const capturedBuildInputs = new Map<string, Record<string, unknown>>();
+  const appJobsForParent = (parentJobId: string) =>
+    ((ledger as unknown as { db: { prepare: (sql: string) => { all: (...params: unknown[]) => unknown[] } } }).db
+      .prepare("SELECT id, kind, idempotency_key, parent_job_id FROM background_jobs WHERE owner_did = ? AND parent_job_id = ? AND kind IN ('apps.build', 'apps.publish')")
+      .all(f.owner.did.uri, parentJobId) as Array<{ id: string; kind: string; idempotency_key: string | null; parent_job_id: string | null }>)
+      .map(row => ({
+        id: row.id,
+        kind: row.kind,
+        idempotencyKey: row.idempotency_key ?? undefined,
+        input: capturedBuildInputs.get(row.id) ?? {},
+        job: ledger.get(f.owner.did.uri, row.id),
+      }));
+
+  try {
+    await f.approveModule(eventsBundle);
+    await f.approveModule(placesBundle);
+    await f.approveModule(bookmarksBundle);
+    // Seed 1 pre-existing event so approval yields 1 saved + 1 duplicate.
+    await dwn.execute({
+      operation: 'commit',
+      module: EVENTS,
+      path: 'event',
+      operationId: 'pre-existing-conf',
+      data: { title: 'Existing Conf', startsAt: '2027-05-01T09:00:00-07:00', location: 'SF, CA' },
+    });
+    workspace.start();
+    runner.register('apps.build', async (rawInput, ctx) => {
+      capturedBuildInputs.set(ctx.lease.job.id, rawInput as Record<string, unknown>);
+      return { result: { ok: true } };
+    });
+
+    // 1) Approved (1 saved + 1 duplicate): exactly 1 build, 0 publish, duplicate Pass-2 call suppressed, original intent preserved!
+    scenario = 'approve';
+    const userPrompt = 'Find conferences, save them, and build an interactive event app.';
+    const j1 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: userPrompt, conversationKey: 'phase1-approve-conv' }, 'p1-approve');
+    await waitFor(j1.id, 'waiting_review');
+    assert.equal(appJobsForParent(j1.id).length, 0, 'no app build before user approves save');
+    const r1 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j1.id);
+    assert.equal(r1.length, 2);
+    eventsAllowed = true;
+    await workspace.decideReviews(f.owner.did.uri, r1.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'p1-approve-dec');
+    const done1 = await waitFor(j1.id, 'succeeded');
+    const children1 = appJobsForParent(j1.id);
+    assert.equal(children1.filter(c => c.kind === 'apps.build').length, 1, 'exactly 1 build queued on save approval');
+    assert.equal(children1.filter(c => c.kind === 'apps.publish').length, 0, 'no publication job when preview requested');
+    await waitFor(children1[0].id, 'succeeded');
+    assert.equal((capturedBuildInputs.get(children1[0].id) as { publish?: boolean } | undefined)?.publish, false);
+    assert.equal(observedResumes[0].research, false);
+    assert.equal(observedResumes[0].lastUserMsg, userPrompt, 'original user prompt preserved as last message (policy intent)');
+    assert.equal((observedResumes[0].dupResult as { status: string }).status, 'already_queued', 'Pass 2 duplicate app_build suppressed');
+    assert.equal((done1.result as { assistantMessage: { appBuildJobIds?: string[] } }).assistantMessage.appBuildJobIds?.length, 1);
+
+    // 2) Crash after submission, then retry: same idempotencyKey returns exact same jobId!
+    const existingBuild = children1[0];
+    const existingRequestId = existingBuild.idempotencyKey!.replace(/^apps\.build:/, '');
+    const retried = workspace.submit(f.owner.did.uri, 'apps.build', capturedBuildInputs.get(existingBuild.id)!, existingRequestId, undefined, j1.id);
+    assert.equal(retried.id, existingBuild.id, 'crash-retry with deterministic idempotencyKey returns same job ID');
+    assert.equal(appJobsForParent(j1.id).filter(c => c.kind === 'apps.build').length, 1);
+
+    // 3) Timeout after tool calls (empty draft): still resumes with research:false and queues 1 build!
+    scenario = 'timeout_no_draft';
+    eventsAllowed = false;
+    observedResumes.length = 0;
+    const j2 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: userPrompt, conversationKey: 'phase1-timeout-conv' }, 'p1-timeout');
+    await waitFor(j2.id, 'waiting_review');
+    const r2 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j2.id);
+    eventsAllowed = true;
+    await workspace.decideReviews(f.owner.did.uri, r2.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'p1-timeout-dec');
+    await waitFor(j2.id, 'succeeded');
+    assert.equal(observedResumes[0].research, false, 'empty-draft timeout resume still disables research');
+    assert.equal(appJobsForParent(j2.id).filter(c => c.kind === 'apps.build').length, 1);
+
+    // 4) app_build called BEFORE records_save: deferred until approval, then queued once!
+    scenario = 'app_before_save';
+    eventsAllowed = false;
+    const j3 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Find Ordered Conf, save it, and build an app.', conversationKey: 'phase1-order-conv' }, 'p1-order');
+    await waitFor(j3.id, 'waiting_review');
+    assert.equal(appJobsForParent(j3.id).length, 0);
+    const r3 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j3.id);
+    eventsAllowed = true;
+    await workspace.decideReviews(f.owner.did.uri, r3.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'p1-order-dec');
+    await waitFor(j3.id, 'succeeded');
+    assert.equal(appJobsForParent(j3.id).filter(c => c.kind === 'apps.build').length, 1);
+
+    // 5) Relevant save dismissed even though another collection (Bookmarks) was saved: 0 builds!
+    scenario = 'dismiss_with_other_saved';
+    eventsAllowed = false;
+    bookmarksAllowed = false;
+    const j4 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Save this bookmark and event, and build an Events app.', conversationKey: 'phase1-dismiss-conv' }, 'p1-dismiss');
+    await waitFor(j4.id, 'waiting_review');
+    const r4 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j4.id);
+    bookmarksAllowed = true;
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r4.map(r => ({
+        reviewId: r.reviewId,
+        verdict: r.candidate.module === BOOKMARKS ? ('approved' as const) : ('dismissed' as const),
+        ...(r.candidate.module === BOOKMARKS ? { data: r.candidate.data } : {}),
+      })),
+      'p1-dismiss-dec',
+    );
+    await waitFor(j4.id, 'succeeded');
+    assert.equal(appJobsForParent(j4.id).length, 0, 'no build when relevant collection (Events) was dismissed even though Bookmarks saved');
+
+    // 6) Partial approval (Events approved, Places dismissed when app needs [Events, Places]): 0 builds + explains gap!
+    scenario = 'partial_missing';
+    eventsAllowed = false;
+    placesAllowed = false;
+    observedResumes.length = 0;
+    const j5 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Save the event and venue and build a map app.', conversationKey: 'phase1-partial-conv' }, 'p1-partial');
+    await waitFor(j5.id, 'waiting_review');
+    const r5 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j5.id);
+    eventsAllowed = true;
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r5.map(r => ({
+        reviewId: r.reviewId,
+        verdict: r.candidate.module === EVENTS ? ('approved' as const) : ('dismissed' as const),
+        ...(r.candidate.module === EVENTS ? { data: r.candidate.data } : {}),
+      })),
+      'p1-partial-dec',
+    );
+    await waitFor(j5.id, 'succeeded');
+    assert.equal(appJobsForParent(j5.id).length, 0, 'no build when required Places collection was dismissed');
+    assert.match(observedResumes[0].settlement ?? '', /Places/i, 'settlement explains missing collection');
+
+    // 7) Unrelated read permission pending does NOT falsely block app_build as "waiting for save"!
+    scenario = 'unrelated_read_wait';
+    bookmarksAllowed = false;
+    eventsAllowed = true;
+    const j6 = workspace.submit(f.owner.did.uri, 'assistant.turn', { text: 'Check my bookmarks and build an Events dashboard app.', conversationKey: 'phase1-readwait-conv' }, 'p1-readwait');
+    await waitFor(j6.id, 'waiting_permission');
+    assert.ok(typeof (observedUnrelatedBuild[0] as { jobId?: string })?.jobId === 'string', 'app_build submits cleanly despite unrelated read wait');
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });

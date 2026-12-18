@@ -188,7 +188,8 @@ export async function reviewAppVisuals(
         mimeType: shot.mimeType,
         data: shot.data,
       })),
-      maxTokens: 1500,
+      maxTokens: 2500,
+      ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
       signal: callSignal,
     });
     const durationMs = Math.max(0, Date.now() - startedAt);

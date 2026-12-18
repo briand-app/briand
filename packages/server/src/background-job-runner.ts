@@ -11,6 +11,8 @@ export class JobExecutionError extends Error {
 export interface JobExecutionContext {
   readonly lease: JobLease;
   readonly signal: AbortSignal;
+  /** Epoch ms when the runner's per-kind execution deadline aborts this attempt. */
+  readonly deadlineAt?: number;
   /** A save may first need to read the existing record for deduplication. */
   readonly savingRecords?: boolean;
   assertActive(): void;
@@ -129,10 +131,12 @@ export class BackgroundJobRunner {
       catch { controller.abort(new JobLeaseLostError()); }
     }, Math.max(250, Math.floor(this.leaseMs / 3)));
     heartbeat.unref();
-    const deadlineSignal = AbortSignal.timeout(KIND_TIMEOUT_MS[lease.job.kind] ?? DEFAULT_JOB_TIMEOUT_MS);
+    const timeoutMs = KIND_TIMEOUT_MS[lease.job.kind] ?? DEFAULT_JOB_TIMEOUT_MS;
+    const deadlineAt = Date.now() + timeoutMs;
+    const deadlineSignal = AbortSignal.timeout(timeoutMs);
     const signal = AbortSignal.any([controller.signal, deadlineSignal]);
     const context: JobExecutionContext = {
-      lease, signal,
+      lease, signal, deadlineAt,
       assertActive: () => { signal.throwIfAborted(); this.ledger.assertLease(lease); },
       checkpoint: (stage, value) => { context.assertActive(); this.ledger.checkpoint(lease, stage, value); },
     };

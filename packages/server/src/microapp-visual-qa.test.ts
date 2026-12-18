@@ -148,6 +148,7 @@ test('OpenRouterClient.generate sends multimodal image_url parts, temperature 0,
   assert.equal(verdict.usage?.cost, 0.002);
 
   assert.equal(sentBody.model, DEFAULT_APP_VISUAL_QA_MODEL);
+  assert.equal(sentBody.max_tokens, 2500);
   assert.equal(sentBody.temperature, 0);
   assert.deepEqual(sentBody.response_format, { type: 'json_object' });
   assert.deepEqual(sentBody.reasoning, { enabled: false });
