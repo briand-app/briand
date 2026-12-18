@@ -14,6 +14,7 @@ import {
   type BackgroundSchedule,
 } from '@briand/shared/background-jobs';
 import { sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
+import { sanitizeWebSources } from '@briand/shared/web-sources';
 import type { ModuleOverlapDraft } from '@briand/shared/module-decision';
 import { MODULE_PROPOSAL_WAIT_CODE, type ModuleProposalCheckpoint } from '@briand/shared/module-proposal';
 
@@ -267,6 +268,15 @@ export class BackgroundJobLedger {
     }
     const resultVerification = sanitizeAppVerificationSummary(result?.verification ?? result?.app?.verification);
     const verification = resultVerification ?? checkpointVerification;
+    const isWaitingOnOwner = row.status === 'waiting_permission' || row.status === 'waiting_review';
+    const waitingDraftText =
+      isWaitingOnOwner && typeof checkpoint?.draft?.content === 'string' && checkpoint.draft.content.trim()
+        ? checkpoint.draft.content.slice(0, 24_000)
+        : undefined;
+    const waitingDraftSources =
+      waitingDraftText && Array.isArray(checkpoint?.draft?.sources) && checkpoint.draft.sources.length
+        ? sanitizeWebSources(checkpoint.draft.sources)
+        : undefined;
     const progress =
       checkpoint ||
       conversationProgress ||
@@ -280,6 +290,8 @@ export class BackgroundJobLedger {
       publicationState
         ? {
             ...(typeof checkpoint?.partialText === 'string' ? { text: checkpoint.partialText } : {}),
+            ...(waitingDraftText ? { draftText: waitingDraftText } : {}),
+            ...(waitingDraftSources?.length ? { draftSources: waitingDraftSources } : {}),
             ...(checkpoint?.answerReady === true ? { answerReady: true } : {}),
             ...(typeof checkpoint?.activity === 'string' && checkpoint.activity.trim() ? { activity: checkpoint.activity.slice(0, 120) } : {}),
             ...(Array.isArray(checkpoint?.steps) ? { steps: checkpoint.steps.slice(-12) } : {}),

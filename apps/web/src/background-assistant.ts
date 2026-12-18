@@ -3,7 +3,7 @@ import { browserBackground, describeBackgroundStage } from './background-client'
 import { browserData } from './enbox-client';
 import { browserAttachments } from './attachment-store';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
-import { approveJobAccess, cancelJob, jobPermission } from './job-access';
+import { cancelJob } from './job-access';
 import { isTerminalJob } from '@briand/shared/background-jobs';
 import { sanitizeAttachmentRefs, type AttachmentRef } from '@briand/shared/attachments';
 import { ApiError, type Conversation, type ConversationDraftIds, type Message, type Run } from './api';
@@ -98,7 +98,6 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
   let userMessageId: string | undefined;
   let displayed = '';
   let answerReadyEmitted = false;
-  const requestedModules = new Set<string>();
   const emittedSteps = new Set<string>();
   // The job's progress (including the reply as it is written) arrives over the change stream.
   const follow = followJob(owner, job.id);
@@ -142,23 +141,9 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
       input.onEvent({ type: 'done', message: result.assistantMessage, run });
       return { conversation: result.conversation, message: result.assistantMessage, run, pendingSync: false };
     }
-    if (job.status === 'waiting_permission') {
-      const permission = jobPermission(job);
-      if (permission && job.origin?.channel !== 'mcp') {
-        const key = JSON.stringify([permission.access, permission.moduleAccess ?? null, ...permission.modules]);
-        if (!requestedModules.has(key)) {
-          requestedModules.add(key);
-          job = await approveJobAccess(job, input.message.trim() ? { said: input.message.trim() } : undefined, { keepPendingOnDeny: true });
-          input.signal.throwIfAborted();
-          if (job.status === 'waiting_permission') {
-            input.onEvent({ type: 'activity', activity: { id: job.id, label: 'Wallet access paused', status: 'pending', detail: 'Allow access below when you’re ready, or cancel.' } });
-            return undefined;
-          }
-          if (job.status === 'cancelled') throw new Error('You declined wallet access. This request was cancelled.');
-          continue;
-        }
-      }
-    }
+    // Never auto-open the wallet modal before showing inline results or explanation.
+    // Waiting jobs render inline in chat with Briand's draft results plus the explicit
+    // ReviewRequest or JobAccessPrompt action card; the wallet opens only on user click.
     if (job.status === 'waiting_permission' || job.status === 'waiting_review' || job.status === 'waiting_configuration') {
       input.onEvent({ type: 'activity', activity: { id: job.id, label: job.status === 'waiting_permission' ? 'Wallet permission needed' : job.status === 'waiting_review' ? 'Review needed' : 'Service setup needed', status: 'pending', detail: job.error?.message } });
       return undefined;

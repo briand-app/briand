@@ -362,7 +362,7 @@ test('the Inbox lists come from memory: read once, then kept current by Briandâ€
   } finally { dwn.close(); await f.close(); }
 });
 
-test('nested records extracted before module access is granted survive waiting_permission and link to My watchlist on resume', async () => {
+test('nested records extracted before module access is granted stage review with requiredAccess and link to My watchlist on resume', async () => {
   const f = await createBackgroundDwnHarness({ canonicalStock: true });
   const owner = f.owner.did.uri, watchlists = f.stockBundle.definition.module;
   const dwn = new BackgroundDwnStore({ ownerDid: owner, path: join(f.dir, 'ungranted-nested.sqlite'), acquire: f.acquire,
@@ -396,12 +396,20 @@ test('nested records extracted before module access is granted survive waiting_p
     runner.start();
     const job = ledger.enqueue({ ownerDid: owner, kind: 'capture.records', title: 'Track stocks', input: { source: 'site', sourceId: 'missing-perm', text: 'Track aapl and nvda.' }, idempotencyKey: 'missing-perm' });
     runner.tick();
-    await until(() => ['waiting_permission', 'succeeded', 'failed'].includes(ledger.get(owner, job.id).status));
-    assert.equal(ledger.get(owner, job.id).status, 'waiting_permission');
+    await until(() => ['waiting_review', 'waiting_permission', 'succeeded', 'failed'].includes(ledger.get(owner, job.id).status));
+    const paused = ledger.get(owner, job.id);
+    assert.equal(paused.status, 'waiting_review');
+    assert.deepEqual((paused.result as { requiredAccess?: Record<string, string> }).requiredAccess, { [watchlists]: 'write' });
+    const reviews = (await capture.reviews(owner)).filter(r => r.jobId === job.id);
+    assert.equal(reviews.length, 2);
+    // Owner approves the proposed records and grants Watchlists wallet access.
     allowed = true;
+    for (const review of reviews) {
+      await capture.decideReview(owner, review.reviewId, 'approved', `approve-${review.reviewId}`, review.candidate.data);
+    }
     ledger.resume(owner, job.id);
     runner.tick();
-    await until(() => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, job.id).status));
+    await until(() => ['succeeded', 'failed', 'waiting_permission'].includes(ledger.get(owner, job.id).status));
     assert.equal(ledger.get(owner, job.id).status, 'succeeded', JSON.stringify(ledger.get(owner, job.id).error));
     const lists = await capture.records(owner, watchlists, 'watchlist');
     assert.equal(lists.length, 1);

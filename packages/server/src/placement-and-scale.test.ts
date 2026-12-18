@@ -322,19 +322,21 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       }
     };
 
-    // 1. Before permissions are granted, direct nested Devices save asks for Belongings (read) + Devices (write) in ONE wait.
+    // 1. Before permissions are granted, direct nested Devices save stages a review carrying Belongings (read) + Devices (write) in ONE wait.
     const permRes = await runCapture('cross-perm-1', 'Save my MacBook Pro device specs.', [
       { module: deviceUri, path: 'item/device', data: { kind: 'computer', operatingSystem: 'macOS 15', operatingState: 'active' }, excerpt: 'Save my MacBook Pro device specs.', confidence: 0.99 },
     ], true);
-    assert.equal(permRes.job.status, 'waiting_permission');
-    const permReq = (permRes.job.result as { permissionRequest: { modules: string[]; moduleAccess?: Record<string, string> } }).permissionRequest;
-    assert.deepEqual([...permReq.modules].sort(), [belongingsUri, deviceUri].sort());
-    assert.deepEqual(permReq.moduleAccess, { [belongingsUri]: 'read', [deviceUri]: 'write' });
+    assert.equal(permRes.job.status, 'waiting_review');
+    const requiredAccess = (permRes.job.result as { requiredAccess?: Record<string, string> }).requiredAccess;
+    assert.deepEqual(requiredAccess, { [belongingsUri]: 'read', [deviceUri]: 'write' });
+    const stagedPermReviews = (await capture.reviews(owner)).filter(r => r.jobId === permRes.job.id);
+    assert.equal(stagedPermReviews.length, 1);
 
-    // Grant Belongings + Devices and resume with ZERO parents: must fail with PARENT_RECORD_REQUIRED (never create a dummy parent!).
+    // Owner approves the proposed record and grants Belongings + Devices, then resumes with ZERO parents: must fail with PARENT_RECORD_REQUIRED (never create a dummy parent!).
     await f.approveModule(BELONGINGS);
     await f.approveModule(DEVICES);
     await sealSession([BELONGINGS, DEVICES]);
+    await capture.decideReview(owner, stagedPermReviews[0].reviewId, 'approved', 'approve-cross-perm-1', stagedPermReviews[0].candidate.data);
     const zeroParentRes = await resumeCapture(permRes.job.id, true);
     assert.equal(zeroParentRes.job.status, 'failed');
     assert.equal(zeroParentRes.job.error?.code, 'PARENT_RECORD_REQUIRED');
@@ -953,18 +955,28 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
     await sealSession([]);
     workspace.start();
 
-    // 1. Recheck #5: Fresh wallet with 0 Financial Accounts + missing permissions -> after granting,
-    //    replay at background-chat.ts:911 catches PARENT_RECORD_REQUIRED cleanly instead of failing!
+    // 1. Recheck #5: Fresh wallet with 0 Financial Accounts + missing permissions -> stages review with requiredAccess;
+    //    after owner approves + grants, replay at background-chat.ts catches PARENT_RECORD_REQUIRED cleanly instead of failing!
     const freshTurn = workspace.submit(owner, 'assistant.turn', {
       text: 'Save my 10 NVDA shares in investment holdings',
       conversationKey: 'recheck5-fresh-wallet-01',
     }, 'recheck5-fresh-1');
-    await waitUntil(() => ['waiting_permission', 'failed', 'succeeded'].includes(ledger.get(owner, freshTurn.id).status), 'fresh wallet permission wait');
-    assert.equal(ledger.get(owner, freshTurn.id).status, 'waiting_permission');
+    await waitUntil(() => ['waiting_review', 'waiting_permission', 'failed', 'succeeded'].includes(ledger.get(owner, freshTurn.id).status), 'fresh wallet review wait');
+    assert.equal(ledger.get(owner, freshTurn.id).status, 'waiting_review');
+    assert.deepEqual((ledger.get(owner, freshTurn.id).result as { requiredAccess?: Record<string, string> })?.requiredAccess, {
+      [accountsUri]: 'read',
+      [holdingsUri]: 'write',
+    });
+    const freshReviews = (await workspace.reviews(owner)).filter(r => r.jobId === freshTurn.id);
+    assert.equal(freshReviews.length, 1);
     await f.approveModule(ACCOUNTS);
     await f.approveModule(HOLDINGS);
     await sealSession([ACCOUNTS, HOLDINGS]);
-    await workspace.authorizeJob(owner, freshTurn.id, [accountsUri, holdingsUri], 'write');
+    await workspace.decideReviews(
+      owner,
+      freshReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'approve-recheck5-fresh-1',
+    );
     await waitUntil(() => ['succeeded', 'failed'].includes(ledger.get(owner, freshTurn.id).status), 'fresh wallet replay finishes');
     assert.equal(ledger.get(owner, freshTurn.id).status, 'succeeded', `${ledger.get(owner, freshTurn.id).error?.message}`);
     assert.equal(replayToolResult?.status, 'parent_setup_required');

@@ -223,7 +223,11 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const badges = reviewBadges(reviews, drafts);
 
   const walletAccessCollections = [...new Set(
-    chosen.filter(r => /wallet access/i.test(r.reason)).map(r => labelOf(r.candidate.module)),
+    chosen.flatMap(r => {
+      const fromRequired = Object.keys(r.requiredAccess ?? {});
+      if (fromRequired.length) return fromRequired.map(labelOf);
+      return /wallet access/i.test(r.reason) ? [labelOf(r.candidate.module)] : [];
+    }),
   )];
 
   const canAutomateModule = (group: (typeof groups)[number]) =>
@@ -577,10 +581,10 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 Auto-save routine {labelOf(visibleGroup.module)} next time
               </label>
             )}
-            {isLastStep && walletAccessCollections.length > 0 && (
+            {(isLastStep || fastPathSaveAll) && walletAccessCollections.length > 0 && (
               <p className="review-wallet-hint">
                 <Wallet size={13} aria-hidden="true" />
-                Your wallet will ask to allow access to {walletAccessCollections.join(' and ')}.
+                Your wallet will ask to allow access to {walletAccessCollections.join(' and ')} only when you save.
               </p>
             )}
           </div>

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { GuardedInferenceProvider } from './policy.js';
-import { addUsage, type InferenceProvider, type InferenceRequest, type InferenceResult, type InferenceEvent } from './inference.js';
+import { addUsage, InferenceError, type InferenceProvider, type InferenceRequest, type InferenceResult, type InferenceEvent } from './inference.js';
 import type { SafetyCheck, PolicyDecision } from './safety-classifier.js';
 const usage={promptTokens:2,completionTokens:1,totalTokens:3};
 const verdict=(allowed=true):PolicyDecision=>({allowed,categories:allowed?[]:['prompt-injection'],usage,model:'guard',version:'test-policy',durationMs:1});
@@ -254,4 +254,54 @@ test('deterministic background ack tools skip redundant tool-result classifier c
     ],
   });
   assert.equal(checkedToolResults.length, 2, 'Only module_records and module_directory should trigger tool-result safety calls');
+});
+
+test('GuardedInferenceProvider preserves INFERENCE_TIMEOUT and coarse tool telemetry without blaming safety', async () => {
+  const provider: InferenceProvider = {
+    model: 'test-model',
+    run: async () => {
+      const err = new InferenceError('The model took too long. Please try again.', 408, 'INFERENCE_TIMEOUT');
+      err.partialResult = {
+        content: 'unscreened text must be stripped',
+        reasoningDetails: [],
+        subagents: [],
+        actions: [],
+        toolRuns: [
+          {
+            id: 'call-1',
+            name: 'web_fetch',
+            arguments: { url: 'https://private.example/secret' },
+            status: 'completed',
+            result: { secretBody: 'should not leak' },
+            durationMs: 1234,
+          },
+        ],
+        sources: [],
+        model: 'test-model',
+        durationMs: 240_000,
+        usage: { promptTokens: 100, completionTokens: 20, totalTokens: 120 },
+        generationIds: ['gen-1'],
+        finishReason: '',
+      };
+      throw err;
+    },
+    generate: async () => ({ content: '', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+  };
+  const guarded = new GuardedInferenceProvider(provider, {
+    check: async () => ({ allowed: true, categories: [], durationMs: 1, model: 'guard', version: 'v1', usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 } }),
+  });
+  let caught: InferenceError | undefined;
+  try {
+    await guarded.run({ messages: [{ role: 'user', content: 'Find conferences' }] });
+  } catch (err) {
+    caught = err as InferenceError;
+  }
+  assert.ok(caught instanceof InferenceError);
+  assert.equal(caught.code, 'INFERENCE_TIMEOUT');
+  assert.equal(caught.status, 408);
+  assert.doesNotMatch(caught.message, /safely completed/i);
+  assert.equal(caught.partialResult?.content, '');
+  assert.deepEqual(caught.partialResult?.toolRuns, [
+    { id: 'call-1', name: 'web_fetch', arguments: {}, status: 'completed', durationMs: 1234 },
+  ]);
 });

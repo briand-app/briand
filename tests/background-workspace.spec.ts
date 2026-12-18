@@ -420,10 +420,23 @@ test('declining a linked write request cancels only that request without opening
   expect(mock.requests.some(request => request.path.endsWith('/authorize') || request.path === '/__dwn-test/wallet/connect')).toBe(false);
 });
 
-test('closing the wallet during a native save pauses recoverably without reopening after reload and allows explicit cancel', async ({page}) => {
+test('inline wallet access requests show Briand explanation first, open wallet only on click, and pause recoverably if closed', async ({page}) => {
   const mock = await mockWorkspace(page);
-  const job = {id:'job-native',kind:'assistant.turn',title:'Continue conversation',status:'waiting_permission',createdAt:date,
-    origin:{channel:'site',actorId:'actor-site'},result:{permissionRequest:{modules:[STOCKS_PROTOCOL_URI],access:'write'}}};
+  const convId = 'conv-inline-access';
+  const job = {
+    id: 'job-native',
+    kind: 'assistant.turn',
+    title: 'Continue conversation',
+    status: 'waiting_permission',
+    createdAt: date,
+    origin: { channel: 'site', actorId: 'actor-site' },
+    progress: {
+      conversation: { id: convId, title: 'Check my watchlist', createdAt: date, updatedAt: date },
+      userMessage: { id: 'msg-user-1', logicalId: 'job-native-user', conversationId: convId, role: 'user', content: 'Show my saved stocks.', createdAt: date },
+      draftText: 'I need access to your **Stock Watchlists** collection to read the symbols you saved.',
+    },
+    result: { permissionRequest: { modules: [STOCKS_PROTOCOL_URI], access: 'write' } },
+  };
   mock.jobs.push(job);
   await page.route('**/api/background/jobs', route => route.fulfill({status:route.request().method() === 'POST' ? 202 : 200,
     json:route.request().method() === 'POST' ? {job} : {jobs:mock.jobs}}));
@@ -434,9 +447,14 @@ test('closing the wallet during a native save pauses recoverably without reopeni
     return route.fulfill({status:403,json:{error:'[@enbox/browser] Connect cancelled.'}});
   });
   await page.goto('/');
-  await page.getByRole('textbox',{name:'Message Briand'}).fill('Save these stocks.');
+  await page.getByRole('textbox',{name:'Message Briand'}).fill('Show my saved stocks.');
   await page.getByRole('button',{name:'Send message',exact:true}).click();
-  // Native save pauses recoverably instead of auto-cancelling so the user can approve later or cancel explicitly.
+  // Briand displays its inline explanation and the inline Allow access prompt without auto-opening the wallet.
+  await expect(page.getByText('I need access to your')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Allow access', exact: true })).toBeVisible();
+  expect(walletRequests).toBe(0);
+  // Clicking Allow access explicitly opens the wallet modal; cancelling the wallet keeps the request paused.
+  await page.getByRole('button', { name: 'Allow access', exact: true }).click();
   await expect.poll(() => walletRequests).toBe(1);
   await navigation(page);
   await expect(page.getByTestId('sidebar-inbox-count')).toHaveText('1');
@@ -452,6 +470,66 @@ test('closing the wallet during a native save pauses recoverably without reopeni
   await expect(page.getByRole('heading', { name: 'Request cancelled' })).toBeVisible();
   expect(mock.requests.some(request => request.path === '/api/background/jobs/job-native/cancel')).toBe(true);
   expect(walletRequests).toBe(1);
+});
+
+test('inline review displays research findings above proposed records and opens the wallet only on Save, never on Dismiss', async ({page}) => {
+  const mock = await mockWorkspace(page);
+  const convId = 'conv-inline-review';
+  const job = {
+    id: 'job-events-review',
+    kind: 'assistant.turn',
+    title: 'Continue conversation',
+    status: 'waiting_review',
+    createdAt: date,
+    origin: { channel: 'site', actorId: 'actor-site' },
+    progress: {
+      conversation: { id: convId, title: 'AI & Identity conferences', createdAt: date, updatedAt: date },
+      userMessage: { id: 'msg-ev-user', logicalId: 'job-events-review-user', conversationId: convId, role: 'user', content: 'Find AI and Identity conferences and save them.', createdAt: date },
+      draftText: 'Here is a great self-sovereign identity conference:\n\n- **Internet Identity Workshop 42** in Mountain View, CA',
+    },
+    result: { reviewId: 'rev-iiw', reviewIds: ['rev-iiw'], requiredAccess: { [STOCKS_PROTOCOL_URI]: 'write' } },
+  };
+  mock.jobs.push(job);
+  mock.reviews.push({
+    schemaVersion: 1,
+    reviewId: 'rev-iiw',
+    jobId: 'job-events-review',
+    reason: 'Review these fields and enable wallet access to Stock Watchlists before saving.',
+    requiredAccess: { [STOCKS_PROTOCOL_URI]: 'write' },
+    status: 'pending',
+    createdAt: date,
+    updatedAt: date,
+    candidate: {
+      id: 'cand-iiw',
+      module: STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      data: { name: 'AI & Identity' },
+      confidence: 0.99,
+      evidence: { source: 'site', sourceId: 'msg-ev-user', conversationId: convId, excerpt: 'Find AI and Identity conferences' },
+    },
+  });
+  await page.route('**/api/background/jobs', route => route.fulfill({
+    status: route.request().method() === 'POST' ? 202 : 200,
+    json: route.request().method() === 'POST' ? { job } : { jobs: mock.jobs },
+  }));
+  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: false } }));
+  let walletRequests = 0;
+  await page.route('**/__dwn-test/wallet/connect', route => {
+    walletRequests++;
+    return route.fulfill({ status: 403, json: { error: '[@enbox/browser] Connect cancelled.' } });
+  });
+  await page.goto('/');
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Find AI and Identity conferences and save them.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  // Both the draft findings and the proposed record card appear inline with the wallet hint, and zero wallet popups fire automatically.
+  await expect(page.getByText('Internet Identity Workshop 42')).toBeVisible();
+  await expect(page.getByText('AI & Identity', { exact: true })).toBeVisible();
+  await expect(page.getByText(/allow access to Stock Watchlists only when you save/i)).toBeVisible();
+  expect(walletRequests).toBe(0);
+  // Dismissing proposed records never opens the wallet.
+  await page.getByRole('button', { name: 'Dismiss', exact: true }).click();
+  await expect.poll(() => mock.requests.some(request => request.path === '/api/background/reviews' && request.method === 'POST')).toBe(true);
+  expect(walletRequests).toBe(0);
 });
 
 test('a reload detaches the observer without cancelling accepted chat work', async ({ page }) => {

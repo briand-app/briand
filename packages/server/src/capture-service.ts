@@ -1240,9 +1240,10 @@ export class CaptureService {
       // Every candidate is prepared in one pass: records that can be saved are saved, and
       // the rest wait together, so the owner reviews (or grants access for) a whole
       // request at once instead of one record per round trip.
-      const reviewWaits: Array<{ code: string; message: string; reviewId: string; issues?: unknown }> = [];
+      const reviewWaits: Array<{ code: string; message: string; reviewId: string; issues?: unknown; requiredAccess?: Record<string, 'read' | 'write' | 'delete'> }> = [];
       const permissionModules = new Map<string, { connectorName?: string; access: 'read' | 'write' | 'delete' }>();
       const accessRank = { read: 0, write: 1, delete: 2 } as const;
+      const isMcpChannel = context.lease.job.origin?.channel === 'mcp';
       const addPermissionWait = (module: string, access: 'read' | 'write' | 'delete', connectorName?: string) => {
         const previous = permissionModules.get(module);
         permissionModules.set(module, {
@@ -1272,7 +1273,21 @@ export class CaptureService {
         }
         return checked;
       };
-      const waitForReview = (code: string, message: string, reviewId: string, issues?: unknown) => { reviewWaits.push({ code, message, reviewId, ...(issues ? { issues } : {}) }); };
+      const waitForReview = (
+        code: string,
+        message: string,
+        reviewId: string,
+        issues?: unknown,
+        requiredAccess?: Record<string, 'read' | 'write' | 'delete'>,
+      ) => {
+        reviewWaits.push({
+          code,
+          message,
+          reviewId,
+          ...(issues ? { issues } : {}),
+          ...(requiredAccess && Object.keys(requiredAccess).length ? { requiredAccess } : {}),
+        });
+      };
       // Read once for the whole request. Each was a round trip to the worker for every record: saving nine
       // records asked eighteen times for two answers that do not change while it runs.
       let policiesOnce: Promise<CapturePolicy[]> | undefined;
@@ -1399,21 +1414,20 @@ export class CaptureService {
               }
               if (!requesterRejected) {
                 const access = await worker();
-                if (!access.modules?.includes(original.module)) {
-                  if (options.directRequest || childConnector) {
-                    addPermissionWait(original.module, original.operation === 'delete' ? 'delete' : 'write', childConnector);
-                    return;
-                  }
+                const childAccessMissing = !access.modules?.includes(original.module);
+                const childReviewId = `capture-${original.id}`;
+                const childReviewRecord = await getReviewRecord(childReviewId);
+                const childReview = childReviewRecord?.data as unknown as CaptureReview | undefined;
+                if (childReview?.status === 'dismissed') {
+                  activeCheckpoint.results.push({ candidateId: original.id, module: original.module, path: original.path, status: 'disabled' });
+                  context.checkpoint('capturing', activeCheckpoint);
+                  return;
+                }
+                if (childAccessMissing && (Boolean(childConnector) || isMcpChannel || childReview?.status === 'approved')) {
+                  addPermissionWait(original.module, original.operation === 'delete' ? 'delete' : 'write', childConnector);
+                  return;
                 }
                 if (!permissionModules.size && reviewWaits.some(wait => wait.reviewId === `capture-${linkParentId}`)) {
-                  const childReviewId = `capture-${original.id}`;
-                  const childReviewRecord = await getReviewRecord(childReviewId);
-                  const childReview = childReviewRecord?.data as unknown as CaptureReview | undefined;
-                  if (childReview?.status === 'dismissed') {
-                    activeCheckpoint.results.push({ candidateId: original.id, module: original.module, path: original.path, status: 'disabled' });
-                    context.checkpoint('capturing', activeCheckpoint);
-                    return;
-                  }
                   if (childReview?.status === 'approved') return;
                   const childPath = captureDescriptors(childItem.bundle).find(p => p.path === original.path);
                   if (childPath?.supported && !childPath.role && childPath.encrypted && childPath.schema) {
@@ -1425,26 +1439,36 @@ export class CaptureService {
                       || (childPolicy?.mode === 'automatic' && childPolicy.moduleFingerprint === hash(moduleFingerprintSource(childItem.bundle)))
                     );
                     const childReasons = [
-                      ...(!access.modules?.includes(original.module) ? [`Review these fields and enable wallet access to ${childItem.bundle.label} before saving.`] : []),
+                      ...(childAccessMissing ? [`Review these fields and enable wallet access to ${childItem.bundle.label} before saving.`] : []),
                       ...(!childValidation.valid ? ['Some fields do not match the module schema.'] : []),
                       ...(options.requireReview ? ['Confirm these initial records for your new collection before saving.'] : !childAutomatic ? ['Automatic saving is not enabled for this module version.'] : []),
                       ...(original.ambiguous || original.confidence < 0.9 || !childEvidenceSupported ? ['The source or interpretation needs confirmation.'] : []),
                       ...(hasSensitiveFields(normalizedChildData, childItem.capture) ? ['This change contains sensitive data.'] : []),
                     ];
                     const childIssues = !childValidation.valid ? toValidationIssues(childValidation.errors) : undefined;
+                    const childRequiredAccess: Record<string, 'read' | 'write' | 'delete'> | undefined = childAccessMissing
+                      ? { [original.module]: 'write' }
+                      : undefined;
                     const childProposal: CaptureReview = {
                       schemaVersion: 1,
                       reviewId: childReviewId,
                       jobId: context.lease.job.id,
                       candidate: { ...original, parentCandidateId: linkParentId, data: normalizedChildData },
                       reason: childReasons.length ? childReasons.join(' ') : 'Waiting for its parent record to be confirmed before saving.',
+                      ...(childRequiredAccess ? { requiredAccess: childRequiredAccess } : {}),
                       ...(childIssues?.length ? { validationIssues: childIssues } : {}),
                       status: 'pending',
                       createdAt: context.lease.job.createdAt,
                       updatedAt: context.lease.job.createdAt,
                     };
                     await this.upsert(owner, 'review', childReviewId, asData(childProposal), `review:${original.id}`, context, childReviewRecord ?? null);
-                    waitForReview('CAPTURE_REVIEW_REQUIRED', childProposal.reason, childReviewId, childIssues);
+                    waitForReview(
+                      childAccessMissing ? 'CAPTURE_MODULE_ACCESS_REQUIRED' : 'CAPTURE_REVIEW_REQUIRED',
+                      childProposal.reason,
+                      childReviewId,
+                      childIssues,
+                      childRequiredAccess,
+                    );
                   }
                 }
               }
@@ -1469,7 +1493,12 @@ export class CaptureService {
           context.checkpoint('capturing', activeCheckpoint); return;
         }
         const candidate = review?.status === 'approved'
-          ? { ...review.candidate, ...(original.parentContextId && !review.candidate.parentContextId ? { parentContextId: original.parentContextId } : {}) }
+          ? {
+              ...review.candidate,
+              ...(original.parentContextId && !review.candidate.parentContextId ? { parentContextId: original.parentContextId } : {}),
+              ...(original.recordId && !review.candidate.recordId ? { recordId: original.recordId } : {}),
+              ...(original.defaultedFields?.length && !review.candidate.defaultedFields?.length ? { defaultedFields: original.defaultedFields } : {}),
+            }
           : original;
         if (candidate.operation === 'delete') {
           const deletePath = captureDescriptors(item.bundle).find(p => p.path === candidate.path)
@@ -1621,40 +1650,51 @@ export class CaptureService {
           addPermissionWait(candidate.module, 'write', connectorName);
           return;
         }
-        const isInteractiveRequest = options.directRequest === true || Boolean(connectorName) || context.lease.job.origin?.channel === 'mcp';
+        const isInteractiveRequest = options.directRequest === true || Boolean(connectorName) || isMcpChannel;
         if (resolvedParent) {
           const resolvedChain = await this.resolveParentChain(owner, item.bundle, candidate.path, directory, access.modules, context);
           const effectiveConnector = connectorName ?? resolvedChain.connectorName;
           const parentAccessMissing = resolvedChain.missingModules.length > 0;
           const childAccessMissing = !access.modules?.includes(candidate.module);
           if (parentAccessMissing || childAccessMissing) {
-            if (isInteractiveRequest) {
+            if (Boolean(effectiveConnector) || isMcpChannel || review?.status === 'approved') {
               for (const missingMod of resolvedChain.missingModules) {
                 addPermissionWait(missingMod, missingMod === candidate.module ? 'write' : 'read', effectiveConnector);
               }
               if (childAccessMissing) addPermissionWait(candidate.module, 'write', effectiveConnector);
               return;
             }
-            if (parentAccessMissing) {
+            if (!isInteractiveRequest && parentAccessMissing) {
               // Passive extraction abstains when ancestor access is missing so it never asks for incomplete grants.
               activeCheckpoint.results.push({ candidateId: original.id, module: original.module, path: original.path, status: 'disabled' });
               context.checkpoint('capturing', activeCheckpoint);
               return;
             }
-            const requiredAccess: Record<string, 'read' | 'write' | 'delete'> = { [candidate.module]: 'write' };
+            const requiredAccess: Record<string, 'read' | 'write' | 'delete'> = {};
+            for (const missingMod of resolvedChain.missingModules) {
+              requiredAccess[missingMod] = missingMod === candidate.module ? 'write' : 'read';
+            }
+            if (childAccessMissing) requiredAccess[candidate.module] = 'write';
+            const missingLabels = Object.keys(requiredAccess).map(
+              uri => directory.find(entry => entry.bundle.definition.module === uri)?.bundle.label ?? uri,
+            );
+            const normalizedData = completeDateTimes(candidate.data, path.schema, input.timeZone);
+            const validation = await validate(path.schema, item.bundle.schemas, normalizedData);
+            const schemaIssues = !validation.valid ? toValidationIssues(validation.errors) : [];
             const proposal: CaptureReview = {
               schemaVersion: 1,
               reviewId,
               jobId: context.lease.job.id,
-              candidate,
-              reason: `Review these fields and enable wallet access to ${item.bundle.label} before saving.`,
+              candidate: { ...candidate, data: normalizedData },
+              reason: `Review these fields and enable wallet access to ${missingLabels.join(' and ')} before saving.`,
               requiredAccess,
+              ...(schemaIssues.length ? { validationIssues: schemaIssues } : {}),
               status: 'pending',
               createdAt: context.lease.job.createdAt,
               updatedAt: context.lease.job.createdAt,
             };
             await this.upsert(owner, 'review', reviewId, asData(proposal), `review-access:${candidate.id}:${context.lease.generation}`, context, reviewRecord ?? null);
-            waitForReview('CAPTURE_MODULE_ACCESS_REQUIRED', proposal.reason, reviewId);
+            waitForReview('CAPTURE_MODULE_ACCESS_REQUIRED', proposal.reason, reviewId, schemaIssues.length ? schemaIssues : undefined, requiredAccess);
             return;
           }
           // Wait if a compatible batch parent candidate in this same job is still pending permission or review,
@@ -1722,13 +1762,29 @@ export class CaptureService {
             );
           }
         } else if (!access.modules?.includes(candidate.module)) {
-          if (isInteractiveRequest) {
+          if (Boolean(connectorName) || isMcpChannel || review?.status === 'approved') {
             addPermissionWait(candidate.module, 'write', connectorName);
             return;
           }
-          const proposal: CaptureReview = { schemaVersion: 1, reviewId, jobId: context.lease.job.id, candidate, reason: `Review these fields and enable wallet access to ${item.bundle.label} before saving.`, requiredAccess: { [candidate.module]: 'write' }, status: 'pending', createdAt: context.lease.job.createdAt, updatedAt: context.lease.job.createdAt };
+          const normalizedData = completeDateTimes(candidate.data, path.schema, input.timeZone);
+          const validation = await validate(path.schema, item.bundle.schemas, normalizedData);
+          const schemaIssues = !validation.valid ? toValidationIssues(validation.errors) : [];
+          const requiredAccess: Record<string, 'read' | 'write' | 'delete'> = { [candidate.module]: 'write' };
+          const proposal: CaptureReview = {
+            schemaVersion: 1,
+            reviewId,
+            jobId: context.lease.job.id,
+            candidate: { ...candidate, data: normalizedData },
+            reason: `Review these fields and enable wallet access to ${item.bundle.label} before saving.`,
+            requiredAccess,
+            ...(schemaIssues.length ? { validationIssues: schemaIssues } : {}),
+            status: 'pending',
+            createdAt: context.lease.job.createdAt,
+            updatedAt: context.lease.job.createdAt,
+          };
           await this.upsert(owner, 'review', reviewId, asData(proposal), `review-access:${candidate.id}:${context.lease.generation}`, context, reviewRecord ?? null);
-          waitForReview('CAPTURE_MODULE_ACCESS_REQUIRED', proposal.reason, reviewId); return;
+          waitForReview('CAPTURE_MODULE_ACCESS_REQUIRED', proposal.reason, reviewId, schemaIssues.length ? schemaIssues : undefined, requiredAccess);
+          return;
         }
         let resolved: ResolvedCandidate | undefined = activeCheckpoint.resolved[candidate.id];
         const candidateDigest = hash(canonicalJson({ data: candidate.data, recordId: candidate.recordId ?? null, defaultedFields: candidate.defaultedFields ?? [], replaceData: candidate.replaceData ?? false }));
@@ -1744,13 +1800,26 @@ export class CaptureService {
             context.checkpoint('capturing', activeCheckpoint); return;
           }
           // Identity-key matching is strictly internal to Briand-created imported custom modules
-          // for multi-table batch staging. Built-in Enbox modules rely on read-before-write recordId lookup.
+          // for multi-table batch staging. Built-in Enbox modules rely on read-before-write recordId lookup,
+          // plus post-approval symbol deduplication for stock-watchlists when proposed before wallet access.
           const identityFields = item.bundle.source === 'imported'
             ? (item.capture.identityFields?.[candidate.path] ?? [])
             : [];
-          const matches = candidate.recordId ? existing.filter(record => record.id === candidate.recordId)
-            : identityFields.length && identityFields.every(field => candidate.data[field] !== undefined && candidate.data[field] !== '')
-              ? existing.filter(record => identityFields.every(field => canonicalJson(record.data[field] ?? null) === canonicalJson(candidate.data[field]))) : [];
+          const watchlistSymbol =
+            !candidate.recordId &&
+            candidate.module === WATCHLIST_MODULE &&
+            candidate.path === WATCHLIST_STOCK_PATH &&
+            typeof candidate.data.symbol === 'string' &&
+            candidate.data.symbol.trim()
+              ? candidate.data.symbol.trim().toUpperCase()
+              : undefined;
+          const matches = candidate.recordId
+            ? existing.filter(record => record.id === candidate.recordId)
+            : watchlistSymbol
+              ? existing.filter(record => typeof record.data.symbol === 'string' && record.data.symbol.trim().toUpperCase() === watchlistSymbol)
+              : identityFields.length && identityFields.every(field => candidate.data[field] !== undefined && candidate.data[field] !== '')
+                ? existing.filter(record => identityFields.every(field => canonicalJson(record.data[field] ?? null) === canonicalJson(candidate.data[field])))
+                : [];
           if (matches.length > 1 || (candidate.recordId && matches.length !== 1)) {
             const proposal: CaptureReview = { schemaVersion: 1, reviewId, jobId: context.lease.job.id, candidate, reason: 'Several records match, or the earlier target is no longer available. Choose which record to update, or correct the fields.', status: 'pending', createdAt: context.lease.job.createdAt, updatedAt: context.lease.job.createdAt,
               recordChoices: matches.map(record => ({ recordId: record.id, label: `${String(record.data.title ?? record.data.name ?? record.data.symbol ?? record.id).slice(0, 100)} · ${record.updatedAt}` })),
@@ -2071,8 +2140,20 @@ export class CaptureService {
       }
       if (reviewWaits.length) {
         const [first] = reviewWaits;
+        const mergedRequiredAccess: Record<string, 'read' | 'write' | 'delete'> = {};
+        for (const wait of reviewWaits) {
+          for (const [mod, level] of Object.entries(wait.requiredAccess ?? {})) {
+            const prev = mergedRequiredAccess[mod];
+            if (!prev || accessRank[level] > accessRank[prev]) mergedRequiredAccess[mod] = level;
+          }
+        }
         throw new JobWaitError('waiting_review', first.code, reviewWaits.length === 1 ? first.message : `${reviewWaits.length} records are waiting for your review.`,
-          { reviewId: first.reviewId, reviewIds: reviewWaits.map(wait => wait.reviewId), ...(first.issues ? { issues: first.issues } : {}) });
+          {
+            reviewId: first.reviewId,
+            reviewIds: reviewWaits.map(wait => wait.reviewId),
+            ...(first.issues ? { issues: first.issues } : {}),
+            ...(Object.keys(mergedRequiredAccess).length ? { requiredAccess: mergedRequiredAccess } : {}),
+          });
       }
       const records = activeCheckpoint.results.filter(result => result.candidateId !== activeCheckpoint.watchlistRootCandidateId);
       const modules = [...new Set(records.filter(result => result.status === 'saved' || result.status === 'duplicate').map(result => result.module))];

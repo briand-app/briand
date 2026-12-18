@@ -16,7 +16,7 @@ import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner, JobWaitError } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
-import type { InferenceProvider } from './inference.js';
+import { InferenceError, type InferenceProvider } from './inference.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { standaloneWatchlistSymbols, watchlistCandidates, isDirectRecordRequest, isExplicitSaveRequest, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
@@ -180,12 +180,18 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
     const old = await dwn.execute({operation:'commit',module:WATCHLIST_MODULE,path:'watchlist/stock',parentContextId,operationId:'existing-goog',data:existingInterest});
     workspace.start();
     const job = workspace.submit(f.owner.did.uri, 'assistant.turn', { text, conversationKey: 'direct-watchlist-regression' }, 'watchlist-1');
-    const pending = await waitFor(job.id, 'waiting_permission');
-    assert.deepEqual((pending.result as any).permissionRequest.modules, [WATCHLIST_MODULE]);
+    const pending = await waitFor(job.id, 'waiting_review');
+    assert.deepEqual((pending.result as { requiredAccess?: Record<string, string> }).requiredAccess, { [WATCHLIST_MODULE]: 'write' });
+    const stagedStocks = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === job.id);
+    assert.equal(stagedStocks.length, 6, 'all six proposed stocks appear for review before wallet access is requested');
     assert.equal(modelCalls, 0);
-    await assert.rejects(workspace.authorizeJob(f.owner.did.uri, job.id, [WATCHLIST_MODULE], 'read'), /request has changed/);
+    // Owner approves the proposed stocks and grants Watchlists write access; deduplication runs after approval before writing.
     allowed = true;
-    await workspace.authorizeJob(f.owner.did.uri, job.id, [WATCHLIST_MODULE], 'write');
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      stagedStocks.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'approve-watchlist-1',
+    );
     const completed = await waitFor(job.id, 'succeeded');
     assert.deepEqual((completed.result as {assistantMessage:{savedModules:string[]}}).assistantMessage.savedModules, [WATCHLIST_MODULE]);
     assert.equal((completed.result as {assistantMessage:{content:string}}).assistantMessage.content, 'Your watchlist now includes XYZ, GOOG, KDP, TGT, NFLX, and NVDA.');
@@ -244,9 +250,18 @@ test('a turn that saves to several collections asks once: one wallet request, th
   assert.equal(permission.status, 'waiting_permission');
   assert.deepEqual(permission.result, { permissionRequest: { modules: [uri('bills'), uri('budgets')], access: 'write' } });
   assert.equal(permission.message, 'Allow Bills and Budgets access to save the requested records.');
-  // Access comes first; reviews of the same turn are gathered once it is granted.
-  const review = (ids: string[]) => new JobWaitError('waiting_review', 'CAPTURE_REVIEW_REQUIRED', 'Review.', { reviewId: ids[0], reviewIds: ids });
+  // Access comes first when not already covered by a staged review's requiredAccess.
+  const review = (ids: string[], requiredAccess?: Record<string, 'read' | 'write' | 'delete'>) =>
+    new JobWaitError('waiting_review', 'CAPTURE_REVIEW_REQUIRED', 'Review.', {
+      reviewId: ids[0],
+      reviewIds: ids,
+      ...(requiredAccess ? { requiredAccess } : {}),
+    });
   assert.equal(combinedWait([review(['a']), access('bills')], directory).status, 'waiting_permission');
+  // When a staged review already covers the collection with >= access, prefer showing the proposed records first.
+  const coveredReview = combinedWait([review(['a'], { [uri('bills')]: 'write' }), access('bills', 'read')], directory);
+  assert.equal(coveredReview.status, 'waiting_review');
+  assert.deepEqual((coveredReview.result as { requiredAccess?: Record<string, string> }).requiredAccess, { [uri('bills')]: 'write' });
   const reviews = combinedWait([review(['a', 'b']), review(['c'])], directory);
   assert.deepEqual(reviews.result, { reviewId: 'a', reviewIds: ['a', 'b', 'c'] });
   assert.equal(reviews.message, '3 records are waiting for your review.');
@@ -1208,5 +1223,201 @@ test('background chat exposes geocode_places tool and resolves public venues int
     assert.equal(fetchCalls.length, 1);
     const steps = (ledger.get(f.owner.did.uri, job.id).progress?.steps ?? []) as Array<{ label: string }>;
     assert.ok(steps.some(step => step.label === 'Locating venues'), `Expected Locating venues step in ${JSON.stringify(steps)}`);
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('unauthorized collection saves show draft findings and proposed records first, never touch wallet on dismiss, and deduplicate after approval', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const eventsBundle = moduleDirectory().find(item => item.bundle.id === 'events')!.bundle;
+  const EVENTS = eventsBundle.definition.module;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'review-first-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === EVENTS ? eventsBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'review-first-jobs.sqlite'), secret: 'review-first-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  let eventsAllowed = false;
+  let finishingSawNoResearch = false;
+  const inference: InferenceProvider = {
+    model: 'review-first-test',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
+    run: async input => {
+      if (input.research === false) {
+        finishingSawNoResearch = true;
+        const anySaved = (input.recordResults ?? []).some(r => r.status === 'saved' || r.status === 'duplicate');
+        return {
+          content: anySaved ? 'Saved the new conference and kept your existing IIW entry.' : 'Kept the conference list above; nothing was saved to Events.',
+          model: 'review-first-test',
+          reasoningDetails: [],
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          subagents: [],
+          durationMs: 5,
+          generationIds: ['gen-finish'],
+          finishReason: 'stop',
+          toolRuns: [],
+          actions: [],
+        };
+      }
+      // Even if the model speculatively calls module_records on unauthorized Events before records_save,
+      // the turn should still show the draft results and proposed records in waiting_review (not bare waiting_permission).
+      const readTool = input.tools!.find(item => item.definition.function.name === 'module_records')!;
+      await readTool.execute({ module: EVENTS, path: 'event' }, { signal: input.signal!, callId: 'spec-read' });
+      const saveTool = input.tools!.find(item => item.definition.function.name === 'records_save')!;
+      await saveTool.execute({
+        module: EVENTS,
+        path: 'event',
+        records: [
+          { title: 'Internet Identity Workshop 42', startsAt: '2027-04-20T09:00:00-07:00', location: 'Mountain View, CA' },
+          { title: 'Open Source AI Summit', startsAt: '2027-05-12T09:00:00-04:00', location: 'Boston, MA' },
+        ],
+      }, { signal: input.signal!, callId: 'save-events' });
+      return {
+        content: 'Here are two self-sovereign AI & Identity conferences:\n1. Internet Identity Workshop 42\n2. Open Source AI Summit',
+        sources: [{ id: 'web-1', url: 'https://iiw.idcommons.net', title: 'IIW', excerpt: 'Internet Identity Workshop', retrievedAt: '2026-12-18T00:00:00Z' }],
+        model: 'review-first-test',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+        subagents: [],
+        durationMs: 5,
+        generationIds: ['gen-pass-1'],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+      };
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      if ('module' in op && op.module === EVENTS && !eventsAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events access.', {
+          permissionRequest: { modules: [EVENTS], access: 'write' },
+        });
+      }
+      const res = await dwn.execute(op, options?.assertActive);
+      return op.operation === 'status' ? { ...res, modules: res.modules?.filter(uri => eventsAllowed || uri !== EVENTS) } : res;
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const waitFor = async (id: string, status: string) => {
+    const end = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, id).status !== status) {
+      const snap = ledger.get(f.owner.did.uri, id);
+      if (snap.status === 'failed' || Date.now() > end) assert.fail(`Expected ${status}, got ${snap.status}: ${snap.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return ledger.get(f.owner.did.uri, id);
+  };
+  try {
+    // Seed an existing IIW event in the owner's DWN (simulating a record written by another Enbox app)
+    // while eventsAllowed stays false so Briand cannot see it until the owner approves saving.
+    await f.approveModule(eventsBundle);
+    await dwn.execute({
+      operation: 'commit',
+      module: EVENTS,
+      path: 'event',
+      operationId: 'preexisting-iiw',
+      data: { title: 'Internet Identity Workshop 42', startsAt: '2027-04-20T09:00:00-07:00', location: 'Mountain View, CA' },
+    });
+    workspace.start();
+
+    // 1) Dismissing proposed records finishes without ever granting Events access or re-searching.
+    const dismissedJob = workspace.submit(
+      f.owner.did.uri,
+      'assistant.turn',
+      { text: 'Find AI and Identity conferences and save them.', conversationKey: 'review-first-dismiss' },
+      'review-first-dismiss-1',
+    );
+    const waitingDismiss = await waitFor(dismissedJob.id, 'waiting_review');
+    assert.match(waitingDismiss.progress?.draftText ?? '', /Internet Identity Workshop 42/);
+    assert.equal(waitingDismiss.progress?.draftSources?.[0]?.url, 'https://iiw.idcommons.net/');
+    assert.deepEqual((waitingDismiss.result as { requiredAccess?: Record<string, string> }).requiredAccess, { [EVENTS]: 'write' });
+    const dismissReviews = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === dismissedJob.id);
+    assert.equal(dismissReviews.length, 2);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      dismissReviews.map(r => ({ reviewId: r.reviewId, verdict: 'dismissed' as const })),
+      'dismiss-all-events',
+    );
+    const dismissedDone = await waitFor(dismissedJob.id, 'succeeded');
+    assert.equal(eventsAllowed, false, 'dismissing must never require wallet authorization');
+    assert.equal(finishingSawNoResearch, true, 'dismissing finishes cleanly without re-searching');
+    assert.match((dismissedDone.result as { assistantMessage: { content: string } }).assistantMessage.content, /nothing was saved/i);
+
+    // 2) Approving proposed records grants Events access, then deduplicates against the pre-existing IIW record before writing.
+    finishingSawNoResearch = false;
+    const approvedJob = workspace.submit(
+      f.owner.did.uri,
+      'assistant.turn',
+      { text: 'Find AI and Identity conferences and save them.', conversationKey: 'review-first-approve' },
+      'review-first-approve-1',
+    );
+    const waitingApprove = await waitFor(approvedJob.id, 'waiting_review');
+    assert.match(waitingApprove.progress?.draftText ?? '', /Open Source AI Summit/);
+    const approveReviews = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === approvedJob.id);
+    assert.equal(approveReviews.length, 2);
+    eventsAllowed = true;
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      approveReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'approve-all-events',
+    );
+    await waitFor(approvedJob.id, 'succeeded');
+    assert.equal(finishingSawNoResearch, true);
+    const storedEvents = (await dwn.execute({ operation: 'query', module: EVENTS, path: 'event' })).records ?? [];
+    assert.deepEqual(
+      storedEvents.map(r => r.data.title).sort(),
+      ['Internet Identity Workshop 42', 'Open Source AI Summit'],
+      'pre-existing event is deduplicated after approval before writing',
+    );
+  } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
+});
+
+test('assistant.turn caps INFERENCE_TIMEOUT retries at 2 attempts and reports JOB_TIMED_OUT instead of cancelled', async () => {
+  const f = await createBackgroundDwnHarness();
+  const dwn = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'timeout-cap-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'timeout-cap-jobs.sqlite'), secret: 'timeout-cap-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  let attemptsSeen = 0;
+  const inference: InferenceProvider = {
+    model: 'timeout-cap-test',
+    generate: async () => ({ content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' }),
+    run: async () => {
+      attemptsSeen++;
+      throw new InferenceError('This request took too long to finish.', 408, 'INFERENCE_TIMEOUT');
+    },
+  };
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
+      dwn.execute(op, options?.assertActive),
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const job = workspace.submit(
+      f.owner.did.uri,
+      'assistant.turn',
+      { text: 'Over the next 6 months find all US AI and Identity conferences.', conversationKey: 'timeout-cap-conv' },
+      'timeout-cap-1',
+    );
+    const end = Date.now() + 20_000;
+    while (ledger.get(f.owner.did.uri, job.id).status !== 'failed') {
+      if (Date.now() > end) assert.fail(`Timed out waiting for job failure: ${JSON.stringify(ledger.get(f.owner.did.uri, job.id))}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    const failed = ledger.get(f.owner.did.uri, job.id);
+    assert.equal(failed.error?.code, 'JOB_TIMED_OUT');
+    assert.equal(attemptsSeen, 2, 'deterministic timeout retries at most once instead of 4×');
+    assert.equal(failed.attempts, 2);
   } finally { await runner.close(); ledger.close(); dwn.close(); await f.close(); }
 });

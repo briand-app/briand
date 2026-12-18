@@ -14,6 +14,25 @@ function stream(chunks: object[], done = true): Response {
   } }), { headers: { 'Content-Type': 'text/event-stream' } });
 }
 const final = (content: string) => stream([textChunk(content), { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.001 } }]);
+const toolStream = (calls: Array<{ id: string; name: string; arguments: string }>) =>
+  stream([
+    {
+      choices: [
+        {
+          delta: {
+            tool_calls: calls.map((call, index) => ({
+              index,
+              id: call.id,
+              type: 'function',
+              function: { name: call.name, arguments: call.arguments },
+            })),
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.001 },
+    },
+  ]);
 
 test('streams UTF-8 content and provider reasoning with exact usage, while server controls the model', async () => {
   const events: InferenceEvent[] = [];
@@ -832,4 +851,170 @@ test('OpenRouterClient recovers from stalled streams and transient 503s once, wi
   );
   assert.equal(midStreamCalls, 1);
   assert.deepEqual(deltas, ['Hello ']);
+});
+
+test('OpenRouterClient.run distinguishes turn deadline INFERENCE_TIMEOUT from caller INFERENCE_ABORTED', async () => {
+  // 1) Turn deadline firing mid-stream classifies as INFERENCE_TIMEOUT (never INFERENCE_ABORTED).
+  const streamTimeoutClient = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    timeoutMs: 40,
+    fetch: ((_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    })) as typeof fetch,
+  });
+  await assert.rejects(
+    streamTimeoutClient.run({ messages: [{ role: 'user', content: 'Find conferences' }] }),
+    (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_TIMEOUT' && err.status === 408,
+  );
+
+  // 2) Turn deadline firing mid-tool classifies as INFERENCE_TIMEOUT (never undefined/INFERENCE_TURN_FAILED).
+  const toolTimeoutClient = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    timeoutMs: 60,
+    fetch: (async () => toolStream([{ id: 'c1', name: 'web_fetch', arguments: JSON.stringify({ url: 'https://example.com' }) }])) as typeof fetch,
+  });
+  await assert.rejects(
+    toolTimeoutClient.run({
+      messages: [{ role: 'user', content: 'Read page' }],
+      tools: [{
+        definition: { type: 'function', function: { name: 'web_fetch', description: 'Fetch', parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] } } },
+        execute: (_args, ctx) => new Promise((_resolve, reject) => {
+          ctx.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        }),
+      }],
+    }),
+    (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_TIMEOUT' && err.status === 408,
+  );
+
+  // 3) External caller abort still classifies as INFERENCE_ABORTED.
+  const controller = new AbortController();
+  const callerAbortClient = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    timeoutMs: 10_000,
+    fetch: ((_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      setTimeout(() => controller.abort(), 15);
+    })) as typeof fetch,
+  });
+  await assert.rejects(
+    callerAbortClient.run({ messages: [{ role: 'user', content: 'Cancel me' }], signal: controller.signal }),
+    (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_ABORTED' && err.status === 408,
+  );
+});
+
+test('OpenRouterClient.run wraps up into final no-tools reply when soft time budget expires', async () => {
+  const seenBodies: Array<{ tools?: unknown[]; messages: Array<{ role: string; content: string | null }> }> = [];
+  let round = 0;
+  const client = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    timeoutMs: 360,
+    fetch: (async (_url, init) => {
+      seenBodies.push(JSON.parse(String(init?.body)));
+      round++;
+      if (round === 1) {
+        return toolStream([{ id: 's1', name: 'web_search', arguments: JSON.stringify({ query: 'ai identity conferences' }) }]);
+      }
+      return final('Here are the AI and Identity conferences I found.');
+    }) as typeof fetch,
+  });
+  const res = await client.run({
+    execution: 'background',
+    messages: [{ role: 'user', content: 'Find AI and Identity conferences.' }],
+    tools: [
+      {
+        definition: { type: 'function', function: { name: 'web_search', description: 'Search', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } } },
+        execute: async () => {
+          // Cross both 55% (~198ms) and 78% (~280ms) soft cutoffs while staying safely below 360ms hard deadline.
+          await new Promise(resolve => setTimeout(resolve, 290));
+          return { result: { status: 'ok', sources: [{ id: 'w1', url: 'https://iiw.idcommons.net', title: 'IIW', excerpt: 'Internet Identity Workshop', retrievedAt: '2026-12-18T00:00:00Z' }] } };
+        },
+      },
+      {
+        definition: { type: 'function', function: { name: 'records_save', description: 'Save', parameters: { type: 'object', properties: {}, additionalProperties: true } } },
+        execute: async () => ({ result: { status: 'ok' } }),
+      },
+    ],
+  });
+  assert.equal(res.content, 'Here are the AI and Identity conferences I found.');
+  assert.equal(seenBodies.length, 2);
+  assert.ok(seenBodies[0].tools?.length, 'round 0 offers tools');
+  assert.equal(seenBodies[1].tools, undefined, 'round 1 drops all tools when soft final deadline expired');
+  assert.ok(
+    seenBodies[1].messages.some(m => m.role === 'user' && typeof m.content === 'string' && /Time for tool calls is up/i.test(m.content)),
+    'round 1 injects soft wrap-up instruction',
+  );
+});
+
+test('OpenRouterClient.run runs parallel read-only tools concurrently in order while keeping mutating tools sequential', async () => {
+  let activeFetches = 0, peakFetches = 0;
+  let activeSaves = 0, peakSaves = 0;
+  let round = 0;
+  const client = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'test-model',
+    timeoutMs: 5_000,
+    fetch: (async () => {
+      round++;
+      if (round === 1) {
+        return toolStream([
+          { id: 'f1', name: 'web_fetch', arguments: JSON.stringify({ url: 'https://example.com/1' }) },
+          { id: 'f2', name: 'web_fetch', arguments: JSON.stringify({ url: 'https://example.com/2' }) },
+          { id: 'f3', name: 'web_fetch', arguments: JSON.stringify({ url: 'https://example.com/3' }) },
+          { id: 'f4', name: 'web_fetch', arguments: JSON.stringify({ url: 'https://example.com/4' }) },
+          { id: 'sv1', name: 'records_save', arguments: JSON.stringify({ n: 1 }) },
+          { id: 'sv2', name: 'records_save', arguments: JSON.stringify({ n: 2 }) },
+        ]);
+      }
+      return final('Done.');
+    }) as typeof fetch,
+  });
+  const res = await client.run({
+    execution: 'background',
+    messages: [{ role: 'user', content: 'Fetch and save.' }],
+    tools: [
+      {
+        definition: { type: 'function', function: { name: 'web_fetch', description: 'Fetch', parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] } } },
+        execute: async args => {
+          activeFetches++;
+          peakFetches = Math.max(peakFetches, activeFetches);
+          // Reverse completion latency so deterministic source ordering is genuinely tested.
+          const num = Number(String(args.url).slice(-1));
+          await new Promise(resolve => setTimeout(resolve, (5 - num) * 15));
+          activeFetches--;
+          return {
+            result: {
+              status: 'ok',
+              sources: [{ id: 'web-1', url: String(args.url), title: `Page ${num}`, excerpt: `Excerpt ${num}`, retrievedAt: '2026-12-18T00:00:00Z' }],
+            },
+          };
+        },
+      },
+      {
+        definition: { type: 'function', function: { name: 'records_save', description: 'Save', parameters: { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] } } },
+        execute: async () => {
+          activeSaves++;
+          peakSaves = Math.max(peakSaves, activeSaves);
+          await new Promise(resolve => setTimeout(resolve, 20));
+          activeSaves--;
+          return { result: { status: 'saved' } };
+        },
+      },
+    ],
+  });
+  assert.equal(res.content, 'Done.');
+  assert.ok(peakFetches >= 2 && peakFetches <= 4, `expected parallel web_fetch concurrency (got ${peakFetches})`);
+  assert.equal(peakSaves, 1, 'mutating records_save must stay strictly sequential');
+  assert.deepEqual(
+    res.sources?.map(s => [s.id, s.url]),
+    [
+      ['web-1', 'https://example.com/1'],
+      ['web-2', 'https://example.com/2'],
+      ['web-3', 'https://example.com/3'],
+      ['web-4', 'https://example.com/4'],
+    ],
+  );
 });

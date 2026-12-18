@@ -1,4 +1,5 @@
 import type { AppVerificationSummary } from './app-artifacts.js';
+import type { WebSource } from './web-sources.js';
 
 /** Public job contract. Queue leases and sealed inputs never cross this boundary. */
 export const BACKGROUND_JOB_KINDS = [
@@ -52,6 +53,8 @@ export interface BackgroundJob {
   publicationJob?: BackgroundJob;
   progress?: {
     text?: string;
+    draftText?: string;
+    draftSources?: WebSource[];
     answerReady?: boolean;
     activity?: string;
     steps?: JobProgressStep[];

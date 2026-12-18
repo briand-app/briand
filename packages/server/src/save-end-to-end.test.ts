@@ -298,13 +298,15 @@ test('composed cross-module save creates parent in financial-accounts/v1 and hol
       conversationKey: 'composed-portfolio-turn-1',
     }, 'composed-turn-1');
 
-    await until(() => ['waiting_permission', 'waiting_review', 'failed', 'succeeded'].includes(ledger.get(owner, job.id).status), 'the turn to ask for permissions');
-    const permWait = ledger.get(owner, job.id);
-    assert.equal(permWait.status, 'waiting_permission', `${permWait.status}: ${permWait.error?.code} ${permWait.error?.message}`);
-    const requestedModules = ((permWait.result as { permissionRequest?: { modules?: string[] } })?.permissionRequest?.modules ?? []).sort();
-    assert.deepEqual(requestedModules, [ACCOUNTS.definition.module, HOLDINGS.definition.module].sort(), 'both parent and child modules requested in one wallet approval');
+    await until(() => ['waiting_permission', 'waiting_review', 'failed', 'succeeded'].includes(ledger.get(owner, job.id).status), 'the turn to stage proposed records for review');
+    const reviewWait = ledger.get(owner, job.id);
+    assert.equal(reviewWait.status, 'waiting_review', `${reviewWait.status}: ${reviewWait.error?.code} ${reviewWait.error?.message}`);
+    const requiredModules = Object.keys((reviewWait.result as { requiredAccess?: Record<string, string> })?.requiredAccess ?? {}).sort();
+    assert.deepEqual(requiredModules, [ACCOUNTS.definition.module, HOLDINGS.definition.module].sort(), 'both parent and child modules carried on the single review pause');
+    const stagedReviews = (await workspace.reviews(owner)).filter(r => r.jobId === job.id);
+    assert.equal(stagedReviews.length, 3, 'parent account and both nested positions stage together before any wallet approval');
 
-    // Owner grants BOTH financial-accounts/v1 and investment-holdings/v1 in Enbox Wallet and resumes.
+    // Owner affirmatively approves the 3 proposed records, which triggers ONE Enbox Wallet grant for both modules and commits in a single pass.
     await s.f.approveModule(ACCOUNTS);
     await s.f.approveModule(HOLDINGS);
     const key = (await s.runtime.getPublicKeys()).enclavePublicKeyJwk;
@@ -314,17 +316,9 @@ test('composed cross-module save creates parent in financial-accounts/v1 and hol
       allowedProtocols: s.f.allowedModules,
       envelope: await sealDelegatedSessionForMachine({ ownerDid: owner, machineId: s.runtime.machineId, contextId: BACKGROUND_CONTEXT_ID, grantGeneration: 2, sessionPayload: s.f.sessionPayload, machinePublicKeyJwk: key }),
     });
-    await workspace.authorizeJob(owner, job.id, requestedModules, 'write');
-
-    // Sensitive parent & child records stage together in ONE review pause, then commit cleanly in a single resume pass.
-    await until(() => ['waiting_review', 'failed', 'succeeded'].includes(ledger.get(owner, job.id).status) && ledger.get(owner, job.id).status !== 'waiting_permission', 'the account review');
-    const reviewParentWait = ledger.get(owner, job.id);
-    assert.equal(reviewParentWait.status, 'waiting_review', `${reviewParentWait.status}: ${reviewParentWait.error?.code} ${reviewParentWait.error?.message}`);
-    const stagedReviews = (await workspace.reviews(owner)).filter(r => r.jobId === job.id);
-    assert.equal(stagedReviews.length, 3, 'parent account and both nested positions stage in one combined review pause');
     await workspace.decideReviews(owner, stagedReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })), 'approve-account-and-positions');
 
-    await until(() => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, job.id).status) && ledger.get(owner, job.id).stage !== 'queued', 'the composed save to finish in one pass', 90_000);
+    await until(() => ['succeeded', 'failed', 'waiting_permission'].includes(ledger.get(owner, job.id).status) && ledger.get(owner, job.id).stage !== 'queued', 'the composed save to finish in one pass', 90_000);
     const done = ledger.get(owner, job.id);
     assert.equal(done.status, 'succeeded', `${done.status}: ${done.error?.code} ${done.error?.message}`);
     assert.equal(secondPass, true);

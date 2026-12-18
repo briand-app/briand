@@ -383,13 +383,28 @@ const normalizeModuleAccess = (value: unknown): ModuleAccess =>
   value === 'delete' ? 'delete' : value === 'read' ? 'read' : 'write';
 
 /**
- * One wait for a whole turn, so the owner answers once: a single wallet request for
- * every collection the turn needs, otherwise every pending review together.
+ * One wait for a whole turn, so the owner answers once: staged record reviews
+ * (which already carry `requiredAccess` and only trigger wallet approval when
+ * the owner affirmatively saves) take priority over redundant module permission
+ * requests on the same collections; uncovered permission requests are still
+ * combined into one prompt.
  */
 export function combinedWait(waits: readonly JobWaitError[], directory: readonly DirectoryModule[]): JobWaitError {
-  const requests = waits.filter(wait => wait.status === 'waiting_permission').map(wait => isRecord(wait.result) && isRecord(wait.result.permissionRequest) ? wait.result.permissionRequest : undefined);
+  const reviews = waits.filter(wait => wait.status === 'waiting_review');
+  const reviewCoveredAccess = new Map<string, ModuleAccess>();
+  for (const wait of reviews) {
+    const req = isRecord(wait.result) && isRecord(wait.result.requiredAccess) ? wait.result.requiredAccess : undefined;
+    if (!req) continue;
+    for (const [uri, level] of Object.entries(req)) {
+      const normalized = normalizeModuleAccess(level);
+      const prev = reviewCoveredAccess.get(uri);
+      if (!prev || ACCESS_RANK[normalized] > ACCESS_RANK[prev]) reviewCoveredAccess.set(uri, normalized);
+    }
+  }
+  const permissionWaits = waits.filter(wait => wait.status === 'waiting_permission');
+  const requests = permissionWaits.map(wait => isRecord(wait.result) && isRecord(wait.result.permissionRequest) ? wait.result.permissionRequest : undefined);
   if (requests.length) {
-    if (requests.some(request => !request)) return waits.find(wait => wait.status === 'waiting_permission')!;
+    if (requests.some(request => !request)) return permissionWaits[0]!;
     const perModule = new Map<string, ModuleAccess>();
     for (const request of requests) {
       const mods = Array.isArray(request?.modules) ? request.modules.filter((uri): uri is string => typeof uri === 'string') : [];
@@ -397,38 +412,54 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
       const fallback = normalizeModuleAccess(request?.access);
       for (const uri of mods) {
         const wanted = rawMap && uri in rawMap ? normalizeModuleAccess(rawMap[uri]) : fallback;
+        // If a staged review in the same turn already requests >= this access upon owner Save,
+        // avoid interrupting the user with a bare wallet prompt before they see the proposed records.
+        const covered = reviewCoveredAccess.get(uri);
+        if (covered && ACCESS_RANK[covered] >= ACCESS_RANK[wanted]) continue;
         const prev = perModule.get(uri);
         if (!prev || ACCESS_RANK[wanted] > ACCESS_RANK[prev]) perModule.set(uri, wanted);
       }
     }
     const modules = [...perModule.keys()];
-    if (!modules.length) return waits.find(wait => wait.status === 'waiting_permission')!;
-    const labels = modules.map(uri => {
-      const match = directory.find(item => item.bundle.definition.module === uri);
-      return match ? moduleTitle(match.bundle) : uri;
-    });
-    const accessValues = [...perModule.values()];
-    const access: ModuleAccess = accessValues.includes('delete')
-      ? 'delete'
-      : accessValues.includes('write')
-        ? 'write'
-        : 'read';
-    const distinctAccess = new Set(accessValues);
-    const moduleAccess = distinctAccess.size > 1 ? Object.fromEntries(perModule.entries()) : undefined;
-    const verb = access === 'delete' ? 'remove' : access === 'read' ? 'read' : 'save';
-    const message = moduleAccess
-      ? `Allow access to ${labels.join(' and ')} to complete the requested changes.`
-      : `Allow ${labels.join(' and ')} access to ${verb} the requested records.`;
-    return new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', message, {
-      permissionRequest: { modules, access, ...(moduleAccess ? { moduleAccess } : {}) },
-    });
+    if (modules.length) {
+      const labels = modules.map(uri => {
+        const match = directory.find(item => item.bundle.definition.module === uri);
+        return match ? moduleTitle(match.bundle) : uri;
+      });
+      const accessValues = [...perModule.values()];
+      const access: ModuleAccess = accessValues.includes('delete')
+        ? 'delete'
+        : accessValues.includes('write')
+          ? 'write'
+          : 'read';
+      const distinctAccess = new Set(accessValues);
+      const moduleAccess = distinctAccess.size > 1 ? Object.fromEntries(perModule.entries()) : undefined;
+      const verb = access === 'delete' ? 'remove' : access === 'read' ? 'read' : 'save';
+      const message = moduleAccess
+        ? `Allow access to ${labels.join(' and ')} to complete the requested changes.`
+        : `Allow ${labels.join(' and ')} access to ${verb} the requested records.`;
+      return new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', message, {
+        permissionRequest: { modules, access, ...(moduleAccess ? { moduleAccess } : {}) },
+      });
+    }
+    if (!reviews.length) return permissionWaits[0]!;
   }
-  const reviews = waits.filter(wait => wait.status === 'waiting_review');
   const proposalWait = reviews.find(wait => wait.code === MODULE_PROPOSAL_WAIT_CODE);
   if (proposalWait) return proposalWait;
-  if (reviews.length < 2) return reviews[0] ?? waits[0];
+  const mergedRequiredAccess = reviewCoveredAccess.size ? Object.fromEntries(reviewCoveredAccess.entries()) : undefined;
+  if (reviews.length < 2) {
+    const single = reviews[0] ?? waits[0];
+    if (mergedRequiredAccess && isRecord(single.result) && !isRecord(single.result.requiredAccess)) {
+      return new JobWaitError(single.status, single.code, single.message, { ...single.result, requiredAccess: mergedRequiredAccess });
+    }
+    return single;
+  }
   const reviewIds = [...new Set(reviews.flatMap(wait => isRecord(wait.result) ? (Array.isArray(wait.result.reviewIds) ? wait.result.reviewIds : [wait.result.reviewId]) : []).filter(Boolean))];
-  return new JobWaitError('waiting_review', reviews[0].code, `${reviewIds.length} records are waiting for your review.`, { reviewId: reviewIds[0], reviewIds });
+  return new JobWaitError('waiting_review', reviews[0].code, `${reviewIds.length} records are waiting for your review.`, {
+    reviewId: reviewIds[0],
+    reviewIds,
+    ...(mergedRequiredAccess ? { requiredAccess: mergedRequiredAccess } : {}),
+  });
 }
 
 const PERSONAL_OR_RECORD_CUE_PATTERN =
@@ -973,9 +1004,18 @@ export class BackgroundChatService {
         const access = await this.workspace.data(owner, { operation: 'status' }, context);
         prefetchedStatus = access;
         if (!access.modules?.includes(WATCHLIST_MODULE)) {
-          throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Stock Watchlists access to track these symbols.',
-            { permissionRequest: { modules: [WATCHLIST_MODULE], access: 'write' } });
-        }
+          // Show the proposed stock records in a review first and add Stock Watchlists
+          // only when the owner affirmatively approves saving. If all reviews were dismissed,
+          // this settles cleanly without touching the wallet.
+          const outcome = await saveRecords('direct', directWatchlistTickers);
+          const records = isRecord(outcome.result) && Array.isArray(outcome.result.records)
+            ? outcome.result.records as Array<{ status?: string }>
+            : [];
+          if (!state.attachments.length && standaloneWatchlistSymbols(input.text) && records.length > 0 && records.every(r => r.status === 'disabled')) {
+            state.answer = workspaceAnswer('Okay, nothing was added to your watchlist.');
+          }
+          state.directCaptureDone = true; persist('direct_request_completed');
+        } else {
         const lists = await this.workspace.capture.records(owner, WATCHLIST_MODULE, 'watchlist', context);
         let parent = lists.length === 1 ? lists[0].contextId : undefined;
         if (lists.length === 0) {
@@ -995,6 +1035,26 @@ export class BackgroundChatService {
           }
         } else if (parent) {
           const existingStocks = await this.workspace.capture.records(owner, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, context, undefined, parent);
+          // If Pass 1 staged reviews before Watchlists access was granted, attach the now-readable
+          // parent and existing stock recordIds directly onto the pending checkpoint so deduplication
+          // preserves existing stock metadata (exchange/name) before writing.
+          const existingTask = state.saves?.direct;
+          if (existingTask && isRecord(existingTask.checkpoint) && Array.isArray(existingTask.checkpoint.candidates)) {
+            for (const cand of existingTask.checkpoint.candidates as Array<Record<string, unknown>>) {
+              if (cand.module !== WATCHLIST_MODULE || cand.path !== WATCHLIST_STOCK_PATH) continue;
+              if (!cand.parentContextId) cand.parentContextId = parent;
+              delete cand.needsPlacement;
+              if (!cand.recordId && isRecord(cand.data) && typeof cand.data.symbol === 'string') {
+                const sym = cand.data.symbol.toUpperCase();
+                const matches = existingStocks.filter(rec => typeof rec.data.symbol === 'string' && rec.data.symbol.toUpperCase() === sym);
+                if (matches.length === 1) {
+                  cand.recordId = matches[0].id;
+                  cand.data = { ...cand.data, symbol: matches[0].data.symbol };
+                  if (!Array.isArray(cand.defaultedFields)) cand.defaultedFields = ['state'];
+                }
+              }
+            }
+          }
           const candidatesWithExisting = (watchlistCandidates(input.text, parent) ?? []).map(candidate => {
             const sym = typeof candidate.data.symbol === 'string' ? candidate.data.symbol.toUpperCase() : '';
             const matches = sym
@@ -1018,6 +1078,7 @@ export class BackgroundChatService {
           state.answer = workspaceAnswer('Which watchlist should receive these symbols? Available lists include ' + names + '.');
         }
         state.directCaptureDone = true; persist('direct_request_completed');
+        }
       }
       for (const [key, save] of Object.entries(state.saves ?? {})) {
         if (save.outcome) continue;
@@ -1455,7 +1516,7 @@ export class BackgroundChatService {
             const [dir, access] = await Promise.all([getDirectory(), getAccessStatus()]);
             return { result: chatModuleDirectory(dir, access.modules ?? [], args) };
           }),
-          tool('module_records', 'Read or search a collection in the user’s DWN. For a nested path, use the contextId of its parent record. Supports optional case-insensitive text filtering via query and a limit (up to 100).', {
+          tool('module_records', 'Read or search an existing collection in the user’s DWN. For a nested path, use the contextId of its parent record. Supports optional case-insensitive text filtering via query and a limit (up to 100). Never call this on an unauthorized collection just to check for duplicates before saving—call records_save directly instead. Only call this on an unauthorized collection when the user explicitly asked to view, search, update, or remove their existing records.', {
             module: { type: 'string' },
             path: { type: 'string' },
             parentContextId: { type: 'string' },
@@ -1477,7 +1538,12 @@ export class BackgroundChatService {
             } catch (error) {
               if (!(error instanceof JobWaitError)) throw error;
               waits.push(error);
-              return { result: { status: error.status, message: 'Briand will resume this read after wallet approval.' } };
+              return {
+                result: {
+                  status: error.status,
+                  message: `${item.bundle.label} is not authorized in the user’s wallet yet. If you only wanted to check for duplicates before saving new records, proceed with records_save directly—Briand will show your results and proposed records first, ask for wallet access only if the user approves, and deduplicate automatically before writing. Otherwise, briefly explain inline in your reply why you need access to ${item.bundle.label} so the user understands before clicking Allow access.`,
+                },
+              };
             }
           }),
           tool('records_save', `Save explicitly requested module records (up to ${MAX_CAPTURE_BATCH_RECORDS} per call; split larger lists across multiple calls) with schema validation, deduplication and confirmed DWN receipts. For nested paths, pass parentContextId when known, parent: { module?, path, data, parentContextId? } to create a new parent together (including a nested parent under an existing grandparent), or omit both to let Briand attach to the matching existing parent or ask the owner to choose. Permission or sensitive-data review is handled by Briand. Use practical defaults and do not ask optional follow-up questions.`, { module: { type: 'string' }, path: { type: 'string' }, parentContextId: { type: 'string', description: 'For nested records, the selected direct parent’s contextId.' }, parent: { type: 'object', description: 'Optional new parent record to create before saving these nested records together. If the parent path is itself nested, pass parent.parentContextId or omit it to let Briand attach to the matching existing grandparent.', properties: { module: { type: 'string' }, path: { type: 'string' }, data: { type: 'object' }, parentContextId: { type: 'string' } }, required: ['path', 'data'], additionalProperties: false }, records: { type: 'array', minItems: 1, maxItems: MAX_CAPTURE_BATCH_RECORDS, items: { type: 'object' } } }, ['module', 'path', 'records'], async args => {
@@ -3327,7 +3393,12 @@ export class BackgroundChatService {
               settledNote = `The private collection “${prop.draft.title}” (${prop.bundle.definition.module}) is now created and authorized, and NO initial records were saved (${outcomeSummary}). State clearly that no records were saved yet and that the collection is ready whenever the user wants to add records. Do not claim any records were saved and do not look anything up again.`;
             }
           } else {
-            settledNote = 'Those records are now settled, as the outcomes above say. Finish your reply to my request from what you already found: say what was saved. Do not look anything up again.';
+            const anyCommitted = saved.some(
+              item => isRecord(item) && (item.status === 'saved' || item.status === 'duplicate' || item.status === 'deleted'),
+            );
+            settledNote = anyCommitted
+              ? 'Those records are now settled, as the outcomes above say. Finish your reply to my request from what you already found: confirm what was saved, updated, or skipped. Do not look anything up again.'
+              : 'The user chose not to save those proposed records. Keep your helpful findings from above and briefly confirm that nothing was saved. Do not look anything up again and do not call records_save.';
           }
           messages.push({ role: 'assistant', content: state.draft!.content }, { role: 'user', content: settledNote });
         } else if (proposalUseExisting && state.moduleProposal?.selectedExistingModule) {
@@ -3389,7 +3460,14 @@ export class BackgroundChatService {
             lastPassAnswer = partial;
             if (partial.systemPrompt) state.systemPrompt = partial.systemPrompt;
           }
-          throw waits.length ? combinedWait(waits, await getDirectory()) : error;
+          const isTimeout = (error as { code?: string })?.code === 'INFERENCE_TIMEOUT';
+          const hasReviewWait = waits.some(wait => wait.status === 'waiting_review');
+          // Never mask a hard turn timeout as a blank wallet permission prompt when no
+          // proposed records or draft findings were staged for the user to inspect.
+          if (waits.length && (!isTimeout || hasReviewWait)) {
+            throw combinedWait(waits, await getDirectory());
+          }
+          throw error;
         });
         lastPassAnswer = answer;
         if (answer.systemPrompt) state.systemPrompt = answer.systemPrompt;
@@ -3574,17 +3652,19 @@ export class BackgroundChatService {
       } catch (error) {
         if (!passRecorded && state.conversation) {
           const waitErr = error instanceof JobWaitError ? error : undefined;
+          const errCode = typeof (error as { code?: string }).code === 'string' ? (error as { code?: string }).code : undefined;
+          const isTimeout = errCode === 'INFERENCE_TIMEOUT';
           const status: AssistantTurnTrace['status'] = waitErr && (waitErr.status === 'waiting_permission' || waitErr.status === 'waiting_review')
             ? waitErr.status
-            : context.signal.aborted || (error as { code?: string }).code === 'INFERENCE_ABORTED'
+            : !isTimeout && (context.signal.aborted || errCode === 'INFERENCE_ABORTED')
               ? 'cancelled'
-              : (error as { code?: string }).code === 'INFERENCE_POLICY_BLOCKED' || lastPassAnswer?.policy?.blocked
+              : errCode === 'INFERENCE_POLICY_BLOCKED' || lastPassAnswer?.policy?.blocked
                 ? 'blocked'
                 : 'failed';
           const errorInfo = waitErr
             ? undefined
             : {
-                ...(typeof (error as { code?: string }).code === 'string' ? { code: (error as { code?: string }).code } : {}),
+                ...(errCode ? { code: errCode } : {}),
                 message: error instanceof Error ? error.message.slice(0, 500) : 'Assistant turn failed.',
                 ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
               };
@@ -3606,6 +3686,15 @@ export class BackgroundChatService {
           });
           persist('error_traced');
           await writeTraceBestEffort(this.workspace, owner, buildTurnTrace(status, errorInfo), context);
+        }
+        if ((error as { code?: string })?.code === 'INFERENCE_TIMEOUT') {
+          // Bound timeout retries to at most 1 retry instead of 4× full-duration retries.
+          const canRetryOnce = context.lease.job.attempts < 2;
+          throw new JobExecutionError(
+            'JOB_TIMED_OUT',
+            'This request took too long to finish. Try asking for a smaller set of items or retry.',
+            canRetryOnce,
+          );
         }
         throw error;
       }

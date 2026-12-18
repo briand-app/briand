@@ -2270,8 +2270,11 @@ export default function App() {
         },
       });
       if (!reply && isCurrentTurn()) {
-        setMessages(previous => previous.filter(message => message.id !== placeholder || message.content));
+        // When a turn pauses on a wait, the job's own progress carries the vetted draft text
+        // alongside its inline ReviewRequest or JobAccessPrompt card so nothing is duplicated.
+        setMessages(previous => previous.filter(message => message.id !== placeholder || (!voiceWaitInfo && message.content)));
         backgroundWork.reload();
+        void pendingReviews.refresh();
         if (voiceHooks) {
           if (voiceWaitInfo) {
             voiceHooks.onWaiting(voiceWaitInfo.kind, voiceWaitInfo.detail);
@@ -3421,20 +3424,41 @@ export default function App() {
                         </div>
                       </div>;
                     })()}
-                    {/* Approvals this chat asked for appear right here; the Inbox shows the same requests. */}
+                    {/* Approvals this chat asked for appear right here, below any findings/explanation Briand produced; the Inbox shows the same requests. */}
                     {!busy && conversationWaits.map(job => {
                       const jobReviews = pendingReviews.reviews.filter(review => review.jobId === job.id);
-                      if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} reason={lastAsked ? { said: lastAsked } : undefined} onChange={backgroundWork.reload} />;
-                      if (job.status === 'waiting_review' && jobModuleProposal(job)) return <ModuleProposalCard key={job.id} job={job} inChat onChange={backgroundWork.reload} />;
-                      if (jobReviews.length) return <ReviewRequest key={job.id} inChat reviews={jobReviews} onDecided={() => { backgroundWork.reload(); void pendingReviews.refresh(); }} />;
-                      if (job.status === 'waiting_review' && backgroundConnection.phase === 'connecting') {
-                        return <span className="live-activity" key={job.id} role="status"><LoaderCircle size={15} className="spin" /><span>Loading your review…</span></span>;
-                      }
-                      return <button className="live-activity" key={job.id} onClick={() => openActivity(job.id)}>
-                        {job.status === 'waiting_permission' ? <Wallet size={15} /> : <Inbox size={15} />}
-                        <span>{job.status === 'waiting_permission' ? 'Review wallet access' : 'Review this save'}</span>
-                        <ArrowRight size={15} />
-                      </button>;
+                      const hasFinalReply = shownMessages.some(
+                        message => message.role === 'assistant' && (message.logicalId === `${job.id}-assistant` || message.runId === job.id),
+                      );
+                      const draftText = !hasFinalReply && typeof job.progress?.draftText === 'string' && job.progress.draftText.trim()
+                        ? job.progress.draftText
+                        : undefined;
+                      const draftBubble = draftText ? (
+                        <article className="message message-assistant" aria-label="Briand">
+                          <div className="message-avatar"><BriandMark /></div>
+                          <div className="message-body">
+                            <div className="message-author">Briand</div>
+                            <div className="markdown">
+                              <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>{draftText}</ReactMarkdown>
+                            </div>
+                            <MessageSources sources={job.progress?.draftSources} />
+                          </div>
+                        </article>
+                      ) : null;
+                      const waitCard = (() => {
+                        if (waitsForWallet(job)) return <JobAccessPrompt job={job} reason={lastAsked ? { said: lastAsked } : undefined} onChange={backgroundWork.reload} />;
+                        if (job.status === 'waiting_review' && jobModuleProposal(job)) return <ModuleProposalCard job={job} inChat onChange={backgroundWork.reload} />;
+                        if (jobReviews.length) return <ReviewRequest inChat reviews={jobReviews} onDecided={() => { backgroundWork.reload(); void pendingReviews.refresh(); }} />;
+                        if (job.status === 'waiting_review' && backgroundConnection.phase === 'connecting') {
+                          return <span className="live-activity" role="status"><LoaderCircle size={15} className="spin" /><span>Loading your review…</span></span>;
+                        }
+                        return <button className="live-activity" onClick={() => openActivity(job.id)}>
+                          {job.status === 'waiting_permission' ? <Wallet size={15} /> : <Inbox size={15} />}
+                          <span>{job.status === 'waiting_permission' ? 'Review wallet access' : 'Review this save'}</span>
+                          <ArrowRight size={15} />
+                        </button>;
+                      })();
+                      return <Fragment key={job.id}>{draftBubble}{waitCard}</Fragment>;
                     })}
                     {!busy && passiveConversationReviews.map(reviews => (
                       <ReviewRequest
