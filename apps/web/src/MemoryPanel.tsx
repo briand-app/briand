@@ -48,7 +48,7 @@ export interface MemoryPanelProps {
   focusedReviewId?: string;
   onSelectMemory?(memoryId?: string): void;
   onConnect: () => void;
-  onConfirm: (memory: Memory) => void;
+  onConfirm: (memory: Memory) => void | Promise<void>;
   onEdit: (memory: Memory) => void;
   onHide: (memory: Memory) => void;
   onForget: (memory: Memory) => void;
@@ -155,6 +155,16 @@ export default function MemoryPanel({
   const [dream, setDream] = useState<DreamOverviewResponse | null>(null);
   const [dreamBusy, setDreamBusy] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState('');
+  useEffect(() => { setConfirmError(''); }, [ownerDid]);
+  const handleConfirm = async (memory: Memory) => {
+    setConfirmError('');
+    try {
+      await onConfirm(memory);
+    } catch (err) {
+      setConfirmError(errorText(err));
+    }
+  };
   const [dreamError, setDreamError] = useState('');
   const [showJournal, setShowJournal] = useState(false);
 
@@ -416,6 +426,9 @@ export default function MemoryPanel({
         </div>
       </div>
 
+      {confirmError && (
+        <p className="inline-error" role="alert" data-testid="memory-confirm-error">{confirmError}</p>
+      )}
       {targetUnavailable && (
         <div className="inline-warning" role="status" data-testid="citation-unavailable">
           <strong>This cited memory is no longer available.</strong>
@@ -471,7 +484,7 @@ export default function MemoryPanel({
                 <MessageCircle size={13} /><span>From: {sourceTitle}</span>
               </button>}
               <div className="memory-actions">
-                {unreviewed && <button type="button" className="memory-confirm-btn" onClick={() => onConfirm(memory)} disabled={disabled}>
+                {unreviewed && <button type="button" className="memory-confirm-btn" onClick={() => void handleConfirm(memory)} disabled={disabled}>
                   <Check size={14} /> Confirm
                 </button>}
                 <button type="button" onClick={() => onEdit(memory)} disabled={disabled}><Pencil size={14} /> Edit</button>

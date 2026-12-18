@@ -23,7 +23,7 @@ import { WORKER_FLEET_PROTOCOL_URI } from '@briand/shared/worker-fleet-protocol'
 import { WorkspaceProtocol, WORKSPACE_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { buildCoordinatorSpiffeId, ownerDidHash, sha256Hex, type ActorOriginClass, type SpiffeActorProvenance } from '@briand/shared/capability-contract';
-import { confirmMemoryStatus, normalizeMemoryRecord, resolveMemorySet } from '@briand/shared/memory';
+import { computeMemoryRevisionFingerprint, confirmMemoryStatus, normalizeMemoryRecord, resolveMemorySet } from '@briand/shared/memory';
 import type { ConversationCrdtStore } from './conversation-crdt';
 import { setApiOwnerProvider } from './api';
 import { WORKFLOW_TTL_MS } from './record-workflow';
@@ -1247,11 +1247,22 @@ export class BrowserDataClient {
     return withBrowserLock('enbox-memory:'+owner+':'+id,async()=>{
       const all=await this.memories(owner);const existing=all.find(item=>item.id===id);
       if(!existing)throw new BrowserDataError('Memory not found in your data store.',404);
+      const predecessorId=typeof existing.supersedesId==='string'&&existing.supersedesId!==id?existing.supersedesId:undefined;
+      const predecessor=predecessorId?all.find(item=>item.id===predecessorId):undefined;
+      if(predecessorId){
+        if(!predecessor||predecessor.status!=='confirmed'){
+          throw new BrowserDataError('The memory this correction updates has changed, been superseded, or is no longer active. Review the current memory before confirming.',409);
+        }
+        if(existing.reviewedPredecessorVersion){
+          const computed=await computeMemoryRevisionFingerprint(predecessor.id,all);
+          if(!computed||!computed.bounded||computed.fingerprint!==existing.reviewedPredecessorVersion){
+            throw new BrowserDataError('The memory this correction updates changed since it was proposed (for example after a merge, edit, or restore). Review the current memory before confirming.',409);
+          }
+        }
+      }
       const timestamp=now();
       const confirmed=confirmMemoryStatus(existing,timestamp);
       const updated=normalizeMemoryRecord(await this.patchMemoryRecord(id,{status:'confirmed',originClass:confirmed.originClass,updatedAt:confirmed.updatedAt},owner));
-      const predecessorId=typeof existing.supersedesId==='string'&&existing.supersedesId!==id?existing.supersedesId:undefined;
-      const predecessor=predecessorId?all.find(item=>item.id===predecessorId):undefined;
       if(predecessor&&predecessor.status!=='hidden'){
         try{
           await this.patchMemoryRecord(predecessor.id,{status:'superseded',supersededById:id,effectiveUntil:timestamp,updatedAt:timestamp},owner);

@@ -367,6 +367,21 @@ test('MCP parity: record_prepare updates with removeFields, atomic parent creati
     const taskId = createdStatus.records[0].recordId;
     assert.ok(taskId);
 
+    // Unguarded edit (without expectedVersion) must require owner review (Plan 15).
+    const unguardedJob = await mcp.callTool('record_prepare', {
+      idempotencyKey: 'update-task-unguarded',
+      sourceText: 'Mark my File taxes task as done.',
+      items: [{ protocol: TASKS_URI, path: 'task', recordId: taskId, data: { state: 'done' } }],
+    }) as { jobId: string };
+    await until(() => ledger.get(owner, String(unguardedJob.jobId)).status === 'waiting_review', () => JSON.stringify(ledger.get(owner, String(unguardedJob.jobId))));
+    await mcp.callTool('job_respond', { jobId: unguardedJob.jobId, action: 'cancel' });
+
+    // Guarded edit using expectedVersion from record_search succeeds directly with removeFields.
+    const fetchedTask = await mcp.callTool('record_search', { protocol: TASKS_URI, recordId: taskId }) as {
+      record: { id: string; expectedVersion?: string; data: { title: string; state: string; notes?: string } };
+    };
+    assert.ok(fetchedTask.record.expectedVersion?.startsWith('rv1_'), 'record_search returns opaque expectedVersion');
+
     const updateJob = await mcp.callTool('record_prepare', {
       idempotencyKey: 'update-task-1',
       sourceText: 'Mark my File taxes task as done and clear the notes.',
@@ -374,6 +389,7 @@ test('MCP parity: record_prepare updates with removeFields, atomic parent creati
         protocol: TASKS_URI,
         path: 'task',
         recordId: taskId, // operation omitted — must infer 'update' from recordId
+        expectedVersion: fetchedTask.record.expectedVersion,
         data: { state: 'done' },
         removeFields: ['notes'],
       }],

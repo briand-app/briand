@@ -67,11 +67,13 @@ import type { FleetWorkerSlot } from './fleet-ledger.js';
 import {
   DelegatedDwnSessionPool,
   queryMemoriesFromEnbox,
+  queryMemoriesWithCoverageFromEnbox,
   queryModuleRecordByIdFromEnbox,
   queryModuleRecordsFromEnbox,
   queryModuleRecordsPageFromEnbox,
   hasCurrentModuleGrants,
   queryPurgedDigestsFromEnbox,
+  queryPurgedDigestsWithCoverageFromEnbox,
   querySessionsFromEnbox,
   querySessionsPageFromEnbox,
   resolveCatalogBundleFromEnbox,
@@ -936,10 +938,12 @@ export class WorkerMachineRuntime {
     try {
       const op = input.request;
       if (op.operation === 'listMemories') {
-        return { memories: await queryMemoriesFromEnbox(handle.enbox) };
+        const res = await queryMemoriesWithCoverageFromEnbox(handle.enbox);
+        return { memories: res.memories, memoriesComplete: res.complete };
       }
       if (op.operation === 'listPurgedDigests') {
-        return { purgedDigests: await queryPurgedDigestsFromEnbox(handle.enbox) };
+        const res = await queryPurgedDigestsWithCoverageFromEnbox(handle.enbox);
+        return { purgedDigests: res.digests, purgedDigestsComplete: res.complete };
       }
       if (op.operation === 'listSessions') {
         return { sessions: await querySessionsFromEnbox(handle.enbox) };

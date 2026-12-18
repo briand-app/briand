@@ -138,8 +138,18 @@ export function validateMcpToolArguments(
         if (!Array.isArray(args.items) || args.items.length < 1 || args.items.length > 20) {
           return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide 1-20 items and an idempotencyKey.' } };
         }
-      } else if (typeof args.content !== 'string' || args.content.trim().length < 5 || args.content.trim().length > 1500) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide content (5-1500 chars) and an idempotencyKey.' } };
+        for (const item of args.items) {
+          if (isRecord(item) && item.expectedVersion !== undefined && !nonEmptyString(item.expectedVersion, 256)) {
+            return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
+          }
+        }
+      } else {
+        if (typeof args.content !== 'string' || args.content.trim().length < 5 || args.content.trim().length > 1500) {
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide content (5-1500 chars) and an idempotencyKey.' } };
+        }
+        if (args.expectedVersion !== undefined && !nonEmptyString(args.expectedVersion, 256)) {
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
+        }
       }
       return { ok: true, args };
 
@@ -201,6 +211,16 @@ export function validateMcpToolArguments(
       if (args.items === undefined && args.data === undefined && args.records === undefined) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide items, data, or records to save.' } };
       }
+      if (args.expectedVersion !== undefined && !nonEmptyString(args.expectedVersion, 256)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
+      }
+      if (Array.isArray(args.items)) {
+        for (const item of args.items) {
+          if (isRecord(item) && item.expectedVersion !== undefined && !nonEmptyString(item.expectedVersion, 256)) {
+            return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
+          }
+        }
+      }
       return { ok: true, args };
 
     case 'module_install':
@@ -229,7 +249,18 @@ export function validateMcpToolArguments(
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a jobId.' } };
       }
       if (args.action !== 'answer' && args.action !== 'cancel' && args.action !== 'retry') {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Specify action "answer" or "cancel".' } };
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Specify action "answer", "cancel", or "retry".' } };
+      }
+      if (args.action === 'retry') {
+        if (typeof args.expectedAttempt !== 'number' || !Number.isInteger(args.expectedAttempt) || args.expectedAttempt < 1) {
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide expectedAttempt (integer >= 1) when retrying a failed job.' } };
+        }
+        if (!nonEmptyString(args.idempotencyKey, 240)) {
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey when retrying a failed job.' } };
+        }
+        if (args.userConfirmed !== true) {
+          return { ok: false, issue: { code: 'USER_INTENT_REQUIRED', message: 'Confirm explicit user intent (userConfirmed: true) before retrying a failed job.' } };
+        }
       }
       return { ok: true, args };
 

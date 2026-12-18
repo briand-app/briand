@@ -91,7 +91,7 @@ export class BackgroundWorkspace {
   private readonly recordCursors: OpaqueCursorStore<{
     pathIndex: number;
     providerCursor?: unknown;
-    overflow: ReturnType<typeof toMcpRecordDto>[];
+    overflow: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }>;
     seenProviderCursors: string[];
   }>;
   constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; now?: () => number; cursorTtlMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[]; canRunDream?: (ownerDid: string) => boolean; moduleAuthoring?: ModuleAuthoringMode } = {}) {
@@ -292,7 +292,11 @@ export class BackgroundWorkspace {
     origin: Origin,
     input: unknown,
     context?: JobExecutionContext,
-    options?: { signal?: AbortSignal; maxScanRows?: number },
+    options?: {
+      signal?: AbortSignal;
+      maxScanRows?: number;
+      signVersion?: (row: { id: string; path: string; parentContextId?: string; dataCid?: string }) => string | undefined;
+    },
   ) {
     const module = requestedModule(input);
     if (!isRecord(input) || typeof input.path !== 'string' || input.path.length > 256 || (input.query !== undefined && (typeof input.query !== 'string' || input.query.length > 2000)) ||
@@ -343,7 +347,19 @@ export class BackgroundWorkspace {
       if (!foundRow || isCrdtDeltaPath(module, foundRow.path)) {
         throw new BackgroundJobError('Module record not found.', 'NOT_FOUND', 404);
       }
-      return { ...base, record: toMcpRecordDto({ ...foundRow, protocol: module }) };
+      const expectedVersion = options?.signVersion?.({
+        id: foundRow.id,
+        path: foundRow.path,
+        parentContextId: foundRow.parentContextId,
+        dataCid: foundRow.dataCid,
+      });
+      return {
+        ...base,
+        record: {
+          ...toMcpRecordDto({ ...foundRow, protocol: module }),
+          ...(expectedVersion ? { expectedVersion } : {}),
+        },
+      };
     }
 
     const limit = Math.max(1, Math.min(Number(input.limit) || 25, 50));
@@ -367,7 +383,7 @@ export class BackgroundWorkspace {
 
     let pathIndex = 0;
     let providerCursor: unknown;
-    let overflowQueue: ReturnType<typeof toMcpRecordDto>[] = [];
+    let overflowQueue: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
     const seenCursors = new Set<string>();
     let legacyOffset = 0;
     let resumedFromCursor = false;
@@ -390,7 +406,7 @@ export class BackgroundWorkspace {
       }
     }
 
-    const pageRecords: ReturnType<typeof toMcpRecordDto>[] = [];
+    const pageRecords: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
     let skippedLegacy = 0;
     let scannedCount = 0;
     let hitScanBudget = false;
@@ -419,13 +435,20 @@ export class BackgroundWorkspace {
 
       for (const row of page.records ?? []) {
         scannedCount++;
-        const record = toMcpRecordDto({ ...row, protocol: module });
-        const matches = !query || JSON.stringify(record.data).toLowerCase().includes(query);
+        const dto = toMcpRecordDto({ ...row, protocol: module });
+        const matches = !query || JSON.stringify(dto.data).toLowerCase().includes(query);
         if (!matches) continue;
         if (skippedLegacy < legacyOffset) {
           skippedLegacy++;
           continue;
         }
+        const expectedVersion = options?.signVersion?.({
+          id: row.id,
+          path: row.path,
+          parentContextId: row.parentContextId,
+          dataCid: row.dataCid,
+        });
+        const record = { ...dto, ...(expectedVersion ? { expectedVersion } : {}) };
         if (pageRecords.length < limit) pageRecords.push(record);
         else overflowQueue.push(record);
       }
@@ -1157,6 +1180,16 @@ export class BackgroundWorkspace {
       const forgotten = [evidence.sourceId, evidence.conversationId, evidence.messageId].some(id => id && this.coordinator.jobs.isForgottenSource(owner, id));
       return forgotten ? { ...receipt, evidence: { ...evidence, excerpt: '' } } : receipt;
     });
+  }
+  async receiptDetail(owner: string, operationId: string) {
+    const detail = await this.capture.receiptDetail(owner, operationId);
+    if (!detail) return undefined;
+    const evidence = detail.receipt.evidence;
+    const forgotten = [evidence.sourceId, evidence.conversationId, evidence.messageId].some(id => id && this.coordinator.jobs.isForgottenSource(owner, id));
+    return {
+      ...detail,
+      receipt: forgotten ? { ...detail.receipt, evidence: { ...evidence, excerpt: '' } } : detail.receipt,
+    };
   }
   async apps(owner: string): Promise<{ apps: PersonalApp[]; suggestions: PersonalAppSuggestion[]; accessRequired?: boolean }> {
     let apps: PersonalApp[] = [], savedIdeas: PersonalAppSuggestion[] = [];

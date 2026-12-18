@@ -135,6 +135,15 @@ export class BackgroundJobLedger {
         last_activity_at INTEGER NOT NULL,
         last_dream_at INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS background_job_retry_keys (
+        owner_did TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        retry_key TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(owner_did, job_id, retry_key),
+        FOREIGN KEY(job_id) REFERENCES background_jobs(id)
+      );
     `);
     // Parent IDs were formerly kept only in the encrypted payload. New builds
     // can retrieve their publication directly, including after queue restarts.
@@ -377,6 +386,10 @@ export class BackgroundJobLedger {
   }
   enqueue(input: EnqueueJob): BackgroundJob { return this.transaction(() => this.publicJob(this.insert(input))); }
   get(owner: string, id: string): BackgroundJob { return this.publicJob(this.row(owner, id)); }
+  findByIdempotencyKey(owner: string, idempotencyKey: string): BackgroundJob | undefined {
+    const row = this.db.prepare('SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=?').get(owner, idempotencyKey) as Row | undefined;
+    return row ? this.publicJob(row) : undefined;
+  }
   /** The input a job was submitted with, so a requester can be shown what it asked for. */
   input(owner: string, id: string): unknown { return this.unseal(owner, id, 'payload', this.row(owner, id).payload).input; }
   list(owner: string, options: { limit?: number; activeOnly?: boolean; kind?: BackgroundJobKind } = {}): BackgroundJob[] {
@@ -414,7 +427,7 @@ export class BackgroundJobLedger {
       const exhausted = this.db.prepare("SELECT * FROM background_jobs WHERE status='running' AND lease_until<=? AND attempts>=max_attempts").all(now) as Row[];
       for (const row of exhausted) {
         this.db.prepare("UPDATE background_jobs SET status='failed',stage='failed',error=?,lease_token=NULL,lease_until=NULL,updated_at=?,completed_at=? WHERE id=?")
-          .run(this.seal(row.owner_did, row.id, 'error', { code: 'JOB_ATTEMPTS_EXHAUSTED', message: 'Execution was interrupted too many times. Retry this job to continue.' }), now, now, row.id);
+          .run(this.seal(row.owner_did, row.id, 'error', { code: 'JOB_ATTEMPTS_EXHAUSTED', message: 'Execution was interrupted too many times. Retry this job to continue.', retryable: true }), now, now, row.id);
         this.event({ ...row, status: 'failed', stage: 'failed' });
       }
       const row = this.db.prepare(`SELECT j.* FROM background_jobs j WHERE j.kind IN (${kinds.map(() => '?').join(',')})
@@ -610,13 +623,78 @@ export class BackgroundJobLedger {
     this.transaction(() => {
       this.assertLease(lease);
       const row = this.row(lease.ownerDid, lease.job.id);
-      const retry = options.retryable !== false && row.attempts < row.max_attempts;
+      const isRetryable = options.retryable !== false;
+      const retry = isRetryable && row.attempts < row.max_attempts;
       const status = retry ? 'queued' : 'failed';
       const now = this.now();
       const delay = Math.max(0, Math.min(300_000, options.delayMs ?? 1000 * 2 ** (row.attempts - 1)));
+      const storedError = { code: error.code, message: error.message, retryable: isRetryable };
       this.db.prepare('UPDATE background_jobs SET status=?,stage=?,error=?,lease_token=NULL,lease_until=NULL,available_at=?,updated_at=?,completed_at=? WHERE id=?')
-        .run(status, retry ? 'retrying' : 'failed', this.seal(lease.ownerDid, lease.job.id, 'error', error), now + delay, now, retry ? null : now, lease.job.id);
+        .run(status, retry ? 'retrying' : 'failed', this.seal(lease.ownerDid, lease.job.id, 'error', storedError), now + delay, now, retry ? null : now, lease.job.id);
       this.event({ id: lease.job.id, owner_did: lease.ownerDid, status, stage: retry ? 'retrying' : 'failed' });
+    });
+  }
+  /**
+   * Atomically retries an eligible terminal failed job in a single SQLite transaction.
+   * - Enforces expectedAttempt and idempotencyKey so simultaneous calls allocate at most one retry budget.
+   * - Replaying a prior key cannot retry a later failure.
+   * - Preserves sealed checkpoints, receipts, attempts, and charge history intact.
+   * - Never bypasses owner waits (`waiting_permission`, `waiting_review`, `waiting_configuration`).
+   */
+  retryFailed(
+    owner: string,
+    id: string,
+    options: { expectedAttempt: number; idempotencyKey: string },
+  ): { job: BackgroundJob; retried: boolean; replayed: boolean } {
+    if (!Number.isInteger(options.expectedAttempt) || options.expectedAttempt < 1) {
+      throw new BackgroundJobError('Provide expectedAttempt >= 1.', 'INVALID_RETRY', 400);
+    }
+    const retryKey = boundedText(options.idempotencyKey, 'retry idempotencyKey', 240);
+    return this.transaction(() => {
+      const row = this.row(owner, id);
+      const priorKey = this.db
+        .prepare('SELECT attempt FROM background_job_retry_keys WHERE owner_did=? AND job_id=? AND retry_key=?')
+        .get(owner, id, retryKey) as { attempt: number } | undefined;
+      if (priorKey) {
+        if (priorKey.attempt !== options.expectedAttempt || (row.status === 'failed' && row.attempts > priorKey.attempt)) {
+          throw new BackgroundJobError(
+            'This retry key was already used for an earlier failure and cannot retry a later attempt.',
+            'RETRY_KEY_ALREADY_USED',
+            409,
+          );
+        }
+        return { job: this.get(owner, id), retried: false, replayed: true };
+      }
+      if (row.status !== 'failed') {
+        throw new BackgroundJobError(
+          row.status.startsWith('waiting_')
+            ? 'This job is waiting for an owner or operator decision and cannot be retried directly.'
+            : 'Only failed jobs can be retried.',
+          'JOB_NOT_RETRYABLE',
+          409,
+        );
+      }
+      const storedError = row.error ? (this.unseal(owner, id, 'error', row.error) as { code?: string; message?: string; retryable?: boolean }) : undefined;
+      if (storedError?.retryable !== true) {
+        throw new BackgroundJobError('This failure is not safely retryable. Start a corrected request instead.', 'JOB_NOT_RETRYABLE', 409);
+      }
+      if (row.attempts !== options.expectedAttempt) {
+        throw new BackgroundJobError(
+          `Expected attempt ${options.expectedAttempt}, but the job is at attempt ${row.attempts}.`,
+          'STALE_RETRY_ATTEMPT',
+          409,
+        );
+      }
+      const now = this.now();
+      this.db
+        .prepare('INSERT INTO background_job_retry_keys(owner_did,job_id,retry_key,attempt,created_at) VALUES(?,?,?,?,?)')
+        .run(owner, id, retryKey, row.attempts, now);
+      // Allocate one bounded retry budget (+1 attempt), preserving checkpoint, result, and attempt counter.
+      this.db
+        .prepare("UPDATE background_jobs SET status='queued',stage='retrying',error=NULL,completed_at=NULL,max_attempts=attempts+1,available_at=?,updated_at=? WHERE id=?")
+        .run(now, now, id);
+      this.event({ id, owner_did: owner, status: 'queued', stage: 'retrying' });
+      return { job: this.get(owner, id), retried: true, replayed: false };
     });
   }
   resume(owner: string, id: string): BackgroundJob {

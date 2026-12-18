@@ -1144,7 +1144,9 @@ export type MachineDelegatedReadOperation =
 
 export interface MachineDelegatedReadResult {
   memories?: MemoryRecord[];
+  memoriesComplete?: boolean;
   purgedDigests?: string[];
+  purgedDigestsComplete?: boolean;
   sessions?: McpSessionRecord[];
   sessionsPage?: McpSessionsPageResult;
   moduleRecords?: McpModuleRecord[];
@@ -1161,25 +1163,38 @@ export interface EnclaveDelegatedReadExecutor {
   }): Promise<MachineDelegatedReadResult>;
 }
 
-export async function queryMemoriesFromEnbox(enbox: Enbox): Promise<MemoryRecord[]> {
+export async function queryMemoriesWithCoverageFromEnbox(enbox: Enbox): Promise<{ memories: MemoryRecord[]; complete: boolean }> {
   const collected: MemoryRecord[] = [];
   const page = await enbox
     .using(AssistantProtocol)
     .records.query('memory', { from: enbox.connectedDid, pagination: { limit: 100 } });
+  let complete = true;
   for await (const record of iterateRecordPage(page)) {
+    if (collected.length >= 1000) {
+      complete = false;
+      break;
+    }
     const val = (await record.value()) as Omit<MemoryRecord, 'id'>;
     collected.push(normalizeMemoryRecord({ ...val, id: record.id }));
-    if (collected.length >= 1000) break;
   }
-  return collected;
+  return { memories: collected, complete };
 }
 
-export async function queryPurgedDigestsFromEnbox(enbox: Enbox): Promise<string[]> {
+export async function queryMemoriesFromEnbox(enbox: Enbox): Promise<MemoryRecord[]> {
+  return (await queryMemoriesWithCoverageFromEnbox(enbox)).memories;
+}
+
+export async function queryPurgedDigestsWithCoverageFromEnbox(enbox: Enbox): Promise<{ digests: string[]; complete: boolean }> {
   const digests = new Set<string>();
   const page = await enbox
     .using(DataProtocol)
     .records.query('purge', { from: enbox.connectedDid, pagination: { limit: 100 } });
+  let complete = true;
   for await (const record of iterateRecordPage(page)) {
+    if (digests.size >= 5000) {
+      complete = false;
+      break;
+    }
     const tombstone = await record.value();
     if (typeof tombstone?.targetDigest === 'string' && tombstone.targetDigest) {
       digests.add(tombstone.targetDigest);
@@ -1189,9 +1204,12 @@ export async function queryPurgedDigestsFromEnbox(enbox: Enbox): Promise<string[
         if (typeof cd === 'string' && cd) digests.add(cd);
       }
     }
-    if (digests.size >= 5000) break;
   }
-  return [...digests];
+  return { digests: [...digests], complete };
+}
+
+export async function queryPurgedDigestsFromEnbox(enbox: Enbox): Promise<string[]> {
+  return (await queryPurgedDigestsWithCoverageFromEnbox(enbox)).digests;
 }
 
 interface NativeSessionMessage {
@@ -1597,6 +1615,7 @@ export async function queryModuleRecordByIdFromEnbox(
     id: rec.id,
     protocol,
     path: resolvedPath,
+    ...(rec.dataCid ? { dataCid: rec.dataCid } : {}),
     ...(rec.contextId ? { contextId: rec.contextId } : {}),
     ...(derivedParent ? { parentContextId: derivedParent } : {}),
     data: unwrapCatalogRecordData(bundle, resolvedPath, raw),
@@ -1701,10 +1720,26 @@ export async function queryModuleRecordsPageFromEnbox(
       const raw = rec.dataFormat === 'text/plain'
         ? { text: await rec.data.text() }
         : await rec.data.json();
+      let dataCid = typeof rec.dataCid === 'string' && rec.dataCid ? rec.dataCid : undefined;
+      if (!dataCid) {
+        // When a delegated query row lacks a reliable dataCid, perform an exact read before projection.
+        try {
+          const exact = await enbox.dwn.records.read({
+            from: enbox.connectedDid,
+            filter: { recordId: rec.id, module: protocol, modulePath: canonicalPath },
+          });
+          if (exact.status.code === 200 && exact.record?.dataCid) {
+            dataCid = exact.record.dataCid;
+          }
+        } catch {
+          /* Withhold version handle when authoritative revision cannot be verified. */
+        }
+      }
       const item: McpModuleRecord = {
         id: rec.id,
         protocol,
         path: canonicalPath,
+        ...(dataCid ? { dataCid } : {}),
         ...(rec.contextId ? { contextId: rec.contextId } : {}),
         ...(rec.parentId && rec.contextId ? { parentContextId: rec.contextId.split('/').slice(0, -1).join('/') } : {}),
         data: unwrapCatalogRecordData(bundle, canonicalPath, raw),
@@ -1883,44 +1918,73 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     }
   }
 
-  async listMemories(): Promise<MemoryRecord[]> {
+  async listMemoriesWithCoverage(): Promise<{ memories: MemoryRecord[]; complete: boolean }> {
     const live = await this.resolveLiveDelegate();
-    const stored = !live
-      ? (await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'memory')).map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord))
-      : live.mode === 'enclave'
-        ? (await this.options.enclaveReadExecutor!.executeDelegatedRead({
-            ownerDid: this.options.ownerDid,
-            entry: live.entry,
-            unsealed: live.unsealed,
-            request: { operation: 'listMemories' },
-          })).memories ?? []
-        : await this.withRemoteEnbox(live, enbox => queryMemoriesFromEnbox(enbox));
+    let stored: MemoryRecord[];
+    let complete = true;
+    if (!live) {
+      const records = await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'memory');
+      stored = records.map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord));
+    } else if (live.mode === 'enclave') {
+      const res = await this.options.enclaveReadExecutor!.executeDelegatedRead({
+        ownerDid: this.options.ownerDid,
+        entry: live.entry,
+        unsealed: live.unsealed,
+        request: { operation: 'listMemories' },
+      });
+      stored = res.memories ?? [];
+      complete = res.memoriesComplete !== false;
+    } else {
+      const res = await this.withRemoteEnbox(live, enbox => queryMemoriesWithCoverageFromEnbox(enbox));
+      stored = res.memories;
+      complete = res.complete;
+    }
     // Memories this owner's tools proposed are visible to them while awaiting review.
     const byId = new Map(stored.map(memory => [memory.id, memory]));
     for (const proposal of this.options.staging.listProposalsForOwner(this.options.ownerDid)) {
       if (!byId.has(proposal.memory.id)) byId.set(proposal.memory.id, structuredClone(proposal.memory));
     }
-    return [...byId.values()];
+    return { memories: [...byId.values()], complete };
   }
 
-  async listPurgedDigests(): Promise<ReadonlySet<string>> {
+  async listMemories(): Promise<MemoryRecord[]> {
+    return (await this.listMemoriesWithCoverage()).memories;
+  }
+
+  async listPurgedDigestsWithCoverage(): Promise<{ digests: ReadonlySet<string>; complete: boolean; dataAuthorized: boolean }> {
     const live = await this.resolveLiveDelegate();
     if (!live) {
       const tombstones = await this.ownerRecords(DATA_PROTOCOL_URI, 'purge');
-      return new Set(tombstones.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])])
-        .filter((digest): digest is string => typeof digest === 'string' && digest.length > 0));
+      const set = new Set(
+        tombstones
+          .flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])])
+          .filter((digest): digest is string => typeof digest === 'string' && digest.length > 0),
+      );
+      return { digests: set, complete: true, dataAuthorized: true };
     }
     const scopes = new Set([...(live.unsealed.scopeProtocols ?? []), ...live.entry.allowedProtocols]);
-    if (!scopes.has(DATA_PROTOCOL_URI)) return new Set();
-    const digests = live.mode === 'enclave'
-      ? (await this.options.enclaveReadExecutor!.executeDelegatedRead({
-          ownerDid: this.options.ownerDid,
-          entry: live.entry,
-          unsealed: live.unsealed,
-          request: { operation: 'listPurgedDigests' },
-        })).purgedDigests ?? []
-      : await this.withRemoteEnbox(live, enbox => queryPurgedDigestsFromEnbox(enbox));
-    return new Set(digests);
+    if (!scopes.has(DATA_PROTOCOL_URI)) {
+      return { digests: new Set(), complete: false, dataAuthorized: false };
+    }
+    if (live.mode === 'enclave') {
+      const res = await this.options.enclaveReadExecutor!.executeDelegatedRead({
+        ownerDid: this.options.ownerDid,
+        entry: live.entry,
+        unsealed: live.unsealed,
+        request: { operation: 'listPurgedDigests' },
+      });
+      return {
+        digests: new Set(res.purgedDigests ?? []),
+        complete: res.purgedDigestsComplete !== false,
+        dataAuthorized: true,
+      };
+    }
+    const res = await this.withRemoteEnbox(live, enbox => queryPurgedDigestsWithCoverageFromEnbox(enbox));
+    return { digests: new Set(res.digests), complete: res.complete, dataAuthorized: true };
+  }
+
+  async listPurgedDigests(): Promise<ReadonlySet<string>> {
+    return (await this.listPurgedDigestsWithCoverage()).digests;
   }
 
   async querySessionsPage(input: {

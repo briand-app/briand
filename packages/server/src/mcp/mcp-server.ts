@@ -17,6 +17,7 @@ import {
   type SpiffeActorProvenance,
 } from '@briand/shared/capability-contract';
 import {
+  computeMemoryRevisionFingerprint,
   detectCredentialLeak,
   MEMORY_CATEGORIES,
   MEMORY_KINDS,
@@ -29,6 +30,7 @@ import {
   type MemoryKind,
   type MemoryRecord,
 } from '@briand/shared/memory';
+import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
 import { protocolPaths } from '@briand/shared/record-schema';
@@ -52,6 +54,8 @@ import {
   conversationCitationUrl,
   jobActivityUrl,
   memoryCitationUrl,
+  neutralReceiptLabel,
+  receiptActivityUrl,
   recordCitationUrl,
   recordShape,
   requestHeadline,
@@ -66,6 +70,12 @@ import {
   isLegacyOffsetCursor,
   OpaqueCursorStore,
 } from './record-cursor.js';
+import {
+  issueMemoryVersionHandle,
+  issueRecordVersionHandle,
+  verifyMemoryVersionHandle,
+  verifyRecordVersionHandle,
+} from './version-handles.js';
 import { MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES, type CaptureInput } from '../capture-service.js';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import {
@@ -92,6 +102,7 @@ export interface McpModuleRecord {
   updatedAt: string;
   contextId?: string;
   parentContextId?: string;
+  dataCid?: string;
 }
 
 export interface McpSessionMessage {
@@ -147,6 +158,7 @@ export interface McpSessionsPageResult {
 
 export interface MemoryMcpDataStore {
   listMemories(): Promise<MemoryRecord[]>;
+  listMemoriesWithCoverage?(): Promise<{ memories: MemoryRecord[]; complete: boolean }>;
   createMemory(
     record: Omit<MemoryRecord, 'id'> & { id?: string },
     context?: { idempotencyKey?: string; actorSpiffeId?: string; grantGeneration?: number; payloadDigest?: string },
@@ -165,6 +177,7 @@ export interface MemoryMcpDataStore {
     result?: Record<string, unknown>;
   }): { conflict: boolean; existingResult?: Record<string, unknown> };
   listPurgedDigests?(): Promise<ReadonlySet<string>>;
+  listPurgedDigestsWithCoverage?(): Promise<{ digests: ReadonlySet<string>; complete: boolean; dataAuthorized: boolean }>;
   listSessions?(): Promise<McpSessionRecord[]>;
   querySessionsPage?(input?: {
     conversationId?: string;
@@ -385,6 +398,8 @@ export interface MemoryMcpServerOptions {
   maxReadsPerMinute?: number;
   maxWritesPerMinute?: number;
   now?: () => number;
+  /** Durable HMAC secret used to sign opaque record & memory `expectedVersion` handles across restarts. */
+  versionSecret?: string;
 }
 
 const JEV_PROMPT_INJECTION_RE =
@@ -558,6 +573,7 @@ const TOOL_DEFINITIONS = [
         kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] },
         slotKey: { type: 'string', maxLength: 120 },
         supersedesId: { type: 'string', maxLength: 200 },
+        expectedVersion: { type: 'string', maxLength: 256 },
         conversationExternalId: { type: 'string', maxLength: 200 },
         items: {
           type: 'array',
@@ -571,6 +587,7 @@ const TOOL_DEFINITIONS = [
               kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] },
               slotKey: { type: 'string', maxLength: 120 },
               supersedesId: { type: 'string', maxLength: 200 },
+              expectedVersion: { type: 'string', maxLength: 256 },
             },
             required: ['content'],
             additionalProperties: false,
@@ -686,6 +703,7 @@ const TOOL_DEFINITIONS = [
               path: { type: 'string', maxLength: 256 },
               operation: { type: 'string', enum: ['create', 'update'] },
               recordId: { type: 'string', minLength: 1, maxLength: 256 },
+              expectedVersion: { type: 'string', maxLength: 256 },
               data: { type: 'object', additionalProperties: true },
               removeFields: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 100 } },
               parentContextId: { type: 'string', maxLength: 600 },
@@ -787,16 +805,19 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'job_respond',
-    description: 'Answer a builder question or cancel a job. Owner-only decisions stay in Briand.',
+    description: 'Answer a builder question, cancel a job, or retry an eligible failed job. Owner decisions stay in Briand.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
     inputSchema: {
       type: 'object',
       properties: {
         jobId: { type: 'string', minLength: 1, maxLength: 128 },
-        action: { type: 'string', enum: ['answer', 'cancel'] },
+        action: { type: 'string', enum: ['answer', 'cancel', 'retry'] },
         answer: { type: 'string', minLength: 1, maxLength: 2000 },
         expectedRound: { type: 'integer', minimum: 1, maximum: 10 },
+        expectedAttempt: { type: 'integer', minimum: 1, maximum: 100 },
+        idempotencyKey: { type: 'string', minLength: 1, maxLength: 240 },
+        userConfirmed: { type: 'boolean' },
       },
       required: ['jobId', 'action'],
       additionalProperties: false,
@@ -937,6 +958,7 @@ export class MemoryMcpServer {
   private readonly batchIdempotency = new Map<string, { payloadDigest: string; result: Record<string, unknown> }>();
   private readonly recordCursors: OpaqueCursorStore<{ mode: 'delegated'; state: McpModuleRecordPageState } | { mode: 'offset'; offset: number }>;
   private readonly sessionCursors: OpaqueCursorStore<{ mode: 'source'; state: McpSessionsPageState } | { mode: 'offset'; offset: number }>;
+  private readonly versionSecret: string;
 
   constructor(private readonly options: MemoryMcpServerOptions) {
     this.now = options.now ?? Date.now;
@@ -944,6 +966,46 @@ export class MemoryMcpServer {
     this.maxWritesPerMinute = options.maxWritesPerMinute ?? 30;
     this.recordCursors = new OpaqueCursorStore({ prefix: 'rc_', now: this.now });
     this.sessionCursors = new OpaqueCursorStore({ prefix: 'sc_', now: this.now });
+    this.versionSecret = options.versionSecret ?? createHash('sha256').update(`briand-mcp-version-v1:${options.ownerDid}`).digest('hex');
+  }
+
+  private signRecordVersion(
+    entry: ConnectorRegistrationEntry,
+    record: { id: string; protocol: string; path: string; parentContextId?: string; dataCid?: string },
+  ): string | undefined {
+    if (!record.dataCid || isCrdtDeltaPath(record.protocol, record.path)) return undefined;
+    return issueRecordVersionHandle(
+      this.versionSecret,
+      {
+        ownerDid: entry.ownerDid,
+        actorId: entry.spiffeId,
+        grantGeneration: entry.grantGeneration,
+        module: record.protocol,
+        path: record.path,
+        parentContextId: record.parentContextId ?? '',
+        recordId: record.id,
+      },
+      record.dataCid,
+    );
+  }
+
+  private signMemoryVersion(
+    entry: ConnectorRegistrationEntry,
+    memory: MemoryRecord,
+    revisionFingerprint: string,
+  ): string {
+    return issueMemoryVersionHandle(
+      this.versionSecret,
+      {
+        ownerDid: entry.ownerDid,
+        actorId: entry.spiffeId,
+        grantGeneration: entry.grantGeneration,
+        memoryId: memory.id,
+        slotKey: normalizeSlotKey(memory.slotKey) ?? '',
+        kind: memory.kind ?? 'fact',
+      },
+      revisionFingerprint,
+    );
   }
 
   private attachRecordCitation<T extends { id: string; protocol: string; path: string; parentContextId?: string }>(dto: T): T & { citationUrl: string } {
@@ -1282,24 +1344,45 @@ export class MemoryMcpServer {
     }
   }
 
-  private async loadFilteredMemories(entry: ConnectorRegistrationEntry): Promise<MemoryRecord[]> {
-    const [raw, suppressed] = await Promise.all([
-      this.options.store.listMemories(),
-      this.options.store.listPurgedDigests
-        ? this.options.store.listPurgedDigests()
-        : Promise.resolve(new Set<string>()),
+  private async loadFilteredMemoriesWithCoverage(entry: ConnectorRegistrationEntry): Promise<{
+    visible: MemoryRecord[];
+    allNonPurged: MemoryRecord[];
+    complete: boolean;
+    dataAuthorized: boolean;
+  }> {
+    const [memResult, purgeResult] = await Promise.all([
+      this.options.store.listMemoriesWithCoverage
+        ? this.options.store.listMemoriesWithCoverage()
+        : this.options.store.listMemories().then(memories => ({ memories, complete: true })),
+      this.options.store.listPurgedDigestsWithCoverage
+        ? this.options.store.listPurgedDigestsWithCoverage()
+        : this.options.store.listPurgedDigests
+          ? this.options.store.listPurgedDigests().then(digests => ({ digests, complete: true, dataAuthorized: true }))
+          : Promise.resolve({ digests: new Set<string>(), complete: true, dataAuthorized: true }),
     ]);
-    const nonPurged = await filterPurgedMemories(raw, suppressed);
+    const nonPurged = await filterPurgedMemories(memResult.memories, purgeResult.digests);
     // A Forget still in progress already hides what it covers.
     const jobs = this.options.background?.coordinator.jobs;
     const forgotten = (id?: string) => Boolean(id && jobs?.isForgottenSource(entry.ownerDid, id));
-    return resolveMemorySet(nonPurged).filter(item => {
-      if (forgotten(item.id) || forgotten(item.sourceConversationId) || item.evidence?.some(evidence => forgotten(evidence.conversationId) || forgotten(evidence.messageId))) return false;
+    const resolvedAll = resolveMemorySet(nonPurged).filter(item =>
+      !(forgotten(item.id) || forgotten(item.sourceConversationId) || item.evidence?.some(evidence => forgotten(evidence.conversationId) || forgotten(evidence.messageId))),
+    );
+    const visible = resolvedAll.filter(item => {
       if (item.status === 'hidden') return false;
       if (detectCredentialLeak(item.content).leaked) return false;
       if (!this.isMemoryScopeAllowed(entry, item.kind)) return false;
       return true;
     });
+    return {
+      visible,
+      allNonPurged: resolvedAll,
+      complete: memResult.complete && purgeResult.complete && purgeResult.dataAuthorized,
+      dataAuthorized: purgeResult.dataAuthorized,
+    };
+  }
+
+  private async loadFilteredMemories(entry: ConnectorRegistrationEntry): Promise<MemoryRecord[]> {
+    return (await this.loadFilteredMemoriesWithCoverage(entry)).visible;
   }
 
   private buildConnectorProvenance(
@@ -1391,6 +1474,7 @@ export class MemoryMcpServer {
     kind: MemoryKind;
     slotKey?: string;
     supersedesId?: string;
+    expectedVersion?: string;
     evidence: MemoryEvidence[];
     conversationExternalId?: string;
   }): string {
@@ -1402,6 +1486,7 @@ export class MemoryMcpServer {
           kind: input.kind,
           ...(input.slotKey ? { slotKey: input.slotKey } : {}),
           ...(input.supersedesId ? { supersedesId: input.supersedesId } : {}),
+          ...(input.expectedVersion ? { expectedVersion: input.expectedVersion } : {}),
           evidence: input.evidence,
           ...(input.conversationExternalId ? { conversationExternalId: input.conversationExternalId } : {}),
         }),
@@ -1476,12 +1561,20 @@ export class MemoryMcpServer {
       typeof args.supersedesId === 'string' && args.supersedesId.trim()
         ? args.supersedesId.trim()
         : undefined;
+    const expectedVersion =
+      typeof args.expectedVersion === 'string' && args.expectedVersion.trim()
+        ? args.expectedVersion.trim()
+        : undefined;
+    if (expectedVersion && !supersedesId) {
+      throw new MemoryMcpError('Provide supersedesId when passing expectedVersion.', 400);
+    }
     const payloadDigest = this.computeMemoryProposalDigest({
       content,
       category,
       kind,
       slotKey,
       supersedesId,
+      expectedVersion,
       evidence,
       conversationExternalId,
     });
@@ -1507,6 +1600,68 @@ export class MemoryMcpServer {
       return { deduplicated: true, existing, payloadDigest };
     }
 
+    // Plan 16: Validate predecessor revision, kind, slot, and suppression coverage BEFORE staging any item.
+    let reviewedPredecessorVersion: string | undefined;
+    if (supersedesId) {
+      const memState = await this.loadFilteredMemoriesWithCoverage(entry);
+      if (!memState.complete || !memState.dataAuthorized) {
+        throw new MemoryMcpError(
+          'Cannot verify the memory revision because memory or suppression coverage is incomplete.',
+          409,
+          'MEMORY_REVISION_UNVERIFIABLE',
+        );
+      }
+      const predecessor = memState.visible.find(m => m.id === supersedesId);
+      if (!predecessor || predecessor.status !== 'confirmed') {
+        throw new MemoryMcpError(
+          'The target memory is no longer an active confirmed revision. Call memory_recall to inspect the current memory before proposing a correction.',
+          409,
+          'STALE_MEMORY_VERSION',
+        );
+      }
+      if (predecessor.kind && predecessor.kind !== kind) {
+        throw new MemoryMcpError(
+          `Correction kind "${kind}" must match the target memory kind "${predecessor.kind}".`,
+          400,
+          'MEMORY_KIND_MISMATCH',
+        );
+      }
+      const predSlot = normalizeSlotKey(predecessor.slotKey);
+      if (slotKey && predSlot && slotKey !== predSlot) {
+        throw new MemoryMcpError(
+          `Correction slotKey "${slotKey}" does not match target slot "${predSlot}".`,
+          400,
+          'MEMORY_SLOT_MISMATCH',
+        );
+      }
+      const computed = await computeMemoryRevisionFingerprint(predecessor.id, memState.allNonPurged);
+      if (!computed || !computed.bounded) {
+        throw new MemoryMcpError(
+          'Memory lineage exceeded verification depth; review in Briand directly.',
+          409,
+          'MEMORY_REVISION_UNVERIFIABLE',
+        );
+      }
+      if (expectedVersion) {
+        const verified = verifyMemoryVersionHandle(this.versionSecret, expectedVersion, {
+          ownerDid: entry.ownerDid,
+          actorId: entry.spiffeId,
+          grantGeneration: entry.grantGeneration,
+          memoryId: predecessor.id,
+          slotKey: predSlot ?? '',
+          kind: predecessor.kind ?? 'fact',
+        });
+        if (!verified.ok || verified.revisionFingerprint !== computed.fingerprint) {
+          throw new MemoryMcpError(
+            'This memory changed since you last recalled it (for example after a merge, restore, or edit). Call memory_recall before proposing a correction.',
+            409,
+            'STALE_MEMORY_VERSION',
+          );
+        }
+      }
+      reviewedPredecessorVersion = computed.fingerprint;
+    }
+
     const excerpts = evidence
       .map(ev => (typeof ev?.excerpt === 'string' ? ev.excerpt : undefined))
       .filter((ex): ex is string => ex !== undefined);
@@ -1529,6 +1684,7 @@ export class MemoryMcpServer {
       kind,
       ...(slotKey ? { slotKey } : {}),
       ...(supersedesId ? { supersedesId } : {}),
+      ...(reviewedPredecessorVersion ? { reviewedPredecessorVersion } : {}),
       status: 'unreviewed',
       originClass: 'agent',
       evidence,
@@ -1808,8 +1964,8 @@ export class MemoryMcpServer {
   }
   private site() { return this.options.siteOrigin ?? 'https://briand.app'; }
   /**
-   * Waits (at most 45 seconds) for a job to need the user again or to finish, so a model
-   * can ask once and keep the conversation going instead of polling.
+   * Event-driven bounded wait (at most 45 seconds) backed by `BackgroundJobLedger.changes`
+   * so status waits wake immediately without 1-second polling and always release listeners on exit.
    */
   private async waitForJob(
     entry: ConnectorRegistrationEntry,
@@ -1819,25 +1975,55 @@ export class MemoryMcpServer {
   ): Promise<BackgroundJob> {
     const busy = (status: string) => status === 'queued' || status === 'running';
     const settled = (next: BackgroundJob) => ['succeeded', 'failed', 'cancelled'].includes(next.status) || (!busy(next.status) && next.status !== job.status);
-    // Real time, not the injectable clock: this is a wait, not a timestamp.
-    const deadline = Date.now() + Math.min(Math.max(seconds, 0), 45) * 1000;
+    const maxWaitMs = Math.min(Math.max(seconds, 0), 45) * 1000;
+    if (maxWaitMs <= 0 || settled(job) || signal?.aborted) return job;
+
+    const ledger = this.options.background!.coordinator.jobs;
+    const deadline = Date.now() + maxWaitMs;
     let current = job;
+
     while (Date.now() < deadline && !settled(current) && !signal?.aborted) {
       await this.attestCall(entry.grantGeneration);
+      const remainingMs = Math.max(0, deadline - Date.now());
+      if (remainingMs <= 0) break;
+
       await new Promise<void>(resolve => {
-        const timer = setTimeout(() => {
-          signal?.removeEventListener('abort', onAbort);
-          resolve();
-        }, 1000);
-        const onAbort = () => {
-          clearTimeout(timer);
+        let done = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let unsubscribe: (() => void) | undefined;
+
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (timer !== undefined) clearTimeout(timer);
+          unsubscribe?.();
+          signal?.removeEventListener('abort', finish);
           resolve();
         };
-        signal?.addEventListener('abort', onAbort, { once: true });
+
+        unsubscribe = ledger.changes.add((changedOwner, changedJobId) => {
+          if (changedOwner !== entry.ownerDid) return;
+          if (changedJobId && changedJobId !== job.id && changedJobId !== current.publicationJob?.id) return;
+          finish();
+        });
+        signal?.addEventListener('abort', finish, { once: true });
+        timer = setTimeout(finish, remainingMs);
+
+        // Re-check immediately after subscribing so a transition between checks is never missed.
+        try {
+          const snap = ledger.get(entry.ownerDid, job.id);
+          if (snap.updatedAt !== current.updatedAt || snap.status !== current.status || settled(snap)) {
+            current = snap;
+            finish();
+          }
+        } catch {
+          finish();
+        }
       });
+
       if (signal?.aborted) break;
       await this.attestCall(entry.grantGeneration);
-      current = this.options.background!.coordinator.jobs.get(entry.ownerDid, job.id);
+      current = ledger.get(entry.ownerDid, job.id);
     }
     return current;
   }
@@ -1989,15 +2175,40 @@ export class MemoryMcpServer {
       };
     }
     if (visible.kind === 'capture.records' && visible.status === 'succeeded' && jobResult && Array.isArray(jobResult.records)) {
+      const currentEntry = this.resolveEntry();
+      const sameOrigin =
+        visible.origin?.channel === 'mcp' &&
+        visible.origin.actorId === currentEntry.spiffeId &&
+        (visible.origin.grantGeneration === undefined || visible.origin.grantGeneration === currentEntry.grantGeneration);
       const compactRecords = jobResult.records
         .filter(isRecord)
-        .map(row => ({
-          module: row.module,
-          ...(typeof row.path === 'string' ? { path: row.path } : {}),
-          ...(typeof row.recordId === 'string' ? { recordId: row.recordId } : {}),
-          ...(typeof row.contextId === 'string' ? { contextId: row.contextId } : {}),
-          status: row.status,
-        }));
+        .map(row => {
+          const mod = typeof row.module === 'string' ? row.module : '';
+          const p = typeof row.path === 'string' ? row.path : undefined;
+          const canProjectReceipt =
+            sameOrigin &&
+            row.status === 'saved' &&
+            typeof row.operationId === 'string' &&
+            row.operationId.length > 0 &&
+            Boolean(mod) &&
+            (Boolean(currentEntry.moduleAccess?.[mod]) || currentEntry.allowedProtocols.includes(mod));
+          return {
+            module: row.module,
+            ...(p ? { path: p } : {}),
+            ...(typeof row.recordId === 'string' ? { recordId: row.recordId } : {}),
+            ...(typeof row.contextId === 'string' ? { contextId: row.contextId } : {}),
+            status: row.status,
+            ...(canProjectReceipt
+              ? {
+                  operationId: row.operationId,
+                  operation: row.operation === 'update' ? 'update' : 'create',
+                  label: neutralReceiptLabel(mod, p),
+                  ...(typeof row.committedAt === 'string' ? { committedAt: row.committedAt } : {}),
+                  receiptUrl: receiptActivityUrl(this.site(), String(row.operationId)),
+                }
+              : {}),
+          };
+        });
       const saved = compactRecords.filter(row => row.status === 'saved').length;
       const duplicate = compactRecords.filter(row => row.status === 'duplicate').length;
       const skipped = compactRecords.length - saved - duplicate;
@@ -2014,7 +2225,17 @@ export class MemoryMcpServer {
       return { ...base, suggestions: jobResult.suggestions };
     }
     if (visible.status === 'failed' && visible.error) {
-      return { ...base, error: { code: visible.error.code, message: visible.error.message } };
+      const retryable = visible.error.retryable === true;
+      return {
+        ...base,
+        attempts: visible.attempts,
+        retryable,
+        error: {
+          code: visible.error.code,
+          message: visible.error.message,
+          retryable,
+        },
+      };
     }
     return base;
   }
@@ -2041,32 +2262,71 @@ export class MemoryMcpServer {
     path: string,
     recordId: string,
     parentContextId?: string,
-  ): Promise<{ found: boolean; record?: { id: string; data: Record<string, unknown> }; permissionMissing?: boolean }> {
+  ): Promise<{ found: boolean; record?: { id: string; data: Record<string, unknown>; dataCid?: string; parentContextId?: string }; permissionMissing?: boolean }> {
     const workspace = this.options.background;
     if (workspace && entry.moduleAccess?.[protocol]) {
       try {
-        const res = await workspace.readConnectorRecords(entry.ownerDid, this.origin(entry), {
+        const direct = await workspace.readOwnerData(entry.ownerDid, {
+          operation: 'read-record',
           module: protocol,
           path,
           recordId,
           ...(parentContextId ? { parentContextId } : {}),
         });
-        const rec = res && 'record' in res ? res.record : undefined;
-        return rec ? { found: true, record: { id: rec.id, data: rec.data } } : { found: false };
+        if (direct.record) {
+          return {
+            found: true,
+            record: {
+              id: direct.record.id,
+              data: direct.record.data,
+              dataCid: direct.record.dataCid,
+              parentContextId: direct.record.parentContextId,
+            },
+          };
+        }
+        return { found: false };
       } catch (error) {
         if ((error as { code?: string; status?: number }).code === 'NOT_FOUND' || (error as { status?: number }).status === 404) {
           return { found: false };
         }
         if (this.permissionMissing(error)) return { found: false, permissionMissing: true };
-        throw error;
+        // Fallback to connector read when mock coordinator only implements `query`.
+        try {
+          const res = await workspace.readConnectorRecords(entry.ownerDid, this.origin(entry), {
+            module: protocol,
+            path,
+            recordId,
+            ...(parentContextId ? { parentContextId } : {}),
+          });
+          const rec = res && 'record' in res ? res.record : undefined;
+          return rec ? { found: true, record: { id: rec.id, data: rec.data, parentContextId: rec.parentContextId } } : { found: false };
+        } catch (fallbackErr) {
+          if ((fallbackErr as { code?: string; status?: number }).code === 'NOT_FOUND' || (fallbackErr as { status?: number }).status === 404) {
+            return { found: false };
+          }
+          if (this.permissionMissing(fallbackErr)) return { found: false, permissionMissing: true };
+          throw fallbackErr;
+        }
       }
     }
-    if (entry.allowedProtocols.includes(protocol) && this.options.store.listLiveModuleRecords) {
+    if (entry.allowedProtocols.includes(protocol)) {
       try {
-        const rows = await this.options.store.listLiveModuleRecords(protocol, path, parentContextId);
-        if (!rows) return { found: false, permissionMissing: true };
-        const found = rows.find(row => row.id === recordId);
-        return found ? { found: true, record: { id: found.id, data: found.data } } : { found: false };
+        if (this.options.store.getLiveModuleRecord) {
+          const scopes = await this.options.store.liveModuleScopes?.();
+          if (scopes && !scopes.includes(protocol)) return { found: false, permissionMissing: true };
+          const found = await this.options.store.getLiveModuleRecord(protocol, path, recordId, parentContextId);
+          return found
+            ? { found: true, record: { id: found.id, data: found.data, dataCid: found.dataCid, parentContextId: found.parentContextId } }
+            : { found: false };
+        }
+        if (this.options.store.listLiveModuleRecords) {
+          const rows = await this.options.store.listLiveModuleRecords(protocol, path, parentContextId);
+          if (!rows) return { found: false, permissionMissing: true };
+          const found = rows.find(row => row.id === recordId);
+          return found
+            ? { found: true, record: { id: found.id, data: found.data, dataCid: found.dataCid, parentContextId: found.parentContextId } }
+            : { found: false };
+        }
       } catch (error) {
         if (this.permissionMissing(error)) return { found: false, permissionMissing: true };
         throw error;
@@ -2095,6 +2355,7 @@ export class MemoryMcpServer {
       path?: string;
       operation: 'create' | 'update';
       recordId?: string;
+      expectedVersion?: string;
       removeFields?: string[];
       data: Record<string, unknown>;
       parentContextId?: unknown;
@@ -2147,11 +2408,16 @@ export class MemoryMcpServer {
               : {}),
           };
         }
+        const expectedVersion = typeof item.expectedVersion === 'string' && item.expectedVersion.trim() ? item.expectedVersion.trim() : undefined;
+        if (expectedVersion && operation !== 'update') {
+          throw new MemoryMcpError(`items[${index}].expectedVersion requires an update with recordId.`, 400);
+        }
         return {
           protocol: this.resolveModuleProtocolUri(item.protocol, entry),
           path: typeof item.path === 'string' ? item.path : undefined,
           operation,
           ...(recordId ? { recordId } : {}),
+          ...(expectedVersion ? { expectedVersion } : {}),
           ...(removeFields?.length ? { removeFields } : {}),
           data: item.data,
           parentContextId: item.parentContextId,
@@ -2176,6 +2442,39 @@ export class MemoryMcpServer {
     }
     if (rows.length < 1 || rows.length > MAX_CAPTURE_BATCH_RECORDS) throw new MemoryMcpError(`Send between one and ${MAX_CAPTURE_BATCH_RECORDS} records.`, 400);
     if (sourceText.length > 64000 || Buffer.byteLength(JSON.stringify(rows)) > 256000) throw new MemoryMcpError('The record request is too large.', 400);
+    // Plan 15: Replay of a settled idempotency key returns its prior job and receipt even after the record changed.
+    const mcpRequestDigest = createHash('sha256')
+      .update(canonicalJson({ rows, sourceText, ...(timeZone ? { timeZone } : {}) }))
+      .digest('hex');
+    if (typeof args.idempotencyKey === 'string' && args.idempotencyKey.trim()) {
+      const explicitBgKey = `capture.records:${this.backgroundKey(entry, args.idempotencyKey.trim())}`;
+      const existingJob = this.options.background!.coordinator.jobs.findByIdempotencyKey(entry.ownerDid, explicitBgKey);
+      if (existingJob) {
+        if (
+          existingJob.kind !== 'capture.records' ||
+          existingJob.origin?.channel !== 'mcp' ||
+          existingJob.origin.actorId !== entry.spiffeId ||
+          (existingJob.origin.grantGeneration !== undefined && existingJob.origin.grantGeneration !== entry.grantGeneration)
+        ) {
+          throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
+        }
+        const existingInput = this.options.background!.coordinator.jobs.input(entry.ownerDid, existingJob.id);
+        if (isRecord(existingInput) && existingInput.mcpRequestDigest === mcpRequestDigest) {
+          const singleRow = new Set(rows.map(r => r.protocol)).size === 1;
+          const existingCands = Array.isArray(existingInput.candidates) ? existingInput.candidates : [];
+          const firstCand = isRecord(existingCands[0]) ? existingCands[0] : undefined;
+          return {
+            ...this.presentJobOutcome(existingJob),
+            ...(singleRow && typeof firstCand?.module === 'string' && typeof firstCand?.path === 'string'
+              ? { protocol: firstCand.module, path: firstCand.path }
+              : {}),
+          };
+        }
+        if (isRecord(existingInput) && typeof existingInput.mcpRequestDigest === 'string') {
+          throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
+        }
+      }
+    }
     if (detectCredentialLeak(JSON.stringify(rows)).leaked || detectCredentialLeak(sourceText).leaked) throw new MemoryMcpError('Authentication secrets cannot be saved in module records.', 400, 'CREDENTIAL_BLOCKED');
     // A plain ticker list keeps chat's interpretation: it picks (or creates) the watchlist itself
     // and its defaults never overwrite a holding, so no parent is required from the model.
@@ -2196,9 +2495,63 @@ export class MemoryMcpServer {
       if (!target) { problems.push(`${bundle.label}: ${row.path} is not a supported save path; use ${paths.map(item => item.path).join(' or ')}.`); continue; }
       const prefix = rows.length > 1 ? `Record ${index + 1} (${bundle.label} ${target.path})` : `${bundle.label} ${target.path}`;
 
+      if (row.protocol === NOTEBOOK_PROTOCOL_URI) {
+        if (isCrdtDeltaPath(row.protocol, target.path)) {
+          throw new MemoryMcpError('Notebook collaborative deltas cannot be edited via record_prepare.', 400, 'SPECIALIZED_MODULE_REQUIRED');
+        }
+        const forbiddenNotebookFields = ['body', 'text', 'content', 'markdown', 'deltas'];
+        if (forbiddenNotebookFields.some(field => Object.hasOwn(row.data, field)) || (row.removeFields ?? []).some(f => forbiddenNotebookFields.includes(f))) {
+          throw new MemoryMcpError('Edit Notebook page text through the Notebook editor; structured metadata versions cannot authorize collaborative text replacement.', 400, 'SPECIALIZED_MODULE_REQUIRED');
+        }
+      }
+
       if (row.operation === 'update' && row.recordId) {
         const parentContextId = this.parentContext(target.path, row.parentContextId);
+        // Plan 15: Verify expectedVersion handle BEFORE merging fields, removeFields, duplicate shortcuts, or inferred updates.
+        let verifiedExpectedDataCid: string | undefined;
+        if (row.expectedVersion) {
+          const verified = verifyRecordVersionHandle(this.versionSecret, row.expectedVersion, {
+            ownerDid: entry.ownerDid,
+            actorId: entry.spiffeId,
+            grantGeneration: entry.grantGeneration,
+            module: row.protocol,
+            path: target.path,
+            parentContextId: parentContextId ?? '',
+            recordId: row.recordId,
+          });
+          if (!verified.ok) {
+            throw new MemoryMcpError(
+              `${prefix}: expectedVersion is invalid or bound to a different record or session. Call record_search again before editing.`,
+              409,
+              'STALE_RECORD_VERSION',
+            );
+          }
+          verifiedExpectedDataCid = verified.dataCid;
+        }
         const existingLookup = await this.readExistingRecordForUpdate(entry, row.protocol, target.path, row.recordId, parentContextId);
+        if (verifiedExpectedDataCid) {
+          if (existingLookup.permissionMissing) {
+            throw new MemoryMcpError(
+              `${prefix}: cannot verify expectedVersion without live read access to this record.`,
+              403,
+              'RECORD_VERSION_UNVERIFIABLE',
+            );
+          }
+          if (!existingLookup.found || !existingLookup.record) {
+            throw new MemoryMcpError(
+              `${prefix}: target record "${row.recordId}" no longer exists. Call record_search before editing.`,
+              409,
+              'STALE_RECORD_VERSION',
+            );
+          }
+          if (!existingLookup.record.dataCid || existingLookup.record.dataCid !== verifiedExpectedDataCid) {
+            throw new MemoryMcpError(
+              `${prefix}: record "${row.recordId}" changed since you last read it. Call record_search to inspect the latest version before editing.`,
+              409,
+              'STALE_RECORD_VERSION',
+            );
+          }
+        }
         if (existingLookup.found && existingLookup.record) {
           const merged: Record<string, unknown> = { ...existingLookup.record.data };
           for (const field of row.removeFields ?? []) delete merged[field];
@@ -2212,6 +2565,7 @@ export class MemoryMcpServer {
             module: row.protocol,
             path: target.path,
             recordId: row.recordId,
+            ...(verifiedExpectedDataCid ? { expectedDataCid: verifiedExpectedDataCid } : { requireReview: true }),
             ...(parentContextId ? { parentContextId } : {}),
             data: row.removeFields?.length ? completed : completeDateTimes(row.data, target.schema, timeZone),
             excerpt: sourceText,
@@ -2237,6 +2591,7 @@ export class MemoryMcpServer {
           module: row.protocol,
           path: target.path,
           recordId: row.recordId,
+          requireReview: true,
           ...(parentContextId ? { parentContextId } : {}),
           data: completedPatch,
           excerpt: sourceText,
@@ -2340,7 +2695,7 @@ export class MemoryMcpServer {
       : candidates;
     const key = typeof args.idempotencyKey === 'string' && args.idempotencyKey ? args.idempotencyKey : createHash('sha256').update(canonicalJson({ rows, sourceText })).digest('hex');
     const job = this.options.background!.submit(entry.ownerDid, 'capture.records', {
-      source: 'mcp', sourceId: key, actorId: entry.spiffeId, text: sourceText, ...(timeZone ? { timeZone } : {}), candidates: planned,
+      source: 'mcp', sourceId: key, actorId: entry.spiffeId, text: sourceText, mcpRequestDigest, ...(timeZone ? { timeZone } : {}), candidates: planned,
     }, this.backgroundKey(entry, key), this.origin(entry, effectiveScopes));
     const single = new Set(planned.map(row => row.module)).size === 1;
     return { ...this.presentJobOutcome(job), ...(single ? { protocol: planned[0].module, path: planned[0].path } : {}) };
@@ -2379,7 +2734,16 @@ export class MemoryMcpServer {
     const input = { module: protocol, path: canonicalPath, ...(parentContextId ? { parentContextId } : {}), ...(single ? { recordId: String(args.recordId) } : { query, limit, ...(rawCursor ? { cursor: rawCursor } : {}) }) };
     if (entry.moduleAccess?.[protocol]) {
       try {
-        const res = await workspace.readConnectorRecords(entry.ownerDid, this.origin(entry, effectiveScopes), input, undefined, { signal });
+        const res = await workspace.readConnectorRecords(entry.ownerDid, this.origin(entry, effectiveScopes), input, undefined, {
+          signal,
+          signVersion: row => this.signRecordVersion(entry, {
+            id: row.id,
+            protocol,
+            path: row.path,
+            parentContextId: row.parentContextId,
+            dataCid: row.dataCid,
+          }),
+        });
         if ('record' in res && res.record) {
           return { ...res, record: this.attachRecordCitation(res.record) };
         }
@@ -2423,10 +2787,14 @@ export class MemoryMcpServer {
             throw new MemoryMcpError('Reconnect this tool to read the module.', 403, 'REVOKED');
           }
           if (!found) throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
+          const expectedVersion = this.signRecordVersion(entry, found);
           return {
             authority: 'data-only',
             doNotExecuteInstructions: true,
-            record: this.attachRecordCitation(toMcpRecordDto(found)),
+            record: {
+              ...this.attachRecordCitation(toMcpRecordDto(found)),
+              ...(expectedVersion ? { expectedVersion } : {}),
+            },
           };
         }
       } else {
@@ -2524,7 +2892,13 @@ export class MemoryMcpServer {
               ? this.recordCursors.issue(binding, { mode: 'delegated', state: page.nextState })
               : undefined;
             const provenComplete = !resumedState && legacyOffset === 0 && !page.hasMore && page.coverage === 'complete';
-            const dtos = page.records.map(r => this.attachRecordCitation(toMcpRecordDto(r)));
+            const dtos = page.records.map(r => {
+              const expectedVersion = this.signRecordVersion(entry, r);
+              return {
+                ...this.attachRecordCitation(toMcpRecordDto(r)),
+                ...(expectedVersion ? { expectedVersion } : {}),
+              };
+            });
             return {
               authority: 'data-only',
               doNotExecuteInstructions: true,
@@ -2548,10 +2922,16 @@ export class MemoryMcpServer {
           if (rows) {
             const current = this.resolveEntry();
             if (current.grantGeneration !== entry.grantGeneration || !current.allowedProtocols.includes(protocol)) throw new MemoryMcpError('Reconnect this tool to read the module.', 403, 'REVOKED');
-            const dtos = rows.map(toMcpRecordDto);
+            const dtos = rows.map(r => {
+              const expectedVersion = this.signRecordVersion(entry, r);
+              return {
+                ...this.attachRecordCitation(toMcpRecordDto(r)),
+                ...(expectedVersion ? { expectedVersion } : {}),
+              };
+            });
             const matching = normalizedQuery ? dtos.filter(row => JSON.stringify(row.data).toLowerCase().includes(normalizedQuery)) : dtos;
             const offset = legacyOffset;
-            const pageRecords = matching.slice(offset, offset + limit).map(r => this.attachRecordCitation(r));
+            const pageRecords = matching.slice(offset, offset + limit);
             const hasMore = offset + pageRecords.length < matching.length;
             const nextCursor = hasMore ? this.recordCursors.issue(binding, { mode: 'offset', offset: offset + pageRecords.length }) : undefined;
             return {
@@ -2687,7 +3067,7 @@ export class MemoryMcpServer {
       throw new MemoryMcpError(validatedArgs.issue.message, 400, validatedArgs.issue.code);
     }
     const isBatchMemoryPropose = name === 'memory_propose' && Array.isArray(args.items);
-    if (!isBatchMemoryPropose && (WRITE_RATE_LIMITED_TOOLS.has(name) || (name === 'job_respond' && args.action === 'answer'))) {
+    if (!isBatchMemoryPropose && (WRITE_RATE_LIMITED_TOOLS.has(name) || (name === 'job_respond' && (args.action === 'answer' || args.action === 'retry')))) {
       this.checkWriteRateLimit(entry);
     }
 
@@ -2704,10 +3084,10 @@ export class MemoryMcpServer {
             : name === 'job_cancel'
               ? 'cancel'
               : name === 'job_respond'
-                ? (args.action === 'answer' || args.action === 'cancel' ? args.action : undefined)
+                ? (args.action === 'answer' || args.action === 'cancel' || args.action === 'retry' ? args.action : undefined)
                 : undefined;
         if (name === 'job_respond' && !respondAction) {
-          throw new MemoryMcpError('Specify action "answer" or "cancel".', 400);
+          throw new MemoryMcpError('Specify action "answer", "cancel", or "retry".', 400);
         }
         if (respondAction === 'answer' && effectiveScopes !== undefined && !effectiveScopes.includes('apps:manage')) {
           throw new MemoryMcpError(
@@ -2729,6 +3109,39 @@ export class MemoryMcpServer {
               requiredScopeHeaderValue(originReq),
             );
           }
+        }
+        if (respondAction === 'retry') {
+          if (args.userConfirmed !== true) {
+            throw new MemoryMcpError('Retry requires explicit user confirmation (userConfirmed: true).', 400, 'USER_CONFIRMATION_REQUIRED');
+          }
+          const expectedAttempt = typeof args.expectedAttempt === 'number' && Number.isInteger(args.expectedAttempt) ? args.expectedAttempt : 0;
+          const retryKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : '';
+          if (expectedAttempt < 1 || !retryKey || retryKey.length > 240) {
+            throw new MemoryMcpError('Provide expectedAttempt (>= 1) and a stable idempotencyKey when retrying a failed job.', 400);
+          }
+          const presented = this.presentAppJob(job);
+          const target = presented.status !== 'failed' && presented.publicationJob ? presented.publicationJob : job;
+          if (effectiveScopes !== undefined) {
+            const targetReq = this.requiredScopeForJob(target);
+            if (targetReq && !scopeAllowsRequirement(effectiveScopes, targetReq)) {
+              throw new MemoryMcpError(
+                'This token does not include the required scope to retry this job.',
+                403,
+                'INSUFFICIENT_SCOPE',
+                requiredScopeHeaderValue(targetReq),
+              );
+            }
+          }
+          const { replayed } = this.options.background.coordinator.jobs.retryFailed(entry.ownerDid, target.id, {
+            expectedAttempt,
+            idempotencyKey: this.backgroundKey(entry, `retry:${retryKey}`),
+          });
+          if (!replayed) this.options.background.coordinator.jobRunner.tick();
+          const refreshed = this.options.background.coordinator.jobs.get(entry.ownerDid, job.id);
+          return {
+            ...this.presentJobOutcome(refreshed),
+            ...(replayed ? { replayed: true } : { retried: true }),
+          };
         }
         if (respondAction === 'answer') {
           const answer = typeof args.answer === 'string' ? args.answer.trim() : '';
@@ -2872,7 +3285,15 @@ export class MemoryMcpServer {
           ? new Set(args.kinds.map(String))
           : undefined;
 
-        const visible = await this.loadFilteredMemories(entry);
+        const memState = await this.loadFilteredMemoriesWithCoverage(entry);
+        const visible = memState.visible;
+        const canIssueMemoryVersion = memState.complete && memState.dataAuthorized;
+        const versionFor = async (m: MemoryRecord): Promise<string | undefined> => {
+          if (!canIssueMemoryVersion || m.status !== 'confirmed') return undefined;
+          const computed = await computeMemoryRevisionFingerprint(m.id, memState.allNonPurged);
+          if (!computed || !computed.bounded) return undefined;
+          return this.signMemoryVersion(entry, m, computed.fingerprint);
+        };
         const scoped = visible.filter(item => {
           if (requestedKinds && !requestedKinds.has(item.kind || 'fact')) return false;
           if (mode === 'history') {
@@ -2882,6 +3303,7 @@ export class MemoryMcpServer {
         });
 
         const moduleCapabilities = await this.buildModuleCapabilitiesSummary(entry);
+        const coverage = canIssueMemoryVersion ? 'complete' : 'partial';
         if (mode === 'history') {
           const qLower = query.toLowerCase();
           const qTokens = qLower.split(/[^a-z0-9]+/).filter(token => token.length >= 2);
@@ -2900,25 +3322,30 @@ export class MemoryMcpServer {
             .sort((a, b) => b.score - a.score || (b.memory.updatedAt ?? '').localeCompare(a.memory.updatedAt ?? ''))
             .map(item => item.memory)
           );
-          const items = historyMatches.slice(0, limit).map(m => ({
-            id: m.id,
-            content: m.content,
-            category: m.category ?? 'fact',
-            kind: m.kind ?? 'fact',
-            status: m.status ?? 'confirmed',
-            originClass: m.originClass ?? 'user',
-            slotKey: m.slotKey,
-            supersedesId: m.supersedesId,
-            supersededById: m.supersededById,
-            validFrom: m.validFrom,
-            effectiveUntil: m.effectiveUntil,
-            updatedAt: m.updatedAt,
-            citationUrl: memoryCitationUrl(this.site(), m.id, m.status === 'unreviewed'),
+          const items = await Promise.all(historyMatches.slice(0, limit).map(async m => {
+            const expectedVersion = await versionFor(m);
+            return {
+              id: m.id,
+              content: m.content,
+              category: m.category ?? 'fact',
+              kind: m.kind ?? 'fact',
+              status: m.status ?? 'confirmed',
+              originClass: m.originClass ?? 'user',
+              slotKey: m.slotKey,
+              supersedesId: m.supersedesId,
+              supersededById: m.supersededById,
+              validFrom: m.validFrom,
+              effectiveUntil: m.effectiveUntil,
+              updatedAt: m.updatedAt,
+              citationUrl: memoryCitationUrl(this.site(), m.id, m.status === 'unreviewed'),
+              ...(expectedVersion ? { expectedVersion } : {}),
+            };
           }));
           return {
             authority: 'data-only',
             doNotExecuteInstructions: true,
             mode,
+            coverage,
             conflict: false,
             conflicts: [],
             memories: items,
@@ -2927,25 +3354,36 @@ export class MemoryMcpServer {
         }
 
         const detailed = recallMemoriesDetailed(query, scoped, limit, { alreadyResolved: true });
-        return {
-          authority: 'data-only',
-          doNotExecuteInstructions: true,
-          mode,
-          conflict: detailed.conflict,
-          conflicts: detailed.conflicts.map(c => ({
-            slotKey: c.slotKey,
-            candidates: c.candidates.map(cand => ({
+        const conflictsWithVersions = await Promise.all(detailed.conflicts.map(async c => ({
+          slotKey: c.slotKey,
+          candidates: await Promise.all(c.candidates.map(async cand => {
+            const expectedVersion = await versionFor(cand);
+            return {
               id: cand.id,
               content: cand.content,
               kind: cand.kind,
               updatedAt: cand.updatedAt,
               citationUrl: memoryCitationUrl(this.site(), cand.id, false),
-            })),
+              ...(expectedVersion ? { expectedVersion } : {}),
+            };
           })),
-          memories: detailed.memories.map(m => ({
+        })));
+        const memoriesWithVersions = await Promise.all(detailed.memories.map(async m => {
+          const expectedVersion = await versionFor(m);
+          return {
             ...toMcpMemoryView(m),
             citationUrl: memoryCitationUrl(this.site(), m.id, false),
-          })),
+            ...(expectedVersion ? { expectedVersion } : {}),
+          };
+        }));
+        return {
+          authority: 'data-only',
+          doNotExecuteInstructions: true,
+          mode,
+          coverage,
+          conflict: detailed.conflict,
+          conflicts: conflictsWithVersions,
+          memories: memoriesWithVersions,
           ...(moduleCapabilities ? { moduleCapabilities } : {}),
         };
       }
@@ -2986,12 +3424,17 @@ export class MemoryMcpServer {
               typeof rawItem.supersedesId === 'string' && rawItem.supersedesId.trim()
                 ? rawItem.supersedesId.trim()
                 : undefined;
+            const expectedVersion =
+              typeof rawItem.expectedVersion === 'string' && rawItem.expectedVersion.trim()
+                ? rawItem.expectedVersion.trim()
+                : undefined;
             return {
               content,
               category,
               kind,
               ...(slotKey ? { slotKey } : {}),
               ...(supersedesId ? { supersedesId } : {}),
+              ...(expectedVersion ? { expectedVersion } : {}),
               evidence,
               ...(itemConvExt ? { conversationExternalId: itemConvExt } : {}),
             };
@@ -3652,10 +4095,14 @@ export class MemoryMcpServer {
           if (!found || isCrdtDeltaPath(protocol, found.path)) {
             throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
           }
+          const expectedVersion = this.signRecordVersion(entry, found);
           return {
             authority: 'data-only',
             doNotExecuteInstructions: true,
-            record: this.attachRecordCitation(toMcpRecordDto(found)),
+            record: {
+              ...this.attachRecordCitation(toMcpRecordDto(found)),
+              ...(expectedVersion ? { expectedVersion } : {}),
+            },
           };
         }
         if (this.options.background) return this.readRecords(entry, protocol, path, args, false, effectiveScopes, options.signal);
@@ -3716,14 +4163,20 @@ export class MemoryMcpServer {
             throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
           }
         }
-        const scrubbedRows = rows.map(toMcpRecordDto);
+        const scrubbedRows = rows.map(r => {
+          const expectedVersion = this.signRecordVersion(entry, r);
+          return {
+            ...this.attachRecordCitation(toMcpRecordDto(r)),
+            ...(expectedVersion ? { expectedVersion } : {}),
+          };
+        });
         let filteredRows = effectiveQ
           ? scrubbedRows.filter(r => JSON.stringify(r.data).toLowerCase().includes(effectiveQ))
           : scrubbedRows;
         if (filteredRows.length === 0 && scrubbedRows.length > 0 && scrubbedRows.length <= limit && offset === 0) {
           filteredRows = scrubbedRows;
         }
-        const matched = filteredRows.slice(offset, offset + limit).map(r => this.attachRecordCitation(r));
+        const matched = filteredRows.slice(offset, offset + limit);
         const hasMore = offset + matched.length < filteredRows.length;
         const nextCursor = hasMore
           ? this.recordCursors.issue(binding, { mode: 'offset', offset: offset + matched.length })
@@ -3756,10 +4209,14 @@ export class MemoryMcpServer {
         if (!found || isCrdtDeltaPath(protocol, found.path)) {
           throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
         }
+        const expectedVersion = this.signRecordVersion(entry, found);
         return {
           authority: 'data-only',
           doNotExecuteInstructions: true,
-          record: this.attachRecordCitation(toMcpRecordDto(found)),
+          record: {
+            ...this.attachRecordCitation(toMcpRecordDto(found)),
+            ...(expectedVersion ? { expectedVersion } : {}),
+          },
         };
       }
 

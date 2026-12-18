@@ -200,6 +200,12 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     const { items, backgroundConnected } = await beforeBackgroundSession(() => workspace.receipts(owner(req)));
     res.json({ receipts: items, backgroundConnected });
   });
+  router.get('/receipts/:operationId', async (req, res) => {
+    const operationId = string(req.params.operationId, 'operation ID', 240);
+    const detail = await workspace.receiptDetail(owner(req), operationId);
+    if (!detail) throw new TurnError(404, 'Receipt not found.');
+    res.json(detail);
+  });
   router.get('/reviews', async (req, res) => {
     const { items, backgroundConnected } = await beforeBackgroundSession(() => workspace.reviews(owner(req)));
     res.json({ reviews: items, backgroundConnected });

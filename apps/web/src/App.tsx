@@ -565,6 +565,7 @@ export default function App() {
     return {
       view,
       jobId: view === 'activity' ? params.get('job')?.trim() || undefined : undefined,
+      receiptId: view === 'activity' ? params.get('receipt')?.trim() || undefined : undefined,
       memoryId: view === 'memory' ? params.get('memory')?.trim() || undefined : undefined,
       reviewId: view === 'memory' ? params.get('review')?.trim() || undefined : undefined,
       moduleUri: view === 'data' ? params.get('module')?.trim() || undefined : undefined,
@@ -577,6 +578,7 @@ export default function App() {
   };
   const initialLocators = useRef(parseUrlLocators()).current;
   const [focusedJobId, setFocusedJobId] = useState<string | undefined>(initialLocators.jobId);
+  const [focusedReceiptId, setFocusedReceiptId] = useState<string | undefined>(initialLocators.receiptId);
   const [focusedMemoryId, setFocusedMemoryId] = useState<string | undefined>(initialLocators.memoryId);
   const [focusedReviewId, setFocusedReviewId] = useState<string | undefined>(initialLocators.reviewId);
   const [focusedModuleUri, setFocusedModuleUri] = useState<string | undefined>(initialLocators.moduleUri);
@@ -615,7 +617,9 @@ export default function App() {
     }
     if (workspaceView !== 'activity') {
       url.searchParams.delete('job');
+      url.searchParams.delete('receipt');
       setFocusedJobId(undefined);
+      setFocusedReceiptId(undefined);
     }
     if (workspaceView !== 'memory') {
       url.searchParams.delete('memory');
@@ -647,8 +651,10 @@ export default function App() {
     }
     if (jobId) url.searchParams.set('job', jobId);
     else url.searchParams.delete('job');
+    url.searchParams.delete('receipt');
     pushOrReplaceUrl(url, 'push');
     setFocusedJobId(jobId);
+    setFocusedReceiptId(undefined);
     setFocusedMemoryId(undefined);
     setFocusedReviewId(undefined);
     setFocusedModuleUri(undefined);
@@ -1519,9 +1525,10 @@ export default function App() {
       setFocusedRecordPath(undefined);
       setFocusedRecordParent(undefined);
       setFocusedJobId(undefined);
+      setFocusedReceiptId(undefined);
       setDataLoadedOwner(null);
       const cleanUrl = new URL(window.location.href);
-      for (const k of ['view', 'conversation', 'message', 'memory', 'review', 'module', 'record', 'path', 'parent', 'job', 'app', 'version']) {
+      for (const k of ['view', 'conversation', 'message', 'memory', 'review', 'module', 'record', 'path', 'parent', 'job', 'receipt', 'app', 'version']) {
         cleanUrl.searchParams.delete(k);
       }
       window.history.replaceState(null, '', cleanUrl);
@@ -1708,6 +1715,7 @@ export default function App() {
       suppressHistoryRef.current = true;
       setWorkspaceView(next.view);
       setFocusedJobId(next.jobId);
+      setFocusedReceiptId(next.receiptId);
       setFocusedMemoryId(next.memoryId);
       setFocusedReviewId(next.reviewId);
       setFocusedModuleUri(next.moduleUri);
@@ -3341,7 +3349,7 @@ export default function App() {
           </Suspense>}
 
           {inboxOpen && <Suspense fallback={<PanelFallback label="Loading your inbox…" />}>
-            <BackgroundActivityPanel key={`${browser.did}:${focusedJobId ?? ''}`} jobId={focusedJobId} initializing={browser.phase === 'initializing'} connected={dataConnected} ownerDid={browser.did}
+            <BackgroundActivityPanel key={`${browser.did}:${focusedJobId ?? ''}:${focusedReceiptId ?? ''}`} jobId={focusedJobId} receiptId={focusedReceiptId} initializing={browser.phase === 'initializing'} connected={dataConnected} ownerDid={browser.did}
               onConnect={() => void startConnection()} onBack={() => openActivity()} onApps={() => setWorkspaceView('apps')} onOpenSettings={() => navigate('settings')}
               onConversation={id => void selectConversation(id)} onReportFailure={job => void reportJobFailure(job)} memories={memoriesToReview}
               onConfirmMemory={memory => confirmMemory(memory, { rethrow: true })} onDismissMemory={memory => hideMemory(memory, { rethrow: true })}
@@ -3379,7 +3387,7 @@ export default function App() {
               pushOrReplaceUrl(url, 'push');
             }}
             onConnect={() => void startConnection()}
-            onConfirm={memory => void confirmMemory(memory)}
+            onConfirm={memory => confirmMemory(memory, { rethrow: true })}
             onEdit={memory => { setEditingMemory(memory); setEditText(memory.content); }}
             onHide={memory => void hideMemory(memory)}
             onForget={memory => void forgetMemory(memory)}

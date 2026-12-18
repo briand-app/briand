@@ -123,6 +123,9 @@ export interface Memory {
   evidence?: MemoryEvidence[];
   supersedesId?: string;
   supersededById?: string;
+  mergedFromIds?: string[];
+  reviewedPredecessorVersion?: string;
+  stagingProposalId?: string;
   validFrom?: string;
   effectiveUntil?: string;
   provenance?: SpiffeActorProvenance;

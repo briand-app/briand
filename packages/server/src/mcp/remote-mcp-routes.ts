@@ -244,6 +244,7 @@ export class RemoteMcpBridgeRegistry {
         production: this.oauthIssuer.production,
         background: this.background,
         siteOrigin: this.siteOrigin,
+        versionSecret: createHash('sha256').update(`briand-mcp-version-v1:${this.oauthIssuer.issuerUrl}:${ownerDid}`).digest('hex'),
       });
       this.connectorServers.set(entryId, server);
     }

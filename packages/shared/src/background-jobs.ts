@@ -46,7 +46,7 @@ export interface BackgroundJob {
   updatedAt: string;
   nextAttemptAt: string;
   completedAt?: string;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; retryable?: boolean };
   result?: unknown;
   origin?: { channel: 'site' | 'mcp' | 'system'; actorId: string; grantGeneration?: number; grantedScopes?: readonly string[] };
   appContext?: AppJobContext;

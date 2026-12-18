@@ -49,6 +49,18 @@ export function jobActivityUrl(site: string, jobId: string): string {
   return `${cleanSiteBase(site)}/?view=activity&job=${encodeURIComponent(jobId)}`;
 }
 
+/** Canonical signed-in link for an exact owner undo receipt (opaque operationId only). */
+export function receiptActivityUrl(site: string, operationId: string): string {
+  return `${cleanSiteBase(site)}/?view=activity&receipt=${encodeURIComponent(operationId)}`;
+}
+
+/** Neutral, data-free label for a saved record receipt ("Task in Tasks"), never echoing personal values. */
+export function neutralReceiptLabel(moduleUri: string, path?: string): string {
+  const collection = labelFor(moduleUri);
+  const item = path ? typeLabel(path) : 'Record';
+  return `${item} in ${collection}`;
+}
+
 const bundleFor = (module: string) => ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === module);
 const labelFor = (module: string) => bundleFor(module)?.label ?? 'a collection';
 

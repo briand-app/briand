@@ -1007,6 +1007,7 @@ export class MemoryDreamService {
           content: mergedContent,
           slotKey: normalizeSlotKey(merge.slotKey) ?? keep.slotKey,
           evidence: mergedEvidence,
+          mergedFromIds: [...new Set([...(keep.mergedFromIds ?? []), ...mergeTargets.map(m => m.id)])],
           ...(mergedKeywords ? { keywords: mergedKeywords } : {}),
           ...(clampSalience(merge.salience) !== undefined ? { salience: clampSalience(merge.salience) } : {}),
           consolidationId: traceId,

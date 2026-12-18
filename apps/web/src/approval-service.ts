@@ -1,4 +1,5 @@
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
+import { computeMemoryRevisionFingerprint } from '@briand/shared/memory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { STARTER_MODULE_PACKS } from '@briand/shared/starter-protocols';
 import { api, ApiError, clearInferenceSessionToken, type Memory } from './api';
@@ -61,15 +62,35 @@ export async function confirmStagedConnectorMemory(input: {
   if (!ownerDid) {
     throw new Error('Connect your Enbox Wallet before approving connector suggestions.');
   }
-  const nowIso = new Date().toISOString();
-  const saved = await browserData.createDurable<Memory>(
-    'memory',
-    {
+  const existingMemories = await browserData.memories(ownerDid);
+  // Plan 16: Recover cleanly from an interrupted verdict without creating a duplicate DWN memory.
+  const alreadyCommitted = existingMemories.find(item => item.stagingProposalId === proposalId && item.status !== 'hidden');
+  let saved: Memory;
+  if (alreadyCommitted) {
+    saved = alreadyCommitted;
+  } else {
+    const predecessorId = typeof memory.supersedesId === 'string' && memory.supersedesId.trim() ? memory.supersedesId.trim() : undefined;
+    if (predecessorId) {
+      const predecessor = existingMemories.find(item => item.id === predecessorId);
+      if (!predecessor || predecessor.status !== 'confirmed') {
+        throw new Error('The memory this correction updates has changed, been superseded, or is no longer active. Review the current memory before confirming.');
+      }
+      if (memory.reviewedPredecessorVersion) {
+        const computed = await computeMemoryRevisionFingerprint(predecessor.id, existingMemories);
+        if (!computed || !computed.bounded || computed.fingerprint !== memory.reviewedPredecessorVersion) {
+          throw new Error('The memory this correction updates changed since it was proposed (for example after a merge, edit, or restore). Review the current memory before confirming.');
+        }
+      }
+    }
+    const nowIso = new Date().toISOString();
+    const nextData = {
       content: memory.content,
       category: memory.category || 'fact',
       kind: memory.kind || 'fact',
       ...(memory.slotKey ? { slotKey: memory.slotKey } : {}),
-      ...(memory.supersedesId ? { supersedesId: memory.supersedesId } : {}),
+      ...(predecessorId ? { supersedesId: predecessorId } : {}),
+      ...(memory.reviewedPredecessorVersion ? { reviewedPredecessorVersion: memory.reviewedPredecessorVersion } : {}),
+      stagingProposalId: proposalId,
       status: 'confirmed',
       // Preserve external/agent provenance so connector-originated memories keep their recall weighting
       originClass: memory.originClass && memory.originClass !== 'user' ? memory.originClass : 'external',
@@ -78,9 +99,14 @@ export async function confirmStagedConnectorMemory(input: {
       ...(memory.provenance ? { provenance: memory.provenance } : {}),
       createdAt: memory.createdAt || nowIso,
       updatedAt: nowIso,
-    },
-    ownerDid,
-  );
+    };
+    if (predecessorId) {
+      const result = await browserData.supersedeMemory(predecessorId, nextData, ownerDid);
+      saved = result.created;
+    } else {
+      saved = await browserData.createDurable<Memory>('memory', nextData, ownerDid);
+    }
+  }
 
   await gatewayApi(`/connectors/proposals/${encodeURIComponent(proposalId)}/verdict`, {
     method: 'POST',

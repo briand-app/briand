@@ -47,6 +47,10 @@ export interface CaptureCandidate {
   ambiguous?: boolean;
   /** Defaults fill new records but never overwrite facts in an existing row. */
   defaultedFields?: string[];
+  /** Authoritative record version CID bound when an MCP client supplied an `expectedVersion` handle. */
+  expectedDataCid?: string;
+  /** Forces owner review (e.g., an MCP edit submitted without a read `expectedVersion` handle). */
+  requireReview?: boolean;
 }
 export interface CaptureValidationIssue {
   path: string;
@@ -69,6 +73,8 @@ export interface CaptureReview {
   requiredAccess?: Record<string, 'read' | 'write' | 'delete'>;
   /** Existing record fields prior to an update so the review UI can show a before → after diff. */
   before?: Record<string, unknown>;
+  /** Authoritative dataCid of `before` at the moment this review card was generated. */
+  reviewedDataCid?: string;
   /** Field-level schema errors when a candidate needs edits before saving. */
   validationIssues?: CaptureValidationIssue[];
 }

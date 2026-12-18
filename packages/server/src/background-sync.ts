@@ -60,6 +60,7 @@ export class BackgroundSyncService {
         ]
       : existingEvidence;
     const memory = normalizeMemoryRecord({ ...raw.memory, ...(sourceConversationId ? { sourceConversationId, evidence: mappedEvidence } : {}), id: context.lease.job.id, status: 'unreviewed', originClass: 'agent', createdAt, updatedAt: createdAt, validFrom: createdAt,
+      ...(typeof raw.memory.reviewedPredecessorVersion === 'string' && raw.memory.reviewedPredecessorVersion ? { reviewedPredecessorVersion: raw.memory.reviewedPredecessorVersion } : {}),
       provenance: { ...(isRecord(raw.memory.provenance) ? raw.memory.provenance : {}), spiffeId: context.lease.job.origin?.actorId ?? 'background', recordedAt: createdAt },
     } as any);
     const { id: _id, ...data } = memory;
