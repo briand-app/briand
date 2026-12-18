@@ -404,6 +404,7 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
 
   assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', true), false);
   assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my calendar app.', true), false);
   assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle.', true), false);
   assert.equal(requiresFreshRecordSaveForBuild('Create an interactive calendar from my saved events.', false), false);
   assert.equal(requiresFreshRecordSaveForBuild('Create a calendar from my saved events.', false), false);
@@ -412,6 +413,8 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(requiresFreshRecordSaveForBuild('Save these 3 events into an interactive calendar app.', false), true);
   assert.equal(requiresFreshRecordSaveForBuild('Add AAPL and NVDA to my watchlist and build a stock tracker.', false), true);
   assert.equal(requiresFreshRecordSaveForBuild('Add AAPL to my watchlist and update my stock app.', true), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Add the new conference to my calendar and update my Events app to show it.', true), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Schedule a dentist appointment tomorrow and update my Events app.', true), true);
   assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app and save my dentist appointment tomorrow at 2pm.', true), true);
 
   assert.equal(requestedAppChange('Build an app from my watchlist', false, false), true);
@@ -445,6 +448,51 @@ test('matchesPriorQueuedBuildIntent distinguishes distinct apps over identical c
   // Distinct apps over the exact same collection do NOT collapse:
   assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a Miami venue map.' }), false);
   assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a venue analytics breakdown chart.' }), false);
+  // Distinct apps of the SAME type over the same collection compare meaningful subjects first:
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
+      { explicitModules: [EVENTS], request: 'Family calendar' },
+    ),
+    false,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
+      { explicitModules: [EVENTS], request: 'Personal calendar' },
+    ),
+    false,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Build a work calendar for upcoming events.' },
+      { explicitModules: [EVENTS], request: 'Build a family calendar for upcoming events.' },
+    ),
+    false,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Art Basel talks calendar.' },
+      { explicitModules: [EVENTS], request: 'Art Basel parties calendar.' },
+    ),
+    false,
+  );
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Events calendar' },
+      { explicitModules: [EVENTS], request: 'Family calendar' },
+      'Build two separate calendars: one for work and one for family.',
+    ),
+    false,
+  );
+  // Same-subject reworded duplicate still collapses:
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
+      { explicitModules: [EVENTS], request: 'Create an interactive work calendar for my saved events.' },
+    ),
+    true,
+  );
   assert.equal(
     matchesPriorQueuedBuildIntent(
       { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Calendar of Art Basel talks.' },
@@ -1879,11 +1927,12 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
   const ledger = new BackgroundJobLedger({ path: join(f.dir, 'pr23-jobs.sqlite'), secret: 'pr23-review-regression-secret-32-bytes' });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
 
-  let mode: 'partial_reword_bypass' | 'missing_save_prereq' | 'two_distinct_apps' | 'turn1_save_only' | 'multiturn_prior_save_dismiss' | 'resumed_two_apps' | 'failed_build_status' | 'ordinary_revision_dark_mode' | 'ordinary_interactive_calendar' | 'cross_pass_calendar_then_map' = 'partial_reword_bypass';
+  let mode: 'partial_reword_bypass' | 'missing_save_prereq' | 'two_distinct_apps' | 'turn1_save_only' | 'multiturn_prior_save_dismiss' | 'resumed_two_apps' | 'failed_build_status' | 'ordinary_revision_dark_mode' | 'ordinary_interactive_calendar' | 'cross_pass_calendar_then_map' | 'record_dependent_revision' | 'cross_pass_work_then_family_calendar' = 'partial_reword_bypass';
   let eventsAllowed = false;
   let placesAllowed = false;
   const pass2AppResults: unknown[] = [];
   const crossPassResults: unknown[] = [];
+  const crossPassSameTypeResults: unknown[] = [];
   const observedResumes: string[] = [];
 
   const inference: InferenceProvider = {
@@ -1972,6 +2021,28 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
         await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Art Opening', startsAt: '2027-12-05T18:00:00-05:00', location: 'Wynwood' }] }, { signal, callId: 's-cp' });
         await appTool.execute({ modules: [EVENTS], request: 'Build an interactive calendar for these events.' }, { signal, callId: 'a-cp-cal' });
         return { content: 'Proposed event and calendar.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'record_dependent_revision') {
+        if (input.research === false) {
+          return { content: 'Finished handling conference save and Events app update.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        // Call app_build (revision with appId) BEFORE records_save on "Add the new conference to my calendar and update my Events app to show it."
+        await appTool.execute({ appId: 'app-existing-events123', modules: [EVENTS], request: 'Show the new conference in the Events app.' }, { signal, callId: 'a-rev-dep' });
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Cloud Conference', startsAt: '2027-12-10T09:00:00-05:00', location: 'Miami' }] }, { signal, callId: 's-rev-dep' });
+        return { content: 'Proposed conference event and Events app revision.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'cross_pass_work_then_family_calendar') {
+        if (input.research === false) {
+          const dupWork = await appTool.execute({ modules: [EVENTS], request: 'Interactive work calendar for my saved events.' }, { signal, callId: 'a-cp-work-dup' });
+          const familyCal = await appTool.execute({ modules: [EVENTS], request: 'Family calendar.' }, { signal, callId: 'a-cp-family' });
+          crossPassSameTypeResults.push(dupWork.result, familyCal.result);
+          return { content: 'Queued work and family calendars.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Team Offsite', startsAt: '2027-12-12T10:00:00-05:00', location: 'Austin' }] }, { signal, callId: 's-cp-wf' });
+        await appTool.execute({ modules: [EVENTS], request: 'Work calendar.' }, { signal, callId: 'a-cp-work' });
+        return { content: 'Proposed event and work calendar.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
       }
 
       // mode === 'two_distinct_apps': fresh pass requests two distinct apps over the same Events collection.
@@ -2169,6 +2240,58 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
     assert.equal((crossPassResults[0] as { status?: string })?.status, 'already_queued', 'reworded calendar duplicate still collapses across passes');
     assert.notEqual((crossPassResults[1] as { status?: string })?.status, 'already_queued', 'separate map app over the same Events collection must NOT collapse into calendar');
     assert.equal(childBuilds(j9.id).length, 2, 'calendar before approval + map after approval must produce two distinct builds');
+
+    // 9) P1: Record-dependent app revision ("Add the new conference to my calendar and update my Events app to show it.")
+    //    must wait for save approval and MUST NOT build if the save is dismissed, while building once approved.
+    mode = 'record_dependent_revision';
+    const j10 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Add the new conference to my calendar and update my Events app to show it.',
+      conversationKey: 'pr23-rec-dep-rev-dismiss-conv',
+    }, 'pr23-rec-dep-rev-dismiss');
+    await waitFor(j10.id, 'waiting_review');
+    assert.equal(childBuilds(j10.id).length, 0, 'record-dependent revision must produce 0 builds before save approval');
+    const r10 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j10.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r10.map(r => ({ reviewId: r.reviewId, verdict: 'dismissed' as const })),
+      'pr23-rec-dep-rev-dismiss-dec',
+    );
+    await waitFor(j10.id, 'succeeded');
+    assert.equal(childBuilds(j10.id).length, 0, 'record-dependent revision must produce 0 builds after save dismissal');
+
+    const j10b = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Add the new conference to my calendar and update my Events app to show it.',
+      conversationKey: 'pr23-rec-dep-rev-approve-conv',
+    }, 'pr23-rec-dep-rev-approve');
+    await waitFor(j10b.id, 'waiting_review');
+    assert.equal(childBuilds(j10b.id).length, 0, 'record-dependent revision waits before approval');
+    const r10b = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j10b.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r10b.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'pr23-rec-dep-rev-approve-dec',
+    );
+    await waitFor(j10b.id, 'succeeded');
+    assert.equal(childBuilds(j10b.id).length, 1, 'record-dependent revision starts once the conference save is approved');
+
+    // 10) P2: Distinct apps of the SAME type across the approval boundary ("Work calendar" vs "Family calendar")
+    //     must produce TWO builds, while a reworded "Work calendar" duplicate still collapses!
+    mode = 'cross_pass_work_then_family_calendar';
+    const j11 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save this event and build two separate interactive calendars: a work calendar and a family calendar.',
+      conversationKey: 'pr23-work-family-cal-conv',
+    }, 'pr23-work-family-cal');
+    await waitFor(j11.id, 'waiting_review');
+    const r11 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j11.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r11.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'pr23-work-family-cal-approve',
+    );
+    await waitFor(j11.id, 'succeeded');
+    assert.equal((crossPassSameTypeResults[0] as { status?: string })?.status, 'already_queued', 'reworded work calendar duplicate still collapses');
+    assert.notEqual((crossPassSameTypeResults[1] as { status?: string })?.status, 'already_queued', 'separate family calendar must NOT collapse into work calendar');
+    assert.equal(childBuilds(j11.id).length, 2, 'work calendar before approval + family calendar after approval must produce two distinct builds');
   } finally {
     await runner.close();
     ledger.close();

@@ -552,8 +552,8 @@ export function requestedAppChange(text: string, revising: boolean, hasAppContex
     if (/\b(?:app|apps|dapp|dapps|micro-dapp|micro-dapps|microapp|microapps|mini-app|mini\s+app|web\s+app|webapp|dashboard|tracker|viewer|website|application|tool|kanban|board|workspace|interface|portal|ui)\b/i.test(target)) return true;
     if (
       !isDisplayOnlyCommand &&
-      (/\b(?:interactive|live|personal|custom|standalone|web)\s+(?:[\w-]+\s+){0,2}(?:map|calendar|agenda|planner|explorer|visualizer|manager|gallery|organizer|showcase|schedule|itinerary)\b/i.test(target) ||
-        /\b(?:explorer|visualizer|gallery|showcase)\b/i.test(target))
+      (/\b(?:interactive|live|personal|custom|standalone|web)\s+(?:[\w-]+\s+){0,2}(?:maps?|calendars?|agendas?|planners?|explorers?|visualizers?|managers?|gallery|galleries|organizers?|showcases?|schedules?|itinerary|itineraries)\b/i.test(target) ||
+        /\b(?:explorers?|visualizers?|gallery|galleries|showcases?)\b/i.test(target))
     ) {
       return true;
     }
@@ -563,7 +563,7 @@ export function requestedAppChange(text: string, revising: boolean, hasAppContex
 }
 
 const EXPLICIT_RECORD_SAVE_VERB_RE = /^(?:save|remember|record|log|store|bookmark|catalog(?:ue)?)\b(?!\s+(?:the\s+|this\s+|that\s+|my\s+|our\s+)?(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|changes?|edits?|preview|version)\b)/i;
-const COLLECTION_ADD_TARGET_RE = /\b(?:to|in|into|on|under)\s+(?:my|the|our)\s+(?:[\w-]+\s+){0,2}(?:watchlist|watchlists|calendar|events?|places?|bookmarks?|notes?|tasks?|todos?|to-dos?|reminders?|expenses?|receipts?|recipes?|contacts?|goals?|habits?|portfolio|holdings?|positions?|accounts?|collection|collections|wallet|dwn)\b/i;
+const COLLECTION_ADD_TARGET_RE = /\b(?:to|in|into|on|under)\s+(?:my|the|our)\s+(?:[\w-]+\s+){0,2}(?:watchlist|watchlists|calendar|events?|places?|bookmarks?|notes?|tasks?|todos?|to-dos?|reminders?|expenses?|receipts?|recipes?|contacts?|goals?|habits?|portfolio|holdings?|positions?|accounts?|collection|collections|wallet|dwn)\b(?!\s+(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|dashboard|tracker|viewer|website|workspace|interface|portal|preview|ui)\b)/i;
 const BUILD_SAVE_NON_APP_ACTION_RE = /^(?:(?:add|track|watch|keep\s+track(?:\s+of)?|schedule)\b|(?!follow\s+up\b)follow\s+(?:this|that|these|those|them|the\s+(?:stock|ticker|company|companies))\b|put\s+(?:this|that|these|those|it|them|\S+(?:\s+\S+){0,5}\s+(?:in|into|on|under|to)\s+(?:my|the)\b)|(?:create|make)\s+(?:me\s+|us\s+)?(?:(?:a|an|some|the|my|\d+)\s+)?(?:\w+\s+){0,2}(?:event|events|task|tasks|todo|todos|to-do|to-dos|reminder|reminders|note|notes|bookmark|bookmarks|expense|expenses|watchlist|watchlists|entry|entries|record|records|holdings?|positions?)\b(?!\s+(?:app|apps|dapp|dapps|dashboard|tracker|board|website|tool|viewer|workspace|explorer|visualizer|portal|ui|interface)\b))/i;
 
 /**
@@ -581,11 +581,11 @@ export function requiresFreshRecordSaveForBuild(text: string, isRevision: boolea
     if (EXPLICIT_RECORD_SAVE_VERB_RE.test(action)) return true;
     if (watchlistCandidates(clause)) return true;
     if (appRevisionAddClause.test(action) || appViewCreateClause.test(action)) continue;
+    // Evaluate collection-targeted record additions (e.g. "Add the new conference to my calendar")
+    // BEFORE generic revision detection, while keeping appRevisionAddClause exclusions above intact.
+    if (/^add\b/i.test(action) && COLLECTION_ADD_TARGET_RE.test(action)) return true;
     if (requestedAppChange(clause, isRevision, false)) continue;
-    if (isRevision) {
-      if (/^add\b/i.test(action) && COLLECTION_ADD_TARGET_RE.test(action)) return true;
-      continue;
-    }
+    if (isRevision && /^add\b/i.test(action)) continue;
     if (BUILD_SAVE_NON_APP_ACTION_RE.test(action)) return true;
   }
   return false;
@@ -608,7 +608,7 @@ const APP_INTENT_STOPWORDS = new Set([
   'build', 'create', 'make', 'generate', 'design', 'turn', 'convert', 'craft', 'show', 'give', 'please', 'again', 'also',
   'app', 'apps', 'dapp', 'dapps', 'microapp', 'microdapp', 'webapp', 'application', 'tool', 'viewer', 'view', 'explorer',
   'tracker', 'dashboard', 'workspace', 'interface', 'portal', 'ui', 'website', 'organizer', 'manager', 'planner',
-  'interactive', 'live', 'personal', 'custom', 'standalone', 'web', 'new', 'simple', 'clean', 'modern', 'nice',
+  'interactive', 'live', 'custom', 'standalone', 'web', 'new', 'simple', 'clean', 'modern', 'nice',
   'saved', 'existing', 'stored', 'current', 'data', 'record', 'records', 'collection', 'collections', 'item', 'items',
   'event', 'events', 'place', 'places', 'bookmark', 'bookmarks', 'note', 'notes', 'task', 'tasks', 'stock', 'stocks',
   'expense', 'expenses', 'recipe', 'recipes', 'goal', 'goals', 'contact', 'contacts', 'file', 'files', 'receipt', 'receipts',
@@ -644,14 +644,17 @@ function extractIntentTokens(text: string): Set<string> {
   );
 }
 
+const MULTIPLE_APPS_REQUEST_RE = /\b(?:two|three|four|2|3|4|multiple|several|both|separate|distinct|different|another|second)\s+(?:[\w-]+\s+){0,3}(?:apps?|dapps?|micro-?apps?|micro-?dapps?|calendars?|maps?|dashboards?|trackers?|views?|boards?|tools?|workspaces?)\b|\b(?:and\s+(?:a|an)\s+(?:separate|second|different|distinct|another)\b)/i;
+
 /**
  * Decides whether a resumed Pass-2 `app_build` call is a reworded duplicate of an already-queued
  * Pass-1 build intent, rather than a genuinely distinct app over the same collections (e.g. a
- * calendar queued before approval vs a separate map requested afterward).
+ * calendar queued before approval vs a separate map, or a work calendar vs a family calendar).
  */
 export function matchesPriorQueuedBuildIntent(
   prior: { appId?: string; request?: string; explicitModules?: string[]; resolvedModules?: string[] },
   candidate: { appId?: string; request?: string; explicitModules?: string[] },
+  userText?: string,
 ): boolean {
   if (prior.appId !== candidate.appId) return false;
   if (candidate.explicitModules?.length) {
@@ -666,26 +669,33 @@ export function matchesPriorQueuedBuildIntent(
 
   const priorKinds = extractAppArchetypes(priorReq);
   const candKinds = extractAppArchetypes(candReq);
-  const sharedKinds = [...candKinds].filter(k => priorKinds.has(k));
-  if (priorKinds.size > 0 && candKinds.size > 0 && sharedKinds.length === 0) {
+  if (priorKinds.size > 0 && candKinds.size > 0 && ![...candKinds].some(k => priorKinds.has(k))) {
     return false;
   }
 
-  const priorTokens = extractIntentTokens(priorReq);
-  const candTokens = extractIntentTokens(candReq);
-  if (priorTokens.size === 0 || candTokens.size === 0) return true;
-
-  const shared = [...candTokens].filter(t => priorTokens.has(t)).length;
-  const overlap = shared / Math.min(priorTokens.size, candTokens.size);
-  if (overlap >= 0.4) return true;
-
-  if (sharedKinds.length > 0) {
-    const priorSubject = [...priorTokens].filter(t => !APP_ARCHETYPE_WORDS.has(t));
-    const candSubject = [...candTokens].filter(t => !APP_ARCHETYPE_WORDS.has(t));
-    if (priorSubject.length === 0 || candSubject.length === 0) return true;
-    return candSubject.some(t => priorSubject.includes(t));
+  // Compare meaningful subject terms BEFORE generic archetype overlap so distinct apps of the
+  // same type ("Work calendar" vs "Family calendar") never collapse on the shared word "calendar".
+  const priorSubject = [...extractIntentTokens(priorReq)].filter(t => !APP_ARCHETYPE_WORDS.has(t));
+  const candSubject = [...extractIntentTokens(candReq)].filter(t => !APP_ARCHETYPE_WORDS.has(t));
+  if (priorSubject.length === 0 && candSubject.length === 0) return true;
+  if (priorSubject.length === 0 || candSubject.length === 0) {
+    // When the user explicitly asked for separate apps and Pass 2 introduces a specific subject
+    // not present in a generic Pass 1 request, treat it as a distinct app.
+    if (priorSubject.length === 0 && candSubject.length > 0 && userText && MULTIPLE_APPS_REQUEST_RE.test(userText)) {
+      return false;
+    }
+    return true;
   }
-  return false;
+
+  const priorSet = new Set(priorSubject);
+  const candSet = new Set(candSubject);
+  let shared = 0;
+  for (const token of candSet) if (priorSet.has(token)) shared++;
+  if (shared === 0) return false;
+  // One subject set refining the other with zero conflicting subject terms is a rewording.
+  if (shared === priorSet.size || shared === candSet.size) return true;
+  const union = priorSet.size + candSet.size - shared;
+  return shared / union >= 0.6;
 }
 
 /** Exhaustive status phrasing for resumed turn settlement summaries. */
@@ -2628,7 +2638,7 @@ export class BackgroundChatService {
                 item.status === 'queued' &&
                 Boolean(item.jobId) &&
                 priorQueuedAppBuildIds.has(item.id) &&
-                matchesPriorQueuedBuildIntent(item, { appId, request: reqText, explicitModules }),
+                matchesPriorQueuedBuildIntent(item, { appId, request: reqText, explicitModules }, input.text),
               );
               if (matchingQueued?.jobId) {
                 return { result: { status: 'already_queued', jobId: matchingQueued.jobId, job: this.workspace.coordinator.jobs.get(owner, matchingQueued.jobId), message: 'This app build is already queued for those collections.' } };
