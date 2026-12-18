@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
-import { combinedWait, confirmedWatchlistAnswer, isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, requestedAppChange, requestedPublication } from './background-chat.js';
+import { combinedWait, confirmedWatchlistAnswer, describeAppBuildStatusForResume, isSimpleGeneralTurn, matchesPriorQueuedBuildIntent, needsDeepReasoning, needsLiveWebLookup, requestedAppChange, requestedPublication, requiresFreshRecordSaveForBuild } from './background-chat.js';
 import { moduleDirectory } from '@briand/shared/module-directory';
 import { ATTACHMENT_PROTOCOL_URI, AttachmentProtocol } from '@briand/shared/attachment-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
@@ -396,9 +396,30 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(isExplicitSaveRequest('I paid $40 for lunch today.'), false);
   assert.equal(isExplicitSaveRequest("Find them, don't save them."), false);
 
+  assert.equal(isDirectRecordRequest('Add a dark mode toggle to my Events app.'), false);
+  assert.equal(isExplicitSaveRequest('Add a dark mode toggle to my Events app.'), false);
+  assert.equal(isExplicitSaveRequest('Add a search bar and dark mode toggle to my Events app.'), false);
+  assert.equal(isExplicitSaveRequest('Create an interactive calendar from my saved events.'), false);
+  assert.equal(isExplicitSaveRequest('Create a calendar from my saved events.'), false);
+
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', true), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle.', true), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Create an interactive calendar from my saved events.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Create a calendar from my saved events.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Build two separate apps for my events: an upcoming agenda and a venue breakdown.', false), false);
+  assert.equal(requiresFreshRecordSaveForBuild('Save these 3 events and build an interactive calendar app.', false), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Save these 3 events into an interactive calendar app.', false), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Add AAPL and NVDA to my watchlist and build a stock tracker.', false), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Add AAPL to my watchlist and update my stock app.', true), true);
+  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app and save my dentist appointment tomorrow at 2pm.', true), true);
+
   assert.equal(requestedAppChange('Build an app from my watchlist', false, false), true);
   assert.equal(requestedAppChange('Build an interactive map app', false, false), true);
   assert.equal(requestedAppChange('Build me an interactive calendar for my events', false, false), true);
+  assert.equal(requestedAppChange('Create an interactive calendar from my saved events.', false, false), true);
+  assert.equal(requestedAppChange('Add a dark mode toggle to my Events app.', true, false), true);
+  assert.equal(requestedAppChange('Would you add a dark mode toggle to my Events app?', true, false), true);
   assert.equal(requestedAppChange('Create a venue explorer for my saved places', false, false), true);
   assert.equal(requestedAppChange('Make one from my bookmarks', false, true), true);
   assert.equal(requestedAppChange('Turn these into an interactive workspace', false, true), true);
@@ -408,6 +429,61 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(requestedAppChange("Don't build an interactive map", false, true), false);
   assert.equal(requestedAppChange('Show me it', false, true), false);
   assert.equal(requestedAppChange('Revise the filters', true, true), true);
+});
+
+test('matchesPriorQueuedBuildIntent distinguishes distinct apps over identical collections while collapsing reworded duplicates', () => {
+  const EVENTS = 'https://enbox.id/modules/events/v1';
+  const PLACES = 'https://enbox.id/modules/places/v1';
+  const priorCalendar = { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Build a Miami events calendar.' };
+
+  // Reworded duplicates of the same calendar collapse:
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a Miami events calendar again.' }), true);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Create an interactive schedule for my events.' }), true);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS] }), true);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, {}), true);
+
+  // Distinct apps over the exact same collection do NOT collapse:
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a Miami venue map.' }), false);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a venue analytics breakdown chart.' }), false);
+  assert.equal(
+    matchesPriorQueuedBuildIntent(
+      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Calendar of Art Basel talks.' },
+      { explicitModules: [EVENTS], request: 'Calendar of family birthdays.' },
+    ),
+    false,
+  );
+  // Different modules or different appId never collapse:
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS, PLACES], request: 'Build a Miami events calendar.' }), false);
+  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { appId: 'app-existing123', explicitModules: [EVENTS], request: 'Build a Miami events calendar.' }), false);
+});
+
+test('describeAppBuildStatusForResume maps every BackgroundJobStatus exhaustively without misreporting waiting_configuration as building', () => {
+  const allStatuses = [
+    'queued',
+    'running',
+    'waiting_permission',
+    'waiting_review',
+    'waiting_configuration',
+    'succeeded',
+    'failed',
+    'cancelled',
+  ] as const;
+
+  const outputs = Object.fromEntries(
+    allStatuses.map(status => [status, describeAppBuildStatusForResume(status, status === 'failed' || status === 'waiting_configuration' ? 'missing key' : undefined)]),
+  );
+  assert.match(outputs.queued, /building/i);
+  assert.match(outputs.running, /building/i);
+  assert.match(outputs.succeeded, /preview is ready/i);
+  assert.match(outputs.waiting_permission, /waiting for a quick decision/i);
+  assert.match(outputs.waiting_review, /waiting for a quick decision/i);
+  assert.match(outputs.waiting_configuration, /server configuration/i);
+  assert.match(outputs.waiting_configuration, /missing key/i);
+  assert.doesNotMatch(outputs.waiting_configuration, /confirm the app preview is building/i);
+  assert.match(outputs.failed, /failed \(missing key\)/i);
+  assert.doesNotMatch(outputs.failed, /building/i);
+  assert.match(outputs.cancelled, /cancelled/i);
+  assert.doesNotMatch(outputs.cancelled, /building/i);
 });
 
 test('explicit non-prefix saves pass directRequest and app_build falls back to confirmed conversation receipts', async () => {
@@ -1803,10 +1879,11 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
   const ledger = new BackgroundJobLedger({ path: join(f.dir, 'pr23-jobs.sqlite'), secret: 'pr23-review-regression-secret-32-bytes' });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
 
-  let mode: 'partial_reword_bypass' | 'missing_save_prereq' | 'two_distinct_apps' | 'turn1_save_only' | 'multiturn_prior_save_dismiss' | 'resumed_two_apps' | 'failed_build_status' = 'partial_reword_bypass';
+  let mode: 'partial_reword_bypass' | 'missing_save_prereq' | 'two_distinct_apps' | 'turn1_save_only' | 'multiturn_prior_save_dismiss' | 'resumed_two_apps' | 'failed_build_status' | 'ordinary_revision_dark_mode' | 'ordinary_interactive_calendar' | 'cross_pass_calendar_then_map' = 'partial_reword_bypass';
   let eventsAllowed = false;
   let placesAllowed = false;
   const pass2AppResults: unknown[] = [];
+  const crossPassResults: unknown[] = [];
   const observedResumes: string[] = [];
 
   const inference: InferenceProvider = {
@@ -1872,6 +1949,29 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
         await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Failed Build Event', startsAt: '2027-12-01T10:00:00-04:00', location: 'SF' }] }, { signal, callId: 's-fb' });
         await appTool.execute({ modules: [EVENTS], request: 'Failing app.' }, { signal, callId: 'a-fb' });
         return { content: 'Proposed event and app.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'ordinary_revision_dark_mode') {
+        await appTool.execute({ appId: 'app-existing-events123', modules: [EVENTS], request: 'Add a dark mode toggle.' }, { signal, callId: 'a-darkmode' });
+        return { content: 'Started revising your Events app with dark mode.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'ordinary_interactive_calendar') {
+        await appTool.execute({ modules: [EVENTS], request: 'Create an interactive calendar from saved events.' }, { signal, callId: 'a-cal' });
+        return { content: 'Started building your interactive calendar.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+      }
+
+      if (mode === 'cross_pass_calendar_then_map') {
+        if (input.research === false) {
+          // Pass 2 tries both a reworded duplicate of the calendar (must collapse) AND a distinct map (must build!).
+          const dup = await appTool.execute({ modules: [EVENTS], request: 'Create an interactive calendar for the saved events.' }, { signal, callId: 'a-cp-dup' });
+          const map = await appTool.execute({ modules: [EVENTS], request: 'Build a Miami venue map showing these events.' }, { signal, callId: 'a-cp-map' });
+          crossPassResults.push(dup.result, map.result);
+          return { content: 'Calendar and map queued.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
+        }
+        await saveTool.execute({ module: EVENTS, path: 'event', records: [{ title: 'Art Opening', startsAt: '2027-12-05T18:00:00-05:00', location: 'Wynwood' }] }, { signal, callId: 's-cp' });
+        await appTool.execute({ modules: [EVENTS], request: 'Build an interactive calendar for these events.' }, { signal, callId: 'a-cp-cal' });
+        return { content: 'Proposed event and calendar.', model: 'pr23-test', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, subagents: [], durationMs: 2, generationIds: [], finishReason: 'stop', toolRuns: [], actions: [] };
       }
 
       // mode === 'two_distinct_apps': fresh pass requests two distinct apps over the same Events collection.
@@ -2032,6 +2132,43 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
       assert.doesNotMatch(observedResumes[0], /confirm the app preview is building/i);
       assert.match(observedResumes[0], /app build failed/i);
     }
+
+    // 7) P1 #1a & #1b: Ordinary app revisions and app creations over saved records must NOT require a fresh record save.
+    runner.register('apps.build', async () => ({ result: { ok: true } }));
+    mode = 'ordinary_revision_dark_mode';
+    const j7 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Add a dark mode toggle to my Events app.',
+      conversationKey: 'pr23-ordinary-darkmode-conv',
+    }, 'pr23-ordinary-darkmode');
+    await waitFor(j7.id, 'succeeded');
+    assert.equal(childBuilds(j7.id).length, 1, 'ordinary app revision ("Add a dark mode toggle to my Events app.") must queue a build without requiring records_save');
+
+    mode = 'ordinary_interactive_calendar';
+    const j8 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Create an interactive calendar from my saved events.',
+      conversationKey: 'pr23-ordinary-calendar-conv',
+    }, 'pr23-ordinary-calendar');
+    await waitFor(j8.id, 'succeeded');
+    assert.equal(childBuilds(j8.id).length, 1, 'ordinary app creation ("Create an interactive calendar from my saved events.") must queue a build without requiring records_save');
+
+    // 8) P2 #3: A calendar queued before approval and a separate map requested afterward over the SAME Events collection
+    //    must produce TWO builds, while a reworded calendar duplicate still collapses!
+    mode = 'cross_pass_calendar_then_map';
+    const j9 = workspace.submit(f.owner.did.uri, 'assistant.turn', {
+      text: 'Save this event and build an interactive calendar and a venue map.',
+      conversationKey: 'pr23-cross-pass-two-apps-conv',
+    }, 'pr23-cross-pass-two-apps');
+    await waitFor(j9.id, 'waiting_review');
+    const r9 = (await workspace.reviews(f.owner.did.uri)).filter(r => r.jobId === j9.id);
+    await workspace.decideReviews(
+      f.owner.did.uri,
+      r9.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'pr23-cross-pass-approve',
+    );
+    await waitFor(j9.id, 'succeeded');
+    assert.equal((crossPassResults[0] as { status?: string })?.status, 'already_queued', 'reworded calendar duplicate still collapses across passes');
+    assert.notEqual((crossPassResults[1] as { status?: string })?.status, 'already_queued', 'separate map app over the same Events collection must NOT collapse into calendar');
+    assert.equal(childBuilds(j9.id).length, 2, 'calendar before approval + map after approval must produce two distinct builds');
   } finally {
     await runner.close();
     ledger.close();

@@ -36,7 +36,7 @@ import { cropNormalizedPortrait, portraitFilename } from './image-crop.js';
 import { IMAGE_ASPECT_RATIOS, ImageGenerationError, type ImageAspectRatio, type ImageGenerator } from './image-generation.js';
 import type { CodeSandboxRunner } from './code-sandbox.js';
 import type { SafetyChecker } from './safety-classifier.js';
-import type { JobProgressStep } from '@briand/shared/background-jobs';
+import type { BackgroundJobStatus, JobProgressStep } from '@briand/shared/background-jobs';
 import { JobExecutionError, JobWaitError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { AttachmentAnalysisError, type AttachmentAnalyzer } from './media-analysis.js';
@@ -45,7 +45,7 @@ import { withUsageScope } from './usage-meter.js';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { GuardedInferenceProvider } from './policy.js';
-import { isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest, standaloneWatchlistSymbols, watchlistCandidates, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
+import { appRevisionAddClause, appViewCreateClause, isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest, isNegatedSaveClause, isSelfAdviceQuestion, splitRequestClauses, standaloneWatchlistSymbols, stripSavePrefix, watchlistCandidates, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
 import { MAX_CAPTURE_BATCH_RECORDS, type CaptureInput, type CaptureRunOptions } from './capture-service.js';
 import { completeDateTimes, knownTimeZone } from './record-repair.js';
 import { validateImportedSchema } from './schema-validation.js';
@@ -559,7 +559,157 @@ export function requestedAppChange(text: string, revising: boolean, hasAppContex
     }
     if (hasAppContext && !isDisplayOnlyCommand && /^\s*(?:me\s+)?(?:one|it|that|this)(?:\s+(?:please|now|(?:for|from|with|using|out\s+of)\b[^.!?]*))?[.!]?$/i.test(target)) return true;
   }
-  return revising && /^(?:please\s+)?(?:(?:can|could)\s+(?:you|we)\s+)?(?:revise|update|edit|redesign|improve|add|remove|change|fix)\b/i.test(request);
+  return revising && /^(?:please\s+)?(?:(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?\s+|i(?:['’]d|\s+would)?\s+(?:like|want|need)(?:\s+(?:for\s+)?you)?\s+to\s+|(?:let['’]s|we\s+should)\s+)?(?:revise|update|edit|redesign|improve|add|remove|change|fix|switch|tweak|polish|adjust|move|rename|hide|enable|disable)\b/i.test(request);
+}
+
+const EXPLICIT_RECORD_SAVE_VERB_RE = /^(?:save|remember|record|log|store|bookmark|catalog(?:ue)?)\b(?!\s+(?:the\s+|this\s+|that\s+|my\s+|our\s+)?(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|changes?|edits?|preview|version)\b)/i;
+const COLLECTION_ADD_TARGET_RE = /\b(?:to|in|into|on|under)\s+(?:my|the|our)\s+(?:[\w-]+\s+){0,2}(?:watchlist|watchlists|calendar|events?|places?|bookmarks?|notes?|tasks?|todos?|to-dos?|reminders?|expenses?|receipts?|recipes?|contacts?|goals?|habits?|portfolio|holdings?|positions?|accounts?|collection|collections|wallet|dwn)\b/i;
+const BUILD_SAVE_NON_APP_ACTION_RE = /^(?:(?:add|track|watch|keep\s+track(?:\s+of)?|schedule)\b|(?!follow\s+up\b)follow\s+(?:this|that|these|those|them|the\s+(?:stock|ticker|company|companies))\b|put\s+(?:this|that|these|those|it|them|\S+(?:\s+\S+){0,5}\s+(?:in|into|on|under|to)\s+(?:my|the)\b)|(?:create|make)\s+(?:me\s+|us\s+)?(?:(?:a|an|some|the|my|\d+)\s+)?(?:\w+\s+){0,2}(?:event|events|task|tasks|todo|todos|to-do|to-dos|reminder|reminders|note|notes|bookmark|bookmarks|expense|expenses|watchlist|watchlists|entry|entries|record|records|holdings?|positions?)\b(?!\s+(?:app|apps|dapp|dapps|dashboard|tracker|board|website|tool|viewer|workspace|explorer|visualizer|portal|ui|interface)\b))/i;
+
+/**
+ * Returns true only when the user explicitly requested saving new records in this turn
+ * alongside an app build or revision — separate from ordinary app creation ("Create an
+ * interactive calendar from my saved events.") and app revisions ("Add a dark mode toggle
+ * to my Events app.").
+ */
+export function requiresFreshRecordSaveForBuild(text: string, isRevision: boolean): boolean {
+  if (isSelfAdviceQuestion(text)) return false;
+  for (const clause of splitRequestClauses(text)) {
+    if (isNegatedSaveClause(clause)) continue;
+    const action = stripSavePrefix(clause);
+    if (!action) continue;
+    if (EXPLICIT_RECORD_SAVE_VERB_RE.test(action)) return true;
+    if (watchlistCandidates(clause)) return true;
+    if (appRevisionAddClause.test(action) || appViewCreateClause.test(action)) continue;
+    if (requestedAppChange(clause, isRevision, false)) continue;
+    if (isRevision) {
+      if (/^add\b/i.test(action) && COLLECTION_ADD_TARGET_RE.test(action)) return true;
+      continue;
+    }
+    if (BUILD_SAVE_NON_APP_ACTION_RE.test(action)) return true;
+  }
+  return false;
+}
+
+const APP_INTENT_ARCHETYPES: ReadonlyArray<readonly [string, RegExp]> = [
+  ['calendar', /\b(?:calendar|calendars|agenda|agendas|schedule|schedules|timeline|timelines|itinerary|itineraries)\b/i],
+  ['map', /\b(?:map|maps|pins?|geo|leaflet|locations?\s+map|venue\s+map)\b/i],
+  ['analytics', /\b(?:chart|charts|analytics|stats|statistics|breakdown|metrics|insights|report|reports|graph|graphs)\b/i],
+  ['kanban', /\b(?:kanban|board|boards|columns?)\b/i],
+  ['table', /\b(?:table|tables|spreadsheet|grid|ledger|log)\b/i],
+  ['gallery', /\b(?:gallery|cards?|showcase|catalog|catalogue|photos?|album)\b/i],
+  ['budget', /\b(?:budget|spending|cash\s*flow|net\s*worth|calculator|forecast)\b/i],
+  ['checklist', /\b(?:checklist|todo|to-do|habit|habits)\b/i],
+];
+
+const APP_INTENT_STOPWORDS = new Set([
+  'a', 'an', 'the', 'my', 'our', 'your', 'this', 'that', 'these', 'those', 'it', 'them',
+  'for', 'from', 'with', 'using', 'into', 'onto', 'over', 'of', 'to', 'in', 'on', 'at', 'by', 'as', 'and', 'or', 'but',
+  'build', 'create', 'make', 'generate', 'design', 'turn', 'convert', 'craft', 'show', 'give', 'please', 'again', 'also',
+  'app', 'apps', 'dapp', 'dapps', 'microapp', 'microdapp', 'webapp', 'application', 'tool', 'viewer', 'view', 'explorer',
+  'tracker', 'dashboard', 'workspace', 'interface', 'portal', 'ui', 'website', 'organizer', 'manager', 'planner',
+  'interactive', 'live', 'personal', 'custom', 'standalone', 'web', 'new', 'simple', 'clean', 'modern', 'nice',
+  'saved', 'existing', 'stored', 'current', 'data', 'record', 'records', 'collection', 'collections', 'item', 'items',
+  'event', 'events', 'place', 'places', 'bookmark', 'bookmarks', 'note', 'notes', 'task', 'tasks', 'stock', 'stocks',
+  'expense', 'expenses', 'recipe', 'recipes', 'goal', 'goals', 'contact', 'contacts', 'file', 'files', 'receipt', 'receipts',
+]);
+
+const APP_ARCHETYPE_WORDS = new Set([
+  'calendar', 'calendars', 'agenda', 'agendas', 'schedule', 'schedules', 'timeline', 'timelines', 'itinerary', 'itineraries',
+  'map', 'maps', 'pin', 'pins', 'geo', 'leaflet',
+  'chart', 'charts', 'analytics', 'stats', 'statistics', 'breakdown', 'metrics', 'insights', 'report', 'reports', 'graph', 'graphs',
+  'kanban', 'board', 'boards', 'column', 'columns',
+  'table', 'tables', 'spreadsheet', 'grid', 'ledger', 'log',
+  'gallery', 'card', 'cards', 'showcase', 'catalog', 'catalogue', 'photo', 'photos', 'album',
+  'budget', 'spending', 'calculator', 'forecast',
+  'checklist', 'todo', 'habit', 'habits',
+]);
+
+function extractAppArchetypes(text: string): Set<string> {
+  const kinds = new Set<string>();
+  for (const [kind, re] of APP_INTENT_ARCHETYPES) {
+    if (re.test(text)) kinds.add(kind);
+  }
+  return kinds;
+}
+
+function extractIntentTokens(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(token => token.length >= 2 && !APP_INTENT_STOPWORDS.has(token)),
+  );
+}
+
+/**
+ * Decides whether a resumed Pass-2 `app_build` call is a reworded duplicate of an already-queued
+ * Pass-1 build intent, rather than a genuinely distinct app over the same collections (e.g. a
+ * calendar queued before approval vs a separate map requested afterward).
+ */
+export function matchesPriorQueuedBuildIntent(
+  prior: { appId?: string; request?: string; explicitModules?: string[]; resolvedModules?: string[] },
+  candidate: { appId?: string; request?: string; explicitModules?: string[] },
+): boolean {
+  if (prior.appId !== candidate.appId) return false;
+  if (candidate.explicitModules?.length) {
+    const resolved = prior.resolvedModules ?? prior.explicitModules ?? [];
+    if (resolved.length !== candidate.explicitModules.length || !candidate.explicitModules.every(m => resolved.includes(m))) {
+      return false;
+    }
+  }
+  const priorReq = prior.request?.trim() ?? '';
+  const candReq = candidate.request?.trim() ?? '';
+  if (!priorReq || !candReq) return true;
+
+  const priorKinds = extractAppArchetypes(priorReq);
+  const candKinds = extractAppArchetypes(candReq);
+  const sharedKinds = [...candKinds].filter(k => priorKinds.has(k));
+  if (priorKinds.size > 0 && candKinds.size > 0 && sharedKinds.length === 0) {
+    return false;
+  }
+
+  const priorTokens = extractIntentTokens(priorReq);
+  const candTokens = extractIntentTokens(candReq);
+  if (priorTokens.size === 0 || candTokens.size === 0) return true;
+
+  const shared = [...candTokens].filter(t => priorTokens.has(t)).length;
+  const overlap = shared / Math.min(priorTokens.size, candTokens.size);
+  if (overlap >= 0.4) return true;
+
+  if (sharedKinds.length > 0) {
+    const priorSubject = [...priorTokens].filter(t => !APP_ARCHETYPE_WORDS.has(t));
+    const candSubject = [...candTokens].filter(t => !APP_ARCHETYPE_WORDS.has(t));
+    if (priorSubject.length === 0 || candSubject.length === 0) return true;
+    return candSubject.some(t => priorSubject.includes(t));
+  }
+  return false;
+}
+
+/** Exhaustive status phrasing for resumed turn settlement summaries. */
+export function describeAppBuildStatusForResume(status: BackgroundJobStatus, errorMessage?: string): string {
+  switch (status) {
+    case 'succeeded':
+      return 'confirm the app preview is ready';
+    case 'queued':
+    case 'running':
+      return 'confirm the app preview is building';
+    case 'waiting_review':
+    case 'waiting_permission':
+      return 'note that the app build is waiting for a quick decision on the app card';
+    case 'waiting_configuration':
+      return `state plainly that the app build is paused waiting for server configuration${errorMessage ? ` (${errorMessage})` : ''} before it can continue while keeping saved records intact`;
+    case 'failed':
+      return `state plainly that the app build failed${errorMessage ? ` (${errorMessage})` : ''} while keeping saved records intact`;
+    case 'cancelled':
+      return 'state plainly that the app build was cancelled while keeping saved records intact';
+    default: {
+      const _exhaustive: never = status;
+      throw new Error(`Unhandled background job status: ${String(_exhaustive)}`);
+    }
+  }
 }
 
 function workspaceAnswer(content: string): InferenceResult {
@@ -2474,14 +2624,12 @@ export class BackgroundChatService {
             // queued BEFORE this pass started (or a partial-approval block awaiting the user's decision),
             // without suppressing two distinct apps requested together within the same pass.
             if (state.resumedFromWait) {
-              const matchingQueued = existingList.find(item => {
-                if (item.status !== 'queued' || !item.jobId) return false;
-                if (!priorQueuedAppBuildIds.has(item.id)) return false;
-                if (item.appId !== appId) return false;
-                if (!explicitModules) return true;
-                const resolved = item.resolvedModules ?? item.explicitModules ?? [];
-                return resolved.length === explicitModules.length && explicitModules.every(m => resolved.includes(m));
-              });
+              const matchingQueued = existingList.find(item =>
+                item.status === 'queued' &&
+                Boolean(item.jobId) &&
+                priorQueuedAppBuildIds.has(item.id) &&
+                matchesPriorQueuedBuildIntent(item, { appId, request: reqText, explicitModules }),
+              );
               if (matchingQueued?.jobId) {
                 return { result: { status: 'already_queued', jobId: matchingQueued.jobId, job: this.workspace.coordinator.jobs.get(owner, matchingQueued.jobId), message: 'This app build is already queued for those collections.' } };
               }
@@ -2525,7 +2673,9 @@ export class BackgroundChatService {
             }
             // In an explicit save+build turn, NEVER let a prior turn's save bypass this turn's save
             // prerequisite: if no relevant save has run in this turn yet, defer until end-of-pass.
-            if (isExplicitSaveRequest(input.text) && relevantSaveKeys.length === 0) {
+            // Ordinary app creation ("Create an interactive calendar from my saved events.") and
+            // app revisions ("Add a dark mode toggle to my Events app.") do NOT require fresh saves.
+            if (requiresFreshRecordSaveForBuild(input.text, Boolean(appId)) && relevantSaveKeys.length === 0) {
               intent.awaitEndOfPass = true;
               intent.requiresSave = true;
               existingList.push(intent);
@@ -3836,16 +3986,7 @@ export class BackgroundChatService {
               if (build.status === 'queued' && build.jobId) {
                 const liveJob = this.workspace.coordinator.jobs.get(owner, build.jobId);
                 const liveStatus = liveJob?.status ?? 'queued';
-                const buildOutcomePrompt =
-                  liveStatus === 'succeeded'
-                    ? 'confirm the app preview is ready'
-                    : liveStatus === 'failed'
-                      ? `state plainly that the app build failed${liveJob?.error?.message ? ` (${liveJob.error.message})` : ''} while keeping saved records intact`
-                      : liveStatus === 'cancelled'
-                        ? 'state plainly that the app build was cancelled while keeping saved records intact'
-                        : liveStatus === 'waiting_review' || liveStatus === 'waiting_permission'
-                          ? 'note that the app build is waiting for a quick decision on the app card'
-                          : 'confirm the app preview is building';
+                const buildOutcomePrompt = describeAppBuildStatusForResume(liveStatus, liveJob?.error?.message);
                 parts.push(`App build status: ${liveStatus} (jobId: ${build.jobId}). Do NOT call app_build again for this request; ${buildOutcomePrompt} and refer to the app card for live status.`);
               } else if (build.status === 'skipped_dismissed') {
                 parts.push('App build status: not started because the records required for the app were dismissed. Do not call app_build.');

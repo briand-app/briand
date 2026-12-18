@@ -11,7 +11,7 @@ import {
   type AppVisualQaStatus,
   type RuntimeModuleBundle,
 } from '@briand/shared/app-artifacts';
-import type { AppBuildInput, PersonalApp, PersonalAppManifest, PersonalAppVersion } from '@briand/shared/personal-apps';
+import type { AppBuildInput, AppRevisionAccess, PersonalApp, PersonalAppManifest, PersonalAppVersion } from '@briand/shared/personal-apps';
 import { appModuleSelectionIssue, appPathParent, reachableAppPaths, MAX_APP_REQUEST_LENGTH, PERSONAL_APP_RUNTIME_VERSION } from '@briand/shared/personal-apps';
 import { FILES_PROTOCOL_URI, moduleUsesFileLinks } from '@briand/shared/files-protocol';
 import { APP_MODEL_VARIANT_ID_PATTERN, type AppModelVariant } from '@briand/shared/app-model-variants';
@@ -291,10 +291,13 @@ function sourceExample(value: unknown, depth = 0): unknown {
   if (isRecord(value)) return Object.fromEntries(Object.entries(value).slice(0, 40).map(([key, item]) => [key, sourceExample(item, depth + 1)]));
   return typeof value === 'string' ? value.slice(0, 600) : value;
 }
+const REVISION_ACCESS_MODES = new Set<AppRevisionAccess>(['keep', 'allow-added', 'automatic', 'read-only']);
+
 export function validateAppBuild(value: unknown, acceptRecordedApprovals = false): AppBuildInput & { request: string } {
   if (!isRecord(value) || !Array.isArray(value.modules) || value.modules.length < 1 || value.modules.some(uri => typeof uri !== 'string' || uri.length > 2048 || !uri.startsWith('https://'))) throw new JobExecutionError('INVALID_APP_REQUEST', 'Select at least one data module.', false);
   if (value.request !== undefined && (typeof value.request !== 'string' || value.request.length > MAX_APP_REQUEST_LENGTH)) throw new JobExecutionError('INVALID_APP_REQUEST', 'Use a description of up to 4,000 characters.', false);
   if ((value.appId !== undefined && (typeof value.appId !== 'string' || !appIdPattern.test(value.appId))) || (value.publish !== undefined && typeof value.publish !== 'boolean') || (value.interactive !== undefined && typeof value.interactive !== 'boolean' && value.interactive !== 'auto')) throw new JobExecutionError('INVALID_APP_REQUEST', 'Invalid app build options.', false);
+  if (value.revisionAccess !== undefined && (typeof value.revisionAccess !== 'string' || !REVISION_ACCESS_MODES.has(value.revisionAccess as AppRevisionAccess))) throw new JobExecutionError('INVALID_APP_REQUEST', 'Invalid app revision access option.', false);
   const request = value.request?.trim() || (value.appId
     ? 'Adapt the current app to the selected modules. Preserve its existing features where they fit the selected data and access.'
     : '');
@@ -305,7 +308,7 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
   const context = appContext(value.context);
   // A collection can launch the creator even if the user replaces it in their selection.
   if (context?.buildJobId) throw new JobExecutionError('INVALID_APP_CONTEXT', 'A build cannot refer to another build as its origin.', false);
-  return { request, modules: [...new Set(value.modules)] as string[], ...(value.appId ? { appId: value.appId } : {}), ...(typeof value.suggestionId === 'string' ? { suggestionId: value.suggestionId.slice(0, 160) } : {}), publish: value.publish === true, ...(value.interactive === true || value.interactive === false || value.interactive === 'auto' ? { interactive: value.interactive } : {}), ...(value.writeModules !== undefined ? { writeModules: [...new Set(value.writeModules)] as string[] } : {}), ...(context ? { context } : {}), ...(value.clarifications ? { clarifications: value.clarifications } : {}), ...(value.modelVariant ? { modelVariant: value.modelVariant } : {}), ...(acceptRecordedApprovals && Array.isArray(value.approvedSourceBindings) ? { approvedSourceBindings: value.approvedSourceBindings.filter((key: unknown) => typeof key === 'string') } : {}) };
+  return { request, modules: [...new Set(value.modules)] as string[], ...(value.appId ? { appId: value.appId } : {}), ...(typeof value.suggestionId === 'string' ? { suggestionId: value.suggestionId.slice(0, 160) } : {}), publish: value.publish === true, ...(value.interactive === true || value.interactive === false || value.interactive === 'auto' ? { interactive: value.interactive } : {}), ...(value.writeModules !== undefined ? { writeModules: [...new Set(value.writeModules)] as string[] } : {}), ...(value.revisionAccess ? { revisionAccess: value.revisionAccess as AppRevisionAccess } : {}), ...(context ? { context } : {}), ...(value.clarifications ? { clarifications: value.clarifications } : {}), ...(value.modelVariant ? { modelVariant: value.modelVariant } : {}), ...(acceptRecordedApprovals && Array.isArray(value.approvedSourceBindings) ? { approvedSourceBindings: value.approvedSourceBindings.filter((key: unknown) => typeof key === 'string') } : {}) };
 }
 export class MicroAppService {
   private readonly appLocks = new Map<string, Promise<void>>();
@@ -579,41 +582,94 @@ export class MicroAppService {
         }
         return cachedPreviousSource;
       };
-      // Separate write and delete eligibility so revising with "Keep current access" (writeModules omitted)
-      // preserves exact existing write, delete-only, and read-only bindings (including parent modules)
-      // without promoting delete-only or read-only collections to write.
-      const keepExistingRevisionAccess = Boolean(state.previous && input.writeModules === undefined);
-      const previousDeleteOnlyModules = state.previous
+      // Preserve existing per-operation permissions independently across revisions:
+      // - 'read-only' (or writeModules: []): no writes or deletes anywhere.
+      // - 'keep' (or omitted revisionAccess + omitted writeModules on a revision): exact existing write & delete
+      //   bindings only; newly added collections stay read-only and existing read-only parents never expand.
+      // - 'allow-added': exact existing write & delete bindings preserved independently (an existing ['read', 'write']
+      //   never gains 'delete', an existing ['read', 'delete'] never gains 'write', existing read-only never expands),
+      //   while newly added collections become eligible for write and delete.
+      // - 'automatic': reconsider write & delete across all selected collections based on app features.
+      // - Legacy/API revisions omitting revisionAccess while passing non-empty writeModules: honor writeModules for
+      //   writes, preserve exact prior delete permissions for existing bindings (never expanding ['read', 'write'] to
+      //   include 'delete'), and allow write+delete on newly added or newly write-enabled collections.
+      const previousBindingsByModule = new Map(
+        (state.previous?.manifest.bindings ?? []).map(binding => [binding.module, binding.permissions]),
+      );
+      const previousExistingWrites = state.previous
         ? state.previous.manifest.bindings
-            .filter(binding => binding.permissions.includes('delete') && !binding.permissions.includes('write'))
+            .filter(binding => binding.permissions.includes('write') && input.modules.includes(binding.module))
             .map(binding => binding.module)
         : [];
-      const previousReadOnlyModules = new Set(
+      const previousExistingDeletes = state.previous
+        ? state.previous.manifest.bindings
+            .filter(binding => binding.permissions.includes('delete') && input.modules.includes(binding.module))
+            .map(binding => binding.module)
+        : [];
+      const previousNonWritableModules = new Set(
         state.previous
           ? state.previous.manifest.bindings
               .filter(binding => !binding.permissions.includes('write'))
               .map(binding => binding.module)
           : [],
       );
-      const baseWriteModules = input.writeModules ?? (state.previous
-        ? state.previous.manifest.bindings.filter(binding => binding.permissions.includes('write')).map(binding => binding.module)
-        : input.modules);
-      // When revising with non-empty writeModules (e.g. "Allow edits on added"), preserve existing
-      // delete-only bindings in allowedDeletes without promoting them to writable; explicit []
-      // (Read only) locks both write and delete off.
-      const baseDeleteModules = input.writeModules !== undefined
-        ? (input.writeModules.length > 0
-            ? [...new Set([...input.writeModules, ...previousDeleteOnlyModules.filter(uri => input.modules.includes(uri))])]
-            : [])
-        : (state.previous
-            ? state.previous.manifest.bindings.filter(binding => binding.permissions.includes('delete')).map(binding => binding.module)
-            : input.modules);
-      // Topic 10: on new apps (or when adding new child+parent collections), keep required
-      // cross-module parent modules eligible for write whenever a child module is writable so new
-      // users can create a parent when empty. Never silently expand an existing read-only parent
-      // on a revision under "Keep current access" or "Allow edits on added".
+      const newlyAddedModules = state.previous
+        ? input.modules.filter(uri => !previousBindingsByModule.has(uri))
+        : input.modules;
+
+      let baseWriteModules: string[];
+      let baseDeleteModules: string[];
+      let allowParentExpansion = true;
+      let protectPreviousNonWritableParents = false;
+
+      if (state.previous) {
+        if (input.revisionAccess === 'read-only' || input.writeModules?.length === 0) {
+          baseWriteModules = [];
+          baseDeleteModules = [];
+          allowParentExpansion = false;
+        } else if (input.revisionAccess === 'automatic') {
+          const scope = input.writeModules ?? input.modules;
+          baseWriteModules = scope;
+          baseDeleteModules = scope;
+          allowParentExpansion = true;
+          protectPreviousNonWritableParents = false;
+        } else if (input.revisionAccess === 'allow-added') {
+          baseWriteModules = [...new Set([...previousExistingWrites, ...newlyAddedModules])];
+          baseDeleteModules = [...new Set([...previousExistingDeletes, ...newlyAddedModules])];
+          allowParentExpansion = true;
+          protectPreviousNonWritableParents = true;
+        } else if (input.revisionAccess === 'keep' || input.writeModules === undefined) {
+          baseWriteModules = previousExistingWrites;
+          baseDeleteModules = previousExistingDeletes;
+          allowParentExpansion = false;
+          protectPreviousNonWritableParents = true;
+        } else {
+          // Explicit writeModules on a revision without revisionAccess: preserve existing delete permissions
+          // independently (existing ['read', 'write'] never expands to 'delete', existing ['read', 'delete'] stays
+          // delete-only unless explicitly listed), while newly added or newly write-enabled modules allow delete.
+          baseWriteModules = input.writeModules;
+          const newlyEnabledDeletes = input.writeModules.filter(uri => {
+            const prior = previousBindingsByModule.get(uri);
+            if (!prior) return true;
+            return !prior.includes('write') && !prior.includes('delete');
+          });
+          baseDeleteModules = [...new Set([...previousExistingDeletes, ...newlyEnabledDeletes])];
+          allowParentExpansion = true;
+          protectPreviousNonWritableParents = true;
+        }
+      } else {
+        baseWriteModules = input.writeModules ?? input.modules;
+        baseDeleteModules = input.writeModules !== undefined
+          ? (input.writeModules.length > 0 ? input.writeModules : [])
+          : input.modules;
+      }
+
+      // Topic 10: on new apps (or when adding new child+parent collections or reconsidering all permissions),
+      // keep required cross-module parent modules eligible for write whenever a child module is writable so new
+      // users can create a parent when empty. Never silently expand an existing non-writable parent unless the
+      // owner explicitly selected revisionAccess: 'automatic'.
       const expandedWriteModules = new Set(baseWriteModules);
-      if (expandedWriteModules.size > 0 && !keepExistingRevisionAccess) {
+      if (expandedWriteModules.size > 0 && allowParentExpansion) {
         const selectedByUri = new Map(selectedBundles.map(b => [b.definition.module, b]));
         let changed = true;
         while (changed) {
@@ -628,7 +684,7 @@ export class MicroAppService {
                 parent.module !== uri &&
                 selectedByUri.has(parent.module) &&
                 !expandedWriteModules.has(parent.module) &&
-                !previousReadOnlyModules.has(parent.module)
+                (!protectPreviousNonWritableParents || !previousNonWritableModules.has(parent.module))
               ) {
                 expandedWriteModules.add(parent.module);
                 changed = true;

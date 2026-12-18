@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { sha256Hex } from '@briand/shared/capability-contract';
 import type { AppJobContext, BackgroundJob } from '@briand/shared/background-jobs';
-import { MAX_APP_REQUEST_LENGTH, type PersonalApp } from '@briand/shared/personal-apps';
+import { MAX_APP_REQUEST_LENGTH, type AppRevisionAccess, type PersonalApp } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { MODULE_CATEGORIES, isPlatformModule, matchesModuleSearch, moduleCategory } from '@briand/shared/module-directory';
 import { browserData, browserProtocols } from './enbox-client';
@@ -279,21 +279,23 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
       assertOwner();
       const modules = [...selected].sort();
       let writeModules: string[] | undefined;
-      if (access === 'read-only') writeModules = [];
-      else if (access === 'existing') {
-        // When keeping current access with no added edits enabled, omit writeModules so the server
-        // preserves exact per-module write, delete-only, and read-only bindings (added stay read-only).
-        // When "Allow edits on added" is enabled, allow writes ONLY on previously writable modules
-        // plus newly added modules — never making existing read-only collections writable.
-        if (allowAddedWrites && addedModules.length > 0) {
-          const existingWritable = modules.filter(uri => draft.writeModules?.includes(uri));
-          writeModules = [...new Set([...existingWritable, ...addedModules])];
+      let revisionAccess: AppRevisionAccess | undefined;
+      if (draft.appId) {
+        if (access === 'read-only') {
+          revisionAccess = 'read-only';
+          writeModules = [];
+        } else if (access === 'existing') {
+          // Explicit revisionAccess preserves each existing module's exact per-operation permissions
+          // (read-only, write-only, delete-only, or read+write+delete) without expanding existing
+          // write-only bindings to include delete when allowing edits on newly added collections.
+          revisionAccess = allowAddedWrites && addedModules.length > 0 ? 'allow-added' : 'keep';
         } else {
-          writeModules = undefined;
+          revisionAccess = 'automatic';
+          writeModules = modules;
         }
+      } else if (access === 'read-only') {
+        writeModules = [];
       }
-      // Revising with automatic access explicitly lets the planner reconsider the current scope.
-      else if (draft.appId) writeModules = modules;
       const parts: string[] = [];
       const trimmedRequest = request.trim();
       if (trimmedRequest) parts.push(trimmedRequest);
@@ -311,6 +313,7 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
         modules, request: combinedRequest, publish,
         interactive,
         ...(writeModules !== undefined ? { writeModules } : {}),
+        ...(revisionAccess ? { revisionAccess } : {}),
         ...(selectedVariant ? { modelVariant: selectedVariant } : {}),
         ...(draft.appId ? { appId: draft.appId } : {}),
         ...(draft.suggestionId ? { suggestionId: draft.suggestionId } : {}),

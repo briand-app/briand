@@ -2908,12 +2908,17 @@ test('Step 8 (Topics 7, 10, 14, Items 4 & 5): auto-attaches files/v1, grants del
 test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when ambiguous, and refreshes fixtureDate after delayed clarification', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
 
-  // 1) validateAppBuild preserves true, false, 'auto', omitted undefined, and rejects invalid values.
+  // 1) validateAppBuild preserves true, false, 'auto', omitted undefined, revisionAccess modes, and rejects invalid values.
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: 'auto', request: 'Add filter' }).interactive, 'auto');
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: true, request: 'Build' }).interactive, true);
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: false, request: 'Build' }).interactive, false);
   assert.equal(validateAppBuild({ modules: [EVENTS], request: 'Build' }).interactive, undefined);
   assert.throws(() => validateAppBuild({ modules: [EVENTS], interactive: 'sometimes' }), /Invalid app build options/);
+  assert.equal(validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'keep' }).revisionAccess, 'keep');
+  assert.equal(validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'allow-added' }).revisionAccess, 'allow-added');
+  assert.equal(validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'automatic' }).revisionAccess, 'automatic');
+  assert.equal(validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'read-only' }).revisionAccess, 'read-only');
+  assert.throws(() => validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'full' }), /Invalid app revision access option/);
 
   const f = await createBackgroundDwnHarness();
   const owner = f.owner.did.uri;
@@ -3439,10 +3444,11 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
   const validEventsReadTsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`;
   const validReceiptsTsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${RECEIPTS}','receipt'));return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`;
 
-  let phase: 'delete_only_init' | 'delete_only_revise' | 'receipts_init' | 'receipts_revise' | 'singular_direct' | 'singular_repeat' | 'verify_timeout' = 'delete_only_init';
+  let phase: 'delete_only_init' | 'delete_only_revise' | 'receipts_init' | 'receipts_revise' | 'singular_direct' | 'singular_omitted' | 'singular_repeat' | 'verify_timeout' = 'delete_only_init';
   let observedDeleteRevisePlanPayload: any;
   let observedReceiptsRevisePreviousApp: any;
   let singularDirectCalls = 0;
+  let singularOmittedCalls = 0;
   let singularRepeatCalls = 0;
 
   const inference: InferenceProvider = {
@@ -3490,6 +3496,20 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
         }
         return reply(JSON.stringify({
           name: 'Direct Events',
+          description: 'View events.',
+          dataSources: [],
+          workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+        }));
+      }
+      if (phase === 'singular_omitted') {
+        singularOmittedCalls++;
+        if (singularOmittedCalls === 1) {
+          // Exact same singular question response as singular_direct, used to verify the
+          // intentional interactive: false vs omitted (undefined) contract side by side.
+          return reply(JSON.stringify({ question: 'Board or list?' }));
+        }
+        return reply(JSON.stringify({
+          name: 'Omitted Interactive Events',
           description: 'View events.',
           dataSources: [],
           workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
@@ -3585,7 +3605,8 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
     await until(ledger, owner, recRev.id, 'succeeded');
     assert.equal(observedReceiptsRevisePreviousApp?.removedModules, undefined, 'implicit files/v1 dependency must not be listed in removedModules');
 
-    // P2 #3a: Explicit direct mode (interactive: false) rejects singular { question } and replans into a complete plan.
+    // P2 #3a (paired): Compare the exact same singular { question: "Board or list?" } response
+    // under interactive: false (rejected -> replans directly) vs interactive omitted (pauses once -> builds after answer).
     phase = 'singular_direct';
     const dirJob = workspace.submit(owner, 'apps.build', {
       modules: [EVENTS],
@@ -3595,7 +3616,22 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
       publish: false,
     }, 'pr23-singular-direct');
     await until(ledger, owner, dirJob.id, 'succeeded');
-    assert.equal(singularDirectCalls, 2, 'direct mode rejected singular question and replanned without pausing');
+    assert.equal(singularDirectCalls, 2, 'interactive: false rejected singular question and replanned without pausing');
+
+    phase = 'singular_omitted';
+    const omittedJob = workspace.submit(owner, 'apps.build', {
+      modules: [EVENTS],
+      writeModules: [],
+      request: 'Show my events.',
+      publish: false,
+    }, 'pr23-singular-omitted');
+    await until(ledger, owner, omittedJob.id, 'waiting_review');
+    const omittedWait = ledger.get(owner, omittedJob.id).result as { question?: string };
+    assert.equal(omittedWait?.question, 'Board or list?', 'omitted interactive intentionally allows a single blocking singular question');
+    ledger.answer(owner, omittedJob.id, 'Board', false);
+    runner.tick();
+    await until(ledger, owner, omittedJob.id, 'succeeded');
+    assert.equal(singularOmittedCalls, 2, 'omitted interactive resumes cleanly after the single question is answered');
 
     // P2 #3b: After the user answers once, a repeated singular { question } is rejected instead of looping.
     phase = 'singular_repeat';
@@ -3724,37 +3760,87 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
     const permWorkspace = new BackgroundWorkspace(coordinator, { inference: permInference });
     permWorkspace.start();
 
-    // (a) Keep current access (writeModules omitted): read-only parent ACCOUNTS MUST NOT expand to write!
+    // (a) Keep current access (writeModules omitted / revisionAccess: 'keep'): read-only parent ACCOUNTS
+    // MUST NOT expand to write, and write-only HOLDINGS MUST NOT expand to delete!
     const keepJob = permWorkspace.submit(owner, 'apps.build', {
       appId: seededAppId,
       modules: [ACCOUNTS, HOLDINGS, EVENTS],
+      revisionAccess: 'keep',
       request: 'Refresh typography.',
       interactive: 'auto',
       publish: false,
     }, 'pr23-keep-parent-ro');
     await until(ledger, owner, keepJob.id, 'succeeded');
-    const keepMods = observedPermPayloads[0].modules as Array<{ module: string; mayRequestWrite: boolean; mayRequestDelete?: boolean }>;
+    type PlanMod = { module: string; mayRequestWrite: boolean; mayRequestDelete?: boolean; paths: Array<{ operations: string[] }> };
+    const effectiveDelete = (m: PlanMod | undefined) => m ? (m.mayRequestDelete ?? m.mayRequestWrite) : undefined;
+    const keepMods = observedPermPayloads[0].modules as PlanMod[];
     assert.equal(keepMods.find(m => m.module === ACCOUNTS)?.mayRequestWrite, false, 'Keep current access must NOT expand read-only parent to writable');
+    assert.equal(effectiveDelete(keepMods.find(m => m.module === ACCOUNTS)), false);
     assert.equal(keepMods.find(m => m.module === HOLDINGS)?.mayRequestWrite, true);
+    assert.equal(effectiveDelete(keepMods.find(m => m.module === HOLDINGS)), false, 'Keep current access must NOT expand write-only binding to delete');
+    assert.equal(keepMods.find(m => m.module === HOLDINGS)?.paths[0].operations.includes('delete'), false);
     assert.equal(keepMods.find(m => m.module === EVENTS)?.mayRequestWrite, false);
-    assert.equal(keepMods.find(m => m.module === EVENTS)?.mayRequestDelete, true);
+    assert.equal(effectiveDelete(keepMods.find(m => m.module === EVENTS)), true);
 
-    // (b) Allow edits on added (writeModules = [...existingWritable, ...added] = [HOLDINGS, PLACES]):
-    // ACCOUNTS stays read-only, EVENTS stays delete-only, HOLDINGS stays writable, PLACES is writable!
+    // (b) Allow edits on added (revisionAccess: 'allow-added'):
+    // Existing bindings keep exact per-operation permissions (ACCOUNTS read-only, HOLDINGS write-only WITHOUT delete,
+    // EVENTS delete-only WITHOUT write), while newly added PLACES is eligible for write & delete!
     const addedJob = permWorkspace.submit(owner, 'apps.build', {
       appId: seededAppId,
       modules: [ACCOUNTS, HOLDINGS, EVENTS, PLACES],
-      writeModules: [HOLDINGS, PLACES],
+      revisionAccess: 'allow-added',
       request: 'Add a places tab.',
       interactive: 'auto',
       publish: false,
     }, 'pr23-allow-added-only');
     await until(ledger, owner, addedJob.id, 'succeeded');
-    const addedMods = observedPermPayloads[1].modules as Array<{ module: string; mayRequestWrite: boolean; mayRequestDelete?: boolean }>;
+    const addedMods = observedPermPayloads[1].modules as PlanMod[];
     assert.equal(addedMods.find(m => m.module === ACCOUNTS)?.mayRequestWrite, false, 'Allow edits on added must keep existing read-only parent read-only');
+    assert.equal(effectiveDelete(addedMods.find(m => m.module === ACCOUNTS)), false);
+    assert.equal(addedMods.find(m => m.module === HOLDINGS)?.mayRequestWrite, true, 'Allow edits on added preserves existing write permission');
+    assert.equal(effectiveDelete(addedMods.find(m => m.module === HOLDINGS)), false, 'Allow edits on added must NOT expand existing read/write binding to delete');
+    assert.equal(addedMods.find(m => m.module === HOLDINGS)?.paths[0].operations.includes('delete'), false, 'Allow edits on added must NOT expose delete on existing read/write paths');
     assert.equal(addedMods.find(m => m.module === EVENTS)?.mayRequestWrite, false, 'Allow edits on added must keep existing delete-only collection non-writable');
-    assert.equal(addedMods.find(m => m.module === EVENTS)?.mayRequestDelete, true, 'Allow edits on added must preserve existing delete-only capability');
+    assert.equal(effectiveDelete(addedMods.find(m => m.module === EVENTS)), true, 'Allow edits on added must preserve existing delete-only capability');
     assert.equal(addedMods.find(m => m.module === PLACES)?.mayRequestWrite, true, 'Newly added collection becomes writable');
+    assert.equal(effectiveDelete(addedMods.find(m => m.module === PLACES)), true, 'Newly added collection becomes deletable');
+
+    // (c) Direct/legacy API caller omitting revisionAccess and passing writeModules: [HOLDINGS, PLACES]
+    // also preserves HOLDINGS as write-only WITHOUT expanding delete!
+    await permWorkspace.capture.upsertModule(owner, APPS_PROTOCOL_URI, 'app', seededAppId, seededApp as unknown as Record<string, unknown>, 'reseed-perm-app-legacy');
+    const legacyAddedJob = permWorkspace.submit(owner, 'apps.build', {
+      appId: seededAppId,
+      modules: [ACCOUNTS, HOLDINGS, EVENTS, PLACES],
+      writeModules: [HOLDINGS, PLACES],
+      request: 'Add places via writeModules.',
+      interactive: 'auto',
+      publish: false,
+    }, 'pr23-legacy-write-modules-added');
+    await until(ledger, owner, legacyAddedJob.id, 'succeeded');
+    const legacyMods = observedPermPayloads[2].modules as PlanMod[];
+    assert.equal(legacyMods.find(m => m.module === HOLDINGS)?.mayRequestWrite, true);
+    assert.equal(effectiveDelete(legacyMods.find(m => m.module === HOLDINGS)), false, 'Explicit writeModules on revision must NOT expand existing read/write binding to delete');
+    assert.equal(legacyMods.find(m => m.module === HOLDINGS)?.paths[0].operations.includes('delete'), false);
+    assert.equal(legacyMods.find(m => m.module === PLACES)?.mayRequestWrite, true);
+    assert.equal(effectiveDelete(legacyMods.find(m => m.module === PLACES)), true);
+
+    // (d) Choose based on app features (revisionAccess: 'automatic'): reconsiders write & delete on ALL collections!
+    await permWorkspace.capture.upsertModule(owner, APPS_PROTOCOL_URI, 'app', seededAppId, seededApp as unknown as Record<string, unknown>, 'reseed-perm-app-auto');
+    const autoJob = permWorkspace.submit(owner, 'apps.build', {
+      appId: seededAppId,
+      modules: [ACCOUNTS, HOLDINGS, EVENTS, PLACES],
+      revisionAccess: 'automatic',
+      request: 'Let me manage all four collections freely.',
+      interactive: 'auto',
+      publish: false,
+    }, 'pr23-auto-reconsider');
+    await until(ledger, owner, autoJob.id, 'succeeded');
+    const autoMods = observedPermPayloads[3].modules as PlanMod[];
+    for (const uri of [ACCOUNTS, HOLDINGS, EVENTS, PLACES]) {
+      assert.equal(autoMods.find(m => m.module === uri)?.mayRequestWrite, true, `automatic revision reconsiders write for ${uri}`);
+      assert.equal(effectiveDelete(autoMods.find(m => m.module === uri)), true, `automatic revision reconsiders delete for ${uri}`);
+      assert.equal(autoMods.find(m => m.module === uri)?.paths[0].operations.includes('delete'), true);
+    }
   } finally {
     await runner.close();
     ledger.close();
