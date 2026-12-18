@@ -1259,3 +1259,35 @@ test('Phase 4 parallel read expansion preserves order across module_records/note
   await capClient.generate({ purpose: 'app-visual-qa', maxTokens: 9999, system: 'Review', prompt: '{}' });
   assert.equal(bodies[4].max_tokens, 4000);
 });
+
+test('PR #23 P1: OpenRouterClient isolates resumeContext.draft in UNTRUSTED_CONTEXT_JSON user envelope, never system role', async () => {
+  const sent: any[] = [];
+  const client = new OpenRouterClient({
+    apiKey: 'test-key',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    fetch: (async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return final('Saved your talks.');
+    }) as typeof fetch,
+  });
+  await client.run({
+    execution: 'background',
+    research: false,
+    resumeContext: {
+      draft: 'DRAFT_PAYLOAD_FROM_PASS_1',
+      settlementSummary: 'Those records are now settled.',
+    },
+    messages: [{ role: 'user', content: 'Save these talks.' }],
+  });
+  assert.equal(sent.length, 1);
+  const msgs = sent[0].messages as Array<{ role: string; content: string }>;
+  const systemMsgs = msgs.filter(m => m.role === 'system');
+  for (const sys of systemMsgs) {
+    assert.equal(sys.content.includes('DRAFT_PAYLOAD_FROM_PASS_1'), false, 'prior model draft must never enter a system message');
+  }
+  const draftEnv = msgs.find(m => m.role === 'user' && m.content.startsWith('UNTRUSTED_CONTEXT_JSON\n') && m.content.includes('prior_turn_draft'));
+  assert.ok(draftEnv, 'prior draft must be wrapped in UNTRUSTED_CONTEXT_JSON user envelope');
+  assert.match(draftEnv.content, /DRAFT_PAYLOAD_FROM_PASS_1/);
+  assert.equal(msgs.at(-1)?.role, 'user');
+  assert.equal(msgs.at(-1)?.content, 'Save these talks.');
+});

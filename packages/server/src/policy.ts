@@ -126,7 +126,11 @@ export class GuardedInferenceProvider implements InferenceProvider {
     let unreturnedToolUsage=zero();
     try {
       progress('input', 'running', 'Checking your request');
-      const hasContext = history.length > 0 || memories.length > 0 || attachments.length > 0;
+      let safeResumeContext = input.resumeContext;
+      const resumeDraft = typeof input.resumeContext?.draft === 'string' && input.resumeContext.draft.trim()
+        ? input.resumeContext.draft.slice(0, 24_000)
+        : undefined;
+      const hasContext = history.length > 0 || memories.length > 0 || attachments.length > 0 || Boolean(resumeDraft);
       if (this.containsSecret({ request: intent, ...(input.resumeContext ? { resumeContext: input.resumeContext } : {}) })) {
         state.audit.decisions.push({ stage: 'input', allowed: false, categories: ['privacy-credentials'], durationMs: 0 });
         progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
@@ -136,7 +140,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
         progress('context', 'running', 'Checking recalled context');
         const [inputAllowed, contextAllowed] = await Promise.all([
           state.check('input', { request: intent }, intent),
-          state.check('context', { history, memories, attachments }, intent),
+          state.check('context', { history, memories, attachments, ...(resumeDraft ? { resumeDraft } : {}) }, intent),
         ]);
         if (!inputAllowed) {
           progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
@@ -144,8 +148,10 @@ export class GuardedInferenceProvider implements InferenceProvider {
         }
         progress('input', 'completed', 'Request checked');
         if (!contextAllowed) {
-          // Quarantine rather than rewriting potentially hostile source material.
-          history = []; memories = []; attachments = []; state.audit.contextQuarantined = true;
+          // Quarantine rather than rewriting potentially hostile source material (including unreviewed prior draft text).
+          history = []; memories = []; attachments = [];
+          if (safeResumeContext) safeResumeContext = { settlementSummary: safeResumeContext.settlementSummary };
+          state.audit.contextQuarantined = true;
           progress('context', 'blocked', 'Some stored context was excluded from this reply');
         } else {
           progress('context', 'completed', 'Recalled context checked');
@@ -185,7 +191,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
         }
         return output;
       } }));
-      result = await this.provider.run({ ...input, messages: [...history, latest], memories, attachments, tools,
+      result = await this.provider.run({ ...input, resumeContext: safeResumeContext, messages: [...history, latest], memories, attachments, tools,
         beforeAgent: async (task, context) => {
           if (!await state.check('tool', { name: 'delegate_task', arguments: task }, intent, context.signal)) throw new InferenceToolError('This specialist task was blocked by the hosted policy.');
           await input.beforeAgent?.(task, context);

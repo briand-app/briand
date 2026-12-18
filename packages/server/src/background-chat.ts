@@ -126,6 +126,8 @@ interface PendingAppBuildIntent {
   saveKeys: string[];
   /** Set when `app_build` ran before `records_save` in a save+build request so reconciliation happens after the pass. */
   awaitEndOfPass?: boolean;
+  /** True when this build depends on an explicit save from this turn that has not occurred yet. */
+  requiresSave?: boolean;
   status: 'pending' | 'queued' | 'skipped_dismissed' | 'blocked_missing_modules' | 'failed';
   jobId?: string;
   idempotencyKey: string;
@@ -1691,6 +1693,59 @@ export class BackgroundChatService {
             return { status: 'failed', message: intent.failureReason };
           }
         };
+        const evaluateSettledBuildSaves = (
+          explicitModules: string[] | undefined,
+          relevantKeys: string[],
+          dir: DirectoryModule[],
+        ):
+          | { outcome: 'ready'; resolvedModules: string[] }
+          | { outcome: 'skipped_dismissed' }
+          | { outcome: 'blocked_missing_modules'; missingModules: string[]; failureReason: string } => {
+          const summary = summarizeSaveKeys(relevantKeys);
+          if (summary.committedModules.length === 0) {
+            if (summary.parentRequiredModules.length > 0) {
+              return {
+                outcome: 'blocked_missing_modules',
+                missingModules: summary.parentRequiredModules,
+                failureReason: `Required parent setup is still needed for ${moduleLabelList(summary.parentRequiredModules, dir)} before building the app.`,
+              };
+            }
+            return { outcome: 'skipped_dismissed' };
+          }
+          if (explicitModules?.length) {
+            const relevantByModule = new Map<string, { committed: boolean; hadSave: boolean; parentMissing: boolean }>();
+            for (const mod of explicitModules) {
+              relevantByModule.set(mod, {
+                committed: summary.committedModules.includes(mod),
+                hadSave: false,
+                parentMissing: summary.parentRequiredModules.includes(mod),
+              });
+            }
+            for (const key of relevantKeys) {
+              const entry = state.saves?.[key];
+              if (!entry) continue;
+              for (const mod of saveEntryModules(entry)) {
+                const info = relevantByModule.get(mod);
+                if (info) info.hadSave = true;
+              }
+            }
+            const missing = explicitModules.filter(mod => {
+              const info = relevantByModule.get(mod);
+              return Boolean(info && (info.parentMissing || (info.hadSave && !info.committed)));
+            });
+            if (missing.length > 0) {
+              return {
+                outcome: 'blocked_missing_modules',
+                missingModules: missing,
+                failureReason: `Skipped starting the app because ${moduleLabelList(missing, dir)} was not saved. Ask the user whether to save the missing collection or build with ${moduleLabelList(summary.committedModules, dir)} only.`,
+              };
+            }
+          }
+          return {
+            outcome: 'ready',
+            resolvedModules: explicitModules?.length ? explicitModules : summary.committedModules,
+          };
+        };
         const reconcilePendingAppBuilds = async (opts: { endOfPass: boolean; attachOnly?: boolean }) => {
           const pendingList = state.pendingAppBuilds ?? [];
           if (!pendingList.some(item => item.status === 'pending')) return;
@@ -1711,50 +1766,35 @@ export class BackgroundChatService {
             }
             if (relevantKeys.length > 0) {
               intent.awaitEndOfPass = undefined;
-              if (summary.committedModules.length === 0) {
-                if (summary.parentRequiredModules.length > 0) {
-                  intent.status = 'blocked_missing_modules';
-                  intent.missingModules = summary.parentRequiredModules;
-                  intent.failureReason = `Required parent setup is still needed for ${moduleLabelList(summary.parentRequiredModules, dir!)} before building the app.`;
-                } else {
-                  intent.status = 'skipped_dismissed';
-                }
+              const verdict = evaluateSettledBuildSaves(intent.explicitModules, relevantKeys, dir!);
+              if (verdict.outcome === 'skipped_dismissed') {
+                intent.status = 'skipped_dismissed';
                 persist('app_build_reconciled');
                 continue;
               }
-              if (intent.explicitModules?.length) {
-                const relevantByModule = new Map<string, { committed: boolean; hadSave: boolean; parentMissing: boolean }>();
-                for (const mod of intent.explicitModules) {
-                  relevantByModule.set(mod, { committed: summary.committedModules.includes(mod), hadSave: false, parentMissing: summary.parentRequiredModules.includes(mod) });
-                }
-                for (const key of relevantKeys) {
-                  const entry = state.saves?.[key];
-                  if (!entry) continue;
-                  for (const mod of saveEntryModules(entry)) {
-                    const info = relevantByModule.get(mod);
-                    if (info) info.hadSave = true;
-                  }
-                }
-                const missing = intent.explicitModules.filter(mod => {
-                  const info = relevantByModule.get(mod);
-                  return Boolean(info && (info.parentMissing || (info.hadSave && !info.committed)));
-                });
-                if (missing.length > 0) {
-                  intent.status = 'blocked_missing_modules';
-                  intent.missingModules = missing;
-                  intent.failureReason = `Skipped starting the app because ${moduleLabelList(missing, dir!)} was not saved. Ask the user whether to save the missing collection or build with ${moduleLabelList(summary.committedModules, dir!)} only.`;
-                  persist('app_build_blocked');
-                  continue;
-                }
+              if (verdict.outcome === 'blocked_missing_modules') {
+                intent.status = 'blocked_missing_modules';
+                intent.missingModules = verdict.missingModules;
+                intent.failureReason = verdict.failureReason;
+                persist('app_build_blocked');
+                continue;
               }
-              await submitAppBuildIntent(intent, dir!, intent.explicitModules?.length ? intent.explicitModules : summary.committedModules);
+              await submitAppBuildIntent(intent, dir!, verdict.resolvedModules);
             } else if (opts.endOfPass) {
               intent.awaitEndOfPass = undefined;
+              if (intent.requiresSave) {
+                intent.status = 'blocked_missing_modules';
+                if (intent.explicitModules?.length) intent.missingModules = [...intent.explicitModules];
+                intent.failureReason = 'No records were saved yet for this request. Save the requested records before building the app.';
+                persist('app_build_blocked');
+                continue;
+              }
               await submitAppBuildIntent(intent, dir!);
             }
           }
           if (opts.attachOnly) persist('app_build_deferred');
         };
+        let priorQueuedAppBuildIds = new Set<string>();
         const tools: InferenceTool[] = [
           tool('module_directory', 'Find where data belongs. Search with the kind of thing being saved (for example "bill", "budget", "workout"), or omit the query to list collections by category (paginated via limit/cursor for large directories). Results include notes on what each collection is not for. Supply an exact module URI to see its paths, parent requirements, and (for collections with 1–2 writable paths) inline record schemas; pass path or paths[] (up to 8 paths) together with module to inspect multi-path schemas in one call. A live record operation verifies current access.', {
             query: { type: 'string' },
@@ -2430,21 +2470,40 @@ export class BackgroundChatService {
                 return { result: { status: 'blocked_missing_modules', missingModules: exactExisting.missingModules, message: exactExisting.failureReason ?? 'Required collection data was not saved.' } };
               }
             }
-            // Suppress duplicate builds when the resumed pass re-calls app_build for already-queued collections.
-            const matchingQueued = existingList.find(item => {
-              if (item.status !== 'queued' || !item.jobId) return false;
-              if (appId && item.appId !== appId) return false;
-              if (!explicitModules) return true;
-              const resolved = item.resolvedModules ?? item.explicitModules ?? [];
-              return resolved.length === explicitModules.length && explicitModules.every(m => resolved.includes(m));
-            });
-            if (matchingQueued?.jobId) {
-              return { result: { status: 'already_queued', jobId: matchingQueued.jobId, job: this.workspace.coordinator.jobs.get(owner, matchingQueued.jobId), message: 'This app build is already queued for those collections.' } };
+            // On a resumed pass, suppress reworded duplicate calls for an app build that was already
+            // queued BEFORE this pass started (or a partial-approval block awaiting the user's decision),
+            // without suppressing two distinct apps requested together within the same pass.
+            if (state.resumedFromWait) {
+              const matchingQueued = existingList.find(item => {
+                if (item.status !== 'queued' || !item.jobId) return false;
+                if (!priorQueuedAppBuildIds.has(item.id)) return false;
+                if (item.appId !== appId) return false;
+                if (!explicitModules) return true;
+                const resolved = item.resolvedModules ?? item.explicitModules ?? [];
+                return resolved.length === explicitModules.length && explicitModules.every(m => resolved.includes(m));
+              });
+              if (matchingQueued?.jobId) {
+                return { result: { status: 'already_queued', jobId: matchingQueued.jobId, job: this.workspace.coordinator.jobs.get(owner, matchingQueued.jobId), message: 'This app build is already queued for those collections.' } };
+              }
+              const allCommitted = summarizeSaveKeys(getNonProposalSaveEntries().map(([k]) => k)).committedModules;
+              const priorBlocked = existingList.find(item =>
+                item.status === 'blocked_missing_modules' &&
+                item.appId === appId &&
+                Boolean(item.missingModules?.some(m => !allCommitted.includes(m))),
+              );
+              if (priorBlocked) {
+                return {
+                  result: {
+                    status: 'blocked_missing_modules',
+                    missingModules: priorBlocked.missingModules,
+                    message: priorBlocked.failureReason ?? 'Required collection data was not saved. Ask the user how to proceed before building.',
+                  },
+                };
+              }
             }
 
             const relevantSaveKeys = findRelevantSaveKeys(explicitModules);
             const relevantSummary = summarizeSaveKeys(relevantSaveKeys);
-            const hasAnySave = getNonProposalSaveEntries().length > 0;
             const intent: PendingAppBuildIntent = {
               id: intentId,
               ...(reqText !== undefined ? { request: reqText } : {}),
@@ -2464,24 +2523,34 @@ export class BackgroundChatService {
               persist('app_build_deferred');
               return { result: { status: 'deferred_until_saved', intentId: intent.id, message: 'App build is queued to start automatically as soon as you approve saving these records.' } };
             }
-            // If the model called app_build before records_save in an explicit save+build turn,
-            // defer reconciliation to the end of this pass so records_save outcomes are respected.
-            if (!hasAnySave && isExplicitSaveRequest(input.text)) {
+            // In an explicit save+build turn, NEVER let a prior turn's save bypass this turn's save
+            // prerequisite: if no relevant save has run in this turn yet, defer until end-of-pass.
+            if (isExplicitSaveRequest(input.text) && relevantSaveKeys.length === 0) {
               intent.awaitEndOfPass = true;
+              intent.requiresSave = true;
               existingList.push(intent);
               persist('app_build_deferred');
               return { result: { status: 'deferred_until_saved', intentId: intent.id, message: 'App build will start automatically once the requested records are saved.' } };
             }
             // If relevant saves already settled in this pass, enforce dismissal / partial-approval rules now.
             if (relevantSaveKeys.length > 0) {
-              if (relevantSummary.committedModules.length === 0) {
+              const verdict = evaluateSettledBuildSaves(explicitModules, relevantSaveKeys, dir);
+              if (verdict.outcome === 'skipped_dismissed') {
                 intent.status = 'skipped_dismissed';
                 existingList.push(intent);
                 persist('app_build_reconciled');
                 return { result: { status: 'skipped_dismissed', message: 'The relevant records were not saved, so no app build was started.' } };
               }
+              if (verdict.outcome === 'blocked_missing_modules') {
+                intent.status = 'blocked_missing_modules';
+                intent.missingModules = verdict.missingModules;
+                intent.failureReason = verdict.failureReason;
+                existingList.push(intent);
+                persist('app_build_blocked');
+                return { result: { status: 'blocked_missing_modules', missingModules: verdict.missingModules, message: verdict.failureReason } };
+              }
               existingList.push(intent);
-              const res = await submitAppBuildIntent(intent, dir, explicitModules ?? relevantSummary.committedModules);
+              const res = await submitAppBuildIntent(intent, dir, verdict.resolvedModules);
               return { result: res };
             }
             existingList.push(intent);
@@ -3710,6 +3779,13 @@ export class BackgroundChatService {
         // Reconcile any deferred app builds whose saves just settled before running Pass 2,
         // independently of whether a draft text exists (e.g. after an interrupted pass/timeout).
         await reconcilePendingAppBuilds({ endOfPass: false });
+        // Snapshot builds already queued BEFORE this inference pass starts so duplicate suppression
+        // blocks reworded Pass-2 echoes without blocking multiple distinct apps queued in this pass.
+        priorQueuedAppBuildIds = new Set(
+          (state.pendingAppBuilds ?? [])
+            .filter(item => item.status === 'queued' && item.jobId)
+            .map(item => item.id),
+        );
         const freshSaved = readFreshSavedRecords();
         const proposalSettled =
           state.moduleProposal?.status === 'imported' && state.moduleProposal.resumedDone === true;
@@ -3760,7 +3836,17 @@ export class BackgroundChatService {
               if (build.status === 'queued' && build.jobId) {
                 const liveJob = this.workspace.coordinator.jobs.get(owner, build.jobId);
                 const liveStatus = liveJob?.status ?? 'queued';
-                parts.push(`App build status: ${liveStatus} (jobId: ${build.jobId}). Do NOT call app_build again for this request; confirm the app preview is ${liveStatus === 'succeeded' ? 'ready' : 'building'} and refer to the app card for live status.`);
+                const buildOutcomePrompt =
+                  liveStatus === 'succeeded'
+                    ? 'confirm the app preview is ready'
+                    : liveStatus === 'failed'
+                      ? `state plainly that the app build failed${liveJob?.error?.message ? ` (${liveJob.error.message})` : ''} while keeping saved records intact`
+                      : liveStatus === 'cancelled'
+                        ? 'state plainly that the app build was cancelled while keeping saved records intact'
+                        : liveStatus === 'waiting_review' || liveStatus === 'waiting_permission'
+                          ? 'note that the app build is waiting for a quick decision on the app card'
+                          : 'confirm the app preview is building';
+                parts.push(`App build status: ${liveStatus} (jobId: ${build.jobId}). Do NOT call app_build again for this request; ${buildOutcomePrompt} and refer to the app card for live status.`);
               } else if (build.status === 'skipped_dismissed') {
                 parts.push('App build status: not started because the records required for the app were dismissed. Do not call app_build.');
               } else if (build.status === 'blocked_missing_modules') {

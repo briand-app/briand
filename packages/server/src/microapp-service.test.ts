@@ -26,7 +26,7 @@ import { WorkerSandboxManager } from './worker-sandbox.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import type { InferenceProvider, InferenceResult } from './inference.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { hasCompleteAppVerification, type AppBuildPackage } from '@briand/shared/app-artifacts';
+import { hasCompleteAppVerification, type AppArtifact, type AppBuildPackage } from '@briand/shared/app-artifacts';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { AppDataSources } from './app-data-sources.js';
 import { sourceArchiveZip } from './zip-archive.js';
@@ -2906,17 +2906,18 @@ test('Step 8 (Topics 7, 10, 14, Items 4 & 5): auto-attaches files/v1, grants del
 });
 
 test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when ambiguous, and refreshes fixtureDate after delayed clarification', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
   const EVENTS = findModule('events')!.bundle.definition.module;
-  await f.approveModule(findModule('events')!.bundle);
 
-  // 1) validateAppBuild preserves true, 'auto', and rejects invalid interactive values.
+  // 1) validateAppBuild preserves true, false, 'auto', omitted undefined, and rejects invalid values.
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: 'auto', request: 'Add filter' }).interactive, 'auto');
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: true, request: 'Build' }).interactive, true);
-  assert.equal(validateAppBuild({ modules: [EVENTS], interactive: false, request: 'Build' }).interactive, undefined);
+  assert.equal(validateAppBuild({ modules: [EVENTS], interactive: false, request: 'Build' }).interactive, false);
   assert.equal(validateAppBuild({ modules: [EVENTS], request: 'Build' }).interactive, undefined);
   assert.throws(() => validateAppBuild({ modules: [EVENTS], interactive: 'sometimes' }), /Invalid app build options/);
+
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  await f.approveModule(findModule('events')!.bundle);
 
   const dwn = new BackgroundDwnStore({
     ownerDid: owner,
@@ -3366,6 +3367,394 @@ test('Phase 4 separate attempt counters, escalation schedule (medium->high, trun
     const failedApp = persistedApps.find(a => a.name === 'Deadline Guard App');
     assert.ok(failedApp, 'started app record exists');
     assert.equal(failedApp.status, 'failed', 'terminal deadline cleanup flips started app from building to failed');
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singular question guards, literal fetch() detection, and hard-timeout verification cleanup', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const RECEIPTS = findModule('receipts')!.bundle.definition.module;
+  const FILES = 'https://enbox.id/modules/files/v1';
+
+  // 1) P2 #5: detectAppPromptCapabilities matches literal-URL fetch('...'), fetch("..."), and fetch(`...`).
+  for (const snippet of [
+    `fetch('https://api.frankfurter.dev/v1/latest')`,
+    `fetch("https://api.open-meteo.com/v1/forecast")`,
+    'fetch(`https://api.coinbase.com/v2/prices/BTC-USD/spot`)',
+  ]) {
+    const caps = detectAppPromptCapabilities({
+      request: 'Tweak spacing.',
+      moduleUris: [EVENTS],
+      previousSource: { tsx: `export default function App(){ void ${snippet}; return null; }`, css: '' },
+      stage: 'generation',
+    });
+    assert.equal(caps.needsExternalData, true, `must detect retained external fetch for ${snippet}`);
+  }
+
+  // 2) P1 #4: planningModule + validateAppWorkflow enforce delete-only bindings without promoting to write.
+  const eventsEntry = findModule('events')!;
+  const deleteOnlyPlanMod = planningModule(
+    eventsEntry,
+    { module: EVENTS, fingerprint: 'fp', paths: ['event'], permissions: ['read', 'delete'] },
+    false,
+    true,
+  );
+  assert.equal(deleteOnlyPlanMod.mayRequestWrite, false);
+  assert.equal(deleteOnlyPlanMod.mayRequestDelete, true);
+  assert.deepEqual(deleteOnlyPlanMod.paths[0].operations, ['read', 'delete']);
+  assert.throws(
+    () => validateAppWorkflow(
+      { outcome: 'Create events.', interactions: [{ description: 'Add event.', uses: [{ module: EVENTS, path: 'event', operation: 'create' }] }] },
+      [deleteOnlyPlanMod],
+    ),
+    /Write operations are not available/,
+  );
+  const validDeleteWorkflow = validateAppWorkflow(
+    { outcome: 'Clean up old events.', interactions: [{ description: 'Delete stale event.', uses: [{ module: EVENTS, path: 'event', operation: 'delete' }] }] },
+    [deleteOnlyPlanMod],
+  );
+  assert.equal(validDeleteWorkflow.interactions[0].uses[0].operation, 'delete');
+
+  // 3) End-to-end MicroAppService checks for P1 #4, P2 #2, P2 #3, P2 #4:
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  await f.approveModule(eventsEntry.bundle);
+  await f.approveModule(findModule('receipts')!.bundle);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'pr23-apps-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'pr23-apps-jobs.sqlite'), secret: 'pr23-apps-regression-secret-32-bytes!' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'pr23-apps-lots'), useBwrap: false });
+  const artifacts = new MicroAppArtifactStore({ rootDir: join(f.dir, 'pr23-apps-artifacts'), sandbox });
+
+  const validEventsDeleteTsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const col=app.collection('${EVENTS}','event');const{records}=useStore(col);return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.map(r=><button key={r.record.id} type="button" onClick={()=>void col.delete.run(r.record.id)}>Remove</button>)}</main>}`;
+  const validEventsReadTsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${EVENTS}','event'));return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`;
+  const validReceiptsTsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records}=useStore(app.collection('${RECEIPTS}','receipt'));return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{records.length}</main>}`;
+
+  let phase: 'delete_only_init' | 'delete_only_revise' | 'receipts_init' | 'receipts_revise' | 'singular_direct' | 'singular_repeat' | 'verify_timeout' = 'delete_only_init';
+  let observedDeleteRevisePlanPayload: any;
+  let observedReceiptsRevisePreviousApp: any;
+  let singularDirectCalls = 0;
+  let singularRepeatCalls = 0;
+
+  const inference: InferenceProvider = {
+    model: 'test-pr23-apps',
+    run: async input => {
+      const payload = parsePlanningPayload(input.messages);
+      if (phase === 'delete_only_init') {
+        return reply(JSON.stringify({
+          name: 'Event Cleaner',
+          description: 'Delete stale events.',
+          dataSources: [],
+          workflow: { outcome: 'Delete stale events.', interactions: [{ description: 'Delete event.', uses: [{ module: EVENTS, path: 'event', operation: 'delete' }] }] },
+        }));
+      }
+      if (phase === 'delete_only_revise') {
+        observedDeleteRevisePlanPayload = payload;
+        return reply(JSON.stringify({
+          name: 'Event Cleaner',
+          description: 'Delete stale events with dark theme.',
+          dataSources: [],
+          workflow: { outcome: 'Delete stale events.', interactions: [{ description: 'Delete event.', uses: [{ module: EVENTS, path: 'event', operation: 'delete' }] }] },
+        }));
+      }
+      if (phase === 'receipts_init') {
+        return reply(JSON.stringify({
+          name: 'Receipt Vault',
+          description: 'Browse receipts.',
+          dataSources: [],
+          workflow: { outcome: 'Browse receipts.', interactions: [{ description: 'List receipts.', uses: [{ module: RECEIPTS, path: 'receipt', operation: 'read' }] }] },
+        }));
+      }
+      if (phase === 'receipts_revise') {
+        observedReceiptsRevisePreviousApp = payload.previousApp;
+        return reply(JSON.stringify({
+          name: 'Receipt Vault',
+          description: 'Browse receipts in green theme.',
+          dataSources: [],
+          workflow: { outcome: 'Browse receipts.', interactions: [{ description: 'List receipts.', uses: [{ module: RECEIPTS, path: 'receipt', operation: 'read' }] }] },
+        }));
+      }
+      if (phase === 'singular_direct') {
+        singularDirectCalls++;
+        if (singularDirectCalls === 1) {
+          return reply(JSON.stringify({ question: 'Board or list?' }));
+        }
+        return reply(JSON.stringify({
+          name: 'Direct Events',
+          description: 'View events.',
+          dataSources: [],
+          workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+        }));
+      }
+      if (phase === 'singular_repeat') {
+        singularRepeatCalls++;
+        if (singularRepeatCalls <= 2) {
+          return reply(JSON.stringify({ question: singularRepeatCalls === 1 ? 'First question?' : 'Second loop question?' }));
+        }
+        return reply(JSON.stringify({
+          name: 'Answered Events',
+          description: 'View events.',
+          dataSources: [],
+          workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+        }));
+      }
+      return reply(JSON.stringify({
+        name: 'Slow Verify App',
+        description: 'View events.',
+        dataSources: [],
+        workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
+      }));
+    },
+    generate: async input => {
+      const isReceipts = input.prompt.includes(RECEIPTS);
+      const isDeletePhase = phase === 'delete_only_init' || phase === 'delete_only_revise';
+      return reply(JSON.stringify({ tsx: isReceipts ? validReceiptsTsx : isDeletePhase ? validEventsDeleteTsx : validEventsReadTsx, css: 'main{padding:16px}' }));
+    },
+  };
+
+  let hangVerificationOnSignal = false;
+  let onVerificationEntered: (() => void) | undefined;
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
+      dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: { operation: 'build' | 'read'; package?: AppBuildPackage; appId?: string; versionId?: string }, signal?: AbortSignal) => {
+      if (req.operation === 'build' && hangVerificationOnSignal) {
+        onVerificationEntered?.();
+        return await new Promise<AppArtifact>((_resolve, reject) => {
+          if (signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      return req.operation === 'build' ? artifacts.build(req.package!) : artifacts.read(req.appId!, req.versionId!);
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+
+  try {
+    workspace.start();
+
+    // P1 #4: Existing delete-only app revised with "Keep current access" (writeModules omitted)
+    // stays strictly ['read', 'delete'] and NEVER becomes writable!
+    phase = 'delete_only_init';
+    const delInit = workspace.submit(owner, 'apps.build', { modules: [EVENTS], publish: false }, 'pr23-del-init');
+    await until(ledger, owner, delInit.id, 'succeeded');
+    const delApp = (ledger.get(owner, delInit.id).result as { app: PersonalApp }).app;
+    assert.deepEqual(delApp.manifest.bindings[0].permissions, ['read', 'delete']);
+
+    phase = 'delete_only_revise';
+    const delRev = workspace.submit(owner, 'apps.build', {
+      appId: delApp.appId,
+      modules: [EVENTS],
+      request: 'Switch to a darker color palette.',
+      interactive: 'auto',
+      publish: false,
+    }, 'pr23-del-rev');
+    await until(ledger, owner, delRev.id, 'succeeded');
+    assert.equal(observedDeleteRevisePlanPayload.modules[0].mayRequestWrite, false, 'delete-only binding must keep mayRequestWrite=false on Keep current access revision');
+    assert.equal(observedDeleteRevisePlanPayload.modules[0].mayRequestDelete, true, 'delete-only binding preserves mayRequestDelete=true');
+    assert.deepEqual(observedDeleteRevisePlanPayload.modules[0].paths[0].operations, ['read', 'delete']);
+    const revisedDelApp = (ledger.get(owner, delRev.id).result as { app: PersonalApp }).app;
+    assert.deepEqual(revisedDelApp.manifest.bindings[0].permissions, ['read', 'delete'], 'manifest binding must remain strictly read+delete (no write promotion)');
+
+    // P2 #4: Styling-only revision of Receipts app (with auto-attached files/v1) never reports files/v1 as removed.
+    phase = 'receipts_init';
+    const recInit = workspace.submit(owner, 'apps.build', { modules: [RECEIPTS], writeModules: [], publish: false }, 'pr23-rec-init');
+    await until(ledger, owner, recInit.id, 'succeeded');
+    const recApp = (ledger.get(owner, recInit.id).result as { app: PersonalApp }).app;
+    assert.ok(recApp.manifest.bindings.some(b => b.module === FILES), 'initial Receipts build auto-attached files/v1');
+
+    phase = 'receipts_revise';
+    const recRev = workspace.submit(owner, 'apps.build', {
+      appId: recApp.appId,
+      modules: [RECEIPTS],
+      request: 'Use a green accent color.',
+      interactive: 'auto',
+      publish: false,
+    }, 'pr23-rec-rev');
+    await until(ledger, owner, recRev.id, 'succeeded');
+    assert.equal(observedReceiptsRevisePreviousApp?.removedModules, undefined, 'implicit files/v1 dependency must not be listed in removedModules');
+
+    // P2 #3a: Explicit direct mode (interactive: false) rejects singular { question } and replans into a complete plan.
+    phase = 'singular_direct';
+    const dirJob = workspace.submit(owner, 'apps.build', {
+      modules: [EVENTS],
+      writeModules: [],
+      request: 'Show my events.',
+      interactive: false,
+      publish: false,
+    }, 'pr23-singular-direct');
+    await until(ledger, owner, dirJob.id, 'succeeded');
+    assert.equal(singularDirectCalls, 2, 'direct mode rejected singular question and replanned without pausing');
+
+    // P2 #3b: After the user answers once, a repeated singular { question } is rejected instead of looping.
+    phase = 'singular_repeat';
+    const repJob = workspace.submit(owner, 'apps.build', {
+      modules: [EVENTS],
+      writeModules: [],
+      request: 'Organize events.',
+      interactive: 'auto',
+      publish: false,
+    }, 'pr23-singular-repeat');
+    await until(ledger, owner, repJob.id, 'waiting_review');
+    ledger.answer(owner, repJob.id, 'Use a timeline.', false);
+    runner.tick();
+    await until(ledger, owner, repJob.id, 'succeeded');
+    assert.equal(singularRepeatCalls, 3, 'repeated singular question after clarification was rejected and replanned instead of pausing a second time');
+
+    // P2 #2: Hard deadline abort DURING verification on final attempt still flips persisted app from 'building' to 'failed'.
+    phase = 'verify_timeout';
+    hangVerificationOnSignal = true;
+    const micro = new MicroAppService(workspace, {});
+    const vtJob = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'apps.build',
+      title: 'Hard verify timeout',
+      input: { modules: [EVENTS], writeModules: [], publish: false },
+      idempotencyKey: 'pr23-hard-verify-timeout',
+      maxAttempts: 1,
+    });
+    const vtLease = ledger.claim(30_000, ['apps.build'])!;
+    assert.equal(vtLease.job.id, vtJob.id);
+    const hardDeadlineController = new AbortController();
+    const hardCancelController = new AbortController();
+    let deadlineReached = false;
+    let dynamicDeadlineAt = Date.now() + 600_000;
+    onVerificationEntered = () => {
+      setTimeout(() => {
+        deadlineReached = true;
+        dynamicDeadlineAt = Date.now() - 1;
+        hardDeadlineController.abort(new DOMException('Timeout', 'TimeoutError'));
+      }, 10);
+    };
+    await assert.rejects(
+      micro.build(vtLease.input, {
+        lease: vtLease,
+        signal: hardDeadlineController.signal,
+        get deadlineAt() { return dynamicDeadlineAt; },
+        deadlineExceeded: () => deadlineReached && !hardCancelController.signal.aborted,
+        cleanupSignal: hardCancelController.signal,
+        assertLeaseActive: () => ledger.assertLease(vtLease),
+        cleanupCheckpoint: (stage, val) => ledger.checkpoint(vtLease, stage, val),
+        assertActive: () => { hardDeadlineController.signal.throwIfAborted(); ledger.assertLease(vtLease); },
+        checkpoint: (stage, val) => { hardDeadlineController.signal.throwIfAborted(); ledger.checkpoint(vtLease, stage, val); },
+      }),
+    );
+    ledger.fail(vtLease, { code: 'JOB_TIMED_OUT', message: 'timeout' }, { retryable: false });
+    const appsAfterHardTimeout = (await workspace.apps(owner)).apps;
+    const timedOutApp = appsAfterHardTimeout.find(a => a.name === 'Slow Verify App');
+    assert.ok(timedOutApp, 'started app record exists after hard verification timeout');
+    assert.equal(timedOutApp.status, 'failed', 'hard timeout during verification must flip draft from building to failed');
+
+    // P1 follow-up: "Keep current access" does NOT expand a read-only parent collection, and
+    // "Allow edits on added" (writeModules: [...existingWrites, ...added]) preserves existing
+    // read-only AND delete-only collections while making only newly added collections writable!
+    hangVerificationOnSignal = false;
+    const ACCOUNTS = findModule('financial-accounts')!.bundle.definition.module;
+    const HOLDINGS = findModule('investment-holdings')!.bundle.definition.module;
+    const PLACES = findModule('places')!.bundle.definition.module;
+    await f.approveModule(findModule('financial-accounts')!.bundle);
+    await f.approveModule(findModule('investment-holdings')!.bundle);
+    await f.approveModule(findModule('places')!.bundle);
+
+    // Seed an existing app with read-only parent ACCOUNTS + writable child HOLDINGS + delete-only EVENTS.
+    const seededAppId = 'app-perm-rev-123456';
+    const seededApp: PersonalApp = {
+      schemaVersion: 1,
+      appId: seededAppId,
+      name: 'Portfolio Cleaner',
+      description: 'Read accounts, update holdings, delete stale events.',
+      status: 'preview',
+      createdAt: '2026-12-18T00:00:00.000Z',
+      updatedAt: '2026-12-18T00:00:00.000Z',
+      manifest: {
+        schemaVersion: 1,
+        appId: seededAppId,
+        name: 'Portfolio Cleaner',
+        description: 'Read accounts, update holdings, delete stale events.',
+        runtimeVersion: 1,
+        bindings: [
+          { module: ACCOUNTS, fingerprint: 'seed-acc', paths: ['account'], permissions: ['read'] },
+          { module: HOLDINGS, fingerprint: 'seed-hold', paths: ['account/position'], permissions: ['read', 'write'] },
+          { module: EVENTS, fingerprint: 'seed-ev', paths: ['event'], permissions: ['read', 'delete'] },
+        ],
+        dataSources: [],
+      },
+    };
+    await workspace.capture.upsertModule(owner, APPS_PROTOCOL_URI, 'app', seededAppId, seededApp as unknown as Record<string, unknown>, 'seed-perm-app');
+
+    const observedPermPayloads: Array<any> = [];
+    const permInference: InferenceProvider = {
+      model: 'test-perm-rev',
+      run: async input => {
+        const p = parsePlanningPayload(input.messages);
+        observedPermPayloads.push(p);
+        const mods = p.modules.map((m: { module: string }) => m.module);
+        return reply(JSON.stringify({
+          name: 'Portfolio Cleaner',
+          description: 'Updated.',
+          dataSources: [],
+          workflow: {
+            outcome: 'Browse accounts and manage holdings.',
+            interactions: [
+              { description: 'Read accounts.', uses: [{ module: ACCOUNTS, path: 'account', operation: 'read' }] },
+              { description: 'Update holdings.', uses: [{ module: HOLDINGS, path: 'account/position', operation: 'update' }] },
+              { description: 'Delete stale events.', uses: [{ module: EVENTS, path: 'event', operation: 'delete' }] },
+              ...(mods.includes(PLACES) ? [{ description: 'Add places.', uses: [{ module: PLACES, path: 'place', operation: 'create' }] }] : []),
+            ],
+          },
+        }));
+      },
+      generate: async input => {
+        const hasPlaces = JSON.parse(input.prompt).manifest.bindings.some((b: { module: string }) => b.module === PLACES);
+        const tsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const acc=useStore(app.collection('${ACCOUNTS}','account'));const holdFamily=app.collection('${HOLDINGS}','account/position');const holdCol=holdFamily.within(acc.records[0]?.record.contextId??'c');const holds=useStore(holdCol);const evCol=app.collection('${EVENTS}','event');const evs=useStore(evCol);${hasPlaces ? `const plCol=app.collection('${PLACES}','place');const pls=useStore(plCol);` : ''}return <main>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{holds.records.length}{evs.records.length}${hasPlaces ? '{pls.records.length}' : ''}<button onClick={()=>void holdCol.patch.run({id:'1',patch:{quantity:'2'}})}>Upd</button><button onClick={()=>void evCol.delete.run('1')}>Del</button>${hasPlaces ? `<button onClick={()=>void plCol.create.run({name:'Spot'})}>Add</button>` : ''}</main>}`;
+        return reply(JSON.stringify({ tsx, css: 'main{padding:16px}' }));
+      },
+    };
+    const permWorkspace = new BackgroundWorkspace(coordinator, { inference: permInference });
+    permWorkspace.start();
+
+    // (a) Keep current access (writeModules omitted): read-only parent ACCOUNTS MUST NOT expand to write!
+    const keepJob = permWorkspace.submit(owner, 'apps.build', {
+      appId: seededAppId,
+      modules: [ACCOUNTS, HOLDINGS, EVENTS],
+      request: 'Refresh typography.',
+      interactive: 'auto',
+      publish: false,
+    }, 'pr23-keep-parent-ro');
+    await until(ledger, owner, keepJob.id, 'succeeded');
+    const keepMods = observedPermPayloads[0].modules as Array<{ module: string; mayRequestWrite: boolean; mayRequestDelete?: boolean }>;
+    assert.equal(keepMods.find(m => m.module === ACCOUNTS)?.mayRequestWrite, false, 'Keep current access must NOT expand read-only parent to writable');
+    assert.equal(keepMods.find(m => m.module === HOLDINGS)?.mayRequestWrite, true);
+    assert.equal(keepMods.find(m => m.module === EVENTS)?.mayRequestWrite, false);
+    assert.equal(keepMods.find(m => m.module === EVENTS)?.mayRequestDelete, true);
+
+    // (b) Allow edits on added (writeModules = [...existingWritable, ...added] = [HOLDINGS, PLACES]):
+    // ACCOUNTS stays read-only, EVENTS stays delete-only, HOLDINGS stays writable, PLACES is writable!
+    const addedJob = permWorkspace.submit(owner, 'apps.build', {
+      appId: seededAppId,
+      modules: [ACCOUNTS, HOLDINGS, EVENTS, PLACES],
+      writeModules: [HOLDINGS, PLACES],
+      request: 'Add a places tab.',
+      interactive: 'auto',
+      publish: false,
+    }, 'pr23-allow-added-only');
+    await until(ledger, owner, addedJob.id, 'succeeded');
+    const addedMods = observedPermPayloads[1].modules as Array<{ module: string; mayRequestWrite: boolean; mayRequestDelete?: boolean }>;
+    assert.equal(addedMods.find(m => m.module === ACCOUNTS)?.mayRequestWrite, false, 'Allow edits on added must keep existing read-only parent read-only');
+    assert.equal(addedMods.find(m => m.module === EVENTS)?.mayRequestWrite, false, 'Allow edits on added must keep existing delete-only collection non-writable');
+    assert.equal(addedMods.find(m => m.module === EVENTS)?.mayRequestDelete, true, 'Allow edits on added must preserve existing delete-only capability');
+    assert.equal(addedMods.find(m => m.module === PLACES)?.mayRequestWrite, true, 'Newly added collection becomes writable');
   } finally {
     await runner.close();
     ledger.close();

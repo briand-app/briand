@@ -16,7 +16,7 @@ import { appModuleSelectionIssue, appPathParent, reachableAppPaths, MAX_APP_REQU
 import { FILES_PROTOCOL_URI, moduleUsesFileLinks } from '@briand/shared/files-protocol';
 import { APP_MODEL_VARIANT_ID_PATTERN, type AppModelVariant } from '@briand/shared/app-model-variants';
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
-import { findModule, moduleAgentGuidance, moduleDescription, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
+import { findModule, isPlatformModule, moduleAgentGuidance, moduleDescription, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
 import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { humanize } from '@briand/shared/record-display';
 import { detectCredentialLeak } from '@briand/shared/memory';
@@ -305,7 +305,7 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
   const context = appContext(value.context);
   // A collection can launch the creator even if the user replaces it in their selection.
   if (context?.buildJobId) throw new JobExecutionError('INVALID_APP_CONTEXT', 'A build cannot refer to another build as its origin.', false);
-  return { request, modules: [...new Set(value.modules)] as string[], ...(value.appId ? { appId: value.appId } : {}), ...(typeof value.suggestionId === 'string' ? { suggestionId: value.suggestionId.slice(0, 160) } : {}), publish: value.publish === true, ...(value.interactive === true || value.interactive === 'auto' ? { interactive: value.interactive } : {}), ...(value.writeModules !== undefined ? { writeModules: [...new Set(value.writeModules)] as string[] } : {}), ...(context ? { context } : {}), ...(value.clarifications ? { clarifications: value.clarifications } : {}), ...(value.modelVariant ? { modelVariant: value.modelVariant } : {}), ...(acceptRecordedApprovals && Array.isArray(value.approvedSourceBindings) ? { approvedSourceBindings: value.approvedSourceBindings.filter((key: unknown) => typeof key === 'string') } : {}) };
+  return { request, modules: [...new Set(value.modules)] as string[], ...(value.appId ? { appId: value.appId } : {}), ...(typeof value.suggestionId === 'string' ? { suggestionId: value.suggestionId.slice(0, 160) } : {}), publish: value.publish === true, ...(value.interactive === true || value.interactive === false || value.interactive === 'auto' ? { interactive: value.interactive } : {}), ...(value.writeModules !== undefined ? { writeModules: [...new Set(value.writeModules)] as string[] } : {}), ...(context ? { context } : {}), ...(value.clarifications ? { clarifications: value.clarifications } : {}), ...(value.modelVariant ? { modelVariant: value.modelVariant } : {}), ...(acceptRecordedApprovals && Array.isArray(value.approvedSourceBindings) ? { approvedSourceBindings: value.approvedSourceBindings.filter((key: unknown) => typeof key === 'string') } : {}) };
 }
 export class MicroAppService {
   private readonly appLocks = new Map<string, Promise<void>>();
@@ -446,6 +446,7 @@ export class MicroAppService {
       const writeBuildTrace = async (
         status: AppBuildTrace['status'],
         extra: { versionId?: string; question?: string; error?: AppBuildTrace['error'] } = {},
+        traceContext: JobExecutionContext = context,
       ) => {
         if (traceWritten) return;
         traceWritten = true;
@@ -479,7 +480,7 @@ export class MicroAppService {
           createdAt: state.startedAt!,
           updatedAt: new Date().toISOString(),
         };
-        await writeTraceBestEffort(this.workspace, owner, trace, context);
+        await writeTraceBestEffort(this.workspace, owner, trace, traceContext);
       };
       // Strip bulky diagnostic trace payloads from durable SQLite checkpoints so multi-repair builds never trip JOB_INPUT_TOO_LARGE (413).
       const persistCheckpoint = (stage: string) => {
@@ -578,14 +579,41 @@ export class MicroAppService {
         }
         return cachedPreviousSource;
       };
+      // Separate write and delete eligibility so revising with "Keep current access" (writeModules omitted)
+      // preserves exact existing write, delete-only, and read-only bindings (including parent modules)
+      // without promoting delete-only or read-only collections to write.
+      const keepExistingRevisionAccess = Boolean(state.previous && input.writeModules === undefined);
+      const previousDeleteOnlyModules = state.previous
+        ? state.previous.manifest.bindings
+            .filter(binding => binding.permissions.includes('delete') && !binding.permissions.includes('write'))
+            .map(binding => binding.module)
+        : [];
+      const previousReadOnlyModules = new Set(
+        state.previous
+          ? state.previous.manifest.bindings
+              .filter(binding => !binding.permissions.includes('write'))
+              .map(binding => binding.module)
+          : [],
+      );
       const baseWriteModules = input.writeModules ?? (state.previous
-        ? state.previous.manifest.bindings.filter(binding => binding.permissions.includes('write') || binding.permissions.includes('delete')).map(binding => binding.module)
+        ? state.previous.manifest.bindings.filter(binding => binding.permissions.includes('write')).map(binding => binding.module)
         : input.modules);
-      // Topic 10: unless the user explicitly locked the app read-only (writeModules: []), keep
-      // required cross-module parent modules (e.g. belongings, financial-accounts, goals) eligible
-      // for write whenever a child module is writable so new users can create a parent when empty.
+      // When revising with non-empty writeModules (e.g. "Allow edits on added"), preserve existing
+      // delete-only bindings in allowedDeletes without promoting them to writable; explicit []
+      // (Read only) locks both write and delete off.
+      const baseDeleteModules = input.writeModules !== undefined
+        ? (input.writeModules.length > 0
+            ? [...new Set([...input.writeModules, ...previousDeleteOnlyModules.filter(uri => input.modules.includes(uri))])]
+            : [])
+        : (state.previous
+            ? state.previous.manifest.bindings.filter(binding => binding.permissions.includes('delete')).map(binding => binding.module)
+            : input.modules);
+      // Topic 10: on new apps (or when adding new child+parent collections), keep required
+      // cross-module parent modules eligible for write whenever a child module is writable so new
+      // users can create a parent when empty. Never silently expand an existing read-only parent
+      // on a revision under "Keep current access" or "Allow edits on added".
       const expandedWriteModules = new Set(baseWriteModules);
-      if (expandedWriteModules.size > 0) {
+      if (expandedWriteModules.size > 0 && !keepExistingRevisionAccess) {
         const selectedByUri = new Map(selectedBundles.map(b => [b.definition.module, b]));
         let changed = true;
         while (changed) {
@@ -595,7 +623,13 @@ export class MicroAppService {
             if (!childBundle) continue;
             for (const path of reachableAppPaths(childBundle, selectedBundles)) {
               const parent = appPathParent(childBundle, path);
-              if (parent && parent.module !== uri && selectedByUri.has(parent.module) && !expandedWriteModules.has(parent.module)) {
+              if (
+                parent &&
+                parent.module !== uri &&
+                selectedByUri.has(parent.module) &&
+                !expandedWriteModules.has(parent.module) &&
+                !previousReadOnlyModules.has(parent.module)
+              ) {
                 expandedWriteModules.add(parent.module);
                 changed = true;
               }
@@ -604,6 +638,7 @@ export class MicroAppService {
         }
       }
       const allowedWrites = new Set([...expandedWriteModules].filter(uri => !eligibleWriteModules || eligibleWriteModules.includes(uri)));
+      const allowedDeletes = new Set([...baseDeleteModules].filter(uri => !eligibleWriteModules || eligibleWriteModules.includes(uri)));
       // A collection's definition changed mid-build (a catalog update): design the app again
       // against the current one rather than asking the owner to start over.
       if (state.manifest?.bindings.some(binding => {
@@ -622,7 +657,10 @@ export class MicroAppService {
         permissions: ['read'] as Array<'read' | 'write' | 'delete'>,
       }));
       if (bindings.some(binding => !binding.paths.length)) throw new JobExecutionError('APP_MODULE_UNSUPPORTED', 'This app needs encrypted JSON module paths with bundled schemas.', false);
-      if (state.manifest?.bindings.some(binding => (binding.permissions.includes('write') || binding.permissions.includes('delete')) && !allowedWrites.has(binding.module))) throw new JobExecutionError('APP_ACCESS_CHANGED', 'App permissions changed during this build. Start a new build with the current access.', false);
+      if (state.manifest?.bindings.some(binding =>
+        (binding.permissions.includes('write') && !allowedWrites.has(binding.module)) ||
+        (binding.permissions.includes('delete') && !allowedDeletes.has(binding.module))
+      )) throw new JobExecutionError('APP_ACCESS_CHANGED', 'App permissions changed during this build. Start a new build with the current access.', false);
       while (!state.manifest) {
         const planStartedAt = new Date().toISOString();
         const planStartMs = Date.now();
@@ -639,10 +677,25 @@ export class MicroAppService {
             const sample = JSON.stringify(result.data); return { result: { ok: true, url: result.sourceUrl, sample: sample.slice(0, 12000), truncated: sample.length > 12000 } };
           } catch (error) { context.signal.throwIfAborted(); return { result: { ok: false, message: error instanceof Error ? error.message : 'The source was unavailable.' } }; }
         } }] : [];
-        const planningModules = selected.map((item, index) => planningModule(item, bindings[index], allowedWrites.has(bindings[index].module)));
+        const planningModules = selected.map((item, index) => planningModule(
+          item,
+          bindings[index],
+          allowedWrites.has(bindings[index].module),
+          allowedDeletes.has(bindings[index].module),
+        ));
+        const planningModuleUris = selectedBundles.some(bundle => moduleUsesFileLinks(bundle)) && !input.modules.includes(FILES_PROTOCOL_URI)
+          ? [...input.modules, FILES_PROTOCOL_URI]
+          : input.modules;
+        const effectiveNextUris = new Set(planningModuleUris);
         const previousUris = new Set(state.previous?.manifest.bindings.map(binding => binding.module) ?? []);
-        const addedModules = state.previous ? input.modules.filter(uri => !previousUris.has(uri)) : [];
-        const removedModules = state.previous ? [...previousUris].filter(uri => !input.modules.includes(uri)) : [];
+        // Exclude implicit platform dependencies (e.g. auto-attached files/v1) from added/removed diffs
+        // so styling-only revisions never falsely tell the planner that Files was removed.
+        const addedModules = state.previous
+          ? input.modules.filter(uri => !isPlatformModule(uri) && !previousUris.has(uri))
+          : [];
+        const removedModules = state.previous
+          ? [...previousUris].filter(uri => !isPlatformModule(uri) && !effectiveNextUris.has(uri))
+          : [];
         const previousApp = state.previous && {
           name: state.previous.name,
           description: state.previous.description,
@@ -660,9 +713,6 @@ export class MicroAppService {
           ? input.interactive
           : false;
         const planningPreviousSource = state.previous ? await loadPreviousSource() : undefined;
-        const planningModuleUris = selectedBundles.some(bundle => moduleUsesFileLinks(bundle)) && !input.modules.includes(FILES_PROTOCOL_URI)
-          ? [...input.modules, FILES_PROTOCOL_URI]
-          : input.modules;
         const planningCapabilities = detectAppPromptCapabilities({
           request: input.request,
           clarifications: input.clarifications ?? [],
@@ -774,7 +824,13 @@ export class MicroAppService {
             appId: state.appId,
           });
         }
-        if (typeof description.question === 'string' && description.question.trim()) {
+        if (typeof description.question === 'string' && description.question.trim() && !(!interactiveAllowsQuestions && hasCompletePlan)) {
+          if (input.interactive === false) {
+            throw new JobExecutionError('INVALID_APP_SPEC', 'Direct mode is active (interactive is false). Do not return question — return ONLY the complete final app plan JSON with name, description, design, workflow, and dataSources.');
+          }
+          if ((input.clarifications?.length ?? 0) > 0) {
+            throw new JobExecutionError('INVALID_APP_SPEC', 'The user already answered your question in clarifications. Now return the complete app plan JSON with name, description, design, workflow, and dataSources.');
+          }
           const question = description.question.slice(0, 1500);
           recordPlanningAttempt('clarification', { question });
           persistCheckpoint('needs_app_clarification');
@@ -1268,7 +1324,27 @@ export class MicroAppService {
         try {
           for (let verifyAttempt = 1; ; verifyAttempt++) {
             try {
-              const built = await this.workspace.coordinator.appArtifact(owner, { operation: 'build', package: buildPkg }, context.signal);
+              const verifyReserveMs = 15_000;
+              const remainingVerifyMs = context.deadlineAt !== undefined ? context.deadlineAt - Date.now() - verifyReserveMs : undefined;
+              const verifyTimeoutSignal = remainingVerifyMs !== undefined && remainingVerifyMs > 0
+                ? AbortSignal.timeout(remainingVerifyMs)
+                : undefined;
+              const verifySignal = verifyTimeoutSignal
+                ? AbortSignal.any([context.signal, verifyTimeoutSignal])
+                : context.signal;
+              let built: AppArtifact;
+              try {
+                built = await this.workspace.coordinator.appArtifact(owner, { operation: 'build', package: buildPkg }, verifySignal);
+              } catch (verifyErr) {
+                if (verifyTimeoutSignal?.aborted && !context.signal.aborted) {
+                  throw new MicroAppBuildError(
+                    'App verification timed out before the build deadline.',
+                    'APP_VERIFICATION_TIMEOUT',
+                    504,
+                  );
+                }
+                throw verifyErr;
+              }
               const builtVerification = sanitizeAppVerificationSummary(built.verification);
               if (!builtVerification) {
                 throw new MicroAppBuildError(
@@ -1699,11 +1775,17 @@ export class MicroAppService {
       };
       } catch (error) {
         const waitErr = error instanceof JobWaitError ? error : undefined;
+        const timedOutByDeadline = Boolean(
+          context.deadlineExceeded?.() ||
+          (context.signal.aborted && context.deadlineAt !== undefined && Date.now() >= context.deadlineAt - 100 && !(context.cleanupSignal?.aborted)),
+        );
         const status: AppBuildTrace['status'] = waitErr && (waitErr.status === 'waiting_review' || waitErr.status === 'waiting_permission' || waitErr.status === 'waiting_configuration')
           ? waitErr.status
-          : context.signal.aborted
-            ? 'cancelled'
-            : 'failed';
+          : timedOutByDeadline
+            ? 'failed'
+            : context.signal.aborted
+              ? 'cancelled'
+              : 'failed';
         const isTerminalFailure =
           status === 'failed' &&
           (
@@ -1711,13 +1793,25 @@ export class MicroAppService {
             state.exhausted === true ||
             context.lease.job.attempts >= context.lease.job.maxAttempts
           );
+        const cleanupContext: JobExecutionContext = timedOutByDeadline
+          ? {
+              ...context,
+              signal: context.cleanupSignal
+                ? AbortSignal.any([context.cleanupSignal, AbortSignal.timeout(10_000)])
+                : AbortSignal.timeout(10_000),
+              assertActive: () => {
+                context.cleanupSignal?.throwIfAborted();
+                context.assertLeaseActive?.();
+              },
+            }
+          : context;
         if (isTerminalFailure && state.started && state.appId) {
           try {
             await this.mutateAppRecord(
               owner,
               state.appId,
               `${context.lease.job.id}:app-failed:${context.lease.job.attempts}`,
-              context,
+              cleanupContext,
               existing => {
                 if (!existing || existing.status !== 'building' || existing.buildJobId !== context.lease.job.id) {
                   return existing!;
@@ -1737,7 +1831,12 @@ export class MicroAppService {
             // without discarding `state.source` or forcing unnecessary code regeneration.
             if (!state.exhausted) {
               state.started = false;
-              persistCheckpoint('build_failed');
+              const { planningAttempts: _p, codeAttempts: _c, ...durable } = state;
+              if (timedOutByDeadline && context.cleanupCheckpoint) {
+                context.cleanupCheckpoint('build_failed', durable);
+              } else if (!timedOutByDeadline) {
+                persistCheckpoint('build_failed');
+              }
             }
           } catch {
             // Best-effort cleanup so a DWN write error never masks the root build failure.
@@ -1746,11 +1845,15 @@ export class MicroAppService {
         await writeBuildTrace(status, {
           ...(waitErr && isRecord(waitErr.result) && typeof waitErr.result.question === 'string' ? { question: waitErr.result.question } : {}),
           error: {
-            ...(typeof (error as { code?: string }).code === 'string' ? { code: (error as { code?: string }).code } : {}),
+            ...(typeof (error as { code?: string }).code === 'string'
+              ? { code: (error as { code?: string }).code }
+              : timedOutByDeadline
+                ? { code: 'JOB_TIMED_OUT' }
+                : {}),
             message: error instanceof Error ? error.message.slice(0, 500) : 'App build failed.',
             ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
           },
-        });
+        }, cleanupContext);
         throw error;
       }
     });

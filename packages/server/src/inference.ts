@@ -569,13 +569,17 @@ export class OpenRouterClient implements InferenceProvider {
     const runModel = input.modelOverride || (input.execution === 'app-planning' ? this.models.appPlanning : this.models.chat);
     const recordResults = input.execution === 'background' ? (input.recordResults ?? []).slice(0, 100).map(result => ({ module: result.module, ...(result.path ? { path: result.path } : {}), ...(result.recordId ? { recordId: result.recordId } : {}), ...(result.contextId ? { contextId: result.contextId } : {}), status: result.status })) : [];
     const recordMessages: ProviderMessage[] = recordResults.length ? [{ role: 'system', content: 'The application has completed these record operations for the current user request. These outcomes are verified: saved means committed to the DWN, duplicate means already present with existing fields preserved, deleted means confirmed removed from the DWN, and disabled means nothing was changed. Confirm only saved/duplicate/deleted results and explain disabled settings briefly. Do not ask optional ownership, cost-basis, cadence or app-building questions to complete a simple watchlist request. These records are settled: do not call records_save, records_update, or records_delete for them again. Outcomes: ' + JSON.stringify(recordResults) }] : [];
+    // Application-authored settlement status stays in a system message; prior model-generated
+    // draft text (produced after reading untrusted web/DWN tools) MUST stay in an untrusted
+    // user context envelope governed by CONTEXT_BOUNDARY, never elevated to system authority.
     const resumeMessages: ProviderMessage[] = input.execution === 'background' && input.resumeContext?.settlementSummary
       ? [{
           role: 'system',
-          content: (input.resumeContext.draft?.trim()
-            ? `Prior draft findings from earlier in this same turn (before owner approval):\n${input.resumeContext.draft.slice(0, 24_000)}\n\n`
-            : '') + input.resumeContext.settlementSummary,
+          content: input.resumeContext.settlementSummary,
         }]
+      : [];
+    const draftMessages: ProviderMessage[] = input.execution === 'background' && input.resumeContext?.draft?.trim()
+      ? [contextMessage('prior_turn_draft', [{ content: input.resumeContext.draft.slice(0, 24_000) }])]
       : [];
     const history: ChatMessage[] = [];
     let characters = 0;
@@ -672,7 +676,7 @@ export class OpenRouterClient implements InferenceProvider {
           return '\n\n## Runtime Context\n' + lines.join('\n');
         })();
     const fullSystemPrompt = stableSystemPrompt + runtimeContextBlock;
-    const messages: ProviderMessage[] = [{ role: 'system', content: fullSystemPrompt }, ...recordMessages, ...resumeMessages, ...memoryMessages, ...attachmentMessages, ...history];
+    const messages: ProviderMessage[] = [{ role: 'system', content: fullSystemPrompt }, ...recordMessages, ...resumeMessages, ...draftMessages, ...memoryMessages, ...attachmentMessages, ...history];
     let usage = emptyUsage();
     const subagents: AgentRun[] = [];
     const reasoningDetails: unknown[] = [];

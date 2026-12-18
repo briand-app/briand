@@ -153,7 +153,12 @@ export function appPathCapabilities(
   return { path: path.path, ...(parent ? { parentModule: parent.module, parentPath: parent.path } : {}), immutable: path.immutable, operations };
 }
 
-export function planningModule({ bundle, capture }: DirectoryModule, binding: PersonalAppBinding, mayRequestWrite: boolean) {
+export function planningModule(
+  { bundle, capture }: DirectoryModule,
+  binding: PersonalAppBinding,
+  mayRequestWrite: boolean,
+  mayRequestDelete: boolean = mayRequestWrite,
+) {
   const available = protocolPaths(bundle).filter(path => binding.paths.includes(path.path));
   // Share the field budget among paths so one large schema cannot crowd out siblings.
   const fieldBudget = Math.floor(3000 / available.length);
@@ -172,7 +177,7 @@ export function planningModule({ bundle, capture }: DirectoryModule, binding: Pe
       : undefined;
     const oneOf = schemaBranchSummary(schema);
     return {
-      ...appPathCapabilities(bundle, path, mayRequestWrite),
+      ...appPathCapabilities(bundle, path, mayRequestWrite, mayRequestDelete),
       ...(required?.length ? { required } : {}),
       ...(oneOf ? { oneOf } : {}),
       fields: Object.fromEntries(fields),
@@ -184,6 +189,7 @@ export function planningModule({ bundle, capture }: DirectoryModule, binding: Pe
     module: binding.module, label: moduleTitle(bundle), ...(description ? { description } : {}),
     ...(agentGuidance ? { agentGuidance } : {}),
     workflow: bundle.workflow?.slice(0, 360), mayRequestWrite,
+    ...(mayRequestDelete !== mayRequestWrite ? { mayRequestDelete } : {}),
     paths,
   };
 }
@@ -261,7 +267,7 @@ export function detectAppPromptCapabilities(input: {
 
   const retainedExternal =
     (input.previousApp?.dataSources?.length ?? 0) > 0 ||
-    /\b(?:useDataSource|fetchDataSource|fetch\s*\()\b/.test(prevTsx);
+    /\b(?:useDataSource|fetchDataSource)\b|\bfetch\s*\(/.test(prevTsx);
   const needsExternalData =
     (input.dataSourceCount ?? 0) > 0 ||
     retainedExternal ||
@@ -404,7 +410,10 @@ export function validateAppWorkflow(raw: unknown, modules: ReturnType<typeof pla
       const module = modules.find(item => item.module === use.module);
       const path = module?.paths.find(item => item.path === use.path);
       if (!module || !path || !['read', 'create', 'update', 'delete'].includes(use.operation)) throw invalid('Use exact selected module URIs, paths and supported operations in workflow.');
-      if (use.operation !== 'read' && !module.mayRequestWrite) throw invalid(`Only read operations are available for ${module.module}. Honor the user's requirements within this limit or ask a focused clarification.`);
+      const mayDelete = module.mayRequestDelete ?? module.mayRequestWrite;
+      if (use.operation !== 'read' && !module.mayRequestWrite && !mayDelete) throw invalid(`Only read operations are available for ${module.module}. Honor the user's requirements within this limit or ask a focused clarification.`);
+      if ((use.operation === 'create' || use.operation === 'update') && !module.mayRequestWrite) throw invalid(`Write operations are not available for ${module.module}. Honor the user's requirements within this limit or ask a focused clarification.`);
+      if (use.operation === 'delete' && !mayDelete) throw invalid(`Delete operations are not available for ${module.module}. Honor the user's requirements within this limit or ask a focused clarification.`);
       if (use.operation === 'update' && path.immutable) throw invalid(`The ${path.path} record is immutable. Choose a supported interaction.`);
       if (!path.operations.includes(use.operation)) throw invalid(`The ${path.path} path supports ${path.operations.join(', ')}. Choose a supported interaction.`);
       used.add(module.module);

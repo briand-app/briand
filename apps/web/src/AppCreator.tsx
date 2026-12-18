@@ -83,9 +83,10 @@ export function draftFromApp(app: PersonalApp): AppDraft {
     appDescription: app.description,
     publishedUrl: app.publishedUrl,
     modules,
-    // Preserve both write and delete-only bindings (excluding implicit platform dependencies).
+    // Track writable bindings separately; revisions using "Keep current access" omit writeModules
+    // so the server preserves exact existing write and delete-only bindings without promoting delete to write.
     writeModules: app.manifest.bindings
-      .filter(binding => userSet.has(binding.module) && (binding.permissions.includes('write') || binding.permissions.includes('delete')))
+      .filter(binding => userSet.has(binding.module) && binding.permissions.includes('write'))
       .map(binding => binding.module),
     dataSources: app.manifest.dataSources.map(({ id, label, url }) => ({ id, label, url })),
   };
@@ -152,6 +153,7 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
   const [interactive, setInteractive] = useState<boolean | 'auto'>(draft.appId ? 'auto' : true);
   const [showEditCollections, setShowEditCollections] = useState(false);
   const [access, setAccess] = useState<AppAccess>(draft.appId ? 'existing' : 'automatic');
+  const [allowAddedWrites, setAllowAddedWrites] = useState(false);
   const [publish, setPublish] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -279,10 +281,15 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
       let writeModules: string[] | undefined;
       if (access === 'read-only') writeModules = [];
       else if (access === 'existing') {
-        // When collections didn't change, omit writeModules so the server preserves exact existing
-        // write/delete bindings; when collections changed, cap writes to previously editable ones.
-        if (addedModules.length > 0 || removedModules.length > 0) {
-          writeModules = modules.filter(uri => draft.writeModules?.includes(uri));
+        // When keeping current access with no added edits enabled, omit writeModules so the server
+        // preserves exact per-module write, delete-only, and read-only bindings (added stay read-only).
+        // When "Allow edits on added" is enabled, allow writes ONLY on previously writable modules
+        // plus newly added modules — never making existing read-only collections writable.
+        if (allowAddedWrites && addedModules.length > 0) {
+          const existingWritable = modules.filter(uri => draft.writeModules?.includes(uri));
+          writeModules = [...new Set([...existingWritable, ...addedModules])];
+        } else {
+          writeModules = undefined;
         }
       }
       // Revising with automatic access explicitly lets the planner reconsider the current scope.
@@ -302,7 +309,7 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
       const selectedVariant = ab.enabled && modelVariant && ab.variants.some(v => v.id === modelVariant) ? modelVariant : undefined;
       const input = {
         modules, request: combinedRequest, publish,
-        ...(interactive === true || interactive === 'auto' ? { interactive } : {}),
+        interactive,
         ...(writeModules !== undefined ? { writeModules } : {}),
         ...(selectedVariant ? { modelVariant: selectedVariant } : {}),
         ...(draft.appId ? { appId: draft.appId } : {}),
@@ -373,13 +380,13 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
             {(addedModules.length > 0 || removedModules.length > 0) && (
               <div className="app-added-access-hint" role="status">
                 <span>
-                  {addedModules.length > 0 && `${addedModules.length} added (${access === 'existing' ? 'read-only until allowed' : access === 'read-only' ? 'read-only' : 'edits allowed if needed'})`}
+                  {addedModules.length > 0 && `${addedModules.length} added (${access === 'read-only' ? 'read-only' : access === 'automatic' || allowAddedWrites ? 'edits allowed if needed' : 'read-only until allowed'})`}
                   {addedModules.length > 0 && removedModules.length > 0 && ' · '}
                   {removedModules.length > 0 && `${removedModules.length} removed`}
                 </span>
                 {addedModules.length > 0 && access === 'existing' && (
-                  <button type="button" className="text-button" disabled={busy} onClick={() => setAccess('automatic')}>
-                    Allow edits on added
+                  <button type="button" className="text-button" disabled={busy} onClick={() => setAllowAddedWrites(v => !v)}>
+                    {allowAddedWrites ? 'Keep added read-only' : 'Allow edits on added'}
                   </button>
                 )}
               </div>
@@ -450,7 +457,7 @@ export default function AppCreator({ owner, draft, context, intentKey, onClose, 
                     <input type="radio" name="app-access" value="existing" checked={access === 'existing'} onChange={() => setAccess('existing')}/>
                     <span>
                       <strong>Keep current access</strong>
-                      <small>{addedModules.length > 0 ? 'Preserves existing permissions; newly added collections stay read-only.' : 'Keeps the existing read, write, and delete permissions for this app.'}</small>
+                      <small>{addedModules.length > 0 ? (allowAddedWrites ? 'Preserves existing permissions; newly added collections may edit records if needed.' : 'Preserves existing permissions; newly added collections stay read-only.') : 'Keeps the existing read, write, and delete permissions for this app.'}</small>
                     </span>
                   </label>
                   <label className="wizard-choice-card">
