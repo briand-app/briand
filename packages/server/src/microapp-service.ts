@@ -178,10 +178,21 @@ export function validateAppPublish(value: unknown) {
   if (ack !== undefined && (typeof ack !== 'string' || !versionIdPattern.test(ack))) {
     throw new JobExecutionError('INVALID_PUBLICATION', 'Invalid review confirmation version.', false);
   }
+  let expectedPublishedVersion: string | null | undefined;
+  if (value.expectedPublishedVersion !== undefined) {
+    if (value.expectedPublishedVersion === null || value.expectedPublishedVersion === '') {
+      expectedPublishedVersion = null;
+    } else if (typeof value.expectedPublishedVersion === 'string' && versionIdPattern.test(value.expectedPublishedVersion)) {
+      expectedPublishedVersion = value.expectedPublishedVersion;
+    } else {
+      throw new JobExecutionError('INVALID_PUBLICATION', 'Invalid expectedPublishedVersion.', false);
+    }
+  }
   return {
     appId: value.appId,
     versionId: value.versionId,
     ...(ack ? { acknowledgeUnverifiedVersionId: ack } : {}),
+    ...(expectedPublishedVersion !== undefined ? { expectedPublishedVersion } : {}),
     ...(value.context ? { context: appContext(value.context) } : {}),
   };
 }
@@ -295,9 +306,25 @@ export class MicroAppService {
   resolveVariant(id?: string): AppModelVariant | undefined {
     return id ? this.options.appModelVariants?.find(variant => variant.id === id) : undefined;
   }
+  /** Loads all app versions for this owner in a single DWN query, grouped by appId and sorted deterministically. */
+  async allVersions(owner: string): Promise<Map<string, PersonalAppVersion[]>> {
+    const rows = await this.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion');
+    const grouped = new Map<string, PersonalAppVersion[]>();
+    for (const record of rows) {
+      const version = record.data as unknown as PersonalAppVersion;
+      if (!version || typeof version.appId !== 'string') continue;
+      const list = grouped.get(version.appId) ?? [];
+      list.push(version);
+      grouped.set(version.appId, list);
+    }
+    for (const list of grouped.values()) {
+      list.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.versionId.localeCompare(a.versionId));
+    }
+    return grouped;
+  }
   async versions(owner: string, appId: string): Promise<PersonalAppVersion[]> {
     if (!appIdPattern.test(appId)) throw new JobExecutionError('APP_NOT_FOUND', 'App not found.', false);
-    return (await this.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).map(record => record.data as unknown as PersonalAppVersion).filter(version => version.appId === appId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return (await this.allVersions(owner)).get(appId) ?? [];
   }
   async artifact(owner: string, appId: string, versionId: string): Promise<AppArtifact> {
     const version = (await this.versions(owner, appId)).find(version => version.versionId === versionId);
@@ -446,11 +473,17 @@ export class MicroAppService {
         state.repairDiagnostics = undefined; state.repairSource = undefined; state.planningFailures = 0; state.planningDiagnostics = undefined;
         persistCheckpoint('module_changed');
       }
-      const bindings = selected.map(({ bundle }) => ({
-        module: bundle.definition.module, fingerprint: hash(moduleFingerprintSource(bundle)),
-        paths: state.manifest?.bindings.find(binding => binding.module === bundle.definition.module)?.paths ?? reachableAppPaths(bundle, selectedBundles),
-        permissions: ['read'] as Array<'read' | 'write' | 'delete'>,
-      }));
+      const bindings = selected.map(({ bundle }) => {
+        const snapshotCandidate = { definition: bundle.definition, schemas: bundle.schemas };
+        const snapshotFits = Buffer.byteLength(JSON.stringify(snapshotCandidate), 'utf8') <= 65_536;
+        return {
+          module: bundle.definition.module,
+          fingerprint: hash(moduleFingerprintSource(bundle)),
+          paths: state.manifest?.bindings.find(binding => binding.module === bundle.definition.module)?.paths ?? reachableAppPaths(bundle, selectedBundles),
+          permissions: ['read'] as Array<'read' | 'write' | 'delete'>,
+          ...(snapshotFits ? { schemaSnapshot: snapshotCandidate } : {}),
+        };
+      });
       if (bindings.some(binding => !binding.paths.length)) throw new JobExecutionError('APP_MODULE_UNSUPPORTED', 'This app needs encrypted JSON module paths with bundled schemas.', false);
       if (state.manifest?.bindings.some(binding => (binding.permissions.includes('write') || binding.permissions.includes('delete')) && !allowedWrites.has(binding.module))) throw new JobExecutionError('APP_ACCESS_CHANGED', 'App permissions changed during this build. Start a new build with the current access.', false);
       while (!state.manifest) {
@@ -1437,6 +1470,16 @@ export class MicroAppService {
       if (context.lease.job.origin?.channel === 'mcp' && (!app || !this.workspace.connectorOwnsApp(owner, context.lease.job.origin, app))) throw new JobExecutionError('APP_NOT_FOUND', 'The app to publish was not found.', false);
       const version = (await this.versions(owner, validated.appId)).find(version => version.versionId === validated.versionId);
       if (!app || !version) throw new JobExecutionError('APP_VERSION_NOT_FOUND', 'App version not found.', false);
+      if (validated.expectedPublishedVersion !== undefined) {
+        const currentPublished = app.publishedVersion ?? null;
+        if (currentPublished !== validated.expectedPublishedVersion) {
+          throw new JobExecutionError(
+            'STALE_PUBLISHED_VERSION',
+            'The live published version changed before this release ran. Refresh the app versions and confirm again.',
+            false,
+          );
+        }
+      }
       // Unified release gate for manual & connector publication (historical versions without verification remain publishable).
       if (version.verification) {
         const v = version.verification;
@@ -1582,6 +1625,16 @@ export class MicroAppService {
           context,
           latest => {
             const base = latest!;
+            if (validated.expectedPublishedVersion !== undefined) {
+              const livePublished = base.publishedVersion ?? null;
+              if (livePublished !== validated.expectedPublishedVersion && livePublished !== version.versionId) {
+                throw new JobExecutionError(
+                  'STALE_PUBLISHED_VERSION',
+                  'The live published version changed during publication. Refresh app status to verify the active release.',
+                  false,
+                );
+              }
+            }
             const latestCurrent = base.currentVersion;
             const publishingCurrent = !latestCurrent || latestCurrent === version.versionId;
             return {

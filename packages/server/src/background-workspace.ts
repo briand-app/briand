@@ -28,8 +28,9 @@ import {
 import { BackgroundJobError } from './background-jobs.js';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { captureDescriptors, captureReadablePaths } from '@briand/shared/module-directory';
+import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
 import { canonicalJson, isRecord, protocolPaths, validRecordParent } from '@briand/shared/record-schema';
-import type { PersonalApp, PersonalAppSuggestion } from '@briand/shared/personal-apps';
+import type { PersonalApp, PersonalAppSchemaUpdate, PersonalAppSuggestion } from '@briand/shared/personal-apps';
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
 import { CaptureService, validateCaptureInput } from './capture-service.js';
@@ -1218,18 +1219,54 @@ export class BackgroundWorkspace {
     const directory = apps.length ? await this.capture.directory(owner).catch(() => []) : [];
     const liveByUri = new Map(directory.map(entry => [entry.bundle.definition.module, entry.bundle]));
     const enrichedApps: PersonalApp[] = apps.map(app => {
-      const updates: Array<{ module: string; label: string; currentFingerprint: string }> = [];
+      const updates: PersonalAppSchemaUpdate[] = [];
       for (const binding of app.manifest.bindings) {
         const liveBundle = liveByUri.get(binding.module);
-        if (!liveBundle) continue;
+        if (!liveBundle) {
+          updates.push({
+            module: binding.module,
+            label: binding.module,
+            currentFingerprint: '',
+            compatibility: 'unknown',
+            reasons: ['Current module definition is unavailable.'],
+          });
+          continue;
+        }
         const currentFingerprint = createHash('sha256').update(moduleFingerprintSource(liveBundle)).digest('hex');
         if (currentFingerprint !== binding.fingerprint) {
-          updates.push({ module: binding.module, label: moduleTitle(liveBundle), currentFingerprint });
+          if (binding.schemaSnapshot?.definition && binding.schemaSnapshot?.schemas) {
+            const check = isStrictlyAdditiveUpgrade(
+              { definition: binding.schemaSnapshot.definition, schemas: binding.schemaSnapshot.schemas },
+              { definition: liveBundle.definition, schemas: liveBundle.schemas },
+            );
+            updates.push({
+              module: binding.module,
+              label: moduleTitle(liveBundle),
+              currentFingerprint,
+              compatibility: check.additive ? 'additive' : 'breaking',
+              ...(check.reasons.length ? { reasons: check.reasons.slice(0, 6) } : {}),
+            });
+          } else {
+            updates.push({
+              module: binding.module,
+              label: moduleTitle(liveBundle),
+              currentFingerprint,
+              compatibility: 'unknown',
+              reasons: ['Previous module schema snapshot is unavailable; inspect changes before rebuilding.'],
+            });
+          }
         }
       }
       return updates.length ? { ...app, schemaUpdates: updates } : app;
     });
     return { apps: enrichedApps, suggestions: [...suggestions.values()], ...(accessRequired ? { accessRequired: true } : {}) };
+  }
+  appRefreshScheduleId(owner: string, appId: string): string {
+    return `refresh-${hash(`${owner}\0${appId}`).slice(0, 32)}`;
+  }
+  appRefreshSchedule(owner: string, appId: string) {
+    const id = this.appRefreshScheduleId(owner, appId);
+    return this.coordinator.jobs.listSchedules(owner).find(schedule => schedule.id === id) ?? null;
   }
   async dismissSuggestion(owner: string, id: string, requestId: string): Promise<void> {
     const { suggestions } = await this.apps(owner);

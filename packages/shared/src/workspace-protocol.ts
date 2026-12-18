@@ -1,3 +1,4 @@
+import type { PortableFileRef } from './files-protocol.js';
 import type { ProtocolBundle } from './record-schema.js';
 import {
   APP_CACHE_PROTOCOL_URI,
@@ -29,6 +30,16 @@ export interface CaptureEvidence {
   actorId?: string;
   excerpt: string;
 }
+export interface CaptureFileLink {
+  field: string;
+  kind: 'file' | 'attachment';
+  targetRecordId: string;
+  isArray?: boolean;
+  name?: string;
+  mediaType?: string;
+  byteLength?: number;
+  sha256?: string;
+}
 export interface CaptureCandidate {
   id: string;
   operation?: 'save' | 'update' | 'delete';
@@ -51,6 +62,8 @@ export interface CaptureCandidate {
   expectedDataCid?: string;
   /** Forces owner review (e.g., an MCP edit submitted without a read `expectedVersion` handle). */
   requireReview?: boolean;
+  /** Verified owner-approved Files/attachment links resolved and checkpointed separately (Plan 17). */
+  fileLinks?: CaptureFileLink[];
 }
 export interface CaptureValidationIssue {
   path: string;
@@ -75,6 +88,8 @@ export interface CaptureReview {
   before?: Record<string, unknown>;
   /** Authoritative dataCid of `before` at the moment this review card was generated. */
   reviewedDataCid?: string;
+  /** Portable files already promoted/retained for this candidate before a record conflict paused commit (Plan 17). */
+  retainedFiles?: PortableFileRef[];
   /** Field-level schema errors when a candidate needs edits before saving. */
   validationIssues?: CaptureValidationIssue[];
 }

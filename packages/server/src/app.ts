@@ -229,7 +229,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   }
   next();
  });
- app.get('/healthz',(_req,res)=>res.json({ok:true}));
+ app.get('/healthz',(req,res)=>{if(req.get('X-Briand-Cron'))backgroundWorkspace.coordinator.jobRunner.tick();res.json({ok:true});});
  app.use('/api',(req,_res,next)=>{
   if(req.method==='POST'&&/^\/inference\/turns\/[^/]+\/results$/.test(req.path))return next();
   const key=req.ip||'unknown';const now=Date.now();
@@ -498,7 +498,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   res.json(await dataSources.readCapability(text(req.body.token,'Source capability',33000),text(req.body.sourceId,'Source ID',40),req.body.parameters));
  });
  app.use('/api/fleet',createFleetRouter({auth,coordinator}));
- app.use('/api/background',createBackgroundRouter({auth,workspace:backgroundWorkspace,changes}));
+ app.use('/api/background',createBackgroundRouter({auth,workspace:backgroundWorkspace,changes,oauthIssuer:activeOAuthIssuer}));
  const siteOrigin = configuredOrigins.includes('https://briand.app') ? 'https://briand.app' : configuredOrigins.includes('https://briand.pages.dev') ? 'https://briand.pages.dev' : configuredOrigins[0] ?? (production ? 'https://briand.app' : 'http://localhost:5173');
   mcpRegistry=mountRemoteMcpAndOAuthRoutes(app,{auth,oauthIssuer:activeOAuthIssuer,safety,siteOrigin,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,enclaveReadExecutor:coordinator,background:backgroundWorkspace,isAllowedOrigin});
  stopChanges.push(mcpRegistry.staging.changes.add(owner=>changes.notify(owner,'connectors')));

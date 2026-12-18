@@ -204,24 +204,57 @@ export function validateMcpToolArguments(
       }
       return { ok: true, args };
 
-    case 'record_prepare':
+    case 'record_prepare': {
       if (!nonEmptyString(args.idempotencyKey, 240)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey.' } };
       }
       if (args.items === undefined && args.data === undefined && args.records === undefined) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide items, data, or records to save.' } };
       }
+      const forbiddenBinaryKeys = ['fileData', 'base64', 'contentBase64', 'bytes', 'blob', 'fileBytes'];
+      const hasBinaryKey = (obj: unknown): boolean =>
+        isRecord(obj) && forbiddenBinaryKeys.some(k => Object.hasOwn(obj, k));
+      if (hasBinaryKey(args) || hasBinaryKey(args.data)) {
+        return {
+          ok: false,
+          issue: {
+            code: 'RAW_FILE_BYTES_FORBIDDEN',
+            message: 'Raw file bytes cannot be sent in MCP arguments. Select an approved Enbox File or attachment in Briand and pass its opaque selectionRef via fileLinks.',
+          },
+        };
+      }
       if (args.expectedVersion !== undefined && !nonEmptyString(args.expectedVersion, 256)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
       }
       if (Array.isArray(args.items)) {
         for (const item of args.items) {
+          if (hasBinaryKey(item) || (isRecord(item) && hasBinaryKey(item.data))) {
+            return {
+              ok: false,
+              issue: {
+                code: 'RAW_FILE_BYTES_FORBIDDEN',
+                message: 'Raw file bytes cannot be sent in MCP arguments. Pass an owner-approved selectionRef via fileLinks instead.',
+              },
+            };
+          }
           if (isRecord(item) && item.expectedVersion !== undefined && !nonEmptyString(item.expectedVersion, 256)) {
             return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
+          }
+          if (isRecord(item) && item.fileLinks !== undefined) {
+            if (
+              !Array.isArray(item.fileLinks) ||
+              item.fileLinks.length > 8 ||
+              item.fileLinks.some(
+                link => !isRecord(link) || !nonEmptyString(link.field, 80) || !nonEmptyString(link.selectionRef, 1024),
+              )
+            ) {
+              return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'fileLinks must list up to 8 { field, selectionRef } entries.' } };
+            }
           }
         }
       }
       return { ok: true, args };
+    }
 
     case 'module_install':
       if (!nonEmptyString(args.protocol, 500)) {
@@ -270,8 +303,18 @@ export function validateMcpToolArguments(
       if (!nonEmptyString(args.idempotencyKey, 240)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey.' } };
       }
-      if (toolName === 'app_publish' && !nonEmptyString(args.appId, 200)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Choose an authorized app.' } };
+      if (toolName === 'app_publish') {
+        if (!nonEmptyString(args.appId, 200)) {
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Choose an authorized app.' } };
+        }
+        if (
+          args.expectedPublishedVersion !== undefined &&
+          args.expectedPublishedVersion !== null &&
+          args.expectedPublishedVersion !== '' &&
+          !nonEmptyString(args.expectedPublishedVersion, 64)
+        ) {
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedPublishedVersion must be a versionId string or null.' } };
+        }
       }
       return { ok: true, args };
 

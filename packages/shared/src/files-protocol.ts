@@ -72,3 +72,48 @@ export function moduleUsesFileLinks(bundle: Pick<ProtocolBundle, 'schemas'>): bo
   };
   return Object.values(bundle.schemas ?? {}).some(schema => visit(schema, undefined, 0));
 }
+
+function isRecordReferenceNode(node: unknown, fieldName: string): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const obj = node as Record<string, unknown>;
+  if (typeof obj.$ref === 'string' && /RecordReference/i.test(obj.$ref)) return true;
+  if (isRecord(obj.properties) && Object.hasOwn(obj.properties, 'recordId')) {
+    const modProp = obj.properties.moduleUri;
+    if (isRecord(modProp)) {
+      if (modProp.const === FILES_PROTOCOL_URI) return true;
+      if (Array.isArray(modProp.enum) && modProp.enum.includes(FILES_PROTOCOL_URI)) return true;
+      if (modProp.const !== undefined && modProp.const !== FILES_PROTOCOL_URI) return false;
+      if (Array.isArray(modProp.enum) && !modProp.enum.includes(FILES_PROTOCOL_URI)) return false;
+    }
+    return FILE_LINK_FIELD_RE.test(fieldName) || Object.hasOwn(obj.properties, 'moduleUri');
+  }
+  for (const kw of ['anyOf', 'oneOf', 'allOf'] as const) {
+    if (Array.isArray(obj[kw]) && (obj[kw] as unknown[]).some(branch => isRecordReferenceNode(branch, fieldName))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether `fieldName` on a target record JSON Schema is a schema-approved
+ * `RecordReference` field eligible for linking an owner-approved Enbox File.
+ */
+export function schemaAllowsFileReference(
+  schema: unknown,
+  fieldName: string,
+): { allowed: boolean; isArray: boolean } {
+  if (!fieldName || !isRecord(schema) || !isRecord(schema.properties)) {
+    return { allowed: false, isArray: false };
+  }
+  const prop = schema.properties[fieldName];
+  if (!isRecord(prop)) return { allowed: false, isArray: false };
+  if (prop.type === 'array' || prop.items !== undefined) {
+    return isRecordReferenceNode(prop.items, fieldName)
+      ? { allowed: true, isArray: true }
+      : { allowed: false, isArray: true };
+  }
+  return isRecordReferenceNode(prop, fieldName)
+    ? { allowed: true, isArray: false }
+    : { allowed: false, isArray: false };
+}

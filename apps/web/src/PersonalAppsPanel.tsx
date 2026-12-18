@@ -56,12 +56,13 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
     history.replaceState(null, '', url);
   };
   const closePreview = () => {
-    setSelected(undefined); setVersions([]); setPreviewVersion(undefined); setPreviewError(''); setRefreshInterval('off'); linkedVersion.current = null;
+    setSelected(undefined); setVersions([]); setPreviewVersion(undefined); setPreviewError(''); setRefreshSchedule(null); setRefreshInterval('off'); linkedVersion.current = null;
     const url = new URL(location.href); url.searchParams.delete('app'); url.searchParams.delete('version');
     history.replaceState(null, '', url);
   };
   const [versions, setVersions] = useState<Array<Omit<PersonalAppVersion, 'sourceArchive' | 'source'>>>([]);
   const [previewVersion, setPreviewVersion] = useState<string>();
+  const [refreshSchedule, setRefreshSchedule] = useState<BackgroundSchedule | null>(null);
   const [refreshInterval, setRefreshInterval] = useState('off');
   const refreshInFlightRef = useRef<Promise<PersonalApp[] | undefined> | undefined>(undefined);
   const refreshDirtyRef = useRef(false);
@@ -91,7 +92,7 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
             if (!current) return undefined;
             const fresh = data.apps.find(item => item.appId === current.appId);
             if (!fresh) {
-              setVersions([]); setPreviewVersion(undefined); setPreviewError(''); setRefreshInterval('off');
+              setVersions([]); setPreviewVersion(undefined); setPreviewError(''); setRefreshSchedule(null); setRefreshInterval('off');
               return undefined;
             }
             return fresh;
@@ -157,7 +158,14 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
       else setPreviewError('The requested version is unavailable.');
       linkedVersion.current = null; } }).catch(error => { if (active) setPreviewError(errorText(error)); });
     if (selected.manifest.dataSources.length) {
-      void backgroundApi<{ schedule: BackgroundSchedule | null }>(`/apps/${selected.appId}/refresh-schedule`).then(({schedule}) => { if (active) setRefreshInterval(schedule?.enabled ? String(schedule.intervalMs / 60000) : 'off'); }).catch(error => { if (active) setPreviewError(errorText(error)); });
+      void backgroundApi<{ schedule: BackgroundSchedule | null }>(`/apps/${selected.appId}/refresh-schedule`).then(({ schedule }) => {
+        if (!active) return;
+        setRefreshSchedule(schedule);
+        setRefreshInterval(schedule?.enabled ? String(Math.round(schedule.intervalMs / 60000)) : 'off');
+      }).catch(error => { if (active) setPreviewError(errorText(error)); });
+    } else {
+      setRefreshSchedule(null);
+      setRefreshInterval('off');
     }
     return () => { active = false; };
   }, [selected?.appId, selected?.currentVersion]);
@@ -198,6 +206,7 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
     const job = await browserBackground.submit('apps.publish', {
       appId: app.appId,
       versionId,
+      expectedPublishedVersion: app.publishedVersion ?? null,
       ...(acknowledgeUnverifiedVersionId ? { acknowledgeUnverifiedVersionId } : {}),
     });
     setConfirmUnverifiedVersion(undefined);
@@ -222,10 +231,16 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
   const rebuildWithNewFields = (app: PersonalApp) => action(`rebuild:${app.appId}`, async () => {
     await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
     if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
-    const updatedNames = (app.schemaUpdates ?? []).map(u => u.label).join(', ');
+    const additiveUpdates = (app.schemaUpdates ?? []).filter(u => u.compatibility === 'additive');
+    const updatedNames = additiveUpdates.map(u => u.label).join(', ');
+    // Preserve explicit writeModules ceiling (including [] for read-only apps).
+    const writeModules = app.manifest.bindings
+      .filter(b => b.permissions.includes('write') || b.permissions.includes('delete'))
+      .map(b => b.module);
     const job = await browserBackground.submit('apps.build', {
       appId: app.appId,
       modules: app.manifest.bindings.map(b => b.module),
+      writeModules,
       request: `Rebuild to support the updated collection schema and newly added fields in ${updatedNames || 'bound collections'} while keeping the existing design and workflow.`,
     });
     closePreview();
@@ -233,7 +248,8 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
   });
   const scheduleRefresh = (appId: string, value: string) => action('schedule', async () => {
     const enabled = value !== 'off';
-    await backgroundApi(`/apps/${appId}/refresh-schedule`, { method: 'POST', body: JSON.stringify({ intervalMinutes: enabled ? Number(value) : 1440, enabled }) });
+    const result = await backgroundApi<{ schedule: BackgroundSchedule }>(`/apps/${appId}/refresh-schedule`, { method: 'POST', body: JSON.stringify({ intervalMinutes: enabled ? Number(value) : 1440, enabled }) });
+    setRefreshSchedule(result.schedule);
     setRefreshInterval(value);
   });
   const deleteApp = async (app: PersonalApp) => {
@@ -287,11 +303,15 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
         const sourceCount = app.manifest.dataSources.length;
         const activeJob = job && ['queued', 'running', 'waiting_review', 'waiting_permission', 'waiting_configuration'].includes(job.status) ? job : undefined;
         const hasNewPreview = Boolean(app.publishedVersion && app.publishedVersion !== app.currentVersion);
+        const hasBreakingSchema = Boolean(app.schemaUpdates?.some(u => u.compatibility === 'breaking'));
+        const hasAdditiveSchema = Boolean(app.schemaUpdates?.some(u => u.compatibility === 'additive'));
+        const hasUnknownSchema = Boolean(app.schemaUpdates?.some(u => u.compatibility === 'unknown'));
         return <article className="personal-app-row" key={app.appId}>
           <InitialTile label={app.name} hueKey={app.appId} size="lg"/>
           <div className="personal-app-info">
-            <header><h2>{app.name}</h2><span className="background-status">{state}</span>{host && <span className="app-published-host">{host}</span>}{app.schemaUpdates?.length ? <span className="pill">Schema updated</span> : null}</header>
+            <header><h2>{app.name}</h2><span className="background-status">{state}</span>{host && <span className="app-published-host">{host}</span>}{hasBreakingSchema ? <span className="pill" data-testid="schema-breaking-pill">Breaking schema change</span> : hasAdditiveSchema ? <span className="pill" data-testid="schema-additive-pill">Schema updated</span> : hasUnknownSchema ? <span className="pill" data-testid="schema-unknown-pill">Schema status unknown</span> : null}</header>
             {app.description && <p>{app.description}</p>}
+            {hasBreakingSchema && <p className="field-hint">A bound collection has incompatible schema changes; review versions before rebuilding.</p>}
             <div className="app-meta-line">
               {names.length > 1 ? <details className="app-modules-used"><summary>{names.length} modules</summary><p>{names.join(' · ')}</p></details>
                 : <small className="app-modules-used">{names[0]}</small>}
@@ -304,7 +324,7 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
                 {activeJob.status === 'waiting_review' ? 'Answer questions' : 'View build'}
               </button>
             )}
-            {!activeJob && app.schemaUpdates && app.schemaUpdates.length > 0 && (
+            {!activeJob && hasAdditiveSchema && !hasBreakingSchema && (
               <button type="button" className="button secondary" disabled={!!busy} onClick={() => void rebuildWithNewFields(app)}>
                 <RefreshCw size={14} aria-hidden="true"/> Rebuild with new fields
               </button>
@@ -339,7 +359,7 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
           {versions.map(version => <option key={version.versionId} value={version.versionId}>{new Date(version.createdAt).toLocaleString()}{selected.publishedVersion === version.versionId ? ' · published' : ''}</option>)}
         </select></label>}
         <button type="button" className="button secondary" disabled={!!busy} onClick={() => revise(selected)}><Pencil size={14}/> Edit app</button>
-        {selected.schemaUpdates && selected.schemaUpdates.length > 0 && (
+        {selected.schemaUpdates?.some(u => u.compatibility === 'additive') && !selected.schemaUpdates?.some(u => u.compatibility === 'breaking') && (
           <button type="button" className="button secondary" disabled={!!busy} onClick={() => void rebuildWithNewFields(selected)}>
             <RefreshCw size={14} aria-hidden="true"/> Rebuild with new fields
           </button>
@@ -421,11 +441,18 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
           <button className="button secondary" disabled={!previewVersion || !!busy} onClick={() => previewVersion && void download(selected, previewVersion)}><Download size={14}/> Export source</button>
           <button type="button" className="button destructive" disabled={!!busy} onClick={() => { setDeleteError(''); setConfirmDelete(selected); }}><Trash2 size={14}/> Delete app</button>
         </div>
-        {selected.manifest.dataSources.length > 0 && <div className="app-refresh-settings">
-          <label>Background refresh<select value={refreshInterval} disabled={!!busy} onChange={event => void scheduleRefresh(selected.appId, event.target.value)}>
-            <option value="off">Off</option><option value="60">Every hour</option><option value="1440">Every day</option><option value="10080">Every week</option>
+        {selected.manifest.dataSources.length > 0 && <div className="app-refresh-settings" data-testid="app-refresh-controls">
+          <label>Background refresh<select value={refreshInterval} disabled={!!busy} onChange={event => setRefreshInterval(event.target.value)}>
+            <option value="off">Off</option><option value="5">Every 5 minutes (requested)</option><option value="60">Every hour</option><option value="1440">Every day</option><option value="10080">Every week</option>
           </select></label>
-          <button className="button secondary" disabled={!!busy} onClick={() => void action('refresh-app', async () => { await browserBackground.submit('apps.refresh', { appId: selected.appId }); onActivity(); })}><RefreshCw size={14}/> Refresh now</button>
+          <button type="button" className="button primary small" disabled={!!busy} onClick={() => void scheduleRefresh(selected.appId, refreshInterval)}>Save schedule</button>
+          <button type="button" className="button secondary" disabled={!!busy} onClick={() => void action('refresh-app', async () => { await browserBackground.submit('apps.refresh', { appId: selected.appId }); onActivity(); })}><RefreshCw size={14}/> Refresh now</button>
+          <div className="field-hint" style={{ width: '100%' }}>
+            {selected.lastRefreshedAt && <span>Last completed: {new Date(selected.lastRefreshedAt).toLocaleString()}. </span>}
+            {refreshSchedule?.enabled && refreshSchedule.nextRunAt && <span>Estimated next refresh: {new Date(refreshSchedule.nextRunAt).toLocaleString()}. </span>}
+            {refreshInterval === '5' && <span>5 minutes is a requested cadence; idle background wakes run every 15 minutes. </span>}
+            <span>This schedule belongs to your Briand account and continues even if external AI tools disconnect.</span>
+          </div>
         </div>}
       </details>
     </AppDialog>}

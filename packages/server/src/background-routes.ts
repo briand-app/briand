@@ -10,6 +10,9 @@ import { TurnError } from './inference-turns.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
+import { MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
+import { issueFileSelectionHandle } from './mcp/file-selection.js';
+import type { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const string = (value: unknown, label: string, max = 240): string => {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new TurnError(400, `Invalid ${label}.`);
@@ -18,7 +21,7 @@ const string = (value: unknown, label: string, max = 240): string => {
 function exact(body: unknown, fields: string[]): asserts body is Record<string, any> {
   if (!isRecord(body) || Object.keys(body).some(key => !fields.includes(key))) throw new TurnError(400, 'Unsupported request fields.');
 }
-export function createBackgroundRouter(options: { auth: InferenceAuth; workspace: BackgroundWorkspace; changes?: ChangeFeed }): Router {
+export function createBackgroundRouter(options: { auth: InferenceAuth; workspace: BackgroundWorkspace; changes?: ChangeFeed; oauthIssuer?: OAuthIssuer }): Router {
   const router = Router();
   const { workspace } = options;
   const owner = (req: Request) => {
@@ -255,19 +258,81 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     res.setHeader('Content-Disposition', `attachment; filename="${version.appId}-${version.versionId}.zip"`);
     res.send(sourceArchiveZip(version.sourceArchive));
   });
+  router.post('/files/selection', async (req, res) => {
+    exact(req.body, ['connectorId', 'kind', 'recordId', 'ttlSeconds']);
+    const ownerDid = owner(req);
+    const kind = req.body.kind === 'attachment' ? 'attachment' : req.body.kind === 'file' ? 'file' : undefined;
+    if (!kind) throw new TurnError(400, 'Choose kind "file" or "attachment".');
+    const recordId = string(req.body.recordId, 'record ID', 256);
+    const connectorId = string(req.body.connectorId, 'connector ID', 200);
+    const ttlSeconds = req.body.ttlSeconds === undefined ? 900 : Number(req.body.ttlSeconds);
+    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > 86_400) {
+      throw new TurnError(400, 'Choose ttlSeconds between 30 and 86400.');
+    }
+    const connector = options.oauthIssuer?.connectController.getConnectorById(connectorId);
+    if (!connector || connector.ownerDid !== ownerDid || connector.revokedAt) {
+      throw new TurnError(404, 'Active connected tool not found.');
+    }
+    let name: string | undefined;
+    let mediaType: string | undefined;
+    let byteLength: number | undefined;
+    let sha256: string | undefined;
+    if (kind === 'file') {
+      const read = await workspace.data(ownerDid, { operation: 'read-file', recordId, maxBytes: MAX_BACKGROUND_FILE_BYTES });
+      if (!read.file) throw new TurnError(404, 'File not found.');
+      if (read.file.byteLength <= 0 || read.file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+        throw new TurnError(422, 'File exceeds the 16 MiB limit.');
+      }
+      name = read.file.name;
+      mediaType = read.file.mediaType;
+      byteLength = read.file.byteLength;
+      sha256 = read.file.sha256;
+    } else {
+      const read = await workspace.data(ownerDid, { operation: 'attachment', recordId });
+      if (!read.attachment?.data) throw new TurnError(404, 'Attachment not found.');
+      const buf = Buffer.from(read.attachment.data, 'base64');
+      if (buf.byteLength <= 0 || buf.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+        throw new TurnError(422, 'Attachment exceeds the 16 MiB limit.');
+      }
+      name = read.attachment.filename;
+      mediaType = read.attachment.mimeType;
+      byteLength = buf.byteLength;
+      sha256 = createHash('sha256').update(buf).digest('hex');
+    }
+    const secret = options.oauthIssuer
+      ? options.oauthIssuer.deriveSecret(`briand-mcp-version-v1:${ownerDid}`)
+      : createHash('sha256').update(`briand-mcp-version-v1:${ownerDid}`).digest('hex');
+    const issued = issueFileSelectionHandle(
+      secret,
+      { ownerDid, actorId: connector.spiffeId, grantGeneration: connector.grantGeneration },
+      { kind, targetRecordId: recordId, name, mediaType, byteLength, sha256, ttlMs: ttlSeconds * 1000 },
+    );
+    res.json({
+      selectionRef: issued.handle,
+      expiresAt: issued.expiresAt,
+      kind,
+      recordId,
+      ...(name ? { name } : {}),
+      ...(mediaType ? { mediaType } : {}),
+      ...(byteLength !== undefined ? { byteLength } : {}),
+      ...(sha256 ? { sha256 } : {}),
+    });
+  });
   router.post('/apps/:id/refresh-schedule', async (req, res) => {
     exact(req.body, ['intervalMinutes', 'enabled']);
     const appId = string(req.params.id, 'app ID');
     const app = (await workspace.apps(owner(req))).apps.find(app => app.appId === appId);
     if (!app) throw new TurnError(404, 'App not found.');
+    if (!app.manifest.dataSources.length) {
+      throw new TurnError(400, 'This app reads current wallet records directly and has no cached public sources to refresh.');
+    }
     if (!Number.isInteger(req.body.intervalMinutes) || req.body.intervalMinutes < 5 || req.body.intervalMinutes > 10080 || typeof req.body.enabled !== 'boolean') throw new TurnError(400, 'Choose a refresh interval between five minutes and one week.');
-    const schedule = workspace.coordinator.jobs.upsertSchedule({ ownerDid: owner(req), id: `refresh-${createHash('sha256').update(owner(req) + '\0' + appId).digest('hex').slice(0, 32)}`, kind: 'apps.refresh', title: `Refresh ${app.name}`, input: { appId }, intervalMs: req.body.intervalMinutes * 60_000, enabled: req.body.enabled });
+    const schedule = workspace.coordinator.jobs.upsertSchedule({ ownerDid: owner(req), id: workspace.appRefreshScheduleId(owner(req), appId), kind: 'apps.refresh', title: `Refresh ${app.name}`, input: { appId }, intervalMs: req.body.intervalMinutes * 60_000, enabled: req.body.enabled });
     res.json({ schedule });
   });
   router.get('/apps/:id/refresh-schedule', async (req, res) => {
     const appId = string(req.params.id, 'app ID');
-    const scheduleId = `refresh-${createHash('sha256').update(owner(req) + '\0' + appId).digest('hex').slice(0, 32)}`;
-    res.json({ schedule: workspace.coordinator.jobs.listSchedules(owner(req)).find(schedule => schedule.id === scheduleId) ?? null });
+    res.json({ schedule: workspace.appRefreshSchedule(owner(req), appId) });
   });
   router.post('/suggestions/:id/dismiss', async (req, res) => {
     exact(req.body, ['requestId']);

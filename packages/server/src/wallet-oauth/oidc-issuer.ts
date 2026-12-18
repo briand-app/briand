@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
@@ -133,6 +133,7 @@ export class OAuthIssuer {
   private readonly now: () => number;
   private readonly accessTokenTtlSeconds?: number;
   readonly issuerUrl: string;
+  private readonly masterKeyBytes: Buffer;
   private inSyncTx = false;
   private readonly revocationListeners = new Set<(ownerDid: string, entryId: string) => void>();
   private keyPairPromise?: Promise<{
@@ -195,6 +196,7 @@ export class OAuthIssuer {
           'enbox-dev-only-oauth-master-key-32-bytes-minimum!!',
         'utf8',
       );
+    this.masterKeyBytes = derivedMasterKeyBytes;
 
     this.connectController = new WalletConnectController({
       db: this.db,
@@ -375,6 +377,11 @@ export class OAuthIssuer {
     this.pruneRevokedJtiStmt = this.db.prepare(
       `DELETE FROM oauth_revoked_jti WHERE expires_at <= ?`,
     );
+  }
+
+  /** Derives a domain-separated durable HMAC secret keyed by the issuer master key. */
+  deriveSecret(purpose: string): string {
+    return createHmac('sha256', this.masterKeyBytes).update(purpose).digest('hex');
   }
 
   onConnectorRevoked(listener: (ownerDid: string, entryId: string) => void): () => void {

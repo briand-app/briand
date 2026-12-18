@@ -82,6 +82,11 @@ export interface PersonalAppBinding {
   fingerprint: string;
   paths: string[];
   permissions: Array<'read' | 'write' | 'delete'>;
+  /** Compact schema contract snapshot captured at build time for additive vs breaking upgrade checks (Plan 18). */
+  schemaSnapshot?: {
+    definition: ProtocolBundle['definition'];
+    schemas: ProtocolBundle['schemas'];
+  };
 }
 export interface PersonalAppManifest {
   schemaVersion: 1;
@@ -95,10 +100,27 @@ export interface PersonalAppManifest {
   services?: { dataSources: string; sourceToken: string };
   cache?: { module: string; path: 'cache' };
 }
+export type SchemaUpdateCompatibility = 'additive' | 'breaking' | 'unknown';
+
 export interface PersonalAppSchemaUpdate {
   module: string;
   label: string;
   currentFingerprint: string;
+  compatibility: SchemaUpdateCompatibility;
+  reasons?: string[];
+}
+
+export interface AppRefreshStatus {
+  hasCachedSources: boolean;
+  mode?: 'direct_wallet' | 'cached_sources';
+  enabled?: boolean;
+  intervalMinutes?: number;
+  lastCompletedAt?: string;
+  nextDueEstimateAt?: string;
+  cadenceNote?: string;
+  ownerScheduleNote?: string;
+  scheduleUrl?: string;
+  note?: string;
 }
 export interface PersonalApp {
   schemaVersion: 1;

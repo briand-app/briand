@@ -31,6 +31,8 @@ import {
   type MemoryRecord,
 } from '@briand/shared/memory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
+import { FILES_PROTOCOL_URI, schemaAllowsFileReference } from '@briand/shared/files-protocol';
+import type { CaptureFileLink } from '@briand/shared/workspace-protocol';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
 import { protocolPaths } from '@briand/shared/record-schema';
@@ -76,6 +78,7 @@ import {
   verifyMemoryVersionHandle,
   verifyRecordVersionHandle,
 } from './version-handles.js';
+import { verifyFileSelectionHandle } from './file-selection.js';
 import { MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES, type CaptureInput } from '../capture-service.js';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import {
@@ -706,6 +709,16 @@ const TOOL_DEFINITIONS = [
               expectedVersion: { type: 'string', maxLength: 256 },
               data: { type: 'object', additionalProperties: true },
               removeFields: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 100 } },
+              fileLinks: {
+                type: 'array',
+                maxItems: 8,
+                items: {
+                  type: 'object',
+                  properties: { field: { type: 'string' }, selectionRef: { type: 'string' } },
+                  required: ['field', 'selectionRef'],
+                  additionalProperties: false,
+                },
+              },
               parentContextId: { type: 'string', maxLength: 600 },
               parent: {
                 type: 'object',
@@ -782,6 +795,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         appId: { type: 'string' },
         versionId: { type: 'string' },
+        expectedPublishedVersion: { type: ['string', 'null'] },
         idempotencyKey: { type: 'string', minLength: 1, maxLength: 128 },
       },
       required: ['appId', 'versionId', 'idempotencyKey'],
@@ -1939,13 +1953,22 @@ export class MemoryMcpServer {
     return createHash('sha256').update(`${entry.entryId}\0${entry.grantGeneration}\0${key}`).digest('hex');
   }
   private appLinks(app: PersonalApp, versionId = app.currentVersion) {
+    const site = this.site();
     const version = versionId ? `&version=${encodeURIComponent(versionId)}` : '';
+    const appBase = `${site}/?view=apps&app=${encodeURIComponent(app.appId)}`;
     return {
       appId: app.appId, name: app.name, description: app.description, status: app.status,
-      ...(app.verification ? { verificationStatus: app.verification.status } : {}),
-      ...(versionId ? { versionId, currentVersion: app.currentVersion,
-        previewUrl: `${this.options.siteOrigin ?? 'https://briand.app'}/?view=apps&app=${encodeURIComponent(app.appId)}${version}` } : {}),
-      ...(versionId && app.publishedVersion === versionId && app.publishedUrl ? { publishedUrl: app.publishedUrl, publishedVersion: app.publishedVersion } : {}),
+      ...(app.verification ? { verification: app.verification, verificationStatus: app.verification.status } : {}),
+      ...(app.schemaUpdates?.length ? { schemaUpdates: app.schemaUpdates } : {}),
+      versionsUrl: appBase,
+      rebuildUrl: `${appBase}&action=rebuild`,
+      ...(versionId ? {
+        versionId,
+        currentVersion: app.currentVersion,
+        previewUrl: `${appBase}${version}`,
+        exportUrl: `${appBase}${version}#export`,
+      } : {}),
+      ...(app.publishedVersion && app.publishedUrl ? { publishedVersion: app.publishedVersion, ...(versionId === app.publishedVersion ? { publishedUrl: app.publishedUrl } : {}) } : {}),
     };
   }
   private presentAppJob(job: BackgroundJob): BackgroundJob {
@@ -2357,6 +2380,7 @@ export class MemoryMcpServer {
       recordId?: string;
       expectedVersion?: string;
       removeFields?: string[];
+      fileLinks?: Array<{ field: string; selectionRef: string }>;
       data: Record<string, unknown>;
       parentContextId?: unknown;
       parent?: ParentInput;
@@ -2412,6 +2436,18 @@ export class MemoryMcpServer {
         if (expectedVersion && operation !== 'update') {
           throw new MemoryMcpError(`items[${index}].expectedVersion requires an update with recordId.`, 400);
         }
+        let fileLinks: Array<{ field: string; selectionRef: string }> | undefined;
+        if (item.fileLinks !== undefined) {
+          if (!Array.isArray(item.fileLinks) || item.fileLinks.length > 8) {
+            throw new MemoryMcpError(`items[${index}].fileLinks must contain at most 8 entries.`, 400);
+          }
+          fileLinks = item.fileLinks.map((rawLink, linkIdx) => {
+            if (!isRecord(rawLink) || typeof rawLink.field !== 'string' || !rawLink.field.trim() || typeof rawLink.selectionRef !== 'string' || !rawLink.selectionRef.trim()) {
+              throw new MemoryMcpError(`items[${index}].fileLinks[${linkIdx}] requires field and selectionRef.`, 400);
+            }
+            return { field: rawLink.field.trim(), selectionRef: rawLink.selectionRef.trim() };
+          });
+        }
         return {
           protocol: this.resolveModuleProtocolUri(item.protocol, entry),
           path: typeof item.path === 'string' ? item.path : undefined,
@@ -2419,6 +2455,7 @@ export class MemoryMcpServer {
           ...(recordId ? { recordId } : {}),
           ...(expectedVersion ? { expectedVersion } : {}),
           ...(removeFields?.length ? { removeFields } : {}),
+          ...(fileLinks?.length ? { fileLinks } : {}),
           data: item.data,
           parentContextId: item.parentContextId,
           ...(parent ? { parent } : {}),
@@ -2505,6 +2542,62 @@ export class MemoryMcpServer {
         }
       }
 
+      // Plan 17: Verify opaque owner-approved file selection handles and schema-approved RecordReference fields.
+      let verifiedFileLinks: CaptureFileLink[] | undefined;
+      if (row.fileLinks?.length) {
+        verifiedFileLinks = [];
+        for (const link of row.fileLinks) {
+          const fieldCheck = schemaAllowsFileReference(target.schema, link.field);
+          if (!fieldCheck.allowed) {
+            throw new MemoryMcpError(
+              `${prefix}: field "${link.field}" is not a schema-approved RecordReference field for linking Enbox Files.`,
+              400,
+              'INVALID_FILE_LINK_FIELD',
+            );
+          }
+          const verifiedSel = verifyFileSelectionHandle(
+            this.versionSecret,
+            link.selectionRef,
+            { ownerDid: entry.ownerDid, actorId: entry.spiffeId, grantGeneration: entry.grantGeneration },
+            this.now(),
+          );
+          if (!verifiedSel.ok) {
+            throw new MemoryMcpError(
+              verifiedSel.reason === 'expired'
+                ? `${prefix}: file selection reference expired. Select the file again in Briand.`
+                : `${prefix}: file selection reference is invalid or belongs to a different account or tool session.`,
+              verifiedSel.reason === 'expired' ? 410 : 403,
+              verifiedSel.reason === 'expired' ? 'EXPIRED_FILE_SELECTION' : 'INVALID_FILE_SELECTION',
+            );
+          }
+          verifiedFileLinks.push({
+            field: link.field,
+            kind: verifiedSel.selection.kind,
+            targetRecordId: verifiedSel.selection.targetRecordId,
+            isArray: fieldCheck.isArray,
+            ...(verifiedSel.selection.name ? { name: verifiedSel.selection.name } : {}),
+            ...(verifiedSel.selection.mediaType ? { mediaType: verifiedSel.selection.mediaType } : {}),
+            ...(verifiedSel.selection.byteLength !== undefined ? { byteLength: verifiedSel.selection.byteLength } : {}),
+            ...(verifiedSel.selection.sha256 ? { sha256: verifiedSel.selection.sha256 } : {}),
+          });
+        }
+      }
+      const withValidationFileStubs = (base: Record<string, unknown>): Record<string, unknown> => {
+        if (!verifiedFileLinks?.length) return base;
+        const copy: Record<string, unknown> = { ...base };
+        for (const link of verifiedFileLinks) {
+          const stub = { recordId: link.targetRecordId, moduleUri: FILES_PROTOCOL_URI, modulePath: 'file' };
+          if (link.isArray) {
+            const prev = Array.isArray(copy[link.field]) ? [...(copy[link.field] as unknown[])] : [];
+            prev.push(stub);
+            copy[link.field] = prev;
+          } else {
+            copy[link.field] = stub;
+          }
+        }
+        return copy;
+      };
+
       if (row.operation === 'update' && row.recordId) {
         const parentContextId = this.parentContext(target.path, row.parentContextId);
         // Plan 15: Verify expectedVersion handle BEFORE merging fields, removeFields, duplicate shortcuts, or inferred updates.
@@ -2557,7 +2650,7 @@ export class MemoryMcpServer {
           for (const field of row.removeFields ?? []) delete merged[field];
           Object.assign(merged, row.data);
           const completed = completeDateTimes(merged, target.schema, timeZone);
-          const check = await validateImportedSchema(target.schema!, bundle.schemas, completed);
+          const check = await validateImportedSchema(target.schema!, bundle.schemas, withValidationFileStubs(completed));
           if (!check.valid) { problems.push(`${prefix}: ${schemaProblems(check.errors)}`); continue; }
           candidates.push({
             operation: 'update',
@@ -2566,6 +2659,7 @@ export class MemoryMcpServer {
             path: target.path,
             recordId: row.recordId,
             ...(verifiedExpectedDataCid ? { expectedDataCid: verifiedExpectedDataCid } : { requireReview: true }),
+            ...(verifiedFileLinks?.length ? { fileLinks: verifiedFileLinks } : {}),
             ...(parentContextId ? { parentContextId } : {}),
             data: row.removeFields?.length ? completed : completeDateTimes(row.data, target.schema, timeZone),
             excerpt: sourceText,
@@ -2584,7 +2678,7 @@ export class MemoryMcpServer {
         }
         const completedPatch = completeDateTimes(row.data, target.schema, timeZone);
         const relaxedSchema = isRecord(target.schema) ? { ...target.schema, required: [] } : target.schema!;
-        const check = await validateImportedSchema(relaxedSchema, bundle.schemas, completedPatch);
+        const check = await validateImportedSchema(relaxedSchema, bundle.schemas, withValidationFileStubs(completedPatch));
         if (!check.valid) { problems.push(`${prefix}: ${schemaProblems(check.errors)}`); continue; }
         candidates.push({
           operation: 'update',
@@ -2592,6 +2686,7 @@ export class MemoryMcpServer {
           path: target.path,
           recordId: row.recordId,
           requireReview: true,
+          ...(verifiedFileLinks?.length ? { fileLinks: verifiedFileLinks } : {}),
           ...(parentContextId ? { parentContextId } : {}),
           data: completedPatch,
           excerpt: sourceText,
@@ -2602,7 +2697,7 @@ export class MemoryMcpServer {
       }
 
       const completedData = completeDateTimes(row.data, target.schema, timeZone);
-      const check = await validateImportedSchema(target.schema!, bundle.schemas, completedData);
+      const check = await validateImportedSchema(target.schema!, bundle.schemas, withValidationFileStubs(completedData));
       if (!check.valid) problems.push(`${prefix}: ${schemaProblems(check.errors)}`);
 
       if (row.parent) {
@@ -2658,6 +2753,7 @@ export class MemoryMcpServer {
           module: row.protocol,
           path: target.path,
           parentKey: rootKey,
+          ...(verifiedFileLinks?.length ? { fileLinks: verifiedFileLinks } : {}),
           data: completedData,
           excerpt: sourceText,
           confidence,
@@ -2678,6 +2774,7 @@ export class MemoryMcpServer {
         module: row.protocol,
         path: target.path,
         ...(parentContextId ? { parentContextId } : {}),
+        ...(verifiedFileLinks?.length ? { fileLinks: verifiedFileLinks } : {}),
         data: completedData,
         excerpt: sourceText,
         confidence,
@@ -3216,22 +3313,64 @@ export class MemoryMcpServer {
       case 'app_list': {
         if (!this.options.background) throw new MemoryMcpError('Background apps are unavailable.', 503);
         this.checkReadRateLimit(entry);
-        const { apps } = await this.options.background.apps(entry.ownerDid);
-        const owned = apps.filter(app => this.options.background!.connectorOwnsApp(entry.ownerDid, this.origin(entry, effectiveScopes), app));
-        const list = await Promise.all(owned.map(async app => {
-          const versions = await this.options.background!.microapps.versions(entry.ownerDid, app.appId).catch(() => []);
+        const workspace = this.options.background;
+        const { apps } = await workspace.apps(entry.ownerDid);
+        const owned = apps.filter(app => workspace.connectorOwnsApp(entry.ownerDid, this.origin(entry, effectiveScopes), app));
+        // Plan 18: Load all app versions once per request (zero N+1) and distinguish lookup failure from empty history.
+        let versionsByApp: Map<string, Awaited<ReturnType<typeof workspace.microapps.versions>>> | undefined;
+        let versionHistoryStatus: 'ok' | 'unavailable' = 'ok';
+        if (owned.length > 0) {
+          try {
+            versionsByApp = await workspace.microapps.allVersions(entry.ownerDid);
+          } catch {
+            versionHistoryStatus = 'unavailable';
+          }
+        }
+        const site = this.site();
+        const list = owned.map(app => {
+          const allAppVersions = versionsByApp?.get(app.appId);
+          const hasCachedSources = (app.manifest.dataSources?.length ?? 0) > 0;
+          const schedule = hasCachedSources ? workspace.appRefreshSchedule(entry.ownerDid, app.appId) : null;
+          const intervalMinutes = schedule ? Math.round(schedule.intervalMs / 60_000) : undefined;
+          const refresh = hasCachedSources
+            ? {
+                hasCachedSources: true,
+                mode: 'cached_sources' as const,
+                enabled: Boolean(schedule?.enabled),
+                ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
+                ...(app.lastRefreshedAt ? { lastCompletedAt: app.lastRefreshedAt } : {}),
+                ...(schedule?.enabled && schedule.nextRunAt ? { nextDueEstimateAt: schedule.nextRunAt } : {}),
+                ...(intervalMinutes !== undefined && intervalMinutes < 15
+                  ? { cadenceNote: 'Requested cadence; idle background wakes run every 15 minutes.' }
+                  : {}),
+                ownerScheduleNote: 'Owner-configured refresh schedules continue in Briand even after this tool disconnects.',
+                scheduleUrl: `${site}/?view=apps&app=${encodeURIComponent(app.appId)}#refresh`,
+              }
+            : {
+                hasCachedSources: false,
+                mode: 'direct_wallet' as const,
+                note: 'Reads current Enbox wallet records directly when opened; no background refresh needed.',
+              };
           return {
             ...this.appLinks(app),
-            versions: versions.slice(0, 10).map(v => ({
-              versionId: v.versionId,
-              createdAt: v.createdAt,
-              ...(v.verification ? { verificationStatus: v.verification.status } : {}),
-              ...(app.publishedVersion === v.versionId ? { published: true } : {}),
-              ...(v.deployment?.publishedAt ? { publishedAt: v.deployment.publishedAt } : {}),
-            })),
+            versionHistoryStatus,
+            ...(allAppVersions !== undefined
+              ? {
+                  totalVersions: allAppVersions.length,
+                  hasMoreVersions: allAppVersions.length > 10,
+                  versions: allAppVersions.slice(0, 10).map(v => ({
+                    versionId: v.versionId,
+                    createdAt: v.createdAt,
+                    ...(v.verification ? { verification: v.verification, verificationStatus: v.verification.status } : {}),
+                    ...(app.publishedVersion === v.versionId ? { published: true } : {}),
+                    ...(v.deployment?.publishedAt ? { publishedAt: v.deployment.publishedAt } : {}),
+                  })),
+                }
+              : {}),
+            refresh,
           };
-        }));
-        return { apps: list };
+        });
+        return { versionHistoryStatus, apps: list };
       }
       case 'app_build':
       case 'app_publish':
@@ -3251,7 +3390,7 @@ export class MemoryMcpServer {
         const key = this.backgroundKey(entry, String(args.idempotencyKey ?? ''));
         // Message/build linkage originates inside Briand. Do not accept that
         // navigation metadata or stored clarification answers from an MCP host.
-        const fields = name === 'app_build' ? ['request','modules','appId','writeModules','publish'] : name === 'app_publish' ? ['appId','versionId'] : ['modules'];
+        const fields = name === 'app_build' ? ['request','modules','appId','writeModules','publish'] : name === 'app_publish' ? ['appId','versionId','expectedPublishedVersion'] : ['modules'];
         const input = Object.fromEntries(fields.filter(field => args[field] !== undefined).map(field => [field, args[field]]));
         if (name === 'app_build' && Array.isArray(input.modules)) {
           const requested = input.modules;

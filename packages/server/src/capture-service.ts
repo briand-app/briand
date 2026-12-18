@@ -3,8 +3,10 @@ import type { BackgroundDataOperation, BackgroundDataRecord, BackgroundDataResul
 import { captureDescriptors, captureReadablePaths, moduleAgentGuidance, moduleBoundaries, moduleCategory, moduleDescription, moduleDirectory, moduleFingerprintSource, moduleParentSetup, moduleTitle, hasSensitiveFields, rankModules, type DirectoryModule } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, schemaAllowsFileReference, type PortableFileRef } from '@briand/shared/files-protocol';
 import { canonicalJson, isRecord, validRecordParent, type ProtocolBundle } from '@briand/shared/record-schema';
-import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, type CaptureCandidate, type CaptureEvidence, type CapturePolicy, type CaptureReceipt, type CaptureReview, type CaptureValidationIssue } from '@briand/shared/workspace-protocol';
+import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, type CaptureCandidate, type CaptureEvidence, type CaptureFileLink, type CapturePolicy, type CaptureReceipt, type CaptureReview, type CaptureValidationIssue } from '@briand/shared/workspace-protocol';
 import { JobExecutionError, JobWaitError, type JobExecutionContext, type JobOutcome, describeFailure } from './background-job-runner.js';
 import type { InferenceProvider } from './inference.js';
 import type { SafetyChecker } from './safety-classifier.js';
@@ -66,7 +68,7 @@ export interface CaptureInput {
   actorId?: string;
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   mcpRequestDigest?: string;
-  candidates?: Array<{ operation?: 'save' | 'update' | 'delete'; replaceData?: boolean; module: string; path: string; data: Record<string, unknown>; recordId?: string; parentContextId?: string; parentCandidateId?: string; key?: string; parentKey?: string; excerpt?: string; confidence?: number; ambiguous?: boolean; defaultedFields?: string[]; expectedDataCid?: string; requireReview?: boolean }>;
+  candidates?: Array<{ operation?: 'save' | 'update' | 'delete'; replaceData?: boolean; module: string; path: string; data: Record<string, unknown>; recordId?: string; parentContextId?: string; parentCandidateId?: string; key?: string; parentKey?: string; excerpt?: string; confidence?: number; ambiguous?: boolean; defaultedFields?: string[]; expectedDataCid?: string; requireReview?: boolean; fileLinks?: CaptureFileLink[] }>;
 }
 /** How many records of one request are saved at once. Each is several round trips to the account's worker. */
 const SAVE_CONCURRENCY = 4;
@@ -88,6 +90,8 @@ interface CaptureCheckpoint {
   candidates: CaptureCandidate[];
   results: CaptureResult[];
   resolved: Record<string, ResolvedCandidate>;
+  /** Separately checkpointed portable files resolved/promoted before record commit (Plan 17). */
+  promotedFiles?: Record<string, PortableFileRef>;
   trace?: CaptureCheckpointTrace;
 }
 function mergeCaptureUsage(total: TraceUsage | undefined, part: TraceUsage | undefined): TraceUsage | undefined {
@@ -217,6 +221,26 @@ export function validateCaptureInput(value: unknown): CaptureInput {
     if (candidate.defaultedFields !== undefined && (!Array.isArray(candidate.defaultedFields) || candidate.defaultedFields.length > 20 || candidate.defaultedFields.some(field => typeof field !== 'string' || !Object.hasOwn(candidate.data, field)))) throw new JobExecutionError('INVALID_CAPTURE', 'Default fields must name supplied record fields.', false);
     if (candidate.expectedDataCid !== undefined && (typeof candidate.expectedDataCid !== 'string' || !candidate.expectedDataCid.trim() || candidate.expectedDataCid.length > 160)) throw new JobExecutionError('INVALID_CAPTURE', 'Invalid expected record revision.', false);
     if (candidate.requireReview !== undefined && typeof candidate.requireReview !== 'boolean') throw new JobExecutionError('INVALID_CAPTURE', 'Invalid review requirement flag.', false);
+    if (candidate.fileLinks !== undefined) {
+      if (!Array.isArray(candidate.fileLinks) || candidate.fileLinks.length > 8) {
+        throw new JobExecutionError('INVALID_CAPTURE', 'Provide at most 8 file links per candidate.', false);
+      }
+      for (const link of candidate.fileLinks) {
+        if (
+          !isRecord(link) ||
+          typeof link.field !== 'string' ||
+          !link.field.trim() ||
+          link.field.length > 80 ||
+          (link.kind !== 'file' && link.kind !== 'attachment') ||
+          typeof link.targetRecordId !== 'string' ||
+          !link.targetRecordId.trim() ||
+          link.targetRecordId.length > 256 ||
+          (link.byteLength !== undefined && (!Number.isInteger(link.byteLength) || link.byteLength <= 0 || link.byteLength > MAX_BACKGROUND_FILE_BYTES))
+        ) {
+          throw new JobExecutionError('INVALID_CAPTURE', 'Invalid file link specification.', false);
+        }
+      }
+    }
     if (candidate.module === NOTEBOOK_PROTOCOL_URI) {
       if (candidate.path === 'delta' || candidate.path.endsWith('/delta')) {
         throw new JobExecutionError('SPECIALIZED_MODULE_REQUIRED', 'Notebook collaborative deltas cannot be edited as structured records.', false);
@@ -1249,7 +1273,7 @@ export class CaptureService {
       }
     }
     const candidates = (extracted ?? []).map((item, index) => ({
-      id: hash(`${input.actorId ?? 'owner'}:${input.source}:${input.sourceId}:${index}:${item.operation && item.operation !== 'save' ? `${item.operation}:` : ''}${item.module}:${item.path}:${item.recordId ?? ''}:${item.expectedDataCid ?? ''}:${canonicalJson(item.data)}:${canonicalJson(item.defaultedFields ?? [])}${item.parentContextId ? ':' + item.parentContextId : ''}`),
+      id: hash(`${input.actorId ?? 'owner'}:${input.source}:${input.sourceId}:${index}:${item.operation && item.operation !== 'save' ? `${item.operation}:` : ''}${item.module}:${item.path}:${item.recordId ?? ''}:${item.expectedDataCid ?? ''}:${canonicalJson(item.data)}:${canonicalJson(item.defaultedFields ?? [])}:${canonicalJson(item.fileLinks ?? [])}${item.parentContextId ? ':' + item.parentContextId : ''}`),
       ...(item.operation && item.operation !== 'save' ? { operation: item.operation } : {}),
       ...(item.replaceData ? { replaceData: true } : {}),
       module: item.module, path: item.path, data: item.data,
@@ -1258,6 +1282,7 @@ export class CaptureService {
       ...(item.parentCandidateId ? { parentCandidateId: item.parentCandidateId } : {}),
       ...(item.expectedDataCid ? { expectedDataCid: item.expectedDataCid } : {}),
       ...(item.requireReview ? { requireReview: true } : {}),
+      ...(item.fileLinks?.length ? { fileLinks: item.fileLinks } : {}),
       confidence: typeof item.confidence === 'number' && Number.isFinite(item.confidence) ? Math.max(0, Math.min(1, item.confidence)) : 0,
       ambiguous: Boolean(item.ambiguous),
       ...(item.defaultedFields?.length ? { defaultedFields: item.defaultedFields } : {}),
@@ -1479,7 +1504,7 @@ export class CaptureService {
             if (policy?.mode === 'disabled') continue;
             const review = reviewRows[idx]?.data as unknown as CaptureReview | undefined;
             if (review?.status === 'dismissed') continue;
-            const candidate = review?.status === 'approved' ? review.candidate : original;
+            let candidate = review?.status === 'approved' ? review.candidate : original;
             if (candidate.operation === 'delete') {
               if (review?.status !== 'approved') continue;
               const data = activeCheckpoint.resolved[candidate.id]?.before ?? candidate.data;
@@ -1630,7 +1655,7 @@ export class CaptureService {
           activeCheckpoint.results.push({ candidateId: original.id, module: original.module, status: 'disabled' });
           context.checkpoint('capturing', activeCheckpoint); return;
         }
-        const candidate = review?.status === 'approved'
+        let candidate = review?.status === 'approved'
           ? {
               ...review.candidate,
               ...(original.parentContextId && !review.candidate.parentContextId ? { parentContextId: original.parentContextId } : {}),
@@ -1925,6 +1950,101 @@ export class CaptureService {
           waitForReview('CAPTURE_MODULE_ACCESS_REQUIRED', proposal.reason, reviewId, schemaIssues.length ? schemaIssues : undefined, requiredAccess);
           return;
         }
+        // Plan 17: Resolve/promote owner-approved file links with separate checkpointing BEFORE record commit.
+        // Existing files are verified via `read-file`; attachments are promoted with deterministic operationIds
+        // so worker replacement or retry never duplicates a file.
+        const candidateRetainedFiles: PortableFileRef[] = [];
+        if (candidate.fileLinks?.length) {
+          activeCheckpoint.promotedFiles ??= {};
+          let missingFilePermission = false;
+          for (const link of candidate.fileLinks) {
+            const neededFilesAccess: 'read' | 'write' = link.kind === 'attachment' ? 'write' : 'read';
+            if (!access.modules?.includes(FILES_PROTOCOL_URI)) {
+              addPermissionWait(FILES_PROTOCOL_URI, neededFilesAccess, connectorName);
+              missingFilePermission = true;
+            }
+            if (link.kind === 'attachment' && !access.modules?.includes(ATTACHMENT_PROTOCOL_URI)) {
+              addPermissionWait(ATTACHMENT_PROTOCOL_URI, 'read', connectorName);
+              missingFilePermission = true;
+            }
+          }
+          if (missingFilePermission) return;
+
+          const updatedData: Record<string, unknown> = { ...candidate.data };
+          for (const link of candidate.fileLinks) {
+            const fieldCheck = schemaAllowsFileReference(path.schema, link.field);
+            if (!fieldCheck.allowed) {
+              throw new JobExecutionError('INVALID_FILE_LINK_FIELD', `Field "${link.field}" does not accept a Files RecordReference.`, false);
+            }
+            const linkKey = `${candidate.id}:${link.field}:${link.kind}:${link.targetRecordId}`;
+            let portableRef = activeCheckpoint.promotedFiles[linkKey];
+            if (!portableRef) {
+              let targetFileId = link.targetRecordId;
+              let promotedRef: PortableFileRef | undefined;
+              if (link.kind === 'attachment') {
+                const promoted = await this.options.data(owner, {
+                  operation: 'promote-attachment-to-file',
+                  operationId: `file-promote:${candidate.id}:${link.field}:${link.targetRecordId}`.slice(0, 240),
+                  attachmentRecordId: link.targetRecordId,
+                  ...(link.name ? { name: link.name } : {}),
+                }, context);
+                if (!promoted.fileRef) {
+                  throw new JobExecutionError('FILE_PROMOTION_FAILED', 'Could not promote the approved attachment into your Files collection.');
+                }
+                promotedRef = promoted.fileRef;
+                targetFileId = promoted.fileRef.recordId;
+              }
+              // Verify encrypted content and digest through `read-file` (within 16 MiB ceiling).
+              const verified = await this.options.data(owner, {
+                operation: 'read-file',
+                recordId: targetFileId,
+                maxBytes: MAX_BACKGROUND_FILE_BYTES,
+              }, context);
+              if (!verified.file) {
+                throw new JobExecutionError('FILE_NOT_FOUND', 'The selected file could not be verified in your Files collection.', false);
+              }
+              if (verified.file.byteLength <= 0 || verified.file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+                throw new JobExecutionError('FILE_TOO_LARGE', 'File exceeds the 16 MiB background binary size limit.', false);
+              }
+              if (link.sha256 && verified.file.sha256 && verified.file.sha256 !== link.sha256) {
+                throw new JobExecutionError('FILE_DIGEST_MISMATCH', 'The selected file content no longer matches the approved digest.', false);
+              }
+              if (link.mediaType && verified.file.mediaType && verified.file.mediaType.split(';')[0].trim().toLowerCase() !== link.mediaType.split(';')[0].trim().toLowerCase()) {
+                throw new JobExecutionError('FILE_TYPE_MISMATCH', 'The selected file media type no longer matches the approved selection.', false);
+              }
+              portableRef = {
+                recordId: promotedRef?.recordId ?? verified.file.recordId,
+                contentRecordId: promotedRef?.contentRecordId ?? verified.file.contentRecordId ?? verified.file.recordId,
+                moduleUri: FILES_PROTOCOL_URI,
+                modulePath: 'file',
+                contextId: promotedRef?.contextId ?? verified.file.recordId,
+                name: promotedRef?.name ?? verified.file.name,
+                mediaType: promotedRef?.mediaType ?? verified.file.mediaType,
+                byteLength: verified.file.byteLength,
+                sha256: promotedRef?.sha256 ?? verified.file.sha256 ?? link.sha256 ?? '',
+              };
+              activeCheckpoint.promotedFiles[linkKey] = portableRef;
+              context.checkpoint('files_linked', activeCheckpoint);
+            }
+            candidateRetainedFiles.push(portableRef);
+            const recordRefValue: Record<string, unknown> = {
+              recordId: portableRef.recordId,
+              moduleUri: FILES_PROTOCOL_URI,
+              modulePath: 'file',
+              ...(portableRef.contextId ? { contextId: portableRef.contextId } : {}),
+            };
+            if (fieldCheck.isArray || link.isArray) {
+              const prevArr = Array.isArray(updatedData[link.field]) ? [...(updatedData[link.field] as unknown[])] : [];
+              if (!prevArr.some(item => isRecord(item) && item.recordId === portableRef.recordId)) {
+                prevArr.push(recordRefValue);
+              }
+              updatedData[link.field] = prevArr;
+            } else {
+              updatedData[link.field] = recordRefValue;
+            }
+          }
+          candidate = { ...candidate, data: updatedData };
+        }
         let resolved: ResolvedCandidate | undefined = activeCheckpoint.resolved[candidate.id];
         const candidateDigest = hash(canonicalJson({
           data: candidate.data,
@@ -1957,6 +2077,7 @@ export class CaptureService {
                 jobId: context.lease.job.id,
                 candidate: { ...candidate, expectedDataCid: guardedTarget?.dataCid },
                 ...(guardedTarget ? { before: guardedTarget.data, reviewedDataCid: guardedTarget.dataCid } : {}),
+                ...(candidateRetainedFiles.length ? { retainedFiles: candidateRetainedFiles } : {}),
                 status: 'pending',
                 reason,
                 createdAt: context.lease.job.createdAt,
@@ -2110,8 +2231,11 @@ export class CaptureService {
             jobId: context.lease.job.id,
             candidate,
             ...(resolved.before ? { before: resolved.before } : {}),
+            ...(candidateRetainedFiles.length ? { retainedFiles: candidateRetainedFiles } : {}),
             status: 'pending',
-            reason: 'This record changed while saving. Review the fields again before applying them to its latest version.',
+            reason: candidateRetainedFiles.length
+              ? 'This record changed while saving. Your approved file was safely retained in Files — review the fields again before applying them to the latest version.'
+              : 'This record changed while saving. Review the fields again before applying them to its latest version.',
             createdAt: context.lease.job.createdAt,
             updatedAt: context.lease.job.createdAt,
           };
