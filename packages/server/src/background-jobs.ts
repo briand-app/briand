@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -361,12 +361,14 @@ export class BackgroundJobLedger {
             : {}),
         }
       : undefined;
+    const resolvedLineage = sanitizedOrigin?.channel === 'mcp'
+      ? (sanitizedOrigin.lineageGeneration ?? sanitizedOrigin.grantGeneration)
+      : undefined;
     const hashOrigin = sanitizedOrigin?.channel === 'mcp'
       ? {
           channel: sanitizedOrigin.channel,
           actorId: sanitizedOrigin.actorId,
-          ...(sanitizedOrigin.grantGeneration !== undefined ? { grantGeneration: sanitizedOrigin.grantGeneration } : {}),
-          ...(sanitizedOrigin.lineageGeneration !== undefined ? { lineageGeneration: sanitizedOrigin.lineageGeneration } : {}),
+          ...(resolvedLineage !== undefined ? { lineageGeneration: resolvedLineage } : {}),
         }
       : undefined;
     const payload = { title, input: input.input ?? null, ...(sanitizedOrigin ? { origin: sanitizedOrigin } : {}), ...(input.parentId ? { parentId: input.parentId } : {}) };
@@ -375,7 +377,47 @@ export class BackgroundJobLedger {
     const hash = createHmac('sha256', this.key).update(canonicalJson({ kind: input.kind, input: payload.input, ...(hashOrigin ? { origin: hashOrigin } : {}) })).digest('hex');
     const existing = this.db.prepare('SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=?').get(owner, key) as Row | undefined;
     if (existing) {
-      if (existing.request_hash !== hash) throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
+      const hashesMatch = (a: string, b: string): boolean => {
+        const ab = Buffer.from(a, 'hex');
+        const bb = Buffer.from(b, 'hex');
+        return ab.byteLength === bb.byteLength && ab.byteLength > 0 && timingSafeEqual(ab, bb);
+      };
+      if (!hashesMatch(String(existing.request_hash), hash)) {
+        let legacyMatch = false;
+        if (
+          sanitizedOrigin?.channel === 'mcp' &&
+          resolvedLineage !== undefined &&
+          existing.kind === input.kind
+        ) {
+          const existingPayload = this.unseal(owner, existing.id, 'payload', existing.payload) as {
+            input?: unknown;
+            origin?: BackgroundJob['origin'];
+          } | null;
+          const existingOrigin = existingPayload?.origin;
+          const existingLineage = existingOrigin?.lineageGeneration ?? existingOrigin?.grantGeneration;
+          if (
+            existingOrigin?.channel === 'mcp' &&
+            existingOrigin.actorId === sanitizedOrigin.actorId &&
+            existingLineage !== undefined &&
+            existingLineage === resolvedLineage &&
+            canonicalJson(existingPayload?.input ?? null) === canonicalJson(payload.input)
+          ) {
+            const legacyHashOrigin = {
+              channel: 'mcp' as const,
+              actorId: existingOrigin.actorId,
+              ...(existingOrigin.grantGeneration !== undefined ? { grantGeneration: existingOrigin.grantGeneration } : {}),
+              ...(existingOrigin.lineageGeneration !== undefined ? { lineageGeneration: existingOrigin.lineageGeneration } : {}),
+            };
+            const legacyHash = createHmac('sha256', this.key)
+              .update(canonicalJson({ kind: existing.kind, input: existingPayload?.input ?? null, origin: legacyHashOrigin }))
+              .digest('hex');
+            legacyMatch = hashesMatch(String(existing.request_hash), legacyHash);
+          }
+        }
+        if (!legacyMatch) {
+          throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
+        }
+      }
       return existing;
     }
     const count = this.db.prepare("SELECT count(*) AS n FROM background_jobs WHERE owner_did=? AND status IN ('queued','running','waiting_permission','waiting_review','waiting_configuration')").get(owner) as { n: number };

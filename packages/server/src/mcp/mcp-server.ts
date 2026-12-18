@@ -3906,6 +3906,13 @@ export class MemoryMcpServer {
               typeof rawItem.expectedVersion === 'string' && rawItem.expectedVersion.trim()
                 ? rawItem.expectedVersion.trim()
                 : undefined;
+            const itemIdempotencyKey =
+              typeof rawItem.idempotencyKey === 'string' && rawItem.idempotencyKey.trim()
+                ? rawItem.idempotencyKey.trim()
+                : undefined;
+            if (itemIdempotencyKey && itemIdempotencyKey.length > 240) {
+              throw new MemoryMcpError(`items[${index}].idempotencyKey must be at most 240 characters.`, 400);
+            }
             return {
               content,
               category,
@@ -3913,10 +3920,28 @@ export class MemoryMcpServer {
               ...(slotKey ? { slotKey } : {}),
               ...(supersedesId ? { supersedesId } : {}),
               ...(expectedVersion ? { expectedVersion } : {}),
+              ...(itemIdempotencyKey ? { idempotencyKey: itemIdempotencyKey } : {}),
               evidence,
               ...(itemConvExt ? { conversationExternalId: itemConvExt } : {}),
             };
           });
+          // Reject duplicate explicit item keys with different semantic content inside one batch
+          // before mutating any state.
+          const seenItemKeys = new Map<string, string>();
+          for (const [index, canonicalItem] of canonicalItems.entries()) {
+            if (!canonicalItem.idempotencyKey) continue;
+            const { idempotencyKey: _ik, ...semantic } = canonicalItem;
+            const semanticDigest = createHash('sha256').update(canonicalJson(semantic)).digest('hex');
+            const prior = seenItemKeys.get(canonicalItem.idempotencyKey);
+            if (prior !== undefined && prior !== semanticDigest) {
+              throw new MemoryMcpError(
+                `items[${index}].idempotencyKey was already used for a different memory item in this batch.`,
+                409,
+                'IDEMPOTENCY_CONFLICT',
+              );
+            }
+            seenItemKeys.set(canonicalItem.idempotencyKey, semanticDigest);
+          }
           const batchDigest = createHash('sha256')
             .update(canonicalJson({ items: canonicalItems, ...(convExt ? { conversationExternalId: convExt } : {}) }))
             .digest('hex');
@@ -3955,11 +3980,18 @@ export class MemoryMcpServer {
           const preparedItems: Array<Awaited<ReturnType<MemoryMcpServer['prepareMemoryProposal']>>> = [];
           for (const [index, rawItem] of args.items.entries()) {
             if (!isRecord(rawItem)) throw new MemoryMcpError(`items[${index}] must be an object.`, 400);
+            const explicitItemKey = canonicalItems[index].idempotencyKey;
+            const legacyDerivedKey = `${idempotencyKey}:${index}`;
+            const derivedItemKey = explicitItemKey
+              ? explicitItemKey
+              : legacyDerivedKey.length <= 240
+                ? legacyDerivedKey
+                : `mi:${createHash('sha256').update(`${idempotencyKey}\0${index}`).digest('hex')}`;
             preparedItems.push(
               await this.prepareMemoryProposal(entry, {
                 ...rawItem,
                 ...(convExt ? { conversationExternalId: convExt } : {}),
-                idempotencyKey: `${idempotencyKey}:${index}`,
+                idempotencyKey: derivedItemKey,
               }),
             );
           }
