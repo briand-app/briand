@@ -263,7 +263,7 @@ export interface InferenceRequest {
   /** Trusted server hook; every specialist invocation must pass before inference. */
   beforeAgent?: (task: { role: string; task: string }, context: { signal: AbortSignal }) => Promise<void>;
 }
-export const DEFAULT_APP_VISUAL_QA_MODEL = 'google/gemini-3.1-flash-lite';
+export const DEFAULT_APP_VISUAL_QA_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
 
 export interface ModelRouting {
   chat: string;
@@ -576,7 +576,7 @@ export class OpenRouterClient implements InferenceProvider {
         const result = await this.complete([
           { role: 'system', content: `You are the assistant's ${role} specialist. Independently analyze the task in the delegated_task context envelope in service of the current user request. Work only from supplied evidence; you cannot browse, run code, or take external actions. Be concise, identify assumptions and uncertainties. ` + CONTEXT_BOUNDARY },
           ...memoryMessages, ...attachmentMessages, contextMessage('delegated_task', { task }), ...history.slice(-8),
-        ], { signal, maxTokens: 2048, purpose: 'specialist', model: this.models.specialist });
+        ], { signal, maxTokens: 4096, reasoningEffort: 'medium', purpose: 'specialist', model: this.models.specialist });
         if (!result.content.trim()) {
           const error = new InferenceError('The specialist returned no answer.');
           error.partialCompletion = result;

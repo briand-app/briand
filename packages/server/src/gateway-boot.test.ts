@@ -337,7 +337,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       catalog: 'base-model',
       appPlanning: 'base-model',
       appCode: 'thinkingmachines/inkling-2-small',
-      appVisualQa: 'google/gemini-3.1-flash-lite',
+      appVisualQa: 'deepseek/deepseek-v4.1-flash-1214',
       specialist: 'base-model',
       webSearch: 'base-model',
     });
@@ -375,7 +375,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'qwen4,inkling-small,bogus' }).appModelVariants.map(v => v.id),
       ['qwen4', 'inkling-small'],
     );
-    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_ATTACHMENT_MODEL: 'attachment-only' }).models.appVisualQa, 'google/gemini-3.1-flash-lite');
+    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_ATTACHMENT_MODEL: 'attachment-only' }).models.appVisualQa, 'deepseek/deepseek-v4.1-flash-1214');
     assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_VISUAL_QA: 'off' }).models.appVisualQa, null);
   });
 });

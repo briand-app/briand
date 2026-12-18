@@ -1247,7 +1247,7 @@ test('MicroAppService runs multimodal visual QA on preview screenshots, self-hea
               { severity: 'blocking', screenshotId: 'desktop-dark', category: 'contrast', message: 'Primary button text is dark charcoal on a dark navy surface in dark mode.' },
             ],
           }),
-          model: input.modelOverride || 'google/gemini-3.1-flash-lite',
+          model: input.modelOverride || 'deepseek/deepseek-v4.1-flash-1214',
           reasoningDetails: [],
           toolCalls: [],
           usage: { promptTokens: 100, completionTokens: 30, totalTokens: 130, cost: 0.002 },
@@ -1289,7 +1289,7 @@ test('MicroAppService runs multimodal visual QA on preview screenshots, self-hea
     assert.equal(buildCalls, 2, 'Visual QA blocking defect triggers one rebuild');
     assert.equal(codeCalls, 2, 'Generator ran initial pass + one visual repair pass');
     assert.equal(visualQaCalls, 1, 'MAX_VISUAL_REPAIRS caps visual QA retries at 1');
-    assert.deepEqual(seenVisualQaModels, ['google/gemini-3.1-flash-lite']);
+    assert.deepEqual(seenVisualQaModels, ['deepseek/deepseek-v4.1-flash-1214']);
     assert.deepEqual(seenVisualQaImageCounts, [2]);
     assert.equal(seenRepairPrompts.length, 1);
     assert.match(seenRepairPrompts[0].repairDiagnostics, /\[VISUAL_CONTRAST\] \(desktop-dark\)/);
@@ -1366,7 +1366,7 @@ test('MicroAppService falls back to the last Playwright-verified artifact if vis
             summary: 'Dark mode button contrast issue.',
             issues: [{ severity: 'blocking', screenshotId: 'desktop-dark', category: 'contrast', message: 'Low contrast button.' }],
           }),
-          model: 'google/gemini-3.1-flash-lite',
+          model: 'deepseek/deepseek-v4.1-flash-1214',
           reasoningDetails: [],
           toolCalls: [],
           usage: { promptTokens: 50, completionTokens: 15, totalTokens: 65 },
