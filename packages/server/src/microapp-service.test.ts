@@ -1552,6 +1552,7 @@ test('MicroAppService enforces release rules: rejects broken Save, retries infra
           workflow: { outcome: 'View events.', interactions: [{ description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }] },
         }));
       }
+      const futureDay = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
       return reply(JSON.stringify({
         name: mode === 'delayed-publish' && planAttemptCount >= 2 ? 'Events Board v2' : 'Events Board',
         description: 'Manage upcoming events.',
@@ -1562,8 +1563,8 @@ test('MicroAppService enforces release rules: rejects broken Save, retries infra
           steps: [
             { action: 'click', target: 'Add event', role: 'button' },
             { action: 'fill', target: 'Title', value: 'Keynote' },
-            { action: 'fill', target: 'Start', value: '2026-06-15' },
-            { action: 'fill', target: 'End', value: '2026-06-15' },
+            { action: 'fill', target: 'Start', value: futureDay },
+            { action: 'fill', target: 'End', value: futureDay },
             { action: 'fill', target: 'Venue', value: 'Main Hall' },
             { action: 'fill', target: 'Notes', value: 'Opening session' },
             { action: 'click', target: 'Save', role: 'button' },

@@ -36,12 +36,15 @@ input,select,textarea,button{font:inherit;color:inherit}
 #runtime-connect:hover:not(:disabled){background:var(--rt-accent-hover);border-color:var(--rt-accent-hover)}
 #runtime-welcome .btn-subtle{width:100%;background:transparent;color:var(--rt-ink-muted)}
 #runtime-welcome .welcome-sources{margin:0;font-size:12px;line-height:1.45;color:var(--rt-ink-muted)}
-#runtime-dock{position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom,0px));z-index:40;display:flex;flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 28px)}
-#runtime-dock .dock-pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 4px 16px -4px rgba(var(--rt-shadow),.2);font-size:12px;color:var(--rt-ink-muted);max-width:100%}
+#runtime-dock{position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom,0px));z-index:15;display:flex;flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 28px);pointer-events:none}
+#runtime-dock[data-dock-corner="bottom-left"]{left:14px;right:auto;align-items:flex-start}
+#runtime-dock[data-dock-corner="top-right"]{top:14px;bottom:auto;flex-direction:column-reverse}
+#runtime-dock[data-dock-corner="top-left"]{left:14px;right:auto;top:14px;bottom:auto;align-items:flex-start;flex-direction:column-reverse}
+#runtime-dock .dock-pill{pointer-events:auto;display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 4px 16px -4px rgba(var(--rt-shadow),.2);font-size:12px;color:var(--rt-ink-muted);max-width:100%}
 #runtime-dock .dock-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #runtime-dock .status-dot{width:8px;height:8px;border-radius:999px;flex:0 0 auto;background:var(--rt-dot-idle)}
 #runtime-dock .status-dot[data-state="live"]{background:var(--rt-dot-live)}#runtime-dock .status-dot[data-state="syncing"],#runtime-dock .status-dot[data-state="warn"]{background:var(--rt-dot-sync)}#runtime-dock .status-dot[data-state="error"]{background:var(--rt-dot-err)}
-#runtime-dock .dock-menu{width:272px;max-width:calc(100vw - 28px);padding:12px;border-radius:14px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 16px 36px -12px rgba(var(--rt-shadow),.32);display:flex;flex-direction:column;gap:10px;text-align:left}
+#runtime-dock .dock-menu{pointer-events:auto;width:272px;max-width:calc(100vw - 28px);padding:12px;border-radius:14px;background:var(--rt-surface);border:1px solid var(--rt-border);box-shadow:0 16px 36px -12px rgba(var(--rt-shadow),.32);display:flex;flex-direction:column;gap:10px;text-align:left}
 #runtime-dock .dock-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
 #runtime-dock-name{font-size:13.5px;font-weight:600;color:var(--rt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #runtime-dock .dock-mode{font-size:11px;color:var(--rt-ink-muted);white-space:nowrap}

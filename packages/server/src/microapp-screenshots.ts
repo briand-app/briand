@@ -156,25 +156,34 @@ function pickDemoGeoPoints(query: string) {
   return Array.from({ length: 3 }, (_, i) => DEMO_GEO_POINTS[(offset + i) % DEMO_GEO_POINTS.length]!);
 }
 
-const DEMO_WEATHER_JSON = {
-  latitude: 25.77,
-  longitude: -80.19,
-  timezone: 'America/New_York',
-  current: { temperature_2m: 25.2, weather_code: 1, wind_speed_10m: 9.2 },
-  daily: {
-    time: ['2026-06-10', '2026-06-11', '2026-06-12', '2026-06-13'],
-    temperature_2m_max: [27.4, 28.1, 26.8, 27.0],
-    temperature_2m_min: [19.9, 20.3, 19.1, 19.5],
-    weather_code: [1, 2, 0, 1],
-  },
-};
+function demoUtcDate(dayOffset: number): string {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + dayOffset)).toISOString().slice(0, 10);
+}
 
-const DEMO_FX_JSON = {
-  amount: 1,
-  base: 'USD',
-  date: '2026-06-10',
-  rates: { EUR: 0.92, GBP: 0.79, JPY: 152.4, CAD: 1.39 },
-};
+function buildDemoWeatherJson() {
+  return {
+    latitude: 25.77,
+    longitude: -80.19,
+    timezone: 'America/New_York',
+    current: { temperature_2m: 25.2, weather_code: 1, wind_speed_10m: 9.2 },
+    daily: {
+      time: Array.from({ length: 7 }, (_, i) => demoUtcDate(i)),
+      temperature_2m_max: [27.4, 28.1, 26.8, 27.0, 26.5, 27.9, 28.3],
+      temperature_2m_min: [19.9, 20.3, 19.1, 19.5, 19.2, 20.0, 20.4],
+      weather_code: [1, 2, 0, 1, 2, 1, 0],
+    },
+  };
+}
+
+function buildDemoFxJson() {
+  return {
+    amount: 1,
+    base: 'USD',
+    date: demoUtcDate(0),
+    rates: { EUR: 0.92, GBP: 0.79, JPY: 152.4, CAD: 1.39 },
+  };
+}
 
 export function sanitizePreviewScreenshots(raw: unknown): AppPreviewScreenshot[] {
   if (!Array.isArray(raw)) return [];
@@ -380,7 +389,7 @@ async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> 
       status: 200,
       contentType: 'application/json',
       headers: cors,
-      body: JSON.stringify(DEMO_WEATHER_JSON),
+      body: JSON.stringify(buildDemoWeatherJson()),
     });
     return;
   }
@@ -389,7 +398,7 @@ async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> 
       status: 200,
       contentType: 'application/json',
       headers: cors,
-      body: JSON.stringify(DEMO_FX_JSON),
+      body: JSON.stringify(buildDemoFxJson()),
     });
     return;
   }

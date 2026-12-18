@@ -273,6 +273,7 @@ export function appLibraryStatus(app: PersonalApp, job: BackgroundJob | undefine
     const step = jobStep(job);
     return step ? `${step}…` : 'Building…';
   }
+  if (app.status === 'failed') return 'Build needs attention';
   if (app.verification?.status === 'workflow_unverified') {
     return app.publishedVersion && app.publishedVersion !== app.currentVersion
       ? 'Update · workflow not verified'

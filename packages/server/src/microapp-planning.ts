@@ -135,12 +135,19 @@ export function sanitizeAppQuestions(raw: unknown): {
   return { ...(proposal ? { proposal } : {}), questions, fallbackQuestion };
 }
 
-export function appPathCapabilities(bundle: ProtocolBundle, path: ProtocolPathDescriptor, mayWrite: boolean) {
+export function appPathCapabilities(
+  bundle: ProtocolBundle,
+  path: ProtocolPathDescriptor,
+  mayWrite: boolean,
+  mayDelete: boolean = mayWrite,
+) {
   const parent = appPathParent(bundle, path.path);
   const operations: Array<'read' | 'create' | 'update' | 'delete'> = ['read'];
   if (mayWrite) {
     if (!isRecord(path.tagsSchema) || !path.tagsSchema.required?.length) operations.push('create');
     if (!path.immutable) operations.push('update');
+  }
+  if (mayDelete) {
     operations.push('delete');
   }
   return { path: path.path, ...(parent ? { parentModule: parent.module, parentPath: parent.path } : {}), immutable: path.immutable, operations };
@@ -183,9 +190,19 @@ export function planningModule({ bundle, capture }: DirectoryModule, binding: Pe
 
 export function appPlanningMessages(input: {
   request: string; clarifications: string[]; previousApp?: unknown; repairDiagnostics?: string; interactive?: boolean;
+  currentDate?: string;
   modules: ReturnType<typeof planningModule>[];
 }) {
   const message = (value: unknown) => ({ role: 'user' as const, content: JSON.stringify(value) });
+  const now = new Date();
+  const currentDate = input.currentDate ?? now.toISOString().slice(0, 10);
+  const baseDateMs = Date.parse(`${currentDate}T00:00:00Z`);
+  const demoDateWindow = Number.isFinite(baseDateMs)
+    ? {
+        start: new Date(baseDateMs + 2 * 86_400_000).toISOString().slice(0, 10),
+        end: new Date(baseDateMs + 14 * 86_400_000).toISOString().slice(0, 10),
+      }
+    : undefined;
   // Always keep module specifications (including untrusted imported agentGuidance)
   // in preceding context messages, separate from the final user intent message so
   // SafetyClassifier screens modules as untrusted context rather than currentUserIntent.
@@ -209,7 +226,13 @@ export function appPlanningMessages(input: {
       ...(input.previousApp ? [message({ previousApp: input.previousApp })] : []),
       ...input.clarifications.map(answer => message({ clarification: answer })),
       ...(input.repairDiagnostics ? [message({ repairDiagnostics: input.repairDiagnostics })] : []),
-      message({ request: input.request, interactive: input.interactive === true, context: contextNote }),
+      message({
+        request: input.request,
+        interactive: input.interactive === true,
+        currentDate,
+        ...(demoDateWindow ? { demoDateWindow } : {}),
+        context: contextNote,
+      }),
     );
     if (parts.length <= 40 && parts.every(part => part.content.length <= 32_000) &&
         parts.reduce((sum, part) => sum + part.content.length, 0) <= 64_000) return parts;

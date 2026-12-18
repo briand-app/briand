@@ -54,6 +54,24 @@ const SAMPLE_DEMO_LOCATIONS = [
   'Wynwood Walls Plaza, 2516 NW 2nd Ave, Miami, FL',
 ] as const;
 
+function utcDateString(dayOffset = 0, nowMs = Date.now()): string {
+  const dt = new Date(nowMs);
+  const utc = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() + dayOffset));
+  return utc.toISOString().slice(0, 10);
+}
+
+const HISTORICAL_DATE_FIELD_RE =
+  /(?:birth|born|created|updated|recorded|occurred|published|purchased|acquired|completed|finished|paid|signed|logged|observed|measured|issued|readAt|listenedAt|watchedAt)/i;
+const SCHEDULE_DATE_FIELD_RE =
+  /^(?:starts|ends|due|scheduled|start|end|checkIn|checkOut|departure|arrival|date|remind|deadline)/i;
+
+function parseIsoCalendarDayMs(value: string): number | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/.exec(value);
+  if (!m) return undefined;
+  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
 function shiftIsoCalendarString(value: string, dayOffset: number): string | undefined {
   if (dayOffset === 0) return value;
   const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -129,11 +147,35 @@ function exampleRows(module: AppBuildPackage['modules'][number], path: string, s
     if (label && i > 0) variant[label] += ' ' + (i + 1);
     if (typeof variant.symbol === 'string') variant.symbol = `DEMO${i + 1}`;
     if (isRecord(variant.instrument) && typeof variant.instrument.symbol === 'string') variant.instrument.symbol = `DEMO${i + 1}`;
-    // Stagger dates, venues, and coordinates across demo items so calendars, schedules, and maps show realistic spread.
+    // Re-anchor schedule/event dates from static catalog examples into the near future so
+    // upcoming-only views (agendas, reminders, trips) always display sample items cleanly,
+    // and stagger dates, venues, and coordinates across demo rows for realistic spread.
+    const targetStartDate = utcDateString(2);
+    const targetStartMs = parseIsoCalendarDayMs(targetStartDate)!;
+    const scheduleEntries: Array<[string, string]> = [];
+    let earliestScheduleMs: number | undefined;
+    for (const [key, value] of Object.entries(variant)) {
+      if (typeof value !== 'string') continue;
+      const isDateField = SCHEDULE_DATE_FIELD_RE.test(key) || /(?:At|On|Date)$/.test(key);
+      if (!isDateField || HISTORICAL_DATE_FIELD_RE.test(key)) continue;
+      const dayMs = parseIsoCalendarDayMs(value);
+      if (dayMs === undefined) continue;
+      scheduleEntries.push([key, value]);
+      if (earliestScheduleMs === undefined || dayMs < earliestScheduleMs) earliestScheduleMs = dayMs;
+    }
+    const reanchorDays =
+      earliestScheduleMs !== undefined && earliestScheduleMs < targetStartMs
+        ? Math.round((targetStartMs - earliestScheduleMs) / 86_400_000)
+        : 0;
+    for (const [key, value] of scheduleEntries) {
+      const shifted = shiftIsoCalendarString(value, reanchorDays + i * 2);
+      if (shifted) variant[key] = shifted;
+    }
     if (i > 0) {
+      const scheduleKeys = new Set(scheduleEntries.map(([key]) => key));
       for (const [key, value] of Object.entries(variant)) {
         if (typeof value === 'string') {
-          if (/^(?:starts|ends|due|occurred|scheduled|published|start|end|date)/i.test(key) || /(?:At|On|Date)$/.test(key)) {
+          if (!scheduleKeys.has(key) && (/^(?:starts|ends|due|occurred|scheduled|published|start|end|date)/i.test(key) || /(?:At|On|Date)$/.test(key))) {
             const shifted = shiftIsoCalendarString(value, i);
             if (shifted) variant[key] = shifted;
           } else if (/^(?:location|venue|placeName)$/i.test(key)) {
@@ -534,8 +576,17 @@ function fixtureValue(
     const candidate = base + rowIndex * 2;
     return maxCeil !== undefined ? Math.min(candidate, maxCeil) : candidate;
   }
-  if (schema.format === 'date' || /date$/i.test(field)) return shiftIsoCalendarString('2026-06-10', rowIndex) ?? '2026-06-10';
-  if (schema.format === 'date-time') return shiftIsoCalendarString('2026-06-10T10:00:00Z', rowIndex) ?? '2026-06-10T10:00:00Z';
+  if (schema.format === 'date' || /date$/i.test(field)) {
+    const baseDate = HISTORICAL_DATE_FIELD_RE.test(field) ? utcDateString(-3) : utcDateString(2);
+    const isEndField = /(?:^end|ends(?:At|On|Date)?$|checkOut|arrival|until)/i.test(field);
+    return shiftIsoCalendarString(baseDate, rowIndex * 2 + (isEndField ? 1 : 0)) ?? baseDate;
+  }
+  if (schema.format === 'date-time') {
+    const baseDate = HISTORICAL_DATE_FIELD_RE.test(field) ? utcDateString(-3) : utcDateString(2);
+    const isEndField = /(?:^end|ends(?:At|On|Date)?$|checkOut|arrival|until)/i.test(field);
+    const baseTs = `${baseDate}T${isEndField ? '12:00:00Z' : '10:00:00Z'}`;
+    return shiftIsoCalendarString(baseTs, rowIndex * 2) ?? baseTs;
+  }
   if (schema.format === 'email') return `sample${rowIndex + 1}@example.com`;
   if (schema.format === 'uri' || schema.pattern === '^https://' || /url|website/i.test(field)) return `https://example.com/item-${rowIndex + 1}`;
   if (/symbol|ticker/i.test(field)) return `DEMO${rowIndex + 1}`;
@@ -670,8 +721,8 @@ function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
         ...(parts.length > 1 ? { parentContextId: parts.slice(0, -1).join('/') } : {}),
         data,
         dataCid: demoCid(`${key}#data-${i + 1}#${canonicalJson(data)}`),
-        createdAt: shiftIsoCalendarString('2026-06-10T10:00:00Z', i) ?? '2026-06-10T10:00:00Z',
-        updatedAt: shiftIsoCalendarString('2026-06-10T10:00:00Z', i) ?? '2026-06-10T10:00:00Z',
+        createdAt: shiftIsoCalendarString(`${utcDateString(0)}T10:00:00Z`, i) ?? `${utcDateString(0)}T10:00:00Z`,
+        updatedAt: shiftIsoCalendarString(`${utcDateString(0)}T10:00:00Z`, i) ?? `${utcDateString(0)}T10:00:00Z`,
       });
     }
     rowsByKey.set(key, generatedRows);

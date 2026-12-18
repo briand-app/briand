@@ -178,6 +178,53 @@ function manifestWithSchemaSnapshots(manifest: PersonalAppManifest, bundles: rea
   };
 }
 
+const FUTURE_ORIENTED_APP_RE =
+  /(?:upcoming|future|agenda|event|schedule|calendar|reminder|due|deadline|trip|booking|appointment|itinerary|\bnext\b)/i;
+const FUTURE_ORIENTED_MODULE_RE = /\/(?:events|reminders|tasks|trips|bills|calendar)\//i;
+
+/** Rejects stale past dates in planner verificationChecks (e.g. hardcoded 2025 dates in an upcoming agenda)
+ * unless the user explicitly referenced that date or year in their request/clarifications. */
+export function validateVerificationCheckDates(
+  checks: readonly AppRuntimeCheck[],
+  context: {
+    todayIso: string;
+    userText: string;
+    workflowText: string;
+    modules: readonly string[];
+  },
+): string[] {
+  const todayMs = Date.parse(`${context.todayIso}T00:00:00Z`);
+  if (!Number.isFinite(todayMs)) return [];
+  const suggestedDate = new Date(todayMs + 5 * 86_400_000).toISOString().slice(0, 10);
+  const appIsFutureOriented =
+    FUTURE_ORIENTED_APP_RE.test(context.workflowText) ||
+    context.modules.some(uri => FUTURE_ORIENTED_MODULE_RE.test(uri));
+  const issues: string[] = [];
+  for (const check of checks) {
+    const checkFutureOriented =
+      appIsFutureOriented ||
+      FUTURE_ORIENTED_APP_RE.test(check.description) ||
+      (check.expectedModule ? FUTURE_ORIENTED_MODULE_RE.test(check.expectedModule) : false);
+    for (const step of check.steps) {
+      if (step.action !== 'fill') continue;
+      const m = /^(\d{4}-\d{2}-\d{2})(?:$|T|\s)/.exec(step.value.trim());
+      if (!m) continue;
+      const dateStr = m[1]!;
+      const yearStr = dateStr.slice(0, 4);
+      const valMs = Date.parse(`${dateStr}T00:00:00Z`);
+      if (!Number.isFinite(valMs) || valMs >= todayMs) continue;
+      if (context.userText.includes(dateStr) || context.userText.includes(yearStr)) continue;
+      const ageDays = Math.round((todayMs - valMs) / 86_400_000);
+      if (checkFutureOriented || ageDays > 14) {
+        issues.push(
+          `Verification check "${check.id}" fills past date "${step.value}" (today is ${context.todayIso}). Use a near-future date after ${context.todayIso} (for example "${suggestedDate}") so upcoming views display the created record.`,
+        );
+      }
+    }
+  }
+  return issues;
+}
+
 /** Removes internal build-time schema snapshots before serializing a manifest into prompts or portable artifacts. */
 function portableManifest(manifest: PersonalAppManifest): PersonalAppManifest {
   return {
@@ -428,8 +475,31 @@ export class MicroAppService {
       const step = (stage: string) => persistCheckpoint(stage);
       const note = (outcome: string, detail: Record<string, unknown> = {}) => console.info(JSON.stringify({ event: 'app_build', job: context.lease.job.id, variant: variant?.id ?? 'default', appPlanning: buildModels.appPlanning, appCode: buildModels.appCode, outcome, ...detail }));
       try {
-      // The owner retried a build that ran out of fixes: a fresh round, continuing from the last candidate.
-      if (state.exhausted) { state.repairs = 0; state.visualRepairs = 0; state.formatRepairs = 0; state.exhausted = undefined; }
+      // The owner retried a build that ran out of fixes: reset the flawed plan, verificationChecks,
+      // and prior candidate so retry replans cleanly with context on what failed instead of looping.
+      if (state.exhausted) {
+        const priorIssue = state.repairDiagnostics?.trim().slice(0, 800);
+        const todayIso = new Date().toISOString().slice(0, 10);
+        state.workflow = undefined;
+        state.design = undefined;
+        state.verificationChecks = undefined;
+        state.manifest = undefined;
+        state.source = undefined;
+        state.artifact = undefined;
+        state.lastVerified = undefined;
+        state.verification = undefined;
+        state.repairSource = undefined;
+        state.repairDiagnostics = undefined;
+        state.repairs = 0;
+        state.visualRepairs = 0;
+        state.formatRepairs = 0;
+        state.planningFailures = 0;
+        state.started = false;
+        state.exhausted = undefined;
+        state.planningDiagnostics = priorIssue
+          ? `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan and verificationChecks (using near-future dates after ${todayIso}) that avoid this failure: ${priorIssue}`
+          : `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan and verificationChecks (using near-future dates after ${todayIso}).`;
+      }
       if ((input.clarifications?.length ?? 0) > (state.answersSeen ?? 0)) {
         state.workflow = undefined; state.design = undefined; state.verificationChecks = undefined; state.manifest = undefined; state.source = undefined; state.artifact = undefined; state.lastVerified = undefined; state.verification = undefined; state.repairs = 0; state.visualRepairs = 0; state.formatRepairs = 0;
         state.repairDiagnostics = undefined; state.repairSource = undefined;
@@ -540,9 +610,11 @@ export class MicroAppService {
         // builder back to pick another service and ask again.
         const approvedPlan = state.pendingPlan?.keys.every(key => input.approvedSourceBindings?.includes(key)) ? state.pendingPlan.description : undefined;
         state.pendingPlan = undefined;
+        const currentDate = new Date().toISOString().slice(0, 10);
         planMessages = approvedPlan ? undefined : appPlanningMessages({
           request: input.request, clarifications: input.clarifications ?? [], previousApp,
           repairDiagnostics: state.planningDiagnostics,
+          currentDate,
           ...(input.interactive === true && !(input.clarifications?.length) ? { interactive: true } : {}),
           modules: planningModules,
         });
@@ -643,6 +715,19 @@ export class MicroAppService {
         const checkedVerifications = validateAppVerificationChecks(description.verificationChecks);
         if (checkedVerifications.issues.length > 0) {
           throw new JobExecutionError('INVALID_APP_VERIFICATION_CHECKS', checkedVerifications.issues.join(' '));
+        }
+        const staleDateIssues = validateVerificationCheckDates(checkedVerifications.checks, {
+          todayIso: currentDate,
+          userText: [input.request, ...(input.clarifications ?? [])].join('\n'),
+          workflowText: [
+            workflow.outcome,
+            ...workflow.interactions.map(item => item.description),
+            design?.primaryView ?? '',
+          ].join('\n'),
+          modules: input.modules,
+        });
+        if (staleDateIssues.length > 0) {
+          throw new JobExecutionError('INVALID_APP_VERIFICATION_CHECKS', staleDateIssues.join(' '));
         }
         const verificationChecks = checkedVerifications.checks
           .filter(check => !detectCredentialLeak(JSON.stringify(check)).leaked);
@@ -792,32 +877,38 @@ export class MicroAppService {
       const initial: PersonalApp = { ...state.previous, schemaVersion: 1, appId: state.appId, name: state.manifest.name, description: state.manifest.description, status: 'building', manifest: state.manifest, createdAt: state.previous?.createdAt ?? createdAt, updatedAt: createdAt, ...(state.previous?.createdByActor || context.lease.job.origin?.actorId ? { createdByActor: state.previous?.createdByActor ?? context.lease.job.origin!.actorId } : {}),
         ...(!state.previous && context.lease.job.origin?.channel === 'mcp' ? { createdByGeneration: context.lease.job.origin.grantGeneration } : {}) };
       if (!state.started) {
+        const startedKey = context.lease.job.attempts > 1
+          ? `${context.lease.job.id}:app-started:${context.lease.job.attempts}`
+          : `${context.lease.job.id}:app-started`;
         await this.mutateAppRecord(
           owner,
           state.appId,
-          `${context.lease.job.id}:app-started`,
+          startedKey,
           context,
-          existing => ({
-            ...(existing ?? initial),
-            schemaVersion: 1,
-            appId: state.appId,
-            name: existing?.name ?? initial.name,
-            description: existing?.description ?? initial.description,
-            status: existing?.publishedVersion ? 'published' : 'building',
-            manifest: existing?.manifest ?? initial.manifest,
-            createdAt: existing?.createdAt ?? initial.createdAt,
-            updatedAt: createdAt,
-            ...(existing?.createdByActor ?? initial.createdByActor ? { createdByActor: existing?.createdByActor ?? initial.createdByActor } : {}),
-            ...(existing?.createdByGeneration !== undefined
-              ? { createdByGeneration: existing.createdByGeneration }
-              : initial.createdByGeneration !== undefined
-                ? { createdByGeneration: initial.createdByGeneration }
-                : {}),
-            buildJobId: context.lease.job.id,
-          }),
+          existing => {
+            const retryingFailed = existing?.status === 'failed' && !existing.currentVersion && !existing.publishedVersion;
+            return {
+              ...(existing ?? initial),
+              schemaVersion: 1,
+              appId: state.appId,
+              name: retryingFailed ? initial.name : (existing?.name ?? initial.name),
+              description: retryingFailed ? initial.description : (existing?.description ?? initial.description),
+              status: existing?.publishedVersion ? 'published' : existing?.currentVersion ? 'preview' : 'building',
+              manifest: retryingFailed ? initial.manifest : (existing?.manifest ?? initial.manifest),
+              createdAt: existing?.createdAt ?? initial.createdAt,
+              updatedAt: createdAt,
+              ...(existing?.createdByActor ?? initial.createdByActor ? { createdByActor: existing?.createdByActor ?? initial.createdByActor } : {}),
+              ...(existing?.createdByGeneration !== undefined
+                ? { createdByGeneration: existing.createdByGeneration }
+                : initial.createdByGeneration !== undefined
+                  ? { createdByGeneration: initial.createdByGeneration }
+                  : {}),
+              buildJobId: context.lease.job.id,
+            };
+          },
           {
             requireExisting: Boolean(input.appId),
-            isApplied: existing => Boolean(existing && existing.buildJobId === context.lease.job.id),
+            isApplied: existing => Boolean(existing && existing.buildJobId === context.lease.job.id && existing.status !== 'failed'),
           },
         );
         state.started = true; persistCheckpoint('app_started');
@@ -922,7 +1013,7 @@ export class MicroAppService {
               ...(isRepair ? { reasoningEffort: 'medium' as const } : {}),
               ...(variant ? { modelOverride: variant.appCode } : {}),
               system: isRepair ? APP_REPAIR_INSTRUCTIONS : APP_GENERATION_INSTRUCTIONS,
-              prompt: appGenerationPrompt({ request: input.request, clarifications: input.clarifications ?? [], workflow: state.workflow, ...(state.design ? { design: state.design } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}), manifest: { ...portableManifest(state.manifest!), services: undefined }, modules: selected.map(({ bundle }, index) => {
+              prompt: appGenerationPrompt({ request: input.request, clarifications: input.clarifications ?? [], currentDate: new Date().toISOString().slice(0, 10), workflow: state.workflow, ...(state.design ? { design: state.design } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}), manifest: { ...portableManifest(state.manifest!), services: undefined }, modules: selected.map(({ bundle }, index) => {
                 const binding = state.manifest!.bindings.find(binding => binding.module === bundle.definition.module);
                 const description = moduleDescription(bundle);
                 const agentGuidance = moduleAgentGuidance(bundle);
@@ -931,7 +1022,13 @@ export class MicroAppService {
                   ...(description ? { description } : {}),
                   ...(agentGuidance ? { agentGuidance } : {}),
                   paths: protocolPaths(bundle).filter(path => bindings[index].paths.includes(path.path)).map(path => ({
-                    ...appPathCapabilities(bundle, path, binding?.permissions.includes('write') === true || binding?.permissions.includes('delete') === true), schema: path.schema,
+                    ...appPathCapabilities(
+                      bundle,
+                      path,
+                      binding?.permissions.includes('write') === true,
+                      binding?.permissions.includes('delete') === true,
+                    ),
+                    schema: path.schema,
                   })),
                 };
               }), previousSource, repairSource: state.repairSource, ...(errors ? { repairDiagnostics: errors } : {}) }),
@@ -1452,6 +1549,32 @@ export class MicroAppService {
           : context.signal.aborted
             ? 'cancelled'
             : 'failed';
+        if (status === 'failed' && state.started && state.appId && ((error instanceof JobExecutionError && !error.retryable) || state.exhausted)) {
+          try {
+            await this.mutateAppRecord(
+              owner,
+              state.appId,
+              `${context.lease.job.id}:app-failed:${context.lease.job.attempts}`,
+              context,
+              existing => {
+                if (!existing || existing.status !== 'building' || existing.buildJobId !== context.lease.job.id) {
+                  return existing!;
+                }
+                return {
+                  ...existing,
+                  status: existing.publishedVersion ? 'published' : existing.currentVersion ? 'preview' : 'failed',
+                  updatedAt: new Date().toISOString(),
+                };
+              },
+              {
+                requireExisting: true,
+                isApplied: existing => Boolean(!existing || existing.status !== 'building' || existing.buildJobId !== context.lease.job.id),
+              },
+            );
+          } catch {
+            // Best-effort cleanup so a DWN write error never masks the root build failure.
+          }
+        }
         await writeBuildTrace(status, {
           ...(waitErr && isRecord(waitErr.result) && typeof waitErr.result.question === 'string' ? { question: waitErr.result.question } : {}),
           error: {
@@ -1790,13 +1913,13 @@ Native \`@enbox/react\` + \`ModuleStore\` & packages contract:
     - **NEVER auto-retry geocoding failures in a loop**: maintain an \`attemptedRef = useRef<Set<string>>(new Set())\` and call \`attemptedRef.current.add(loc)\` BEFORE fetching. NEVER include loading/busy/failed state (\`geoBusy\`, \`geoFail\`, etc.) in the auto-geocode \`useEffect\` dependency array, and NEVER automatically re-queue locations that returned empty results or errored—only retry when the user clicks an explicit Retry button that deletes that key from \`attemptedRef.current\`. Pace requests to at most 2 concurrent with >=300ms delay between batches, stop further batch requests on HTTP 429 or network failure, show unpinned locations cleanly with an explicit Retry action, and NEVER swallow errors in empty \`catch {}\` blocks.
 - Runtime exports (\`./runtime\`):
   * \`AppStore\`: pass to \`useFeature(AppStore)\` -> \`app.collection(moduleUri, path, { pagination?: { limit }, dateSort?, filter?, loadAll? })\` (returns \`StoreCollection\` for root paths, or \`StoreCollectionFamily\` with \`.within(parentContextId)\` for nested paths); \`app.children(moduleUri, path, parentContextIds)\` (batched multi-parent \`ObservedCollection\`); \`app.module(moduleUri)\` (native \`ModuleStore\`).
-  * Each \`StoreCollection\` works directly with \`useStore(col)\` -> \`{ status: 'idle'|'loading'|'ready'|'error', records: Array<{ record: { id, contextId, parentId?, dataCid?, dateCreated, timestamp }, value: Record<string, any> }>, hasMore: boolean, isLoadingMore: boolean, error?: Error }\`, and exposes \`col.create.run(data)\`, \`col.patch.run({ id, patch })\`, \`col.delete.run(id)\`, \`col.loadMore()\`, \`col.refresh()\`.
+  * Each \`StoreCollection\` works directly with \`useStore(col)\` -> \`{ status: 'idle'|'loading'|'ready'|'error', records: Array<{ record: { id, contextId, parentId?, dataCid?, dateCreated, timestamp }, value: Record<string, any> }>, hasMore: boolean, isLoadingMore: boolean, error?: Error }\`, and exposes \`col.create.run(data)\` / \`col.patch.run({ id, patch })\` (ONLY when the binding includes \`'write'\`), \`col.delete.run(id)\` (ONLY when the binding explicitly includes \`'delete'\` and the path's \`operations\` includes \`'delete'\`), \`col.loadMore()\`, \`col.refresh()\`.
   * \`EMPTY_COLLECTION_STATE\`: pass as \`{ fallback: EMPTY_COLLECTION_STATE }\` to \`useStore(selected ? nested.within(selected) : null, { fallback: EMPTY_COLLECTION_STATE })\`.
   * \`recordParentContextId(item)\`: extracts direct \`parentContextId\` from a materialized item for grouping children.
   * \`appMeta\`: \`{ appId, name, description, demo, externalHosts, bindings, dataSources }\`.
   * \`useFileMedia(ref)\`: \`{ url?, filename?, mimeType?, isInlineImage, loading, error? }\` (safe raster inline images only; download link otherwise).
   * \`useDataSource<T>(sourceId, parameters?)\` / \`fetchDataSource<T>(sourceId, parameters?)\` / \`openSourceLink(sourceId, url)\` / \`parseCsv(text)\` / \`parseRss(text)\`.
-- Only expose create/edit controls when the binding includes \`'write'\`, and delete controls ONLY when the binding includes \`'delete'\` (with confirmation for destructive deletes).
+- Strict permission alignment: ONLY expose create/edit controls and call \`create.run\`/\`patch.run\` when the binding includes \`'write'\`. ONLY expose delete controls and call \`delete.run(id)\` when the binding explicitly includes \`'delete'\` AND the path lists \`'delete'\` in \`operations\`; when a binding grants \`'write'\` without \`'delete'\`, NEVER call \`col.delete.run\`—implement cancel/archive actions via \`col.patch.run\` instead.
 Canonical \`@enbox/react\` + \`ModuleStore\` usage pattern:
 import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1843,5 +1966,5 @@ Verify every repair satisfies the native \`@enbox/react\` + \`ModuleStore\` cont
 - Direct \`fetch()\` to approved curated keyless services or manifest \`dataSources\`, \`localStorage\`, \`sessionStorage\`, external \`<img>\` over \`https:\`, and \`<iframe>\` are allowed. NEVER use \`eval\`, \`Function\`, \`importScripts\`, \`dangerouslySetInnerHTML\`, \`<script>\`, \`<object>\`, \`<embed>\`, CSS \`expression()\`, \`behavior:\`, \`javascript:\` URLs, or unapproved external \`fetch()\` hosts.
 - For Leaflet maps, NEVER use API-key-required or blocked tile hosts (\`basemaps.cartocdn.com\`, \`tiles.stadiamaps.com\`, \`api.mapbox.com\`, \`api.maptiler.com\`, \`tile.thunderforest.com\`, \`maps.googleapis.com\`, \`maps.wikimedia.org\`). Use keyless Esri ArcGIS tiles (\`https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}\` — note \`{z}/{y}/{x}\` order) or OSM HOT tiles (\`https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png\`). When calling ArcGIS World Geocoder (\`geocode.arcgis.com\`), always pass \`forStorage=false\` and keep results in memory only (never \`localStorage\`). Track attempted geocode strings in a \`useRef<Set<string>>\` so failed lookups are never auto-retried in a \`useEffect\` loop.
 - Use exact manifest module URIs, bound paths, declared schema fields (for strict schemas), declared dataSource IDs, \`app.collection(mod, path).within(parentContextId)\` for nested paths (or \`app.children(mod, path, parentContextIds)\` for multi-parent views), and \`item.record.id\` / \`item.value\` on materialized records from \`useStore(...)\`.
-- Implement all planned workflow writes (\`create.run\`, \`patch.run\`, \`delete.run\`) behind user actions matching granted permissions.
+- Implement all planned workflow writes (\`create.run\`, \`patch.run\`, \`delete.run\`) behind user actions matching granted permissions (NEVER call \`delete.run\` unless the binding explicitly grants \`'delete'\`; use \`patch.run\` for cancel/archive when only \`'write'\` is granted).
 - Reply with ONLY one valid JSON object {"tsx":"<the complete repaired App.tsx>","css":"<the complete stylesheet>"} with escaped strings and NO markdown fences inside them.`;

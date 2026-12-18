@@ -782,6 +782,103 @@ function textMatchesFormattedIsoDate(renderedLower: string, rawNeedle: string): 
   return candidates.some(token => renderedLower.includes(token));
 }
 
+async function moveRuntimeDockAwayFromTarget(page: Page, token: string): Promise<() => Promise<void>> {
+  const prevState = await page.evaluate(({ attr, markerToken }) => {
+    const target = document.querySelector<HTMLElement>(`[${attr}="${markerToken}"]`);
+    const dock = document.getElementById('runtime-dock');
+    const toggle = document.getElementById('runtime-dock-toggle');
+    if (!target || !dock || dock.hidden || !toggle) return { moved: false, prevCorner: '', prevDisplay: '' };
+    const tRect = target.getBoundingClientRect();
+    const dRect = toggle.getBoundingClientRect();
+    const overlaps =
+      tRect.width > 0 &&
+      tRect.height > 0 &&
+      dRect.width > 0 &&
+      dRect.height > 0 &&
+      tRect.left < dRect.right + 4 &&
+      tRect.right > dRect.left - 4 &&
+      tRect.top < dRect.bottom + 4 &&
+      tRect.bottom > dRect.top - 4;
+    const cx = Math.min(window.innerWidth - 1, Math.max(0, tRect.left + tRect.width / 2));
+    const cy = Math.min(window.innerHeight - 1, Math.max(0, tRect.top + tRect.height / 2));
+    const hit = document.elementFromPoint(cx, cy);
+    if (!overlaps && !hit?.closest('#runtime-dock')) {
+      return { moved: false, prevCorner: '', prevDisplay: '' };
+    }
+    const prevCorner = dock.dataset.dockCorner ?? '';
+    const prevDisplay = dock.style.display;
+    const corners: Array<'bottom-left' | 'top-left' | 'top-right'> = ['bottom-left', 'top-left', 'top-right'];
+    let cleared = false;
+    for (const corner of corners) {
+      dock.dataset.dockCorner = corner;
+      const nextRect = toggle.getBoundingClientRect();
+      const stillOverlaps =
+        tRect.left < nextRect.right + 4 &&
+        tRect.right > nextRect.left - 4 &&
+        tRect.top < nextRect.bottom + 4 &&
+        tRect.bottom > nextRect.top - 4;
+      if (!stillOverlaps) {
+        cleared = true;
+        break;
+      }
+    }
+    if (!cleared) {
+      dock.style.display = 'none';
+    }
+    return { moved: true, prevCorner, prevDisplay };
+  }, { attr: TARGET_ATTR, markerToken: token }).catch(() => ({ moved: false, prevCorner: '', prevDisplay: '' }));
+
+  return async () => {
+    if (!prevState.moved) return;
+    await page.evaluate(({ prevCorner, prevDisplay }) => {
+      const dock = document.getElementById('runtime-dock');
+      if (!dock) return;
+      dock.style.display = prevDisplay;
+      if (prevCorner) dock.dataset.dockCorner = prevCorner;
+      else delete dock.dataset.dockCorner;
+    }, prevState).catch(() => {});
+  };
+}
+
+function summarizePlaywrightInteractionError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const lines = raw
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean);
+  const first = lines[0] ?? 'Interaction failed';
+  const cause = lines.find(line =>
+    /intercepts pointer events|element is not enabled|element is not visible|element is outside of the viewport|element is not stable|did not receive pointer events/i.test(line),
+  );
+  if (cause && cause !== first) {
+    return `${first} (${cause.replace(/^-\s*/, '')})`.slice(0, 420);
+  }
+  return first.slice(0, 260);
+}
+
+async function describeObscuringElement(page: Page, token: string): Promise<string | undefined> {
+  return page.evaluate(({ attr, markerToken }) => {
+    const target = document.querySelector<HTMLElement>(`[${attr}="${markerToken}"]`);
+    if (!target) return undefined;
+    const rect = target.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return 'target element has zero size';
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
+      return `target center (${Math.round(cx)}, ${Math.round(cy)}) is outside viewport ${window.innerWidth}x${window.innerHeight}`;
+    }
+    const hit = document.elementFromPoint(cx, cy);
+    if (!hit || hit === target || target.contains(hit)) return undefined;
+    const tag = hit.tagName.toLowerCase();
+    const id = hit.id ? `#${hit.id}` : '';
+    const cls = typeof hit.className === 'string' && hit.className.trim()
+      ? `.${hit.className.trim().split(/\s+/).slice(0, 2).join('.')}`
+      : '';
+    const text = (hit.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    return `center point blocked by <${tag}${id}${cls}>${text ? ` ("${text}")` : ''}`;
+  }, { attr: TARGET_ATTR, markerToken: token }).catch(() => undefined);
+}
+
 async function runSingleStep(page: Page, step: AppRuntimeCheckStep, stepIndex: number): Promise<StepOutcome> {
   const token = `s${stepIndex}-${Math.random().toString(36).slice(2, 8)}`;
   const mode: ResolveMode = step.action;
@@ -803,7 +900,12 @@ async function runSingleStep(page: Page, step: AppRuntimeCheckStep, stepIndex: n
   }
 
   const locator = page.locator(`[${TARGET_ATTR}="${token}"]`);
+  let restoreDock: (() => Promise<void>) | undefined;
   try {
+    await locator.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
+    if (step.action === 'click' || step.action === 'toggle' || (step.action === 'select' && resolved.tagName !== 'select')) {
+      restoreDock = await moveRuntimeDockAwayFromTarget(page, token);
+    }
     if (step.action === 'click') {
       const looksLikeSubmit = Boolean(resolved.isSubmit || SUBMIT_LABEL_PATTERN.test(step.target));
       if (looksLikeSubmit) await clearCapturedInvalidEvents(page);
@@ -849,14 +951,19 @@ async function runSingleStep(page: Page, step: AppRuntimeCheckStep, stepIndex: n
     }
     return {};
   } catch (error) {
-    const msg = error instanceof Error ? error.message.split('\n')[0] : String(error);
+    const summary = summarizePlaywrightInteractionError(error);
+    const obscured = await describeObscuringElement(page, token);
+    const detailMsg = obscured && !summary.includes('intercepts pointer events')
+      ? `${summary}; ${obscured}`
+      : summary;
     return {
       failure: {
         kind: 'assertion_failed',
-        detail: `Step ${stepIndex + 1} (${step.action} "${step.target}") failed to interact with "${resolved.matchedLabel ?? step.target}": ${msg.slice(0, 220)}`,
+        detail: `Step ${stepIndex + 1} (${step.action} "${step.target}") failed to interact with "${resolved.matchedLabel ?? step.target}": ${detailMsg.slice(0, 460)}`,
       },
     };
   } finally {
+    if (restoreDock) await restoreDock();
     await clearTargetMarker(page, token);
   }
 }
