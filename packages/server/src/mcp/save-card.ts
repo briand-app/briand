@@ -12,6 +12,26 @@ import { BRIAND_MARK_SVG } from './brand.js';
 
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
+/** Validates links that the inline card may open (HTTPS or local dev HTTP only). */
+export function safeCardUrl(u: unknown): string {
+  if (typeof u !== 'string') return '';
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol === 'https:') return parsed.href;
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) return parsed.href;
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+/** Extracts the inline script body from rendered card HTML so server tests can compile it. */
+export function extractSaveCardScript(html: string): string {
+  const match = html.match(/<script>([\s\S]*?)<\/script>/i);
+  if (!match) throw new Error('Save card HTML is missing an inline <script> block.');
+  return match[1];
+}
+
 export const SAVE_CARD_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -71,10 +91,10 @@ export const SAVE_CARD_HTML = `<!doctype html>
   <header><span class="mark">${BRIAND_MARK_SVG}</span><div><p class="brand">Briand<span>.</span></p><h1 id="headline">Briand request</h1></div></header>
   <p class="status" id="status"><span class="dot"></span><span id="status-text">Waiting for Briand…</span></p>
   <ul id="items" hidden></ul>
-  <form class="question-form" id="answer-form" hidden>
+  <div class="question-form" id="answer-form" hidden>
     <input id="answer-input" type="text" maxlength="2000" placeholder="Type your answer…" autocomplete="off" aria-label="Answer to Briand">
-    <button class="primary" type="submit" id="answer-submit">Send answer</button>
-  </form>
+    <button class="primary" type="button" id="answer-submit">Send answer</button>
+  </div>
   <div class="actions">
     <button class="primary" id="approve" hidden>Review in Briand</button>
     <button id="continue" hidden>Tell the assistant</button>
@@ -85,25 +105,63 @@ export const SAVE_CARD_HTML = `<!doctype html>
 <script>
 (() => {
   const host = window.parent;
-  let nextId = 1, state = {}, polling = null, pollDelay = 4000, pollInFlight = false, pollErrors = 0, reported = '', mcpAppsReady = false, actionBusy = false;
+  let nextId = 1, state = {}, polling = null, pollDelay = 2500, pollInFlight = false, pollErrors = 0, reported = '', mcpAppsReady = false, actionBusy = false, torndown = false, jobEpoch = 0;
   const pending = new Map();
-  const send = (message) => host.postMessage(Object.assign({ jsonrpc: '2.0' }, message), '*');
-  const request = (method, params) => new Promise((resolve, reject) => {
+  const answeredKeys = new Set();
+  const send = (message) => { if (!torndown) host.postMessage(Object.assign({ jsonrpc: '2.0' }, message), '*'); };
+  const requestTimeoutFor = (method) => method === 'tools/call' ? 9500 : method === 'ui/initialize' ? 4000 : 6000;
+  const request = (method, params, timeoutMs) => new Promise((resolve, reject) => {
+    if (torndown) return reject(new Error('Card closed'));
     const id = nextId++;
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!pending.has(id)) return;
+      pending.delete(id);
+      reject(new Error('Host request timed out'));
+    }, timeoutMs || requestTimeoutFor(method));
+    pending.set(id, { resolve, reject, timer });
     send({ id, method, params });
   });
+  function withTimeout(promise, ms) {
+    let timer;
+    return Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Host request timed out')), ms); }),
+    ]).finally(() => clearTimeout(timer));
+  }
+  function rejectAllPending(reason) {
+    for (const [, entry] of pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    pending.clear();
+  }
   const $ = (id) => document.getElementById(id);
   const waiting = (status) => status === 'waiting_permission' || status === 'waiting_review';
   const busy = (status) => status === 'queued' || status === 'running';
-  const safeUrl = (u) => typeof u === 'string' && (/^https:\/\//i.test(u) || /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(u)) ? u : '';
+  const safeUrl = (u) => {
+    if (typeof u !== 'string') return '';
+    try {
+      const parsed = new URL(u);
+      if (parsed.protocol === 'https:') return parsed.href;
+      if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) return parsed.href;
+    } catch (_) {}
+    return '';
+  };
+  const isOwnerOnlyDecision = (s) =>
+    Boolean(s && s.moduleProposal) ||
+    Boolean(s && Array.isArray(s.sharingApprovals) && s.sharingApprovals.length > 0) ||
+    Boolean(s && s.status === 'waiting_permission');
+  const questionKeyFor = (s) => {
+    if (!s || !s.jobId || typeof s.question !== 'string' || !s.question.trim()) return '';
+    return s.jobId + ':' + (typeof s.questionRound === 'number' ? s.questionRound : '') + ':' + s.question.trim();
+  };
 
   async function callHostTool(name, args) {
     if (mcpAppsReady) {
       return request('tools/call', { name, arguments: args });
     }
     if (window.openai && typeof window.openai.callTool === 'function') {
-      const res = await window.openai.callTool(name, args);
+      const res = await withTimeout(window.openai.callTool(name, args), 9500);
       if (res && typeof res === 'object' && ('structuredContent' in res || 'isError' in res)) return res;
       return { structuredContent: res && typeof res === 'object' ? res : {} };
     }
@@ -114,7 +172,7 @@ export const SAVE_CARD_HTML = `<!doctype html>
       try { await request('ui/open-link', { url }); return; } catch (_) {}
     }
     if (window.openai && typeof window.openai.openExternal === 'function') {
-      try { await window.openai.openExternal({ href: url }); return; } catch (_) {}
+      try { await withTimeout(window.openai.openExternal({ href: url }), 6000); return; } catch (_) {}
     }
     window.open(url, '_blank', 'noopener');
   }
@@ -123,12 +181,13 @@ export const SAVE_CARD_HTML = `<!doctype html>
       try { await request('ui/message', { role: 'user', content: { type: 'text', text } }); return true; } catch (_) {}
     }
     if (window.openai && typeof window.openai.sendFollowUpMessage === 'function') {
-      try { await window.openai.sendFollowUpMessage({ prompt: text }); return true; } catch (_) {}
+      try { await withTimeout(window.openai.sendFollowUpMessage({ prompt: text }), 6000); return true; } catch (_) {}
     }
     return false;
   }
 
   function resize() {
+    if (torndown) return;
     send({ method: 'ui/notifications/size-changed', params: { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight } });
   }
   function applyContext(context) {
@@ -159,12 +218,15 @@ export const SAVE_CARD_HTML = `<!doctype html>
       list.append(row);
     }
     list.hidden = !list.children.length;
-    const hasQuestion = s.status === 'waiting_review' && typeof s.question === 'string' && Boolean(s.question.trim()) && Boolean(s.jobId);
+    const qKey = questionKeyFor(s);
+    const hasQuestion = !isOwnerOnlyDecision(s) && s.status === 'waiting_review' && Boolean(qKey) && !answeredKeys.has(qKey);
     $('answer-form').hidden = !hasQuestion;
     $('answer-submit').disabled = actionBusy;
     const safeApproval = safeUrl(s.approvalUrl);
-    $('approve').hidden = !(waiting(s.status) && safeApproval);
-    $('approve').textContent = s.status === 'waiting_permission' ? 'Allow in Briand' : hasQuestion ? 'Answer in Briand' : 'Review in Briand';
+    const safeActivity = safeUrl(s.activityUrl);
+    const ownerLink = safeApproval || (s.error ? safeActivity : '');
+    $('approve').hidden = !((waiting(s.status) && Boolean(ownerLink)) || (Boolean(s.error) && Boolean(ownerLink)));
+    $('approve').textContent = s.status === 'waiting_permission' ? 'Allow in Briand' : hasQuestion ? 'Answer in Briand' : s.error && !waiting(s.status) ? 'Open in Briand' : 'Review in Briand';
     $('approve').className = hasQuestion ? '' : 'primary';
     const published = safeUrl(s.publishedUrl);
     const link = published || safeUrl(s.previewUrl);
@@ -177,62 +239,91 @@ export const SAVE_CARD_HTML = `<!doctype html>
   }
   async function report() {
     const key = state.jobId + ':' + state.status;
-    if (reported === key || !state.jobId || busy(state.status) || waiting(state.status)) return;
+    if (torndown || reported === key || !state.jobId || busy(state.status) || waiting(state.status)) return;
     reported = key;
     const text = 'Briand update for request ' + state.jobId + ': ' + (state.message || state.status) + (state.headline ? ' (' + state.headline + ')' : '');
     if (mcpAppsReady) {
       try { await request('ui/update-model-context', { content: [{ type: 'text', text }], structuredContent: { jobId: state.jobId, status: state.status, message: state.message } }); } catch (_) {}
     }
-    render();
+    if (!torndown) render();
   }
-  function accept(result) {
-    if (!result) return;
+  function accept(result, expectedEpoch) {
+    if (torndown || !result) return;
+    if (expectedEpoch !== undefined && expectedEpoch !== jobEpoch) return;
     if (result.isError) {
       stopPolling();
       state = Object.assign({}, state, { error: (result.content && result.content[0] && result.content[0].text) || 'The request failed.' });
       render();
       return;
     }
-    pollErrors = 0;
     const data = result.structuredContent || {};
-    const next = Object.assign({}, state, data, { error: '' });
-    if (data.status && data.status !== 'waiting_review') delete next.question;
+    if (expectedEpoch !== undefined && data.jobId && state.jobId && data.jobId !== state.jobId) return;
+    pollErrors = 0;
+    const switchedJob = Boolean(data.jobId && state.jobId && data.jobId !== state.jobId);
+    if (switchedJob) {
+      jobEpoch += 1;
+      stopPolling();
+      reported = '';
+      answeredKeys.clear();
+      actionBusy = false;
+    }
+    const base = switchedJob ? {} : state;
+    const next = Object.assign({}, base, data, { error: '' });
+    if (data.status && data.status !== 'waiting_review') {
+      delete next.question;
+      delete next.questionRound;
+      delete next.moduleProposal;
+      delete next.sharingApprovals;
+    }
     if (data.status && !waiting(data.status)) delete next.approvalUrl;
     state = next;
     render();
     report();
     if ((waiting(state.status) || busy(state.status)) && state.jobId) startPolling(); else stopPolling();
   }
-  function schedulePoll(started) {
+  function schedulePoll(started, epoch) {
+    if (torndown || epoch !== jobEpoch) return;
     if (polling) clearTimeout(polling);
     polling = setTimeout(async () => {
-      if (Date.now() - started > 15 * 60 * 1000 || (!waiting(state.status) && !busy(state.status)) || !state.jobId) return stopPolling();
-      if (pollInFlight) return schedulePoll(started);
+      polling = null;
+      if (torndown || epoch !== jobEpoch || Date.now() - started > 15 * 60 * 1000 || (!waiting(state.status) && !busy(state.status)) || !state.jobId) return stopPolling();
+      if (pollInFlight) return schedulePoll(started, epoch);
+      const targetJobId = state.jobId;
       pollInFlight = true;
       try {
-        accept(await callHostTool('job_status', { jobId: state.jobId, waitSeconds: 20 }));
+        const res = await callHostTool('job_status', { jobId: targetJobId, waitSeconds: 5 });
+        if (torndown || epoch !== jobEpoch || state.jobId !== targetJobId) return;
+        accept(res, epoch);
       } catch (_) {
+        if (torndown || epoch !== jobEpoch) return;
         pollErrors += 1;
-        if (pollErrors >= 3) { stopPolling(); return; }
+        if (pollErrors >= 3) {
+          stopPolling();
+          if (!state.error && (waiting(state.status) || busy(state.status))) {
+            state = Object.assign({}, state, { error: 'Live status paused because the host did not respond. Open the request in Briand to continue.' });
+            render();
+          }
+          return;
+        }
       } finally {
         pollInFlight = false;
       }
-      if (polling !== null && (waiting(state.status) || busy(state.status)) && state.jobId) {
+      if (!torndown && epoch === jobEpoch && polling === null && (waiting(state.status) || busy(state.status)) && state.jobId) {
         pollDelay = Math.min(10000, Math.round(pollDelay * 1.5));
-        schedulePoll(started);
+        schedulePoll(started, epoch);
       }
     }, pollDelay);
   }
   function startPolling() {
-    if (polling) return;
-    pollDelay = 4000;
+    if (torndown || polling || pollInFlight) return;
+    pollDelay = 2500;
     pollErrors = 0;
-    schedulePoll(Date.now());
+    schedulePoll(Date.now(), jobEpoch);
   }
   function stopPolling() { if (polling) clearTimeout(polling); polling = null; }
 
   $('approve').addEventListener('click', async () => {
-    const target = safeUrl(state.approvalUrl);
+    const target = safeUrl(state.approvalUrl) || safeUrl(state.activityUrl);
     if (!target) return;
     await openHostLink(target);
   });
@@ -244,36 +335,82 @@ export const SAVE_CARD_HTML = `<!doctype html>
       void openHostLink(target);
     }
   });
-  $('answer-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
+  async function submitAnswer() {
     const answer = $('answer-input').value.trim();
-    if (!answer || !state.jobId || actionBusy) return;
+    const qKey = questionKeyFor(state);
+    if (!answer || !state.jobId || !qKey || actionBusy || answeredKeys.has(qKey)) return;
+    const epoch = jobEpoch;
+    const submittedJobId = state.jobId;
+    const submittedQuestion = (state.question || '').trim();
+    const submittedRound = state.questionRound;
     actionBusy = true;
     render();
     try {
-      const res = await callHostTool('job_respond', { jobId: state.jobId, action: 'answer', answer });
-      $('answer-input').value = '';
-      accept(res);
+      const payload = { jobId: submittedJobId, action: 'answer', answer, expectedQuestion: submittedQuestion };
+      if (typeof submittedRound === 'number') payload.expectedRound = submittedRound;
+      const res = await callHostTool('job_respond', payload);
+      if (torndown || epoch !== jobEpoch || state.jobId !== submittedJobId) return;
+      if (!res || !res.isError) {
+        answeredKeys.add(qKey);
+        $('answer-input').value = '';
+      }
+      accept(res, epoch);
     } catch (_) {
-      state = Object.assign({}, state, { error: 'Could not send your answer. You can also reply in Briand.' });
+      if (torndown || epoch !== jobEpoch || state.jobId !== submittedJobId) return;
+      try {
+        const reconciled = await callHostTool('job_status', { jobId: submittedJobId, waitSeconds: 0 });
+        if (torndown || epoch !== jobEpoch || state.jobId !== submittedJobId) return;
+        const recData = reconciled && reconciled.structuredContent ? reconciled.structuredContent : {};
+        if (!reconciled.isError && questionKeyFor(recData) !== qKey) {
+          answeredKeys.add(qKey);
+          $('answer-input').value = '';
+          accept(reconciled, epoch);
+          return;
+        }
+      } catch (_) {}
+      state = Object.assign({}, state, { error: 'Could not confirm your answer with the host. You can also reply in Briand.' });
       render();
     } finally {
-      actionBusy = false;
-      render();
+      if (!torndown && epoch === jobEpoch) {
+        actionBusy = false;
+        render();
+      }
+    }
+  }
+  $('answer-submit').addEventListener('click', () => { void submitAnswer(); });
+  $('answer-input').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void submitAnswer();
     }
   });
   $('cancel').addEventListener('click', async () => {
     if (!state.jobId || actionBusy) return;
+    const epoch = jobEpoch;
+    const submittedJobId = state.jobId;
     actionBusy = true;
     render();
     try {
-      accept(await callHostTool('job_respond', { jobId: state.jobId, action: 'cancel' }));
+      const res = await callHostTool('job_respond', { jobId: submittedJobId, action: 'cancel' });
+      if (torndown || epoch !== jobEpoch || state.jobId !== submittedJobId) return;
+      accept(res, epoch);
     } catch (_) {
-      state = Object.assign({}, state, { error: 'Could not cancel this request.' });
+      if (torndown || epoch !== jobEpoch || state.jobId !== submittedJobId) return;
+      try {
+        const reconciled = await callHostTool('job_status', { jobId: submittedJobId, waitSeconds: 0 });
+        if (torndown || epoch !== jobEpoch || state.jobId !== submittedJobId) return;
+        if (!reconciled.isError) {
+          accept(reconciled, epoch);
+          return;
+        }
+      } catch (_) {}
+      state = Object.assign({}, state, { error: 'Could not cancel this request. Open it in Briand to finish.' });
       render();
     } finally {
-      actionBusy = false;
-      render();
+      if (!torndown && epoch === jobEpoch) {
+        actionBusy = false;
+        render();
+      }
     }
   });
   $('continue').addEventListener('click', async () => {
@@ -285,7 +422,7 @@ export const SAVE_CARD_HTML = `<!doctype html>
   });
 
   function syncOpenAiGlobals() {
-    if (!window.openai) return;
+    if (torndown || !window.openai) return;
     if (window.openai.theme) applyContext({ theme: window.openai.theme });
     if (window.openai.toolOutput && typeof window.openai.toolOutput === 'object') {
       accept({ structuredContent: window.openai.toolOutput });
@@ -293,23 +430,40 @@ export const SAVE_CARD_HTML = `<!doctype html>
   }
   window.addEventListener('openai:set_globals', syncOpenAiGlobals);
 
-  window.addEventListener('message', (event) => {
-    if (event.source !== host) return;
+  const ro = new ResizeObserver(resize);
+  ro.observe(document.body);
+  function teardown() {
+    if (torndown) return;
+    torndown = true;
+    stopPolling();
+    rejectAllPending('Card closed');
+    ro.disconnect();
+    window.removeEventListener('message', onMessage);
+    window.removeEventListener('openai:set_globals', syncOpenAiGlobals);
+  }
+  function onMessage(event) {
+    if (torndown || event.source !== host) return;
     const message = event.data;
     if (!message || message.jsonrpc !== '2.0') return;
     if (message.id !== undefined && !message.method) {
       const waiter = pending.get(message.id);
       if (!waiter) return;
       pending.delete(message.id);
+      clearTimeout(waiter.timer);
       message.error ? waiter.reject(message.error) : waiter.resolve(message.result);
       return;
     }
     switch (message.method) {
       case 'ui/notifications/tool-result': accept(message.params); break;
       case 'ui/notifications/host-context-changed': applyContext(message.params); render(); break;
-      case 'ui/resource-teardown': stopPolling(); if (message.id !== undefined) send({ id: message.id, result: {} }); break;
+      case 'ui/resource-teardown':
+        if (message.id !== undefined) send({ id: message.id, result: {} });
+        teardown();
+        break;
     }
-  });
+  }
+  window.addEventListener('message', onMessage);
+  window.addEventListener('pagehide', teardown);
 
   request('ui/initialize', {
     protocolVersion: '2026-01-26',
@@ -317,16 +471,17 @@ export const SAVE_CARD_HTML = `<!doctype html>
     clientInfo: { name: 'briand-save-card', version: '2.0.0' },
     appCapabilities: { availableDisplayModes: ['inline'] },
   }).then((result) => {
+    if (torndown) return;
     mcpAppsReady = true;
     applyContext(result && result.hostContext);
     send({ method: 'ui/notifications/initialized', params: {} });
     render();
   }).catch(() => {
+    if (torndown) return;
     syncOpenAiGlobals();
     render();
   });
   syncOpenAiGlobals();
-  new ResizeObserver(resize).observe(document.body);
 })();
 </script>
 </body>

@@ -373,17 +373,33 @@ export class MemoryDreamService {
     if (!found) {
       throw new JobExecutionError('MEMORY_NOT_FOUND', 'That memory could not be found.', false);
     }
-    const nowIso = new Date(this.now()).toISOString();
     const foundData = found.data as Record<string, unknown>;
+    if (foundData.status === 'hidden' || this.workspace.coordinator.jobs.isForgottenSource(ownerDid, cleanId)) {
+      throw new JobExecutionError('MEMORY_HIDDEN', 'Hidden or forgotten memories cannot be restored.', false);
+    }
+    const purgeRows = await this.workspace.capture.records(ownerDid, DATA_PROTOCOL_URI, 'purge').catch(() => [] as BackgroundDataRecord[]);
+    const suppressed = new Set(
+      purgeRows
+        .flatMap(record => [
+          record.data.targetDigest,
+          ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : []),
+        ])
+        .filter((value): value is string => typeof value === 'string'),
+    );
+    if (suppressed.size > 0 && suppressed.has(await purgeTargetDigest('memory', cleanId))) {
+      throw new JobExecutionError('MEMORY_HIDDEN', 'Hidden or forgotten memories cannot be restored.', false);
+    }
+    const nowIso = new Date(this.now()).toISOString();
     const foundConsolidationId = typeof foundData.consolidationId === 'string' ? foundData.consolidationId : undefined;
     const foundSupersededById = typeof foundData.supersededById === 'string' ? foundData.supersededById : undefined;
 
-    // Clear incoming `supersedesId` links on any non-hidden successor so resolveMemorySet()
-    // does not immediately re-mark the restored memory as superseded on the next read.
+    // Clear incoming `supersedesId` links on effective (non-hidden, non-unreviewed) successors so
+    // resolveMemorySet() does not re-mark the restored memory as superseded on the next read,
+    // while leaving pending unreviewed proposals intact for owner review.
     const successors = allRows.filter(row => {
       if (row.id === cleanId) return false;
       const data = row.data as Record<string, unknown>;
-      return data.status !== 'hidden' && data.supersedesId === cleanId;
+      return data.status !== 'hidden' && data.status !== 'unreviewed' && data.supersedesId === cleanId;
     });
     for (const successor of successors) {
       const succData = successor.data as Record<string, unknown>;
@@ -957,8 +973,10 @@ export class MemoryDreamService {
         const numbersChanged =
           keepIsUserConfirmed &&
           JSON.stringify(extractNumbers(keep.content)) !== JSON.stringify(extractNumbers(mergedContent));
+        const touchesPendingProposal = [keep, ...mergeTargets].some(m => m.status === 'unreviewed');
         const mustStageMergeForReview =
           effectiveMode === 'review' ||
+          touchesPendingProposal ||
           (contentChanged && (touchesProtectedRule || absorbsUntrustedTarget)) ||
           numbersChanged;
 
@@ -1048,6 +1066,7 @@ export class MemoryDreamService {
         // Anti-MINJA guard: never auto-overwrite user-confirmed constraints, and require verified structured-record backing + high confidence for auto-reconciliation.
         const canAutoApply =
           effectiveMode === 'auto' &&
+          target.status === 'confirmed' &&
           confidence >= 0.85 &&
           Boolean(backingRecord) &&
           !isProtectedConstraint;
@@ -1224,7 +1243,7 @@ export class MemoryDreamService {
         if (query.length < 3 || query.length > 300) continue;
         probesRun += 1;
 
-        const beforeRecall = recallMemoriesDetailed(query, currentActive, 5, { alreadyResolved: true });
+        const beforeRecall = recallMemoriesDetailed(query, currentActive, 5, { alreadyResolved: true, confirmedOnly: true });
         if (beforeRecall.memories.some(m => m.id === target.id)) continue;
         probesMissed += 1;
 
@@ -1239,7 +1258,7 @@ export class MemoryDreamService {
         // Verify the enriched keywords actually fix the lexical blind spot!
         const candidateRecord: MemoryRecord = { ...target, keywords: candidateKeywords };
         const testList = currentActive.map(m => (m.id === target.id ? candidateRecord : m));
-        const afterRecall = recallMemoriesDetailed(query, testList, 5, { alreadyResolved: true });
+        const afterRecall = recallMemoriesDetailed(query, testList, 5, { alreadyResolved: true, confirmedOnly: true });
         if (!afterRecall.memories.some(m => m.id === target.id)) continue;
 
         if (effectiveMode === 'review') {

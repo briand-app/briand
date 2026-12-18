@@ -59,6 +59,12 @@ export function statusSentence(job: { status: string; kind?: string; result?: un
       return `Waiting for the user to let Briand use ${names.length ? names.join(' and ') : 'this collection'} in their Enbox wallet.`;
     }
     case 'waiting_review': {
+      if (isRecord(result.moduleProposal)) {
+        const title = typeof result.moduleProposal.title === 'string' && result.moduleProposal.title.trim()
+          ? `“${result.moduleProposal.title.trim()}”`
+          : 'a proposed private collection';
+        return `Waiting for the user to review and approve ${title} in Briand.`;
+      }
       if (Array.isArray(result.sharingApprovals)) {
         const sharing = Array.isArray(result.sharing) ? result.sharing.filter(isRecord) : [];
         const fields = [...new Set(sharing.map(item => String(item.field)))];
@@ -104,7 +110,8 @@ export function resultText(output: Record<string, unknown>, options?: { uiCard?:
   if (typeof output.headline === 'string') lines.push(output.headline + (Array.isArray(output.items) && output.items.length
     ? ': ' + (output.items as RequestItem[]).map(item => [item.title, ...item.facts].join(', ')).join('; ') : '') + '.');
   if (typeof output.message === 'string') lines.push(output.message);
-  if (typeof output.question === 'string' && typeof output.jobId === 'string') {
+  const ownerOnlyDecision = isRecord(output.moduleProposal) || Array.isArray(output.sharingApprovals);
+  if (!ownerOnlyDecision && typeof output.question === 'string' && typeof output.jobId === 'string') {
     lines.push(`Ask the user this, then call job_respond with jobId "${output.jobId}", action "answer", and their answer.${typeof output.approvalUrl === 'string' ? ` They can also answer in Briand: ${output.approvalUrl}` : ''}`);
   } else if (typeof output.approvalUrl === 'string') {
     lines.push(`Give the user this link to approve in Briand: ${output.approvalUrl}`);

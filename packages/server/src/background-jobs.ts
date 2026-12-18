@@ -552,8 +552,24 @@ export class BackgroundJobLedger {
   wait(lease: JobLease, status: 'waiting_permission' | 'waiting_review' | 'waiting_configuration', reason: { code: string; message: string }, result?: unknown): void {
     this.transaction(() => {
       this.assertLease(lease);
+      let storedResult = result;
+      if (
+        status === 'waiting_review' &&
+        reason.code === 'APP_CLARIFICATION_REQUIRED' &&
+        result &&
+        typeof result === 'object' &&
+        !Array.isArray(result) &&
+        typeof (result as Record<string, unknown>).question === 'string' &&
+        !Array.isArray((result as Record<string, unknown>).sharingApprovals) &&
+        !(typeof (result as Record<string, unknown>).moduleProposal === 'object' && (result as Record<string, unknown>).moduleProposal !== null)
+      ) {
+        const row = this.row(lease.ownerDid, lease.job.id);
+        const payload = this.unseal(lease.ownerDid, lease.job.id, 'payload', row.payload);
+        const questionRound = (Array.isArray(payload?.input?.clarifications) ? payload.input.clarifications.length : 0) + 1;
+        storedResult = { ...(result as Record<string, unknown>), questionRound };
+      }
       this.db.prepare('UPDATE background_jobs SET status=?,stage=?,error=?,result=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE id=?')
-        .run(status, status, this.seal(lease.ownerDid, lease.job.id, 'error', reason), result === undefined ? null : this.seal(lease.ownerDid, lease.job.id, 'result', result), this.now(), lease.job.id);
+        .run(status, status, this.seal(lease.ownerDid, lease.job.id, 'error', reason), storedResult === undefined ? null : this.seal(lease.ownerDid, lease.job.id, 'result', storedResult), this.now(), lease.job.id);
       this.event({ id: lease.job.id, owner_did: lease.ownerDid, status, stage: status });
     });
   }
@@ -591,18 +607,31 @@ export class BackgroundJobLedger {
       return this.get(owner, id);
     });
   }
-  answer(owner: string, id: string, answer: string, approveSharing = false): BackgroundJob {
+  answer(
+    owner: string,
+    id: string,
+    answer: string,
+    approveSharingOrOptions: boolean | { approveSharing?: boolean; expectedRound?: number; expectedQuestion?: string } = false,
+  ): BackgroundJob {
     if (typeof answer !== 'string' || !answer.trim() || answer.length > 4000) throw new BackgroundJobError('Provide a short answer.', 'INVALID_JOB_ANSWER');
+    const opts = typeof approveSharingOrOptions === 'boolean' ? { approveSharing: approveSharingOrOptions } : approveSharingOrOptions;
     return this.transaction(() => {
       const row = this.row(owner, id);
       const error = this.unseal(owner, id, 'error', row.error);
       if (row.kind !== 'apps.build' || row.status !== 'waiting_review' || error?.code !== 'APP_CLARIFICATION_REQUIRED') throw new BackgroundJobError('This job is not waiting for an app decision.', 'JOB_NOT_WAITING', 409);
       const payload = this.unseal(owner, id, 'payload', row.payload);
       const result = this.unseal(owner, id, 'result', row.result);
+      const currentRound = (Array.isArray(payload.input.clarifications) ? payload.input.clarifications.length : 0) + 1;
+      if (opts.expectedRound !== undefined && opts.expectedRound !== currentRound) {
+        throw new BackgroundJobError('This clarification was already answered or replaced by a newer question.', 'STALE_JOB_QUESTION', 409);
+      }
+      if (opts.expectedQuestion !== undefined && typeof result?.question === 'string' && result.question.trim() !== opts.expectedQuestion.trim()) {
+        throw new BackgroundJobError('This clarification no longer matches the active question.', 'STALE_JOB_QUESTION', 409);
+      }
       const answers = [...(payload.input.clarifications ?? []), answer.trim()];
       if (answers.length > 10) throw new BackgroundJobError('Start a revised app request to continue.', 'JOB_ANSWER_LIMIT');
       payload.input.clarifications = answers;
-      if (approveSharing && Array.isArray(result?.sharingApprovals)) payload.input.approvedSourceBindings = [...new Set([...(payload.input.approvedSourceBindings ?? []), ...result.sharingApprovals])];
+      if (opts.approveSharing && Array.isArray(result?.sharingApprovals)) payload.input.approvedSourceBindings = [...new Set([...(payload.input.approvedSourceBindings ?? []), ...result.sharingApprovals])];
       this.db.prepare("UPDATE background_jobs SET payload=?,status='queued',stage='queued',error=NULL,result=NULL,completed_at=NULL,max_attempts=attempts+3,available_at=?,updated_at=? WHERE id=?")
         .run(this.seal(owner, id, 'payload', payload), this.now(), this.now(), id);
       this.event({ id, owner_did: owner, status: 'queued', stage: 'queued' });

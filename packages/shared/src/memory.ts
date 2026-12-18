@@ -421,7 +421,9 @@ export function resolveMemorySet<T extends MemoryRecord>(records: readonly T[]):
   const incomingSuperseder = new Map<string, NormalizedMemoryRecord<T>>();
 
   for (const item of normalized) {
-    if (item.status === 'hidden') continue;
+    // Only effective (confirmed or already-superseded) records establish supersession edges.
+    // Pending unreviewed proposals stay visible for review without superseding confirmed memories.
+    if (item.status === 'hidden' || item.status === 'unreviewed') continue;
     if (typeof item.supersedesId === 'string' && item.supersedesId && item.supersedesId !== item.id) {
       const prev = incomingSuperseder.get(item.supersedesId);
       if (!prev || memoryDate(item).localeCompare(memoryDate(prev)) >= 0) {
@@ -468,6 +470,7 @@ export function detectSlotConflicts<T extends MemoryRecord>(
 
   for (const item of resolved) {
     if (!isActiveMemory(item)) continue;
+    if (item.status === 'unreviewed') continue;
     if (!item.slotKey) continue;
     if (targetSlot && item.slotKey !== targetSlot) continue;
     let group = bySlot.get(item.slotKey);

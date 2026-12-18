@@ -189,11 +189,17 @@ test('bitemporal memory supersession and hiding evict stale chunks while keeping
   assert.equal((await index.search('Seattle')).hits.length,1);
   assert.equal((await index.search('Seattle')).coverage.complete,true);
 
-  // Supersede Seattle with Austin (even before Seattle's own status updates in DWN!)
-  const austin={id:'austin',content:'Lives in Austin near Zilker Park.',category:'profile',kind:'fact',status:'unreviewed',slotKey:'profile:city',supersedesId:'seattle',validFrom:'2026-11-09T12:00:00Z',updatedAt:'2026-11-09T12:00:00Z'};
+  // An unreviewed proposal with supersedesId keeps confirmed Seattle indexed until confirmed
+  const austinPending={id:'austin',content:'Lives in Austin near Zilker Park.',category:'profile',kind:'fact',status:'unreviewed',slotKey:'profile:city',supersedesId:'seattle',validFrom:'2026-11-09T12:00:00Z',updatedAt:'2026-11-09T12:00:00Z'};
+  store.set('austin',austinPending);
+  await applyBrowserIndexEvent(index,'did:jwk:alice',{type:'memory',id:'austin',record:austinPending},deps);
+  assert.equal((await index.search('Seattle')).hits.length,1,'Confirmed predecessor stays indexed while proposal awaits review.');
+
+  // Once Austin is confirmed, Seattle is evicted even before Seattle's own status updates in DWN!
+  const austin={...austinPending,status:'confirmed',updatedAt:'2026-11-09T12:05:00Z'};
   store.set('austin',austin);
   await applyBrowserIndexEvent(index,'did:jwk:alice',{type:'memory',id:'austin',record:austin},deps);
-  assert.equal((await index.search('Seattle')).hits.length,0,'Superseded predecessor must be evicted immediately.');
+  assert.equal((await index.search('Seattle')).hits.length,0,'Superseded predecessor must be evicted immediately once confirmed.');
   assert.equal((await index.search('Austin')).hits[0]?.recordId,'austin');
 
   // Full refresh with superseded and hidden records keeps loaded.complete === true

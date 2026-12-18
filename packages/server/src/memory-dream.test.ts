@@ -836,3 +836,141 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     await f.close();
   }
 });
+
+test('Dream merges, archival, and restore respect pending unreviewed supersession proposals and reject restoring hidden memories', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'dream-pending-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'dream-pending-jobs.sqlite'), secret: 'dream-pending-secret-key-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) => dwn.execute(req, opts?.assertActive),
+  } as unknown as CloudCoordinator;
+
+  const nowIso = new Date().toISOString();
+  const dublin = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'pend-dublin',
+    data: {
+      content: 'Prefers living in Dublin.',
+      category: 'preference',
+      kind: 'preference',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'profile:city',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  const galway = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'pend-galway',
+    data: {
+      content: 'Prefers living in Galway.',
+      category: 'preference',
+      kind: 'preference',
+      status: 'unreviewed',
+      originClass: 'agent',
+      slotKey: 'profile:city',
+      supersedesId: dublin.recordId!,
+      expiresAt: '2025-01-01T00:00:00.000Z',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const hiddenMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'pend-hidden',
+    data: {
+      content: 'Dismissed preference should stay hidden.',
+      category: 'preference',
+      kind: 'preference',
+      status: 'hidden',
+      originClass: 'user',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+
+  let sawDublinInPassB = false;
+  let sawSlotConflictInPassB = false;
+  const inference: InferenceProvider = {
+    model: 'dream-pending-model',
+    generate: async req => {
+      const promptObj = JSON.parse(req.prompt) as {
+        activeMemories?: Array<{ id: string; status: string }>;
+        slotConflicts?: Array<{ slotKey: string }>;
+      };
+      if (Array.isArray(promptObj.activeMemories)) {
+        sawDublinInPassB = promptObj.activeMemories.some(m => m.id === dublin.recordId && m.status === 'confirmed');
+        sawSlotConflictInPassB = (promptObj.slotConflicts?.length ?? 0) > 0;
+        return {
+          content: JSON.stringify({
+            merges: [
+              {
+                keepId: dublin.recordId,
+                mergeIds: [galway.recordId],
+                mergedContent: 'Prefers living in Dublin.',
+                reason: 'Attempted to auto-absorb pending proposal.',
+              },
+            ],
+            reconciliations: [],
+            archivals: [{ memoryId: galway.recordId, reason: 'Attempted to archive pending proposal.' }],
+            conflicts: [],
+            probes: [],
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 20, completionTokens: 20, totalTokens: 40 },
+          finishReason: 'stop',
+        };
+      }
+      return { content: '{"candidates":[]}', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, finishReason: 'stop' };
+    },
+    run: async () => { throw new Error('not used'); },
+  };
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const job = workspace.memoryDream.runNow(owner, 'pend-dream-1', 'auto');
+    await until(() => ledger.get(owner, job.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, job.id)));
+
+    assert.equal(sawDublinInPassB, true, 'confirmed Dublin remains active in Dream inputs while Galway awaits review');
+    assert.equal(sawSlotConflictInPassB, false, 'pending supersession proposal does not create a false slot conflict');
+
+    const rowsAfter = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
+      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    assert.equal(rowsAfter.find(m => m.id === dublin.recordId)!.status, 'confirmed', 'Dublin stays confirmed');
+    const galwayAfter = rowsAfter.find(m => m.id === galway.recordId)!;
+    assert.equal(galwayAfter.status, 'unreviewed', 'pending Galway proposal is never auto-merged or auto-archived');
+    assert.equal(galwayAfter.supersedesId, dublin.recordId, 'pending proposal keeps its supersedesId');
+
+    // Restoring Dublin must NOT unlink the pending Galway proposal
+    await workspace.memoryDream.restoreMemory(owner, dublin.recordId!);
+    const rowsAfterRestore = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
+      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    assert.equal(rowsAfterRestore.find(m => m.id === galway.recordId)!.supersedesId, dublin.recordId, 'restore preserves pending proposal link');
+    assert.equal(rowsAfterRestore.find(m => m.id === galway.recordId)!.status, 'unreviewed');
+
+    // Restoring a hidden memory is refused
+    await assert.rejects(() => workspace.memoryDream.restoreMemory(owner, hiddenMem.recordId!), /cannot be restored/i);
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});

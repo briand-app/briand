@@ -1247,8 +1247,20 @@ export class BrowserDataClient {
     return withBrowserLock('enbox-memory:'+owner+':'+id,async()=>{
       const all=await this.memories(owner);const existing=all.find(item=>item.id===id);
       if(!existing)throw new BrowserDataError('Memory not found in your data store.',404);
-      const confirmed=confirmMemoryStatus(existing,now());
-      return normalizeMemoryRecord(await this.patchMemoryRecord(id,{status:'confirmed',originClass:confirmed.originClass,updatedAt:confirmed.updatedAt},owner));
+      const timestamp=now();
+      const confirmed=confirmMemoryStatus(existing,timestamp);
+      const updated=normalizeMemoryRecord(await this.patchMemoryRecord(id,{status:'confirmed',originClass:confirmed.originClass,updatedAt:confirmed.updatedAt},owner));
+      const predecessorId=typeof existing.supersedesId==='string'&&existing.supersedesId!==id?existing.supersedesId:undefined;
+      const predecessor=predecessorId?all.find(item=>item.id===predecessorId):undefined;
+      if(predecessor&&predecessor.status!=='hidden'){
+        try{
+          await this.patchMemoryRecord(predecessor.id,{status:'superseded',supersededById:id,effectiveUntil:timestamp,updatedAt:timestamp},owner);
+        }catch{
+          // Offline remote-only predecessors still resolve as superseded via confirmed.supersedesId.
+          this.changed({owner,type:'memory',id:predecessor.id,record:{...predecessor,status:'superseded',supersededById:id,effectiveUntil:timestamp,updatedAt:timestamp} as unknown as JsonData&{id:string}});
+        }
+      }
+      return updated;
     });
   }
   async hideMemory(id:string,expectedOwner?:string):Promise<Memory> {

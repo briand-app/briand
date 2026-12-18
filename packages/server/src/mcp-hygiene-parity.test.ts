@@ -19,6 +19,7 @@ import {
   createDefaultLocalConnectorEntry,
 } from './mcp/mcp-server.js';
 import { resultText } from './mcp/presentation.js';
+import { extractSaveCardScript } from './mcp/save-card.js';
 import { mountRemoteMcpAndOAuthRoutes } from './mcp/remote-mcp-routes.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { InferenceAuth } from './inference-auth.js';
@@ -631,9 +632,12 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     assert.ok(cardContent?.text.includes('answer-form'), 'save-card-v2 renders inline builder question form');
     assert.ok(cardContent?.text.includes('window.openai'), 'save-card-v2 includes ChatGPT window.openai bridge');
     assert.deepEqual(cardContent?._meta?.ui?.csp?.connectDomains, [], 'declares empty CSP connectDomains');
+    assert.doesNotThrow(() => new Function(extractSaveCardScript(cardContent!.text)), 'save-card-v2 emitted script compiles cleanly');
 
     const legacyCardRead = await mcpPost('resources/read', { uri: 'ui://briand/save-card-v1.html' });
-    assert.ok((legacyCardRead.result?.contents as Array<{ text: string }>)?.[0]?.text.includes('answer-form'), 'v1 URI remains a transparent alias');
+    const legacyCardHtml = (legacyCardRead.result?.contents as Array<{ text: string }>)?.[0]?.text ?? '';
+    assert.ok(legacyCardHtml.includes('answer-form'), 'v1 URI remains a transparent alias');
+    assert.doesNotThrow(() => new Function(extractSaveCardScript(legacyCardHtml)), 'save-card-v1 emitted script compiles cleanly');
 
     const collectionsRead = await mcpPost('resources/read', { uri: 'briand://collections' }, restrictedToken.accessToken);
     const collectionsJson = JSON.parse(((collectionsRead.result?.contents as Array<{ text: string }>)?.[0]?.text) ?? '{}');

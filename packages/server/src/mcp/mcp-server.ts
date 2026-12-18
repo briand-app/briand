@@ -1504,11 +1504,17 @@ export class MemoryMcpServer {
     const committed = job.status === 'succeeded' && (job.kind === 'capture.records'
       ? records.some(row => isRecord(row) && row.status === 'saved')
       : !['module.access', 'records.read'].includes(job.kind));
-    // An app builder's question can be answered through job_answer; a sharing decision is the owner's alone.
-    const asked = effective.status === 'waiting_review' && isRecord(effective.result) && typeof effective.result.question === 'string' && !Array.isArray(effective.result.sharingApprovals)
+    // An app builder's ordinary question can be answered through job_respond; sharing and module proposals are owner-only in Briand.
+    const isOwnerOnlyReview = effective.status === 'waiting_review' && isRecord(effective.result) && (Array.isArray(effective.result.sharingApprovals) || isRecord(effective.result.moduleProposal));
+    const asked = !isOwnerOnlyReview && effective.status === 'waiting_review' && isRecord(effective.result) && typeof effective.result.question === 'string'
       ? effective.result.question : undefined;
+    const questionRound = asked && isRecord(effective.result) && typeof effective.result.questionRound === 'number'
+      ? effective.result.questionRound : undefined;
     const response = { status: job.status, committed, jobId: job.id, activityUrl, message: statusSentence({ ...effective, kind: effective.kind }),
-      ...(needsOwner ? { approvalUrl: `${this.site()}/?view=activity&job=${encodeURIComponent(effective.id)}` } : {}), ...(asked ? { question: asked } : {}), ...this.requestSummary(job) };
+      ...(needsOwner ? { approvalUrl: `${this.site()}/?view=activity&job=${encodeURIComponent(effective.id)}` } : {}),
+      ...(asked ? { question: asked, ...(questionRound !== undefined ? { questionRound } : {}) } : {}),
+      ...(effective.status === 'waiting_review' && isRecord(effective.result) && Array.isArray(effective.result.sharingApprovals) ? { sharingApprovals: effective.result.sharingApprovals } : {}),
+      ...this.requestSummary(job) };
     if (job.kind !== 'apps.build' && job.kind !== 'apps.publish') return response;
     const result = isRecord(job.result) ? job.result : {};
     const links = result.app ? this.appLinks(result.app, result.versionId ?? result.app.publishedVersion) : undefined;
@@ -2114,7 +2120,12 @@ export class MemoryMcpServer {
           if (isRecord(job.result) && Array.isArray(job.result.sharingApprovals)) throw new MemoryMcpError('Confirm this field-sharing decision in briand using the job activity link.', 403, 'OWNER_REVIEW_REQUIRED');
           if (isRecord(job.result) && isRecord(job.result.moduleProposal)) throw new MemoryMcpError('Review and approve private collection creation in Briand using the approval link.', 403, 'OWNER_REVIEW_REQUIRED');
           await this.screenProposalSafety(answer);
-          const resumed = this.options.background.coordinator.jobs.answer(entry.ownerDid, job.id, answer);
+          const expectedRound = typeof args.expectedRound === 'number' && Number.isInteger(args.expectedRound) ? args.expectedRound : undefined;
+          const expectedQuestion = typeof args.expectedQuestion === 'string' && args.expectedQuestion.trim() ? args.expectedQuestion.trim() : undefined;
+          const resumed = this.options.background.coordinator.jobs.answer(entry.ownerDid, job.id, answer, {
+            ...(expectedRound !== undefined ? { expectedRound } : {}),
+            ...(expectedQuestion !== undefined ? { expectedQuestion } : {}),
+          });
           this.options.background.coordinator.jobRunner.tick();
           return this.presentJobOutcome(resumed);
         }

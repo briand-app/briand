@@ -71,30 +71,47 @@ export async function purgeTargetDigest(
   return sha256Hex(`enbox:purge-target:v1\0${targetType}\0${targetId}`);
 }
 
-/** Filters out memories whose record ID or `sourceConversationId` matches a hashed
- * purge tombstone in `suppressedDigests`. Fast-paths when `suppressedDigests.size === 0`. */
+/** Filters out memories whose record ID, source conversation/message, or supporting evidence
+ * matches a hashed purge tombstone in `suppressedDigests`. Fast-paths when `suppressedDigests.size === 0`.
+ * Never traverses `supersedesId` so independently supported corrections remain visible. */
 export async function filterPurgedMemories<
-  T extends { id: string; sourceConversationId?: string },
+  T extends {
+    id: string;
+    sourceConversationId?: string;
+    sourceMessageId?: string;
+    evidence?: ReadonlyArray<{ conversationId?: string; messageId?: string; recordId?: string }>;
+  },
 >(memories: readonly T[], suppressedDigests: ReadonlySet<string>): Promise<T[]> {
   if (suppressedDigests.size === 0 || memories.length === 0) {
     return [...memories];
   }
-  const convDigestCache = new Map<string, Promise<string>>();
-  const getConvDigest = (convId: string) => {
-    let pending = convDigestCache.get(convId);
+  const digestCache = new Map<string, Promise<string>>();
+  const getDigest = (type: PurgeTargetType, id: string) => {
+    const key = `${type}\0${id}`;
+    let pending = digestCache.get(key);
     if (!pending) {
-      pending = purgeTargetDigest('conversation', convId);
-      convDigestCache.set(convId, pending);
+      pending = purgeTargetDigest(type, id);
+      digestCache.set(key, pending);
     }
     return pending;
   };
+  const isSuppressed = async (type: PurgeTargetType, id?: string): Promise<boolean> => {
+    if (!id) return false;
+    return suppressedDigests.has(await getDigest(type, id));
+  };
   const keepFlags = await Promise.all(
     memories.map(async item => {
-      const memDigest = await purgeTargetDigest('memory', item.id);
-      if (suppressedDigests.has(memDigest)) return false;
-      if (item.sourceConversationId) {
-        const convDigest = await getConvDigest(item.sourceConversationId);
-        if (suppressedDigests.has(convDigest)) return false;
+      if (await isSuppressed('memory', item.id)) return false;
+      if (await isSuppressed('conversation', item.sourceConversationId)) return false;
+      if (await isSuppressed('message', item.sourceMessageId)) return false;
+      if (Array.isArray(item.evidence)) {
+        for (const ev of item.evidence) {
+          if (!ev || typeof ev !== 'object') continue;
+          if (await isSuppressed('conversation', ev.conversationId)) return false;
+          if (await isSuppressed('message', ev.messageId)) return false;
+          if (await isSuppressed('memory', ev.recordId)) return false;
+          if (await isSuppressed('message', ev.recordId)) return false;
+        }
       }
       return true;
     }),

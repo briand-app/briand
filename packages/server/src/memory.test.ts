@@ -85,7 +85,7 @@ test('normalizeMemoryRecord and resolveMemorySet handle legacy records, offline 
   assert.equal(legacy.originClass, 'user');
   assert.equal(legacy.kind, 'fact');
 
-  // Offline partial-sync: successor arrived with supersedesId before predecessor's status updated
+  // Offline partial-sync: confirmed successor arrived with supersedesId before predecessor's status updated
   const resolved = resolveMemorySet<import('./memory.js').MemoryRecord>([
     {
       id: 'seattle',
@@ -100,7 +100,7 @@ test('normalizeMemoryRecord and resolveMemorySet handle legacy records, offline 
       content: 'Lives in Austin.',
       category: 'profile',
       slotKey: 'profile:city',
-      status: 'unreviewed',
+      status: 'confirmed',
       supersedesId: 'seattle',
       validFrom: '2026-11-09T12:00:00Z',
       updatedAt: '2026-11-09T12:00:00Z',
@@ -111,7 +111,7 @@ test('normalizeMemoryRecord and resolveMemorySet handle legacy records, offline 
   assert.equal(seattle.status, 'superseded');
   assert.equal(seattle.supersededById, 'austin');
   assert.equal(seattle.effectiveUntil, '2026-11-09T12:00:00Z');
-  assert.equal(austin.status, 'unreviewed');
+  assert.equal(austin.status, 'confirmed');
 
   // No false slot conflict when one head supersedes the other
   assert.deepEqual(detectSlotConflicts(resolved, 'profile:city'), []);
@@ -221,4 +221,71 @@ test('recallMemories boosts confirmed and decision/constraint memories above unr
   ];
   const ranked = recallMemories('trip lodging options', items);
   assert.deepEqual(ranked.map(item => item.id), ['conf-constraint', 'unrev']);
+});
+
+test('unreviewed supersession proposal keeps confirmed memory active until confirmed or dismissed, and preserves multi-hop confirmed chains', () => {
+  const dublin = {
+    id: 'dublin',
+    content: 'Prefers living in Dublin.',
+    category: 'preference',
+    kind: 'preference' as const,
+    slotKey: 'profile:city',
+    status: 'confirmed' as const,
+    updatedAt: '2026-01-10T00:00:00Z',
+  };
+  const galwayPending = {
+    id: 'galway',
+    content: 'Prefers living in Galway.',
+    category: 'preference',
+    kind: 'preference' as const,
+    slotKey: 'profile:city',
+    status: 'unreviewed' as const,
+    originClass: 'agent' as const,
+    supersedesId: 'dublin',
+    validFrom: '2026-11-10T00:00:00Z',
+    updatedAt: '2026-11-10T00:00:00Z',
+  };
+
+  // While Galway awaits review: Dublin stays confirmed, Galway stays unreviewed, no false conflict
+  const pendingResolved = resolveMemorySet([dublin, galwayPending]);
+  assert.equal(pendingResolved.find(m => m.id === 'dublin')!.status, 'confirmed');
+  assert.equal(pendingResolved.find(m => m.id === 'dublin')!.supersededById, undefined);
+  assert.equal(pendingResolved.find(m => m.id === 'galway')!.status, 'unreviewed');
+  assert.deepEqual(detectSlotConflicts(pendingResolved, 'profile:city', { alreadyResolved: true }), []);
+  assert.deepEqual(
+    recallMemories('Which city do I prefer? Dublin or Galway?', pendingResolved, 8, { alreadyResolved: true, confirmedOnly: true }).map(m => m.id),
+    ['dublin'],
+  );
+
+  // Confirming Galway switches current recall to Galway and supersedes Dublin even before Dublin's status updates
+  const confirmedGalway = confirmMemoryStatus(galwayPending, '2026-11-11T00:00:00Z');
+  const confirmedResolved = resolveMemorySet([dublin, confirmedGalway]);
+  assert.equal(confirmedResolved.find(m => m.id === 'dublin')!.status, 'superseded');
+  assert.equal(confirmedResolved.find(m => m.id === 'dublin')!.supersededById, 'galway');
+  assert.deepEqual(
+    recallMemories('Which city do I prefer? Dublin or Galway?', confirmedResolved, 8, { alreadyResolved: true, confirmedOnly: true }).map(m => m.id),
+    ['galway'],
+  );
+
+  // Dismissing (hiding) Galway keeps Dublin confirmed and hidden item never reappears
+  const dismissedResolved = resolveMemorySet([dublin, { ...galwayPending, status: 'hidden' as const }]);
+  assert.equal(dismissedResolved.find(m => m.id === 'dublin')!.status, 'confirmed');
+  assert.equal(dismissedResolved.find(m => m.id === 'galway')!.status, 'hidden');
+
+  // Partial-sync multi-hop confirmed chain: A(stale confirmed) <- B(superseded) <- C(confirmed)
+  const chain = resolveMemorySet([
+    { id: 'city-a', content: 'Lives in Cork.', category: 'profile', slotKey: 'profile:city', status: 'confirmed' as const, updatedAt: '2026-01-01T00:00:00Z' },
+    { id: 'city-b', content: 'Lives in Dublin.', category: 'profile', slotKey: 'profile:city', status: 'superseded' as const, supersedesId: 'city-a', updatedAt: '2026-06-01T00:00:00Z' },
+    { id: 'city-c', content: 'Lives in Galway.', category: 'profile', slotKey: 'profile:city', status: 'confirmed' as const, supersedesId: 'city-b', updatedAt: '2026-11-01T00:00:00Z' },
+  ]);
+  assert.equal(chain.find(m => m.id === 'city-a')!.status, 'superseded');
+  assert.equal(chain.find(m => m.id === 'city-b')!.status, 'superseded');
+  assert.equal(chain.find(m => m.id === 'city-c')!.status, 'confirmed');
+
+  // Hidden predecessor stays hidden even when referenced by a confirmed successor's supersedesId
+  const hiddenPred = resolveMemorySet([
+    { id: 'hidden-a', content: 'Old hidden fact.', category: 'fact', status: 'hidden' as const, updatedAt: '2026-01-01T00:00:00Z' },
+    { id: 'conf-b', content: 'New confirmed fact.', category: 'fact', status: 'confirmed' as const, supersedesId: 'hidden-a', updatedAt: '2026-02-01T00:00:00Z' },
+  ]);
+  assert.equal(hiddenPred.find(m => m.id === 'hidden-a')!.status, 'hidden');
 });
