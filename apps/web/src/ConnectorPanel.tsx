@@ -708,6 +708,13 @@ export function ConnectorPanel({
       {publicSetup && (
         <div className="card" style={{ marginBottom: '1rem' }} data-testid="public-oauth-setup-bar">
           {renderCopyField('Briand MCP server URL (OAuth 2.1)', publicSetup.baseMcpUrl, 'public-mcp-url', 'Copy URL', 'Public OAuth MCP Server URL')}
+          <details style={{ marginTop: '0.5rem' }}>
+            <summary className="text-button">OpenAPI Actions, Claude Code &amp; Codex OAuth setup</summary>
+            {renderCopyField('Public OpenAPI 3.1 Action URL (OAuth 2.1 — credential-free)', publicSetup.openApiUrl, 'public-openapi-url', 'Copy', 'Public OpenAPI Action URL')}
+            {renderCopyField('Claude Code (OAuth 2.1)', publicSetup.claudeCodeCommand, 'public-claude-code-cmd', 'Copy', 'Public Claude Code OAuth command')}
+            {renderCopyField('Codex (OAuth 2.1)', publicSetup.codexCommand || `codex mcp add briand --url ${publicSetup.baseMcpUrl}`, 'public-codex-cmd', 'Copy', 'Public Codex OAuth command')}
+            <p className="field-hint">Remote OAuth connections sync with your Enbox wallet; any local CLI SQLite drafts remain strictly private on your machine.</p>
+          </details>
         </div>
       )}
       <div className="card-grid">

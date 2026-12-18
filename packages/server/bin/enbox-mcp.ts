@@ -7,7 +7,11 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { assertValidConnectorClientId } from '@briand/shared/capability-contract';
 import type { MemoryRecord } from '@briand/shared/memory';
 import { PersistentMcpStagingStore } from '../src/mcp/delegated-dwn-store.js';
-import { runLifecycleHook, type LifecycleHookEvent } from '../src/mcp/hook-adapter.js';
+import {
+  parseBoundedHookStdin,
+  runLifecycleHook,
+  type LifecycleHookEvent,
+} from '../src/mcp/hook-adapter.js';
 import {
   MemoryMcpServer,
   createDefaultLocalConnectorEntry,
@@ -91,6 +95,8 @@ export function openLocalSqliteMcpStore(input: {
   const staging = new PersistentMcpStagingStore(db);
 
   const store: MemoryMcpDataStore = {
+    // Local SQLite holds unreviewed drafts only; confirmed DWN memory recall requires remote OAuth.
+    supportsConfirmedRecall: false,
     async listMemories(): Promise<MemoryRecord[]> {
       return staging.listProposalsForOwner(input.ownerDid).map(p => p.memory);
     },
@@ -100,12 +106,30 @@ export function openLocalSqliteMcpStore(input: {
         entryId: input.entryId,
         actorSpiffeId: context?.actorSpiffeId ?? input.actorSpiffeId,
         idempotencyKey: context?.idempotencyKey ?? record.id ?? randomUUID(),
+        grantGeneration: context?.grantGeneration,
+        payloadDigest: context?.payloadDigest,
         record,
       });
       return proposal.memory;
     },
-    findStagedMemoryByIdempotency(actorSpiffeId, idempotencyKey) {
-      return staging.findProposalByIdempotency(input.ownerDid, actorSpiffeId, idempotencyKey)?.memory;
+    findStagedMemoryByIdempotency(actorSpiffeId, idempotencyKey, expected) {
+      return staging.findProposalByIdempotency(
+        input.ownerDid,
+        actorSpiffeId,
+        idempotencyKey,
+        expected,
+      )?.memory;
+    },
+    checkIdempotencyBatch(batchInput) {
+      return staging.checkIdempotencyKey({
+        ownerDid: input.ownerDid,
+        actorSpiffeId: batchInput.actorSpiffeId,
+        grantGeneration: batchInput.grantGeneration,
+        operation: batchInput.operation,
+        idempotencyKey: batchInput.idempotencyKey,
+        payloadDigest: batchInput.payloadDigest,
+        result: batchInput.result,
+      });
     },
     async stagePreparedRecord(draftInput) {
       const { draft } = staging.stagePreparedDraft({
@@ -113,6 +137,8 @@ export function openLocalSqliteMcpStore(input: {
         entryId: input.entryId,
         actorSpiffeId: draftInput.actorSpiffeId,
         idempotencyKey: draftInput.idempotencyKey,
+        grantGeneration: draftInput.grantGeneration,
+        payloadDigest: draftInput.payloadDigest,
         protocol: draftInput.protocol,
         path: draftInput.path,
         data: draftInput.data,
@@ -125,6 +151,41 @@ export function openLocalSqliteMcpStore(input: {
     store,
     close: () => db.close(),
   };
+}
+
+async function readBoundedStdin(maxBytes = 65_536, timeoutMs = 50): Promise<string> {
+  if (process.stdin.isTTY) return '';
+  return new Promise<string>(resolveStdin => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off('data', onData);
+      process.stdin.off('end', finish);
+      process.stdin.off('error', finish);
+      process.stdin.pause();
+      resolveStdin(Buffer.concat(chunks).toString('utf8'));
+    };
+    const onData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        chunks.length = 0;
+        finish();
+        return;
+      }
+      chunks.push(buf);
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    process.stdin.on('data', onData);
+    process.stdin.on('end', finish);
+    process.stdin.on('error', finish);
+    process.stdin.resume();
+  });
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -153,11 +214,24 @@ async function main(argv = process.argv.slice(2)) {
   const pairingToken = flag('--pairing-token') || process.env.ENBOX_MCP_PAIRING_TOKEN || '';
 
   if (subcommand === 'hook') {
-    const event = (flag('--event') || 'SessionStart') as LifecycleHookEvent;
-    const sessionId = flag('--session-id') || 'local-session';
-    const prompt = flag('--prompt') || '';
+    const rawStdin = await readBoundedStdin();
+    const fromStdin = parseBoundedHookStdin(rawStdin);
+    const event = (flag('--event') || fromStdin.event || 'SessionStart') as LifecycleHookEvent;
+    const sessionId = flag('--session-id') || fromStdin.sessionId || 'local-session';
+    const eventId = flag('--event-id') || fromStdin.eventId;
+    const prompt = flag('--prompt') ?? fromStdin.prompt ?? '';
+    const transcriptText = flag('--transcript') ?? fromStdin.transcriptText;
+    const lastMemoryContextDigest = flag('--last-digest') ?? fromStdin.lastMemoryContextDigest;
+    const hookInput = {
+      event,
+      sessionId,
+      ...(eventId ? { eventId } : {}),
+      prompt,
+      ...(transcriptText !== undefined ? { transcriptText } : {}),
+      ...(lastMemoryContextDigest ? { lastMemoryContextDigest } : {}),
+    };
     if (!pairingToken) {
-      const out = await runLifecycleHook(undefined, { event, sessionId, prompt });
+      const out = await runLifecycleHook(undefined, hookInput);
       if (out.injectedContext) process.stdout.write(out.injectedContext + '\n');
       process.exit(0);
     }
@@ -179,8 +253,10 @@ async function main(argv = process.argv.slice(2)) {
         ownerDid: verified.ownerDid,
         connectorEntry: entry,
         store: opened.store,
+        localMode: true,
+        localReviewAvailable: false,
       });
-      const out = await runLifecycleHook(mcpServer, { event, sessionId, prompt });
+      const out = await runLifecycleHook(mcpServer, hookInput);
       if (out.injectedContext) process.stdout.write(out.injectedContext + '\n');
     } catch {
       // Hooks always fail open so editor workflows never hang or crash
@@ -205,6 +281,8 @@ async function main(argv = process.argv.slice(2)) {
     ownerDid: verified.ownerDid,
     connectorEntry: entry,
     store: opened.store,
+    localMode: true,
+    localReviewAvailable: false,
   });
   const sdk = mcpServer.createSdkServer();
   const transport = new StdioServerTransport();

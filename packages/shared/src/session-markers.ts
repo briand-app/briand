@@ -47,11 +47,12 @@ function markerMapping(markerType: SessionMarkerType): { category: MemoryCategor
  * derives a stable SHA-256 idempotency key from `(conversationId, messageId, lineIndex)`. */
 export async function extractSessionMarkers(
   text: string,
-  context: { conversationId: string; messageId: string },
+  context: { conversationId: string; messageId: string; maxMarkers?: number },
 ): Promise<SessionMarkerExtractionResult> {
   if (typeof text !== 'string' || !text.trim()) {
     return { markers: [], droppedCredentials: 0 };
   }
+  const maxMarkers = Math.max(1, Math.min(100, Math.floor(context.maxMarkers ?? 10)));
   const lines = text.split(/\r?\n/);
   const pendingMarkers: Array<Omit<ExtractedSessionMarker, 'idempotencyKey'>> = [];
   let droppedCredentials = 0;
@@ -79,7 +80,7 @@ export async function extractSessionMarkers(
       ...(slotKey ? { slotKey } : {}),
       lineIndex,
     });
-    if (pendingMarkers.length >= 10) break;
+    if (pendingMarkers.length >= maxMarkers) break;
   }
 
   const markers = await Promise.all(
@@ -112,7 +113,14 @@ export function selectWorkerConstraintMemories<T extends MemoryRecord>(
   const resolved = options?.alreadyResolved
     ? (memories as readonly NormalizedMemoryRecord<T>[])
     : resolveMemorySet(memories);
-  return resolved.filter(
+  const eligible = resolved.filter(
     item => (item.kind === 'decision' || item.kind === 'constraint') && isWorkerEligibleMemory(item),
   );
+  const supersededByEligible = new Set<string>();
+  for (const item of eligible) {
+    if (typeof item.supersedesId === 'string' && item.supersedesId && item.supersedesId !== item.id) {
+      supersededByEligible.add(item.supersedesId);
+    }
+  }
+  return eligible.filter(item => !supersededByEligible.has(item.id));
 }
