@@ -2587,9 +2587,6 @@ export class MemoryMcpServer {
               : {}),
           };
         }
-        if (isRecord(existingInput) && typeof existingInput.mcpRequestDigest === 'string') {
-          throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
-        }
       }
     }
     if (detectCredentialLeak(JSON.stringify(rows)).leaked || detectCredentialLeak(sourceText).leaked) throw new MemoryMcpError('Authentication secrets cannot be saved in module records.', 400, 'CREDENTIAL_BLOCKED');

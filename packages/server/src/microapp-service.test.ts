@@ -384,7 +384,14 @@ test('the agent builds and publishes from schemas, keeps private values out of a
   const issuer = new OAuthIssuer({masterKey:'test-app-connector-account-key-at-least-32-bytes'});
   const grants = issuer.connectController;
   const owner = f.owner.did.uri;
-  const enroll = (clientId: string) => grants.upsertConnectorEntry({ownerDid:owner,clientId,displayName:clientId,allowedProtocols:[APPS_PROTOCOL_URI],allowedMemoryScopes:['*']});
+  const enroll = (clientId: string) => grants.upsertConnectorEntry({
+    ownerDid: owner,
+    clientId,
+    displayName: clientId,
+    allowedProtocols: [APPS_PROTOCOL_URI],
+    allowedMemoryScopes: ['*'],
+    grantedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'apps:manage', 'apps:publish'],
+  });
   const creator = await enroll('app-creator'), sibling = await enroll('another-client');
   let publishNow!: () => void;
   const firstPublication = new Promise<void>(resolve => { publishNow = resolve; });
@@ -1953,7 +1960,7 @@ test('MicroAppService preserves held verdict across interrupted appVersion/app w
       input: { modules: [EVENTS], writeModules: [], publish: true },
       idempotencyKey: 'held-interrupt-version-1',
       maxAttempts: 1,
-      origin: { channel: 'mcp', actorId: 'actor-1', grantGeneration: 1 },
+      origin: { channel: 'mcp', actorId: 'actor-1', grantGeneration: 1, grantedScopes: ['apps:manage', 'apps:publish'] },
     });
     runner.tick();
     await until(ledger, owner, job1.id, 'failed');
@@ -2015,7 +2022,7 @@ test('MicroAppService preserves held verdict across interrupted appVersion/app w
     assert.equal(publisherCalls, 0);
 
     //    - MCP connector publish fails with APP_VERIFICATION_HELD (cannot bypass hold)
-    const mcpPub = workspace.submit(owner, 'apps.publish', { appId: heldAppId, versionId: heldVersionId }, 'pub-mcp-held', { channel: 'mcp', actorId: 'actor-1', grantGeneration: 1 });
+    const mcpPub = workspace.submit(owner, 'apps.publish', { appId: heldAppId, versionId: heldVersionId }, 'pub-mcp-held', { channel: 'mcp', actorId: 'actor-1', grantGeneration: 1, grantedScopes: ['apps:manage', 'apps:publish'] });
     await until(ledger, owner, mcpPub.id, 'failed');
     assert.equal(ledger.get(owner, mcpPub.id).error?.code, 'APP_VERIFICATION_HELD');
     assert.equal(publisherCalls, 0);

@@ -995,7 +995,7 @@ test('Data lists installed collections first, most recently written on top, each
   const wallet = page.getByRole('group', { name: 'In your Enbox Node' }).getByRole('button');
   await expect(wallet).toHaveCount(3);
   const installed = await wallet.allInnerTexts();
-  expect(installed.map(text => text.match(/Tasks|Stock Watchlists|Goals/)?.[0])).toEqual(['Tasks', 'Stock Watchlists', 'Goals']);
+  expect(installed.map(text => text.match(/Tasks|Stock Watchlists|Belongings/)?.[0])).toEqual(['Tasks', 'Stock Watchlists', 'Belongings']);
   expect(installed.every(text => text.includes('Installed'))).toBe(true);
   expect(installed[0]).toMatch(/Updated .+ ago/);
   expect(installed[2]).toContain('No records yet');
@@ -1035,10 +1035,10 @@ test('collections are grouped by category, and platform modules are never offere
   await page.goto('/?view=apps');
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
   const form = creator(page);
-  const plans = form.getByRole('region', { name: 'Plans and tasks' });
-  await plans.getByRole('button', { name: 'Add all Plans and tasks' }).click();
-  await expect(plans.getByRole('checkbox', { name: 'Tasks', exact: true })).toBeChecked();
-  await expect(plans.getByRole('checkbox', { name: 'Goals', exact: true })).toBeChecked();
+  const food = form.getByRole('region', { name: 'Food and shopping' });
+  await food.getByRole('button', { name: 'Add all Food and shopping' }).click();
+  await expect(food.getByRole('checkbox', { name: 'Pantry', exact: true })).toBeChecked();
+  await expect(food.getByRole('checkbox', { name: 'Recipes', exact: true })).toBeChecked();
   await expect(form.getByRole('button', { name: 'Selected (2)' })).toBeVisible();
 });
 
@@ -1570,14 +1570,14 @@ test('AppCreator prioritizes wallet collections, explains why Continue is disabl
   await expect(form.getByRole('group', { name: 'Filter by category' }).getByRole('button', { name: /In wallet/ })).toBeVisible();
 
   // Selecting a child collection keeps the required parent callout pinned in the sticky footer viewport.
-  await form.getByRole('checkbox', { name: 'Learning Plans', exact: true }).check();
+  await form.getByRole('checkbox', { name: 'Warranties', exact: true }).check();
   await expect(continueBtn).toBeDisabled();
-  await expect(form.getByText('Goals required')).toBeInViewport();
-  const addGoals = form.getByRole('button', { name: 'Add Goals', exact: true });
-  await expect(addGoals).toBeInViewport();
-  await addGoals.click();
+  await expect(form.getByText('Belongings required')).toBeInViewport();
+  const addBelongings = form.getByRole('button', { name: 'Add Belongings', exact: true });
+  await expect(addBelongings).toBeInViewport();
+  await addBelongings.click();
 
-  await expect(form.getByRole('checkbox', { name: 'Goals', exact: true })).toBeChecked();
+  await expect(form.getByRole('checkbox', { name: 'Belongings', exact: true })).toBeChecked();
   await expect(continueBtn).toBeEnabled();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
@@ -1878,7 +1878,7 @@ test('failed chat turns and failed background jobs offer Report issue with failu
 test('Data tab shows installed and workspace-accessible collections in your Enbox Node with one-click access unlock', async ({ page }) => {
   const contacts = appModules.find(module => module.id === 'contacts')!;
   const bookmarks = appModules.find(module => module.id === 'bookmarks')!;
-  const goals = appModules.find(module => module.id === 'goals')!;
+  const belongings = appModules.find(module => module.id === 'belongings')!;
   const unlocked = new Set<string>([watchlist.protocol]);
   const workspaceReady = new Set<string>([watchlist.protocol, tasks.protocol]);
   const nodeInstalled = new Set<string>([watchlist.protocol, tasks.protocol, bookmarks.protocol, contacts.protocol]);
@@ -1904,7 +1904,7 @@ test('Data tab shows installed and workspace-accessible collections in your Enbo
   });
   await page.route('**/__dwn-test/protocols', route => route.fulfill({
     json: {
-      protocols: [watchlist, tasks, bookmarks, contacts, goals].map(module => ({
+      protocols: [watchlist, tasks, bookmarks, contacts, belongings].map(module => ({
         ...module,
         authorized: unlocked.has(module.protocol),
         installed: nodeInstalled.has(module.protocol),
@@ -1923,7 +1923,7 @@ test('Data tab shows installed and workspace-accessible collections in your Enbo
   await expect(inNodeGroup).toContainText('Bookmarks');
   await expect(inNodeGroup).toContainText('Contacts');
   await expect(inNodeGroup).toContainText('On Enbox Node · allow access to view');
-  await expect(availableGroup).toContainText('Goals');
+  await expect(availableGroup).toContainText('Belongings');
   await expect(availableGroup).not.toContainText('Bookmarks');
 
   const unlockBanner = inNodeGroup.getByRole('region', { name: 'Installed collections needing access' });

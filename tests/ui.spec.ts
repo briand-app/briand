@@ -746,15 +746,15 @@ test('shows Delete review card without Edit and Deleted receipt with Restore rec
   await page.goto('/?view=activity');
   const deleteCard = page.locator('article.review-request');
   await expect(deleteCard).toContainText('Delete this task from Tasks');
-  await expect(deleteCard).toContainText('Briand always asks before deleting records');
+  await expect(deleteCard).toContainText('Confirm before removing — you can restore it from Inbox if needed.');
   await expect(deleteCard.getByRole('button', { name: 'Delete', exact: true })).toBeVisible();
   await expect(deleteCard.getByRole('button', { name: /Edit/ })).toHaveCount(0);
   await expect(deleteCard.locator('input[type="checkbox"]')).toHaveCount(0);
 
-  await page.locator('summary', { hasText: 'Recently saved (undo)' }).click();
+  await page.locator('summary', { hasText: /Recently saved/ }).click();
   await expect(page.getByText('Old dentist appointment')).toBeVisible();
-  await expect(page.getByText(/Deleted a record/)).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Restore record' })).toBeVisible();
+  await expect(page.getByText(/Removed/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Restore', exact: true })).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
