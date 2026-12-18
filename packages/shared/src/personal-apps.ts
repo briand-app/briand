@@ -140,6 +140,7 @@ export interface PersonalApp {
   updatedAt: string;
   createdByActor?: string;
   createdByGeneration?: number;
+  createdByLineage?: number;
   buildJobId?: string;
   lastRefreshedAt?: string;
 }

@@ -39,3 +39,6 @@ jobs:
 
       - name: Run unit tests
         run: bun run test
+
+      - name: Run MCP 2026-07-28 conformance suite
+        run: bun run test:mcp-conformance

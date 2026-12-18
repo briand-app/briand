@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background-jobs';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
-import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, type CapturePolicy } from '@briand/shared/workspace-protocol';
-import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, type CaptureFileLink, type CapturePolicy } from '@briand/shared/workspace-protocol';
+import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { findModule, isPlatformModule, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
 import { compileModuleDraft, verifyCompiledModule } from '@briand/shared/module-compiler';
@@ -72,7 +72,19 @@ function requestedModule(input: unknown): string {
 
 /** The shared application service behind the site and MCP. Generic jobs bind
  * account identity here; raw wallet keys are only unsealed in its worker. */
-export interface ReviewDecision { reviewId: string; verdict: 'approved' | 'dismissed'; data?: Record<string, unknown>; recordId?: string; parentContextId?: string }
+export interface ReviewFileAttachmentChoice {
+  field: string;
+  kind: 'file' | 'attachment';
+  recordId: string;
+}
+export interface ReviewDecision {
+  reviewId: string;
+  verdict: 'approved' | 'dismissed';
+  data?: Record<string, unknown>;
+  recordId?: string;
+  parentContextId?: string;
+  fileLinks?: ReviewFileAttachmentChoice[];
+}
 
 export type ModuleAuthoringMode = 'opt-in' | 'enabled' | 'disabled';
 
@@ -243,8 +255,9 @@ export class BackgroundWorkspace {
   }
   start(): void { this.coordinator.jobRunner.start(); }
   private connector(owner: string, origin: Origin, module: string) {
-    const grant = origin?.channel === 'mcp' && origin.grantGeneration !== undefined
-      ? this.connectorAccess?.connectorModuleAccess(owner, origin.actorId, origin.grantGeneration, module) : undefined;
+    const lineage = origin?.lineageGeneration ?? origin?.grantGeneration;
+    const grant = origin?.channel === 'mcp' && lineage !== undefined
+      ? this.connectorAccess?.connectorModuleAccess(owner, origin.actorId, lineage, module) : undefined;
     if (!grant) throw new JobExecutionError('CONNECTOR_REVOKED', 'This connection has ended. Reconnect the tool to start a new request.', false);
     return grant;
   }
@@ -269,15 +282,18 @@ export class BackgroundWorkspace {
     return grant.name;
   }
   connectorOwnsApp(owner: string, origin: Origin, app: PersonalApp): boolean {
-    if (origin?.channel !== 'mcp' || origin.grantGeneration === undefined || app.createdByActor !== origin.actorId) return false;
-    if (app.createdByGeneration !== undefined) return app.createdByGeneration === origin.grantGeneration;
+    const originLineage = origin?.lineageGeneration ?? origin?.grantGeneration;
+    if (origin?.channel !== 'mcp' || originLineage === undefined || app.createdByActor !== origin.actorId) return false;
+    const appLineage = app.createdByLineage ?? app.createdByGeneration;
+    if (appLineage !== undefined) return appLineage === originLineage;
     // Existing app records have the creating build ID. Its authenticated
     // registration can establish authority across a gateway upgrade.
     const buildId = (app as PersonalApp & {buildJobId?: string}).buildJobId;
     if (!buildId) return false;
     try {
       const job = this.coordinator.jobs.get(owner, buildId);
-      return job.kind === 'apps.build' && job.origin?.actorId === origin.actorId && job.origin.grantGeneration === origin.grantGeneration;
+      const jobLineage = job.origin?.lineageGeneration ?? job.origin?.grantGeneration;
+      return job.kind === 'apps.build' && job.origin?.actorId === origin.actorId && jobLineage === originLineage;
     } catch { return false; }
   }
   /** Read-only background data access used by connector session search and direct lookups. */
@@ -374,7 +390,7 @@ export class BackgroundWorkspace {
     const binding = cursorBindingDigest({
       owner,
       actorId: origin?.actorId ?? '',
-      generation: origin?.grantGeneration ?? 0,
+      generation: origin?.lineageGeneration ?? origin?.grantGeneration ?? 0,
       module,
       path: input.path,
       parentContextId: parentContextId ?? '',
@@ -635,7 +651,8 @@ export class BackgroundWorkspace {
       const appStorage = job.kind.startsWith('apps.') && modules.length === 1 && (modules[0] === APPS_PROTOCOL_URI || modules[0] === APP_CACHE_PROTOCOL_URI);
       if (access === 'delete' || (!appStorage && modules.some(isReservedModule))) throw new BackgroundJobError('This connector cannot request that permission.', 'INVALID_PERMISSION', 403);
       this.connector(owner, origin, modules[0]);
-      if (!appStorage) this.connectorAccess!.approveConnectorModules(owner, origin.actorId, origin.grantGeneration!, modules, access);
+      const lineage = origin.lineageGeneration ?? origin.grantGeneration!;
+      if (!appStorage) this.connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, modules, access);
     }
     const resumed = this.coordinator.jobs.resume(owner, id);
     this.coordinator.jobRunner.tick();
@@ -1101,6 +1118,63 @@ export class BackgroundWorkspace {
       const review = pending.get(decision.reviewId);
       if (review && this.coordinator.jobs.get(owner, review.jobId).status === 'cancelled') throw new JobExecutionError('REVIEW_CANCELLED', 'This captured change was cancelled or its source was forgotten.', false);
     }
+    const resolveAttachedFileLinks = async (
+      review: CaptureReview | undefined,
+      choices: readonly ReviewFileAttachmentChoice[] | undefined,
+    ): Promise<CaptureFileLink[] | undefined> => {
+      if (!review || !choices?.length) return undefined;
+      const directory = await this.capture.directory(owner);
+      const bundle = directory.find(item => item.bundle.definition.module === review.candidate.module)?.bundle;
+      const pathSchema = bundle ? captureDescriptors(bundle).find(p => p.path === review.candidate.path)?.schema : undefined;
+      if (!pathSchema) {
+        throw new JobExecutionError('INVALID_FILE_LINK_FIELD', 'Could not verify target record schema for attached files.', false);
+      }
+      const resolved: CaptureFileLink[] = [];
+      for (const choice of choices.slice(0, 8)) {
+        const fieldCheck = schemaAllowsFileReference(pathSchema, choice.field);
+        if (!fieldCheck.allowed) {
+          throw new JobExecutionError('INVALID_FILE_LINK_FIELD', `Field "${choice.field}" does not accept a Files RecordReference.`, false);
+        }
+        let name: string | undefined;
+        let mediaType: string | undefined;
+        let byteLength: number | undefined;
+        let sha256: string | undefined;
+        if (choice.kind === 'file') {
+          const read = await this.data(owner, { operation: 'read-file', recordId: choice.recordId, maxBytes: MAX_BACKGROUND_FILE_BYTES });
+          if (!read.file) throw new JobExecutionError('FILE_NOT_FOUND', 'Selected file was not found in your Files collection.', false);
+          if (read.file.byteLength <= 0 || read.file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+            throw new JobExecutionError('FILE_TOO_LARGE', 'Selected file exceeds the 16 MiB limit.', false);
+          }
+          name = read.file.name;
+          mediaType = read.file.mediaType;
+          byteLength = read.file.byteLength;
+          sha256 = read.file.sha256;
+        } else {
+          const read = await this.data(owner, { operation: 'attachment', recordId: choice.recordId });
+          if (!read.attachment?.data) throw new JobExecutionError('FILE_NOT_FOUND', 'Selected attachment was not found.', false);
+          const buf = Buffer.from(read.attachment.data, 'base64');
+          if (buf.byteLength <= 0 || buf.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+            throw new JobExecutionError('FILE_TOO_LARGE', 'Selected attachment exceeds the 16 MiB limit.', false);
+          }
+          name = read.attachment.filename;
+          mediaType = read.attachment.mimeType;
+          byteLength = buf.byteLength;
+          sha256 = createHash('sha256').update(buf).digest('hex');
+        }
+        resolved.push({
+          field: choice.field,
+          kind: choice.kind,
+          targetRecordId: choice.recordId,
+          isArray: fieldCheck.isArray,
+          ...(name ? { name } : {}),
+          ...(mediaType ? { mediaType } : {}),
+          ...(byteLength !== undefined ? { byteLength } : {}),
+          ...(sha256 ? { sha256 } : {}),
+        });
+      }
+      return resolved;
+    };
+
     // Each decision is a read and a write in the owner's wallet. A few go at once: a dozen in single file took minutes.
     const decided: CaptureReview[] = [];
     const failures: unknown[] = [];
@@ -1108,7 +1182,21 @@ export class BackgroundWorkspace {
     const work = async () => {
       while (next < decisions.length) {
         const index = next++, decision = decisions[index];
-        try { decided.push(await this.capture.decideReview(owner, decision.reviewId, decision.verdict, `${requestId}:${index}`, decision.data, decision.recordId, decision.parentContextId)); }
+        try {
+          const verifiedFiles = decision.verdict === 'approved'
+            ? await resolveAttachedFileLinks(pending.get(decision.reviewId), decision.fileLinks)
+            : undefined;
+          decided.push(await this.capture.decideReview(
+            owner,
+            decision.reviewId,
+            decision.verdict,
+            `${requestId}:${index}`,
+            decision.data,
+            decision.recordId,
+            decision.parentContextId,
+            verifiedFiles,
+          ));
+        }
         catch (error) { failures.push(error); }
       }
     };

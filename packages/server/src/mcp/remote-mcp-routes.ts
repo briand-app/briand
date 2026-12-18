@@ -4,11 +4,13 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import {
+  connectorLineageGeneration,
   DEFAULT_CONNECTOR_MEMORY_SCOPES,
   type ConnectorMemoryScope,
   type ConnectorRegistrationEntry,
 } from '@briand/shared/capability-contract';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_AGENT_SKILL_MD } from '@briand/shared/briand-skill';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { InferenceAuthenticationError, type InferenceAuth } from '../inference-auth.js';
@@ -17,6 +19,7 @@ import { TurnError } from '../inference-turns.js';
 import type { SafetyChecker } from '../safety-classifier.js';
 import {
   ALLOWED_NATIVE_REDIRECT_SCHEMES,
+  isLoopbackHttpUrl,
   matchesRegisteredRedirectUri,
   MINIMAL_INITIAL_OAUTH_SCOPES,
   normalizeAndValidateOAuthScopes,
@@ -32,6 +35,7 @@ import {
   DelegatedDwnSessionPool,
   PersistentMcpStagingStore,
   type EnclaveDelegatedReadExecutor,
+  type LegacyMcpUrlRouteKind,
 } from './delegated-dwn-store.js';
 import {
   ENBOX_MCP_SERVER_INSTRUCTIONS,
@@ -63,17 +67,18 @@ const HANDSHAKE_ALLOWED_RPC_METHODS = new Set([
   'prompts/list',
   'prompts/get',
   'resources/list',
+  'resources/templates/list',
   'resources/read',
 ]);
 
 const STATELESS_ALLOWED_RPC_METHODS = new Set([
   'server/discover',
-  'ping',
   'tools/list',
   'tools/call',
   'prompts/list',
   'prompts/get',
   'resources/list',
+  'resources/templates/list',
   'resources/read',
 ]);
 
@@ -93,15 +98,42 @@ const MCP_TRUSTED_BROWSER_ORIGINS = new Set([
   'https://orange-enbox-wallet.pages.dev',
 ]);
 
-function matchesMcpNameHeader(headerValue: string, expected: string): boolean {
+function decodeMcpNameHeader(headerValue: string, allowPercentDecode = false): string | undefined {
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  const b64 = /^=\?base64\?([A-Za-z0-9+/=]+)\?=$/i.exec(trimmed);
+  if (b64) {
+    try {
+      const raw = b64[1]!;
+      const decoded = Buffer.from(raw, 'base64');
+      if (decoded.toString('base64').replace(/=+$/, '') !== raw.replace(/=+$/, '')) {
+        return undefined;
+      }
+      return decoded.toString('utf8');
+    } catch {
+      return undefined;
+    }
+  }
+  if (allowPercentDecode) {
+    try {
+      return decodeURIComponent(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+function matchesMcpNameHeader(headerValue: string, expected: string, stateless = false): boolean {
   const trimmed = headerValue.trim();
   if (!trimmed || !expected) return false;
   if (trimmed === expected) return true;
-  try {
-    return decodeURIComponent(trimmed) === expected;
-  } catch {
-    return false;
+  const decoded = decodeMcpNameHeader(trimmed, false);
+  if (decoded === expected) return true;
+  if (!stateless) {
+    return decodeMcpNameHeader(trimmed, true) === expected;
   }
+  return false;
 }
 
 function parseScopeListInput(raw: unknown): string[] | undefined {
@@ -121,6 +153,35 @@ function buildMcpServerInfo(baseUrl: string) {
     title: 'Briand',
     version: '2.0.0',
     icons: [{ src: `${cleanBase}/favicon.svg`, mimeType: 'image/svg+xml' }],
+  };
+}
+
+/**
+ * SEP-2127 MCP Server Card metadata document for pre-connection discovery.
+ * Intentionally omits dynamic tool/resource/prompt lists (discovered at runtime).
+ */
+export function buildMcpServerCard(baseUrl: string) {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  return {
+    $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
+    name: 'app.briand/mcp',
+    version: '2.0.0',
+    title: 'Briand',
+    description:
+      'Personal AI memory, encrypted Enbox collections, and wallet-connected personal apps with owner approval on every write.',
+    websiteUrl: 'https://briand.app',
+    repository: {
+      url: 'https://github.com/briand-app/briand',
+      source: 'github',
+    },
+    icons: [{ src: `${cleanBase}/favicon.svg`, mimeType: 'image/svg+xml' }],
+    remotes: [
+      {
+        type: 'streamable-http',
+        url: `${cleanBase}/mcp`,
+        supportedProtocolVersions: [...SUPPORTED_MCP_VERSIONS],
+      },
+    ],
   };
 }
 
@@ -471,11 +532,20 @@ function buildClaudeDesktopBundleZip(
     '  saveState(next);',
     '  return next;',
     '}',
-    'async function runOAuthSignIn() {',
+    'function parseScopeFromChallenge(header, bodyScope) {',
+    '  const raw = bodyScope || (header && /scope="([^"]+)"/i.exec(header)?.[1]) || "";',
+    '  return raw.split(/\\s+/).map(s => s.trim()).filter(Boolean);',
+    '}',
+    'function encodeMcpNameHeader(name) {',
+    '  const value = String(name || "");',
+    '  return /^[\\x21-\\x7E]+$/.test(value) ? value : `=?base64?${Buffer.from(value, "utf8").toString("base64")}?=`;',
+    '}',
+    'async function runOAuthSignIn(requestedScopes, reuseClientId) {',
     '  const meta = await discoverOAuth();',
     '  const verifier = crypto.randomBytes(32).toString("base64url");',
     '  const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");',
     '  const oauthState = crypto.randomBytes(16).toString("base64url");',
+    '  const scopeList = Array.from(new Set((requestedScopes && requestedScopes.length ? requestedScopes : ["memory:read", "offline_access"]).filter(Boolean)));',
     '  let resolveCode; let rejectCode;',
     '  const codePromise = new Promise((res, rej) => { resolveCode = res; rejectCode = rej; });',
     '  const srv = http.createServer((req, res) => {',
@@ -489,53 +559,93 @@ function buildClaudeDesktopBundleZip(
     '  await new Promise(r => srv.listen(0, "127.0.0.1", r));',
     '  const redirectUri = `http://127.0.0.1:${srv.address().port}/callback`;',
     '  try {',
-    '    const regRes = await fetch(meta.registration_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_name: "Claude Desktop", redirect_uris: [redirectUri] }) });',
-    '    if (!regRes.ok) throw new Error(`OAuth client registration failed (${regRes.status}).`);',
-    '    const reg = await regRes.json();',
+    '    let clientId = reuseClientId;',
+    '    if (!clientId) {',
+    '      const regRes = await fetch(meta.registration_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_name: "Claude Desktop", redirect_uris: [redirectUri] }) });',
+    '      if (!regRes.ok) throw new Error(`OAuth client registration failed (${regRes.status}).`);',
+    '      const reg = await regRes.json();',
+    '      clientId = reg.client_id;',
+    '    }',
     '    const authUrl = new URL(meta.authorization_endpoint);',
-    '    authUrl.searchParams.set("client_id", reg.client_id);',
+    '    authUrl.searchParams.set("client_id", clientId);',
     '    authUrl.searchParams.set("redirect_uri", redirectUri);',
     '    authUrl.searchParams.set("response_type", "code");',
     '    authUrl.searchParams.set("code_challenge", challenge);',
     '    authUrl.searchParams.set("code_challenge_method", "S256");',
     '    authUrl.searchParams.set("resource", MCP_URL);',
+    '    authUrl.searchParams.set("scope", scopeList.join(" "));',
     '    authUrl.searchParams.set("state", oauthState);',
     '    openBrowser(authUrl.href);',
     '    const code = await codePromise;',
-    '    const tokRes = await fetch(meta.token_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ grant_type: "authorization_code", code, client_id: reg.client_id, redirect_uri: redirectUri, code_verifier: verifier, resource: MCP_URL }) });',
+    '    const tokRes = await fetch(meta.token_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: redirectUri, code_verifier: verifier, resource: MCP_URL }) });',
     '    if (!tokRes.ok) throw new Error(`OAuth token exchange failed (${tokRes.status}).`);',
     '    const tok = await tokRes.json();',
-    '    const next = { client_id: reg.client_id, access_token: tok.access_token, refresh_token: tok.refresh_token, expires_at: Date.now() + Number(tok.expires_in || 3600) * 1000 };',
+    '    const granted = String(tok.scope || scopeList.join(" ")).split(/\\s+/).filter(Boolean);',
+    '    const next = { client_id: clientId, access_token: tok.access_token, refresh_token: tok.refresh_token, scopes: granted, expires_at: Date.now() + Number(tok.expires_in || 3600) * 1000 };',
     '    saveState(next);',
     '    return next;',
     '  } finally { srv.close(); }',
     '}',
     'let authPromise = null;',
-    'async function ensureAccessToken(forceRefresh = false) {',
+    'async function ensureAccessToken(forceRefresh = false, stepUpScopes = null) {',
     '  let st = loadState();',
-    '  if (!forceRefresh && st && st.access_token && Number(st.expires_at || 0) > Date.now() + 30000) return st.access_token;',
+    '  if (!forceRefresh && !stepUpScopes && st && st.access_token && Number(st.expires_at || 0) > Date.now() + 30000) return st.access_token;',
     '  if (!authPromise) {',
     '    authPromise = (async () => {',
-    '      const refreshed = await refreshTokens(st);',
-    '      if (refreshed) return refreshed.access_token;',
-    '      const signedIn = await runOAuthSignIn();',
+    '      if (!stepUpScopes) {',
+    '        const refreshed = await refreshTokens(st);',
+    '        if (refreshed) return refreshed.access_token;',
+    '      }',
+    '      const currentScopes = Array.isArray(st && st.scopes) ? st.scopes : [];',
+    '      const targetScopes = stepUpScopes && stepUpScopes.length ? Array.from(new Set([...currentScopes, ...stepUpScopes])) : ["memory:read", "offline_access"];',
+    '      const signedIn = await runOAuthSignIn(targetScopes, st && st.client_id ? st.client_id : undefined);',
     '      return signedIn.access_token;',
     '    })().finally(() => { authPromise = null; });',
     '  }',
     '  return authPromise;',
     '}',
-    'async function fetchWithRetry(body) {',
+    'function buildMcpHeaders(parsed, token) {',
+    '  const headers = { "Content-Type": "application/json", "Accept": "application/json", "Authorization": `Bearer ${token}`, "User-Agent": "briand-mcpb-bridge/2" };',
+    '  const meta = parsed && parsed.params && typeof parsed.params === "object" ? parsed.params._meta : null;',
+    '  const proto = meta && typeof meta["io.modelcontextprotocol/protocolVersion"] === "string" ? meta["io.modelcontextprotocol/protocolVersion"] : "";',
+    '  if (proto) headers["MCP-Protocol-Version"] = proto;',
+    '  if (parsed && typeof parsed.method === "string" && parsed.method) {',
+    '    headers["Mcp-Method"] = parsed.method;',
+    '    const params = parsed.params && typeof parsed.params === "object" ? parsed.params : null;',
+    '    if (parsed.method === "tools/call" && params && typeof params.name === "string") headers["Mcp-Name"] = encodeMcpNameHeader(params.name);',
+    '    else if (parsed.method === "prompts/get" && params && typeof params.name === "string") headers["Mcp-Name"] = encodeMcpNameHeader(params.name);',
+    '    else if (parsed.method === "resources/read" && params && typeof params.uri === "string") headers["Mcp-Name"] = encodeMcpNameHeader(params.uri);',
+    '  }',
+    '  return headers;',
+    '}',
+    'async function fetchWithRetry(parsed) {',
+    '  const body = JSON.stringify(parsed);',
     '  let token = await ensureAccessToken(false);',
+    '  let steppedUp = false;',
     '  for (let attempt = 1; ; attempt++) {',
     '    const res = await fetch(MCP_URL, {',
     '      method: "POST",',
-    '      headers: { "Content-Type": "application/json", "Accept": "application/json", "Authorization": `Bearer ${token}` },',
+    '      headers: buildMcpHeaders(parsed, token),',
     '      body,',
     '    });',
     '    if (res.status === 401 && attempt === 1) {',
     '      await res.arrayBuffer().catch(() => {});',
     '      token = await ensureAccessToken(true);',
     '      continue;',
+    '    }',
+    '    if (res.status === 403 && !steppedUp) {',
+    '      const wwwAuth = res.headers.get("www-authenticate") || "";',
+    '      const cloneText = await res.clone().text().catch(() => "");',
+    '      let errBody = null; try { errBody = JSON.parse(cloneText); } catch {}',
+    '      if (/insufficient_scope/i.test(wwwAuth) || (errBody && errBody.error === "insufficient_scope")) {',
+    '        const challenged = parseScopeFromChallenge(wwwAuth, errBody && errBody.scope);',
+    '        if (challenged.length) {',
+    '          steppedUp = true;',
+    '          await res.arrayBuffer().catch(() => {});',
+    '          token = await ensureAccessToken(true, challenged);',
+    '          continue;',
+    '        }',
+    '      }',
     '    }',
     '    if (res.status === 503 && attempt < 3) {',
     '      const waitSec = Math.min(10, Math.max(1, Number(res.headers.get("retry-after") || attempt)));',
@@ -553,7 +663,7 @@ function buildClaudeDesktopBundleZip(
     '  let parsed;',
     '  try { parsed = JSON.parse(trimmed); } catch { return; }',
     '  try {',
-    '    const res = await fetchWithRetry(JSON.stringify(parsed));',
+    '    const res = await fetchWithRetry(parsed);',
     '    if (res.status === 202 || res.status === 204) return;',
     '    const text = (await res.text()).trim();',
     '    if (!res.ok) {',
@@ -638,8 +748,11 @@ function minimalScopesForOpenApiOperation(toolName: string): string[] {
 }
 
 function responseSchemaForOpenApiTool(tool: { name: string; outputSchema?: unknown }): Record<string, unknown> {
-  if (tool.outputSchema) {
+  if (tool.outputSchema === JOB_STATUS_OUTPUT_SCHEMA) {
     return { $ref: '#/components/schemas/JobStatusResponse' };
+  }
+  if (tool.outputSchema && isRecord(tool.outputSchema)) {
+    return tool.outputSchema;
   }
   if (tool.name === 'memory_recall') {
     return {
@@ -945,14 +1058,61 @@ function renderOAuthErrorHtml(params: { title: string; message: string }): strin
 </html>`;
 }
 
+function formatRedirectHost(redirectUri?: string): string | undefined {
+  if (!redirectUri) return undefined;
+  try {
+    const parsed = new URL(redirectUri);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.host;
+    }
+    return parsed.host ? `${parsed.protocol}//${parsed.host}` : parsed.protocol;
+  } catch {
+    return undefined;
+  }
+}
+
+function isAllLoopbackRedirects(redirectUris?: readonly string[]): boolean {
+  if (!redirectUris || redirectUris.length === 0) return false;
+  return redirectUris.every(uri => {
+    try {
+      return isLoopbackHttpUrl(new URL(uri));
+    } catch {
+      return false;
+    }
+  });
+}
+
+function walletConnectAppName(client: RegisteredOAuthClient, redirectUri: string): string {
+  const verifiedHost = formatRedirectHost(client.verifiedOrigin);
+  if (verifiedHost) return `${client.displayName} (${verifiedHost})`;
+  const redirectHost = formatRedirectHost(redirectUri);
+  return redirectHost
+    ? `${client.displayName} (unverified · ${redirectHost})`
+    : `${client.displayName} (unverified)`;
+}
+
+function buildUpgradePrefillScopes(
+  existingScopes: readonly string[],
+  requestedScopes: readonly string[],
+): string[] {
+  const set = new Set<string>([...existingScopes, ...requestedScopes]);
+  if (set.has('apps:publish')) set.add('apps:manage');
+  return [...set];
+}
+
 function renderOAuthAuthorizeHtml(params: {
   transactionId: string;
   displayName: string;
   verifiedOrigin?: string;
+  redirectUri?: string;
+  allLoopbackRedirects?: boolean;
   walletUri?: string;
   walletApproved?: boolean;
   verificationSymbols?: ReadonlyArray<{ id: number; emoji: string; label: string }>;
   requestedScopes: string[];
+  existingScopes?: string[];
+  existingMemoryScopes?: ConnectorMemoryScope[];
+  isUpgrade?: boolean;
   cspNonce: string;
   errorMessage?: string;
 }): string {
@@ -961,9 +1121,16 @@ function renderOAuthAuthorizeHtml(params: {
   const safeWalletUri = params.walletUri ? escapeHtml(params.walletUri) : '';
   const safeScopes = escapeHtml(params.requestedScopes.map(formatOAuthScopeLabel).join(' · '));
   const safeOrigin = params.verifiedOrigin ? escapeHtml(params.verifiedOrigin) : '';
+  const redirectHost = formatRedirectHost(params.redirectUri);
+  const safeRedirectHost = redirectHost ? escapeHtml(redirectHost) : '';
   const safeErr = params.errorMessage ? escapeHtml(params.errorMessage) : '';
   const safeNonce = escapeHtml(params.cspNonce);
   const approved = Boolean(params.walletApproved);
+  const isUpgrade = Boolean(params.isUpgrade);
+  const existingScopeSet = new Set(params.existingScopes ?? []);
+  const prefillScopeSet = isUpgrade
+    ? new Set(buildUpgradePrefillScopes(params.existingScopes ?? [], params.requestedScopes))
+    : undefined;
   const initialSymbols = params.verificationSymbols ?? [];
   const symbolsHtml = initialSymbols
     .map(
@@ -972,15 +1139,26 @@ function renderOAuthAuthorizeHtml(params: {
     )
     .join('');
   const scopeOptionsHtml = OAUTH_SUPPORTED_SCOPES.map(scope => {
-    const checked = scope === 'memory:read' || (scope === 'offline_access' && params.requestedScopes.includes('offline_access'));
-    const requestedBadge = params.requestedScopes.includes(scope) && scope !== 'memory:read'
-      ? ' <span class="opt-tag">requested</span>'
-      : '';
-    return `<label class="consent-row"><input type="checkbox" name="approved_scopes" value="${escapeHtml(scope)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(formatOAuthScopeLabel(scope))}${requestedBadge}</span></label>`;
+    const checked = prefillScopeSet
+      ? prefillScopeSet.has(scope)
+      : scope === 'memory:read' || (scope === 'offline_access' && params.requestedScopes.includes('offline_access'));
+    let tagHtml = '';
+    if (isUpgrade && existingScopeSet.has(scope)) {
+      tagHtml = ' <span class="opt-tag">allowed</span>';
+    } else if (params.requestedScopes.includes(scope) && (isUpgrade || scope !== 'memory:read')) {
+      tagHtml = ` <span class="opt-tag">${isUpgrade ? 'new · requested' : 'requested'}</span>`;
+    }
+    return `<label class="consent-row"><input type="checkbox" name="approved_scopes" value="${escapeHtml(scope)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(formatOAuthScopeLabel(scope))}${tagHtml}</span></label>`;
   }).join('');
-  const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item =>
-    `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${item.defaultChecked ? 'checked' : ''} /><span>${escapeHtml(item.label)}</span></label>`,
-  ).join('');
+  const existingMemSet = params.existingMemoryScopes?.length
+    ? new Set<string>(params.existingMemoryScopes)
+    : undefined;
+  const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
+    const checked = existingMemSet
+      ? existingMemSet.has('*') || existingMemSet.has(item.kind)
+      : item.defaultChecked;
+    return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(item.label)}</span></label>`;
+  }).join('');
 
   return `<!doctype html>
 <html lang="en">
@@ -1040,6 +1218,8 @@ function renderOAuthAuthorizeHtml(params: {
     .symbol-emoji { font-size: 1.75rem; line-height: 1.1; }
     .symbol-label { font-size: .82rem; font-weight: 650; color: var(--ink); }
     .err { background: var(--err-bg); color: var(--err-ink); border: 1px solid var(--err-line); padding: .65rem .85rem; border-radius: 11px; margin-bottom: .85rem; font-size: .9rem; line-height: 1.45; }
+    .warn { background: var(--pill-bg); color: var(--pill-ink); border: 1px solid var(--line-strong); padding: .65rem .85rem; border-radius: 11px; margin: .5rem 0 .85rem; font-size: .85rem; line-height: 1.45; }
+    .redirect-info { font-size: .85rem; color: var(--ink-2); margin: 0 0 .7rem; line-height: 1.4; }
     .consent-group { display: flex; flex-direction: column; gap: .38rem; margin: .5rem 0 .8rem; }
     .consent-heading { font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-3); margin: .65rem 0 .25rem; }
     .consent-row { display: flex; align-items: center; gap: .5rem; font-size: .86rem; color: var(--ink); cursor: pointer; }
@@ -1055,7 +1235,18 @@ function renderOAuthAuthorizeHtml(params: {
     ${
       safeOrigin
         ? `<div class="badge verified">Verified domain: ${safeOrigin}</div>`
-        : `<div class="badge unverified">Secure OAuth sign-in</div>`
+        : `<div class="badge unverified">Unverified app</div>`
+    }
+    ${safeRedirectHost ? `<p class="redirect-info">Redirects to <strong>${safeRedirectHost}</strong></p>` : ''}
+    ${
+      params.allLoopbackRedirects
+        ? `<div class="warn" role="note">Local app warning: this app only redirects to a local loopback address (${safeRedirectHost || 'localhost'}). Only continue if you launched it yourself.</div>`
+        : ''
+    }
+    ${
+      isUpgrade
+        ? `<div class="warn" role="note">Updating permissions for your existing ${safeName} connection. Your existing permissions and newly requested permissions are pre-selected below.</div>`
+        : ''
     }
     ${safeErr ? `<div class="err" role="alert">${safeErr}</div>` : ''}
     <div class="step-card">
@@ -1101,7 +1292,39 @@ function renderOAuthAuthorizeHtml(params: {
       var formEl = document.getElementById('verify-form');
       var submitBtn = document.getElementById('connect-submit-btn');
       var ready = ${approved ? 'true' : 'false'};
+      var upgradePrefilled = ${isUpgrade ? 'true' : 'false'};
+      var consentEdited = false;
       var submitted = false;
+      if (formEl) {
+        formEl.addEventListener('change', function() { consentEdited = true; });
+      }
+      function applyUpgradePrefill(prefillScopes, memScopes) {
+        if (!formEl || !Array.isArray(prefillScopes)) return false;
+        var changed = false;
+        var scopeSet = {};
+        for (var i = 0; i < prefillScopes.length; i++) scopeSet[prefillScopes[i]] = true;
+        var scopeBoxes = formEl.querySelectorAll('input[name="approved_scopes"]');
+        for (var j = 0; j < scopeBoxes.length; j++) {
+          var shouldCheck = Boolean(scopeSet[scopeBoxes[j].value]);
+          if (scopeBoxes[j].checked !== shouldCheck) {
+            scopeBoxes[j].checked = shouldCheck;
+            changed = true;
+          }
+        }
+        if (Array.isArray(memScopes) && memScopes.length) {
+          var memSet = {};
+          for (var k = 0; k < memScopes.length; k++) memSet[memScopes[k]] = true;
+          var memBoxes = formEl.querySelectorAll('input[name="allowed_memory_scopes"]');
+          for (var m = 0; m < memBoxes.length; m++) {
+            var shouldCheckMem = Boolean(memSet['*'] || memSet[memBoxes[m].value]);
+            if (memBoxes[m].checked !== shouldCheckMem) {
+              memBoxes[m].checked = shouldCheckMem;
+            }
+          }
+        }
+        upgradePrefilled = true;
+        return changed;
+      }
       function renderSymbols(symbols) {
         if (!symbolsEl || !Array.isArray(symbols) || symbols.length !== 3) return;
         symbolsEl.textContent = '';
@@ -1180,6 +1403,20 @@ function renderOAuthAuthorizeHtml(params: {
               if (data.has_wallet_response && !ready) {
                 ready = true;
                 clearInterval(timer);
+                if (data.is_upgrade && Array.isArray(data.prefill_scopes) && !upgradePrefilled && !consentEdited) {
+                  var changed = applyUpgradePrefill(data.prefill_scopes, data.existing_memory_scopes);
+                  if (changed) {
+                    if (statusEl) {
+                      statusEl.textContent = '✓ Approved in Enbox Wallet — review the updated permissions below and click Continue.';
+                      statusEl.className = 'status-pill is-approved';
+                    }
+                    if (submitBtn) {
+                      submitBtn.hidden = false;
+                      submitBtn.disabled = false;
+                    }
+                    return;
+                  }
+                }
                 if (statusEl) {
                   statusEl.textContent = '✓ Approved in Enbox Wallet! Finishing connection…';
                   statusEl.className = 'status-pill is-approved';
@@ -1424,22 +1661,32 @@ export function mountRemoteMcpAndOAuthRoutes(
       }
 
       if (preSignedMatch?.[1]) {
-        const issued = await oauthIssuer.issuePreSignedConnectorAuthCode({
-          connectorToken: decodeURIComponent(preSignedMatch[1]),
-          expectedBaseResource: `${baseUrl.replace(/\/+$/, '')}/mcp`,
-          clientId: client.clientId,
-          redirectUri,
-          codeChallenge,
-          resource,
-          requestedScopes,
-        });
-        const redirectTarget = new URL(issued.redirectUri);
-        redirectTarget.searchParams.set('code', issued.code);
-        if (state) {
-          redirectTarget.searchParams.set('state', state);
+        let recorded = false;
+        try {
+          const issued = await oauthIssuer.issuePreSignedConnectorAuthCode({
+            connectorToken: decodeURIComponent(preSignedMatch[1]),
+            expectedBaseResource: `${baseUrl.replace(/\/+$/, '')}/mcp`,
+            clientId: client.clientId,
+            redirectUri,
+            codeChallenge,
+            resource,
+            requestedScopes,
+          });
+          registry.staging.recordLegacyUrlUsage(issued.connectorEntry.entryId, 'presigned_authorize');
+          recorded = true;
+          const redirectTarget = new URL(issued.redirectUri);
+          redirectTarget.searchParams.set('code', issued.code);
+          if (state) {
+            redirectTarget.searchParams.set('state', state);
+          }
+          redirectTarget.searchParams.set('iss', oauthIssuer.getOpenIdConfiguration(baseUrl).issuer);
+          return res.redirect(303, redirectTarget.href);
+        } catch (err) {
+          if (!recorded) {
+            registry.staging.recordLegacyUrlUsage('unauthenticated', 'presigned_authorize');
+          }
+          throw err;
         }
-        redirectTarget.searchParams.set('iss', oauthIssuer.getOpenIdConfiguration(baseUrl).issuer);
-        return res.redirect(303, redirectTarget.href);
       }
 
       const requestedProtocols =
@@ -1452,7 +1699,7 @@ export function mountRemoteMcpAndOAuthRoutes(
 
       const created = await oauthIssuer.walletTransactions.beginConnectTransaction({
         mode: 'delegate-read',
-        appName: client.displayName,
+        appName: walletConnectAppName(client, redirectUri),
         scopeProtocols: requestedProtocols,
         transportBaseUrl: baseUrl,
         oauthBinding: {
@@ -1472,11 +1719,18 @@ export function mountRemoteMcpAndOAuthRoutes(
           client_id: client.clientId,
           display_name: client.displayName,
           verified_origin: client.verifiedOrigin ?? null,
+          redirect_host: formatRedirectHost(redirectUri) ?? null,
           wallet_uri: created.connectUri,
           request_uri: created.authorizeUrl,
           expires_at: new Date(created.expiresAt).toISOString(),
         });
       }
+
+      const browserOwner = auth.account(req);
+      const existingConn = browserOwner
+        ? oauthIssuer.connectController.getConnectorByClient(browserOwner, client.clientId)
+        : undefined;
+      const activeExisting = existingConn && !existingConn.revokedAt ? existingConn : undefined;
 
       const cspNonce = randomBytes(16).toString('base64');
       res.setHeader('Cache-Control', 'no-store');
@@ -1489,8 +1743,17 @@ export function mountRemoteMcpAndOAuthRoutes(
           transactionId: created.transactionId,
           displayName: client.displayName,
           verifiedOrigin: client.verifiedOrigin,
+          redirectUri,
+          allLoopbackRedirects: isAllLoopbackRedirects(client.redirectUris),
           walletUri: created.connectUri,
           requestedScopes,
+          ...(activeExisting
+            ? {
+                isUpgrade: true,
+                existingScopes: activeExisting.grantedScopes ?? [],
+                existingMemoryScopes: activeExisting.allowedMemoryScopes,
+              }
+            : {}),
           cspNonce,
         }),
       );
@@ -1517,12 +1780,37 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   });
 
-  oauthRouter.get('/authorize/:transactionId/status', (req, res, next) => {
+  oauthRouter.get('/authorize/:transactionId/status', async (req, res, next) => {
     try {
       checkMcpRateLimit(`authz-status:${req.ip || 'unknown'}`, 120);
-      const status = oauthIssuer.walletTransactions.getTransactionStatus(
-        String(req.params.transactionId || ''),
-      );
+      const txId = String(req.params.transactionId || '');
+      const status = oauthIssuer.walletTransactions.getTransactionStatus(txId);
+      let upgradeInfo: {
+        is_upgrade: boolean;
+        existing_scopes: string[];
+        prefill_scopes: string[];
+        existing_memory_scopes: ConnectorMemoryScope[];
+      } | undefined;
+      if (status.hasWalletResponse && status.oauthBinding) {
+        const resolvedOwner =
+          auth.account(req) ??
+          (await oauthIssuer.walletTransactions.peekCallbackOwnerDid(txId));
+        if (resolvedOwner) {
+          const existing = oauthIssuer.connectController.getConnectorByClient(
+            resolvedOwner,
+            status.oauthBinding.clientId,
+          );
+          if (existing && !existing.revokedAt) {
+            const existingScopes = existing.grantedScopes ?? [];
+            upgradeInfo = {
+              is_upgrade: true,
+              existing_scopes: existingScopes,
+              prefill_scopes: buildUpgradePrefillScopes(existingScopes, status.oauthBinding.requestedScopes),
+              existing_memory_scopes: existing.allowedMemoryScopes,
+            };
+          }
+        }
+      }
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         transaction_id: status.transactionId,
@@ -1533,6 +1821,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         attempts_used: status.attemptsUsed,
         attempts_remaining: status.attemptsRemaining,
         expires_at: new Date(status.expiresAt).toISOString(),
+        ...(upgradeInfo ?? {}),
       });
     } catch (err) {
       next(err);
@@ -1657,6 +1946,8 @@ export function mountRemoteMcpAndOAuthRoutes(
                 transactionId: txStatus.transactionId,
                 displayName: client?.displayName ?? 'Your AI tool',
                 verifiedOrigin: client?.verifiedOrigin,
+                redirectUri: txStatus.oauthBinding.redirectUri,
+                allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
                 walletUri,
                 walletApproved: txStatus.hasWalletResponse,
                 verificationSymbols: txStatus.verificationSymbols,
@@ -1969,6 +2260,22 @@ export function mountRemoteMcpAndOAuthRoutes(
     return true;
   };
 
+  const formatInsufficientScopeWwwAuthenticate = (
+    metaUrl: string,
+    requiredScope: string | undefined,
+    description: string,
+    order: 'standard' | 'openai' = 'standard',
+  ): string => {
+    const safeScope = requiredScope ? requiredScope.replace(/["\\\r\n]/g, '') : '';
+    const safeDesc = description.replace(/["\\\r\n]/g, ' ').trim().slice(0, 240);
+    const scopeAttr = safeScope ? `, scope="${safeScope}"` : '';
+    const descAttr = safeDesc ? `, error_description="${safeDesc}"` : '';
+    if (order === 'openai') {
+      return `Bearer resource_metadata="${metaUrl}", error="insufficient_scope"${scopeAttr}${descAttr}`;
+    }
+    return `Bearer error="insufficient_scope"${scopeAttr}, resource_metadata="${metaUrl}"${descAttr}`;
+  };
+
   const sendMcpErrorResponse = (
     req: Request,
     res: Response,
@@ -1979,12 +2286,9 @@ export function mountRemoteMcpAndOAuthRoutes(
     applyMcpCorsAndCheckOrigin(req, res);
     const metaUrl = `${baseUrl}/.well-known/oauth-protected-resource`;
     if (err instanceof MemoryMcpError && err.code === 'INSUFFICIENT_SCOPE') {
-      const scopeAttr = err.requiredScope
-        ? `, scope="${err.requiredScope.replace(/["\\\r\n]/g, '')}"`
-        : '';
       res.setHeader(
         'WWW-Authenticate',
-        `Bearer error="insufficient_scope"${scopeAttr}, resource_metadata="${metaUrl}"`,
+        formatInsufficientScopeWwwAuthenticate(metaUrl, err.requiredScope, err.message, 'standard'),
       );
       return res.status(403).json({
         error: 'insufficient_scope',
@@ -1997,8 +2301,8 @@ export function mountRemoteMcpAndOAuthRoutes(
         res.setHeader(
           'WWW-Authenticate',
           err.code === 'missing_token'
-            ? `Bearer resource_metadata="${metaUrl}"`
-            : `Bearer error="invalid_token", resource_metadata="${metaUrl}"`,
+            ? `Bearer resource_metadata="${metaUrl}", scope="memory:read"`
+            : `Bearer error="invalid_token", resource_metadata="${metaUrl}", scope="memory:read"`,
         );
       }
       return res.status(err.status).json({
@@ -2037,6 +2341,7 @@ export function mountRemoteMcpAndOAuthRoutes(
     res: Response,
     token: string,
     baseUrl: string,
+    dispatchOptions?: { onVerified?: (entry: ConnectorRegistrationEntry) => void },
   ) => {
     if (!applyMcpCorsAndCheckOrigin(req, res)) {
       return res.status(403).json({
@@ -2049,6 +2354,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       token,
       expectedResource,
     );
+    dispatchOptions?.onVerified?.(connectorEntry);
     checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
     checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
 
@@ -2074,36 +2380,6 @@ export function mountRemoteMcpAndOAuthRoutes(
       typeof requestMeta['io.modelcontextprotocol/protocolVersion'] === 'string'
         ? requestMeta['io.modelcontextprotocol/protocolVersion'].trim()
         : '';
-    if (headerVersionRaw && !SUPPORTED_MCP_VERSIONS.includes(headerVersionRaw)) {
-      return res.status(400).json({
-        jsonrpc: '2.0',
-        id: requestId,
-        error: {
-          code: -32020,
-          message: `Unsupported MCP-Protocol-Version "${headerVersionRaw}".`,
-          data: {
-            reason: 'UnsupportedProtocolVersion',
-            received: headerVersionRaw,
-            supportedVersions: SUPPORTED_MCP_VERSIONS,
-          },
-        },
-      });
-    }
-    if (metaVersionRaw && !SUPPORTED_MCP_VERSIONS.includes(metaVersionRaw)) {
-      return res.status(400).json({
-        jsonrpc: '2.0',
-        id: requestId,
-        error: {
-          code: -32020,
-          message: `Unsupported protocol version "${metaVersionRaw}".`,
-          data: {
-            reason: 'UnsupportedProtocolVersion',
-            received: metaVersionRaw,
-            supportedVersions: SUPPORTED_MCP_VERSIONS,
-          },
-        },
-      });
-    }
     if (headerVersionRaw && metaVersionRaw && headerVersionRaw !== metaVersionRaw) {
       return res.status(400).json({
         jsonrpc: '2.0',
@@ -2114,11 +2390,51 @@ export function mountRemoteMcpAndOAuthRoutes(
           data: {
             reason: 'HeaderMismatch',
             header: 'MCP-Protocol-Version',
-            supportedVersions: SUPPORTED_MCP_VERSIONS,
+            supported: [...SUPPORTED_MCP_VERSIONS],
           },
         },
       });
     }
+    if (headerVersionRaw && !SUPPORTED_MCP_VERSIONS.includes(headerVersionRaw)) {
+      return res.status(400).json({
+        jsonrpc: '2.0',
+        id: requestId,
+        error: {
+          code: -32022,
+          message: `Unsupported MCP-Protocol-Version "${headerVersionRaw}".`,
+          data: {
+            requested: headerVersionRaw,
+            supported: [...SUPPORTED_MCP_VERSIONS],
+          },
+        },
+      });
+    }
+    if (metaVersionRaw && !SUPPORTED_MCP_VERSIONS.includes(metaVersionRaw)) {
+      return res.status(400).json({
+        jsonrpc: '2.0',
+        id: requestId,
+        error: {
+          code: -32022,
+          message: `Unsupported protocol version "${metaVersionRaw}".`,
+          data: {
+            requested: metaVersionRaw,
+            supported: [...SUPPORTED_MCP_VERSIONS],
+          },
+        },
+      });
+    }
+
+    const requestedVersion = metaVersionRaw || headerVersionRaw;
+    const stateless = requestedVersion === STATELESS_MCP_VERSION;
+    const registeredClient = oauthIssuer.connectController.getClient(connectorEntry.clientId);
+    const reqUserAgent = req.get('user-agent') ?? '';
+    // Exempt pre-existing installed .mcpb bundles (dynamic "Claude Desktop" + loopback redirects without v2 UA)
+    // from strict 2026-07-28 header/_meta enforcement until those bundles are updated or retired.
+    const isLegacyMcpbBridge =
+      !reqUserAgent.startsWith('briand-mcpb-bridge/2') &&
+      registeredClient?.registrationKind === 'dcr' &&
+      registeredClient.displayName === 'Claude Desktop' &&
+      isAllLoopbackRedirects(registeredClient.redirectUris);
 
     const headerMethodRaw = req.get('mcp-method')?.trim() || '';
     if (headerMethodRaw && (!isJsonRpc || headerMethodRaw !== method)) {
@@ -2134,14 +2450,15 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
 
     const headerNameRaw = req.get('mcp-name')?.trim() || '';
+    const isNamedMethod = isJsonRpc && (method === 'tools/call' || method === 'prompts/get' || method === 'resources/read');
+    let expectedTargetName = '';
+    if (isJsonRpc && (method === 'tools/call' || method === 'prompts/get')) {
+      expectedTargetName = typeof params.name === 'string' ? params.name : '';
+    } else if (isJsonRpc && method === 'resources/read') {
+      expectedTargetName = typeof params.uri === 'string' ? params.uri : '';
+    }
     if (headerNameRaw) {
-      let expectedName = '';
-      if (isJsonRpc && (method === 'tools/call' || method === 'prompts/get')) {
-        expectedName = typeof params.name === 'string' ? params.name : '';
-      } else if (isJsonRpc && method === 'resources/read') {
-        expectedName = typeof params.uri === 'string' ? params.uri : '';
-      }
-      if (!expectedName || !matchesMcpNameHeader(headerNameRaw, expectedName)) {
+      if (!expectedTargetName || !matchesMcpNameHeader(headerNameRaw, expectedTargetName, stateless)) {
         return res.status(400).json({
           jsonrpc: '2.0',
           id: requestId,
@@ -2154,22 +2471,56 @@ export function mountRemoteMcpAndOAuthRoutes(
       }
     }
 
-    const requestedVersion = metaVersionRaw || headerVersionRaw;
-    const stateless = requestedVersion === STATELESS_MCP_VERSION;
-    if (stateless && isJsonRpc && method === 'initialize') {
-      return res.status(400).json({
-        jsonrpc: '2.0',
-        id: requestId,
-        error: {
-          code: -32020,
-          message: 'HeaderMismatch: initialize is not used on stateless 2026-07-28 requests; use server/discover.',
-          data: {
-            reason: 'HeaderMismatch',
-            header: 'MCP-Protocol-Version',
-            supportedVersions: SUPPORTED_MCP_VERSIONS,
+    if (stateless && isJsonRpc && !isLegacyMcpbBridge) {
+      if (!headerVersionRaw) {
+        return res.status(400).json({
+          jsonrpc: '2.0',
+          id: requestId,
+          error: {
+            code: -32020,
+            message: 'HeaderMismatch: MCP-Protocol-Version header is required on 2026-07-28 requests.',
+            data: { reason: 'HeaderMismatch', header: 'MCP-Protocol-Version' },
           },
-        },
-      });
+        });
+      }
+      if (!headerMethodRaw) {
+        return res.status(400).json({
+          jsonrpc: '2.0',
+          id: requestId,
+          error: {
+            code: -32020,
+            message: 'HeaderMismatch: Mcp-Method header is required on 2026-07-28 requests.',
+            data: { reason: 'HeaderMismatch', header: 'Mcp-Method' },
+          },
+        });
+      }
+      if (isNamedMethod && !headerNameRaw) {
+        return res.status(400).json({
+          jsonrpc: '2.0',
+          id: requestId,
+          error: {
+            code: -32020,
+            message: 'HeaderMismatch: Mcp-Name header is required for tools/call, resources/read, and prompts/get on 2026-07-28 requests.',
+            data: { reason: 'HeaderMismatch', header: 'Mcp-Name' },
+          },
+        });
+      }
+      const isNotificationReq = typeof method === 'string' && method.startsWith('notifications/') && !hasId;
+      if (!isNotificationReq && method && STATELESS_ALLOWED_RPC_METHODS.has(method)) {
+        const hasMetaVersion = metaVersionRaw === STATELESS_MCP_VERSION;
+        const hasClientCaps = isRecord(requestMeta['io.modelcontextprotocol/clientCapabilities']);
+        if (!hasMetaVersion || !hasClientCaps) {
+          return res.status(400).json({
+            jsonrpc: '2.0',
+            id: requestId,
+            error: {
+              code: -32602,
+              message:
+                'Invalid params: 2026-07-28 requests require _meta["io.modelcontextprotocol/protocolVersion"] and _meta["io.modelcontextprotocol/clientCapabilities"].',
+            },
+          });
+        }
+      }
     }
 
     // Isolate legacy non-RPC compatibility format (`{ tool: string, arguments?: object }`)
@@ -2218,22 +2569,28 @@ export function mountRemoteMcpAndOAuthRoutes(
       });
     }
 
-    const isNotification = method.startsWith('notifications/') && !hasId;
-    if (isNotification && !stateless) {
-      return res.status(202).end();
+    const isNotification = !hasId;
+    if (isNotification) {
+      if (!stateless && method.startsWith('notifications/')) {
+        return res.status(202).end();
+      }
+      if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+        return res.status(202).end();
+      }
+      return res.status(400).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32601, message: `Unsupported notification: ${method}` },
+      });
     }
 
     const allowedMethods = stateless ? STATELESS_ALLOWED_RPC_METHODS : HANDSHAKE_ALLOWED_RPC_METHODS;
     if (!allowedMethods.has(method)) {
-      return res.json({
+      return res.status(stateless ? 404 : 200).json({
         jsonrpc: '2.0',
         id: requestId,
         error: { code: -32601, message: `Method not found: ${method}` },
       });
-    }
-
-    if (method === 'notifications/initialized') {
-      return res.status(202).end();
     }
 
     const mcpServer = await registry.getServerForConnector(
@@ -2278,28 +2635,37 @@ export function mountRemoteMcpAndOAuthRoutes(
       });
     }
     if (method === 'server/discover') {
-      return reply({
-        supportedVersions: [...SUPPORTED_MCP_VERSIONS],
-        capabilities,
-        serverInfo,
-        instructions: ENBOX_MCP_SERVER_INSTRUCTIONS,
-        ttlMs: 3_600_000,
-        cacheScope: 'public',
+      return res.json({
+        jsonrpc: '2.0',
+        id: requestId,
+        result: {
+          resultType: 'complete',
+          supportedVersions: [...SUPPORTED_MCP_VERSIONS],
+          capabilities,
+          serverInfo,
+          instructions: ENBOX_MCP_SERVER_INSTRUCTIONS,
+          ttlMs: 3_600_000,
+          cacheScope: 'public',
+          _meta: {
+            'io.modelcontextprotocol/serverInfo': serverInfo,
+          },
+        },
       });
     }
 
     const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
     if (method === 'ping') return reply({});
+    const PRIVATE_LIST_TTL_MS = 120_000;
     if (method === 'tools/list') {
       return reply({
         tools: mcpServer.listTools({ grantedScopes }),
-        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'private' } : {}),
+        ...(stateless ? { ttlMs: PRIVATE_LIST_TTL_MS, cacheScope: 'private' } : {}),
       });
     }
     if (method === 'prompts/list') {
       return reply({
         prompts: mcpServer.listPrompts({ grantedScopes }),
-        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'private' } : {}),
+        ...(stateless ? { ttlMs: PRIVATE_LIST_TTL_MS, cacheScope: 'private' } : {}),
       });
     }
     if (method === 'prompts/get') {
@@ -2325,23 +2691,47 @@ export function mountRemoteMcpAndOAuthRoutes(
     if (method === 'resources/list') {
       return reply({
         resources: mcpServer.listResources({ grantedScopes }),
-        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'private' } : {}),
+        ...(stateless ? { ttlMs: PRIVATE_LIST_TTL_MS, cacheScope: 'private' } : {}),
+      });
+    }
+    if (method === 'resources/templates/list') {
+      return reply({
+        resourceTemplates: [],
+        ...(stateless ? { ttlMs: PRIVATE_LIST_TTL_MS, cacheScope: 'private' } : {}),
       });
     }
     if (method === 'resources/read') {
+      const requestedUri = String(params.uri || '');
       try {
-        const resourceResult = await mcpServer.readResource(String(params.uri || ''), {
+        const resourceResult = await mcpServer.readResource(requestedUri, {
           expectedGrantGeneration: claims.grant_generation,
           grantedScopes,
         });
-        return reply(resourceResult);
+        const isPublicUiResource = requestedUri.startsWith('ui://');
+        return reply({
+          ...resourceResult,
+          ...(stateless
+            ? {
+                ttlMs: isPublicUiResource ? 3_600_000 : 60_000,
+                cacheScope: isPublicUiResource ? 'public' : 'private',
+              }
+            : {}),
+        });
       } catch (error) {
         if (error instanceof MemoryMcpError && (error.status === 401 || error.code === 'INSUFFICIENT_SCOPE')) {
           throw error;
         }
         if (error instanceof MemoryMcpError) {
           const code = error.code === 'RESOURCE_NOT_FOUND' ? -32602 : -32000;
-          return res.json({ jsonrpc: '2.0', id: requestId, error: { code, message: error.message } });
+          return res.json({
+            jsonrpc: '2.0',
+            id: requestId,
+            error: {
+              code,
+              message: error.message,
+              ...(error.code === 'RESOURCE_NOT_FOUND' && requestedUri ? { data: { uri: requestedUri } } : {}),
+            },
+          });
         }
         throw error;
       }
@@ -2381,13 +2771,14 @@ export function mountRemoteMcpAndOAuthRoutes(
       return { decisionType: 'review', decisionRound: String(resObj.approvalUrl ?? '') };
     };
 
+    const lineage = connectorLineageGeneration(connectorEntry);
     const inputDigest = createHash('sha256').update(canonicalJson(toolArgs)).digest('hex');
     const continuationKey = createHash('sha256')
       .update(
         canonicalJson({
           ownerDid: connectorEntry.ownerDid,
           actorSpiffeId: connectorEntry.spiffeId,
-          grantGeneration: claims.grant_generation,
+          grantGeneration: lineage,
           toolName,
           inputDigest,
         }),
@@ -2414,7 +2805,7 @@ export function mountRemoteMcpAndOAuthRoutes(
           !stored ||
           stored.ownerDid !== connectorEntry.ownerDid ||
           stored.actorSpiffeId !== connectorEntry.spiffeId ||
-          stored.grantGeneration !== claims.grant_generation
+          stored.grantGeneration !== lineage
         ) {
           if (action === 'decline' || action === 'cancel') {
             const declined = {
@@ -2505,6 +2896,24 @@ export function mountRemoteMcpAndOAuthRoutes(
           structuredContent: live,
         });
       } catch (error) {
+        if (
+          error instanceof MemoryMcpError &&
+          error.code === 'INSUFFICIENT_SCOPE' &&
+          (connectorEntry.verifiedOrigin === 'https://chatgpt.com' ||
+            (registeredClient?.registrationKind === 'cimd' &&
+              registeredClient.verifiedOrigin === 'https://chatgpt.com'))
+        ) {
+          const metaUrl = `${resolveSafeBaseUrl(oauthIssuer, req)}/.well-known/oauth-protected-resource`;
+          return reply({
+            isError: true,
+            content: [{ type: 'text', text: error.message }],
+            _meta: {
+              'mcp/www_authenticate': [
+                formatInsufficientScopeWwwAuthenticate(metaUrl, error.requiredScope, error.message, 'openai'),
+              ],
+            },
+          });
+        }
         if (!(error instanceof MemoryMcpError) || error.status === 401 || error.code === 'INSUFFICIENT_SCOPE') {
           throw error;
         }
@@ -2526,10 +2935,37 @@ export function mountRemoteMcpAndOAuthRoutes(
         signal: controller.signal,
       });
     } catch (error) {
-      // Auth (401) and OAuth insufficient_scope (403 Bearer challenge) propagate as HTTP errors.
+      // ChatGPT requires a 200 tool result carrying `_meta["mcp/www_authenticate"]` to trigger linking UI.
+      if (
+        error instanceof MemoryMcpError &&
+        error.code === 'INSUFFICIENT_SCOPE' &&
+        (connectorEntry.verifiedOrigin === 'https://chatgpt.com' ||
+          (registeredClient?.registrationKind === 'cimd' &&
+            registeredClient.verifiedOrigin === 'https://chatgpt.com'))
+      ) {
+        const metaUrl = `${resolveSafeBaseUrl(oauthIssuer, req)}/.well-known/oauth-protected-resource`;
+        return reply({
+          isError: true,
+          content: [{ type: 'text', text: error.message }],
+          _meta: {
+            'mcp/www_authenticate': [
+              formatInsufficientScopeWwwAuthenticate(metaUrl, error.requiredScope, error.message, 'openai'),
+            ],
+          },
+        });
+      }
+      // Auth (401) and OAuth insufficient_scope (403 Bearer challenge) propagate as HTTP errors for other clients.
+      // Unknown tool names return a protocol-level JSON-RPC -32602 error.
       // Wallet decisions, collection access, and field-level validation stay inside tool results.
       if (!(error instanceof MemoryMcpError) || error.status === 401 || error.code === 'INSUFFICIENT_SCOPE') {
         throw error;
+      }
+      if (error.code === 'UNKNOWN_TOOL') {
+        return res.status(stateless ? 400 : 200).json({
+          jsonrpc: '2.0',
+          id: requestId,
+          error: { code: -32602, message: error.message },
+        });
       }
       return reply({
         isError: true,
@@ -2556,7 +2992,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         continuationKey,
         ownerDid: connectorEntry.ownerDid,
         actorSpiffeId: connectorEntry.spiffeId,
-        grantGeneration: claims.grant_generation,
+        grantGeneration: lineage,
         toolName,
         inputDigest,
         jobId: output.jobId,
@@ -2653,6 +3089,40 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   });
 
+  // SEP-2127 MCP Server Card at <mcp-url>/server-card (plus .well-known alias)
+  const serveServerCard = (req: Request, res: Response) => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Accept, Content-Type');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    return res.json(buildMcpServerCard(baseUrl));
+  };
+  app.options('/mcp/server-card', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Accept, Content-Type');
+    return res.status(204).end();
+  });
+  app.get('/mcp/server-card', serveServerCard);
+  app.options('/.well-known/mcp/server-card.json', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Accept, Content-Type');
+    return res.status(204).end();
+  });
+  app.get('/.well-known/mcp/server-card.json', serveServerCard);
+
+  // Canonical Agent Skill (SKILL.md, agentskills.io format)
+  app.get('/mcp/skill/SKILL.md', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="SKILL.md"');
+    return res.send(BRIAND_AGENT_SKILL_MD);
+  });
+
   app.options('/mcp/tools/:toolName', handleMcpOptions);
   app.post('/mcp/tools/:toolName', mcpJsonMiddleware, async (req, res) => {
     const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
@@ -2672,7 +3142,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       const bearer = extractBearerOnly(req);
       if (!bearer) {
         const resourceMetadataUrl = `${baseUrl}/.well-known/oauth-protected-resource`;
-        res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${resourceMetadataUrl}"`);
+        res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${resourceMetadataUrl}", scope="memory:read"`);
         return res.status(401).json({
           error: 'unauthorized',
           error_description: 'Missing OAuth 2.1 Bearer access token.',
@@ -2710,6 +3180,13 @@ export function mountRemoteMcpAndOAuthRoutes(
   });
 
   // Personal Pre-Authenticated MCP URLs & ChatGPT OpenAPI Action Endpoints (/mcp/c/:connectorToken)
+  // Usage is measured per UTC day and per connector entry (never logging token or URL path).
+  const recordLegacyHit = (entryId: string | undefined, routeKind: LegacyMcpUrlRouteKind) => {
+    registry.staging.recordLegacyUrlUsage(entryId || 'unauthenticated', routeKind);
+  };
+  app.locals.getLegacyMcpUrlUsage = (opts?: { sinceDayUtc?: string; entryId?: string }) =>
+    registry.staging.listLegacyUrlUsage(opts);
+
   app.options('/mcp/c/:connectorToken', handleMcpOptions);
   app.options('/mcp/c/:connectorToken/openapi.json', handleMcpOptions);
   app.options('/mcp/c/:connectorToken/tools/:toolName', handleMcpOptions);
@@ -2722,37 +3199,56 @@ export function mountRemoteMcpAndOAuthRoutes(
         error_description: 'Request Origin is not allowed for MCP requests.',
       });
     }
+    let recorded = false;
     try {
       checkMcpRateLimit(`mcp-c-get:${req.ip || 'unknown'}`, 600);
       const token = String(req.params.connectorToken || '').trim();
-      await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      const verified = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      recordLegacyHit(verified.connectorEntry.entryId, 'mcp');
+      recorded = true;
       res.setHeader('Allow', 'POST, DELETE, OPTIONS');
       return res.status(405).json({
         error: 'method_not_allowed',
         error_description: 'SSE GET stream is not used; send JSON-RPC requests via POST.',
       });
     } catch (err) {
+      if (!recorded) recordLegacyHit(undefined, 'mcp');
       return sendMcpErrorResponse(req, res, err, baseUrl, 'Invalid or revoked connector URL.');
     }
   });
 
-  app.delete('/mcp/c/:connectorToken', (req, res) => {
+  app.delete('/mcp/c/:connectorToken', async (req, res) => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
     if (!applyMcpCorsAndCheckOrigin(req, res)) {
       return res.status(403).json({
         error: 'invalid_origin',
         error_description: 'Request Origin is not allowed for MCP requests.',
       });
     }
+    try {
+      const token = String(req.params.connectorToken || '').trim();
+      const verified = token ? await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`) : undefined;
+      recordLegacyHit(verified?.connectorEntry.entryId, 'mcp');
+    } catch {
+      recordLegacyHit(undefined, 'mcp');
+    }
     return res.status(204).end();
   });
 
   app.post('/mcp/c/:connectorToken', mcpJsonMiddleware, async (req, res) => {
     const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    let recorded = false;
     try {
       checkMcpRateLimit(`mcp-c:${req.ip || 'unknown'}`, 600);
       const token = String(req.params.connectorToken || '').trim();
-      return await dispatchMcpRequest(req, res, token, baseUrl);
+      return await dispatchMcpRequest(req, res, token, baseUrl, {
+        onVerified: entry => {
+          recordLegacyHit(entry.entryId, 'mcp');
+          recorded = true;
+        },
+      });
     } catch (err) {
+      if (!recorded) recordLegacyHit(undefined, 'mcp');
       return sendMcpErrorResponse(req, res, err, baseUrl);
     }
   });
@@ -2765,16 +3261,20 @@ export function mountRemoteMcpAndOAuthRoutes(
         error_description: 'Request Origin is not allowed for MCP requests.',
       });
     }
+    let recorded = false;
     try {
       checkMcpRateLimit(`mcp-openapi:${req.ip || 'unknown'}`, 60);
       const token = String(req.params.connectorToken || '').trim();
       const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      recordLegacyHit(connectorEntry.entryId, 'openapi');
+      recorded = true;
       const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
       return res.json(buildOpenApiSpecForConnector(baseUrl, token, connectorEntry, {
         grantedScopes,
         background: Boolean(options.background),
       }));
     } catch (err) {
+      if (!recorded) recordLegacyHit(undefined, 'openapi');
       return sendMcpErrorResponse(req, res, err, baseUrl, 'Invalid or revoked connector OpenAPI URL.');
     }
   });
@@ -2809,10 +3309,13 @@ export function mountRemoteMcpAndOAuthRoutes(
         error_description: 'Request Origin is not allowed for MCP requests.',
       });
     }
+    let recorded = false;
     try {
       checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
       const token = String(req.params.connectorToken || '').trim();
-      const { claims } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      recordLegacyHit(connectorEntry.entryId, 'bundle');
+      recorded = true;
       const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
       const visibleTools = listVisibleMcpTools({
         grantedScopes,
@@ -2825,6 +3328,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       res.setHeader('Content-Length', String(zipBuf.length));
       return res.status(200).send(zipBuf);
     } catch (err) {
+      if (!recorded) recordLegacyHit(undefined, 'bundle');
       return sendMcpErrorResponse(req, res, err, baseUrl, 'Invalid or revoked connector bundle URL.');
     }
   };
@@ -2858,6 +3362,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         if (!res.writableEnded) controller.abort();
       };
       res.on('close', onClose);
+      let recorded = false;
       try {
         checkMcpRateLimit(`mcp-tool:${req.ip || 'unknown'}`, 600);
         const token = String(req.params.connectorToken || '').trim();
@@ -2866,6 +3371,8 @@ export function mountRemoteMcpAndOAuthRoutes(
           token,
           `${baseUrl}/mcp`,
         );
+        recordLegacyHit(connectorEntry.entryId, 'tool');
+        recorded = true;
         checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
         checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
         const mcpServer = await registry.getServerForConnector(
@@ -2883,6 +3390,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         });
         return res.json(output);
       } catch (err) {
+        if (!recorded) recordLegacyHit(undefined, 'tool');
         return sendMcpErrorResponse(req, res, err, baseUrl, 'Tool execution failed.');
       } finally {
         res.off('close', onClose);
@@ -2918,14 +3426,15 @@ export function mountRemoteMcpAndOAuthRoutes(
       for (const conn of connectors) {
         if (!conn.revokedAt) {
           connections[conn.clientId] = publicSetup;
+          const lineage = connectorLineageGeneration(conn);
           const pendingJobs = options.background
-            ? options.background.coordinator.jobs.actorJobs(ownerDid, conn.spiffeId).length
+            ? options.background.coordinator.jobs.actorJobs(ownerDid, conn.spiffeId, lineage).length
             : 0;
           const ownedApps = options.background
             ? ownerApps.filter(app =>
                 options.background!.connectorOwnsApp(
                   ownerDid,
-                  { channel: 'mcp', actorId: conn.spiffeId, grantGeneration: conn.grantGeneration },
+                  { channel: 'mcp', actorId: conn.spiffeId, grantGeneration: conn.grantGeneration, lineageGeneration: lineage },
                   app,
                 ),
               ).length
@@ -2983,6 +3492,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         ownerDid,
         clientId: String(body.clientId || 'claude-code'),
         displayName: String(body.displayName || body.clientId || 'Claude Code'),
+        mode: 'replace',
         allowedProtocols: requestedProtocols,
         allowedMemoryScopes: Array.isArray(body.allowedMemoryScopes)
           ? (body.allowedMemoryScopes.map(String) as ConnectorMemoryScope[])
@@ -3117,6 +3627,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         ownerDid,
         clientId,
         displayName,
+        mode: 'replace',
         allowedProtocols:
           session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI],
         allowedMemoryScopes: meta?.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],

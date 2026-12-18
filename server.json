@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "app.briand/mcp",
+  "title": "Briand",
+  "description": "Personal AI memory, encrypted Enbox collections, and wallet-connected personal apps.",
+  "repository": {
+    "url": "https://github.com/briand-app/briand",
+    "source": "github"
+  },
+  "version": "2.0.0",
+  "websiteUrl": "https://briand.app",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://api.briand.app/mcp"
+    }
+  ]
+}

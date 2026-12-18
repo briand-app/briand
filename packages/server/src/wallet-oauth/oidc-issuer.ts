@@ -16,6 +16,7 @@ import {
   matchesRegisteredRedirectUri,
   MINIMAL_INITIAL_OAUTH_SCOPES,
   normalizeAndValidateOAuthScopes,
+  OAUTH_ADVERTISED_SCOPES,
   OAuthEnrollmentError,
   OAUTH_SUPPORTED_SCOPES,
   resolveOwnerApprovedOAuthScopes,
@@ -27,6 +28,7 @@ export {
   DEFAULT_OAUTH_SCOPES,
   MINIMAL_INITIAL_OAUTH_SCOPES,
   normalizeAndValidateOAuthScopes,
+  OAUTH_ADVERTISED_SCOPES,
   OAUTH_SUPPORTED_SCOPES,
   resolveOwnerApprovedOAuthScopes,
 };
@@ -560,7 +562,7 @@ export class OAuthIssuer {
       resource: `${effective}/mcp`,
       authorization_servers: [effective],
       bearer_methods_supported: ['header'],
-      scopes_supported: [...OAUTH_SUPPORTED_SCOPES],
+      scopes_supported: [...OAUTH_ADVERTISED_SCOPES],
     };
   }
 
@@ -579,7 +581,7 @@ export class OAuthIssuer {
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none'],
-      scopes_supported: [...OAUTH_SUPPORTED_SCOPES],
+      scopes_supported: [...OAUTH_ADVERTISED_SCOPES],
       client_id_metadata_document_supported: true,
       // Every authorization response carries `iss` (RFC 9207), so clients can tell issuers apart.
       authorization_response_iss_parameter_supported: true,
@@ -801,16 +803,28 @@ export class OAuthIssuer {
 
     const ownerSelectedScopes =
       input.approvedScopes ?? completed.ownerConsent?.approvedScopes ?? completed.connectorMeta?.approvedScopes;
+    const existingConnector = this.connectController.getConnectorByClient(session.ownerDid, client.clientId);
+    const isUpgrade = Boolean(existingConnector && !existingConnector.revokedAt);
+    const mergedRequestedScopes = isUpgrade && existingConnector?.grantedScopes?.length
+      ? Array.from(new Set([...existingConnector.grantedScopes, ...binding.requestedScopes]))
+      : binding.requestedScopes;
     const effectiveScopes = resolveOwnerApprovedOAuthScopes({
-      requestedScopes: binding.requestedScopes,
+      requestedScopes: mergedRequestedScopes,
       ownerSelectedScopes,
     });
+    const explicitMemoryScopes = Boolean(
+      completed.ownerConsent?.allowedMemoryScopes?.length ||
+      completed.connectorMeta?.allowedMemoryScopes?.length ||
+      input.allowedMemoryScopes?.length,
+    );
 
     const connectorEntry = await this.connectController.upsertConnectorEntry({
       ownerDid: session.ownerDid,
       clientId: client.clientId,
       displayName: client.displayName,
       verifiedOrigin: client.verifiedOrigin,
+      mode: 'upgrade',
+      explicitMemoryScopes,
       allowedProtocols,
       allowedMemoryScopes:
         completed.ownerConsent?.allowedMemoryScopes ??

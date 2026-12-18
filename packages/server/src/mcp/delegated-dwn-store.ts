@@ -10,7 +10,7 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import { DateSort } from '@enbox/dwn-sdk-js';
-import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import { connectorLineageGeneration, type ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { DATA_PROTOCOL_URI, DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol';
 import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
@@ -72,6 +72,16 @@ export interface StagedPreparedDraft {
   updatedAt: string;
 }
 
+export type LegacyMcpUrlRouteKind = 'mcp' | 'openapi' | 'tool' | 'bundle' | 'presigned_authorize';
+
+export interface LegacyMcpUrlUsageRow {
+  dayUtc: string;
+  entryId: string;
+  routeKind: LegacyMcpUrlRouteKind;
+  count: number;
+  updatedAt: string;
+}
+
 /**
  * Durable SQLite store for MCP `memory_propose` / `session_checkpoint` proposals
  * and `record_prepare` drafts. Survives Gateway restarts and tracks owner Confirm/Dismiss verdicts.
@@ -95,6 +105,8 @@ export class PersistentMcpStagingStore {
   private readonly upsertContinuationStmt: StatementSync;
   private readonly selectContinuationStmt: StatementSync;
   private readonly settleContinuationStmt: StatementSync;
+  private readonly incrementLegacyUrlUsageStmt: StatementSync;
+  private readonly listLegacyUrlUsageStmt: StatementSync;
 
 
   constructor(
@@ -172,6 +184,18 @@ export class PersistentMcpStagingStore {
       -- Earlier releases kept plaintext copies of memories, records and chats here.
       -- Connected tools now read the owner's DWN live, so the copies are deleted.
       DROP TABLE IF EXISTS mcp_owner_context;
+
+      -- Aggregate daily counters for legacy credential-bearing MCP URLs.
+      -- Never stores any bearer token or URL path.
+      CREATE TABLE IF NOT EXISTS mcp_legacy_url_usage (
+        day_utc TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        route_kind TEXT NOT NULL,
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(day_utc, entry_id, route_kind)
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_legacy_url_usage_day ON mcp_legacy_url_usage(day_utc DESC);
     `);
 
     const proposalCols = this.db.prepare('PRAGMA table_info(mcp_memory_proposals)').all() as Array<{ name: string }>;
@@ -266,6 +290,20 @@ export class PersistentMcpStagingStore {
       UPDATE mcp_input_continuations
       SET status = ?, outcome_json = ?, updated_at = ?
       WHERE continuation_key = ?
+    `);
+    this.incrementLegacyUrlUsageStmt = this.db.prepare(`
+      INSERT INTO mcp_legacy_url_usage (day_utc, entry_id, route_kind, hit_count, updated_at)
+      VALUES (?, ?, ?, 1, ?)
+      ON CONFLICT(day_utc, entry_id, route_kind) DO UPDATE SET
+        hit_count = mcp_legacy_url_usage.hit_count + 1,
+        updated_at = excluded.updated_at
+    `);
+    this.listLegacyUrlUsageStmt = this.db.prepare(`
+      SELECT day_utc, entry_id, route_kind, hit_count, updated_at
+      FROM mcp_legacy_url_usage
+      WHERE (? IS NULL OR day_utc >= ?)
+        AND (? IS NULL OR entry_id = ?)
+      ORDER BY day_utc DESC, hit_count DESC, entry_id ASC
     `);
   }
 
@@ -716,6 +754,31 @@ export class PersistentMcpStagingStore {
       unknown
     >;
     return this.mapDraftRow(nextRow);
+  }
+
+  /**
+   * Increments the per-day, per-connector counter for legacy credential-bearing MCP URLs
+   * without storing or logging any token or URL path.
+   */
+  recordLegacyUrlUsage(entryId: string, routeKind: LegacyMcpUrlRouteKind): void {
+    const nowIso = new Date(this.now()).toISOString();
+    const dayUtc = nowIso.slice(0, 10);
+    const safeEntryId = entryId.trim().slice(0, 160) || 'unauthenticated';
+    this.incrementLegacyUrlUsageStmt.run(dayUtc, safeEntryId, routeKind, nowIso);
+  }
+
+  /** Returns daily aggregate usage counts for legacy credential-bearing MCP URLs. */
+  listLegacyUrlUsage(options: { sinceDayUtc?: string; entryId?: string } = {}): LegacyMcpUrlUsageRow[] {
+    const since = options.sinceDayUtc?.trim() || null;
+    const entry = options.entryId?.trim() || null;
+    const rows = this.listLegacyUrlUsageStmt.all(since, since, entry, entry) as Array<Record<string, unknown>>;
+    return rows.map(row => ({
+      dayUtc: String(row.day_utc),
+      entryId: String(row.entry_id),
+      routeKind: String(row.route_kind) as LegacyMcpUrlRouteKind,
+      count: Number(row.hit_count) || 0,
+      updatedAt: String(row.updated_at),
+    }));
   }
 }
 
@@ -2417,7 +2480,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       entryId,
       actorSpiffeId,
       idempotencyKey,
-      grantGeneration: context?.grantGeneration ?? entry?.grantGeneration,
+      grantGeneration: context?.grantGeneration ?? (entry ? connectorLineageGeneration(entry) : undefined),
       payloadDigest: context?.payloadDigest,
       record,
     });
@@ -2466,7 +2529,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       entryId: entry?.entryId ?? 'unknown-connector',
       actorSpiffeId: input.actorSpiffeId,
       idempotencyKey: input.idempotencyKey,
-      grantGeneration: input.grantGeneration ?? entry?.grantGeneration,
+      grantGeneration: input.grantGeneration ?? (entry ? connectorLineageGeneration(entry) : undefined),
       payloadDigest: input.payloadDigest,
       protocol: input.protocol,
       path: input.path,

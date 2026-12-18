@@ -278,7 +278,7 @@ export interface ConnectorRegistrationEntry {
   allowedMemoryScopes: ConnectorMemoryScope[];
   /** Owner-approved OAuth operation scopes bound to this connector registration. */
   grantedScopes?: string[];
-  /** Owner-approved access through the account worker for this registration generation. */
+  /** Owner-approved access through the account worker for this connection lineage. */
   moduleAccess?: Record<string, 'read' | 'write'>;
   allowedCapabilities: CapabilityId[];
   fidesPolicy: {
@@ -286,10 +286,19 @@ export interface ConnectorRegistrationEntry {
     taintAdded: FidesTaintLabel[];
   };
   grantGeneration: number;
+  /** Stable connection lineage preserved across OAuth scope upgrades and rotated on revoke/replace. Defaults to `grantGeneration` when absent. */
+  lineageGeneration?: number;
   defaultTtlSeconds: number;
   revokedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Returns the stable connection lineage for continuity checks (apps, jobs, collections, idempotency). */
+export function connectorLineageGeneration(
+  entry: Pick<ConnectorRegistrationEntry, 'grantGeneration' | 'lineageGeneration'>,
+): number {
+  return entry.lineageGeneration ?? entry.grantGeneration;
 }
 
 export interface WorkloadAttestationResult {

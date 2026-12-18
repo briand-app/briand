@@ -297,7 +297,13 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     };
     const elicit1 = (await (await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${regA.access_token}`, 'Content-Type': 'application/json', 'MCP-Protocol-Version': '2026-07-28' },
+      headers: {
+        Authorization: `Bearer ${regA.access_token}`,
+        'Content-Type': 'application/json',
+        'MCP-Protocol-Version': '2026-07-28',
+        'Mcp-Method': 'tools/call',
+        'Mcp-Name': 'record_prepare',
+      },
       body: JSON.stringify({ jsonrpc: '2.0', id: 30, method: 'tools/call', params: { name: 'record_prepare', arguments: declineArgs, _meta: modernMeta } }),
     })).json()) as { result: { resultType: string; inputRequests?: { approve?: { params?: { url?: string } } } } };
     const declineJobId = new URL(elicit1.result.inputRequests?.approve?.params?.url ?? 'https://briand.app/?job=missing').searchParams.get('job');
@@ -307,13 +313,25 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       await until(() => ledger.get(owner, jid).status === 'waiting_permission', () => JSON.stringify(ledger.get(owner, jid)));
       const elicitWaiting = (await (await fetch(`${baseUrl}/mcp`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${regA.access_token}`, 'Content-Type': 'application/json', 'MCP-Protocol-Version': '2026-07-28' },
+        headers: {
+          Authorization: `Bearer ${regA.access_token}`,
+          'Content-Type': 'application/json',
+          'MCP-Protocol-Version': '2026-07-28',
+          'Mcp-Method': 'tools/call',
+          'Mcp-Name': 'record_prepare',
+        },
         body: JSON.stringify({ jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'record_prepare', arguments: declineArgs, _meta: modernMeta } }),
       })).json()) as { result: { resultType: string; inputRequests: { approve: { params: { url: string } } } } };
       assert.equal(elicitWaiting.result.resultType, 'input_required');
       const declined = (await (await fetch(`${baseUrl}/mcp`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${regA.access_token}`, 'Content-Type': 'application/json', 'MCP-Protocol-Version': '2026-07-28' },
+        headers: {
+          Authorization: `Bearer ${regA.access_token}`,
+          'Content-Type': 'application/json',
+          'MCP-Protocol-Version': '2026-07-28',
+          'Mcp-Method': 'tools/call',
+          'Mcp-Name': 'record_prepare',
+        },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 32,
@@ -381,7 +399,13 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     const rotA = (await rotARes.json()) as { access_token: string; refresh_token: string };
     const dupDecline = (await (await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${rotA.access_token}`, 'Content-Type': 'application/json', 'MCP-Protocol-Version': '2026-07-28' },
+      headers: {
+        Authorization: `Bearer ${rotA.access_token}`,
+        'Content-Type': 'application/json',
+        'MCP-Protocol-Version': '2026-07-28',
+        'Mcp-Method': 'tools/call',
+        'Mcp-Name': 'record_prepare',
+      },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 41,

@@ -899,7 +899,10 @@ export class MicroAppService {
         if (filesEntry) modules.push({ ...filesEntry.bundle, paths: protocolPaths(filesEntry.bundle) });
       }
       const initial: PersonalApp = { ...state.previous, schemaVersion: 1, appId: state.appId, name: state.manifest.name, description: state.manifest.description, status: 'building', manifest: state.manifest, createdAt: state.previous?.createdAt ?? createdAt, updatedAt: createdAt, ...(state.previous?.createdByActor || context.lease.job.origin?.actorId ? { createdByActor: state.previous?.createdByActor ?? context.lease.job.origin!.actorId } : {}),
-        ...(!state.previous && context.lease.job.origin?.channel === 'mcp' ? { createdByGeneration: context.lease.job.origin.grantGeneration } : {}) };
+        ...(!state.previous && context.lease.job.origin?.channel === 'mcp' ? {
+          createdByGeneration: context.lease.job.origin.grantGeneration,
+          createdByLineage: context.lease.job.origin.lineageGeneration ?? context.lease.job.origin.grantGeneration,
+        } : {}) };
       if (!state.started) {
         const startedKey = context.lease.job.attempts > 1
           ? `${context.lease.job.id}:app-started:${context.lease.job.attempts}`
@@ -926,6 +929,11 @@ export class MicroAppService {
                 ? { createdByGeneration: existing.createdByGeneration }
                 : initial.createdByGeneration !== undefined
                   ? { createdByGeneration: initial.createdByGeneration }
+                  : {}),
+              ...(existing?.createdByLineage !== undefined
+                ? { createdByLineage: existing.createdByLineage }
+                : initial.createdByLineage !== undefined
+                  ? { createdByLineage: initial.createdByLineage }
                   : {}),
               buildJobId: context.lease.job.id,
             };

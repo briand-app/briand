@@ -1,0 +1,9 @@
+{
+  "name": "briand",
+  "displayName": "Briand Memory & Enbox Data",
+  "version": "1.0.0",
+  "description": "Connect Claude Code to Briand on Enbox: Agent Skill (SKILL.md) plus opt-in automatic memory recall and session capture hooks.",
+  "homepage": "https://briand.app",
+  "repository": "https://github.com/briand-app/briand",
+  "license": "AGPL-3.0"
+}

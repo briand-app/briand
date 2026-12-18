@@ -7,6 +7,7 @@ export interface ReviewDraftState {
   data: Record<string, unknown>;
   recordId?: string;
   parentContextId?: string;
+  fileLinks?: Record<string, { kind: 'file' | 'attachment'; recordId: string; name?: string }>;
   allFields: boolean;
   showAllSummary?: boolean;
 }

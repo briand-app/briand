@@ -179,7 +179,7 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
       assert.equal(body.result.protocolVersion, version);
     }
 
-    // Stateless 2026-07-28 discovery + tools/list + tools/call
+    // Stateless 2026-07-28 discovery (both modern with _meta and unversioned probe get resultType: complete)
     const discoverRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
@@ -188,13 +188,38 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
         'MCP-Protocol-Version': '2026-07-28',
         'Mcp-Method': 'server/discover',
       },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'server/discover' }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'server/discover',
+        params: {
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+        },
+      }),
     });
     assert.equal(discoverRes.status, 200);
     const discoverBody = (await discoverRes.json()) as { id: number; result: { resultType: string; supportedVersions: string[] } };
     assert.equal(discoverBody.id, 0);
     assert.equal(discoverBody.result.resultType, 'complete');
     assert.ok(discoverBody.result.supportedVersions.includes('2026-07-28'));
+
+    const unversionedDiscoverRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${refreshed.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'disc-bare', method: 'server/discover' }),
+    });
+    assert.equal(unversionedDiscoverRes.status, 200);
+    const unversionedDiscoverBody = (await unversionedDiscoverRes.json()) as {
+      result: { resultType: string; _meta?: Record<string, unknown> };
+    };
+    assert.equal(unversionedDiscoverBody.result.resultType, 'complete');
+    assert.ok(unversionedDiscoverBody.result._meta?.['io.modelcontextprotocol/serverInfo']);
 
     // Unknown RPC method rejected with -32601 BEFORE tool lookup, preserving id 0
     const unknownMethodRes = await fetch(`${baseUrl}/mcp`, {
@@ -207,7 +232,7 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     assert.equal(unknownBody.id, 0);
     assert.equal(unknownBody.error.code, -32601);
 
-    // Unsupported MCP-Protocol-Version returns HTTP 400 -32020 with supportedVersions
+    // Unsupported MCP-Protocol-Version returns HTTP 400 -32022 with { requested, supported }
     const badVersionRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
@@ -218,11 +243,11 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
       body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'ping' }),
     });
     assert.equal(badVersionRes.status, 400);
-    const badVersionBody = (await badVersionRes.json()) as { id: number; error: { code: number; data: { reason: string; supportedVersions: string[] } } };
+    const badVersionBody = (await badVersionRes.json()) as { id: number; error: { code: number; data: { requested: string; supported: string[] } } };
     assert.equal(badVersionBody.id, 9);
-    assert.equal(badVersionBody.error.code, -32020);
-    assert.equal(badVersionBody.error.data.reason, 'UnsupportedProtocolVersion');
-    assert.ok(badVersionBody.error.data.supportedVersions.includes('2026-07-28'));
+    assert.equal(badVersionBody.error.code, -32022);
+    assert.equal(badVersionBody.error.data.requested, '2099-01-01');
+    assert.ok(badVersionBody.error.data.supported.includes('2026-07-28'));
 
     // Mcp-Method and Mcp-Name mismatch return HTTP 400 -32020 HeaderMismatch and invoke zero tools
     const methodMismatch = await fetch(`${baseUrl}/mcp`, {

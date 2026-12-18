@@ -1268,6 +1268,76 @@ export class WalletTransactionStore {
   }
 
   /**
+   * Read-only cryptographic verification of the wallet callback owner DID without
+   * consuming the transaction or burning an attempt, used to pre-fill scope upgrades
+   * on the consent screen when no Briand browser session cookie is present.
+   */
+  async peekCallbackOwnerDid(transactionId: string): Promise<string | undefined> {
+    let snapshot: {
+      payload: EncryptedTransactionPayload;
+      responseJwe: string;
+      responsePrivateKey: Jwk;
+      walletEpk: Jwk;
+    } | undefined;
+    try {
+      snapshot = this.runTransaction(decisionTime => {
+        const row = this.db
+          .prepare(`SELECT status, expires_at, encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
+          .get(transactionId) as Record<string, unknown> | undefined;
+        if (!row || String(row.status) !== 'callback_received' || Number(row.expires_at) <= decisionTime || !row.encrypted_payload) {
+          return undefined;
+        }
+        const payload = this.decryptPayload(transactionId, row.encrypted_payload as Uint8Array);
+        if (!payload.secrets?.responseJwe || !payload.secrets?.responsePrivateKey || !payload.secrets?.walletEpk) {
+          return undefined;
+        }
+        return {
+          payload,
+          responseJwe: payload.secrets.responseJwe,
+          responsePrivateKey: payload.secrets.responsePrivateKey,
+          walletEpk: payload.secrets.walletEpk,
+        };
+      });
+    } catch {
+      return undefined;
+    }
+    if (!snapshot) return undefined;
+    try {
+      const { payload, responseJwe, responsePrivateKey, walletEpk } = snapshot;
+      const expected = {
+        clientDid: payload.request.clientDid,
+        nonce: payload.request.nonce,
+        state: payload.request.state,
+        handshakeKey: walletEpk,
+        ...(payload.expectedOwnerDid ? { providerDid: payload.expectedOwnerDid } : {}),
+      };
+      if (payload.mode === 'authenticate') {
+        const authRes = await openAuthenticationResponse({ jwe: responseJwe, recipientPrivateKey: responsePrivateKey, expected });
+        const proof = await verifyOwnerAuthenticationProof({
+          proof: authRes.authenticationProof,
+          request: payload.request,
+          providerDid: authRes.providerDid,
+          expected: { audience: payload.audience, challenge: payload.challenge },
+          resolver: this.didResolver,
+        });
+        return proof.subject;
+      }
+      const connectRes = await openResponse({ jwe: responseJwe, recipientPrivateKey: responsePrivateKey, expected });
+      if (!connectRes.authenticationProof) return undefined;
+      const proof = await verifyOwnerAuthenticationProof({
+        proof: connectRes.authenticationProof,
+        request: payload.request,
+        providerDid: connectRes.providerDid,
+        expected: { audience: payload.audience, challenge: payload.challenge },
+        resolver: this.didResolver,
+      });
+      return proof.subject;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Durably reserves 1 of 5 verification attempts in SQLite BEFORE async JWE decryption.
    * Does NOT consume an attempt when `status === 'awaiting_wallet'` (409 `connect-response-pending`).
    */

@@ -787,7 +787,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
           name: 'memory_propose',
           arguments: {
             content: 'Uses @enbox/connect v0.1.29 relay transport for OAuth 2.1 MCP enrollment.',
-            category: 'Project',
+            category: 'project',
             kind: 'fact',
             idempotencyKey: 'e2e-prop-1',
           },

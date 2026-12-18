@@ -949,7 +949,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(afterSync.moduleAccess?.['https://enbox.id/modules/watchlist'], undefined);
     const readRequest = await fetch(`${legacyPersonalMcpUrl}/tools/record_search`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ protocol: 'watchlist', path: 'watchlist', idempotencyKey: 'read-after-sync' }),
+      body: JSON.stringify({ protocol: 'watchlist', path: 'watchlist' }),
     });
     assert.equal(readRequest.status, 200);
     const pendingRead = await readRequest.json();

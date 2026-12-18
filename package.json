@@ -32,6 +32,7 @@
     "build:web": "bun run --filter @briand/web build:pages",
     "start": "bun run --filter @briand/server start",
     "test": "bun run --filter @briand/server test",
+    "test:mcp-conformance": "node --import tsx scripts/mcp-conformance.ts",
     "test:e2e": "playwright test",
     "test:microapps": "playwright test --config playwright.microapps.config.ts",
     "test:sw": "playwright test --config playwright.sw.config.ts",
@@ -40,11 +41,12 @@
     "clean": "rm -rf apps/web/dist .turbo packages/*/.turbo apps/*/.turbo"
   },
   "devDependencies": {
-    "@briand/server": "workspace:*",
     "@briand/microapp-runtime": "workspace:*",
     "@briand/modules": "workspace:*",
+    "@briand/server": "workspace:*",
     "@briand/shared": "workspace:*",
     "@briand/web": "workspace:*",
+    "@modelcontextprotocol/conformance": "0.2.0",
     "@playwright/test": "^1.56.1",
     "@types/node": "^22.19.0",
     "concurrently": "^9.2.1",

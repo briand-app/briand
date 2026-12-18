@@ -10,6 +10,7 @@ import { TurnError } from './inference-turns.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
+import { connectorLineageGeneration } from '@briand/shared/capability-contract';
 import { MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
 import { issueFileSelectionHandle } from './mcp/file-selection.js';
 import type { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
@@ -216,11 +217,33 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
   // One request's records are decided together; the single-review form is kept for older tabs.
   const reviewDecision = (value: unknown): ReviewDecision => {
     if (!isRecord(value)) throw new TurnError(400, 'Invalid review decision.');
-    exact(value, ['reviewId', 'verdict', 'data', 'recordId', 'parentContextId']);
+    exact(value, ['reviewId', 'verdict', 'data', 'recordId', 'parentContextId', 'fileLinks']);
     if (!['approved', 'dismissed'].includes(value.verdict as string) || (value.data !== undefined && !isRecord(value.data))) throw new TurnError(400, 'Invalid review decision.');
-    return { reviewId: string(value.reviewId, 'review ID'), verdict: value.verdict as ReviewDecision['verdict'], ...(value.data ? { data: value.data as Record<string, unknown> } : {}),
+    let fileLinks: ReviewDecision['fileLinks'];
+    if (value.fileLinks !== undefined) {
+      if (!Array.isArray(value.fileLinks) || value.fileLinks.length > 8) {
+        throw new TurnError(400, 'Provide at most 8 file attachments per review.');
+      }
+      fileLinks = value.fileLinks.map(raw => {
+        if (!isRecord(raw)) throw new TurnError(400, 'Invalid file attachment choice.');
+        exact(raw, ['field', 'kind', 'recordId']);
+        const kind = raw.kind === 'attachment' ? 'attachment' : raw.kind === 'file' ? 'file' : undefined;
+        if (!kind) throw new TurnError(400, 'Choose file attachment kind "file" or "attachment".');
+        return {
+          field: string(raw.field, 'file field', 80),
+          kind,
+          recordId: string(raw.recordId, 'file record ID', 256),
+        };
+      });
+    }
+    return {
+      reviewId: string(value.reviewId, 'review ID'),
+      verdict: value.verdict as ReviewDecision['verdict'],
+      ...(value.data ? { data: value.data as Record<string, unknown> } : {}),
       ...(value.recordId === undefined ? {} : { recordId: string(value.recordId, 'record ID') }),
-      ...(value.parentContextId === undefined ? {} : { parentContextId: string(value.parentContextId, 'parent context ID', 600) }) };
+      ...(value.parentContextId === undefined ? {} : { parentContextId: string(value.parentContextId, 'parent context ID', 600) }),
+      ...(fileLinks?.length ? { fileLinks } : {}),
+    };
   };
   router.post('/reviews', async (req, res) => {
     exact(req.body, ['decisions', 'requestId']);
@@ -228,7 +251,7 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     res.json({ reviews: await workspace.decideReviews(owner(req), req.body.decisions.map(reviewDecision), string(req.body.requestId, 'request ID', 160)) });
   });
   router.post('/reviews/:id', async (req, res) => {
-    exact(req.body, ['verdict', 'data', 'requestId', 'recordId', 'parentContextId']);
+    exact(req.body, ['verdict', 'data', 'requestId', 'recordId', 'parentContextId', 'fileLinks']);
     const { requestId, ...decision } = req.body;
     const [review] = await workspace.decideReviews(owner(req), [reviewDecision({ ...decision, reviewId: req.params.id })], string(requestId, 'request ID', 160));
     res.json({ review });
@@ -304,7 +327,7 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
       : createHash('sha256').update(`briand-mcp-version-v1:${ownerDid}`).digest('hex');
     const issued = issueFileSelectionHandle(
       secret,
-      { ownerDid, actorId: connector.spiffeId, grantGeneration: connector.grantGeneration },
+      { ownerDid, actorId: connector.spiffeId, grantGeneration: connectorLineageGeneration(connector) },
       { kind, targetRecordId: recordId, name, mediaType, byteLength, sha256, ttlMs: ttlSeconds * 1000 },
     );
     res.json({

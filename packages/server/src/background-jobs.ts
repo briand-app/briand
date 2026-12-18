@@ -343,6 +343,7 @@ export class BackgroundJobLedger {
           channel: input.origin.channel,
           actorId: input.origin.actorId,
           ...(input.origin.grantGeneration !== undefined ? { grantGeneration: input.origin.grantGeneration } : {}),
+          ...(input.origin.lineageGeneration !== undefined ? { lineageGeneration: input.origin.lineageGeneration } : {}),
           ...(Array.isArray(input.origin.grantedScopes)
             ? {
                 grantedScopes: [...new Set(
@@ -359,6 +360,7 @@ export class BackgroundJobLedger {
           channel: sanitizedOrigin.channel,
           actorId: sanitizedOrigin.actorId,
           ...(sanitizedOrigin.grantGeneration !== undefined ? { grantGeneration: sanitizedOrigin.grantGeneration } : {}),
+          ...(sanitizedOrigin.lineageGeneration !== undefined ? { lineageGeneration: sanitizedOrigin.lineageGeneration } : {}),
         }
       : undefined;
     const payload = { title, input: input.input ?? null, ...(sanitizedOrigin ? { origin: sanitizedOrigin } : {}), ...(input.parentId ? { parentId: input.parentId } : {}) };
@@ -529,9 +531,17 @@ export class BackgroundJobLedger {
       return count;
     });
   }
-  actorJobs(owner: string, actorId: string): string[] {
+  actorJobs(owner: string, actorId: string, lineageGeneration?: number): string[] {
     const rows = this.db.prepare("SELECT * FROM background_jobs WHERE owner_did=? AND status IN ('queued','running','waiting_permission','waiting_review','waiting_configuration')").all(owner) as Row[];
-    return rows.filter(row => this.unseal(owner, row.id, 'payload', row.payload).origin?.actorId === actorId).map(row => row.id);
+    return rows.filter(row => {
+      const origin = this.unseal(owner, row.id, 'payload', row.payload).origin;
+      if (origin?.actorId !== actorId) return false;
+      if (lineageGeneration !== undefined) {
+        const jobLineage = origin.lineageGeneration ?? origin.grantGeneration;
+        if (jobLineage !== undefined && jobLineage !== lineageGeneration) return false;
+      }
+      return true;
+    }).map(row => row.id);
   }
   private referenceDigest(owner: string, reference: string): string {
     return createHmac('sha256', this.key).update(`${owner}\0${reference}`).digest('hex');
