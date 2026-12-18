@@ -78,8 +78,8 @@ export async function collectConversationTraces(
       : Promise.resolve([] as AnyTraceRecord[]),
   ]);
   const merged = new Map<string, AnyTraceRecord>();
-  for (const r of convRuns) merged.set(r.traceId || r.id || `${merged.size}`, r);
-  for (const t of globalTraces) merged.set(t.traceId || t.id || `${merged.size}`, t);
+  for (const r of Array.isArray(convRuns) ? convRuns : []) merged.set(r.traceId || r.id || `${merged.size}`, r);
+  for (const t of Array.isArray(globalTraces) ? globalTraces : []) merged.set(t.traceId || t.id || `${merged.size}`, t);
   const all = [...merged.values()];
 
   const messageIds = new Set(messages.map(m => m.id));

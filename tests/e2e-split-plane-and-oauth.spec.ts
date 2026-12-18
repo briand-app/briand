@@ -736,7 +736,7 @@ test('Unified InboxPanel aggregates worker proposals, connector suggestions, mod
   await connectorCard.getByRole('button', { name: 'Approve & Save' }).click();
   await expect(connectorCard).toHaveCount(0);
   expect(records.memory).toHaveLength(3);
-  await draftCard.getByRole('button', { name: 'Approve & Save' }).click();
+  await draftCard.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(draftCard).toHaveCount(0);
   expect(savedProtocolRecords).toHaveLength(1);
   expect(savedProtocolRecords[0].data.title).toBe('Audit webhook HMAC rotation');

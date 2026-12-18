@@ -25,8 +25,8 @@ async function fixture(page:Page,mismatched=false){
 async function openUsage(page:Page){await page.goto('/');await page.locator('.app-shell').waitFor({state:'visible'});const menu=page.getByRole('button',{name:'Open navigation',exact:true});if(await menu.isVisible())await menu.click();await page.getByRole('button',{name:'Settings and identity'}).click();}
 
 test('shows own-account reported usage, unknown values, raw statistics and loaded-page export',async({page})=>{
- const requests=await fixture(page);await openUsage(page);const panel=page.getByRole('region',{name:'Your inference usage'});
- await expect(panel.getByRole('heading',{name:'Your inference usage',exact:true})).toBeVisible();
+ const requests=await fixture(page);await openUsage(page);const panel=page.getByRole('region',{name:'AI activity'});
+ await expect(panel.getByRole('heading',{name:'AI activity',exact:true})).toBeVisible();
  await expect(panel.locator('.usage-metric').filter({hasText:'Input tokens'})).toContainText('120');await expect(panel.locator('.usage-metric').filter({hasText:'Output tokens'})).toContainText('30');
  await expect(panel).not.toContainText('Cached input');await expect(panel).not.toContainText('Reported by provider');await expect(panel).not.toContainText('safety');
  await panel.getByRole('button',{name:'Load more calls',exact:true}).click();await expect(panel.locator('.usage-entry')).toHaveCount(2);
@@ -37,6 +37,6 @@ test('shows own-account reported usage, unknown values, raw statistics and loade
 });
 
 test('does not render or export a usage response for a different account',async({page})=>{
- await fixture(page,true);await openUsage(page);const panel=page.getByRole('region',{name:'Your inference usage'});
+ await fixture(page,true);await openUsage(page);const panel=page.getByRole('region',{name:'AI activity'});
  await expect(panel.getByRole('alert')).toContainText('does not match the connected account');await expect(panel).not.toContainText('private/other-account-model');await expect(panel.locator('.usage-entry')).toHaveCount(0);await expect(panel.getByRole('button',{name:'Download loaded JSON'})).toHaveCount(0);
 });
