@@ -329,10 +329,33 @@ export class BackgroundJobLedger {
     const maxAttempts = input.maxAttempts ?? 3;
     if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) throw new BackgroundJobError('Invalid retry limit.', 'INVALID_JOB');
     if (input.origin && (!['site', 'mcp', 'system'].includes(input.origin.channel) || typeof input.origin.actorId !== 'string' || input.origin.actorId.length > 2048)) throw new BackgroundJobError('Invalid job origin.', 'INVALID_JOB');
-    const payload = { title, input: input.input ?? null, ...(input.origin ? { origin: input.origin } : {}), ...(input.parentId ? { parentId: input.parentId } : {}) };
+    const sanitizedOrigin = input.origin
+      ? {
+          channel: input.origin.channel,
+          actorId: input.origin.actorId,
+          ...(input.origin.grantGeneration !== undefined ? { grantGeneration: input.origin.grantGeneration } : {}),
+          ...(Array.isArray(input.origin.grantedScopes)
+            ? {
+                grantedScopes: [...new Set(
+                  input.origin.grantedScopes
+                    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0 && s.length <= 64)
+                    .map(s => s.trim()),
+                )].sort(),
+              }
+            : {}),
+        }
+      : undefined;
+    const hashOrigin = sanitizedOrigin?.channel === 'mcp'
+      ? {
+          channel: sanitizedOrigin.channel,
+          actorId: sanitizedOrigin.actorId,
+          ...(sanitizedOrigin.grantGeneration !== undefined ? { grantGeneration: sanitizedOrigin.grantGeneration } : {}),
+        }
+      : undefined;
+    const payload = { title, input: input.input ?? null, ...(sanitizedOrigin ? { origin: sanitizedOrigin } : {}), ...(input.parentId ? { parentId: input.parentId } : {}) };
     boundedJson(payload);
     if ([...sourceReferences(payload)].some(reference => this.db.prepare('SELECT 1 FROM background_forgotten_sources WHERE owner_did=? AND digest=?').get(owner, this.referenceDigest(owner, reference)))) throw new BackgroundJobError('This source was forgotten. Start a new conversation to save new information.', 'SOURCE_FORGOTTEN', 410);
-    const hash = createHmac('sha256', this.key).update(canonicalJson({ kind: input.kind, input: payload.input, ...(input.origin?.channel === 'mcp' ? { origin: input.origin } : {}) })).digest('hex');
+    const hash = createHmac('sha256', this.key).update(canonicalJson({ kind: input.kind, input: payload.input, ...(hashOrigin ? { origin: hashOrigin } : {}) })).digest('hex');
     const existing = this.db.prepare('SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=?').get(owner, key) as Row | undefined;
     if (existing) {
       if (existing.request_hash !== hash) throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);

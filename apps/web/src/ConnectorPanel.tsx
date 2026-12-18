@@ -150,6 +150,30 @@ interface WalletEnrollChallenge {
   expiresAt: string;
 }
 
+const CONNECTOR_CAPABILITY_OPTIONS: ReadonlyArray<{ scope: string; label: string }> = [
+  { scope: 'memory:read', label: 'Read memories' },
+  { scope: 'memory:propose', label: 'Suggest memories for review' },
+  { scope: 'session:read', label: 'Search chat history' },
+  { scope: 'conversation:sync', label: 'Sync chats to Briand' },
+  { scope: 'module:read', label: 'Read approved collections' },
+  { scope: 'module:prepare', label: 'Prepare saves for review' },
+  { scope: 'apps:manage', label: 'Build private apps' },
+  { scope: 'apps:publish', label: 'Publish apps to the web' },
+  { scope: 'offline_access', label: 'Keep connected (refresh access)' },
+];
+
+const CONNECTOR_MEMORY_KIND_OPTIONS: ReadonlyArray<{ scope: 'fact' | 'preference' | 'decision' | 'constraint' | 'session'; label: string }> = [
+  { scope: 'fact', label: 'Facts & profile' },
+  { scope: 'preference', label: 'Preferences' },
+  { scope: 'decision', label: 'Decisions' },
+  { scope: 'constraint', label: 'Rules & boundaries' },
+  { scope: 'session', label: 'Session history' },
+];
+
+function formatGrantedScopeLabel(scope: string): string {
+  return CONNECTOR_CAPABILITY_OPTIONS.find(item => item.scope === scope)?.label ?? scope;
+}
+
 function formatScopeLabel(scope: string): string {
   switch (scope) {
     case 'decision':
@@ -212,6 +236,8 @@ export function ConnectorPanel({
   const [enrollClientId, setEnrollClientId] = useState('claude-code');
   const [enrollDisplayName, setEnrollDisplayName] = useState('Claude Code');
   const [enrollModules, setEnrollModules] = useState<string[]>([]);
+  const [enrollScopes, setEnrollScopes] = useState<string[]>(['memory:read', 'offline_access']);
+  const [enrollMemoryScopes, setEnrollMemoryScopes] = useState<string[]>(['fact', 'preference', 'decision', 'constraint']);
   const [enrollChallenge, setEnrollChallenge] = useState<WalletEnrollChallenge | null>(null);
   const [enrollSymbols, setEnrollSymbols] = useState<WalletEnrollSymbol[] | null>(null);
   const [enrollReady, setEnrollReady] = useState(false);
@@ -283,6 +309,8 @@ export function ConnectorPanel({
           clientId: preset.clientId,
           displayName: preset.displayName,
           allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+          allowedMemoryScopes: enrollMemoryScopes,
+          grantedScopes: enrollScopes,
         }),
       }, ownerDid);
       setConnectors(prev => {
@@ -540,6 +568,8 @@ export function ConnectorPanel({
           clientId: enrollClientId.trim(),
           displayName: enrollDisplayName.trim() || enrollClientId.trim(),
           allowedProtocols: [ASSISTANT_PROTOCOL_URI, ...enrollModules],
+          allowedMemoryScopes: enrollMemoryScopes,
+          grantedScopes: enrollScopes,
         }),
       });
       setEnrollChallenge(started);
@@ -810,6 +840,49 @@ export function ConnectorPanel({
           <label className="field">Display name<input aria-label="Tool display name" placeholder="Claude Code" value={enrollDisplayName} onChange={e => setEnrollDisplayName(e.target.value)} maxLength={120} /></label>
         </div>
         <details>
+          <summary className="text-button">Permissions &amp; memory kinds</summary>
+          <div className="module-checklist" data-testid="enroll-scope-checklist">
+            {CONNECTOR_CAPABILITY_OPTIONS.map(opt => {
+              const checked = enrollScopes.includes(opt.scope);
+              return <label key={opt.scope} className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => setEnrollScopes(prev => {
+                    if (checked) {
+                      const next = prev.filter(s => s !== opt.scope && !(opt.scope === 'apps:manage' && s === 'apps:publish'));
+                      return next.some(s => s !== 'offline_access') ? next : prev;
+                    }
+                    const next = [...prev, opt.scope];
+                    if (opt.scope === 'apps:publish' && !next.includes('apps:manage')) next.push('apps:manage');
+                    return next;
+                  })}
+                />
+                <span>{opt.label}</span>
+              </label>;
+            })}
+          </div>
+          <div className="module-checklist" data-testid="enroll-memory-kind-checklist">
+            {CONNECTOR_MEMORY_KIND_OPTIONS.map(opt => {
+              const checked = enrollMemoryScopes.includes(opt.scope);
+              return <label key={opt.scope} className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => setEnrollMemoryScopes(prev => {
+                    if (checked) {
+                      const next = prev.filter(s => s !== opt.scope);
+                      return next.length > 0 ? next : prev;
+                    }
+                    return [...prev, opt.scope];
+                  })}
+                />
+                <span>{opt.label}</span>
+              </label>;
+            })}
+          </div>
+        </details>
+        <details>
           <summary className="text-button">Also allow these data modules</summary>
           <div className="module-checklist">
             {PROTOCOL_CATALOG.filter(pack => !isPlatformModule(pack.definition.module)).map(pack => {
@@ -924,7 +997,10 @@ export function ConnectorPanel({
           const accessEntries = Object.entries(conn.moduleAccess ?? {});
           const extraProtocols = conn.allowedProtocols.filter(uri => !conn.moduleAccess?.[uri]);
           return <div className="connection-scope">
-            <div><strong>Can read &amp; suggest:</strong> {conn.allowedMemoryScopes.map(formatScopeLabel).join(', ')}</div>
+            <div><strong>Memory kinds:</strong> {conn.allowedMemoryScopes.map(formatScopeLabel).join(', ')}</div>
+            {conn.grantedScopes && conn.grantedScopes.length > 0 && (
+              <div><strong>Permissions:</strong> {conn.grantedScopes.map(formatGrantedScopeLabel).join(', ')}</div>
+            )}
             {accessEntries.length > 0 && <div className="connection-modules">
               <strong>Collection access:</strong>{' '}
               {accessEntries.map(([uri, access]) => {

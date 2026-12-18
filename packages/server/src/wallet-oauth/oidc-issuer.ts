@@ -14,14 +14,22 @@ import { isReservedModule } from '@briand/shared/reserved-modules';
 import {
   DEFAULT_OAUTH_SCOPES,
   matchesRegisteredRedirectUri,
+  MINIMAL_INITIAL_OAUTH_SCOPES,
   normalizeAndValidateOAuthScopes,
   OAuthEnrollmentError,
   OAUTH_SUPPORTED_SCOPES,
+  resolveOwnerApprovedOAuthScopes,
   WalletConnectController,
   type DnsLookupFn,
 } from './connect-controller.js';
 
-export { DEFAULT_OAUTH_SCOPES, normalizeAndValidateOAuthScopes, OAUTH_SUPPORTED_SCOPES };
+export {
+  DEFAULT_OAUTH_SCOPES,
+  MINIMAL_INITIAL_OAUTH_SCOPES,
+  normalizeAndValidateOAuthScopes,
+  OAUTH_SUPPORTED_SCOPES,
+  resolveOwnerApprovedOAuthScopes,
+};
 import {
   openSecureSqliteDatabase,
   secureSqliteFiles,
@@ -54,7 +62,7 @@ export interface TokenResponse {
   access_token: string;
   token_type: 'Bearer';
   expires_in: number;
-  refresh_token: string;
+  refresh_token?: string;
   scope: string;
   resource: string;
 }
@@ -631,8 +639,9 @@ export class OAuthIssuer {
       input.expectedBaseResource,
     );
     const tokenScopes = new Set(String(claims.scope || '').split(/\s+/).filter(Boolean));
+    const entryScopes = connectorEntry.grantedScopes ? new Set(connectorEntry.grantedScopes) : undefined;
     const grantedDataScopes = input.requestedScopes.filter(
-      scope => scope !== 'offline_access' && tokenScopes.has(scope),
+      scope => scope !== 'offline_access' && tokenScopes.has(scope) && (!entryScopes || entryScopes.has(scope)),
     );
     if (!grantedDataScopes.length) {
       throw new OAuthEnrollmentError(
@@ -641,7 +650,10 @@ export class OAuthIssuer {
         'invalid_scope',
       );
     }
-    const effectiveScopes = input.requestedScopes.includes('offline_access')
+    const allowOffline =
+      input.requestedScopes.includes('offline_access') &&
+      (!entryScopes || entryScopes.has('offline_access'));
+    const effectiveScopes = allowOffline
       ? [...grantedDataScopes, 'offline_access']
       : grantedDataScopes;
     const code = `ebc_${randomBytes(24).toString('base64url')}`;
@@ -683,6 +695,7 @@ export class OAuthIssuer {
     ownerDid: string;
     allowedProtocols?: string[];
     allowedMemoryScopes?: ConnectorMemoryScope[];
+    approvedScopes?: string[];
     delegatedGrant?: Record<string, unknown>;
   }): Promise<{
     code: string;
@@ -690,8 +703,16 @@ export class OAuthIssuer {
     state?: string;
     connectorEntry: ConnectorRegistrationEntry;
   }> {
+    const existingTx = this.connectController.getTransaction(input.transactionId);
+    const effectiveScopes = resolveOwnerApprovedOAuthScopes({
+      requestedScopes: existingTx?.requestedScopes ?? MINIMAL_INITIAL_OAUTH_SCOPES,
+      ownerSelectedScopes: input.approvedScopes,
+    });
     const { transaction, connectorEntry } =
-      await this.connectController.approveEnrollmentTransaction(input);
+      await this.connectController.approveEnrollmentTransaction({
+        ...input,
+        grantedScopes: effectiveScopes,
+      });
     const code = this.issueAuthCodeRecord({
       transactionId: transaction.transactionId,
       ownerDid: input.ownerDid,
@@ -699,7 +720,7 @@ export class OAuthIssuer {
       redirectUri: transaction.redirectUri,
       codeChallenge: transaction.codeChallenge,
       resource: transaction.resource,
-      requestedScopes: transaction.requestedScopes,
+      requestedScopes: effectiveScopes,
     });
 
     return {
@@ -719,6 +740,7 @@ export class OAuthIssuer {
     walletTransactionId: string;
     expectedOAuthBinding?: CanonicalOAuthBinding;
     allowedMemoryScopes?: ConnectorMemoryScope[];
+    approvedScopes?: string[];
   }): Promise<{
     code: string;
     redirectUri: string;
@@ -766,6 +788,13 @@ export class OAuthIssuer {
     const allowedProtocols =
       session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI];
 
+    const ownerSelectedScopes =
+      input.approvedScopes ?? completed.ownerConsent?.approvedScopes ?? completed.connectorMeta?.approvedScopes;
+    const effectiveScopes = resolveOwnerApprovedOAuthScopes({
+      requestedScopes: binding.requestedScopes,
+      ownerSelectedScopes,
+    });
+
     const connectorEntry = await this.connectController.upsertConnectorEntry({
       ownerDid: session.ownerDid,
       clientId: client.clientId,
@@ -773,9 +802,11 @@ export class OAuthIssuer {
       verifiedOrigin: client.verifiedOrigin,
       allowedProtocols,
       allowedMemoryScopes:
+        completed.ownerConsent?.allowedMemoryScopes ??
         completed.connectorMeta?.allowedMemoryScopes ??
         input.allowedMemoryScopes ??
         [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+      grantedScopes: effectiveScopes,
       delegatedGrant: {
         protocol: ASSISTANT_PROTOCOL_URI,
         scope: 'wallet-connect-delegated',
@@ -789,7 +820,6 @@ export class OAuthIssuer {
       delegatedSession,
     });
 
-    const requestedScopes = normalizeAndValidateOAuthScopes(binding.requestedScopes);
     const code = this.issueAuthCodeRecord({
       transactionId: input.walletTransactionId,
       ownerDid: session.ownerDid,
@@ -797,7 +827,7 @@ export class OAuthIssuer {
       redirectUri: binding.redirectUri,
       codeChallenge: binding.codeChallenge,
       resource: binding.resource,
-      requestedScopes,
+      requestedScopes: effectiveScopes,
     });
 
     return {
@@ -820,6 +850,7 @@ export class OAuthIssuer {
     claimToken: string;
     allowedProtocols?: string[];
     allowedMemoryScopes?: ConnectorMemoryScope[];
+    approvedScopes?: string[];
   }): Promise<{
     code: string;
     redirectUri: string;
@@ -864,12 +895,21 @@ export class OAuthIssuer {
         ? allowedCandidate.filter(uri => session.scopeProtocols.includes(uri))
         : allowedCandidate;
 
+    const ownerSelectedScopes =
+      input.approvedScopes ?? completed.ownerConsent?.approvedScopes ?? completed.connectorMeta?.approvedScopes;
+    const effectiveScopes = resolveOwnerApprovedOAuthScopes({
+      requestedScopes: enrollmentTx.requestedScopes,
+      ownerSelectedScopes,
+    });
+
     const { transaction, connectorEntry } =
       await this.connectController.approveEnrollmentWithVerifiedWalletClaim({
         transactionId: input.enrollmentTransactionId,
         ownerDid: session.ownerDid,
         allowedProtocols: boundedProtocols,
-        allowedMemoryScopes: input.allowedMemoryScopes,
+        allowedMemoryScopes:
+          completed.ownerConsent?.allowedMemoryScopes ?? input.allowedMemoryScopes,
+        grantedScopes: effectiveScopes,
         providerDid: session.providerDid,
         delegatePortableDid: session.delegatePortableDid,
         delegateGrants: session.delegateGrants,
@@ -886,7 +926,7 @@ export class OAuthIssuer {
       redirectUri: transaction.redirectUri,
       codeChallenge: transaction.codeChallenge,
       resource: transaction.resource,
-      requestedScopes: transaction.requestedScopes,
+      requestedScopes: effectiveScopes,
     });
 
     return {
@@ -938,7 +978,12 @@ export class OAuthIssuer {
     const nowMs = this.now();
     const nowSec = Math.floor(nowMs / 1000);
     const expiresIn = Math.max(60, Math.min(input.ttlSeconds ?? 90 * 86_400, 365 * 86_400));
-    const scope = input.scope || DEFAULT_OAUTH_SCOPES.join(' ');
+    const entryScopes = input.entry.grantedScopes?.length ? input.entry.grantedScopes : undefined;
+    const scope = input.scope
+      ? input.scope
+      : entryScopes
+        ? entryScopes.join(' ')
+        : DEFAULT_OAUTH_SCOPES.join(' ');
     const claims: OAuthAccessTokenClaims = {
       iss: this.issuerUrl,
       sub: input.entry.ownerDid,
@@ -1157,13 +1202,25 @@ export class OAuthIssuer {
           };
         }
 
+        const rowScopes = String(row.scope || '').split(/\s+/).filter(Boolean);
+        const entryAllowed = entry.grantedScopes ? new Set(entry.grantedScopes) : undefined;
+        const effectiveRefreshScopes = entryAllowed
+          ? rowScopes.filter(s => entryAllowed.has(s))
+          : rowScopes;
+        if (effectiveRefreshScopes.filter(s => s !== 'offline_access').length === 0) {
+          return {
+            ok: false,
+            error: new OAuthEnrollmentError('Connector scopes are no longer granted.', 401, 'invalid_grant'),
+          };
+        }
+
         return {
           ok: true,
           ownerDid,
           entry,
           oauthClientId: storedClientId,
           resource: String(row.resource),
-          scope: String(row.scope),
+          scope: effectiveRefreshScopes.join(' '),
           grantFamilyId,
         };
       },
@@ -1305,13 +1362,25 @@ export class OAuthIssuer {
           };
         }
 
+        const rowScopes = String(row.scope || '').split(/\s+/).filter(Boolean);
+        const entryAllowed = entry.grantedScopes ? new Set(entry.grantedScopes) : undefined;
+        const effectiveRefreshScopes = entryAllowed
+          ? rowScopes.filter(s => entryAllowed.has(s))
+          : rowScopes;
+        if (effectiveRefreshScopes.filter(s => s !== 'offline_access').length === 0) {
+          return {
+            ok: false,
+            error: new OAuthEnrollmentError('Connector scopes are no longer granted.', 401, 'invalid_grant'),
+          };
+        }
+
         return {
           ok: true,
           ownerDid,
           entry,
           oauthClientId: storedClientId,
           resource: String(row.resource),
-          scope: String(row.scope),
+          scope: effectiveRefreshScopes.join(' '),
           grantFamilyId,
         };
       },

@@ -140,12 +140,31 @@ export function resultText(output: Record<string, unknown>, options?: { uiCard?:
       }
       return lines.join('\n');
     }
+    if (output.status === 'access_needed') {
+      const nextStep = typeof output.nextStep === 'string' ? output.nextStep : 'Collection access is required before reading records.';
+      return `${nextStep}\n${JSON.stringify({
+        status: output.status,
+        protocol: output.protocol,
+        access: output.access,
+        ...(typeof output.nextTool === 'string' ? { nextTool: output.nextTool } : {}),
+        ...(typeof output.activityUrl === 'string' ? { activityUrl: output.activityUrl } : {}),
+      })}`;
+    }
     // Non-job tools that carry a short status message (e.g. conversation_sync): return concise text + key IDs.
     const meta: Record<string, unknown> = {};
     for (const key of ['status', 'sessionId', 'externalId', 'draftId', 'approvalUrl', 'stagedCount']) {
       if (output[key] !== undefined) meta[key] = output[key];
     }
     return Object.keys(meta).length ? `${lines.join('\n')}\n${JSON.stringify(meta)}` : lines.join('\n');
+  }
+  if (output.status === 'access_needed' && typeof output.nextStep === 'string') {
+    return `${output.nextStep}\n${JSON.stringify({
+      status: output.status,
+      protocol: output.protocol,
+      access: output.access,
+      ...(typeof output.nextTool === 'string' ? { nextTool: output.nextTool } : {}),
+      ...(typeof output.activityUrl === 'string' ? { activityUrl: output.activityUrl } : {}),
+    })}`;
   }
   return JSON.stringify(output);
 }

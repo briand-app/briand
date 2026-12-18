@@ -276,6 +276,8 @@ export interface ConnectorRegistrationEntry {
   verifiedOrigin?: string;
   allowedProtocols: string[];
   allowedMemoryScopes: ConnectorMemoryScope[];
+  /** Owner-approved OAuth operation scopes bound to this connector registration. */
+  grantedScopes?: string[];
   /** Owner-approved access through the account worker for this registration generation. */
   moduleAccess?: Record<string, 'read' | 'write'>;
   allowedCapabilities: CapabilityId[];

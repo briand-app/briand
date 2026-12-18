@@ -14,6 +14,9 @@ export class BackgroundSyncService {
   async memory(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
     if (!isRecord(raw) || !isRecord(raw.memory) || typeof raw.memory.content !== 'string' || raw.memory.content.length < 5 || raw.memory.content.length > 1500) throw new JobExecutionError('INVALID_MEMORY', 'Invalid memory proposal.', false);
     const owner = context.lease.ownerDid;
+    if (context.lease.job.origin?.channel === 'mcp' && !this.workspace.connectorHasScope(owner, context.lease.job.origin, 'memory:propose')) {
+      throw new JobExecutionError('INSUFFICIENT_SCOPE', 'This connection does not have permission to propose memories.', false);
+    }
     const createdAt = context.lease.job.createdAt;
     const synced = isRecord(raw.session) ? await this.conversation({ session: raw.session }, context) : undefined;
     const syncResult = synced?.result as { status?: string; conversationId?: string } | undefined;
@@ -32,6 +35,9 @@ export class BackgroundSyncService {
     const session = raw.session as unknown as McpSessionRecord;
     const messages = session.messages!.filter(message => ['user', 'assistant'].includes(message.role) && typeof message.content === 'string' && message.content.trim()).slice(0, 100);
     const owner = context.lease.ownerDid;
+    if (context.lease.job.origin?.channel === 'mcp' && !this.workspace.connectorHasScope(owner, context.lease.job.origin, 'conversation:sync', { requireExplicit: true })) {
+      throw new JobExecutionError('INSUFFICIENT_SCOPE', 'Syncing conversations requires explicit conversation:sync consent. Renew access to continue.', false);
+    }
     const source = ['claude', 'chatgpt', 'mcp'].includes(session.source ?? '') ? session.source! : 'mcp';
     const externalId = String(session.externalId || session.id).slice(0, 160);
     const key = hash(`${source}\0${externalId}`);
@@ -75,8 +81,29 @@ export class BackgroundSyncService {
       if (message.role === 'user' && messageId) (checkpoint.captures ??= []).push({ messageId, text: message.content });
       context.checkpoint('messages_saved', checkpoint);
     }
-    return { result: { status: 'conversation-synced', conversationId: checkpoint.conversationId, messageCount: messages.length },
-      followups: (checkpoint.captures ?? []).map(capture => ({ kind: 'capture.records', title: 'Organize connected conversation data', idempotencyKey: `capture-sync:${hash(context.lease.job.origin?.actorId ?? '').slice(0, 16)}:${capture.messageId}:${hash(capture.text).slice(0, 16)}`, input: { source: 'mcp', sourceId: capture.messageId, messageId: capture.messageId, conversationId: checkpoint.conversationId, actorId: context.lease.job.origin?.actorId, text: capture.text } })),
+    const origin = context.lease.job.origin;
+    const allowCaptureFollowups =
+      origin?.channel !== 'mcp' ||
+      this.workspace.connectorHasScope(owner, origin, 'module:prepare');
+    return {
+      result: { status: 'conversation-synced', conversationId: checkpoint.conversationId, messageCount: messages.length },
+      ...(allowCaptureFollowups
+        ? {
+            followups: (checkpoint.captures ?? []).map(capture => ({
+              kind: 'capture.records' as const,
+              title: 'Organize connected conversation data',
+              idempotencyKey: `capture-sync:${hash(origin?.actorId ?? '').slice(0, 16)}:${capture.messageId}:${hash(capture.text).slice(0, 16)}`,
+              input: {
+                source: 'mcp',
+                sourceId: capture.messageId,
+                messageId: capture.messageId,
+                conversationId: checkpoint.conversationId,
+                actorId: origin?.actorId,
+                text: capture.text,
+              },
+            })),
+          }
+        : {}),
     };
   }
 }

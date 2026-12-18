@@ -87,10 +87,27 @@ test('MCP upfront context budget, scope/background tool filtering, and zero dupl
     }),
   );
   assert.ok(modelVisibleBytes < 10_500, `model-visible schema bytes (${modelVisibleBytes}) must stay under 10.5 KB`);
-  const wireBytes = Buffer.byteLength(
+  // Measure base wire bytes (without host-side outputSchema) separately from host-visible outputSchema bytes.
+  const baseWireBytes = Buffer.byteLength(
+    JSON.stringify({
+      instructions: ENBOX_MCP_SERVER_INSTRUCTIONS,
+      tools: MEMORY_MCP_TOOLS.map(tool => {
+        const { outputSchema: _omit, ...rest } = tool as Record<string, unknown>;
+        return rest;
+      }),
+    }),
+  );
+  assert.ok(baseWireBytes < 12_500, `base wire initialize + tools/list bytes (${baseWireBytes}) must stay under 12.5 KB`);
+  const hostWireBytes = Buffer.byteLength(
     JSON.stringify({ instructions: ENBOX_MCP_SERVER_INSTRUCTIONS, tools: MEMORY_MCP_TOOLS }),
   );
-  assert.ok(wireBytes < 12_500, `full wire initialize + tools/list bytes (${wireBytes}) must stay under 12.5 KB`);
+  assert.ok(hostWireBytes < 16_000, `host-visible wire bytes with outputSchema (${hostWireBytes}) must stay under 16 KB`);
+  for (const schemaTool of ['record_prepare', 'module_install', 'job_status', 'job_respond', 'app_build', 'app_publish']) {
+    const def = MEMORY_MCP_TOOLS.find(t => t.name === schemaTool) as { outputSchema?: Record<string, unknown> } | undefined;
+    assert.ok(def?.outputSchema, `${schemaTool} advertises a compact outputSchema`);
+  }
+  const jobRespondDef = MEMORY_MCP_TOOLS.find(t => t.name === 'job_respond');
+  assert.equal(jobRespondDef?.annotations?.destructiveHint, true, 'job_respond marks destructiveHint because it can cancel');
 
   // Scope filtering & background capability filtering
   const memoryReadOnly = listVisibleMcpTools({ grantedScopes: ['memory:read'], background: true }).map(t => t.name);
@@ -617,8 +634,16 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
       ((promptGet.result?.messages as Array<{ content: { text: string } }>)?.[0]?.content?.text) ?? '',
       /memory_recall.*travel/,
     );
-    const forbiddenPrompt = await mcpPost('prompts/get', { name: 'build-app' }, restrictedToken.accessToken);
-    assert.ok(forbiddenPrompt.error, 'prompts/get rejects prompt outside grantedScopes');
+    const forbiddenPromptRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${restrictedToken.accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'prompts/get', params: { name: 'build-app' } }),
+    });
+    assert.equal(forbiddenPromptRes.status, 403, 'prompts/get outside grantedScopes returns HTTP 403');
+    assert.match(
+      forbiddenPromptRes.headers.get('www-authenticate') ?? '',
+      /Bearer error="insufficient_scope", scope="apps:manage"/,
+    );
 
     const resList = await mcpPost('resources/list', {}, restrictedToken.accessToken);
     const resUris = ((resList.result?.resources as Array<{ uri: string }>) ?? []).map(r => r.uri);

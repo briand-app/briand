@@ -280,7 +280,14 @@ test('management auth & origin guard enforce on /oauth/authorize/:tx/{challenge,
     ).json()) as { access_token: string; scope: string };
     assert.equal(tokenJson.scope, 'memory:read');
 
-    // Scope-gated tools reject memory:read-only tokens with JSON-RPC isError: true.
+    // Scope-gated tools reject memory:read-only tokens with HTTP 403 Bearer insufficient_scope challenge.
+    const expectedMinimumScope: Record<string, string> = {
+      memory_propose: 'memory:propose',
+      session_search: 'session:read',
+      record_prepare: 'module:prepare',
+      app_build: 'apps:manage',
+      job_answer: 'apps:manage',
+    };
     for (const toolName of ['memory_propose', 'session_search', 'record_prepare', 'app_build', 'job_answer']) {
       const rpcRes = await fetch(`${ctx.baseUrl}/mcp`, {
         method: 'POST',
@@ -295,10 +302,14 @@ test('management auth & origin guard enforce on /oauth/authorize/:tx/{challenge,
           params: { name: toolName, arguments: {} },
         }),
       });
-      assert.equal(rpcRes.status, 200);
-      const rpc = (await rpcRes.json()) as { result: { isError: boolean; structuredContent: { error: string } } };
-      assert.equal(rpc.result.isError, true);
-      assert.equal(rpc.result.structuredContent.error, 'INSUFFICIENT_SCOPE');
+      assert.equal(rpcRes.status, 403);
+      const wwwAuth = rpcRes.headers.get('www-authenticate') ?? '';
+      assert.match(wwwAuth, /Bearer error="insufficient_scope"/);
+      assert.ok(wwwAuth.includes(`scope="${expectedMinimumScope[toolName]}"`), `challenge names minimum scope for ${toolName}`);
+      assert.match(wwwAuth, /resource_metadata=/);
+      const body = (await rpcRes.json()) as { error: string; scope?: string };
+      assert.equal(body.error, 'insufficient_scope');
+      assert.equal(body.scope, expectedMinimumScope[toolName]);
     }
 
     // JSON-RPC memory_recall without a delegated session returns HTTP 200 isError: true (NO_DELEGATED_SESSION, never 401).

@@ -15,7 +15,7 @@ import { DATA_PROTOCOL_URI, DataProtocol, type BrowserMetadata } from '@briand/s
 import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
-import { isRecord, orderBySchema, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { isRecord, canonicalJson, orderBySchema, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../protocols.js';
@@ -82,6 +82,8 @@ export class PersistentMcpStagingStore {
   private readonly selectDraftByIdStmt: StatementSync;
   private readonly listDraftsStmt: StatementSync;
   private readonly updateDraftVerdictStmt: StatementSync;
+  private readonly insertBatchKeyStmt: StatementSync;
+  private readonly selectBatchKeyStmt: StatementSync;
 
 
   constructor(
@@ -95,6 +97,8 @@ export class PersistentMcpStagingStore {
         entry_id TEXT NOT NULL,
         actor_spiffe_id TEXT NOT NULL,
         idempotency_key TEXT NOT NULL,
+        grant_generation INTEGER NOT NULL DEFAULT 0,
+        payload_digest TEXT,
         status TEXT NOT NULL DEFAULT 'pending',
         committed_record_id TEXT,
         verdict_at TEXT,
@@ -111,6 +115,8 @@ export class PersistentMcpStagingStore {
         entry_id TEXT NOT NULL,
         actor_spiffe_id TEXT NOT NULL,
         idempotency_key TEXT NOT NULL,
+        grant_generation INTEGER NOT NULL DEFAULT 0,
+        payload_digest TEXT,
         protocol TEXT NOT NULL,
         path TEXT NOT NULL,
         data_json TEXT NOT NULL,
@@ -123,16 +129,44 @@ export class PersistentMcpStagingStore {
       );
       CREATE INDEX IF NOT EXISTS idx_mcp_drafts_owner ON mcp_prepared_drafts(owner_did, status, updated_at DESC);
 
+      CREATE TABLE IF NOT EXISTS mcp_idempotency_keys (
+        owner_did TEXT NOT NULL,
+        actor_spiffe_id TEXT NOT NULL,
+        grant_generation INTEGER NOT NULL,
+        operation TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        result_json TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key)
+      );
+
       -- Earlier releases kept plaintext copies of memories, records and chats here.
       -- Connected tools now read the owner's DWN live, so the copies are deleted.
       DROP TABLE IF EXISTS mcp_owner_context;
     `);
 
+    const proposalCols = this.db.prepare('PRAGMA table_info(mcp_memory_proposals)').all() as Array<{ name: string }>;
+    if (!proposalCols.some(c => c.name === 'payload_digest')) {
+      this.db.exec('ALTER TABLE mcp_memory_proposals ADD COLUMN payload_digest TEXT');
+    }
+    if (!proposalCols.some(c => c.name === 'grant_generation')) {
+      this.db.exec('ALTER TABLE mcp_memory_proposals ADD COLUMN grant_generation INTEGER NOT NULL DEFAULT 0');
+    }
+    const draftCols = this.db.prepare('PRAGMA table_info(mcp_prepared_drafts)').all() as Array<{ name: string }>;
+    if (!draftCols.some(c => c.name === 'payload_digest')) {
+      this.db.exec('ALTER TABLE mcp_prepared_drafts ADD COLUMN payload_digest TEXT');
+    }
+    if (!draftCols.some(c => c.name === 'grant_generation')) {
+      this.db.exec('ALTER TABLE mcp_prepared_drafts ADD COLUMN grant_generation INTEGER NOT NULL DEFAULT 0');
+    }
+
     this.upsertProposalStmt = this.db.prepare(`
       INSERT INTO mcp_memory_proposals (
         proposal_id, owner_did, entry_id, actor_spiffe_id, idempotency_key,
+        grant_generation, payload_digest,
         status, committed_record_id, verdict_at, memory_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)
       ON CONFLICT(owner_did, actor_spiffe_id, idempotency_key) DO NOTHING
     `);
     this.selectProposalByKeyStmt = this.db.prepare(`
@@ -154,8 +188,9 @@ export class PersistentMcpStagingStore {
     this.upsertDraftStmt = this.db.prepare(`
       INSERT INTO mcp_prepared_drafts (
         draft_id, owner_did, entry_id, actor_spiffe_id, idempotency_key,
+        grant_generation, payload_digest,
         protocol, path, data_json, status, committed_record_id, verdict_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
       ON CONFLICT(owner_did, actor_spiffe_id, idempotency_key) DO NOTHING
     `);
     this.selectDraftByKeyStmt = this.db.prepare(`
@@ -173,6 +208,71 @@ export class PersistentMcpStagingStore {
       SET status = ?, committed_record_id = ?, verdict_at = ?, updated_at = ?
       WHERE owner_did = ? AND draft_id = ?
     `);
+    this.insertBatchKeyStmt = this.db.prepare(`
+      INSERT INTO mcp_idempotency_keys (
+        owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key, payload_digest, result_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key) DO NOTHING
+    `);
+    this.selectBatchKeyStmt = this.db.prepare(`
+      SELECT payload_digest, result_json FROM mcp_idempotency_keys
+      WHERE owner_did = ? AND actor_spiffe_id = ? AND grant_generation = ? AND operation = ? AND idempotency_key = ?
+    `);
+  }
+
+  private runTx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const value = fn();
+      this.db.exec('COMMIT');
+      return value;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  /** Atomically validates or records a canonical payload digest for an idempotent operation (e.g. batch memory_propose). */
+  checkIdempotencyKey(input: {
+    ownerDid: string;
+    actorSpiffeId: string;
+    grantGeneration: number;
+    operation: string;
+    idempotencyKey: string;
+    payloadDigest: string;
+    result?: Record<string, unknown>;
+  }): { conflict: boolean; existingResult?: Record<string, unknown> } {
+    return this.runTx(() => {
+      const existing = this.selectBatchKeyStmt.get(
+        input.ownerDid,
+        input.actorSpiffeId,
+        input.grantGeneration,
+        input.operation,
+        input.idempotencyKey,
+      ) as { payload_digest?: string; result_json?: string | null } | undefined;
+      if (existing) {
+        if (!existing.payload_digest || existing.payload_digest !== input.payloadDigest) {
+          return { conflict: true };
+        }
+        return {
+          conflict: false,
+          ...(existing.result_json ? { existingResult: JSON.parse(existing.result_json) as Record<string, unknown> } : {}),
+        };
+      }
+      if (input.result !== undefined) {
+        this.insertBatchKeyStmt.run(
+          input.ownerDid,
+          input.actorSpiffeId,
+          input.grantGeneration,
+          input.operation,
+          input.idempotencyKey,
+          input.payloadDigest,
+          JSON.stringify(input.result),
+          new Date(this.now()).toISOString(),
+        );
+      }
+      return { conflict: false };
+    });
   }
 
   private mapProposalRow(row: Record<string, unknown>): StagedMemoryProposal {
@@ -222,59 +322,118 @@ export class PersistentMcpStagingStore {
     entryId: string;
     actorSpiffeId: string;
     idempotencyKey: string;
+    grantGeneration?: number;
+    payloadDigest?: string;
     record: Omit<MemoryRecord, 'id'> & { id?: string };
   }): { proposal: StagedMemoryProposal; deduplicated: boolean } {
-    const existingRow = this.selectProposalByKeyStmt.get(
-      input.ownerDid,
-      input.actorSpiffeId,
-      input.idempotencyKey,
-    ) as Record<string, unknown> | undefined;
-    if (existingRow) {
-      return { proposal: this.mapProposalRow(existingRow), deduplicated: true };
-    }
+    const digest =
+      input.payloadDigest ??
+      createHash('sha256')
+        .update(
+          canonicalJson({
+            content: input.record.content,
+            category: input.record.category ?? 'fact',
+            kind: input.record.kind ?? 'fact',
+            slotKey: input.record.slotKey ?? null,
+            supersedesId: input.record.supersedesId ?? null,
+            evidence: input.record.evidence ?? [],
+          }),
+        )
+        .digest('hex');
+    const generation = input.grantGeneration ?? 0;
 
-    const proposalId = input.record.id ?? `mem-${randomUUID()}`;
-    const nowIso = new Date(this.now()).toISOString();
-    const memory: MemoryRecord = normalizeMemoryRecord({
-      ...structuredClone(input.record),
-      id: proposalId,
-      status: 'unreviewed',
-      originClass: 'agent',
-      createdAt: input.record.createdAt ?? nowIso,
-      updatedAt: input.record.updatedAt ?? nowIso,
+    const outcome = this.runTx(() => {
+      const existingRow = this.selectProposalByKeyStmt.get(
+        input.ownerDid,
+        input.actorSpiffeId,
+        input.idempotencyKey,
+      ) as Record<string, unknown> | undefined;
+      if (existingRow) {
+        const storedDigest = typeof existingRow.payload_digest === 'string' ? existingRow.payload_digest : '';
+        const storedGen = Number(existingRow.grant_generation ?? 0);
+        if (!storedDigest || storedDigest !== digest || (generation > 0 && storedGen > 0 && storedGen !== generation)) {
+          throw new MemoryMcpError(
+            'This idempotencyKey was already used for a different memory proposal.',
+            409,
+            'IDEMPOTENCY_CONFLICT',
+          );
+        }
+        return { proposal: this.mapProposalRow(existingRow), deduplicated: true };
+      }
+
+      const proposalId = input.record.id ?? `mem-${randomUUID()}`;
+      const nowIso = new Date(this.now()).toISOString();
+      const memory: MemoryRecord = normalizeMemoryRecord({
+        ...structuredClone(input.record),
+        id: proposalId,
+        status: 'unreviewed',
+        originClass: 'agent',
+        createdAt: input.record.createdAt ?? nowIso,
+        updatedAt: input.record.updatedAt ?? nowIso,
+      });
+
+      const res = this.upsertProposalStmt.run(
+        proposalId,
+        input.ownerDid,
+        input.entryId,
+        input.actorSpiffeId,
+        input.idempotencyKey,
+        generation,
+        digest,
+        JSON.stringify(memory),
+        nowIso,
+        nowIso,
+      );
+      const savedRow = this.selectProposalByKeyStmt.get(
+        input.ownerDid,
+        input.actorSpiffeId,
+        input.idempotencyKey,
+      ) as Record<string, unknown>;
+      if (res.changes === 0) {
+        const storedDigest = typeof savedRow.payload_digest === 'string' ? savedRow.payload_digest : '';
+        if (!storedDigest || storedDigest !== digest) {
+          throw new MemoryMcpError(
+            'This idempotencyKey was already used for a different memory proposal.',
+            409,
+            'IDEMPOTENCY_CONFLICT',
+          );
+        }
+      }
+      return {
+        proposal: this.mapProposalRow(savedRow),
+        deduplicated: res.changes === 0,
+      };
     });
-
-    const res = this.upsertProposalStmt.run(
-      proposalId,
-      input.ownerDid,
-      input.entryId,
-      input.actorSpiffeId,
-      input.idempotencyKey,
-      JSON.stringify(memory),
-      nowIso,
-      nowIso,
-    );
-    this.changes.emit(input.ownerDid);
-    const savedRow = this.selectProposalByKeyStmt.get(
-      input.ownerDid,
-      input.actorSpiffeId,
-      input.idempotencyKey,
-    ) as Record<string, unknown>;
-    return {
-      proposal: this.mapProposalRow(savedRow),
-      deduplicated: res.changes === 0,
-    };
+    if (!outcome.deduplicated) this.changes.emit(input.ownerDid);
+    return outcome;
   }
 
   findProposalByIdempotency(
     ownerDid: string,
     actorSpiffeId: string,
     idempotencyKey: string,
+    expected?: { payloadDigest?: string; grantGeneration?: number },
   ): StagedMemoryProposal | undefined {
     const row = this.selectProposalByKeyStmt.get(ownerDid, actorSpiffeId, idempotencyKey) as
       | Record<string, unknown>
       | undefined;
-    return row ? this.mapProposalRow(row) : undefined;
+    if (!row) return undefined;
+    if (expected?.payloadDigest !== undefined) {
+      const storedDigest = typeof row.payload_digest === 'string' ? row.payload_digest : '';
+      const storedGen = Number(row.grant_generation ?? 0);
+      if (
+        !storedDigest ||
+        storedDigest !== expected.payloadDigest ||
+        (expected.grantGeneration && storedGen > 0 && storedGen !== expected.grantGeneration)
+      ) {
+        throw new MemoryMcpError(
+          'This idempotencyKey was already used for a different memory proposal.',
+          409,
+          'IDEMPOTENCY_CONFLICT',
+        );
+      }
+    }
+    return this.mapProposalRow(row);
   }
 
   listProposalsForOwner(
@@ -325,43 +484,76 @@ export class PersistentMcpStagingStore {
     entryId: string;
     actorSpiffeId: string;
     idempotencyKey: string;
+    grantGeneration?: number;
+    payloadDigest?: string;
     protocol: string;
     path: string;
     data: Record<string, unknown>;
   }): { draft: StagedPreparedDraft; deduplicated: boolean } {
-    const existingRow = this.selectDraftByKeyStmt.get(
-      input.ownerDid,
-      input.actorSpiffeId,
-      input.idempotencyKey,
-    ) as Record<string, unknown> | undefined;
-    if (existingRow) {
-      return { draft: this.mapDraftRow(existingRow), deduplicated: true };
-    }
+    const digest =
+      input.payloadDigest ??
+      createHash('sha256')
+        .update(canonicalJson({ protocol: input.protocol, path: input.path, data: input.data }))
+        .digest('hex');
+    const generation = input.grantGeneration ?? 0;
 
-    const draftId = `draft-${randomUUID()}`;
-    const nowIso = new Date(this.now()).toISOString();
-    const res = this.upsertDraftStmt.run(
-      draftId,
-      input.ownerDid,
-      input.entryId,
-      input.actorSpiffeId,
-      input.idempotencyKey,
-      input.protocol,
-      input.path,
-      JSON.stringify(input.data),
-      nowIso,
-      nowIso,
-    );
-    this.changes.emit(input.ownerDid);
-    const savedRow = this.selectDraftByKeyStmt.get(
-      input.ownerDid,
-      input.actorSpiffeId,
-      input.idempotencyKey,
-    ) as Record<string, unknown>;
-    return {
-      draft: this.mapDraftRow(savedRow),
-      deduplicated: res.changes === 0,
-    };
+    const outcome = this.runTx(() => {
+      const existingRow = this.selectDraftByKeyStmt.get(
+        input.ownerDid,
+        input.actorSpiffeId,
+        input.idempotencyKey,
+      ) as Record<string, unknown> | undefined;
+      if (existingRow) {
+        const storedDigest = typeof existingRow.payload_digest === 'string' ? existingRow.payload_digest : '';
+        const storedGen = Number(existingRow.grant_generation ?? 0);
+        if (!storedDigest || storedDigest !== digest || (generation > 0 && storedGen > 0 && storedGen !== generation)) {
+          throw new MemoryMcpError(
+            'This idempotencyKey was already used for a different record draft.',
+            409,
+            'IDEMPOTENCY_CONFLICT',
+          );
+        }
+        return { draft: this.mapDraftRow(existingRow), deduplicated: true };
+      }
+
+      const draftId = `draft-${randomUUID()}`;
+      const nowIso = new Date(this.now()).toISOString();
+      const res = this.upsertDraftStmt.run(
+        draftId,
+        input.ownerDid,
+        input.entryId,
+        input.actorSpiffeId,
+        input.idempotencyKey,
+        generation,
+        digest,
+        input.protocol,
+        input.path,
+        JSON.stringify(input.data),
+        nowIso,
+        nowIso,
+      );
+      const savedRow = this.selectDraftByKeyStmt.get(
+        input.ownerDid,
+        input.actorSpiffeId,
+        input.idempotencyKey,
+      ) as Record<string, unknown>;
+      if (res.changes === 0) {
+        const storedDigest = typeof savedRow.payload_digest === 'string' ? savedRow.payload_digest : '';
+        if (!storedDigest || storedDigest !== digest) {
+          throw new MemoryMcpError(
+            'This idempotencyKey was already used for a different record draft.',
+            409,
+            'IDEMPOTENCY_CONFLICT',
+          );
+        }
+      }
+      return {
+        draft: this.mapDraftRow(savedRow),
+        deduplicated: res.changes === 0,
+      };
+    });
+    if (!outcome.deduplicated) this.changes.emit(input.ownerDid);
+    return outcome;
   }
 
   listDraftsForOwner(
@@ -1284,7 +1476,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
 
   async createMemory(
     record: Omit<MemoryRecord, 'id'> & { id?: string },
-    context?: { idempotencyKey?: string; actorSpiffeId?: string },
+    context?: { idempotencyKey?: string; actorSpiffeId?: string; grantGeneration?: number; payloadDigest?: string },
   ): Promise<MemoryRecord> {
     const entry = this.options.getConnectorEntry();
     const entryId = entry?.entryId ?? 'unknown-connector';
@@ -1297,6 +1489,8 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       entryId,
       actorSpiffeId,
       idempotencyKey,
+      grantGeneration: context?.grantGeneration ?? entry?.grantGeneration,
+      payloadDigest: context?.payloadDigest,
       record,
     });
     return structuredClone(proposal.memory);
@@ -1305,12 +1499,28 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
   findStagedMemoryByIdempotency(
     actorSpiffeId: string,
     idempotencyKey: string,
+    expected?: { payloadDigest?: string; grantGeneration?: number },
   ): MemoryRecord | undefined {
     return this.options.staging.findProposalByIdempotency(
       this.options.ownerDid,
       actorSpiffeId,
       idempotencyKey,
+      expected,
     )?.memory;
+  }
+
+  checkIdempotencyBatch(input: {
+    actorSpiffeId: string;
+    grantGeneration: number;
+    operation: string;
+    idempotencyKey: string;
+    payloadDigest: string;
+    result?: Record<string, unknown>;
+  }): { conflict: boolean; existingResult?: Record<string, unknown> } {
+    return this.options.staging.checkIdempotencyKey({
+      ownerDid: this.options.ownerDid,
+      ...input,
+    });
   }
 
   async stagePreparedRecord(input: {
@@ -1319,6 +1529,8 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     data: Record<string, unknown>;
     actorSpiffeId: string;
     idempotencyKey: string;
+    grantGeneration?: number;
+    payloadDigest?: string;
   }): Promise<{ draftId: string }> {
     const entry = this.options.getConnectorEntry();
     const { draft } = this.options.staging.stagePreparedDraft({
@@ -1326,6 +1538,8 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       entryId: entry?.entryId ?? 'unknown-connector',
       actorSpiffeId: input.actorSpiffeId,
       idempotencyKey: input.idempotencyKey,
+      grantGeneration: input.grantGeneration ?? entry?.grantGeneration,
+      payloadDigest: input.payloadDigest,
       protocol: input.protocol,
       path: input.path,
       data: input.data,

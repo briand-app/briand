@@ -238,6 +238,7 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
         body: JSON.stringify({
           pin: chalJson.pin,
           owner_did: ownerDid,
+          approved_scopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'session:read', 'offline_access'],
           allowed_protocols: [
             'https://briand.app/modules/briand/v1',
             'https://enbox.id/protocols/home-inventory/v1',
@@ -374,7 +375,9 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.equal(watchlistSearchRes.status, 200);
     const watchlistRead = await watchlistSearchRes.json();
     assert.equal(watchlistRead.records, undefined);
-    assert.match(watchlistRead.jobId, /^job-/);
+    assert.equal(watchlistRead.status, 'access_needed');
+    assert.equal(watchlistRead.jobId, undefined);
+    assert.equal(watchlistRead.nextTool, 'module_install');
 
     const watchlistPrepRes = await fetch(`${ctx.baseUrl}/mcp`, {
       method: 'POST',

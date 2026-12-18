@@ -39,21 +39,29 @@ const PIN_CHALLENGE_CIPHER_VERSION = 0x01;
 export const OAUTH_SUPPORTED_SCOPES = [
   'memory:read',
   'memory:propose',
+  'conversation:sync',
   'session:read',
   'module:read',
   'module:prepare',
   'apps:manage',
+  'apps:publish',
   'offline_access',
 ] as const;
 
 export const DEFAULT_OAUTH_SCOPES = [
   'memory:read',
   'memory:propose',
+  'conversation:sync',
   'session:read',
   'module:read',
   'module:prepare',
   'apps:manage',
+  'apps:publish',
 ] as const;
+
+/** Minimal default consent profile for new connections: memory recall only until the owner opts in to more. */
+export const MINIMAL_INITIAL_OAUTH_SCOPES = ['memory:read'] as const;
+
 const SUPPORTED_SCOPE_SET = new Set<string>(OAUTH_SUPPORTED_SCOPES);
 
 export const ALLOWED_NATIVE_REDIRECT_SCHEMES = new Set([
@@ -98,8 +106,12 @@ export function matchesRegisteredRedirectUri(
   });
 }
 
-export function normalizeAndValidateOAuthScopes(scopes?: readonly string[]): string[] {
-  if (!scopes || scopes.length === 0) return [...DEFAULT_OAUTH_SCOPES];
+export function normalizeAndValidateOAuthScopes(
+  scopes?: readonly string[],
+  options?: { fallback?: readonly string[] },
+): string[] {
+  const fallback = options?.fallback ?? DEFAULT_OAUTH_SCOPES;
+  if (!scopes || scopes.length === 0) return [...fallback];
   const unique: string[] = [];
   const seen = new Set<string>();
   for (const raw of scopes) {
@@ -113,7 +125,37 @@ export function normalizeAndValidateOAuthScopes(scopes?: readonly string[]): str
       unique.push(scope);
     }
   }
-  return unique.length > 0 ? unique : [...DEFAULT_OAUTH_SCOPES];
+  if (unique.length === 0) return [...fallback];
+  if (unique.length === 1 && unique[0] === 'offline_access') {
+    return [...fallback, 'offline_access'];
+  }
+  return unique;
+}
+
+/** Applies an owner's explicit scope selection, treating `offline_access` independently and requiring `apps:manage` for `apps:publish`. */
+export function resolveOwnerApprovedOAuthScopes(input: {
+  requestedScopes: readonly string[];
+  ownerSelectedScopes?: readonly string[];
+}): string[] {
+  if (!input.ownerSelectedScopes) {
+    return normalizeAndValidateOAuthScopes(input.requestedScopes);
+  }
+  const validated = normalizeAndValidateOAuthScopes(input.ownerSelectedScopes, {
+    fallback: MINIMAL_INITIAL_OAUTH_SCOPES,
+  });
+  const set = new Set(validated);
+  if (set.has('apps:publish') && !set.has('apps:manage')) {
+    set.delete('apps:publish');
+  }
+  const dataScopes = [...set].filter(scope => scope !== 'offline_access');
+  if (dataScopes.length === 0) {
+    throw new OAuthEnrollmentError(
+      'Select at least one Briand permission before connecting.',
+      400,
+      'invalid_scope',
+    );
+  }
+  return set.has('offline_access') ? [...dataScopes, 'offline_access'] : dataScopes;
 }
 
 export class OAuthEnrollmentError extends Error {
@@ -992,7 +1034,9 @@ export class WalletConnectController {
         'invalid_target',
       );
     }
-    const requestedScopes = normalizeAndValidateOAuthScopes(input.requestedScopes);
+    const requestedScopes = normalizeAndValidateOAuthScopes(input.requestedScopes, {
+      fallback: MINIMAL_INITIAL_OAUTH_SCOPES,
+    });
 
     const generatedPin = generateFourDigitPin();
     const nowMs = this.now();
@@ -1121,6 +1165,7 @@ export class WalletConnectController {
     ownerDid: string;
     allowedProtocols?: string[];
     allowedMemoryScopes?: ConnectorMemoryScope[];
+    grantedScopes?: string[];
     delegatedGrant?: Record<string, unknown>;
     providerDid?: string;
     delegatePortableDid?: PortableDid;
@@ -1201,6 +1246,7 @@ export class WalletConnectController {
       verifiedOrigin: tx.verifiedOrigin,
       allowedProtocols: input.allowedProtocols ?? [ASSISTANT_PROTOCOL_URI],
       allowedMemoryScopes: input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+      ...(input.grantedScopes ? { grantedScopes: input.grantedScopes } : {}),
       delegatedGrant: input.delegatedGrant ?? {
         protocol: ASSISTANT_PROTOCOL_URI,
         scope: 'connector-delegated',
@@ -1225,6 +1271,7 @@ export class WalletConnectController {
     ownerDid: string;
     allowedProtocols?: string[];
     allowedMemoryScopes?: ConnectorMemoryScope[];
+    grantedScopes?: string[];
     providerDid?: string;
     delegatePortableDid?: PortableDid;
     delegateGrants?: EnboxConnectGrant[];
@@ -1267,6 +1314,7 @@ export class WalletConnectController {
       verifiedOrigin: tx.verifiedOrigin,
       allowedProtocols: input.allowedProtocols ?? input.scopeProtocols ?? [ASSISTANT_PROTOCOL_URI],
       allowedMemoryScopes: input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+      ...(input.grantedScopes ? { grantedScopes: input.grantedScopes } : {}),
       delegatedGrant: {
         protocol: ASSISTANT_PROTOCOL_URI,
         scope: 'wallet-connect-delegated',
@@ -1293,6 +1341,7 @@ export class WalletConnectController {
     verifiedOrigin?: string;
     allowedProtocols: string[];
     allowedMemoryScopes: ConnectorMemoryScope[];
+    grantedScopes?: string[];
     delegatedGrant?: Record<string, unknown>;
     providerDid?: string;
     delegatePortableDid?: PortableDid;
@@ -1314,6 +1363,12 @@ export class WalletConnectController {
     const existing = this.getConnectorByClient(input.ownerDid, validClientId);
     const grantGeneration = existing ? existing.grantGeneration + 1 : 1;
     const entryId = existing?.entryId ?? `conn-${hash.slice(0, 10)}-${validClientId}`;
+    const grantedScopes = input.grantedScopes
+      ? resolveOwnerApprovedOAuthScopes({
+          requestedScopes: input.grantedScopes,
+          ownerSelectedScopes: input.grantedScopes,
+        })
+      : undefined;
 
     const entry: ConnectorRegistrationEntry = {
       entryId,
@@ -1325,6 +1380,7 @@ export class WalletConnectController {
       ...(cimdVerifiedOrigin ? { verifiedOrigin: cimdVerifiedOrigin } : {}),
       allowedProtocols: [...input.allowedProtocols],
       allowedMemoryScopes: [...input.allowedMemoryScopes],
+      ...(grantedScopes ? { grantedScopes } : {}),
       allowedCapabilities: ['inference', 'validator'],
       fidesPolicy: {
         allowWithPrivateDwnTaint: true,
@@ -1400,7 +1456,12 @@ export class WalletConnectController {
     const entry = this.activeConnector(owner, actorId, generation);
     if (!entry) return undefined;
     const access = entry.moduleAccess?.[module];
-    return { name: entry.displayName, read: access === 'read' || access === 'write', write: access === 'write' };
+    return {
+      name: entry.displayName,
+      read: access === 'read' || access === 'write',
+      write: access === 'write',
+      ...(entry.grantedScopes ? { grantedScopes: [...entry.grantedScopes] } : {}),
+    };
   }
 
   /** Invoked only after the owner accepts the pending job and its DWN permission is verified. */

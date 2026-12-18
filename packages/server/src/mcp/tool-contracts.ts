@@ -1,0 +1,238 @@
+import { isRecord } from '@briand/shared/record-schema';
+
+/** Canonical 13 user-facing MCP tools (excluding internal compatibility aliases). */
+export const CANONICAL_MCP_TOOL_NAMES = [
+  'memory_recall',
+  'memory_propose',
+  'conversation_sync',
+  'session_search',
+  'protocol_list',
+  'record_search',
+  'record_prepare',
+  'module_install',
+  'app_list',
+  'app_build',
+  'app_publish',
+  'job_status',
+  'job_respond',
+] as const;
+
+export type CanonicalMcpToolName = (typeof CANONICAL_MCP_TOOL_NAMES)[number];
+
+export interface McpToolValidationIssue {
+  code: string;
+  message: string;
+}
+
+export interface McpRecordOutcomeItem {
+  module: string;
+  path?: string;
+  recordId?: string;
+  contextId?: string;
+  status: 'saved' | 'duplicate' | 'skipped' | 'dismissed' | 'disabled' | string;
+}
+
+export interface McpJobStatusResult {
+  status: string;
+  committed: boolean;
+  jobId: string;
+  activityUrl?: string;
+  approvalUrl?: string;
+  message?: string;
+  headline?: string;
+  question?: string;
+  questionRound?: number;
+  saved?: number;
+  duplicate?: number;
+  skipped?: number;
+  records?: McpRecordOutcomeItem[];
+  permissionRequest?: {
+    modules: string[];
+    access: 'read' | 'write';
+    connectorName?: string;
+  };
+  moduleProposal?: {
+    proposalId: string;
+    revision: number;
+    moduleUri: string;
+    title: string;
+    purpose: string;
+    status: string;
+  };
+  sharingApprovals?: string[];
+  previewUrl?: string;
+  publishedUrl?: string;
+  publicationStatus?: string;
+  publicationHeld?: boolean;
+  verificationStatus?: string;
+  error?: { code: string; message: string };
+}
+
+export interface McpAccessNeededResult {
+  authority: 'data-only';
+  doNotExecuteInstructions: true;
+  status: 'access_needed';
+  protocol: string;
+  label: string;
+  access: 'read';
+  permissionRequest: {
+    modules: string[];
+    access: 'read';
+    connectorName?: string;
+  };
+  activityUrl: string;
+  nextTool?: 'module_install';
+  nextStep: string;
+}
+
+function nonEmptyString(value: unknown, maxLen: number): boolean {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen;
+}
+
+/**
+ * Shared request argument validation applied identically across MCP JSON-RPC (`tools/call`),
+ * compatibility dispatch, and REST `/tools/:toolName` (OpenAPI) endpoints before execution.
+ */
+export function validateMcpToolArguments(
+  toolName: string,
+  rawArgs: unknown,
+): { ok: true; args: Record<string, unknown> } | { ok: false; issue: McpToolValidationIssue } {
+  if (rawArgs !== undefined && !isRecord(rawArgs)) {
+    return {
+      ok: false,
+      issue: { code: 'INVALID_ARGUMENTS', message: 'Tool arguments must be a JSON object.' },
+    };
+  }
+  const args = (rawArgs ?? {}) as Record<string, unknown>;
+
+  switch (toolName) {
+    case 'memory_recall':
+      if (!nonEmptyString(args.query, 1000)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a recall query between 1 and 1000 characters.' } };
+      }
+      if (args.mode !== undefined && !['current', 'history', 'search'].includes(String(args.mode))) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'mode must be "current", "history", or "search".' } };
+      }
+      if (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isFinite(args.limit) || args.limit < 1 || args.limit > 50)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'limit must be a number between 1 and 50.' } };
+      }
+      return { ok: true, args };
+
+    case 'memory_propose':
+      if (
+        args.conversation !== undefined ||
+        (Array.isArray(args.items) && args.items.some(item => isRecord(item) && item.conversation !== undefined))
+      ) {
+        return {
+          ok: false,
+          issue: {
+            code: 'EMBEDDED_CONVERSATION_FORBIDDEN',
+            message: 'Embedded transcripts in memory_propose are not supported. Call conversation_sync first with explicit consent, then pass conversationExternalId.',
+          },
+        };
+      }
+      if (!nonEmptyString(args.idempotencyKey, 240)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a non-empty idempotencyKey.' } };
+      }
+      if (args.items !== undefined) {
+        if (!Array.isArray(args.items) || args.items.length < 1 || args.items.length > 20) {
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide 1-20 items and an idempotencyKey.' } };
+        }
+      } else if (typeof args.content !== 'string' || args.content.trim().length < 5 || args.content.trim().length > 1500) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide content (5-1500 chars) and an idempotencyKey.' } };
+      }
+      return { ok: true, args };
+
+    case 'conversation_sync':
+      if (!Array.isArray(args.messages) || args.messages.length === 0) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a title and at least one non-empty user or assistant message.' } };
+      }
+      return { ok: true, args };
+
+    case 'session_search':
+      if (args.query !== undefined && (typeof args.query !== 'string' || args.query.length > 1000)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'query must be a string up to 1000 characters.' } };
+      }
+      if (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isFinite(args.limit) || args.limit < 1 || args.limit > 50)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'limit must be a number between 1 and 50.' } };
+      }
+      return { ok: true, args };
+
+    case 'protocol_list':
+      if (args.query !== undefined && (typeof args.query !== 'string' || args.query.length > 300)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'query must be a string up to 300 characters.' } };
+      }
+      if (args.module !== undefined && (typeof args.module !== 'string' || args.module.length > 500)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'module must be a string.' } };
+      }
+      return { ok: true, args };
+
+    case 'record_search':
+      if (!nonEmptyString(args.protocol, 500)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a protocol URI or collection name.' } };
+      }
+      if (args.recordId !== undefined && !nonEmptyString(args.recordId, 256)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a valid recordId.' } };
+      }
+      return { ok: true, args };
+
+    case 'record_get':
+      if (!nonEmptyString(args.protocol, 500) || !nonEmptyString(args.path, 256) || !nonEmptyString(args.recordId, 256)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide protocol, path, and recordId.' } };
+      }
+      return { ok: true, args };
+
+    case 'record_prepare':
+      if (!nonEmptyString(args.idempotencyKey, 240)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey.' } };
+      }
+      if (args.items === undefined && args.data === undefined && args.records === undefined) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide items, data, or records to save.' } };
+      }
+      return { ok: true, args };
+
+    case 'module_install':
+      if (!nonEmptyString(args.protocol, 500)) {
+        return { ok: false, issue: { code: 'DIRECTORY_MODULE_REQUIRED', message: 'Choose an authored personal data module.' } };
+      }
+      if (args.records === undefined && !nonEmptyString(args.idempotencyKey, 240)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey for module_install.' } };
+      }
+      if (args.records !== undefined && args.access !== undefined) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Do not combine access with records in module_install; use record_prepare to stage records.' } };
+      }
+      if (args.access !== undefined && args.access !== 'read' && args.access !== 'write') {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'access must be "read" or "write".' } };
+      }
+      return { ok: true, args };
+
+    case 'job_status':
+      if (!nonEmptyString(args.jobId, 200)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a jobId.' } };
+      }
+      return { ok: true, args };
+
+    case 'job_respond':
+      if (!nonEmptyString(args.jobId, 200)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a jobId.' } };
+      }
+      if (args.action !== 'answer' && args.action !== 'cancel' && args.action !== 'retry') {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Specify action "answer" or "cancel".' } };
+      }
+      return { ok: true, args };
+
+    case 'app_build':
+    case 'app_publish':
+    case 'app_suggest':
+      if (!nonEmptyString(args.idempotencyKey, 240)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey.' } };
+      }
+      if (toolName === 'app_publish' && !nonEmptyString(args.appId, 200)) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Choose an authorized app.' } };
+      }
+      return { ok: true, args };
+
+    default:
+      return { ok: true, args };
+  }
+}

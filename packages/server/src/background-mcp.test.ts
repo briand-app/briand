@@ -145,16 +145,25 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       parentContextId, data: {},
       sourceText: 'Grant editor access on my watchlist.', idempotencyKey: 'watchlist-editor-role' }), /unsupported|supported|capture/);
     void xyzRow;
+    // Pure read: record_search without collection permission returns access_needed and creates zero jobs.
+    const jobsBeforeMiss = ledger.list(owner).length;
     const denied = await other.callTool('record_search', { protocol: STOCKS_PROTOCOL_URI, path, parentContextId });
-    await permission(String(denied.jobId));
-    await other.callTool('job_cancel', {jobId: denied.jobId});
-    await assert.rejects(workspace.authorizeJob(owner, String(denied.jobId), [STOCKS_PROTOCOL_URI], 'read'));
-    const lookup = await other.callTool('record_search', {protocol: STOCKS_PROTOCOL_URI, path,parentContextId,query:'GOOG'});
-    await permission(String(lookup.jobId));
-    await workspace.authorizeJob(owner,String(lookup.jobId),[STOCKS_PROTOCOL_URI],'read');
-    await done(String(lookup.jobId));
-    const readStatus = await other.callTool('job_status',{jobId:lookup.jobId});
-    assert.deepEqual((readStatus.records as any[]).map((row:any) => row.data.symbol), ['GOOG']);
+    assert.equal(denied.status, 'access_needed');
+    assert.equal(denied.jobId, undefined);
+    assert.equal(denied.nextTool, 'module_install');
+    assert.deepEqual(denied.permissionRequest, { modules: [STOCKS_PROTOCOL_URI], access: 'read', connectorName: sibling.displayName });
+    assert.equal(ledger.list(owner).length, jobsBeforeMiss, 'pure read miss creates zero jobs');
+    // Explicit access request via module_install can be cancelled before approval, then requested cleanly.
+    const cancelledReq = await other.callTool('module_install', { protocol: STOCKS_PROTOCOL_URI, access: 'read', idempotencyKey: 'sibling-cancel-read' });
+    await permission(String(cancelledReq.jobId));
+    await other.callTool('job_cancel', { jobId: cancelledReq.jobId });
+    await assert.rejects(workspace.authorizeJob(owner, String(cancelledReq.jobId), [STOCKS_PROTOCOL_URI], 'read'));
+    const accessReq = await other.callTool('module_install', { protocol: STOCKS_PROTOCOL_URI, access: 'read', idempotencyKey: 'sibling-grant-read' });
+    await permission(String(accessReq.jobId));
+    await workspace.authorizeJob(owner, String(accessReq.jobId), [STOCKS_PROTOCOL_URI], 'read');
+    await done(String(accessReq.jobId));
+    const lookup = await other.callTool('record_search', { protocol: STOCKS_PROTOCOL_URI, path, parentContextId, query: 'GOOG' });
+    assert.deepEqual((lookup.records as any[]).map((row: any) => row.data.symbol), ['GOOG']);
     assert.equal(grants.connectorModuleAccess(owner,sibling.spiffeId,sibling.grantGeneration,STOCKS_PROTOCOL_URI)?.write,false);
     const blockedWrite = await other.callTool('record_prepare',{protocol:STOCKS_PROTOCOL_URI,path,parentContextId,data:{symbol:'NEW',state:'watching'},sourceText:'Add NEW to my watchlist.',idempotencyKey:'read-only-write'});
     await permission(String(blockedWrite.jobId));
@@ -175,16 +184,24 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const again = workspace.submit(owner, 'capture.records', { source: 'site', sourceId: 'site-message', text: sourceText, candidates: symbols.map(symbol => ({module:STOCKS_PROTOCOL_URI,path,parentContextId,data:{symbol,state:'watching'},excerpt:sourceText,confidence:1})) }, 'site-same-fact');
     await done(again.id);
     assert.equal((await workspace.capture.records(owner, STOCKS_PROTOCOL_URI, path, undefined, undefined, parentContextId)).length,6);
-    // Re-enrollment changes the actor generation, including for previously completed read jobs.
+    // Re-enrollment changes the actor generation, including for previously completed access jobs.
     await enroll(sibling.clientId);
-    await assert.rejects(other.callTool('job_status',{jobId:lookup.jobId}),/not found|not authorized/);
+    await assert.rejects(other.callTool('job_status',{jobId:accessReq.jobId}),/not found|not authorized/);
     const conversation = { source: 'claude', externalId: 'external-conversation', title: 'Background project', messages: [{ id: 'external-user-message', role: 'user', content: 'I am building a personal dashboard.' }, { id: 'external-assistant-message', role: 'assistant', content: 'I can help with that.' }] };
-    const proposal = { content: 'The user is building a personal dashboard.', category: 'project', kind: 'fact', idempotencyKey: 'project-memory', conversation };
-    const memory = await mcp.callTool('memory_propose', proposal);
+    // Embedded conversation inside memory_propose is rejected before staging.
+    await assert.rejects(
+      mcp.callTool('memory_propose', { content: 'The user is building a personal dashboard.', category: 'project', kind: 'fact', idempotencyKey: 'embedded-forbidden', conversation }),
+      /not supported|conversation_sync/i,
+    );
+    // Explicit conversation_sync + linked memory_propose(conversationExternalId) works cleanly.
+    const syncedJob = await mcp.callTool('conversation_sync', conversation, { grantedScopes: ['conversation:sync', 'memory:propose', 'memory:read'] });
+    const syncResult = (await done(String(syncedJob.jobId))).result as any;
+    assert.ok(syncResult.conversationId);
+    const proposal = { content: 'The user is building a personal dashboard.', category: 'project', kind: 'fact', idempotencyKey: 'project-memory', conversationExternalId: syncResult.conversationId };
+    const memory = await mcp.callTool('memory_propose', proposal, { grantedScopes: ['conversation:sync', 'memory:propose', 'memory:read'] });
     const result = (await done(String(memory.jobId))).result as any;
-    assert.ok(result.conversationId);
+    assert.ok(result.memoryId);
     const saved = (await workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory'))[0];
-    assert.equal(saved.data.sourceConversationId, result.conversationId);
     assert.equal(saved.data.status, 'unreviewed');
     assert.equal((await workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).length, 2);
     // A tool connected by link has no wallet delegate of its own: it reads the memory live
@@ -194,13 +211,13 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     await coordinator.executeBackgroundData(owner, { operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: 'owner-confirms-memory',
       recordId: saved.id, expectedDataCid: saved.dataCid, data: { ...saved.data, status: 'confirmed' } });
     assert.deepEqual((await recall()).map(item => item.content), ['The user is building a personal dashboard.']);
-    assert.equal((await mcp.callTool('memory_propose', proposal)).jobId, memory.jobId);
-    const purged = ledger.forgetSources(owner, [result.conversationId]);
+    assert.equal((await mcp.callTool('memory_propose', proposal, { grantedScopes: ['conversation:sync', 'memory:propose', 'memory:read'] })).jobId, memory.jobId);
+    const purged = ledger.forgetSources(owner, [syncResult.conversationId]);
     for (const id of purged) runner.cancel(owner, id);
-    dwn.forget([result.conversationId], purged);
-    assert.equal(ledger.get(owner, String(memory.jobId)).result, undefined);
+    dwn.forget([syncResult.conversationId], purged);
+    assert.equal(ledger.get(owner, String(syncedJob.jobId)).result, undefined);
     assert.deepEqual(await recall(), [], 'a forgotten conversation hides the memories drawn from it at once');
-    await assert.rejects(mcp.callTool('memory_propose', { ...proposal, idempotencyKey: 'replay-forgotten' }), /forgotten/);
+    await assert.rejects(mcp.callTool('conversation_sync', conversation, { grantedScopes: ['conversation:sync'] }), /forgotten/);
 
     // One request across two collections asks for wallet access once and reads back plainly.
     const bills = PROTOCOL_CATALOG.find(bundle => bundle.id === 'bills')!.definition.module;
@@ -443,6 +460,7 @@ test('MCP app_build surfaces workflow_unverified publication hold and MCP app_pu
       displayName: 'MCP Held Client',
       allowedProtocols: [ASSISTANT_PROTOCOL_URI, APPS_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
+      grantedScopes: ['apps:manage', 'apps:publish'],
     });
     grants.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [TASKS_PROTOCOL_URI], 'read');
     const mcp = new MemoryMcpServer({
@@ -451,6 +469,16 @@ test('MCP app_build surfaces workflow_unverified publication hold and MCP app_pu
       store: new InMemoryMcpStore(),
       background: workspace,
     });
+    // Preview-only token (apps:manage without apps:publish) is rejected before creating a build job.
+    await assert.rejects(
+      mcp.callTool('app_build', {
+        request: 'Build a task board.',
+        modules: [TASKS_PROTOCOL_URI],
+        publish: true,
+        idempotencyKey: 'preview-only-cannot-publish',
+      }, { grantedScopes: ['apps:manage'] }),
+      /apps:publish/i,
+    );
     const started = await mcp.callTool('app_build', {
       request: 'Build a task board.',
       modules: [TASKS_PROTOCOL_URI],

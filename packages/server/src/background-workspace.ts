@@ -52,7 +52,7 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 type Access = 'read' | 'write';
 type Origin = BackgroundJob['origin'];
 interface ConnectorAccess {
-  connectorModuleAccess(owner: string, actor: string, generation: number, module: string): { name: string; read: boolean; write: boolean } | undefined;
+  connectorModuleAccess(owner: string, actor: string, generation: number, module: string): { name: string; read: boolean; write: boolean; grantedScopes?: string[] } | undefined;
   approveConnectorModules(owner: string, actor: string, generation: number, modules: string[], access: Access): void;
 }
 
@@ -110,6 +110,9 @@ export class BackgroundWorkspace {
     });
     this.register('capture.records', (raw, context) => {
       const input = validateCaptureInput(raw);
+      if (context.lease.job.origin?.channel === 'mcp' && !this.connectorHasScope(context.lease.ownerDid, context.lease.job.origin, 'module:prepare')) {
+        throw new JobExecutionError('INSUFFICIENT_SCOPE', 'This connection does not have permission to prepare structured saves. Reconnect with save access to continue.', false);
+      }
       // Synced transcripts are passive capture. A record request submitted by
       // the connector carries the user's current words and explicit candidates.
       const hasUpdate = Boolean(input.candidates?.some(candidate => candidate.operation === 'update'));
@@ -149,8 +152,16 @@ export class BackgroundWorkspace {
       const { ownerDid, job: { origin } } = context.lease;
       let eligibleWriteModules: string[] | undefined;
       if (origin?.channel === 'mcp') {
+        if (!this.connectorHasScope(ownerDid, origin, 'apps:manage')) {
+          throw new JobExecutionError('INSUFFICIENT_SCOPE', 'This connection does not have permission to build personal apps.', false);
+        }
+        const validated = validateAppBuild(input, true);
+        if (validated.publish && !this.connectorHasScope(ownerDid, origin, 'apps:publish', { requireExplicit: true })) {
+          throw new JobExecutionError('INSUFFICIENT_SCOPE', 'Publishing requires explicit apps:publish consent. Renew access or publish in Briand.', false);
+        }
         eligibleWriteModules = [];
-        for (const module of validateAppBuild(input, true).modules) {
+        for (const module of validated.modules) {
+          this.requireConnectorAccess(ownerDid, origin, module, 'read');
           await this.data(ownerDid, { operation: 'check-access', module, access: 'read' }, context);
           if (this.connector(ownerDid, origin, module).write) eligibleWriteModules.push(module);
         }
@@ -159,6 +170,13 @@ export class BackgroundWorkspace {
       return this.microapps.build(input, context, eligibleWriteModules);
     });
     this.register('apps.publish', async (input, context) => {
+      if (context.lease.job.origin?.channel === 'mcp') {
+        const hasManage = this.connectorHasScope(context.lease.ownerDid, context.lease.job.origin, 'apps:manage', { requireExplicit: true });
+        const hasPublish = this.connectorHasScope(context.lease.ownerDid, context.lease.job.origin, 'apps:publish', { requireExplicit: true });
+        if (!hasManage || !hasPublish) {
+          throw new JobExecutionError('INSUFFICIENT_SCOPE', 'Publishing requires renewed apps:manage and apps:publish consent.', false);
+        }
+      }
       await this.data(context.lease.ownerDid, { operation: 'check-access', module: APPS_PROTOCOL_URI, access: 'write' }, context);
       return this.microapps.publish(input, context);
     });
@@ -215,6 +233,20 @@ export class BackgroundWorkspace {
       ? this.connectorAccess?.connectorModuleAccess(owner, origin.actorId, origin.grantGeneration, module) : undefined;
     if (!grant) throw new JobExecutionError('CONNECTOR_REVOKED', 'This connection has ended. Reconnect the tool to start a new request.', false);
     return grant;
+  }
+  connectorHasScope(owner: string, origin: Origin, scope: string, options?: { requireExplicit?: boolean }): boolean {
+    if (origin?.channel !== 'mcp') return true;
+    const grant = this.connector(owner, origin, APPS_PROTOCOL_URI);
+    if (origin.grantedScopes !== undefined) {
+      if (!origin.grantedScopes.includes(scope)) return false;
+    } else if (options?.requireExplicit) {
+      // Legacy pending elevated actions without persisted scope evidence require renewed consent.
+      return false;
+    }
+    if (grant.grantedScopes !== undefined) {
+      return grant.grantedScopes.includes(scope);
+    }
+    return true;
   }
   private requireConnectorAccess(owner: string, origin: Origin, module: string, access: Access) {
     const grant = this.connector(owner, origin, module);

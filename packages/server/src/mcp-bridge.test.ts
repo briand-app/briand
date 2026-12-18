@@ -423,14 +423,14 @@ test('PersistentMcpStagingStore persists proposals, prepared drafts, idempotency
     });
     assert.equal(stagedProp.deduplicated, false);
 
-    // Duplicate idempotencyKey returns existing staged proposal without duplicating
+    // Identical replay returns existing staged proposal without duplicating
     const dupProp = staging1.stageMemoryProposal({
       ownerDid,
       entryId: 'conn-1',
       actorSpiffeId: 'spiffe://enbox.id/owner/abc/connector/claude-code',
       idempotencyKey: 'idem-prop-1',
       record: {
-        content: 'Should not overwrite first proposal.',
+        content: 'Prefer SQLite WAL mode for local persistence.',
         category: 'project',
         kind: 'preference',
         status: 'unreviewed',
@@ -441,6 +441,27 @@ test('PersistentMcpStagingStore persists proposals, prepared drafts, idempotency
     });
     assert.equal(dupProp.deduplicated, true);
     assert.equal(dupProp.proposal.proposalId, stagedProp.proposal.proposalId);
+
+    // Conflicting payload under the same idempotencyKey rejects with 409 IDEMPOTENCY_CONFLICT
+    assert.throws(
+      () =>
+        staging1.stageMemoryProposal({
+          ownerDid,
+          entryId: 'conn-1',
+          actorSpiffeId: 'spiffe://enbox.id/owner/abc/connector/claude-code',
+          idempotencyKey: 'idem-prop-1',
+          record: {
+            content: 'Should not overwrite first proposal.',
+            category: 'project',
+            kind: 'preference',
+            status: 'unreviewed',
+            originClass: 'agent',
+            createdAt: '2026-11-11T10:01:00.000Z',
+            updatedAt: '2026-11-11T10:01:00.000Z',
+          },
+        }),
+      (err: unknown) => (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' && (err as { status?: number }).status === 409,
+    );
 
     const stagedDraft = staging1.stagePreparedDraft({
       ownerDid,
@@ -585,7 +606,11 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
           Authorization: `Bearer ${sess.token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ pin: pinRes.pin, owner_did: sess.ownerDid }),
+        body: JSON.stringify({
+          pin: pinRes.pin,
+          owner_did: sess.ownerDid,
+          approved_scopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'offline_access'],
+        }),
       })
     ).json()) as { code: string };
 
@@ -676,6 +701,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
       body: JSON.stringify({
         clientId: 'chatgpt',
         displayName: 'ChatGPT',
+        grantedScopes: ['memory:read', 'module:read', 'module:prepare', 'offline_access'],
         allowedProtocols: [
           'https://briand.app/modules/briand/v1',
           'https://identity.foundation/modules/profile',
@@ -904,7 +930,9 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     });
     assert.equal(readRequest.status, 200);
     const pendingRead = await readRequest.json();
-    assert.match(pendingRead.jobId, /^job-/);
+    assert.equal(pendingRead.status, 'access_needed');
+    assert.equal(pendingRead.jobId, undefined);
+    assert.equal(pendingRead.nextTool, 'module_install');
     assert.equal(pendingRead.records, undefined);
 
     // Verify 1-Click Claude Desktop .mcpb (manifest_version 0.3) and legacy .dxt compat downloads

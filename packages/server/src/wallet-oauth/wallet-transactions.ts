@@ -111,6 +111,12 @@ export interface ConnectorEnrollmentMeta {
   verifiedOrigin?: string;
   allowedProtocols: string[];
   allowedMemoryScopes: ConnectorMemoryScope[];
+  approvedScopes?: string[];
+}
+
+export interface WalletOwnerConsentSelection {
+  approvedScopes?: string[];
+  allowedMemoryScopes?: ConnectorMemoryScope[];
 }
 
 export interface VerifiedWalletSession {
@@ -138,6 +144,7 @@ interface EncryptedTransactionPayload {
   expectedOwnerDid?: string;
   oauthBinding?: CanonicalOAuthBinding;
   connectorMeta?: ConnectorEnrollmentMeta;
+  ownerConsent?: WalletOwnerConsentSelection;
   fetchedByWallet: boolean;
   secrets?: {
     requestKeyB64u: string;
@@ -1623,6 +1630,38 @@ export class WalletTransactionStore {
     });
   }
 
+  /** Binds the owner's consent selection (OAuth scopes + memory kinds) onto a pending wallet transaction. */
+  setOwnerConsent(transactionId: string, selection: WalletOwnerConsentSelection): void {
+    this.runTransaction((decisionTime, markExpired) => {
+      const row = this.db
+        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
+        .get(transactionId) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
+      }
+      const status = String(row.status) as WalletTransactionStatus;
+      const expiresAt = Number(row.expires_at);
+      if (expiresAt <= decisionTime || status === 'expired') {
+        markExpired(transactionId);
+        throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
+      }
+      if (status !== 'awaiting_wallet' && status !== 'callback_received') {
+        throw new WalletConnectError('transaction-not-active', 409, 'Wallet transaction can no longer be updated.');
+      }
+      const payload = this.decryptPayload(transactionId, row.encrypted_payload as Uint8Array);
+      const nextPayload: EncryptedTransactionPayload = {
+        ...payload,
+        ownerConsent: {
+          ...(selection.approvedScopes ? { approvedScopes: [...selection.approvedScopes] } : {}),
+          ...(selection.allowedMemoryScopes ? { allowedMemoryScopes: [...selection.allowedMemoryScopes] } : {}),
+        },
+      };
+      this.db
+        .prepare(`UPDATE wallet_transactions SET encrypted_payload = ?, updated_at = ? WHERE transaction_id = ?`)
+        .run(this.encryptPayload(transactionId, nextPayload), decisionTime, transactionId);
+    });
+  }
+
   /**
    * Atomically verifies `claimToken` (`timingSafeEqual` on SHA-256 hashes) + canonical OAuth binding,
    * marks `status = 'completed'`, purges `encrypted_payload = NULL`, and returns the verified session.
@@ -1635,6 +1674,7 @@ export class WalletTransactionStore {
     session: VerifiedWalletSession;
     oauthBinding?: CanonicalOAuthBinding;
     connectorMeta?: ConnectorEnrollmentMeta;
+    ownerConsent?: WalletOwnerConsentSelection;
   } {
     if (typeof input.claimToken !== 'string' || input.claimToken.length < 16 || input.claimToken.length > 256) {
       throw new WalletConnectError('claim-mismatch', 401, 'Invalid claimToken.');
@@ -1701,6 +1741,7 @@ export class WalletTransactionStore {
         session: payload.claim.verifiedSession,
         ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
         ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
+        ...(payload.ownerConsent ? { ownerConsent: payload.ownerConsent } : {}),
       };
     });
   }
