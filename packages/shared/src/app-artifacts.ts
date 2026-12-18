@@ -626,6 +626,8 @@ export interface AppBuildPackage {
   requireWalletUi?: boolean;
   /** Declarative app-specific runtime verification checks executed in Playwright demo mode, outside exported files. */
   verificationChecks?: AppRuntimeCheck[];
+  /** Pinned UTC calendar date (YYYY-MM-DD) for deterministic sample fixture generation across UTC midnight and remote builders. */
+  fixtureDate?: string;
 }
 export interface AppPreviewScreenshot {
   id: string;

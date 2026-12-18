@@ -60,6 +60,17 @@ function utcDateString(dayOffset = 0, nowMs = Date.now()): string {
   return utc.toISOString().slice(0, 10);
 }
 
+function resolveFixtureDateAnchor(fixtureDate?: string, nowMs = Date.now()): { fixtureDate: string; anchorMs: number } {
+  if (typeof fixtureDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fixtureDate)) {
+    const ms = parseIsoCalendarDayMs(fixtureDate);
+    if (ms !== undefined && new Date(ms).toISOString().slice(0, 10) === fixtureDate) {
+      return { fixtureDate, anchorMs: ms };
+    }
+  }
+  const resolved = utcDateString(0, nowMs);
+  return { fixtureDate: resolved, anchorMs: parseIsoCalendarDayMs(resolved)! };
+}
+
 const HISTORICAL_DATE_FIELD_RE =
   /(?:birth|born|created|updated|recorded|occurred|published|purchased|acquired|completed|finished|paid|signed|logged|observed|measured|issued|readAt|listenedAt|watchedAt)/i;
 const SCHEDULE_DATE_FIELD_RE =
@@ -109,7 +120,12 @@ const mediaLibraryExamples: Record<string, Record<string, unknown>> = {
   'series/annotation': { kind: 'review', body: 'Field recordings make the show distinctive.' },
 };
 
-function exampleRows(module: AppBuildPackage['modules'][number], path: string, schemaUri?: string): Record<string, unknown>[] | undefined {
+function exampleRows(
+  module: AppBuildPackage['modules'][number],
+  path: string,
+  schemaUri?: string,
+  anchorMs = Date.now(),
+): Record<string, unknown>[] | undefined {
   if (module.source !== 'catalog' || !schemaUri) return;
   const bundle = catalogByModule.get(module.definition.module);
   const schema = bundle?.schemas[schemaUri];
@@ -150,7 +166,7 @@ function exampleRows(module: AppBuildPackage['modules'][number], path: string, s
     // Re-anchor schedule/event dates from static catalog examples into the near future so
     // upcoming-only views (agendas, reminders, trips) always display sample items cleanly,
     // and stagger dates, venues, and coordinates across demo rows for realistic spread.
-    const targetStartDate = utcDateString(2);
+    const targetStartDate = utcDateString(2, anchorMs);
     const targetStartMs = parseIsoCalendarDayMs(targetStartDate)!;
     const scheduleEntries: Array<[string, string]> = [];
     let earliestScheduleMs: number | undefined;
@@ -412,6 +428,7 @@ function applyConditionalFixtureRules(
   rowIndex: number,
   rootSchema?: any,
   schemas?: Record<string, any>,
+  anchorMs = Date.now(),
 ): void {
   if (!isRecord(schema)) return;
   const props = isRecord(schema.properties) ? (schema.properties as Record<string, any>) : {};
@@ -437,7 +454,7 @@ function applyConditionalFixtureRules(
           if (isRecord(branch.then.properties)) {
             for (const [k, subSchema] of Object.entries(branch.then.properties)) {
               if (k in obj && isRecord(subSchema)) {
-                obj[k] = fixtureValue({ ...(props[k] ?? {}), ...subSchema }, k, 1, rowIndex, undefined, rootSchema, schemas);
+                obj[k] = fixtureValue({ ...(props[k] ?? {}), ...subSchema }, k, 1, rowIndex, undefined, rootSchema, schemas, anchorMs);
               }
             }
           }
@@ -460,7 +477,7 @@ function applyConditionalFixtureRules(
             .filter((k: unknown): k is string => typeof k === 'string');
           if (choices.length && !choices.some((k: string) => k in obj)) {
             const first = choices[0];
-            if (props[first]) obj[first] = fixtureValue(props[first], first, 1, rowIndex, undefined, rootSchema, schemas);
+            if (props[first]) obj[first] = fixtureValue(props[first], first, 1, rowIndex, undefined, rootSchema, schemas, anchorMs);
           }
         }
       }
@@ -470,7 +487,7 @@ function applyConditionalFixtureRules(
         .filter((k: unknown): k is string => typeof k === 'string');
       if (choices.length && !choices.some((k: string) => k in obj)) {
         const first = choices[0];
-        if (props[first]) obj[first] = fixtureValue(props[first], first, 1, rowIndex, undefined, rootSchema, schemas);
+        if (props[first]) obj[first] = fixtureValue(props[first], first, 1, rowIndex, undefined, rootSchema, schemas, anchorMs);
       }
     }
   };
@@ -486,6 +503,7 @@ function fixtureValue(
   linkContext?: FixtureLinkContext,
   rootSchema?: any,
   schemas?: Record<string, any>,
+  anchorMs = Date.now(),
 ): unknown {
   if (!rawSchema || depth > 8) return null;
   const root = rootSchema ?? rawSchema;
@@ -542,15 +560,15 @@ function fixtureValue(
           }
         }
       }
-      obj[key] = fixtureValue(value, key, depth + 1, rowIndex, linkContext, root, schemas);
+      obj[key] = fixtureValue(value, key, depth + 1, rowIndex, linkContext, root, schemas, anchorMs);
     }
-    if (depth === 0) applyConditionalFixtureRules(schema, obj, rowIndex, root, schemas);
+    if (depth === 0) applyConditionalFixtureRules(schema, obj, rowIndex, root, schemas, anchorMs);
     return obj;
   }
-  if (schema.anyOf || schema.oneOf) return fixtureValue((schema.anyOf ?? schema.oneOf)[0], field, depth + 1, rowIndex, linkContext, root, schemas);
+  if (schema.anyOf || schema.oneOf) return fixtureValue((schema.anyOf ?? schema.oneOf)[0], field, depth + 1, rowIndex, linkContext, root, schemas, anchorMs);
   if (schema.type === 'array') {
     const count = Math.min(8, Math.max(1, Number.isInteger(schema.minItems) ? Number(schema.minItems) : 1));
-    return Array.from({ length: count }, (_, idx) => fixtureValue(schema.items, field, depth + 1, rowIndex * count + idx, linkContext, root, schemas));
+    return Array.from({ length: count }, (_, idx) => fixtureValue(schema.items, field, depth + 1, rowIndex * count + idx, linkContext, root, schemas, anchorMs));
   }
   if (schema.type === 'boolean') return rowIndex % 2 === 1;
   if (schema.type === 'number' || schema.type === 'integer') {
@@ -577,12 +595,12 @@ function fixtureValue(
     return maxCeil !== undefined ? Math.min(candidate, maxCeil) : candidate;
   }
   if (schema.format === 'date' || /date$/i.test(field)) {
-    const baseDate = HISTORICAL_DATE_FIELD_RE.test(field) ? utcDateString(-3) : utcDateString(2);
+    const baseDate = HISTORICAL_DATE_FIELD_RE.test(field) ? utcDateString(-3, anchorMs) : utcDateString(2, anchorMs);
     const isEndField = /(?:^end|ends(?:At|On|Date)?$|checkOut|arrival|until)/i.test(field);
     return shiftIsoCalendarString(baseDate, rowIndex * 2 + (isEndField ? 1 : 0)) ?? baseDate;
   }
   if (schema.format === 'date-time') {
-    const baseDate = HISTORICAL_DATE_FIELD_RE.test(field) ? utcDateString(-3) : utcDateString(2);
+    const baseDate = HISTORICAL_DATE_FIELD_RE.test(field) ? utcDateString(-3, anchorMs) : utcDateString(2, anchorMs);
     const isEndField = /(?:^end|ends(?:At|On|Date)?$|checkOut|arrival|until)/i.test(field);
     const baseTs = `${baseDate}T${isEndField ? '12:00:00Z' : '10:00:00Z'}`;
     return shiftIsoCalendarString(baseTs, rowIndex * 2) ?? baseTs;
@@ -612,7 +630,7 @@ interface EmittedFixtureRow {
   updatedAt: string;
 }
 
-function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
+function fixtures(input: AppBuildPackage, anchorMs = Date.now()): Record<string, unknown[]> {
   const selected = input.modules.flatMap(module => module.paths
     .filter(path => input.manifest.bindings.some(binding => binding.module === module.definition.module && binding.paths.includes(path.path)))
     .map(path => ({ module, path, key: `${module.definition.module}#${path.path}` })));
@@ -672,7 +690,7 @@ function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
     }
     const schema = path.schemaUri ? module.schemas[path.schemaUri] : undefined;
     const refs = refsByKey.get(key) ?? new Map<string, FixtureLinkRef>();
-    const examples = exampleRows(module, path.path, path.schemaUri);
+    const examples = exampleRows(module, path.path, path.schemaUri, anchorMs);
     const schemaProps = isRecord(schema) && isRecord(schema.properties) ? schema.properties : undefined;
     const titleProp = schemaProps && isRecord(schemaProps.title) ? schemaProps.title : undefined;
     const safeTitleOverride = Boolean(titleProp && titleProp.type === 'string' && !titleProp.enum && !titleProp.pattern);
@@ -695,6 +713,7 @@ function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
             },
             schema,
             module.schemas,
+            anchorMs,
           );
       const data: Record<string, unknown> =
         examples?.[i] ??
@@ -715,14 +734,15 @@ function fixtures(input: AppBuildPackage): Record<string, unknown[]> {
           generatedFieldValues.set(valKey, list);
         }
       }
+      const createdBase = `${utcDateString(0, anchorMs)}T10:00:00Z`;
       generatedRows.push({
         id: parts.at(-1)!,
         contextId: parts.join('/'),
         ...(parts.length > 1 ? { parentContextId: parts.slice(0, -1).join('/') } : {}),
         data,
         dataCid: demoCid(`${key}#data-${i + 1}#${canonicalJson(data)}`),
-        createdAt: shiftIsoCalendarString(`${utcDateString(0)}T10:00:00Z`, i) ?? `${utcDateString(0)}T10:00:00Z`,
-        updatedAt: shiftIsoCalendarString(`${utcDateString(0)}T10:00:00Z`, i) ?? `${utcDateString(0)}T10:00:00Z`,
+        createdAt: shiftIsoCalendarString(createdBase, i) ?? createdBase,
+        updatedAt: shiftIsoCalendarString(createdBase, i) ?? createdBase,
       });
     }
     rowsByKey.set(key, generatedRows);
@@ -867,6 +887,8 @@ export class MicroAppArtifactStore {
     capturePreviews?: boolean;
     /** When capturePreviews is enabled, reject builds that fail headless runtime checks (default: true). */
     verifyRuntime?: boolean;
+    /** Optional clock override for deterministic fixtureDate tests. */
+    now?: () => number;
   }) {}
   async build(input: AppBuildPackage, buildOptions?: { signal?: AbortSignal; timeoutMs?: number }): Promise<AppArtifact> {
     buildOptions?.signal?.throwIfAborted();
@@ -875,8 +897,13 @@ export class MicroAppArtifactStore {
     if (unsafeCss) throw new MicroAppBuildError(`App styles cannot use ${unsafeCss[0].replace(/\s+/g, '')}.`, 'APP_EXTERNAL_CSS');
     const { verificationChecks: rawChecks, ...restInput } = input;
     const sanitizedChecks = sanitizeAppVerificationChecks(rawChecks);
+    const { fixtureDate: pinnedFixtureDate, anchorMs } = resolveFixtureDateAnchor(
+      restInput.fixtureDate,
+      (this.options.now ?? Date.now)(),
+    );
     input = {
       ...restInput,
+      fixtureDate: pinnedFixtureDate,
       ...(sanitizedChecks.length ? { verificationChecks: sanitizedChecks } : {}),
       modules: input.modules.map(module => ({
         ...module,
@@ -893,7 +920,7 @@ export class MicroAppArtifactStore {
       const texts = await Promise.all(templateFiles.map(name => readFile(join(templateDir, name), 'utf8')));
       return sha(canonicalJson({ templates: texts, lock: await readFile(join(templateDir, 'package-lock.json'), 'utf8') }));
     })();
-    const fixtureJson = JSON.stringify(fixtures(input), null, 2);
+    const fixtureJson = JSON.stringify(fixtures(input, anchorMs), null, 2);
     const versionId = appVersionId(input, await this.fingerprint, sha(fixtureJson));
     const key = `${input.manifest.appId}/${versionId}`;
     const existing = this.active.get(key); if (existing) return existing;

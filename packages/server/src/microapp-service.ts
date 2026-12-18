@@ -93,6 +93,10 @@ interface BuildCheckpoint {
   previous?: PersonalApp;
   answersSeen?: number;
   planningFailures?: number;
+  /** Separate counter for truncated planning outputs (`finishReason === 'length'`) so truncations do not starve semantic plan repairs. */
+  planningTruncations?: number;
+  /** Pinned UTC calendar date (YYYY-MM-DD) shared across planning, generation, fixtures, and remote builds even across UTC midnight. */
+  fixtureDate?: string;
   /** A plan waiting on the owner's consent to share fields; reused once they allow it. */
   pendingPlan?: { description: Record<string, unknown>; keys: string[] };
   planningDiagnostics?: string;
@@ -178,12 +182,15 @@ function manifestWithSchemaSnapshots(manifest: PersonalAppManifest, bundles: rea
   };
 }
 
-const FUTURE_ORIENTED_APP_RE =
-  /(?:upcoming|future|agenda|event|schedule|calendar|reminder|due|deadline|trip|booking|appointment|itinerary|\bnext\b)/i;
-const FUTURE_ORIENTED_MODULE_RE = /\/(?:events|reminders|tasks|trips|bills|calendar)\//i;
+const UPCOMING_VIEW_RE =
+  /\b(?:upcoming|future|agenda|itinerary|countdown|due\s+soon|scheduled\s+ahead|this\s+week|this\s+month|next\s+\d+)\b/i;
+const UPCOMING_MODULE_RE = /\/(?:events|reminders|trips)\//i;
+const HISTORICAL_WORKFLOW_RE =
+  /\b(?:past|history|historical|archive|archived|retrospective|log|logged|expense|expenses|spending|receipt|receipts|transaction|transactions|journal|diary|audit|completed|paid)\b/i;
 
-/** Rejects stale past dates in planner verificationChecks (e.g. hardcoded 2025 dates in an upcoming agenda)
- * unless the user explicitly referenced that date or year in their request/clarifications. */
+/** Rejects stale past dates in planner verificationChecks ONLY for upcoming-oriented views/modules
+ * where a created record is expected to appear visibly, never rejecting legitimate historical
+ * workflows (such as past expense tracking, journals, or archives). */
 export function validateVerificationCheckDates(
   checks: readonly AppRuntimeCheck[],
   context: {
@@ -196,15 +203,20 @@ export function validateVerificationCheckDates(
   const todayMs = Date.parse(`${context.todayIso}T00:00:00Z`);
   if (!Number.isFinite(todayMs)) return [];
   const suggestedDate = new Date(todayMs + 5 * 86_400_000).toISOString().slice(0, 10);
-  const appIsFutureOriented =
-    FUTURE_ORIENTED_APP_RE.test(context.workflowText) ||
-    context.modules.some(uri => FUTURE_ORIENTED_MODULE_RE.test(uri));
+  const workflowIsUpcoming = UPCOMING_VIEW_RE.test(context.workflowText);
+  const workflowIsHistorical = HISTORICAL_WORKFLOW_RE.test(context.workflowText) || HISTORICAL_WORKFLOW_RE.test(context.userText);
   const issues: string[] = [];
   for (const check of checks) {
-    const checkFutureOriented =
-      appIsFutureOriented ||
-      FUTURE_ORIENTED_APP_RE.test(check.description) ||
-      (check.expectedModule ? FUTURE_ORIENTED_MODULE_RE.test(check.expectedModule) : false);
+    const checkIsHistorical = HISTORICAL_WORKFLOW_RE.test(check.description);
+    if (checkIsHistorical) continue;
+    const targetModuleIsUpcoming = check.expectedModule
+      ? UPCOMING_MODULE_RE.test(check.expectedModule)
+      : context.modules.length > 0 && context.modules.every(uri => UPCOMING_MODULE_RE.test(uri));
+    const checkIsUpcoming =
+      UPCOMING_VIEW_RE.test(check.description) ||
+      workflowIsUpcoming ||
+      (!workflowIsHistorical && targetModuleIsUpcoming);
+    if (!checkIsUpcoming) continue;
     for (const step of check.steps) {
       if (step.action !== 'fill') continue;
       const m = /^(\d{4}-\d{2}-\d{2})(?:$|T|\s)/.exec(step.value.trim());
@@ -214,12 +226,9 @@ export function validateVerificationCheckDates(
       const valMs = Date.parse(`${dateStr}T00:00:00Z`);
       if (!Number.isFinite(valMs) || valMs >= todayMs) continue;
       if (context.userText.includes(dateStr) || context.userText.includes(yearStr)) continue;
-      const ageDays = Math.round((todayMs - valMs) / 86_400_000);
-      if (checkFutureOriented || ageDays > 14) {
-        issues.push(
-          `Verification check "${check.id}" fills past date "${step.value}" (today is ${context.todayIso}). Use a near-future date after ${context.todayIso} (for example "${suggestedDate}") so upcoming views display the created record.`,
-        );
-      }
+      issues.push(
+        `Verification check "${check.id}" fills past date "${step.value}" (today is ${context.todayIso}). Use a near-future date after ${context.todayIso} (for example "${suggestedDate}") so upcoming views display the created record.`,
+      );
     }
   }
   return issues;
@@ -475,11 +484,13 @@ export class MicroAppService {
       const step = (stage: string) => persistCheckpoint(stage);
       const note = (outcome: string, detail: Record<string, unknown> = {}) => console.info(JSON.stringify({ event: 'app_build', job: context.lease.job.id, variant: variant?.id ?? 'default', appPlanning: buildModels.appPlanning, appCode: buildModels.appCode, outcome, ...detail }));
       try {
+      state.fixtureDate ??= new Date().toISOString().slice(0, 10);
       // The owner retried a build that ran out of fixes: reset the flawed plan, verificationChecks,
       // and prior candidate so retry replans cleanly with context on what failed instead of looping.
-      if (state.exhausted) {
-        const priorIssue = state.repairDiagnostics?.trim().slice(0, 800);
+      if (state.exhausted || (!state.manifest && (state.planningFailures ?? 0) >= 3)) {
+        const priorIssue = (state.repairDiagnostics ?? state.planningDiagnostics)?.trim().slice(0, 800);
         const todayIso = new Date().toISOString().slice(0, 10);
+        state.fixtureDate = todayIso;
         state.workflow = undefined;
         state.design = undefined;
         state.verificationChecks = undefined;
@@ -494,16 +505,17 @@ export class MicroAppService {
         state.visualRepairs = 0;
         state.formatRepairs = 0;
         state.planningFailures = 0;
+        state.planningTruncations = 0;
         state.started = false;
         state.exhausted = undefined;
         state.planningDiagnostics = priorIssue
-          ? `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan and verificationChecks (using near-future dates after ${todayIso}) that avoid this failure: ${priorIssue}`
-          : `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan and verificationChecks (using near-future dates after ${todayIso}).`;
+          ? `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan and verificationChecks (using near-future dates after ${todayIso} for upcoming views) that avoid this failure: ${priorIssue}`
+          : `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan and verificationChecks (using near-future dates after ${todayIso} for upcoming views).`;
       }
       if ((input.clarifications?.length ?? 0) > (state.answersSeen ?? 0)) {
         state.workflow = undefined; state.design = undefined; state.verificationChecks = undefined; state.manifest = undefined; state.source = undefined; state.artifact = undefined; state.lastVerified = undefined; state.verification = undefined; state.repairs = 0; state.visualRepairs = 0; state.formatRepairs = 0;
         state.repairDiagnostics = undefined; state.repairSource = undefined;
-        state.answersSeen = input.clarifications?.length ?? 0; state.planningFailures = 0; state.planningDiagnostics = undefined;
+        state.answersSeen = input.clarifications?.length ?? 0; state.planningFailures = 0; state.planningTruncations = 0; state.planningDiagnostics = undefined;
       }
       const directory = await this.workspace.capture.directory(owner, context);
       const selected = input.modules.map(uri => {
@@ -610,7 +622,7 @@ export class MicroAppService {
         // builder back to pick another service and ask again.
         const approvedPlan = state.pendingPlan?.keys.every(key => input.approvedSourceBindings?.includes(key)) ? state.pendingPlan.description : undefined;
         state.pendingPlan = undefined;
-        const currentDate = new Date().toISOString().slice(0, 10);
+        const currentDate = state.fixtureDate!;
         planMessages = approvedPlan ? undefined : appPlanningMessages({
           request: input.request, clarifications: input.clarifications ?? [], previousApp,
           repairDiagnostics: state.planningDiagnostics,
@@ -857,12 +869,24 @@ export class MicroAppService {
           });
           const code = (error as {code?: string}).code;
           if (code === 'APP_PLAN_TOO_LARGE') throw error;
+          const isTruncatedPlan = attemptResp?.finishReason === 'length';
+          if (isTruncatedPlan && (state.planningTruncations ?? 0) < 2) {
+            state.planningTruncations = (state.planningTruncations ?? 0) + 1;
+            state.planningDiagnostics = 'Your previous plan response was cut off (finishReason=length) before completing the JSON. Keep reasoning brief and keep interaction descriptions concise (~200-400 chars) so the complete JSON fits cleanly.';
+            note('replan', { attempt: state.planningTruncations, kind: 'truncated', code: typeof code === 'string' ? code : 'TRUNCATED' });
+            persistCheckpoint('repairing_app_plan');
+            continue;
+          }
           state.planningDiagnostics = diagMsg;
           state.planningFailures = (state.planningFailures ?? 0) + 1;
           note('replan', { attempt: state.planningFailures, code: typeof code === 'string' ? code : 'UNKNOWN' });
           persistCheckpoint('repairing_app_plan');
           if (state.planningFailures >= 3) {
-            if (code === 'INVALID_APP_SPEC' || code === 'INVALID_APP_WORKFLOW' || code === 'INVALID_APP_VERIFICATION_CHECKS' || code === 'INVALID_GENERATION') throw new JobExecutionError('INVALID_APP_SPEC', 'Briand could not settle on a plan for this app. Try again, or describe what it should do.', false);
+            if (code === 'INVALID_APP_SPEC' || code === 'INVALID_APP_WORKFLOW' || code === 'INVALID_APP_VERIFICATION_CHECKS' || code === 'INVALID_GENERATION') {
+              state.exhausted = true;
+              persistCheckpoint('build_failed');
+              throw new JobExecutionError('INVALID_APP_SPEC', 'Briand could not settle on a plan for this app. Try again, or describe what it should do.', false);
+            }
             const clarifyQuestion = 'I could not verify a working public data source for all requested features. Which features are essential, and is there an existing service you already use? I can also build the views from your saved data first. Do not paste credentials.';
             await writeBuildTrace('waiting_review', { question: clarifyQuestion });
             throw new JobWaitError('waiting_review', 'APP_CLARIFICATION_REQUIRED', 'The app builder could not verify a usable integration after researching alternatives.', { appId: state.appId, question: clarifyQuestion });
@@ -977,6 +1001,7 @@ export class MicroAppService {
               use.operation === 'read' ? [] : [{ module: use.module, path: use.path, operation: use.operation }]));
             const rebuilt = await this.workspace.coordinator.appArtifact(owner, { operation: 'build', package: {
               manifest: portableManifest(state.manifest!), modules, source: saved.source, requireWalletUi: true,
+              fixtureDate: state.fixtureDate,
               ...(requiredWritesForFallback?.length ? { requiredWrites: requiredWritesForFallback } : {}),
               ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}),
             } }, context.signal);
@@ -1013,7 +1038,7 @@ export class MicroAppService {
               ...(isRepair ? { reasoningEffort: 'medium' as const } : {}),
               ...(variant ? { modelOverride: variant.appCode } : {}),
               system: isRepair ? APP_REPAIR_INSTRUCTIONS : APP_GENERATION_INSTRUCTIONS,
-              prompt: appGenerationPrompt({ request: input.request, clarifications: input.clarifications ?? [], currentDate: new Date().toISOString().slice(0, 10), workflow: state.workflow, ...(state.design ? { design: state.design } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}), manifest: { ...portableManifest(state.manifest!), services: undefined }, modules: selected.map(({ bundle }, index) => {
+              prompt: appGenerationPrompt({ request: input.request, clarifications: input.clarifications ?? [], currentDate: state.fixtureDate!, workflow: state.workflow, ...(state.design ? { design: state.design } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}), manifest: { ...portableManifest(state.manifest!), services: undefined }, modules: selected.map(({ bundle }, index) => {
                 const binding = state.manifest!.bindings.find(binding => binding.module === bundle.definition.module);
                 const description = moduleDescription(bundle);
                 const agentGuidance = moduleAgentGuidance(bundle);
@@ -1114,6 +1139,7 @@ export class MicroAppService {
           use.operation === 'read' ? [] : [{ module: use.module, path: use.path, operation: use.operation }]));
         const buildPkg = {
           manifest: portableManifest(state.manifest), modules, source: state.source, requireWalletUi: true,
+          fixtureDate: state.fixtureDate,
           ...(requiredWrites?.length ? { requiredWrites } : {}),
           ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}),
         };
@@ -1249,7 +1275,7 @@ export class MicroAppService {
             if (isPlannerTargetOnly && state.source) {
               try {
                 const structuralArtifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'build', package: {
-                  manifest: portableManifest(state.manifest), modules, source: state.source, requireWalletUi: true, ...(requiredWrites?.length ? { requiredWrites } : {}),
+                  manifest: portableManifest(state.manifest), modules, source: state.source, requireWalletUi: true, fixtureDate: state.fixtureDate, ...(requiredWrites?.length ? { requiredWrites } : {}),
                 } }, context.signal);
                 const structuralViews = structuralArtifact.verification?.requiredViews?.length
                   ? structuralArtifact.verification.requiredViews
@@ -1549,7 +1575,14 @@ export class MicroAppService {
           : context.signal.aborted
             ? 'cancelled'
             : 'failed';
-        if (status === 'failed' && state.started && state.appId && ((error instanceof JobExecutionError && !error.retryable) || state.exhausted)) {
+        const isTerminalFailure =
+          status === 'failed' &&
+          (
+            (error instanceof JobExecutionError && !error.retryable) ||
+            state.exhausted === true ||
+            context.lease.job.attempts >= context.lease.job.maxAttempts
+          );
+        if (isTerminalFailure && state.started && state.appId) {
           try {
             await this.mutateAppRecord(
               owner,
@@ -1571,6 +1604,12 @@ export class MicroAppService {
                 isApplied: existing => Boolean(!existing || existing.status !== 'building' || existing.buildJobId !== context.lease.job.id),
               },
             );
+            // Allow a later manual retry (e.g. after infra recovers) to flip `failed` back to `building`
+            // without discarding `state.source` or forcing unnecessary code regeneration.
+            if (!state.exhausted) {
+              state.started = false;
+              persistCheckpoint('build_failed');
+            }
           } catch {
             // Best-effort cleanup so a DWN write error never masks the root build failure.
           }

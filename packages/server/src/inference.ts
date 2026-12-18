@@ -651,7 +651,7 @@ export class OpenRouterClient implements InferenceProvider {
       const separator = content ? '\n\n' : '';
       let raw = '', shown = 0;
       currentRound = { round, phase, startedAt: Date.now(), toolStartIdx: toolRuns.length, agentStartIdx: subagents.length };
-      const completion = await this.complete(messages, { signal, tools: definitions, maxTokens: 8192, purpose: 'answer', model: runModel, disableReasoning: input.disableReasoning, reasoningEffort: input.reasoningEffort, onDelta: delta => {
+      const completion = await this.complete(messages, { signal, tools: definitions, maxTokens: input.execution === 'app-planning' ? 16384 : 8192, purpose: 'answer', model: runModel, disableReasoning: input.disableReasoning, reasoningEffort: input.reasoningEffort, onDelta: delta => {
         raw += delta;
         const visible = visibleBeforeDsml(raw);
         if (visible.length > shown) { emit({ type: 'delta', content: (shown ? '' : separator) + visible.slice(shown) }); shown = visible.length; stepText = separator + visible; }

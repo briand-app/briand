@@ -202,8 +202,10 @@ function AppShell({ boot, container }: { boot: AppBootData; container: HTMLEleme
     document.addEventListener('click', onOutsideClick);
     document.addEventListener('keydown', onKeyDown);
 
-    // Keep the floating status pill clear of app buttons/submit controls (e.g. drawer/modal footers).
+    // Keep the floating status pill clear of app buttons/submit controls (e.g. drawer/modal footers)
+    // for real users on both desktop and mobile.
     let dockRaf = 0;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
     const repositionDock = () => {
       dockRaf = 0;
       const dock = el('runtime-dock');
@@ -220,7 +222,7 @@ function AppShell({ boot, container }: { boot: AppBootData; container: HTMLEleme
       const pad = 14;
       const controls = Array.from(
         appRoot.querySelectorAll<HTMLElement>(
-          'button, input:not([type="hidden"]), select, textarea, a[href], [role="button"], [role="tab"]',
+          'button, input:not([type="hidden"]), select, textarea, a[href], label, summary, [role="button"], [role="tab"], [role="menuitem"], [tabindex]:not([tabindex="-1"])',
         ),
       );
       const rects: Array<{ left: number; right: number; top: number; bottom: number; priority: number }> = [];
@@ -233,18 +235,26 @@ function AppShell({ boot, container }: { boot: AppBootData; container: HTMLEleme
         const inModalOrForm = Boolean(ctrl.closest('form, [role="dialog"], dialog[open]'));
         rects.push({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, priority: inModalOrForm ? 4 : 1 });
       }
-      const candidates: Array<{ corner: '' | 'bottom-left' | 'top-right' | 'top-left'; left: number; right: number; top: number; bottom: number }> = [
+      const candidates: Array<{
+        corner: '' | 'bottom-left' | 'bottom-center' | 'top-right' | 'top-left' | 'top-center';
+        left: number;
+        right: number;
+        top: number;
+        bottom: number;
+      }> = [
         { corner: '', left: vw - pad - w, right: vw - pad, top: vh - pad - h, bottom: vh - pad },
         { corner: 'bottom-left', left: pad, right: pad + w, top: vh - pad - h, bottom: vh - pad },
         { corner: 'top-right', left: vw - pad - w, right: vw - pad, top: pad, bottom: pad + h },
         { corner: 'top-left', left: pad, right: pad + w, top: pad, bottom: pad + h },
+        { corner: 'top-center', left: (vw - w) / 2, right: (vw + w) / 2, top: pad, bottom: pad + h },
+        { corner: 'bottom-center', left: (vw - w) / 2, right: (vw + w) / 2, top: vh - pad - h, bottom: vh - pad },
       ];
-      let bestCorner: '' | 'bottom-left' | 'top-right' | 'top-left' = '';
+      let bestCorner: '' | 'bottom-left' | 'bottom-center' | 'top-right' | 'top-left' | 'top-center' = '';
       let bestScore = Number.POSITIVE_INFINITY;
       for (const cand of candidates) {
         let score = 0;
         for (const r of rects) {
-          if (cand.left < r.right + 4 && cand.right > r.left - 4 && cand.top < r.bottom + 4 && cand.bottom > r.top - 4) {
+          if (cand.left < r.right + 6 && cand.right > r.left - 6 && cand.top < r.bottom + 6 && cand.bottom > r.top - 6) {
             score += r.priority;
           }
         }
@@ -256,26 +266,58 @@ function AppShell({ boot, container }: { boot: AppBootData; container: HTMLEleme
       }
       if (bestCorner) dock.dataset.dockCorner = bestCorner;
       else delete dock.dataset.dockCorner;
+      // If every edge position still overlaps an interactive control (e.g. a full-width mobile drawer/form),
+      // tuck the non-essential pill out of pointer reach until the control clears.
+      if (bestScore > 0) {
+        dock.dataset.dockTucked = 'true';
+        toggle.tabIndex = -1;
+      } else {
+        delete dock.dataset.dockTucked;
+        toggle.tabIndex = 0;
+      }
     };
-    const scheduleRepositionDock = () => {
+    const scheduleRepositionDock = (withSettle = false) => {
       if (!dockRaf) dockRaf = requestAnimationFrame(repositionDock);
+      if (withSettle) {
+        clearTimeout(settleTimer);
+        settleTimer = setTimeout(repositionDock, 260);
+      }
     };
     const appRootEl = el('app');
+    const onMutation = () => scheduleRepositionDock(true);
     const observer = appRootEl && typeof MutationObserver !== 'undefined'
-      ? new MutationObserver(scheduleRepositionDock)
+      ? new MutationObserver(onMutation)
       : undefined;
     observer?.observe(appRootEl!, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'open', 'class', 'style', 'aria-hidden'] });
-    window.addEventListener('resize', scheduleRepositionDock, { passive: true });
-    window.addEventListener('scroll', scheduleRepositionDock, { passive: true, capture: true });
-    document.addEventListener('focusin', scheduleRepositionDock, { passive: true });
-    scheduleRepositionDock();
+    const dockEl = el('runtime-dock');
+    const dockObserver = dockEl && typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => scheduleRepositionDock(false))
+      : undefined;
+    dockObserver?.observe(dockEl!, { attributes: true, attributeFilter: ['hidden'] });
+    const resizeObserver = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => scheduleRepositionDock(false))
+      : undefined;
+    if (appRootEl) resizeObserver?.observe(appRootEl);
+    if (dockToggle) resizeObserver?.observe(dockToggle);
+    const onSettleEvent = () => scheduleRepositionDock(false);
+    window.addEventListener('resize', onSettleEvent, { passive: true });
+    window.addEventListener('scroll', onSettleEvent, { passive: true, capture: true });
+    document.addEventListener('focusin', onSettleEvent, { passive: true });
+    document.addEventListener('animationend', onSettleEvent, { passive: true, capture: true });
+    document.addEventListener('transitionend', onSettleEvent, { passive: true, capture: true });
+    scheduleRepositionDock(true);
 
     return () => {
       if (dockRaf) cancelAnimationFrame(dockRaf);
+      clearTimeout(settleTimer);
       observer?.disconnect();
-      window.removeEventListener('resize', scheduleRepositionDock);
-      window.removeEventListener('scroll', scheduleRepositionDock, true);
-      document.removeEventListener('focusin', scheduleRepositionDock);
+      dockObserver?.disconnect();
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', onSettleEvent);
+      window.removeEventListener('scroll', onSettleEvent, true);
+      document.removeEventListener('focusin', onSettleEvent);
+      document.removeEventListener('animationend', onSettleEvent, true);
+      document.removeEventListener('transitionend', onSettleEvent, true);
       media.removeEventListener('change', onMediaChange);
       dockToggle?.removeEventListener('click', onToggleDock);
       themeBtn?.removeEventListener('click', onTheme);

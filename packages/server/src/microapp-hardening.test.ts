@@ -549,3 +549,692 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
     await f.close();
   }
 });
+
+test('Follow-up P1 #1: truncated planner responses do not exhaust semantic planning budget, and Retry resets exhausted planning counter', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  await f.approveModule(EVENTS_BUNDLE);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'p1-plan-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'p1-plan-jobs.sqlite'), secret: 'harden-p1-plan-secret-min-32-b!!' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+
+  const futureDate = new Date(Date.now() + 6 * 86_400_000).toISOString().slice(0, 10);
+  const makePlan = (eventDate: string) => JSON.stringify({
+    name: 'Venue Agenda',
+    description: 'Tracks upcoming venue events.',
+    workflow: {
+      outcome: 'Browse upcoming events and add new ones',
+      interactions: [{
+        description: 'Add a new upcoming event',
+        uses: [
+          { module: EVENTS_URI, path: 'event', operation: 'read' },
+          { module: EVENTS_URI, path: 'event', operation: 'create' },
+        ],
+      }],
+    },
+    verificationChecks: [{
+      id: 'create-event',
+      description: 'Add a new upcoming event',
+      expectedOperation: 'create',
+      expectedModule: EVENTS_URI,
+      expectedPath: 'event',
+      steps: [
+        { action: 'fill', target: 'Title', value: 'Jazz Night' },
+        { action: 'fill', target: 'Date', value: eventDate },
+        { action: 'click', target: 'Save event', role: 'button' },
+      ],
+      expect: [{ kind: 'text_visible', text: 'Jazz Night' }, { kind: 'no_alert_error' }],
+    }],
+    dataSources: [],
+  });
+
+  const validCode = JSON.stringify({
+    tsx: `
+      import React from 'react';
+      import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
+      import { AppStore } from './runtime';
+      export default function App() {
+        const conn = useEnboxConnection();
+        const app = useFeature(AppStore);
+        const col = app.collection('${EVENTS_URI}', 'event');
+        useStore(col);
+        if (!conn.isConnected) return <main><button onClick={() => void conn.connect()}>Connect</button></main>;
+        return <main><h1>Venue Agenda</h1><button onClick={() => void col.create.run({ title: 'Demo', startsOn: '${futureDate}', state: 'confirmed' })}>Save event</button></main>;
+      }
+    `,
+    css: 'main { padding: 16px; }',
+  });
+
+  // Scenario A: 2 truncated planner responses (finishReason='length') + 1 stale date ('2025-06-18') + 1 fixed date -> succeeds without exhausting!
+  let mode: 'replay-truncated' | 'exhaust-then-retry' = 'replay-truncated';
+  let planCall = 0;
+  const inference: any = {
+    models: { appPlanning: 'p', appCode: 'c' },
+    run: async () => {
+      planCall += 1;
+      if (mode === 'replay-truncated') {
+        if (planCall <= 2) {
+          return {
+            content: '{"name":"Venue Agenda","workflow":{"outcome":"cut off mid-json',
+            model: 'p',
+            finishReason: 'length',
+            usage: { promptTokens: 100, completionTokens: 8192, totalTokens: 8292 },
+          };
+        }
+        if (planCall === 3) {
+          return {
+            content: makePlan('2025-06-18'),
+            model: 'p',
+            finishReason: 'stop',
+            usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
+          };
+        }
+        return {
+          content: makePlan(futureDate),
+          model: 'p',
+          finishReason: 'stop',
+          usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
+        };
+      }
+      // Scenario B: first 3 calls return stale date (exhausting planning); on retry, call 4 fails once and call 5 succeeds!
+      if (planCall <= 4) {
+        return {
+          content: makePlan('2025-06-18'),
+          model: 'p',
+          finishReason: 'stop',
+          usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
+        };
+      }
+      return {
+        content: makePlan(futureDate),
+        model: 'p',
+        finishReason: 'stop',
+        usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
+      };
+    },
+    generate: async () => ({
+      content: validCode,
+      model: 'c',
+      finishReason: 'stop',
+      reasoningDetails: [],
+      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+    }),
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: any) => req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId),
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    // Scenario A
+    const jobA = workspace.submit(owner, 'apps.build', { modules: [EVENTS_URI], request: 'Build an upcoming venue agenda' }, 'p1-plan-a');
+    await until(ledger, owner, jobA.id, 'succeeded');
+    assert.equal(planCall, 4, 'two truncated plans + one stale date must get a 4th attempt and succeed');
+
+    // Scenario B: 3 semantic planning failures exhaust planning, then Retry resets counter so call 4 (fail) + call 5 (pass) succeeds!
+    mode = 'exhaust-then-retry';
+    planCall = 0;
+    const jobB = workspace.submit(owner, 'apps.build', { modules: [EVENTS_URI], request: 'Build an upcoming venue agenda' }, 'p1-plan-b');
+    await until(ledger, owner, jobB.id, 'failed');
+    assert.equal(planCall, 3, '3 semantic planning failures exhaust planning');
+
+    ledger.resume(owner, jobB.id);
+    runner.tick();
+    await until(ledger, owner, jobB.id, 'succeeded');
+    assert.equal(planCall, 5, 'Retry resets planningFailures so another failure before success still recovers');
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('Follow-up P1 #2: #runtime-dock genuinely auto-tucks for real users on desktop and mobile when all edges are crowded, with zero verifier dock cheating', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-harden-p1-dock-'));
+  try {
+    const store = new MicroAppArtifactStore({
+      rootDir: join(dir, 'artifacts'),
+      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      capturePreviews: true,
+    });
+    const futureDate = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
+    const check: AppRuntimeCheck = {
+      id: 'crowded-drawer-save',
+      description: 'Open animated full-edge drawer and click bottom-right Save event without dock interference.',
+      expectedOperation: 'create',
+      expectedModule: EVENTS_URI,
+      expectedPath: 'event',
+      steps: [
+        { action: 'click', target: 'Add event', role: 'button' },
+        { action: 'fill', target: 'Title', value: 'Tucked Dock Summit' },
+        { action: 'fill', target: 'Date', value: futureDate },
+        { action: 'click', target: 'Save event', role: 'button' },
+      ],
+      expect: [
+        { kind: 'text_visible', text: 'Tucked Dock Summit' },
+        { kind: 'no_alert_error' },
+      ],
+    };
+
+    // Drawer has NO z-index (so it is BELOW #runtime-dock's z-index:9 unless the dock truly dodges or tucks!),
+    // slides in via CSS animation, and puts buttons across ALL 6 edge positions (top-left/center/right & bottom-left/center/right).
+    const pkg: AppBuildPackage = {
+      manifest: {
+        schemaVersion: 1,
+        appId: 'app-harden-dock-tuck',
+        name: 'Crowded Drawer App',
+        description: 'Tests real-user dock auto-tuck on desktop and mobile.',
+        runtimeVersion: 1,
+        bindings: [{ module: EVENTS_URI, fingerprint: fp(EVENTS_BUNDLE), paths: ['event'], permissions: ['read', 'write'] }],
+        dataSources: [],
+      },
+      modules: [{ ...EVENTS_BUNDLE, paths: protocolPaths(EVENTS_BUNDLE) }],
+      requireWalletUi: true,
+      requiredWrites: [{ module: EVENTS_URI, path: 'event', operation: 'create' }],
+      verificationChecks: [check],
+      source: {
+        tsx: `
+          import React, { useState } from 'react';
+          import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
+          import { AppStore } from './runtime';
+          export default function App() {
+            const conn = useEnboxConnection();
+            const app = useFeature(AppStore);
+            const eventsCol = app.collection('${EVENTS_URI}', 'event');
+            const { records } = useStore(eventsCol);
+            const [open, setOpen] = useState(false);
+            const [title, setTitle] = useState('');
+            const [date, setDate] = useState('');
+            if (!conn.isConnected) return <main><button onClick={() => void conn.connect()}>Connect</button></main>;
+            const submit = async (e: React.FormEvent) => {
+              e.preventDefault();
+              await eventsCol.create.run({ title, startsOn: date, state: 'confirmed' });
+              setOpen(false);
+            };
+            return (
+              <main>
+                <h1>Crowded Drawer App</h1>
+                <button type="button" onClick={() => setOpen(true)}>Add event</button>
+                <ul>{records.map(r => <li key={r.record.id}>{String(r.value.title)}</li>)}</ul>
+                {open ? (
+                  <div role="dialog" className="crowded-drawer">
+                    <div className="bar top-bar">
+                      <button type="button" onClick={() => setOpen(false)}>Back</button>
+                      <button type="button" onClick={() => setTitle('Preset')}>Preset</button>
+                      <button type="button" onClick={() => setOpen(false)}>Close</button>
+                    </div>
+                    <form onSubmit={submit} className="drawer-form">
+                      <label>Title<input value={title} onChange={e => setTitle(e.target.value)} required /></label>
+                      <label>Date<input type="date" value={date} onChange={e => setDate(e.target.value)} required /></label>
+                      <div className="bar bottom-bar">
+                        <button type="button" onClick={() => setOpen(false)}>Cancel</button>
+                        <button type="button" onClick={() => setDate('${futureDate}')}>Soon</button>
+                        <button type="submit">Save event</button>
+                      </div>
+                    </form>
+                  </div>
+                ) : null}
+              </main>
+            );
+          }
+        `,
+        css: `
+          @keyframes slideIn { from { transform: translateX(100%); } to { transform: translateX(0); } }
+          main { padding: 20px; font-family: system-ui; }
+          .crowded-drawer { position: fixed; inset: 0; background: #fff; display: flex; flex-direction: column; justify-content: space-between; animation: slideIn .22s ease; }
+          .bar { display: flex; justify-content: space-between; gap: 8px; padding: 12px; }
+          .bar button { flex: 1; padding: 12px 8px; }
+          .drawer-form { flex: 1; display: flex; flex-direction: column; justify-content: space-between; padding: 16px; }
+        `,
+      },
+    };
+
+    const built = await store.build(pkg);
+    assert.equal(built.verification?.status, 'verified');
+    assert.deepEqual(built.verification?.passedCheckIds, ['crowded-drawer-save']);
+
+    // Also prove directly in real Chromium on BOTH desktop (1280x800) AND mobile (390x844) that
+    // opening the drawer tucks #runtime-dock out of pointer reach, a real user click hits Save event,
+    // and closing the drawer restores #runtime-dock.
+    const { chromium } = await import('playwright');
+    const { createServer } = await import('node:http');
+    const fileMap = new Map(built.files.map(f => [`/${f.path}`, Buffer.from(f.data, 'base64')]));
+    const mime = (p: string) => p.endsWith('.html') ? 'text/html; charset=utf-8' : p.endsWith('.js') ? 'text/javascript; charset=utf-8' : p.endsWith('.css') ? 'text/css; charset=utf-8' : p.endsWith('.json') ? 'application/json' : 'application/octet-stream';
+    const server = createServer((req, res) => {
+      const path = (req.url ?? '/').split('?')[0];
+      const key = path === '/' ? '/index.html' : path;
+      const body = fileMap.get(key);
+      if (!body) { res.writeHead(404); res.end('Not found'); return; }
+      res.writeHead(200, { 'Content-Type': mime(key) });
+      res.end(body);
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    const browser = await chromium.launch({ headless: true });
+    try {
+      for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+        const context = await browser.newContext({ viewport });
+        const page = await context.newPage();
+        await page.goto(`http://127.0.0.1:${port}/?demo=1`, { waitUntil: 'networkidle' });
+        await page.getByRole('button', { name: 'Add event' }).click();
+        await page.waitForTimeout(320); // allow slideIn animation + dock settle
+        const tuckedState = await page.evaluate(() => {
+          const dock = document.getElementById('runtime-dock');
+          const toggle = document.getElementById('runtime-dock-toggle');
+          return {
+            tucked: dock?.dataset.dockTucked,
+            pointerEvents: toggle ? getComputedStyle(toggle).pointerEvents : '',
+          };
+        });
+        assert.equal(tuckedState.tucked, 'true', `dock must tuck when all edges are occupied (${viewport.width}x${viewport.height})`);
+        assert.equal(tuckedState.pointerEvents, 'none', `tucked dock toggle must have pointer-events: none (${viewport.width}x${viewport.height})`);
+        await page.getByLabel('Title').fill(`Real Click ${viewport.width}`);
+        await page.getByLabel('Date').fill(futureDate);
+        await page.getByRole('button', { name: 'Save event' }).click({ timeout: 3000 });
+        await page.getByText(`Real Click ${viewport.width}`).waitFor({ timeout: 3000 });
+        await page.waitForTimeout(320);
+        const restoredState = await page.evaluate(() => {
+          const dock = document.getElementById('runtime-dock');
+          const toggle = document.getElementById('runtime-dock-toggle');
+          return {
+            tucked: dock?.dataset.dockTucked ?? null,
+            pointerEvents: toggle ? getComputedStyle(toggle).pointerEvents : '',
+          };
+        });
+        assert.equal(restoredState.tucked, null, `dock must untuck once drawer closes (${viewport.width}x${viewport.height})`);
+        assert.equal(restoredState.pointerEvents, 'auto', `restored dock toggle must be clickable again (${viewport.width}x${viewport.height})`);
+        await context.close();
+      }
+    } finally {
+      await browser.close();
+      server.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Follow-up P2 #3: React shorthand properties (return { eventsCol } and <Form {...bag} />) are tracked by build.mjs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-harden-p2-shorthand-'));
+  try {
+    const store = new MicroAppArtifactStore({
+      rootDir: join(dir, 'artifacts'),
+      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      capturePreviews: false,
+    });
+    const makePkg = (tsx: string, perms: Array<'read' | 'write' | 'delete'>, requiredWrites: AppBuildPackage['requiredWrites']): AppBuildPackage => ({
+      manifest: {
+        schemaVersion: 1,
+        appId: 'app-harden-shorthand',
+        name: 'Shorthand Props App',
+        description: 'Tests shorthand object property tracking.',
+        runtimeVersion: 1,
+        bindings: [
+          { module: EVENTS_URI, fingerprint: fp(EVENTS_BUNDLE), paths: ['event'], permissions: perms },
+          { module: PLACES_URI, fingerprint: fp(PLACES_BUNDLE), paths: ['place'], permissions: perms },
+        ],
+        dataSources: [],
+      },
+      modules: [
+        { ...EVENTS_BUNDLE, paths: protocolPaths(EVENTS_BUNDLE) },
+        { ...PLACES_BUNDLE, paths: protocolPaths(PLACES_BUNDLE) },
+      ],
+      requiredWrites,
+      source: { tsx, css: 'main { padding: 16px; }' },
+    });
+
+    const shorthandOk = `
+      import React from 'react';
+      import { useFeature, useStore } from '@enbox/react';
+      import { AppStore } from './runtime';
+
+      function useCols() {
+        const app = useFeature(AppStore);
+        const eventsCol = app.collection('${EVENTS_URI}', 'event');
+        const placesCol = app.collection('${PLACES_URI}', 'place');
+        return { eventsCol, placesCol };
+      }
+
+      function EventBtn({ eventsCol }: { eventsCol: any }) {
+        return <button onClick={() => void eventsCol.create.run({ title: 'Show', startsOn: '2026-12-25', state: 'confirmed' })}>Add Event</button>;
+      }
+
+      function PlaceBtn({ placesCol }: { placesCol: any }) {
+        return <button onClick={() => void placesCol.create.run({ name: 'Hall' })}>Add Place</button>;
+      }
+
+      export default function App() {
+        const { eventsCol, placesCol } = useCols();
+        useStore(eventsCol);
+        const bag = { placesCol };
+        return <main><EventBtn eventsCol={eventsCol} /><PlaceBtn {...bag} /></main>;
+      }
+    `;
+    const built = await store.build(makePkg(shorthandOk, ['read', 'write'], [
+      { module: EVENTS_URI, path: 'event', operation: 'create' },
+      { module: PLACES_URI, path: 'place', operation: 'create' },
+    ]));
+    assert.ok(built.versionId.startsWith('v-'));
+
+    // Unauthorized delete via shorthand property must STILL be caught!
+    const shorthandBadDelete = `
+      import React from 'react';
+      import { useFeature, useStore } from '@enbox/react';
+      import { AppStore } from './runtime';
+      function useCols() {
+        const app = useFeature(AppStore);
+        const eventsCol = app.collection('${EVENTS_URI}', 'event');
+        return { eventsCol };
+      }
+      function DelBtn({ eventsCol }: { eventsCol: any }) {
+        return <button onClick={() => void eventsCol.delete.run('id-1')}>Remove</button>;
+      }
+      export default function App() {
+        const { eventsCol } = useCols();
+        useStore(eventsCol);
+        const bag = { eventsCol };
+        return <main><DelBtn {...bag} /></main>;
+      }
+    `;
+    await assert.rejects(
+      () => store.build(makePkg(shorthandBadDelete, ['read', 'write'], [])),
+      (err: unknown) => {
+        assert.ok(err instanceof MicroAppBuildError);
+        assert.match(err.message, /does not grant delete permission/i);
+        return true;
+      },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Follow-up P2 #4: validateVerificationCheckDates allows past expense tracking and historical logs while still guarding upcoming views', () => {
+  const TX_URI = 'https://enbox.id/modules/transactions/v1';
+
+  // Past expense tracking without mentioning any year in the prompt MUST pass!
+  assert.deepEqual(
+    validateVerificationCheckDates(
+      [{
+        id: 'log-grocery-expense',
+        description: 'Record a grocery expense from last month',
+        expectedOperation: 'create',
+        expectedModule: TX_URI,
+        expectedPath: 'transaction',
+        steps: [
+          { action: 'fill', target: 'Merchant', value: 'Fresh Market' },
+          { action: 'fill', target: 'Date', value: '2025-11-12' },
+        ],
+        expect: [{ kind: 'text_visible', text: 'Fresh Market' }],
+      }],
+      {
+        todayIso: '2026-12-18',
+        userText: 'Build a personal expense tracker',
+        workflowText: 'Track spending and categorize expenses by date',
+        modules: [TX_URI],
+      },
+    ),
+    [],
+  );
+
+  // Mixed dashboard (events + transactions): past transaction check allowed, stale upcoming event check rejected!
+  assert.deepEqual(
+    validateVerificationCheckDates(
+      [{
+        id: 'add-transaction',
+        description: 'Add a lunch receipt',
+        expectedOperation: 'create',
+        expectedModule: TX_URI,
+        expectedPath: 'transaction',
+        steps: [{ action: 'fill', target: 'Date', value: '2025-10-05' }],
+        expect: [{ kind: 'text_visible', text: 'Lunch' }],
+      }],
+      {
+        todayIso: '2026-12-18',
+        userText: 'Build a personal life dashboard',
+        workflowText: 'Manage events and track spending',
+        modules: [EVENTS_URI, TX_URI],
+      },
+    ),
+    [],
+  );
+
+  // Historical concert archive on events/v1 MUST allow past dates!
+  assert.deepEqual(
+    validateVerificationCheckDates(
+      [{
+        id: 'log-concert',
+        description: 'Log a concert I attended',
+        expectedOperation: 'create',
+        expectedModule: EVENTS_URI,
+        expectedPath: 'event',
+        steps: [{ action: 'fill', target: 'Date', value: '2024-08-10' }],
+        expect: [{ kind: 'text_visible', text: 'Red Rocks' }],
+      }],
+      {
+        todayIso: '2026-12-18',
+        userText: 'Keep a history of past concerts I attended',
+        workflowText: 'Past concert archive',
+        modules: [EVENTS_URI],
+      },
+    ),
+    [],
+  );
+
+  // Upcoming agenda with a stale 2025 date MUST still be rejected!
+  const upcomingIssues = validateVerificationCheckDates(
+    [{
+      id: 'create-upcoming-event',
+      description: 'Add a venue event',
+      expectedOperation: 'create',
+      expectedModule: EVENTS_URI,
+      expectedPath: 'event',
+      steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
+      expect: [{ kind: 'text_visible', text: 'Jazz Night' }],
+    }],
+    {
+      todayIso: '2026-12-18',
+      userText: 'Build a venue agenda',
+      workflowText: 'Browse upcoming events by venue',
+      modules: [EVENTS_URI, PLACES_URI],
+    },
+  );
+  assert.equal(upcomingIssues.length, 1);
+  assert.match(upcomingIssues[0]!, /2025-06-18/);
+});
+
+test('Follow-up P2 #5: exhausted infrastructure retries mark persisted app failed (not building), and manual retry reuses state.source', async () => {
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  await f.approveModule(EVENTS_BUNDLE);
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'p2-infra-dwn.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'p2-infra-jobs.sqlite'), secret: 'harden-p2-infra-secret-min-32-!!' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const artifacts = new MicroAppArtifactStore({
+    rootDir: join(f.dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
+    capturePreviews: false,
+  });
+
+  let generateCalls = 0;
+  let builderDown = true;
+
+  const inference: any = {
+    models: { appPlanning: 'p', appCode: 'c' },
+    run: async () => ({
+      content: JSON.stringify({
+        name: 'Infra Resilient App',
+        description: 'Tracks events.',
+        workflow: {
+          outcome: 'View events',
+          interactions: [{ description: 'Browse events', uses: [{ module: EVENTS_URI, path: 'event', operation: 'read' }] }],
+        },
+        dataSources: [],
+      }),
+      model: 'p',
+      finishReason: 'stop',
+      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+    }),
+    generate: async () => {
+      generateCalls += 1;
+      return {
+        content: JSON.stringify({
+          tsx: `
+            import React from 'react';
+            import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
+            import { AppStore } from './runtime';
+            export default function App() {
+              const conn = useEnboxConnection();
+              const app = useFeature(AppStore);
+              const { records } = useStore(app.collection('${EVENTS_URI}', 'event'));
+              if (!conn.isConnected) return <main><button onClick={() => void conn.connect()}>Connect</button></main>;
+              return <main><h1>Infra Resilient App</h1><p>{records.length}</p></main>;
+            }
+          `,
+          css: 'main { padding: 16px; }',
+        }),
+        model: 'c',
+        finishReason: 'stop',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+      };
+    },
+  };
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: any) => {
+      if (req.operation === 'build' && builderDown) {
+        throw new MicroAppBuildError('Remote builder container restarting.', 'APP_BUILDER_UNAVAILABLE', 503);
+      }
+      return req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId);
+    },
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  try {
+    workspace.start();
+    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS_URI] }, 'p2-infra-1');
+    const failedJob = await until(ledger, owner, job.id, 'failed');
+    assert.equal(failedJob.attempts, failedJob.maxAttempts, 'exhausted all retryable infrastructure attempts');
+
+    // Persisted app MUST be marked 'failed', NOT stuck on 'building'!
+    const appsAfterInfraFail = (await workspace.apps(owner)).apps;
+    assert.equal(appsAfterInfraFail.length, 1);
+    assert.equal(appsAfterInfraFail[0]!.status, 'failed');
+    assert.equal(generateCalls, 1, 'code generated once before infra retries');
+
+    // Manual retry once builder recovers flips failed -> building -> preview WITHOUT regenerating source!
+    builderDown = false;
+    ledger.resume(owner, job.id);
+    runner.tick();
+    await until(ledger, owner, job.id, 'succeeded');
+
+    assert.equal(generateCalls, 1, 'manual retry after infra outage reuses checkpointed source');
+    const appsAfterRecover = (await workspace.apps(owner)).apps;
+    assert.equal(appsAfterRecover[0]!.status, 'preview');
+    assert.ok(appsAfterRecover[0]!.currentVersion);
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('Follow-up P2 #6: pinned fixtureDate keeps versionId and fixtures.json identical across UTC midnight remote builds', async () => {
+  const workerDir = await mkdtemp(join(tmpdir(), 'briand-harden-p2-utc-worker-'));
+  const builderDir = await mkdtemp(join(tmpdir(), 'briand-harden-p2-utc-builder-'));
+  try {
+    // Remote builder clock is AFTER UTC midnight (2026-12-19 00:00:05Z)
+    const remoteBuilderStore = new MicroAppArtifactStore({
+      rootDir: join(builderDir, 'artifacts'),
+      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(builderDir, 'sandbox'), useBwrap: false }),
+      capturePreviews: false,
+      now: () => Date.parse('2026-12-19T00:00:05Z'),
+    });
+
+    let sentBody: AppBuildPackage | undefined;
+    // Worker clock is BEFORE UTC midnight (2026-12-18 23:59:55Z)
+    const workerStore = new MicroAppArtifactStore({
+      rootDir: join(workerDir, 'artifacts'),
+      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(workerDir, 'sandbox'), useBwrap: false }),
+      remoteBuilderUrl: 'http://builder.briand.internal/build',
+      now: () => Date.parse('2026-12-18T23:59:55Z'),
+      remoteBuilderFetch: async (_url, init) => {
+        sentBody = JSON.parse(String(init?.body ?? '{}')) as AppBuildPackage;
+        const built = await remoteBuilderStore.build(sentBody);
+        return Response.json({
+          ok: true,
+          artifact: {
+            ...built,
+            verification: {
+              status: 'verified',
+              structuralPassed: true,
+              requiredViews: [
+                { id: 'desktop-overview', completed: true },
+                { id: 'mobile-overview', completed: true },
+              ],
+              requestedCheckIds: [],
+              executedCheckIds: [],
+              passedCheckIds: [],
+              failedChecks: [],
+              timedOut: false,
+            },
+          },
+        });
+      },
+    });
+
+    const pkg: AppBuildPackage = {
+      manifest: {
+        schemaVersion: 1,
+        appId: 'app-harden-utc-midnight',
+        name: 'Midnight Agenda',
+        description: 'Cross-midnight fixture determinism test.',
+        runtimeVersion: 1,
+        bindings: [{ module: EVENTS_URI, fingerprint: fp(EVENTS_BUNDLE), paths: ['event'], permissions: ['read'] }],
+        dataSources: [],
+      },
+      modules: [{ ...EVENTS_BUNDLE, paths: protocolPaths(EVENTS_BUNDLE) }],
+      source: {
+        tsx: `import React from 'react'; export default function App() { return <main>Midnight</main>; }`,
+        css: 'main { padding: 12px; }',
+      },
+    };
+
+    const artifact = await workerStore.build(pkg);
+    assert.equal(sentBody?.fixtureDate, '2026-12-18', 'worker pins and forwards UTC fixtureDate to remote builder');
+    const fixturesRaw = Buffer.from(artifact.files.find(f => f.path === 'fixtures.json')!.data, 'base64').toString('utf8');
+    const fixturesParsed = JSON.parse(fixturesRaw) as Record<string, Array<{ createdAt: string; data: { startsAt?: string; startsOn?: string } }>>;
+    const rows = fixturesParsed[`${EVENTS_URI}#event`]!;
+    assert.equal(rows[0]!.createdAt, '2026-12-18T10:00:00Z');
+    assert.equal((rows[0]!.data.startsAt ?? rows[0]!.data.startsOn)?.slice(0, 10), '2026-12-20');
+  } finally {
+    await rm(workerDir, { recursive: true, force: true });
+    await rm(builderDir, { recursive: true, force: true });
+  }
+});

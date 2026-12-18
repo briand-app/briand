@@ -650,7 +650,9 @@ function checkTypes(requiredWrites, checkWalletUi) {
           const name = getPropertyNameText(prop.name);
           mergeProp(name, resolveCollectionExprs(prop.initializer, depth + 1));
         } else if (ts.isShorthandPropertyAssignment(prop)) {
-          mergeProp(prop.name.text, resolveCollectionExprs(prop.name, depth + 1));
+          const valSym = checker.getShorthandAssignmentValueSymbol(prop);
+          const direct = valSym ? [...(collectionMeta.get(valSym) ?? [])] : [];
+          mergeProp(prop.name.text, direct.length ? direct : resolveCollectionExprs(prop.name, depth + 1));
         } else if (ts.isSpreadAssignment(prop)) {
           for (const [k, v] of resolveObjectProps(prop.expression, depth + 1)) mergeProp(k, v);
         }
