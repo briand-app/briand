@@ -45,7 +45,7 @@ import { withUsageScope } from './usage-meter.js';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { GuardedInferenceProvider } from './policy.js';
-import { appRevisionAddClause, appViewCreateClause, isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest, isNegatedSaveClause, isSelfAdviceQuestion, splitRequestClauses, standaloneWatchlistSymbols, stripSavePrefix, watchlistCandidates, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
+import { appRevisionAddClause, appViewCreateClause, isAppFeatureAddition, isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest, isNegatedSaveClause, isSelfAdviceQuestion, splitRequestClauses, standaloneWatchlistSymbols, stripSavePrefix, watchlistCandidates, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
 import { MAX_CAPTURE_BATCH_RECORDS, type CaptureInput, type CaptureRunOptions } from './capture-service.js';
 import { completeDateTimes, knownTimeZone } from './record-repair.js';
 import { validateImportedSchema } from './schema-validation.js';
@@ -580,7 +580,7 @@ export function requiresFreshRecordSaveForBuild(text: string, isRevision: boolea
     if (!action) continue;
     if (EXPLICIT_RECORD_SAVE_VERB_RE.test(action)) return true;
     if (watchlistCandidates(clause)) return true;
-    if (appRevisionAddClause.test(action) || appViewCreateClause.test(action)) continue;
+    if (appRevisionAddClause.test(action) || appViewCreateClause.test(action) || isAppFeatureAddition(action, text)) continue;
     // Evaluate collection-targeted record additions (e.g. "Add the new conference to my calendar")
     // BEFORE generic revision detection, while keeping appRevisionAddClause exclusions above intact.
     if (/^add\b/i.test(action) && COLLECTION_ADD_TARGET_RE.test(action)) return true;

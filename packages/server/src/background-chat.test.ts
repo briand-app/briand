@@ -434,6 +434,25 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(requestedAppChange('Revise the filters', true, true), true);
 });
 
+test('feature additions in a new app request do not require new records', () => {
+  for (const text of [
+    'Build a dashboard for my existing events and add a map.',
+    'Build a calendar app for my saved events and add search and filters.',
+    'Build a calendar app from my saved events and add a weekly view.',
+  ]) {
+    assert.equal(isExplicitSaveRequest(text), false, text);
+    assert.equal(requiresFreshRecordSaveForBuild(text, false), false, text);
+  }
+  for (const text of [
+    'Add a conference to my calendar and build a dashboard.',
+    'Save these events and build a dashboard and add a map.',
+    'Build a dashboard and add a map to my bookmarks.',
+  ]) {
+    assert.equal(isExplicitSaveRequest(text), true, text);
+    assert.equal(requiresFreshRecordSaveForBuild(text, false), true, text);
+  }
+});
+
 test('matchesPriorQueuedBuildIntent distinguishes distinct apps over identical collections while collapsing reworded duplicates', () => {
   const EVENTS = 'https://enbox.id/modules/events/v1';
   const PLACES = 'https://enbox.id/modules/places/v1';

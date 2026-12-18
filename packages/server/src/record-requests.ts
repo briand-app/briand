@@ -53,6 +53,14 @@ export const appRevisionAddClause = /^(?:add\b.+\b(?:to|in|into|on|for)\s+(?:the
 // Interactive app creation over existing/saved data (e.g. "Create an interactive calendar from my saved events.")
 // builds a view over existing records rather than saving new records.
 export const appViewCreateClause = /^(?:create|make)\s+(?:me\s+|us\s+)?(?:(?:a|an|some|the|my)\s+)?(?:(?:interactive|live|personal|custom|standalone|web)\s+(?:[\w-]+\s+){0,2}(?:calendar|agenda|schedule|planner|map|explorer|visualizer|board|gallery|organizer|showcase|itinerary|portfolio|watchlist)\b|(?:[\w-]+\s+){0,3}(?:calendar|agenda|schedule|planner|map|explorer|visualizer|board|gallery|organizer|showcase|itinerary|portfolio|watchlist)\s+(?:from|using|with|for|over|out\s+of)\s+(?:my|the|our)\s+(?:saved|existing|stored|current)\b)/i;
+// A feature clause can inherit the app target from a previous clause, e.g.
+// "Build an events dashboard and add a map". Keep explicit record destinations intact.
+export function isAppFeatureAddition(action: string, request: string): boolean {
+  if (!/^add\s+/i.test(action) || /\b(?:to|into|in|under|on)\s+(?:my|the|our)\b/i.test(action)) return false;
+  if (!/\b(?:apps?|dapps?|micro-?apps?|micro-?dapps?|dashboards?|trackers?|interactive\s+(?:calendars?|maps?|agendas?|planners?))\b/i.test(request)) return false;
+  return /^add\s+(?:(?:a|an|the)\s+)?(?:[\w-]+\s+){0,2}(?:maps?|views?|filters?|charts?|search|sorting|tabs?|navigation)(?:\s+(?:and|with|for|by)\b|$)/i.test(action);
+}
+
 const explicitSaveAction = /^(?:(?:save|remember|record|log|store|add|track|watch|keep\s+track(?:\s+of)?|bookmark|catalog(?:ue)?|schedule)\b|(?!follow\s+up\b)follow\s+(?:this|that|these|those|them|the\s+(?:stock|ticker|company|companies))\b|put\s+(?:this|that|these|those|it|them|\S+(?:\s+\S+){0,5}\s+(?:in|into|on|under|to)\s+(?:my|the)\b)|(?:create|make)\s+(?:me\s+|us\s+)?(?:(?:a|an|some|the|my)\s+)?(?:\w+\s+){0,2}(?:event|events|task|tasks|todo|todos|to-do|to-dos|reminder|reminders|note|notes|bookmark|bookmarks|expense|expenses|watchlist|watchlists|calendar|entry|entries|record|records|portfolio|holdings?|positions?|accounts?)\b(?!\s+(?:app|apps|dapp|dapps|dashboard|tracker|board|website|tool|viewer|workspace)\b))/i;
 
 export function splitRequestClauses(text: string): string[] {
@@ -77,7 +85,7 @@ export function isDirectRecordRequest(text: string): boolean {
   if (!directPrefix.test(text)) return false;
   const firstClause = splitRequestClauses(text)[0] ?? text.trim();
   const stripped = stripSavePrefix(firstClause);
-  if (appRevisionAddClause.test(stripped) || appViewCreateClause.test(stripped)) return false;
+  if (appRevisionAddClause.test(stripped) || appViewCreateClause.test(stripped) || isAppFeatureAddition(stripped, text)) return false;
   const tail = text.replace(directPrefix, '').trim();
   if (!tail || (!/:/.test(tail) && anaphoricTail.test(tail.replace(/^of\s+/i, '')))) return false;
   return true;
@@ -96,7 +104,7 @@ export function isExplicitSaveRequest(text: string): boolean {
   for (const clause of splitRequestClauses(text)) {
     if (negatedClause.test(clause)) continue;
     const action = stripSavePrefix(clause);
-    if (appRevisionAddClause.test(action) || appViewCreateClause.test(action)) continue;
+    if (appRevisionAddClause.test(action) || appViewCreateClause.test(action) || isAppFeatureAddition(action, text)) continue;
     if (explicitSaveAction.test(action)) return true;
   }
   return false;
