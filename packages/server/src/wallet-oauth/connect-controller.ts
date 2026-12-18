@@ -17,6 +17,7 @@ import {
   assertValidConnectorClientId,
   buildConnectorSpiffeId,
   buildCoordinatorSpiffeId,
+  connectorLineageGeneration,
   DEFAULT_CONNECTOR_MEMORY_SCOPES,
   ownerDidHash,
   type ConnectorMemoryScope,
@@ -36,7 +37,8 @@ const CIMD_FETCH_TIMEOUT_MS = 5_000;
 const CIMD_MAX_RESPONSE_BYTES = 64 * 1024;
 const PIN_CHALLENGE_CIPHER_VERSION = 0x01;
 
-export const OAUTH_SUPPORTED_SCOPES = [
+/** Scopes advertised in OAuth metadata (`scopes_supported`). Omits `offline_access` (which is still accepted when explicitly requested). */
+export const OAUTH_ADVERTISED_SCOPES = [
   'memory:read',
   'memory:propose',
   'conversation:sync',
@@ -45,19 +47,14 @@ export const OAUTH_SUPPORTED_SCOPES = [
   'module:prepare',
   'apps:manage',
   'apps:publish',
+] as const;
+
+export const OAUTH_SUPPORTED_SCOPES = [
+  ...OAUTH_ADVERTISED_SCOPES,
   'offline_access',
 ] as const;
 
-export const DEFAULT_OAUTH_SCOPES = [
-  'memory:read',
-  'memory:propose',
-  'conversation:sync',
-  'session:read',
-  'module:read',
-  'module:prepare',
-  'apps:manage',
-  'apps:publish',
-] as const;
+export const DEFAULT_OAUTH_SCOPES = OAUTH_ADVERTISED_SCOPES;
 
 /** Minimal default consent profile for new connections: memory recall only until the owner opts in to more. */
 export const MINIMAL_INITIAL_OAUTH_SCOPES = ['memory:read'] as const;
@@ -1244,8 +1241,10 @@ export class WalletConnectController {
       clientId: tx.clientId,
       displayName: tx.displayName,
       verifiedOrigin: tx.verifiedOrigin,
+      mode: 'upgrade',
       allowedProtocols: input.allowedProtocols ?? [ASSISTANT_PROTOCOL_URI],
       allowedMemoryScopes: input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+      explicitMemoryScopes: Boolean(input.allowedMemoryScopes?.length),
       ...(input.grantedScopes ? { grantedScopes: input.grantedScopes } : {}),
       delegatedGrant: input.delegatedGrant ?? {
         protocol: ASSISTANT_PROTOCOL_URI,
@@ -1312,8 +1311,10 @@ export class WalletConnectController {
       clientId: tx.clientId,
       displayName: tx.displayName,
       verifiedOrigin: tx.verifiedOrigin,
+      mode: 'upgrade',
       allowedProtocols: input.allowedProtocols ?? input.scopeProtocols ?? [ASSISTANT_PROTOCOL_URI],
       allowedMemoryScopes: input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+      explicitMemoryScopes: Boolean(input.allowedMemoryScopes?.length),
       ...(input.grantedScopes ? { grantedScopes: input.grantedScopes } : {}),
       delegatedGrant: {
         protocol: ASSISTANT_PROTOCOL_URI,
@@ -1339,6 +1340,10 @@ export class WalletConnectController {
     clientId: string;
     displayName: string;
     verifiedOrigin?: string;
+    /** 'upgrade' preserves connection lineage and approved collections when an active non-revoked entry re-authorizes via OAuth; 'replace' rotates lineage. */
+    mode?: 'upgrade' | 'replace';
+    /** True when the owner explicitly chose memory scopes during this consent step (otherwise upgrades keep existing allowedMemoryScopes). */
+    explicitMemoryScopes?: boolean;
     allowedProtocols: string[];
     allowedMemoryScopes: ConnectorMemoryScope[];
     grantedScopes?: string[];
@@ -1362,12 +1367,25 @@ export class WalletConnectController {
     const nowIso = new Date(this.now()).toISOString();
     const existing = this.getConnectorByClient(input.ownerDid, validClientId);
     const grantGeneration = existing ? existing.grantGeneration + 1 : 1;
+    const isUpgrade = input.mode === 'upgrade' && Boolean(existing) && !existing!.revokedAt;
+    const lineageGeneration = isUpgrade
+      ? connectorLineageGeneration(existing!)
+      : grantGeneration;
     const entryId = existing?.entryId ?? `conn-${hash.slice(0, 10)}-${validClientId}`;
     const grantedScopes = input.grantedScopes
       ? resolveOwnerApprovedOAuthScopes({
           requestedScopes: input.grantedScopes,
           ownerSelectedScopes: input.grantedScopes,
         })
+      : undefined;
+    const allowedProtocols = isUpgrade
+      ? Array.from(new Set([...existing!.allowedProtocols, ...input.allowedProtocols]))
+      : [...input.allowedProtocols];
+    const allowedMemoryScopes = isUpgrade && !input.explicitMemoryScopes
+      ? [...existing!.allowedMemoryScopes]
+      : [...input.allowedMemoryScopes];
+    const moduleAccess = isUpgrade && existing!.moduleAccess
+      ? { ...existing!.moduleAccess }
       : undefined;
 
     const entry: ConnectorRegistrationEntry = {
@@ -1378,15 +1396,17 @@ export class WalletConnectController {
       clientId: validClientId,
       displayName: input.displayName,
       ...(cimdVerifiedOrigin ? { verifiedOrigin: cimdVerifiedOrigin } : {}),
-      allowedProtocols: [...input.allowedProtocols],
-      allowedMemoryScopes: [...input.allowedMemoryScopes],
+      allowedProtocols,
+      allowedMemoryScopes,
       ...(grantedScopes ? { grantedScopes } : {}),
+      ...(moduleAccess && Object.keys(moduleAccess).length ? { moduleAccess } : {}),
       allowedCapabilities: ['inference', 'validator'],
       fidesPolicy: {
         allowWithPrivateDwnTaint: true,
         taintAdded: ['untrusted-external'],
       },
       grantGeneration,
+      lineageGeneration,
       defaultTtlSeconds: 300,
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
@@ -1446,14 +1466,16 @@ export class WalletConnectController {
     return rows.map(r => JSON.parse(r.entry_json) as ConnectorRegistrationEntry);
   }
 
-  private activeConnector(owner: string, actorId: string, generation: number): ConnectorRegistrationEntry | undefined {
+  private activeConnector(owner: string, actorId: string, lineage: number): ConnectorRegistrationEntry | undefined {
     return this.listConnectorsForOwner(owner).find(entry =>
-      entry.spiffeId === actorId && entry.grantGeneration === generation && !entry.revokedAt,
+      entry.spiffeId === actorId &&
+      !entry.revokedAt &&
+      (connectorLineageGeneration(entry) === lineage || entry.grantGeneration === lineage),
     );
   }
 
-  connectorModuleAccess(owner: string, actorId: string, generation: number, module: string) {
-    const entry = this.activeConnector(owner, actorId, generation);
+  connectorModuleAccess(owner: string, actorId: string, lineage: number, module: string) {
+    const entry = this.activeConnector(owner, actorId, lineage);
     if (!entry) return undefined;
     const access = entry.moduleAccess?.[module];
     return {
@@ -1465,8 +1487,8 @@ export class WalletConnectController {
   }
 
   /** Invoked only after the owner accepts the pending job and its DWN permission is verified. */
-  approveConnectorModules(owner: string, actorId: string, generation: number, modules: string[], access: 'read' | 'write'): void {
-    const entry = this.activeConnector(owner, actorId, generation);
+  approveConnectorModules(owner: string, actorId: string, lineage: number, modules: string[], access: 'read' | 'write'): void {
+    const entry = this.activeConnector(owner, actorId, lineage);
     if (!entry) throw new OAuthEnrollmentError('This connector registration has changed. Reconnect to continue.', 403, 'access_denied');
     if (!['read', 'write'].includes(access) || !modules.length || modules.some(uri => !uri.startsWith('https://') || isReservedModule(uri))) {
       throw new OAuthEnrollmentError('Choose a personal data module.', 400);

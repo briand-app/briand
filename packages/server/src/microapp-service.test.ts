@@ -408,7 +408,12 @@ test('the agent builds and publishes from schemas, keeps private values out of a
       operationId: 'private-input', data: { symbol: 'PRIVATE', state: 'watching', notes: 'PRIVATE_RECORD_CANARY' } });
     workspace.start();
     const request = { request: 'Create and publish a table of my watchlist and a public release feed.', modules: [STOCKS_PROTOCOL_URI], publish: true, idempotencyKey:'build-watchlist' };
-    const submitted = await mcp.callTool('app_build',{...request,context:{module:STOCKS_PROTOCOL_URI,messageId:'other-conversation-message'}});
+    await assert.rejects(
+      () => mcp.callTool('app_build', { ...request, context: { module: STOCKS_PROTOCOL_URI, messageId: 'other-conversation-message' } }),
+      (err: unknown) => (err as { code?: string }).code === 'INVALID_ARGUMENTS',
+      'A connector cannot inject a private site conversation context into app_build.',
+    );
+    const submitted = await mcp.callTool('app_build', request);
     const build = ledger.get(owner,String(submitted.jobId));
     assert.equal(build.appContext,undefined,'A connector cannot attach its work to a private site conversation.');
     await until(ledger,owner,build.id,'waiting_permission');

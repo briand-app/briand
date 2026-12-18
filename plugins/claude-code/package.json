@@ -1,0 +1,26 @@
+{
+  "name": "@briand/hooks",
+  "version": "1.0.0",
+  "description": "Opt-in Briand memory recall & session capture hooks CLI and Claude Code plugin (OAuth 2.1 + remote MCP).",
+  "type": "module",
+  "license": "AGPL-3.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "briand-hooks": "./scripts/briand-hooks.mjs"
+  },
+  "files": [
+    ".claude-plugin/",
+    "hooks/",
+    "skills/",
+    "scripts/",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/briand-app/briand.git",
+    "directory": "plugins/claude-code"
+  },
+  "homepage": "https://briand.app"
+}

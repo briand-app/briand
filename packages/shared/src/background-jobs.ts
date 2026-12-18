@@ -48,7 +48,7 @@ export interface BackgroundJob {
   completedAt?: string;
   error?: { code: string; message: string; retryable?: boolean };
   result?: unknown;
-  origin?: { channel: 'site' | 'mcp' | 'system'; actorId: string; grantGeneration?: number; grantedScopes?: readonly string[] };
+  origin?: { channel: 'site' | 'mcp' | 'system'; actorId: string; grantGeneration?: number; lineageGeneration?: number; grantedScopes?: readonly string[] };
   appContext?: AppJobContext;
   publicationJob?: BackgroundJob;
   progress?: {

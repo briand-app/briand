@@ -6,7 +6,7 @@ import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, schemaAllowsFileReference, type PortableFileRef } from '@briand/shared/files-protocol';
 import { canonicalJson, isRecord, validRecordParent, type ProtocolBundle } from '@briand/shared/record-schema';
-import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, type CaptureCandidate, type CaptureEvidence, type CaptureFileLink, type CapturePolicy, type CaptureReceipt, type CaptureReview, type CaptureValidationIssue } from '@briand/shared/workspace-protocol';
+import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, type CaptureCandidate, type CaptureEvidence, type CaptureFileLink, type CaptureFileRequest, type CapturePolicy, type CaptureReceipt, type CaptureReview, type CaptureValidationIssue } from '@briand/shared/workspace-protocol';
 import { JobExecutionError, JobWaitError, type JobExecutionContext, type JobOutcome, describeFailure } from './background-job-runner.js';
 import type { InferenceProvider } from './inference.js';
 import type { SafetyChecker } from './safety-classifier.js';
@@ -68,7 +68,7 @@ export interface CaptureInput {
   actorId?: string;
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   mcpRequestDigest?: string;
-  candidates?: Array<{ operation?: 'save' | 'update' | 'delete'; replaceData?: boolean; module: string; path: string; data: Record<string, unknown>; recordId?: string; parentContextId?: string; parentCandidateId?: string; key?: string; parentKey?: string; excerpt?: string; confidence?: number; ambiguous?: boolean; defaultedFields?: string[]; expectedDataCid?: string; requireReview?: boolean; fileLinks?: CaptureFileLink[] }>;
+  candidates?: Array<{ operation?: 'save' | 'update' | 'delete'; replaceData?: boolean; module: string; path: string; data: Record<string, unknown>; recordId?: string; parentContextId?: string; parentCandidateId?: string; key?: string; parentKey?: string; excerpt?: string; confidence?: number; ambiguous?: boolean; defaultedFields?: string[]; expectedDataCid?: string; requireReview?: boolean; fileLinks?: CaptureFileLink[]; fileRequests?: CaptureFileRequest[] }>;
 }
 /** How many records of one request are saved at once. Each is several round trips to the account's worker. */
 const SAVE_CONCURRENCY = 4;
@@ -238,6 +238,23 @@ export function validateCaptureInput(value: unknown): CaptureInput {
           (link.byteLength !== undefined && (!Number.isInteger(link.byteLength) || link.byteLength <= 0 || link.byteLength > MAX_BACKGROUND_FILE_BYTES))
         ) {
           throw new JobExecutionError('INVALID_CAPTURE', 'Invalid file link specification.', false);
+        }
+      }
+    }
+    if (candidate.fileRequests !== undefined) {
+      if (!Array.isArray(candidate.fileRequests) || candidate.fileRequests.length > 8) {
+        throw new JobExecutionError('INVALID_CAPTURE', 'Provide at most 8 file requests per candidate.', false);
+      }
+      for (const req of candidate.fileRequests) {
+        if (
+          !isRecord(req) ||
+          typeof req.field !== 'string' ||
+          !req.field.trim() ||
+          req.field.length > 80 ||
+          (req.label !== undefined && (typeof req.label !== 'string' || req.label.length > 120)) ||
+          (req.accept !== undefined && (!Array.isArray(req.accept) || req.accept.length > 10 || req.accept.some(a => typeof a !== 'string' || !a.trim() || a.length > 80)))
+        ) {
+          throw new JobExecutionError('INVALID_CAPTURE', 'Invalid file request specification.', false);
         }
       }
     }
@@ -494,7 +511,16 @@ export class CaptureService {
   async reviews(owner: string): Promise<Array<CaptureReview & { id: string }>> {
     return (await this.listed(owner, WORKSPACE_PROTOCOL_URI, 'review')).map(record => ({ ...(record.data as unknown as CaptureReview), id: record.id }));
   }
-  async decideReview(owner: string, reviewId: string, decision: 'approved' | 'dismissed', requestId: string, editedData?: Record<string, unknown>, selectedRecordId?: string, selectedParentContextId?: string): Promise<CaptureReview> {
+  async decideReview(
+    owner: string,
+    reviewId: string,
+    decision: 'approved' | 'dismissed',
+    requestId: string,
+    editedData?: Record<string, unknown>,
+    selectedRecordId?: string,
+    selectedParentContextId?: string,
+    attachedFileLinks?: CaptureFileLink[],
+  ): Promise<CaptureReview> {
     const record = (await this.records(owner, WORKSPACE_PROTOCOL_URI, 'review', undefined, { key: hash(reviewId) }))[0];
     if (!record) throw new JobExecutionError('REVIEW_NOT_FOUND', 'Review item not found.', false);
     const current = record.data as unknown as CaptureReview;
@@ -509,15 +535,31 @@ export class CaptureService {
       }
     }
     if (current.status === 'committed' || current.status === 'dismissed') return current;
-    if (current.status === decision && (!selectedRecordId || selectedRecordId === current.candidate.recordId) && (!selectedParentContextId || selectedParentContextId === current.candidate.parentContextId) && (!editedData || current.candidate.operation === 'delete' || canonicalJson(editedData) === canonicalJson(current.candidate.data))) return current;
+    const hasNewFiles = Boolean(attachedFileLinks?.length);
+    if (!hasNewFiles && current.status === decision && (!selectedRecordId || selectedRecordId === current.candidate.recordId) && (!selectedParentContextId || selectedParentContextId === current.candidate.parentContextId) && (!editedData || current.candidate.operation === 'delete' || canonicalJson(editedData) === canonicalJson(current.candidate.data))) return current;
+    const mergedFileLinks = (() => {
+      if (!attachedFileLinks?.length) return current.candidate.fileLinks;
+      const byField = new Map<string, CaptureFileLink>();
+      for (const existing of current.candidate.fileLinks ?? []) byField.set(existing.field, existing);
+      for (const attached of attachedFileLinks) byField.set(attached.field, attached);
+      return [...byField.values()].slice(0, 8);
+    })();
+    const fulfilledFields = new Set((mergedFileLinks ?? []).map(link => link.field));
+    const remainingFileRequests = current.candidate.fileRequests?.filter(req => !fulfilledFields.has(req.field));
     const updatedCandidate: CaptureCandidate = {
       ...current.candidate,
       ...(editedData && current.candidate.operation !== 'delete' ? { data: editedData, defaultedFields: [] } : {}),
       ...(selectedRecordId ? { recordId: selectedRecordId } : {}),
       ...(selectedParentContextId ? { parentContextId: selectedParentContextId } : {}),
+      ...(mergedFileLinks?.length ? { fileLinks: mergedFileLinks } : {}),
       ...(decision === 'approved' && current.reviewedDataCid ? { expectedDataCid: current.reviewedDataCid } : {}),
       ...(decision === 'approved' ? { requireReview: false } : {}),
     };
+    if (remainingFileRequests?.length) {
+      updatedCandidate.fileRequests = remainingFileRequests;
+    } else {
+      delete updatedCandidate.fileRequests;
+    }
     if (selectedParentContextId) delete updatedCandidate.needsPlacement;
     const next: CaptureReview = { ...current, status: decision, updatedAt: new Date().toISOString(), candidate: updatedCandidate };
     await this.upsertModule(owner, WORKSPACE_PROTOCOL_URI, 'review', reviewId, asData(next), `review-decision:${requestId}`, undefined, record);
@@ -1273,7 +1315,7 @@ export class CaptureService {
       }
     }
     const candidates = (extracted ?? []).map((item, index) => ({
-      id: hash(`${input.actorId ?? 'owner'}:${input.source}:${input.sourceId}:${index}:${item.operation && item.operation !== 'save' ? `${item.operation}:` : ''}${item.module}:${item.path}:${item.recordId ?? ''}:${item.expectedDataCid ?? ''}:${canonicalJson(item.data)}:${canonicalJson(item.defaultedFields ?? [])}:${canonicalJson(item.fileLinks ?? [])}${item.parentContextId ? ':' + item.parentContextId : ''}`),
+      id: hash(`${input.actorId ?? 'owner'}:${input.source}:${input.sourceId}:${index}:${item.operation && item.operation !== 'save' ? `${item.operation}:` : ''}${item.module}:${item.path}:${item.recordId ?? ''}:${item.expectedDataCid ?? ''}:${canonicalJson(item.data)}:${canonicalJson(item.defaultedFields ?? [])}:${canonicalJson(item.fileLinks ?? [])}:${canonicalJson(item.fileRequests ?? [])}${item.parentContextId ? ':' + item.parentContextId : ''}`),
       ...(item.operation && item.operation !== 'save' ? { operation: item.operation } : {}),
       ...(item.replaceData ? { replaceData: true } : {}),
       module: item.module, path: item.path, data: item.data,
@@ -1283,6 +1325,7 @@ export class CaptureService {
       ...(item.expectedDataCid ? { expectedDataCid: item.expectedDataCid } : {}),
       ...(item.requireReview ? { requireReview: true } : {}),
       ...(item.fileLinks?.length ? { fileLinks: item.fileLinks } : {}),
+      ...(item.fileRequests?.length ? { fileRequests: item.fileRequests } : {}),
       confidence: typeof item.confidence === 'number' && Number.isFinite(item.confidence) ? Math.max(0, Math.min(1, item.confidence)) : 0,
       ambiguous: Boolean(item.ambiguous),
       ...(item.defaultedFields?.length ? { defaultedFields: item.defaultedFields } : {}),
@@ -1948,6 +1991,32 @@ export class CaptureService {
           };
           await this.upsert(owner, 'review', reviewId, asData(proposal), `review-access:${candidate.id}:${context.lease.generation}`, context, reviewRecord ?? null);
           waitForReview('CAPTURE_MODULE_ACCESS_REQUIRED', proposal.reason, reviewId, schemaIssues.length ? schemaIssues : undefined, requiredAccess);
+          return;
+        }
+        // Item 10: When an MCP save requests owner-approved file attachments on named fields,
+        // pause in waiting_review with approvalUrl BEFORE running file promotion or record commit.
+        const pendingFileRequests = (candidate.fileRequests ?? []).filter(
+          req => !(candidate.fileLinks ?? []).some(link => link.field === req.field),
+        );
+        if (pendingFileRequests.length > 0 && (!review || review.status === 'pending')) {
+          const requestedNames = pendingFileRequests.map(r => r.label || r.field).join(', ');
+          const requiredAccess: Record<string, 'read' | 'write' | 'delete'> = {
+            [candidate.module]: 'write',
+            [FILES_PROTOCOL_URI]: 'read',
+          };
+          const proposal: CaptureReview = {
+            schemaVersion: 1,
+            reviewId,
+            jobId: context.lease.job.id,
+            candidate,
+            reason: `Attach the requested file (${requestedNames}) and confirm before saving.`,
+            requiredAccess,
+            status: 'pending',
+            createdAt: context.lease.job.createdAt,
+            updatedAt: context.lease.job.createdAt,
+          };
+          await this.upsert(owner, 'review', reviewId, asData(proposal), `review-files:${candidate.id}:${context.lease.generation}`, context, reviewRecord ?? null);
+          waitForReview('CAPTURE_FILE_ATTACHMENT_REQUIRED', proposal.reason, reviewId, undefined, requiredAccess);
           return;
         }
         // Plan 17: Resolve/promote owner-approved file links with separate checkpointing BEFORE record commit.

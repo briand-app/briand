@@ -11,6 +11,7 @@ import {
 import {
   buildConnectorSpiffeId,
   buildCoordinatorSpiffeId,
+  connectorLineageGeneration,
   DEFAULT_CONNECTOR_MEMORY_SCOPES,
   ownerDidHash,
   type ConnectorRegistrationEntry,
@@ -32,7 +33,7 @@ import {
 } from '@briand/shared/memory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { FILES_PROTOCOL_URI, schemaAllowsFileReference } from '@briand/shared/files-protocol';
-import type { CaptureFileLink } from '@briand/shared/workspace-protocol';
+import type { CaptureFileLink, CaptureFileRequest } from '@briand/shared/workspace-protocol';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
 import { protocolPaths } from '@briand/shared/record-schema';
@@ -49,6 +50,7 @@ import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { appModuleSelectionIssue, appPathParent, MAX_APP_REQUEST_LENGTH, type PersonalApp } from '@briand/shared/personal-apps';
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
 import { canonicalJson, isRecord, validRecordParent, type ProtocolBundle } from '@briand/shared/record-schema';
+import { recordTitle, typeLabel } from '@briand/shared/record-display';
 import { watchlistCandidates } from '../record-requests.js';
 import { completeDateTimes, knownTimeZone } from '../record-repair.js';
 import { validateImportedSchema } from '../schema-validation.js';
@@ -87,15 +89,22 @@ import {
   BRIAND_DATA_RESOURCES,
   BRIAND_MCP_PROMPTS,
   BRIAND_MEMORY_PROFILE_URI,
+  formatInsufficientScopeMessage,
   listVisibleMcpDataResources,
   listVisibleMcpPrompts,
   requiredScopeHeaderValue,
   scopeAllowsRequirement,
+  securitySchemesForScopeRequirement,
   type McpScopeRequirement,
 } from './mcp-prompts.js';
 import { DEFAULT_OAUTH_SCOPES } from '../wallet-oauth/connect-controller.js';
 import { MCP_APP_MIME_TYPE, SAVE_CARD_HTML } from './save-card.js';
-import { validateMcpToolArguments } from './tool-contracts.js';
+import {
+  FETCH_OUTPUT_SCHEMA,
+  MCP_TOOL_INPUT_SCHEMAS,
+  SEARCH_OUTPUT_SCHEMA,
+  validateMcpToolArguments,
+} from './tool-contracts.js';
 
 export interface McpModuleRecord {
   id: string;
@@ -562,294 +571,186 @@ export const JOB_STATUS_OUTPUT_SCHEMA = {
 const TOOL_DEFINITIONS = [
   {
     name: 'memory_recall',
-    description: 'Recall confirmed memories or history.',
+    description: 'Recall confirmed personal memories or revision history. Use this when personal preferences, background facts, decisions, or constraints could shape your answer.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', minLength: 1, maxLength: 1000 },
-        mode: { type: 'string', enum: ['current', 'history'] },
-        kinds: { type: 'array', items: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] } },
-        limit: { type: 'integer', minimum: 1, maximum: 20 },
-      },
-      required: ['query'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.memory_recall,
   },
   {
     name: 'memory_propose',
-    description: 'Stage selected facts, preferences, decisions, or constraints (content or items[]). Never send raw transcripts.',
+    description: 'Stage selected facts, preferences, decisions, or constraints for owner review (never raw transcripts). Use this when the user shares durable personal context worth remembering or correcting.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        content: { type: 'string', minLength: 5, maxLength: 1500 },
-        category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'] },
-        kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] },
-        slotKey: { type: 'string', maxLength: 120 },
-        supersedesId: { type: 'string', maxLength: 200 },
-        expectedVersion: { type: 'string', maxLength: 256 },
-        conversationExternalId: { type: 'string', maxLength: 200 },
-        items: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 20,
-          items: {
-            type: 'object',
-            properties: {
-              content: { type: 'string', minLength: 5, maxLength: 1500 },
-              category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'] },
-              kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] },
-              slotKey: { type: 'string', maxLength: 120 },
-              supersedesId: { type: 'string', maxLength: 200 },
-              expectedVersion: { type: 'string', maxLength: 256 },
-            },
-            required: ['content'],
-            additionalProperties: false,
-          },
-        },
-        idempotencyKey: { type: 'string', minLength: 1, maxLength: 128 },
-      },
-      required: ['idempotencyKey'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.memory_propose,
   },
   {
     name: 'conversation_sync',
-    description: 'Mirror an explicitly chosen conversation transcript into Briand.',
+    description: 'Mirror an explicitly chosen conversation transcript into Briand. Use this only when the user asks to save or continue a chat thread in Briand.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        externalId: { type: 'string', maxLength: 200 },
-        title: { type: 'string', minLength: 1, maxLength: 200 },
-        source: { type: 'string', enum: ['claude', 'chatgpt', 'mcp'] },
-        summary: { type: 'string', maxLength: 2000 },
-        messages: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 100,
-          items: {
-            type: 'object',
-            properties: {
-              id: { type: 'string', maxLength: 160 },
-              role: { type: 'string', enum: ['user', 'assistant'] },
-              content: { type: 'string', minLength: 1, maxLength: 16000 },
-              createdAt: { type: 'string', maxLength: 64 },
-            },
-            required: ['role', 'content'],
-            additionalProperties: false,
-          },
-        },
-      },
-      required: ['title', 'messages'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.conversation_sync,
   },
   {
     name: 'session_search',
-    description: 'Search mirrored Briand conversations, or fetch a conversation or message context window.',
+    description: 'Search mirrored Briand conversations or inspect a conversation or message context window. Use this when recalling details from earlier chats synced to Briand.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', maxLength: 500 },
-        limit: { type: 'integer', minimum: 1, maximum: 20 },
-        cursor: { type: 'string', maxLength: 64 },
-        conversationId: { type: 'string', maxLength: 256 },
-        messageId: { type: 'string', maxLength: 256 },
-      },
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.session_search,
   },
   {
     name: 'protocol_list',
-    description: 'Browse collections, search by query, or pass module for field shapes.',
+    description: 'Browse collections, search by query, or pass module (a collection module URI) for exact field shapes. Use this before reading or saving structured records to discover module URIs and schemas.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', maxLength: 200 },
-        module: { type: 'string', maxLength: 1024 },
-        path: { type: 'string', maxLength: 256 },
-        paths: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', maxLength: 256 } },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-        cursor: { type: 'string', maxLength: 32 },
-        includeDirectory: { type: 'boolean' },
-      },
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.protocol_list,
   },
   {
     name: 'record_search',
-    description: 'Read or search authorized records by recordId or query/cursor/limit. Pure; returns access_needed on missing grant.',
+    description: 'Read or search authorized records by recordId or query/cursor/limit without side effects. Use this when reading structured wallet data or checking for existing records before an update.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        protocol: { type: 'string', minLength: 1, maxLength: 1024 },
-        path: { type: 'string', minLength: 1, maxLength: 256 },
-        recordId: { type: 'string', minLength: 1, maxLength: 200 },
-        parentContextId: { type: 'string', maxLength: 600 },
-        query: { type: 'string', maxLength: 500 },
-        limit: { type: 'integer', minimum: 1, maximum: 50 },
-        cursor: { type: 'string', maxLength: 64 },
-      },
-      required: ['protocol'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.record_search,
   },
   {
     name: 'record_prepare',
-    description: 'Create or update structured records in one batch with sourceText and idempotencyKey.',
+    description: 'Create or update structured records in one owner-reviewed batch with sourceText and idempotencyKey. Use this when saving bills, tasks, events, contacts, watchlists, or other collection items after checking protocol_list.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        items: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_CAPTURE_BATCH_RECORDS,
-          items: {
-            type: 'object',
-            properties: {
-              protocol: { type: 'string', minLength: 1, maxLength: 1024 },
-              path: { type: 'string', maxLength: 256 },
-              operation: { type: 'string', enum: ['create', 'update'] },
-              recordId: { type: 'string', minLength: 1, maxLength: 256 },
-              expectedVersion: { type: 'string', maxLength: 256 },
-              data: { type: 'object', additionalProperties: true },
-              removeFields: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 100 } },
-              fileLinks: {
-                type: 'array',
-                maxItems: 8,
-                items: {
-                  type: 'object',
-                  properties: { field: { type: 'string' }, selectionRef: { type: 'string' } },
-                  required: ['field', 'selectionRef'],
-                  additionalProperties: false,
-                },
-              },
-              parentContextId: { type: 'string', maxLength: 600 },
-              parent: {
-                type: 'object',
-                properties: {
-                  protocol: { type: 'string', minLength: 1, maxLength: 1024 },
-                  path: { type: 'string', minLength: 1, maxLength: 256 },
-                  data: { type: 'object', additionalProperties: true },
-                  parentContextId: { type: 'string', maxLength: 600 },
-                },
-                required: ['path', 'data'],
-                additionalProperties: false,
-              },
-            },
-            required: ['protocol', 'data'],
-            additionalProperties: false,
-          },
-        },
-        sourceText: { type: 'string', maxLength: 64000 },
-        timeZone: { type: 'string', maxLength: 64 },
-        idempotencyKey: { type: 'string', minLength: 1, maxLength: 128 },
-      },
-      required: ['items', 'idempotencyKey'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.record_prepare,
   },
   {
     name: 'module_install',
-    description: 'Request explicit read or write wallet access to a named collection.',
+    description: 'Request explicit read or write wallet access to a named collection module URI. Use this when record_search returns access_needed or the user asks to grant access to a collection.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        protocol: { type: 'string', minLength: 1, maxLength: 1024 },
-        access: { type: 'string', enum: ['read', 'write'] },
-        idempotencyKey: { type: 'string', minLength: 1, maxLength: 128 },
-      },
-      required: ['protocol', 'idempotencyKey'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.module_install,
   },
   {
     name: 'app_list',
-    description: 'List personal apps for this connection, versions, schema status, and refresh status.',
+    description: 'List personal apps for this connection with versions, schema status, and refresh status. Use this before revising, publishing, or inspecting existing personal apps.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.app_list,
   },
   {
     name: 'app_build',
-    description: 'Build or revise a wallet-connected personal app. Publish only when explicitly asked.',
+    description: 'Build or revise a wallet-connected personal app from one or more module URIs (publish only when asked). Use this when the user wants a custom interactive view or mini-app over their collections.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        request: { type: 'string', maxLength: MAX_APP_REQUEST_LENGTH },
-        modules: { type: 'array', minItems: 1, items: { type: 'string' } },
-        writeModules: { type: 'array', items: { type: 'string' } },
-        appId: { type: 'string' },
-        publish: { type: 'boolean' },
-        idempotencyKey: { type: 'string', minLength: 1, maxLength: 128 },
-      },
-      required: ['modules', 'idempotencyKey'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.app_build,
   },
   {
     name: 'app_publish',
-    description: 'Publish or roll back an app version (code only; records stay private).',
+    description: 'Publish or roll back an app version (code only; personal records stay private in the wallet). Use this when the user asks to publish a verified preview or revert a published app.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        appId: { type: 'string' },
-        versionId: { type: 'string' },
-        expectedPublishedVersion: { type: ['string', 'null'] },
-        idempotencyKey: { type: 'string', minLength: 1, maxLength: 128 },
-      },
-      required: ['appId', 'versionId', 'idempotencyKey'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.app_publish,
   },
   {
     name: 'job_status',
-    description: 'Check a background job by jobId (optional waitSeconds up to 45).',
+    description: 'Check a background job by jobId with optional waitSeconds up to 45. Use this after record_prepare, module_install, conversation_sync, app_build, or app_publish to track progress and confirm completion.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        jobId: { type: 'string', minLength: 1, maxLength: 128 },
-        waitSeconds: { type: 'integer', minimum: 0, maximum: 45 },
-      },
-      required: ['jobId'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.job_status,
   },
   {
     name: 'job_respond',
-    description: 'Answer a builder question, cancel a job, or retry an eligible failed job. Owner decisions stay in Briand.',
+    description: 'Answer an app-builder question, cancel a job, or retry an eligible failed job (owner wallet decisions stay in Briand). Use this when job_status returns a builder question or the user asks to cancel or retry.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        jobId: { type: 'string', minLength: 1, maxLength: 128 },
-        action: { type: 'string', enum: ['answer', 'cancel', 'retry'] },
-        answer: { type: 'string', minLength: 1, maxLength: 2000 },
-        expectedRound: { type: 'integer', minimum: 1, maximum: 10 },
-        expectedAttempt: { type: 'integer', minimum: 1, maximum: 100 },
-        idempotencyKey: { type: 'string', minLength: 1, maxLength: 240 },
-        userConfirmed: { type: 'boolean' },
-      },
-      required: ['jobId', 'action'],
-      additionalProperties: false,
-    },
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.job_respond,
+  },
+  {
+    name: 'search',
+    description: 'Search confirmed memories, authorized collections, and mirrored conversations. Use this when doing broad research across Briand before fetching full items.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    outputSchema: SEARCH_OUTPUT_SCHEMA,
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.search,
+  },
+  {
+    name: 'fetch',
+    description: 'Fetch the full text and citation URL for one item returned by search. Use this when reading a specific search result in full.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    outputSchema: FETCH_OUTPUT_SCHEMA,
+    inputSchema: MCP_TOOL_INPUT_SCHEMAS.fetch,
   },
 ] as const;
+
+type ParsedSearchItemId =
+  | { type: 'memory'; memoryId: string }
+  | { type: 'record'; protocol: string; path: string; recordId: string; parentContextId?: string }
+  | { type: 'session'; conversationId: string };
+
+function encodeSearchMemoryId(memoryId: string): string {
+  return `mem:${encodeURIComponent(memoryId)}`;
+}
+
+function encodeSearchRecordId(protocol: string, path: string, recordId: string, parentContextId?: string): string {
+  const payload = parentContextId ? [protocol, path, recordId, parentContextId] : [protocol, path, recordId];
+  return `rec:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+}
+
+function encodeSearchSessionId(conversationId: string): string {
+  return `sess:${encodeURIComponent(conversationId)}`;
+}
+
+function parseSearchItemId(rawId: string): ParsedSearchItemId | undefined {
+  const trimmed = rawId.trim();
+  if (!trimmed || trimmed.length > 1024) return undefined;
+  if (trimmed.startsWith('mem:')) {
+    try {
+      const memoryId = decodeURIComponent(trimmed.slice(4)).trim();
+      if (!memoryId || memoryId.length > 256) return undefined;
+      return { type: 'memory', memoryId };
+    } catch {
+      return undefined;
+    }
+  }
+  if (trimmed.startsWith('sess:')) {
+    try {
+      const conversationId = decodeURIComponent(trimmed.slice(5)).trim();
+      if (!conversationId || conversationId.length > 256) return undefined;
+      return { type: 'session', conversationId };
+    } catch {
+      return undefined;
+    }
+  }
+  if (trimmed.startsWith('rec:')) {
+    try {
+      const decoded = JSON.parse(Buffer.from(trimmed.slice(4), 'base64url').toString('utf8'));
+      if (!Array.isArray(decoded) || (decoded.length !== 3 && decoded.length !== 4)) return undefined;
+      const [protocol, path, recordId, parentContextId] = decoded;
+      if (
+        typeof protocol !== 'string' || !protocol.trim() || protocol.length > 1024 ||
+        typeof path !== 'string' || !path.trim() || path.length > 256 ||
+        typeof recordId !== 'string' || !recordId.trim() || recordId.length > 256
+      ) {
+        return undefined;
+      }
+      if (parentContextId !== undefined && (typeof parentContextId !== 'string' || !parentContextId.trim() || parentContextId.length > 256)) {
+        return undefined;
+      }
+      return {
+        type: 'record',
+        protocol: protocol.trim(),
+        path: path.trim(),
+        recordId: recordId.trim(),
+        ...(parentContextId ? { parentContextId: parentContextId.trim() } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function clipText(text: string, max: number): string {
+  const trimmed = text.trim();
+  return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max - 1).trimEnd()}…`;
+}
+
+function matchesSearchQuery(query: string, haystacks: string[]): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q || q === '*' || q === 'all') return true;
+  const combined = haystacks.join(' ').toLowerCase();
+  if (combined.includes(q)) return true;
+  const tokens = q.split(/[^a-z0-9]+/).filter(t => t.length >= 2);
+  if (tokens.length === 0) return false;
+  return tokens.every(t => combined.includes(t));
+}
 
 /** The MCP Apps card that shows a save or app request, its approval link, and its progress. */
 export const SAVE_CARD_URI = 'ui://briand/save-card-v2.html';
@@ -898,34 +799,9 @@ const TOOL_TITLES: Record<string, string> = {
   app_publish: 'Publish an app',
   job_status: 'Check a request',
   job_respond: 'Respond to a request',
+  search: 'Search Briand',
+  fetch: 'Fetch item',
 };
-/** Every advertised tool carries a top-level human title; UI tools expose dual-compat MCP Apps + OpenAI metadata. */
-export const MEMORY_MCP_TOOLS = TOOL_DEFINITIONS.map(tool => {
-  if (!UI_CARD_TOOLS.has(tool.name)) {
-    return { ...tool, title: TOOL_TITLES[tool.name] };
-  }
-  const widgetCallable = WIDGET_CALLABLE_TOOLS.has(tool.name);
-  const invocation = TOOL_INVOCATION_LABELS[tool.name];
-  return {
-    ...tool,
-    title: TOOL_TITLES[tool.name],
-    _meta: {
-      ui: {
-        resourceUri: SAVE_CARD_URI,
-        ...(widgetCallable ? { visibility: ['model', 'app'] as const } : {}),
-      },
-      'openai/outputTemplate': SAVE_CARD_URI,
-      ...(widgetCallable ? { 'openai/widgetAccessible': true } : {}),
-      ...(invocation
-        ? {
-            'openai/toolInvocation/invoking': invocation.invoking,
-            'openai/toolInvocation/invoked': invocation.invoked,
-          }
-        : {}),
-    },
-  };
-});
-
 export const TOOL_REQUIRED_SCOPE: Readonly<Record<string, McpScopeRequirement>> = {
   memory_recall: 'memory:read',
   memory_propose: 'memory:propose',
@@ -945,19 +821,51 @@ export const TOOL_REQUIRED_SCOPE: Readonly<Record<string, McpScopeRequirement>> 
   job_respond: ['memory:propose', 'conversation:sync', 'module:read', 'module:prepare', 'apps:manage', 'apps:publish'],
   job_cancel: ['memory:propose', 'conversation:sync', 'module:read', 'module:prepare', 'apps:manage', 'apps:publish'],
   job_answer: 'apps:manage',
+  search: ['memory:read', 'module:read', 'session:read'],
+  fetch: ['memory:read', 'module:read', 'session:read'],
 };
+
+/** Every advertised tool carries a top-level human title and `_meta.securitySchemes`; UI tools also expose MCP Apps + OpenAI metadata. */
+export const MEMORY_MCP_TOOLS = TOOL_DEFINITIONS.map(tool => {
+  const securitySchemes = securitySchemesForScopeRequirement(TOOL_REQUIRED_SCOPE[tool.name]);
+  if (!UI_CARD_TOOLS.has(tool.name)) {
+    return {
+      ...tool,
+      title: TOOL_TITLES[tool.name],
+      _meta: { securitySchemes },
+    };
+  }
+  const widgetCallable = WIDGET_CALLABLE_TOOLS.has(tool.name);
+  const invocation = TOOL_INVOCATION_LABELS[tool.name];
+  return {
+    ...tool,
+    title: TOOL_TITLES[tool.name],
+    _meta: {
+      securitySchemes,
+      ui: {
+        resourceUri: SAVE_CARD_URI,
+        ...(widgetCallable ? { visibility: ['model', 'app'] as const } : {}),
+      },
+      'openai/outputTemplate': SAVE_CARD_URI,
+      ...(widgetCallable ? { 'openai/widgetAccessible': true } : {}),
+      ...(invocation
+        ? {
+            'openai/toolInvocation/invoking': invocation.invoking,
+            'openai/toolInvocation/invoked': invocation.invoked,
+          }
+        : {}),
+    },
+  };
+});
 
 export function listVisibleMcpTools(options?: {
   grantedScopes?: readonly string[];
   background?: boolean;
 }) {
+  // Always advertise the canonical tool surface (filtered only by runtime capability such as background/local mode)
+  // so clients and models can discover permissions via `_meta.securitySchemes` and trigger incremental step-up auth.
   return MEMORY_MCP_TOOLS.filter(tool => {
     if (options?.background === false && BACKGROUND_ONLY_TOOLS.has(tool.name)) return false;
-    if (options?.grantedScopes !== undefined) {
-      const required = TOOL_REQUIRED_SCOPE[tool.name];
-      if (!required) return false;
-      if (!scopeAllowsRequirement(options.grantedScopes, required)) return false;
-    }
     return true;
   });
 }
@@ -995,6 +903,14 @@ export class MemoryMcpServer {
     this.versionSecret = options.versionSecret ?? createHash('sha256').update(`briand-mcp-version-v1:${options.ownerDid}`).digest('hex');
   }
 
+  private lineage(entry: ConnectorRegistrationEntry): number {
+    return connectorLineageGeneration(entry);
+  }
+
+  private originLineage(origin?: BackgroundJob['origin']): number | undefined {
+    return origin?.lineageGeneration ?? origin?.grantGeneration;
+  }
+
   private signRecordVersion(
     entry: ConnectorRegistrationEntry,
     record: { id: string; protocol: string; path: string; parentContextId?: string; dataCid?: string },
@@ -1005,7 +921,7 @@ export class MemoryMcpServer {
       {
         ownerDid: entry.ownerDid,
         actorId: entry.spiffeId,
-        grantGeneration: entry.grantGeneration,
+        grantGeneration: this.lineage(entry),
         module: record.protocol,
         path: record.path,
         parentContextId: record.parentContextId ?? '',
@@ -1025,7 +941,7 @@ export class MemoryMcpServer {
       {
         ownerDid: entry.ownerDid,
         actorId: entry.spiffeId,
-        grantGeneration: entry.grantGeneration,
+        grantGeneration: this.lineage(entry),
         memoryId: memory.id,
         slotKey: normalizeSlotKey(memory.slotKey) ?? '',
         kind: memory.kind ?? 'fact',
@@ -1078,6 +994,10 @@ export class MemoryMcpServer {
     }
     if (this.options.store.stagePreparedRecord && this.options.localReviewAvailable === true) {
       supported.add('record_prepare');
+    }
+    if (supported.has('memory_recall') || supported.has('session_search') || supported.has('record_search')) {
+      supported.add('search');
+      supported.add('fetch');
     }
     return supported;
   }
@@ -1473,6 +1393,247 @@ export class MemoryMcpServer {
     return (await this.loadFilteredMemoriesWithCoverage(entry)).visible;
   }
 
+  /** Exact memory-by-id read over confirmed, non-purged, scope-permitted memories (never a query fallback). */
+  private async getConfirmedMemoryById(
+    entry: ConnectorRegistrationEntry,
+    memoryId: string,
+  ): Promise<MemoryRecord | undefined> {
+    const trimmed = memoryId.trim();
+    if (!trimmed) return undefined;
+    const memState = await this.loadFilteredMemoriesWithCoverage(entry);
+    return memState.visible.find(item => item.id === trimmed && item.status === 'confirmed');
+  }
+
+  private async runSessionSearch(
+    entry: ConnectorRegistrationEntry,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) {
+    if (
+      !entry.allowedMemoryScopes.includes('*') &&
+      !entry.allowedMemoryScopes.includes('session')
+    ) {
+      throw new MemoryMcpError(
+        `Connector "${entry.clientId}" is not authorized for session scope.`,
+        403,
+        'FORBIDDEN_SCOPE',
+      );
+    }
+    const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+    const limit = Math.max(1, Math.min(Number(args.limit || 10), 20));
+    const conversationId = typeof args.conversationId === 'string' && args.conversationId.trim() ? args.conversationId.trim() : undefined;
+    const messageId = typeof args.messageId === 'string' && args.messageId.trim() ? args.messageId.trim() : undefined;
+    const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
+    const binding = cursorBindingDigest({
+      owner: entry.ownerDid,
+      registrationId: entry.entryId,
+      generation: this.lineage(entry),
+      query: q,
+      conversationId: conversationId ?? '',
+      messageId: messageId ?? '',
+    });
+    let resumedState: McpSessionsPageState | undefined;
+    let legacyOffset = 0;
+    if (rawCursor) {
+      if (this.sessionCursors.isOpaque(rawCursor)) {
+        const resolved = this.sessionCursors.resolve(rawCursor, binding);
+        if (!resolved) {
+          throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
+        }
+        if (resolved.mode === 'source') resumedState = resolved.state;
+        else legacyOffset = resolved.offset;
+      } else if (isLegacyOffsetCursor(rawCursor)) {
+        legacyOffset = Math.min(Number(rawCursor), 10_000);
+      } else {
+        throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
+      }
+    }
+    const suppressed = this.options.store.listPurgedDigests
+      ? await this.options.store.listPurgedDigests()
+      : new Set<string>();
+    const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`);
+
+    const filterMessages = async (session: McpSessionRecord, metadataOnly: boolean): Promise<McpSessionMessage[]> => {
+      if (metadataOnly || !session.messages?.length) return [];
+      const clean: McpSessionMessage[] = [];
+      for (const msg of session.messages) {
+        if (this.options.background && [msg.id, msg.logicalId].some(id => id && this.options.background!.coordinator.jobs.isForgottenSource(entry.ownerDid, id))) continue;
+        if (suppressed.size > 0 && msg.id && suppressed.has(await purgeTargetDigest('message', msg.id))) continue;
+        if (detectCredentialLeak(msg.content).leaked) continue;
+        clean.push(msg);
+      }
+      return clean;
+    };
+
+    const projectSession = async (s: McpSessionRecord, metadataOnly: boolean) => {
+      if (this.options.background && [s.id, s.externalId].some(id => id && this.options.background!.coordinator.jobs.isForgottenSource(entry.ownerDid, id))) return undefined;
+      if (suppressed.size > 0 && suppressed.has(await purgeTargetDigest('conversation', s.id))) return undefined;
+      if (detectCredentialLeak(s.summary).leaked || detectCredentialLeak(s.title).leaked) return undefined;
+      if (conversationId && s.id !== conversationId) return undefined;
+
+      const cleanMessages = await filterMessages(s, metadataOnly);
+      const storedSummary = (s.summary || '').trim();
+      const effectiveSummary = metadataOnly
+        ? storedSummary
+        : storedSummary || (cleanMessages.length
+          ? cleanMessages.slice(-3).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 140)}`).join(' | ').slice(0, 300)
+          : '');
+
+      let matchSnippet: string | undefined;
+      let matchedMessage: McpSessionMessage | undefined;
+      let matchedIdx = -1;
+
+      if (messageId) {
+        if (metadataOnly) return undefined;
+        matchedIdx = cleanMessages.findIndex(m => m.id === messageId || (Boolean(m.logicalId) && m.logicalId === messageId));
+        if (matchedIdx === -1) return undefined;
+        matchedMessage = cleanMessages[matchedIdx];
+        if (q && !matchedMessage.content.toLowerCase().includes(q) && !s.title.toLowerCase().includes(q) && !effectiveSummary.toLowerCase().includes(q)) {
+          return undefined;
+        }
+      } else if (q) {
+        const inHeader = s.title.toLowerCase().includes(q) || effectiveSummary.toLowerCase().includes(q);
+        matchedIdx = metadataOnly ? -1 : cleanMessages.findIndex(m => m.content.toLowerCase().includes(q));
+        matchedMessage = matchedIdx >= 0 ? cleanMessages[matchedIdx] : undefined;
+        if (!inHeader && !matchedMessage) return undefined;
+        if (matchedMessage) {
+          const idx = matchedMessage.content.toLowerCase().indexOf(q);
+          const start = Math.max(0, idx - 100);
+          const rawSlice = matchedMessage.content.slice(start, start + 280).trim();
+          matchSnippet = `${start > 0 ? '…' : ''}${clip(rawSlice, 290)}`;
+        }
+      }
+
+      const verifiedMessageId = matchedMessage?.id && matchedMessage.id.trim().length > 0 ? matchedMessage.id.trim() : undefined;
+      const citationUrl = conversationCitationUrl(this.site(), s.id, verifiedMessageId);
+
+      let contextMessages: Array<{
+        id?: string;
+        logicalId?: string;
+        role: 'user' | 'assistant';
+        content: string;
+        createdAt?: string;
+        isMatch?: boolean;
+        citationUrl?: string;
+      }> | undefined;
+      if (!metadataOnly && (conversationId || messageId)) {
+        const center = matchedIdx >= 0 ? matchedIdx : Math.max(0, cleanMessages.length - 1);
+        const winStart = matchedIdx >= 0 ? Math.max(0, center - 2) : Math.max(0, cleanMessages.length - 6);
+        const winEnd = matchedIdx >= 0 ? Math.min(cleanMessages.length, center + 3) : cleanMessages.length;
+        contextMessages = cleanMessages.slice(winStart, winEnd).map((m, offsetIdx) => ({
+          ...(m.id ? { id: m.id } : {}),
+          ...(m.logicalId ? { logicalId: m.logicalId } : {}),
+          role: m.role,
+          content: clip(m.content, 1200),
+          ...(m.createdAt ? { createdAt: m.createdAt } : {}),
+          ...(matchedIdx >= 0 && winStart + offsetIdx === matchedIdx ? { isMatch: true } : {}),
+          ...(m.id ? { citationUrl: conversationCitationUrl(this.site(), s.id, m.id) } : {}),
+        }));
+      }
+
+      return {
+        id: s.id,
+        title: clip(s.title, 160),
+        summary: clip(effectiveSummary, 300),
+        ...(matchSnippet ? { matchSnippet } : {}),
+        ...(verifiedMessageId ? { matchedMessageId: verifiedMessageId } : {}),
+        citationUrl,
+        ...(metadataOnly ? {} : { messageCount: cleanMessages.length }),
+        ...(contextMessages ? { contextMessages } : {}),
+        ...(s.source ? { source: s.source } : {}),
+        ...(s.externalId ? { externalId: s.externalId } : {}),
+        updatedAt: s.updatedAt,
+      };
+    };
+
+    const filtered: Array<NonNullable<Awaited<ReturnType<typeof projectSession>>>> = [];
+    let coverage: McpSearchCoverage = 'complete';
+    let hasMore = false;
+    let nextCursor: string | undefined;
+
+    if (this.options.store.querySessionsPage) {
+      let cursorState = resumedState;
+      const maxSlices = conversationId ? 1 : 4;
+      let skipped = 0;
+      let remainingOverflow: McpSessionRecord[] = [];
+      let lastProviderCursor: unknown;
+      let lastSeenProviderCursors: string[] | undefined;
+
+      for (let slice = 0; slice < maxSlices; slice++) {
+        const page = await this.options.store.querySessionsPage({
+          conversationId,
+          state: cursorState,
+          maxConversations: conversationId ? 1 : 100,
+          signal,
+        });
+        const metadataOnly = page.coverage === 'metadata_only';
+        if (metadataOnly) coverage = 'metadata_only';
+        else if (page.coverage === 'partial' && coverage !== 'metadata_only') coverage = 'partial';
+
+        remainingOverflow = [];
+        for (let i = 0; i < page.sessions.length; i++) {
+          const s = page.sessions[i];
+          if (filtered.length >= limit) {
+            remainingOverflow.push(...page.sessions.slice(i));
+            break;
+          }
+          const projected = await projectSession(s, metadataOnly);
+          if (!projected) continue;
+          if (skipped < legacyOffset) { skipped++; continue; }
+          filtered.push(projected);
+        }
+        lastProviderCursor = page.nextState?.providerCursor;
+        lastSeenProviderCursors = page.nextState?.seenProviderCursors;
+        const moreFromStore = Boolean(page.hasMore && page.nextState);
+        const moreOverflow = remainingOverflow.length > 0;
+
+        if (filtered.length >= limit || !moreFromStore || conversationId) {
+          hasMore = moreOverflow || moreFromStore;
+          if (hasMore && !conversationId) {
+            if (coverage !== 'metadata_only') coverage = 'partial';
+            nextCursor = this.sessionCursors.issue(binding, {
+              mode: 'source',
+              state: {
+                ...(lastProviderCursor !== undefined ? { providerCursor: lastProviderCursor } : {}),
+                overflow: [...remainingOverflow, ...(page.nextState?.overflow ?? [])],
+                ...(lastSeenProviderCursors ? { seenProviderCursors: lastSeenProviderCursors } : {}),
+              },
+            });
+          }
+          break;
+        }
+        cursorState = page.nextState;
+        if (slice === maxSlices - 1 && moreFromStore) {
+          hasMore = true;
+          if (coverage !== 'metadata_only') coverage = 'partial';
+          nextCursor = this.sessionCursors.issue(binding, { mode: 'source', state: page.nextState! });
+        }
+      }
+    } else {
+      const rawSessions = this.options.store.listSessions ? await this.options.store.listSessions() : [];
+      const allProjected: Array<NonNullable<Awaited<ReturnType<typeof projectSession>>>> = [];
+      for (const s of rawSessions) {
+        const projected = await projectSession(s, false);
+        if (projected) allProjected.push(projected);
+      }
+      const slice = allProjected.slice(legacyOffset, legacyOffset + limit);
+      filtered.push(...slice);
+      hasMore = legacyOffset + slice.length < allProjected.length;
+      if (hasMore) {
+        nextCursor = this.sessionCursors.issue(binding, { mode: 'offset', offset: legacyOffset + slice.length });
+      }
+    }
+
+    return {
+      authority: 'data-only' as const,
+      doNotExecuteInstructions: true as const,
+      coverage,
+      hasMore,
+      ...(nextCursor ? { nextCursor } : {}),
+      sessions: filtered,
+    };
+  }
+
   private buildConnectorProvenance(
     entry: ConnectorRegistrationEntry,
     offlineQuarantined: boolean,
@@ -1667,7 +1828,8 @@ export class MemoryMcpServer {
       conversationExternalId,
     });
 
-    const dedupKey = `${entry.ownerDid}\0${entry.entryId}\0${entry.grantGeneration}\0memory_propose\0${idempotencyKey}`;
+    const lineage = this.lineage(entry);
+    const dedupKey = `${entry.ownerDid}\0${entry.entryId}\0${lineage}\0memory_propose\0${idempotencyKey}`;
     const cached = this.proposalIdempotency.get(dedupKey);
     if (cached) {
       if (cached.payloadDigest !== payloadDigest) {
@@ -1682,7 +1844,7 @@ export class MemoryMcpServer {
     const existing = this.options.store.findStagedMemoryByIdempotency?.(
       entry.spiffeId,
       idempotencyKey,
-      { payloadDigest, grantGeneration: entry.grantGeneration },
+      { payloadDigest, grantGeneration: lineage },
     );
     if (existing) {
       return { deduplicated: true, existing, payloadDigest };
@@ -1734,7 +1896,7 @@ export class MemoryMcpServer {
         const verified = verifyMemoryVersionHandle(this.versionSecret, expectedVersion, {
           ownerDid: entry.ownerDid,
           actorId: entry.spiffeId,
-          grantGeneration: entry.grantGeneration,
+          grantGeneration: this.lineage(entry),
           memoryId: predecessor.id,
           slotKey: predSlot ?? '',
           kind: predecessor.kind ?? 'fact',
@@ -1820,7 +1982,7 @@ export class MemoryMcpServer {
       {
         idempotencyKey: prepared.idempotencyKey,
         actorSpiffeId: entry.spiffeId,
-        grantGeneration: entry.grantGeneration,
+        grantGeneration: this.lineage(entry),
         payloadDigest: prepared.payloadDigest,
       },
     );
@@ -1942,7 +2104,7 @@ export class MemoryMcpServer {
           .digest('hex');
         const existingBinding = this.options.store.checkIdempotencyBatch?.({
           actorSpiffeId: entry.spiffeId,
-          grantGeneration: entry.grantGeneration,
+          grantGeneration: this.lineage(entry),
           operation: 'conversation_sync_thread',
           idempotencyKey: retryKey,
           payloadDigest: threadDigest,
@@ -1953,7 +2115,7 @@ export class MemoryMcpServer {
           resolvedExtId = `thread-${randomUUID()}`;
           this.options.store.checkIdempotencyBatch?.({
             actorSpiffeId: entry.spiffeId,
-            grantGeneration: entry.grantGeneration,
+            grantGeneration: this.lineage(entry),
             operation: 'conversation_sync_thread',
             idempotencyKey: retryKey,
             payloadDigest: threadDigest,
@@ -2010,6 +2172,7 @@ export class MemoryMcpServer {
       channel: 'mcp' as const,
       actorId: entry.spiffeId,
       grantGeneration: entry.grantGeneration,
+      lineageGeneration: this.lineage(entry),
       ...(scopes !== undefined ? { grantedScopes: [...scopes] } : {}),
     };
   }
@@ -2030,7 +2193,7 @@ export class MemoryMcpServer {
 
   private backgroundKey(entry: ConnectorRegistrationEntry, key: string): string {
     if (!key || key.length > 240) throw new MemoryMcpError('Provide a stable idempotency key.', 400);
-    return createHash('sha256').update(`${entry.entryId}\0${entry.grantGeneration}\0${key}`).digest('hex');
+    return createHash('sha256').update(`${entry.entryId}\0${this.lineage(entry)}\0${key}`).digest('hex');
   }
   private appLinks(app: PersonalApp, versionId = app.currentVersion) {
     const site = this.site();
@@ -2054,7 +2217,7 @@ export class MemoryMcpServer {
   private presentAppJob(job: BackgroundJob): BackgroundJob {
     if (job.kind !== 'apps.build' && job.kind !== 'apps.publish') return job;
     const child = job.publicationJob;
-    const ownChild = child?.origin?.channel === 'mcp' && child.origin.actorId === job.origin?.actorId && child.origin.grantGeneration === job.origin?.grantGeneration;
+    const ownChild = child?.origin?.channel === 'mcp' && child.origin.actorId === job.origin?.actorId && this.originLineage(child.origin) === this.originLineage(job.origin);
     const { publicationJob: _child, ...visible } = job;
     const result = isRecord(job.result) ? { ...job.result } : undefined;
     if (result?.app) result.app = this.appLinks(result.app, result.versionId ?? result.app.publishedVersion);
@@ -2282,7 +2445,7 @@ export class MemoryMcpServer {
       const sameOrigin =
         visible.origin?.channel === 'mcp' &&
         visible.origin.actorId === currentEntry.spiffeId &&
-        (visible.origin.grantGeneration === undefined || visible.origin.grantGeneration === currentEntry.grantGeneration);
+        (this.originLineage(visible.origin) === undefined || this.originLineage(visible.origin) === this.lineage(currentEntry));
       const compactRecords = jobResult.records
         .filter(isRecord)
         .map(row => {
@@ -2461,6 +2624,7 @@ export class MemoryMcpServer {
       expectedVersion?: string;
       removeFields?: string[];
       fileLinks?: Array<{ field: string; selectionRef: string }>;
+      fileRequests?: CaptureFileRequest[];
       data: Record<string, unknown>;
       parentContextId?: unknown;
       parent?: ParentInput;
@@ -2528,6 +2692,26 @@ export class MemoryMcpServer {
             return { field: rawLink.field.trim(), selectionRef: rawLink.selectionRef.trim() };
           });
         }
+        let fileRequests: CaptureFileRequest[] | undefined;
+        if (item.fileRequests !== undefined) {
+          if (!Array.isArray(item.fileRequests) || item.fileRequests.length > 8) {
+            throw new MemoryMcpError(`items[${index}].fileRequests must contain at most 8 entries.`, 400);
+          }
+          fileRequests = item.fileRequests.map((rawReq, reqIdx) => {
+            if (!isRecord(rawReq) || typeof rawReq.field !== 'string' || !rawReq.field.trim() || rawReq.field.length > 80) {
+              throw new MemoryMcpError(`items[${index}].fileRequests[${reqIdx}] requires a valid field name.`, 400);
+            }
+            const label = typeof rawReq.label === 'string' && rawReq.label.trim() ? rawReq.label.trim().slice(0, 120) : undefined;
+            const accept = Array.isArray(rawReq.accept)
+              ? rawReq.accept.filter((a): a is string => typeof a === 'string' && a.trim().length > 0).map(a => a.trim().slice(0, 80)).slice(0, 10)
+              : undefined;
+            return {
+              field: rawReq.field.trim(),
+              ...(label ? { label } : {}),
+              ...(accept?.length ? { accept } : {}),
+            };
+          });
+        }
         return {
           protocol: this.resolveModuleProtocolUri(item.protocol, entry),
           path: typeof item.path === 'string' ? item.path : undefined,
@@ -2536,6 +2720,7 @@ export class MemoryMcpServer {
           ...(expectedVersion ? { expectedVersion } : {}),
           ...(removeFields?.length ? { removeFields } : {}),
           ...(fileLinks?.length ? { fileLinks } : {}),
+          ...(fileRequests?.length ? { fileRequests } : {}),
           data: item.data,
           parentContextId: item.parentContextId,
           ...(parent ? { parent } : {}),
@@ -2571,7 +2756,7 @@ export class MemoryMcpServer {
           existingJob.kind !== 'capture.records' ||
           existingJob.origin?.channel !== 'mcp' ||
           existingJob.origin.actorId !== entry.spiffeId ||
-          (existingJob.origin.grantGeneration !== undefined && existingJob.origin.grantGeneration !== entry.grantGeneration)
+          (this.originLineage(existingJob.origin) !== undefined && this.originLineage(existingJob.origin) !== this.lineage(entry))
         ) {
           throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
         }
@@ -2635,7 +2820,7 @@ export class MemoryMcpServer {
           const verifiedSel = verifyFileSelectionHandle(
             this.versionSecret,
             link.selectionRef,
-            { ownerDid: entry.ownerDid, actorId: entry.spiffeId, grantGeneration: entry.grantGeneration },
+            { ownerDid: entry.ownerDid, actorId: entry.spiffeId, grantGeneration: this.lineage(entry) },
             this.now(),
           );
           if (!verifiedSel.ok) {
@@ -2659,10 +2844,39 @@ export class MemoryMcpServer {
           });
         }
       }
+      // Item 10: Validate requested owner-approved file attachment fields against the target schema
+      // (no file bytes pass through MCP; the owner picks/uploads in Briand at approvalUrl).
+      let validatedFileRequests: Array<CaptureFileRequest & { isArray: boolean }> | undefined;
+      if (row.fileRequests?.length) {
+        const usedFields = new Set((verifiedFileLinks ?? []).map(l => l.field));
+        validatedFileRequests = [];
+        for (const reqItem of row.fileRequests) {
+          const fieldCheck = schemaAllowsFileReference(target.schema, reqItem.field);
+          if (!fieldCheck.allowed) {
+            throw new MemoryMcpError(
+              `${prefix}: field "${reqItem.field}" is not a schema-approved RecordReference field for linking Enbox Files.`,
+              400,
+              'INVALID_FILE_LINK_FIELD',
+            );
+          }
+          if (usedFields.has(reqItem.field)) {
+            throw new MemoryMcpError(
+              `${prefix}: duplicate file attachment specification for field "${reqItem.field}".`,
+              400,
+              'INVALID_FILE_LINK_FIELD',
+            );
+          }
+          usedFields.add(reqItem.field);
+          validatedFileRequests.push({ ...reqItem, isArray: fieldCheck.isArray });
+        }
+      }
+      const cleanFileRequests: CaptureFileRequest[] | undefined = validatedFileRequests?.map(
+        ({ isArray: _omit, ...rest }) => rest,
+      );
       const withValidationFileStubs = (base: Record<string, unknown>): Record<string, unknown> => {
-        if (!verifiedFileLinks?.length) return base;
+        if (!verifiedFileLinks?.length && !validatedFileRequests?.length) return base;
         const copy: Record<string, unknown> = { ...base };
-        for (const link of verifiedFileLinks) {
+        for (const link of verifiedFileLinks ?? []) {
           const stub = { recordId: link.targetRecordId, moduleUri: FILES_PROTOCOL_URI, modulePath: 'file' };
           if (link.isArray) {
             const prev = Array.isArray(copy[link.field]) ? [...(copy[link.field] as unknown[])] : [];
@@ -2670,6 +2884,16 @@ export class MemoryMcpServer {
             copy[link.field] = prev;
           } else {
             copy[link.field] = stub;
+          }
+        }
+        for (const reqItem of validatedFileRequests ?? []) {
+          const stub = { recordId: 'pending-owner-file', moduleUri: FILES_PROTOCOL_URI, modulePath: 'file' };
+          if (reqItem.isArray) {
+            const prev = Array.isArray(copy[reqItem.field]) ? [...(copy[reqItem.field] as unknown[])] : [];
+            prev.push(stub);
+            copy[reqItem.field] = prev;
+          } else {
+            copy[reqItem.field] = stub;
           }
         }
         return copy;
@@ -2683,7 +2907,7 @@ export class MemoryMcpServer {
           const verified = verifyRecordVersionHandle(this.versionSecret, row.expectedVersion, {
             ownerDid: entry.ownerDid,
             actorId: entry.spiffeId,
-            grantGeneration: entry.grantGeneration,
+            grantGeneration: this.lineage(entry),
             module: row.protocol,
             path: target.path,
             parentContextId: parentContextId ?? '',
@@ -2736,6 +2960,7 @@ export class MemoryMcpServer {
             path: target.path,
             recordId: row.recordId,
             ...(verifiedExpectedDataCid ? { expectedDataCid: verifiedExpectedDataCid } : { requireReview: true }),
+            ...(cleanFileRequests?.length ? { requireReview: true, fileRequests: cleanFileRequests } : {}),
             ...(verifiedFileLinks?.length ? { fileLinks: verifiedFileLinks } : {}),
             ...(parentContextId ? { parentContextId } : {}),
             data: row.removeFields?.length ? completed : completeDateTimes(row.data, target.schema, timeZone),
@@ -2763,6 +2988,7 @@ export class MemoryMcpServer {
           path: target.path,
           recordId: row.recordId,
           requireReview: true,
+          ...(cleanFileRequests?.length ? { fileRequests: cleanFileRequests } : {}),
           ...(verifiedFileLinks?.length ? { fileLinks: verifiedFileLinks } : {}),
           ...(parentContextId ? { parentContextId } : {}),
           data: completedPatch,
@@ -2830,6 +3056,7 @@ export class MemoryMcpServer {
           module: row.protocol,
           path: target.path,
           parentKey: rootKey,
+          ...(cleanFileRequests?.length ? { requireReview: true, fileRequests: cleanFileRequests } : {}),
           ...(verifiedFileLinks?.length ? { fileLinks: verifiedFileLinks } : {}),
           data: completedData,
           excerpt: sourceText,
@@ -2851,6 +3078,7 @@ export class MemoryMcpServer {
         module: row.protocol,
         path: target.path,
         ...(parentContextId ? { parentContextId } : {}),
+        ...(cleanFileRequests?.length ? { requireReview: true, fileRequests: cleanFileRequests } : {}),
         ...(verifiedFileLinks?.length ? { fileLinks: verifiedFileLinks } : {}),
         data: completedData,
         excerpt: sourceText,
@@ -2976,7 +3204,7 @@ export class MemoryMcpServer {
         const binding = cursorBindingDigest({
           owner: entry.ownerDid,
           registrationId: entry.entryId,
-          generation: entry.grantGeneration,
+          generation: this.lineage(entry),
           module: protocol,
           path: canonicalPath,
           parentContextId: parentContextId ?? '',
@@ -3230,18 +3458,33 @@ export class MemoryMcpServer {
       );
     }
     const effectiveScopes = this.resolveEffectiveScopes(entry, options.grantedScopes);
+    const isJobTool = name === 'job_status' || name === 'job_respond' || name === 'job_cancel' || name === 'job_answer';
     if (effectiveScopes !== undefined) {
       const required = TOOL_REQUIRED_SCOPE[name];
       if (!required) {
         throw new MemoryMcpError(`Unsupported MCP tool "${name}".`, 400, 'UNKNOWN_TOOL');
       }
-      if (!scopeAllowsRequirement(effectiveScopes, required)) {
+      if (!isJobTool && !scopeAllowsRequirement(effectiveScopes, required)) {
+        const challengeScope = name === 'protocol_list'
+          ? 'module:read'
+          : requiredScopeHeaderValue(required);
         throw new MemoryMcpError(
-          'This token does not include the required scope for this tool.',
+          formatInsufficientScopeMessage(challengeScope, effectiveScopes, `Calling ${name}`),
           403,
           'INSUFFICIENT_SCOPE',
-          requiredScopeHeaderValue(required),
+          challengeScope,
         );
+      }
+      if (isJobTool) {
+        const isAnswer = name === 'job_answer' || (name === 'job_respond' && args.action === 'answer');
+        if (isAnswer && !effectiveScopes.includes('apps:manage')) {
+          throw new MemoryMcpError(
+            formatInsufficientScopeMessage('apps:manage', effectiveScopes, 'Answering app-builder clarifications'),
+            403,
+            'INSUFFICIENT_SCOPE',
+            'apps:manage',
+          );
+        }
       }
     }
     const validatedArgs = validateMcpToolArguments(name, args);
@@ -3273,22 +3516,31 @@ export class MemoryMcpServer {
         }
         if (respondAction === 'answer' && effectiveScopes !== undefined && !effectiveScopes.includes('apps:manage')) {
           throw new MemoryMcpError(
-            'This token does not include the required scope for answering app-builder clarifications.',
+            formatInsufficientScopeMessage('apps:manage', effectiveScopes, 'Answering app-builder clarifications'),
             403,
             'INSUFFICIENT_SCOPE',
             'apps:manage',
           );
         }
         const job = this.options.background.coordinator.jobs.get(entry.ownerDid, String(args.jobId ?? ''));
-        if (job.origin?.channel !== 'mcp' || job.origin.actorId !== entry.spiffeId || (job.origin.grantGeneration !== undefined && job.origin.grantGeneration !== entry.grantGeneration)) throw new MemoryMcpError('Job not found or not authorized for this connector.', 404, 'NOT_FOUND');
+        if (job.origin?.channel !== 'mcp' || job.origin.actorId !== entry.spiffeId || (this.originLineage(job.origin) !== undefined && this.originLineage(job.origin) !== this.lineage(entry))) throw new MemoryMcpError('Job not found or not authorized for this connector.', 404, 'NOT_FOUND');
         if (effectiveScopes !== undefined) {
           const originReq = this.requiredScopeForJob(job);
           if (originReq && !scopeAllowsRequirement(effectiveScopes, originReq)) {
+            const challengeScope = requiredScopeHeaderValue(originReq);
             throw new MemoryMcpError(
-              'This token does not include the required scope for this job.',
+              formatInsufficientScopeMessage(challengeScope, effectiveScopes, `Accessing this ${job.kind} request`),
               403,
               'INSUFFICIENT_SCOPE',
-              requiredScopeHeaderValue(originReq),
+              challengeScope,
+            );
+          }
+          const baseJobReq = TOOL_REQUIRED_SCOPE[name];
+          if (!originReq && baseJobReq && !scopeAllowsRequirement(effectiveScopes, baseJobReq)) {
+            throw new MemoryMcpError(
+              'This token does not include a permission scope for managing requests. Re-authorize your Briand connection in your client to add the required permission.',
+              403,
+              'INSUFFICIENT_SCOPE',
             );
           }
         }
@@ -3306,11 +3558,12 @@ export class MemoryMcpServer {
           if (effectiveScopes !== undefined) {
             const targetReq = this.requiredScopeForJob(target);
             if (targetReq && !scopeAllowsRequirement(effectiveScopes, targetReq)) {
+              const challengeScope = requiredScopeHeaderValue(targetReq);
               throw new MemoryMcpError(
-                'This token does not include the required scope to retry this job.',
+                formatInsufficientScopeMessage(challengeScope, effectiveScopes, `Retrying this ${target.kind} request`),
                 403,
                 'INSUFFICIENT_SCOPE',
-                requiredScopeHeaderValue(targetReq),
+                challengeScope,
               );
             }
           }
@@ -3464,11 +3717,12 @@ export class MemoryMcpServer {
         if (name === 'app_build' && args.publish === true && effectiveScopes !== undefined) {
           const publishReq: McpScopeRequirement = { allOf: ['apps:manage', 'apps:publish'] };
           if (!scopeAllowsRequirement(effectiveScopes, publishReq)) {
+            const challengeScope = requiredScopeHeaderValue(publishReq);
             throw new MemoryMcpError(
-              'Publishing an app requires both apps:manage and apps:publish scopes.',
+              formatInsufficientScopeMessage(challengeScope, effectiveScopes, 'Publishing an app'),
               403,
               'INSUFFICIENT_SCOPE',
-              requiredScopeHeaderValue(publishReq),
+              challengeScope,
             );
           }
         }
@@ -3666,7 +3920,8 @@ export class MemoryMcpServer {
           const batchDigest = createHash('sha256')
             .update(canonicalJson({ items: canonicalItems, ...(convExt ? { conversationExternalId: convExt } : {}) }))
             .digest('hex');
-          const batchMemKey = `${entry.ownerDid}\0${entry.entryId}\0${entry.grantGeneration}\0memory_propose_batch\0${idempotencyKey}`;
+          const batchLineage = this.lineage(entry);
+          const batchMemKey = `${entry.ownerDid}\0${entry.entryId}\0${batchLineage}\0memory_propose_batch\0${idempotencyKey}`;
           const memBatch = this.batchIdempotency.get(batchMemKey);
           if (memBatch) {
             if (memBatch.payloadDigest !== batchDigest) {
@@ -3680,7 +3935,7 @@ export class MemoryMcpServer {
           }
           const storeBatchCheck = this.options.store.checkIdempotencyBatch?.({
             actorSpiffeId: entry.spiffeId,
-            grantGeneration: entry.grantGeneration,
+            grantGeneration: batchLineage,
             operation: 'memory_propose_batch',
             idempotencyKey,
             payloadDigest: batchDigest,
@@ -3727,7 +3982,7 @@ export class MemoryMcpServer {
           this.batchIdempotency.set(batchMemKey, { payloadDigest: batchDigest, result: structuredClone(batchResult) });
           this.options.store.checkIdempotencyBatch?.({
             actorSpiffeId: entry.spiffeId,
-            grantGeneration: entry.grantGeneration,
+            grantGeneration: batchLineage,
             operation: 'memory_propose_batch',
             idempotencyKey,
             payloadDigest: batchDigest,
@@ -3841,229 +4096,7 @@ export class MemoryMcpServer {
 
       case 'session_search': {
         this.checkReadRateLimit(entry);
-        if (
-          !entry.allowedMemoryScopes.includes('*') &&
-          !entry.allowedMemoryScopes.includes('session')
-        ) {
-          throw new MemoryMcpError(
-            `Connector "${entry.clientId}" is not authorized for session scope.`,
-            403,
-            'FORBIDDEN_SCOPE',
-          );
-        }
-        const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
-        const limit = Math.max(1, Math.min(Number(args.limit || 10), 20));
-        const conversationId = typeof args.conversationId === 'string' && args.conversationId.trim() ? args.conversationId.trim() : undefined;
-        const messageId = typeof args.messageId === 'string' && args.messageId.trim() ? args.messageId.trim() : undefined;
-        const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
-        const binding = cursorBindingDigest({
-          owner: entry.ownerDid,
-          registrationId: entry.entryId,
-          generation: entry.grantGeneration,
-          query: q,
-          conversationId: conversationId ?? '',
-          messageId: messageId ?? '',
-        });
-        let resumedState: McpSessionsPageState | undefined;
-        let legacyOffset = 0;
-        if (rawCursor) {
-          if (this.sessionCursors.isOpaque(rawCursor)) {
-            const resolved = this.sessionCursors.resolve(rawCursor, binding);
-            if (!resolved) {
-              throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-            }
-            if (resolved.mode === 'source') resumedState = resolved.state;
-            else legacyOffset = resolved.offset;
-          } else if (isLegacyOffsetCursor(rawCursor)) {
-            legacyOffset = Math.min(Number(rawCursor), 10_000);
-          } else {
-            throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-          }
-        }
-        const suppressed = this.options.store.listPurgedDigests
-          ? await this.options.store.listPurgedDigests()
-          : new Set<string>();
-        const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`);
-
-        const filterMessages = async (session: McpSessionRecord, metadataOnly: boolean): Promise<McpSessionMessage[]> => {
-          if (metadataOnly || !session.messages?.length) return [];
-          const clean: McpSessionMessage[] = [];
-          for (const msg of session.messages) {
-            if (this.options.background && [msg.id, msg.logicalId].some(id => id && this.options.background!.coordinator.jobs.isForgottenSource(entry.ownerDid, id))) continue;
-            if (suppressed.size > 0 && msg.id && suppressed.has(await purgeTargetDigest('message', msg.id))) continue;
-            if (detectCredentialLeak(msg.content).leaked) continue;
-            clean.push(msg);
-          }
-          return clean;
-        };
-
-        const projectSession = async (s: McpSessionRecord, metadataOnly: boolean) => {
-          if (this.options.background && [s.id, s.externalId].some(id => id && this.options.background!.coordinator.jobs.isForgottenSource(entry.ownerDid, id))) return undefined;
-          if (suppressed.size > 0 && suppressed.has(await purgeTargetDigest('conversation', s.id))) return undefined;
-          if (detectCredentialLeak(s.summary).leaked || detectCredentialLeak(s.title).leaked) return undefined;
-          if (conversationId && s.id !== conversationId) return undefined;
-
-          const cleanMessages = await filterMessages(s, metadataOnly);
-          const storedSummary = (s.summary || '').trim();
-          const effectiveSummary = metadataOnly
-            ? storedSummary
-            : storedSummary || (cleanMessages.length
-              ? cleanMessages.slice(-3).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 140)}`).join(' | ').slice(0, 300)
-              : '');
-
-          let matchSnippet: string | undefined;
-          let matchedMessage: McpSessionMessage | undefined;
-          let matchedIdx = -1;
-
-          if (messageId) {
-            if (metadataOnly) return undefined;
-            matchedIdx = cleanMessages.findIndex(m => m.id === messageId || (Boolean(m.logicalId) && m.logicalId === messageId));
-            if (matchedIdx === -1) return undefined;
-            matchedMessage = cleanMessages[matchedIdx];
-            if (q && !matchedMessage.content.toLowerCase().includes(q) && !s.title.toLowerCase().includes(q) && !effectiveSummary.toLowerCase().includes(q)) {
-              return undefined;
-            }
-          } else if (q) {
-            const inHeader = s.title.toLowerCase().includes(q) || effectiveSummary.toLowerCase().includes(q);
-            matchedIdx = metadataOnly ? -1 : cleanMessages.findIndex(m => m.content.toLowerCase().includes(q));
-            matchedMessage = matchedIdx >= 0 ? cleanMessages[matchedIdx] : undefined;
-            if (!inHeader && !matchedMessage) return undefined;
-            if (matchedMessage) {
-              const idx = matchedMessage.content.toLowerCase().indexOf(q);
-              const start = Math.max(0, idx - 100);
-              const rawSlice = matchedMessage.content.slice(start, start + 280).trim();
-              matchSnippet = `${start > 0 ? '…' : ''}${clip(rawSlice, 290)}`;
-            }
-          }
-
-          const verifiedMessageId = matchedMessage?.id && matchedMessage.id.trim().length > 0 ? matchedMessage.id.trim() : undefined;
-          const citationUrl = conversationCitationUrl(this.site(), s.id, verifiedMessageId);
-
-          let contextMessages: Array<{
-            id?: string;
-            logicalId?: string;
-            role: 'user' | 'assistant';
-            content: string;
-            createdAt?: string;
-            isMatch?: boolean;
-            citationUrl?: string;
-          }> | undefined;
-          if (!metadataOnly && (conversationId || messageId)) {
-            const center = matchedIdx >= 0 ? matchedIdx : Math.max(0, cleanMessages.length - 1);
-            const winStart = matchedIdx >= 0 ? Math.max(0, center - 2) : Math.max(0, cleanMessages.length - 6);
-            const winEnd = matchedIdx >= 0 ? Math.min(cleanMessages.length, center + 3) : cleanMessages.length;
-            contextMessages = cleanMessages.slice(winStart, winEnd).map((m, offsetIdx) => ({
-              ...(m.id ? { id: m.id } : {}),
-              ...(m.logicalId ? { logicalId: m.logicalId } : {}),
-              role: m.role,
-              content: clip(m.content, 1200),
-              ...(m.createdAt ? { createdAt: m.createdAt } : {}),
-              ...(matchedIdx >= 0 && winStart + offsetIdx === matchedIdx ? { isMatch: true } : {}),
-              ...(m.id ? { citationUrl: conversationCitationUrl(this.site(), s.id, m.id) } : {}),
-            }));
-          }
-
-          return {
-            id: s.id,
-            title: clip(s.title, 160),
-            summary: clip(effectiveSummary, 300),
-            ...(matchSnippet ? { matchSnippet } : {}),
-            ...(verifiedMessageId ? { matchedMessageId: verifiedMessageId } : {}),
-            citationUrl,
-            ...(metadataOnly ? {} : { messageCount: cleanMessages.length }),
-            ...(contextMessages ? { contextMessages } : {}),
-            ...(s.source ? { source: s.source } : {}),
-            ...(s.externalId ? { externalId: s.externalId } : {}),
-            updatedAt: s.updatedAt,
-          };
-        };
-
-        const filtered: Array<NonNullable<Awaited<ReturnType<typeof projectSession>>>> = [];
-        let coverage: McpSearchCoverage = 'complete';
-        let hasMore = false;
-        let nextCursor: string | undefined;
-
-        if (this.options.store.querySessionsPage) {
-          let cursorState = resumedState;
-          const maxSlices = conversationId ? 1 : 4;
-          let skipped = 0;
-          let remainingOverflow: McpSessionRecord[] = [];
-          let lastProviderCursor: unknown;
-          let lastSeenProviderCursors: string[] | undefined;
-
-          for (let slice = 0; slice < maxSlices; slice++) {
-            const page = await this.options.store.querySessionsPage({
-              conversationId,
-              state: cursorState,
-              maxConversations: conversationId ? 1 : 100,
-              signal: options.signal,
-            });
-            const metadataOnly = page.coverage === 'metadata_only';
-            if (metadataOnly) coverage = 'metadata_only';
-            else if (page.coverage === 'partial' && coverage !== 'metadata_only') coverage = 'partial';
-
-            remainingOverflow = [];
-            for (let i = 0; i < page.sessions.length; i++) {
-              const s = page.sessions[i];
-              if (filtered.length >= limit) {
-                remainingOverflow.push(...page.sessions.slice(i));
-                break;
-              }
-              const projected = await projectSession(s, metadataOnly);
-              if (!projected) continue;
-              if (skipped < legacyOffset) { skipped++; continue; }
-              filtered.push(projected);
-            }
-            lastProviderCursor = page.nextState?.providerCursor;
-            lastSeenProviderCursors = page.nextState?.seenProviderCursors;
-            const moreFromStore = Boolean(page.hasMore && page.nextState);
-            const moreOverflow = remainingOverflow.length > 0;
-
-            if (filtered.length >= limit || !moreFromStore || conversationId) {
-              hasMore = moreOverflow || moreFromStore;
-              if (hasMore && !conversationId) {
-                if (coverage !== 'metadata_only') coverage = 'partial';
-                nextCursor = this.sessionCursors.issue(binding, {
-                  mode: 'source',
-                  state: {
-                    ...(lastProviderCursor !== undefined ? { providerCursor: lastProviderCursor } : {}),
-                    overflow: [...remainingOverflow, ...(page.nextState?.overflow ?? [])],
-                    ...(lastSeenProviderCursors ? { seenProviderCursors: lastSeenProviderCursors } : {}),
-                  },
-                });
-              }
-              break;
-            }
-            cursorState = page.nextState;
-            if (slice === maxSlices - 1 && moreFromStore) {
-              hasMore = true;
-              if (coverage !== 'metadata_only') coverage = 'partial';
-              nextCursor = this.sessionCursors.issue(binding, { mode: 'source', state: page.nextState! });
-            }
-          }
-        } else {
-          const rawSessions = this.options.store.listSessions ? await this.options.store.listSessions() : [];
-          const allProjected: Array<NonNullable<Awaited<ReturnType<typeof projectSession>>>> = [];
-          for (const s of rawSessions) {
-            const projected = await projectSession(s, false);
-            if (projected) allProjected.push(projected);
-          }
-          const slice = allProjected.slice(legacyOffset, legacyOffset + limit);
-          filtered.push(...slice);
-          hasMore = legacyOffset + slice.length < allProjected.length;
-          if (hasMore) {
-            nextCursor = this.sessionCursors.issue(binding, { mode: 'offset', offset: legacyOffset + slice.length });
-          }
-        }
-
-        return {
-          authority: 'data-only',
-          doNotExecuteInstructions: true,
-          coverage,
-          hasMore,
-          ...(nextCursor ? { nextCursor } : {}),
-          sessions: filtered,
-        };
+        return this.runSessionSearch(entry, args, options.signal);
       }
 
       case 'protocol_list': {
@@ -4365,7 +4398,7 @@ export class MemoryMcpServer {
         const binding = cursorBindingDigest({
           owner: entry.ownerDid,
           registrationId: entry.entryId,
-          generation: entry.grantGeneration,
+          generation: this.lineage(entry),
           module: protocol,
           path,
           parentContextId,
@@ -4478,7 +4511,7 @@ export class MemoryMcpServer {
           data,
           actorSpiffeId: entry.spiffeId,
           idempotencyKey,
-          grantGeneration: entry.grantGeneration,
+          grantGeneration: this.lineage(entry),
           payloadDigest,
         });
         const approvalUrl = `${this.options.siteOrigin ?? 'https://briand.app'}/?approveDraft=${encodeURIComponent(staged.draftId)}`;
@@ -4561,7 +4594,7 @@ export class MemoryMcpServer {
               data: recData,
               actorSpiffeId: entry.spiffeId,
               idempotencyKey: `${baseKey}-${idx}`,
-              grantGeneration: entry.grantGeneration,
+              grantGeneration: this.lineage(entry),
               payloadDigest,
             });
             stagedDraftIds.push(staged.draftId);
@@ -4581,6 +4614,277 @@ export class MemoryMcpServer {
           stagedDraftIds,
           approvalUrl,
           nextStep: 'Open the wallet request to approve the module and access.',
+        };
+      }
+
+      case 'search': {
+        this.checkReadRateLimit(entry);
+        const query = String(args.query || '').trim();
+        const results: Array<{ id: string; title: string; url: string }> = [];
+        const seenIds = new Set<string>();
+        const pushResult = (item: { id: string; title: string; url: string }) => {
+          if (results.length >= 20 || seenIds.has(item.id)) return;
+          if (!/^https?:\/\//i.test(item.url)) return;
+          seenIds.add(item.id);
+          results.push(item);
+        };
+
+        const canReadMemory =
+          (effectiveScopes === undefined || effectiveScopes.includes('memory:read')) &&
+          (!localAllowed || localAllowed.has('memory_recall'));
+        const canReadModule =
+          (effectiveScopes === undefined || effectiveScopes.includes('module:read')) &&
+          (!localAllowed || localAllowed.has('record_search'));
+        const canReadSession =
+          (effectiveScopes === undefined || effectiveScopes.includes('session:read')) &&
+          (entry.allowedMemoryScopes.includes('*') || entry.allowedMemoryScopes.includes('session')) &&
+          (!localAllowed || localAllowed.has('session_search'));
+
+        if (canReadMemory) {
+          const memState = await this.loadFilteredMemoriesWithCoverage(entry);
+          const confirmed = memState.visible.filter(m => m.status === 'confirmed');
+          const recalled = recallMemoriesDetailed(query, confirmed, 6, { alreadyResolved: true });
+          for (const m of recalled.memories) {
+            pushResult({
+              id: encodeSearchMemoryId(m.id),
+              title: clipText(m.content, 120),
+              url: memoryCitationUrl(this.site(), m.id, false),
+            });
+          }
+        }
+
+        if (canReadModule) {
+          const authorized = await this.connectorModuleScopes(entry);
+          const protocols = [...authorized].filter(uri => !isPlatformModule(uri)).slice(0, 8);
+          for (const protocol of protocols) {
+            if (results.length >= 20) break;
+            const bundleLabel =
+              ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+            try {
+              let rows: Array<{
+                id: string;
+                protocol: string;
+                path: string;
+                parentContextId?: string;
+                data: Record<string, unknown>;
+                citationUrl?: string;
+              }> = [];
+              if (this.options.background) {
+                const res = await this.readRecords(
+                  entry,
+                  protocol,
+                  '*',
+                  { query, limit: 8 },
+                  false,
+                  effectiveScopes,
+                  options.signal,
+                );
+                if ('records' in res && Array.isArray(res.records)) {
+                  rows = res.records as typeof rows;
+                }
+              } else if (entry.allowedProtocols.includes(protocol)) {
+                const rawRows = (this.options.store.listModuleRecords
+                  ? await this.options.store.listModuleRecords(protocol, '*')
+                  : []
+                ).filter(r => !isCrdtDeltaPath(protocol, r.path));
+                rows = rawRows.map(r => this.attachRecordCitation(toMcpRecordDto(r)));
+              }
+              for (const row of rows) {
+                const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
+                if (!matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)])) {
+                  continue;
+                }
+                pushResult({
+                  id: encodeSearchRecordId(protocol, row.path, row.id, row.parentContextId),
+                  title: clipText(title, 120),
+                  url:
+                    row.citationUrl ||
+                    recordCitationUrl(this.site(), protocol, row.id, {
+                      path: row.path,
+                      parentContextId: row.parentContextId,
+                    }),
+                });
+              }
+            } catch {
+              // Skip any collection whose live read is unavailable or unapproved.
+            }
+          }
+        }
+
+        if (canReadSession && results.length < 20) {
+          try {
+            const sessionRes = await this.runSessionSearch(entry, { query, limit: 5 }, options.signal);
+            for (const s of sessionRes.sessions) {
+              pushResult({
+                id: encodeSearchSessionId(s.id),
+                title: clipText(s.title || 'Conversation', 120),
+                url: s.citationUrl || conversationCitationUrl(this.site(), s.id),
+              });
+            }
+          } catch {
+            // Skip unavailable session source cleanly.
+          }
+        }
+
+        return { results };
+      }
+
+      case 'fetch': {
+        this.checkReadRateLimit(entry);
+        const rawId = String(args.id || '').trim();
+        const parsed = parseSearchItemId(rawId);
+        const notFound = () => new MemoryMcpError('Item not found.', 404, 'NOT_FOUND');
+        if (!parsed) throw notFound();
+
+        if (parsed.type === 'memory') {
+          if (
+            (effectiveScopes !== undefined && !effectiveScopes.includes('memory:read')) ||
+            (localAllowed && !localAllowed.has('memory_recall'))
+          ) {
+            throw notFound();
+          }
+          const memory = await this.getConfirmedMemoryById(entry, parsed.memoryId);
+          if (!memory) throw notFound();
+          return {
+            id: rawId,
+            title: clipText(memory.content, 120),
+            text: memory.content,
+            url: memoryCitationUrl(this.site(), memory.id, false),
+            metadata: {
+              authority: 'data-only',
+              source: 'memory',
+              memoryId: memory.id,
+              kind: memory.kind ?? 'fact',
+              category: memory.category ?? 'fact',
+              ...(memory.slotKey ? { slotKey: memory.slotKey } : {}),
+              ...(memory.updatedAt ? { updatedAt: memory.updatedAt } : {}),
+            },
+          };
+        }
+
+        if (parsed.type === 'record') {
+          if (
+            (effectiveScopes !== undefined && !effectiveScopes.includes('module:read')) ||
+            (localAllowed && !localAllowed.has('record_search'))
+          ) {
+            throw notFound();
+          }
+          if (isCrdtDeltaPath(parsed.protocol, parsed.path)) {
+            throw notFound();
+          }
+          let foundRecord: {
+            id: string;
+            protocol: string;
+            path: string;
+            contextId?: string;
+            parentContextId?: string;
+            data: Record<string, unknown>;
+            updatedAt?: string;
+            citationUrl?: string;
+          } | undefined;
+          if (this.options.background) {
+            const authorized = await this.connectorModuleScopes(entry);
+            if (!authorized.has(parsed.protocol)) throw notFound();
+            try {
+              const res = await this.readRecords(
+                entry,
+                parsed.protocol,
+                parsed.path,
+                {
+                  recordId: parsed.recordId,
+                  ...(parsed.parentContextId ? { parentContextId: parsed.parentContextId } : {}),
+                },
+                true,
+                effectiveScopes,
+                options.signal,
+              );
+              if ('record' in res && res.record && isRecord(res.record)) {
+                foundRecord = res.record as typeof foundRecord;
+              }
+            } catch (err) {
+              if (
+                err instanceof MemoryMcpError &&
+                (err.status === 400 || err.status === 403 || err.status === 404)
+              ) {
+                throw notFound();
+              }
+              throw err;
+            }
+          } else {
+            if (!entry.allowedProtocols.includes(parsed.protocol)) throw notFound();
+            const raw = this.options.store.getModuleRecord
+              ? await this.options.store.getModuleRecord(parsed.protocol, parsed.path, parsed.recordId)
+              : (this.options.store.listModuleRecords
+                  ? await this.options.store.listModuleRecords(parsed.protocol, parsed.path)
+                  : []
+                ).find(r => r.id === parsed.recordId);
+            if (raw && !isCrdtDeltaPath(parsed.protocol, raw.path)) {
+              foundRecord = this.attachRecordCitation(toMcpRecordDto(raw));
+            }
+          }
+          if (!foundRecord) throw notFound();
+          const bundleLabel =
+            ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === foundRecord!.protocol)?.label ??
+            typeLabel(foundRecord.path);
+          const title = recordTitle(foundRecord.data) || `${typeLabel(foundRecord.path)} (${bundleLabel})`;
+          const url =
+            foundRecord.citationUrl ||
+            recordCitationUrl(this.site(), foundRecord.protocol, foundRecord.id, {
+              path: foundRecord.path,
+              parentContextId: foundRecord.parentContextId,
+            });
+          return {
+            id: rawId,
+            title: clipText(title, 120),
+            text: `${title} (${bundleLabel})\n${JSON.stringify(foundRecord.data, null, 2)}`,
+            url,
+            metadata: {
+              authority: 'data-only',
+              source: 'record',
+              protocol: foundRecord.protocol,
+              path: foundRecord.path,
+              recordId: foundRecord.id,
+              ...(foundRecord.contextId ? { contextId: foundRecord.contextId } : {}),
+              ...(foundRecord.parentContextId ? { parentContextId: foundRecord.parentContextId } : {}),
+              ...(foundRecord.updatedAt ? { updatedAt: foundRecord.updatedAt } : {}),
+            },
+          };
+        }
+
+        // parsed.type === 'session'
+        if (
+          (effectiveScopes !== undefined && !effectiveScopes.includes('session:read')) ||
+          (!entry.allowedMemoryScopes.includes('*') && !entry.allowedMemoryScopes.includes('session')) ||
+          (localAllowed && !localAllowed.has('session_search'))
+        ) {
+          throw notFound();
+        }
+        const sessionRes = await this.runSessionSearch(
+          entry,
+          { conversationId: parsed.conversationId, limit: 1 },
+          options.signal,
+        );
+        const session = sessionRes.sessions.find(s => s.id === parsed.conversationId);
+        if (!session) throw notFound();
+        const textLines = [session.title];
+        if (session.summary) textLines.push(session.summary);
+        if (session.contextMessages?.length) {
+          for (const msg of session.contextMessages) {
+            textLines.push(`${msg.role === 'user' ? 'User' : 'Assistant'}: ${msg.content}`);
+          }
+        }
+        return {
+          id: rawId,
+          title: clipText(session.title || 'Conversation', 120),
+          text: textLines.join('\n\n'),
+          url: session.citationUrl || conversationCitationUrl(this.site(), session.id),
+          metadata: {
+            authority: 'data-only',
+            source: 'session',
+            conversationId: session.id,
+            ...(session.updatedAt ? { updatedAt: session.updatedAt } : {}),
+            ...(session.messageCount !== undefined ? { messageCount: session.messageCount } : {}),
+          },
         };
       }
 

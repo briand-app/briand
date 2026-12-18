@@ -40,6 +40,11 @@ export interface CaptureFileLink {
   byteLength?: number;
   sha256?: string;
 }
+export interface CaptureFileRequest {
+  field: string;
+  label?: string;
+  accept?: string[];
+}
 export interface CaptureCandidate {
   id: string;
   operation?: 'save' | 'update' | 'delete';
@@ -64,6 +69,8 @@ export interface CaptureCandidate {
   requireReview?: boolean;
   /** Verified owner-approved Files/attachment links resolved and checkpointed separately (Plan 17). */
   fileLinks?: CaptureFileLink[];
+  /** Requested file attachment fields awaiting owner file selection/upload in Briand UI (no file bytes pass through MCP). */
+  fileRequests?: CaptureFileRequest[];
 }
 export interface CaptureValidationIssue {
   path: string;

@@ -235,6 +235,46 @@ export function requiredScopeHeaderValue(required: McpScopeRequirement): string 
   return 'memory:read';
 }
 
+/**
+ * Generates per-tool `_meta.securitySchemes` metadata (OpenAI / MCP OAuth discovery).
+ * Single-scope and all-of requirements advertise their exact scopes; any-of requirements
+ * advertise an empty scopes array so clients do not over-request every alternative.
+ */
+export function securitySchemesForScopeRequirement(
+  required: McpScopeRequirement | undefined,
+): Array<{ type: 'oauth2'; scopes: string[] }> {
+  if (!required) return [{ type: 'oauth2', scopes: [] }];
+  if (typeof required === 'string') return [{ type: 'oauth2', scopes: [required] }];
+  if ('allOf' in required) return [{ type: 'oauth2', scopes: [...required.allOf] }];
+  return [{ type: 'oauth2', scopes: [] }];
+}
+
+const SCOPE_HUMAN_LABELS: Readonly<Record<string, string>> = {
+  'memory:read': 'read memories (memory:read)',
+  'memory:propose': 'propose memories (memory:propose)',
+  'conversation:sync': 'sync conversations (conversation:sync)',
+  'session:read': 'search past conversations (session:read)',
+  'module:read': 'read collections and records (module:read)',
+  'module:prepare': 'save records and request collection access (module:prepare)',
+  'apps:manage': 'manage and build personal apps (apps:manage)',
+  'apps:publish': 'publish personal apps (apps:publish)',
+};
+
+/** Returns a clear user-facing error description naming missing scope(s) and how to grant them. */
+export function formatInsufficientScopeMessage(
+  requiredScope: string,
+  grantedScopes?: readonly string[],
+  actionLabel?: string,
+): string {
+  const needed = requiredScope.split(/\s+/).filter(Boolean);
+  const missing = grantedScopes
+    ? needed.filter(scope => !grantedScopes.includes(scope))
+    : needed;
+  const list = (missing.length ? missing : needed).map(s => SCOPE_HUMAN_LABELS[s] ?? s);
+  const what = actionLabel ? `${actionLabel} requires` : 'This action requires';
+  return `${what} the ${list.join(' and ')} permission scope. Re-authorize your Briand connection in your client to add this permission.`;
+}
+
 export function listVisibleMcpPrompts(options?: {
   grantedScopes?: readonly string[];
   background?: boolean;

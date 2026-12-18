@@ -44,7 +44,7 @@ const until = async (check: () => boolean, explain: () => string, timeoutMs = 30
 };
 
 test('MCP upfront context budget, scope/background tool filtering, and zero duplicate JSON in resultText', async () => {
-  assert.equal(MEMORY_MCP_TOOLS.length, 13, 'advertises exactly the 13 consolidated tools');
+  assert.equal(MEMORY_MCP_TOOLS.length, 15, 'advertises exactly the 15 consolidated canonical tools');
   const names: string[] = MEMORY_MCP_TOOLS.map(t => t.name);
   for (const retired of ['record_get', 'session_checkpoint', 'job_answer', 'job_cancel', 'app_suggest']) {
     assert.equal(names.includes(retired), false, `${retired} is hidden from tools/list`);
@@ -86,7 +86,7 @@ test('MCP upfront context budget, scope/background tool filtering, and zero dupl
       })),
     }),
   );
-  assert.ok(modelVisibleBytes < 10_500, `model-visible schema bytes (${modelVisibleBytes}) must stay under 10.5 KB`);
+  assert.ok(modelVisibleBytes < 22_000, `model-visible schema bytes (${modelVisibleBytes}) must stay under 22 KB`);
   // Measure base wire bytes (without host-side outputSchema) separately from host-visible outputSchema bytes.
   const baseWireBytes = Buffer.byteLength(
     JSON.stringify({
@@ -97,11 +97,11 @@ test('MCP upfront context budget, scope/background tool filtering, and zero dupl
       }),
     }),
   );
-  assert.ok(baseWireBytes < 12_500, `base wire initialize + tools/list bytes (${baseWireBytes}) must stay under 12.5 KB`);
+  assert.ok(baseWireBytes < 26_000, `base wire initialize + tools/list bytes (${baseWireBytes}) must stay under 26 KB`);
   const hostWireBytes = Buffer.byteLength(
     JSON.stringify({ instructions: ENBOX_MCP_SERVER_INSTRUCTIONS, tools: MEMORY_MCP_TOOLS }),
   );
-  assert.ok(hostWireBytes < 16_000, `host-visible wire bytes with outputSchema (${hostWireBytes}) must stay under 16 KB`);
+  assert.ok(hostWireBytes < 30_000, `host-visible wire bytes with outputSchema (${hostWireBytes}) must stay under 30 KB`);
   for (const schemaTool of ['record_prepare', 'module_install', 'job_status', 'job_respond', 'app_build', 'app_publish']) {
     const def = MEMORY_MCP_TOOLS.find(t => t.name === schemaTool) as { outputSchema?: Record<string, unknown> } | undefined;
     assert.ok(def?.outputSchema, `${schemaTool} advertises a compact outputSchema`);
@@ -109,9 +109,21 @@ test('MCP upfront context budget, scope/background tool filtering, and zero dupl
   const jobRespondDef = MEMORY_MCP_TOOLS.find(t => t.name === 'job_respond');
   assert.equal(jobRespondDef?.annotations?.destructiveHint, true, 'job_respond marks destructiveHint because it can cancel');
 
-  // Scope filtering & background capability filtering
-  const memoryReadOnly = listVisibleMcpTools({ grantedScopes: ['memory:read'], background: true }).map(t => t.name);
-  assert.deepEqual(memoryReadOnly.sort(), ['job_status', 'memory_recall', 'protocol_list']);
+  // Permission discovery: tools/list advertises all canonical tools regardless of token scope,
+  // with per-tool _meta.securitySchemes so clients can perform incremental authorization;
+  // background-only tools remain hidden when background execution is unavailable.
+  const memoryReadOnly = listVisibleMcpTools({ grantedScopes: ['memory:read'], background: true });
+  assert.equal(memoryReadOnly.length, MEMORY_MCP_TOOLS.length, 'all canonical tools remain discoverable under minimal memory:read token');
+  for (const tool of memoryReadOnly) {
+    const schemes = (tool._meta as { securitySchemes?: Array<{ type: string; scopes: string[] }> } | undefined)?.securitySchemes;
+    assert.ok(Array.isArray(schemes) && schemes.length === 1 && schemes[0]!.type === 'oauth2', `${tool.name} advertises oauth2 securitySchemes`);
+  }
+  const appPublishTool = memoryReadOnly.find(t => t.name === 'app_publish');
+  assert.deepEqual((appPublishTool?._meta as { securitySchemes?: Array<{ scopes: string[] }> })?.securitySchemes?.[0]?.scopes, ['apps:manage', 'apps:publish']);
+  for (const anyOfTool of ['protocol_list', 'job_status', 'job_respond', 'search', 'fetch']) {
+    const found = memoryReadOnly.find(t => t.name === anyOfTool);
+    assert.deepEqual((found?._meta as { securitySchemes?: Array<{ scopes: string[] }> })?.securitySchemes?.[0]?.scopes, [], `${anyOfTool} uses empty scopes array for any-of requirement`);
+  }
   const noBackground = listVisibleMcpTools({ background: false }).map(t => t.name);
   assert.equal(noBackground.includes('app_build'), false);
   assert.equal(noBackground.includes('job_status'), false);
@@ -615,11 +627,11 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     assert.equal(revokeModJson.connector.allowedProtocols.includes(TASKS_URI), false, 'revoked module removed from allowedProtocols');
     assert.equal(revokeModJson.connector.moduleAccess?.[STOCKS_URI], 'write', 'sibling module grant preserved');
 
-    // 4. Platform optimizations: OAuth offline_access, serverInfo icons, MCP Prompts, read-only Resources, and save-card-v2
+    // 4. Platform optimizations: OAuth offline_access accepted without advertising, serverInfo icons, MCP Prompts, read-only Resources, and save-card-v2
     const asMeta = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as {
       scopes_supported?: string[];
     };
-    assert.ok(asMeta.scopes_supported?.includes('offline_access'), 'OAuth discovery advertises offline_access');
+    assert.equal(asMeta.scopes_supported?.includes('offline_access'), false, 'OAuth discovery omits offline_access from scopes_supported');
     const offlineCode = await oauthIssuer.issuePreSignedConnectorAuthCode({
       connectorToken: restrictedToken.accessToken,
       expectedBaseResource: `${baseUrl}/mcp`,

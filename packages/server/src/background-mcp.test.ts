@@ -41,8 +41,8 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
   const http = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => http.once('listening', resolve));
   const base = `http://127.0.0.1:${(http.address() as {port:number}).port}`;
-  const jsonPost = (url: string, body: unknown, token?: string) => fetch(url,{
-    method:'POST', headers:{Origin:origin,'Content-Type':'application/json', ...(token ? {Authorization:`Bearer ${token}`} : {})}, body:JSON.stringify(body),
+  const jsonPost = (url: string, body: unknown, token?: string, extraHeaders?: Record<string, string>) => fetch(url,{
+    method:'POST', headers:{Origin:origin,'Content-Type':'application/json', ...(token ? {Authorization:`Bearer ${token}`} : {}), ...extraHeaders}, body:JSON.stringify(body),
   });
   const keys = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign','verify']) as CryptoKeyPair;
   const publicKey = await crypto.subtle.exportKey('jwk', keys.publicKey);
@@ -232,8 +232,8 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       { protocol: bills, data: { payee: 'Electricity', amount: { amount: '125', currency: 'USD' }, state: 'due', recurrence: { frequency: 'monthly' } } },
       { protocol: budgets, data: { name: 'Food', repeats: 'monthly', currency: 'USD', limit: { amount: '1200', currency: 'USD' } } },
     ];
-    const call = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>) =>
-      (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) } }, mcpToken)).json();
+    const call = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>, extraHeaders?: Record<string, string>) =>
+      (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) } }, mcpToken, extraHeaders)).json();
     const bad = await call('record_prepare', { items: [{ ...items[0], data: { ...items[0].data, state: 'overdue' } }], sourceText: expenses, idempotencyKey: 'bad-bill' });
     assert.equal(bad.result.isError, true);
     assert.match(bad.result.content[0].text, /Nothing was saved.*state must be one of due, partially-paid, paid/);
@@ -252,12 +252,13 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
 
     // Clients on the 2026-07-28 protocol that can open a URL are asked to, then retry the same call.
     const modern = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': { elicitation: { url: {} } } };
-    const asked = await call('record_prepare', { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' }, modern);
+    const modernToolHeaders = { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': 'record_prepare' };
+    const asked = await call('record_prepare', { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' }, modern, modernToolHeaders);
     assert.equal(asked.result.resultType, 'input_required');
     assert.equal(asked.result.inputRequests.approve.params.mode, 'url');
     assert.equal(asked.result.inputRequests.approve.params.url, waiting.structuredContent.approvalUrl);
     const retried = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'record_prepare',
-      arguments: { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' }, inputResponses: { approve: { action: 'accept' } }, _meta: modern } }, mcpToken)).json();
+      arguments: { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' }, inputResponses: { approve: { action: 'accept' } }, _meta: modern } }, mcpToken, modernToolHeaders)).json();
     assert.equal(retried.result.resultType, 'complete');
     assert.equal(retried.result.structuredContent.jobId, mixed.jobId, 'the retry reports the same request, never a second save');
     assert.equal(retried.result.structuredContent.pendingOwnerDecision, true, 'acceptance before wallet decision still shows pending');
@@ -275,7 +276,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     assert.equal(init.result.protocolVersion, '2025-11-25');
     assert.ok(init.result.capabilities.extensions['io.modelcontextprotocol/ui']);
     assert.ok(init.result.instructions.indexOf('record_prepare') < 512, 'the save flow is in the part every client keeps');
-    const discover = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 12, method: 'server/discover', params: { _meta: modern } }, mcpToken)).json();
+    const discover = await (await jsonPost(connection.mcpUrl, { jsonrpc: '2.0', id: 12, method: 'server/discover', params: { _meta: modern } }, mcpToken, { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'server/discover' })).json();
     assert.ok(discover.result.supportedVersions.includes('2026-07-28'));
     assert.equal(discover.result.resultType, 'complete');
   } finally {
@@ -504,10 +505,20 @@ test('MCP app_build surfaces workflow_unverified publication hold and MCP app_pu
     const listed = await mcp.callTool('app_list', {}) as any;
     assert.equal(listed.apps.find((a: any) => a.appId === appId)?.verificationStatus, 'workflow_unverified');
 
+    // MCP schema validation rejects internal-only acknowledgeUnverifiedVersionId upfront,
+    // and a valid app_publish call still fails with APP_VERIFICATION_HELD.
+    await assert.rejects(
+      () => mcp.callTool('app_publish', {
+        appId,
+        versionId,
+        acknowledgeUnverifiedVersionId: versionId,
+        idempotencyKey: 'mcp-held-publish-attempt-extra',
+      }),
+      /Unexpected field "acknowledgeUnverifiedVersionId"/,
+    );
     const pubStarted = await mcp.callTool('app_publish', {
       appId,
       versionId,
-      acknowledgeUnverifiedVersionId: versionId,
       idempotencyKey: 'mcp-held-publish-attempt',
     });
     const pubId = String(pubStarted.jobId);

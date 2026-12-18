@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { AlertCircle, ArrowLeft, ArrowRight, Check, ChevronDown, LoaderCircle, Pencil, Trash2, Wallet } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ArrowRight, Check, ChevronDown, LoaderCircle, Paperclip, Pencil, Trash2, Upload, Wallet } from 'lucide-react';
 import type { CaptureReview } from '@briand/shared/workspace-protocol';
+import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import type { ModuleAccess, ProtocolDetail } from '@briand/shared/record-schema';
 import { moduleTitle } from '@briand/shared/module-directory';
 import { plural, recordFacts, recordTitle, typeLabel } from '@briand/shared/record-display';
 import { backgroundApi, browserBackground, useBackgroundConnection } from './background-client';
 import { retrySignInNow } from './inference-auth';
-import { browserProtocols } from './enbox-client';
+import { browserData, browserProtocols } from './enbox-client';
+import { browserAttachments } from './attachment-store';
 import { findDirectoryBundle } from './browser-protocols';
 import { watchChanges } from './change-stream';
 import type { JsonSchema } from './SchemaFields';
@@ -128,13 +131,37 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const [automaticByModule, setAutomaticByModule] = useState<Record<string, boolean>>({});
   const [step, setStep] = useState(0);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [walletFiles, setWalletFiles] = useState<Array<{ id: string; name: string }>>([]);
+  const [uploadingFileKey, setUploadingFileKey] = useState<string | null>(null);
+  const [fileUploadError, setFileUploadError] = useState('');
   useSyncExternalStore(watch, () => revision);
 
-  const error = reviews.map(review => failed.get(review.reviewId)).find(Boolean) ?? '';
+  const error = fileUploadError || reviews.map(review => failed.get(review.reviewId)).find(Boolean) || '';
   const flying = reviews.map(review => inFlight.get(review.reviewId)).filter(Boolean);
   const acting = flying.includes('approved') ? 'approved' : flying[0];
-  const busy = !!acting;
+  const busy = !!acting || !!uploadingFileKey;
   const moduleUris = useMemo(() => [...new Set(reviews.map(review => review.candidate.module))], [reviews]);
+  const hasFileRequests = useMemo(() => reviews.some(review => Boolean(review.candidate.fileRequests?.length)), [reviews]);
+
+  useEffect(() => {
+    if (!hasFileRequests) return;
+    let active = true;
+    void backgroundApi<{ records?: Array<{ id: string; data?: Record<string, unknown> }> }>(
+      `/records?module=${encodeURIComponent(FILES_PROTOCOL_URI)}&path=file`,
+    )
+      .then(result => {
+        if (!active) return;
+        const files = (result.records ?? []).map(rec => ({
+          id: rec.id,
+          name: String(rec.data?.name || rec.data?.title || rec.id),
+        }));
+        setWalletFiles(files);
+      })
+      .catch(() => {
+        if (active) setWalletFiles([]);
+      });
+    return () => { active = false; };
+  }, [hasFileRequests]);
 
   useEffect(() => {
     let active = true;
@@ -217,7 +244,14 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const chosen = undecided.filter(review => drafts[review.reviewId]?.selected !== false);
   const needsChoice = chosen.some(review =>
     (review.recordChoices?.length && !drafts[review.reviewId]?.recordId) ||
-    (review.parentChoices?.length && !drafts[review.reviewId]?.parentContextId),
+    (review.parentChoices?.length && !drafts[review.reviewId]?.parentContextId) ||
+    Boolean(
+      review.candidate.fileRequests?.some(
+        req =>
+          !drafts[review.reviewId]?.fileLinks?.[req.field]?.recordId &&
+          !review.candidate.fileLinks?.some(existing => existing.field === req.field),
+      ),
+    ),
   );
   const fastPathSaveAll = isWizard && !saving && canOneClickSaveAll(undecided, drafts);
   const badges = reviewBadges(reviews, drafts);
@@ -252,6 +286,13 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         for (const [mod, level] of Object.entries(review.requiredAccess ?? {})) {
           mergeAccess(mod, level);
         }
+        const attached = Object.values(drafts[review.reviewId]?.fileLinks ?? {});
+        if (attached.some(item => item.kind === 'attachment')) {
+          mergeAccess(ATTACHMENT_PROTOCOL_URI, 'read');
+          mergeAccess(FILES_PROTOCOL_URI, 'write');
+        } else if (attached.length > 0) {
+          mergeAccess(FILES_PROTOCOL_URI, 'read');
+        }
       }
       const touched = Object.keys(accessMap);
       if (touched.length) await withApprovalReason({ purpose: heading + '.' }, () => browserBackground.authorize(touched, true, accessMap));
@@ -269,9 +310,19 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         const draft = drafts[review.reviewId];
         if (!approving.includes(review)) return { reviewId: review.reviewId, verdict: 'dismissed' };
         const chosenParent = review.parentChoices?.length && draft?.parentContextId ? draft.parentContextId : undefined;
+        const chosenFileLinks = Object.entries(draft?.fileLinks ?? {})
+          .filter(([, item]) => Boolean(item?.recordId))
+          .map(([field, item]) => ({ field, kind: item.kind, recordId: item.recordId }));
         return review.candidate.operation === 'delete'
           ? { reviewId: review.reviewId, verdict: 'approved', ...(draft?.recordId ? { recordId: draft.recordId } : {}) }
-          : { reviewId: review.reviewId, verdict: 'approved', data: draft?.data ?? review.candidate.data, ...(draft?.recordId ? { recordId: draft.recordId } : {}), ...(chosenParent ? { parentContextId: chosenParent } : {}) };
+          : {
+              reviewId: review.reviewId,
+              verdict: 'approved',
+              data: draft?.data ?? review.candidate.data,
+              ...(draft?.recordId ? { recordId: draft.recordId } : {}),
+              ...(chosenParent ? { parentContextId: chosenParent } : {}),
+              ...(chosenFileLinks.length ? { fileLinks: chosenFileLinks } : {}),
+            };
       });
       await backgroundApi('/reviews', { method: 'POST', body: JSON.stringify({ decisions, requestId: crypto.randomUUID() }) });
       for (const review of deciding) accepted.set(review.reviewId, { updatedAt: review.updatedAt, verdict: inFlight.get(review.reviewId)! });
@@ -295,6 +346,43 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
       return next;
     });
   };
+
+  async function uploadRequestedFile(reviewId: string, field: string, file: File) {
+    const ownerDid = browserData.getSnapshot().did;
+    if (!ownerDid) {
+      setFileUploadError('Connect your Enbox wallet before uploading a file.');
+      return;
+    }
+    const key = `${reviewId}:${field}`;
+    setUploadingFileKey(key);
+    setFileUploadError('');
+    try {
+      await withApprovalReason(
+        { purpose: `Attach "${file.name}" to your Enbox record.` },
+        () => browserAttachments.ensureAccess(ownerDid),
+      );
+      const uploadId = `rev_${crypto.randomUUID().replace(/-/g, '')}`;
+      const saved = await browserAttachments.saveDraft(ownerDid, uploadId, file);
+      setDrafts(previous => {
+        const cur = previous[reviewId];
+        if (!cur) return previous;
+        return {
+          ...previous,
+          [reviewId]: {
+            ...cur,
+            fileLinks: {
+              ...(cur.fileLinks ?? {}),
+              [field]: { kind: 'attachment', recordId: saved.recordId, name: saved.filename },
+            },
+          },
+        };
+      });
+    } catch (problem) {
+      setFileUploadError(errorText(problem));
+    } finally {
+      setUploadingFileKey(current => (current === key ? null : current));
+    }
+  }
 
   const excerpt = first.candidate.evidence.excerpt;
   const activeProgressText = allDelete ? 'Deleting…' : allUpdate ? 'Updating…' : 'Saving…';
@@ -401,6 +489,59 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 ))}
               </select>
             </label>
+          )}
+          {!!review.candidate.fileRequests?.length && !done && (
+            <div className="review-file-requests">
+              {review.candidate.fileRequests.map(req => {
+                const chosenFile = draft.fileLinks?.[req.field];
+                const uploadKey = `${review.reviewId}:${req.field}`;
+                const isUploading = uploadingFileKey === uploadKey;
+                return (
+                  <div key={req.field} className="review-choice">
+                    <span><Paperclip size={13} aria-hidden="true" /> {req.label || `Attach ${req.field}`}</span>
+                    {walletFiles.length > 0 && (
+                      <select
+                        aria-label={req.label || `Choose file for ${req.field}`}
+                        value={chosenFile?.kind === 'file' ? chosenFile.recordId : ''}
+                        disabled={busy}
+                        onChange={event => {
+                          const recordId = event.target.value;
+                          const fileEntry = walletFiles.find(f => f.id === recordId);
+                          update(review.reviewId, {
+                            fileLinks: {
+                              ...(draft.fileLinks ?? {}),
+                              ...(recordId
+                                ? { [req.field]: { kind: 'file', recordId, name: fileEntry?.name } }
+                                : {}),
+                            },
+                          });
+                        }}
+                      >
+                        <option value="">Choose from your Enbox Files…</option>
+                        {walletFiles.map(fileItem => (
+                          <option key={fileItem.id} value={fileItem.id}>{fileItem.name}</option>
+                        ))}
+                      </select>
+                    )}
+                    <label className="button secondary small">
+                      {isUploading ? <LoaderCircle className="spin" size={13} /> : <Upload size={13} />}
+                      <span>{chosenFile?.name ? `Attached: ${chosenFile.name}` : isUploading ? 'Uploading…' : 'Upload file'}</span>
+                      <input
+                        type="file"
+                        hidden
+                        accept={req.accept?.join(',')}
+                        disabled={busy}
+                        onChange={event => {
+                          const picked = event.target.files?.[0];
+                          if (picked) void uploadRequestedFile(review.reviewId, req.field, picked);
+                          event.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                );
+              })}
+            </div>
           )}
           {isEditing && (
             <fieldset className="review-editor" disabled={busy}>

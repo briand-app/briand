@@ -19,6 +19,7 @@ import {
 import { EmptyState, PageHeader, errorText } from './ui';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_AGENT_SKILL_MD } from '@briand/shared/briand-skill';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import type { Memory } from './api.js';
@@ -267,12 +268,20 @@ export function ConnectorPanel({
   const [setupCopied, setSetupCopied] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const defaultEnboxPromptSnippet = [
-    'Use my Briand connector as my default memory and personal data layer:',
-    '1. Call `memory_recall` when personal context helps. When I share durable facts, preferences, decisions, or constraints, propose only those selected items with `memory_propose` (`items` + a stable batch `idempotencyKey`; never send raw transcripts).',
-    '2. To save or update structured items (bills, tasks, events, contacts, workouts, watchlists, documents), call `protocol_list` to find the collection and its fields, then send one `record_prepare` batch with my words as `sourceText`.',
-    '3. Only call `conversation_sync` when I explicitly ask to mirror a conversation transcript to Briand.',
-  ].join('\n');
+  const briandAgentSkill = BRIAND_AGENT_SKILL_MD;
+
+  function downloadAgentSkill() {
+    if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+    const blob = new Blob([briandAgentSkill], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'SKILL.md';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
 
   async function copyValue(key: string, text: string): Promise<boolean> {
     let copied = false;
@@ -1117,16 +1126,20 @@ export function ConnectorPanel({
       <div className="section-heading"><h2 id="more-heading">More options</h2></div>
 
       <details className="collapsible" data-testid="connector-default-instructions-card">
-        <summary><Sparkles size={18} /><span>Make Briand the default in Claude and ChatGPT<small>Optional instructions so every new chat uses your memory.</small></span><ChevronDown size={16} className="chevron" /></summary>
+        <summary><Sparkles size={18} /><span>Install the Briand Agent Skill (<code>SKILL.md</code>)<small>Optional skill for Claude Code, Cursor, Codex, Claude, and ChatGPT.</small></span><ChevronDown size={16} className="chevron" /></summary>
         <div className="collapsible-body">
           <p className="field-hint">
-            Connected tools already receive Briand's instructions. To have them recall your memory and save to your Enbox Node in every new chat, paste this once into
-            Claude (Settings → Profile → Personal preferences) or ChatGPT (Settings → Personalization → Custom instructions).
+            Connected tools already receive Briand's core instructions. For consistent recall, structured saves (<code>protocol_list</code> → <code>record_prepare</code>),
+            and approval-link follow-up across every new chat, drop this <code>SKILL.md</code> into your agent's skills directory (for example
+            <code>~/.claude/skills/briand/SKILL.md</code> or <code>.cursor/skills/briand/SKILL.md</code>) or paste it into Claude or ChatGPT custom instructions.
           </p>
-          <pre className="code-block">{defaultEnboxPromptSnippet}</pre>
+          <pre className="code-block">{briandAgentSkill}</pre>
           <div className="card-actions">
-            <button type="button" className="button secondary" onClick={() => void copyValue('default-prompt-snippet', defaultEnboxPromptSnippet)}>
-              {copyLabel('default-prompt-snippet', 'Copy instructions')}
+            <button type="button" className="button secondary" onClick={() => void copyValue('default-prompt-snippet', briandAgentSkill)}>
+              <Copy size={15} /> {copyLabel('default-prompt-snippet', 'Copy SKILL.md')}
+            </button>
+            <button type="button" className="button secondary" onClick={downloadAgentSkill}>
+              <Download size={15} /> Download SKILL.md
             </button>
           </div>
         </div>
