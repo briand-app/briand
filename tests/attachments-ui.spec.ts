@@ -93,3 +93,165 @@ test('does not silently truncate the user question for paid media analysis',asyn
 test('hides attachment picker until connected, then preserves selected files when enabling attachments',async({page})=>{
  const mock=await fixture(page,{connected:false});await page.goto('/');await expect(page.getByLabel('Choose attachments',{exact:true})).toHaveCount(0);await page.getByRole('button',{name:'Sign in with Enbox Wallet',exact:true}).click();await page.getByLabel('Choose attachments',{exact:true}).setInputFiles({name:'after-connect.txt',mimeType:'text/plain',buffer:Buffer.from('A draft after connection')});await expect(page.getByText('Files are saved in your Enbox Node so Briand can read them in your chats.')).toBeVisible();await expect(page.getByRole('list',{name:'Selected attachments'})).toContainText('after-connect.txt');await enable(page);await expect(page.getByRole('button',{name:'Send message',exact:true})).toBeEnabled();await expect(page.getByRole('list',{name:'Selected attachments'})).toContainText('after-connect.txt');expect(mock.requests.filter(item=>item.path==='/__dwn-test/wallet/connect').map(item=>item.body.modules)).toEqual([[]]);expect(mock.requests.filter(item=>item.path==='/__attachment-test/enable')).toHaveLength(1);expect(mock.requests.some(item=>item.path==='/api/inference')).toBe(false);
 });
+
+test('ReviewRequest validates 0-byte and 16 MiB file limits before wallet access or draft upload and handles clear, replace, approve, and dismiss',async({page})=>{
+ const mock=await fixture(page);
+ const billUri='https://enbox.id/modules/bills/v1';
+ const filesUri='https://enbox.id/modules/files/v1';
+ const nowIso='2026-12-18T12:00:00.000Z';
+ const makeReview=(id:string,jobId:string,payee:string)=>({
+  id,
+  schemaVersion:1,
+  reviewId:id,
+  jobId,
+  status:'pending',
+  reason:'Attach your bill receipt.',
+  requiredAccess:{[billUri]:'write'},
+  createdAt:nowIso,
+  updatedAt:nowIso,
+  candidate:{
+   id:`cand-${id}`,
+   module:billUri,
+   path:'bill',
+   operation:'create',
+   data:{payee,state:'due',amount:{amount:'95',currency:'USD'}},
+   fileRequests:[{field:'receipt',label:`${payee} receipt`,accept:['application/pdf','image/png','text/plain']}],
+   evidence:{source:'site',sourceId:`msg-${id}`,conversationId:`conv-${id}`,excerpt:'Attach your bill receipt.'},
+   confidence:0.95,
+  },
+ });
+ const reviewList:any[]=[
+  makeReview('rev-file-1','job-file-1','Solar Co'),
+  makeReview('rev-file-2','job-file-2','Water Co'),
+ ];
+ const reviewJobs=[
+  {
+   id:'job-file-1',
+   kind:'capture.records',
+   title:'Save Solar Co bill',
+   status:'waiting_review',
+   stage:'waiting_review',
+   attempts:1,
+   maxAttempts:3,
+   createdAt:nowIso,
+   updatedAt:nowIso,
+   result:{reviewId:'rev-file-1',reviewIds:['rev-file-1'],requiredAccess:{[billUri]:'write'}},
+  },
+  {
+   id:'job-file-2',
+   kind:'capture.records',
+   title:'Save Water Co bill',
+   status:'waiting_review',
+   stage:'waiting_review',
+   attempts:1,
+   maxAttempts:3,
+   createdAt:nowIso,
+   updatedAt:nowIso,
+   result:{reviewId:'rev-file-2',reviewIds:['rev-file-2'],requiredAccess:{[billUri]:'write'}},
+  },
+ ];
+ const reviewPosts:any[]=[];
+ await page.route('**/api/background/jobs*',route=>{
+  if(route.request().method()==='GET')return route.fulfill({json:{jobs:reviewJobs,inferenceReady:true}});
+  return route.fallback();
+ });
+ await page.route('**/api/background/reviews*',route=>{
+  if(route.request().method()==='POST'){
+   const body=route.request().postDataJSON();
+   reviewPosts.push(body);
+   for(const decision of body.decisions??[]){
+    const match=reviewList.find(item=>item.reviewId===decision.reviewId);
+    if(match){
+     match.status=decision.verdict==='approved'?'committed':'dismissed';
+     match.updatedAt=new Date().toISOString();
+    }
+   }
+   return route.fulfill({json:{reviews:reviewList}});
+  }
+  return route.fulfill({json:{reviews:reviewList}});
+ });
+ await page.route('**/api/background/records*',route=>{
+  if(new URL(route.request().url()).searchParams.get('module')===filesUri){
+   return route.fulfill({json:{records:[{id:'wf-1',data:{name:'existing-receipt.pdf'}}]}});
+  }
+  return route.fulfill({json:{records:[]}});
+ });
+ await page.route('**/__dwn-test/protocols/**',route=>{
+  const key=decodeURIComponent(new URL(route.request().url()).pathname.slice('/__dwn-test/protocols/'.length)).replace(/\/records$/,'');
+  const mod=key===filesUri
+   ?{id:'files',protocol:filesUri,definition:{module:filesUri},label:'Files',installed:true,configured:true,access:'read',paths:[{path:'file',schema:{type:'object',additionalProperties:true}}]}
+   :{id:'bills',protocol:billUri,definition:{module:billUri},label:'Bills',installed:true,configured:true,access:'write',paths:[{path:'bill',schema:{type:'object',additionalProperties:true}}]};
+  return route.fulfill({json:{protocol:mod,records:[]}});
+ });
+ await page.route('**/api/background/session*',route=>
+  route.fulfill({json:{ready:true,modules:[billUri,filesUri,ATTACHMENT_PROTOCOL_URI]}}),
+ );
+ await page.route('**/api/background/access?*',route=>
+  route.fulfill({json:{ready:true}}),
+ );
+ await page.goto('/?view=activity');
+ const solarCard=page.locator('.review-request').filter({hasText:'Solar Co'}).first();
+ const waterCard=page.locator('.review-request').filter({hasText:'Water Co'}).first();
+ await expect(solarCard).toBeVisible();
+ await expect(waterCard).toBeVisible();
+
+ // Dismiss unattached Water Co review without requesting wallet access or enabling attachments.
+ const walletConnectBefore=mock.requests.filter(r=>r.path==='/__dwn-test/wallet/connect').length;
+ await waterCard.getByRole('button',{name:'Dismiss',exact:true}).click();
+ await expect.poll(()=>reviewPosts.length).toBe(1);
+ expect(reviewPosts[0].decisions).toEqual([{reviewId:'rev-file-2',verdict:'dismissed'}]);
+ expect(mock.requests.filter(r=>r.path==='/__attachment-test/enable')).toHaveLength(0);
+ expect(mock.requests.filter(r=>r.path==='/__dwn-test/wallet/connect')).toHaveLength(walletConnectBefore);
+
+ // Select existing file & clear via select
+ const select=solarCard.getByLabel('Solar Co receipt');
+ const saveBtn=solarCard.getByRole('button',{name:'Save',exact:true});
+ await expect(select).toBeVisible();
+ await expect(saveBtn).toBeDisabled();
+ await select.selectOption('wf-1');
+ await expect(solarCard.getByText('Attached: existing-receipt.pdf')).toBeVisible();
+ await expect(saveBtn).toBeEnabled();
+ await select.selectOption('');
+ await expect(solarCard.getByText('Attached: existing-receipt.pdf')).toHaveCount(0);
+ await expect(saveBtn).toBeDisabled();
+
+ // 0 bytes rejected before wallet access or draft upload
+ const fileInput=solarCard.locator('.review-file-requests input[type="file"]');
+ await fileInput.setInputFiles({name:'empty.txt',mimeType:'text/plain',buffer:Buffer.alloc(0)});
+ await expect(solarCard.getByRole('alert')).toContainText('Selected file is empty');
+ expect(mock.requests.filter(r=>r.path==='/__attachment-test/enable')).toHaveLength(0);
+ expect(mock.requests.filter(r=>r.path==='/__attachment-test/files')).toHaveLength(0);
+
+ // 16 MiB + 1 byte rejected before wallet access or draft upload
+ await fileInput.setInputFiles({name:'too-big.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(16*1024*1024+1,1)});
+ await expect(solarCard.getByRole('alert')).toContainText('maximum 16 MiB');
+ expect(mock.requests.filter(r=>r.path==='/__attachment-test/enable')).toHaveLength(0);
+ expect(mock.requests.filter(r=>r.path==='/__attachment-test/files')).toHaveLength(0);
+
+ // Exactly 16 MiB accepted
+ await fileInput.setInputFiles({name:'exact-16m.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(16*1024*1024,1)});
+ await expect(solarCard.getByText('Attached: exact-16m.bin')).toBeVisible();
+ await expect(saveBtn).toBeEnabled();
+
+ // Replace uploaded file
+ await fileInput.setInputFiles({name:'replacement.txt',mimeType:'text/plain',buffer:Buffer.from('receipt v2')});
+ await expect(solarCard.getByText('Attached: replacement.txt')).toBeVisible();
+ await expect(solarCard.getByText('Attached: exact-16m.bin')).toHaveCount(0);
+
+ // Clear button removes file and disables Save
+ await solarCard.getByRole('button',{name:'Clear',exact:true}).click();
+ await expect(solarCard.getByText('Attached: replacement.txt')).toHaveCount(0);
+ await expect(saveBtn).toBeDisabled();
+
+ // Select existing file and approve -> sends clean fileLinks without stale cleared keys
+ await select.selectOption('wf-1');
+ await expect(saveBtn).toBeEnabled();
+ await saveBtn.click();
+ await expect.poll(()=>reviewPosts.length).toBe(2);
+ expect(reviewPosts[1].decisions).toHaveLength(1);
+ expect(reviewPosts[1].decisions[0]).toMatchObject({
+  reviewId:'rev-file-1',
+  verdict:'approved',
+  fileLinks:[{field:'receipt',kind:'file',recordId:'wf-1'}],
+ });
+});

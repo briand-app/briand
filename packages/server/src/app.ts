@@ -500,7 +500,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
  app.use('/api/fleet',createFleetRouter({auth,coordinator}));
  app.use('/api/background',createBackgroundRouter({auth,workspace:backgroundWorkspace,changes,oauthIssuer:activeOAuthIssuer}));
  const siteOrigin = configuredOrigins.includes('https://briand.app') ? 'https://briand.app' : configuredOrigins.includes('https://briand.pages.dev') ? 'https://briand.pages.dev' : configuredOrigins[0] ?? (production ? 'https://briand.app' : 'http://localhost:5173');
-  mcpRegistry=mountRemoteMcpAndOAuthRoutes(app,{auth,oauthIssuer:activeOAuthIssuer,safety,siteOrigin,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,enclaveReadExecutor:coordinator,background:backgroundWorkspace,isAllowedOrigin});
+  mcpRegistry=mountRemoteMcpAndOAuthRoutes(app,{auth,oauthIssuer:activeOAuthIssuer,safety,siteOrigin,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,enclaveReadExecutor:coordinator,background:backgroundWorkspace,isAllowedOrigin,onStateDirty});
  stopChanges.push(mcpRegistry.staging.changes.add(owner=>changes.notify(owner,'connectors')));
  app.locals.mcpRegistry=mcpRegistry;
  // Explicit transition responses: no compatibility handler may resurrect DWN

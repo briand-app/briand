@@ -16,6 +16,7 @@ import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory'
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
 import { isRecord, canonicalJson, orderBySchema, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { matchesSearchQuery } from '@briand/shared/search-match';
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../protocols.js';
@@ -25,6 +26,8 @@ import { PublicDwnRpcClient } from '../dwn-rpc-client.js';
 import type { SealedDelegatePayload, WorkloadKeySealer } from '../wallet-oauth/workload-sealer.js';
 import {
   MemoryMcpError,
+  computeSearchHandle,
+  normalizeSearchHandleTarget,
   toMcpRecordDto,
   type McpModuleRecord,
   type McpModuleRecordPageResult,
@@ -33,6 +36,7 @@ import {
   type McpSessionMessage,
   type McpSessionRecord,
   type McpSessionsPageResult,
+  type SearchRecordHandleTarget,
   type McpSessionsPageState,
   type MemoryMcpDataStore,
 } from './mcp-server.js';
@@ -107,12 +111,21 @@ export class PersistentMcpStagingStore {
   private readonly settleContinuationStmt: StatementSync;
   private readonly incrementLegacyUrlUsageStmt: StatementSync;
   private readonly listLegacyUrlUsageStmt: StatementSync;
+  private readonly upsertSearchHandleStmt: StatementSync;
+  private readonly selectSearchHandleStmt: StatementSync;
+  private readonly handleSecret: Buffer;
+  private readonly onStateDirty?: () => void;
 
 
   constructor(
     private readonly db: DatabaseSync,
     private readonly now: () => number = Date.now,
+    options: { onStateDirty?: () => void; handleSecret?: string | Uint8Array } = {},
   ) {
+    this.onStateDirty = options.onStateDirty;
+    this.handleSecret = options.handleSecret
+      ? Buffer.from(options.handleSecret)
+      : randomBytes(32);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mcp_memory_proposals (
         proposal_id TEXT PRIMARY KEY,
@@ -196,6 +209,17 @@ export class PersistentMcpStagingStore {
         PRIMARY KEY(day_utc, entry_id, route_kind)
       );
       CREATE INDEX IF NOT EXISTS idx_mcp_legacy_url_usage_day ON mcp_legacy_url_usage(day_utc DESC);
+
+      CREATE TABLE IF NOT EXISTS mcp_search_handles (
+        handle TEXT NOT NULL,
+        owner_did TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        target_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(owner_did, entry_id, handle)
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_search_handles_updated ON mcp_search_handles(updated_at);
     `);
 
     const proposalCols = this.db.prepare('PRAGMA table_info(mcp_memory_proposals)').all() as Array<{ name: string }>;
@@ -305,6 +329,59 @@ export class PersistentMcpStagingStore {
         AND (? IS NULL OR entry_id = ?)
       ORDER BY day_utc DESC, hit_count DESC, entry_id ASC
     `);
+    this.upsertSearchHandleStmt = this.db.prepare(`
+      INSERT INTO mcp_search_handles (handle, owner_did, entry_id, target_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner_did, entry_id, handle) DO UPDATE SET
+        target_json = excluded.target_json,
+        updated_at = excluded.updated_at
+    `);
+    this.selectSearchHandleStmt = this.db.prepare(`
+      SELECT target_json FROM mcp_search_handles
+      WHERE owner_did = ? AND entry_id = ? AND handle = ?
+    `);
+  }
+
+  putSearchHandle(input: {
+    ownerDid: string;
+    connectorEntryId: string;
+    target: SearchRecordHandleTarget;
+  }): string {
+    const normalized = normalizeSearchHandleTarget(input.target);
+    if (!normalized) throw new Error('Invalid search handle target.');
+    const handle = computeSearchHandle(this.handleSecret, input.ownerDid, input.connectorEntryId, normalized);
+    const nowIso = new Date(this.now()).toISOString();
+    this.runTx(() => {
+      this.upsertSearchHandleStmt.run(
+        handle,
+        input.ownerDid,
+        input.connectorEntryId,
+        JSON.stringify(normalized),
+        nowIso,
+        nowIso,
+      );
+    });
+    // A search that only creates/updates a handle must schedule encrypted R2 state sync.
+    this.onStateDirty?.();
+    return handle;
+  }
+
+  getSearchHandle(input: {
+    ownerDid: string;
+    connectorEntryId: string;
+    handle: string;
+  }): SearchRecordHandleTarget | undefined {
+    const row = this.selectSearchHandleStmt.get(
+      input.ownerDid,
+      input.connectorEntryId,
+      input.handle.trim(),
+    ) as { target_json?: string } | undefined;
+    if (!row?.target_json) return undefined;
+    try {
+      return normalizeSearchHandleTarget(JSON.parse(row.target_json));
+    } catch {
+      return undefined;
+    }
   }
 
   saveInputContinuation(input: {
@@ -1810,7 +1887,7 @@ export async function queryModuleRecordsPageFromEnbox(
       };
       // Apply the same scrubbed projection before matching/counting.
       const scrubbed = toMcpRecordDto(item);
-      const isMatch = !query || JSON.stringify(scrubbed.data).toLowerCase().includes(query);
+      const isMatch = !query || matchesSearchQuery(query, [JSON.stringify(scrubbed.data)]);
       if (isMatch) {
         if (matched.length < limit) matched.push(item);
         else overflowQueue.push(item);
@@ -2512,6 +2589,22 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       ownerDid: this.options.ownerDid,
       ...input,
     });
+  }
+
+  putSearchHandle(input: {
+    ownerDid: string;
+    connectorEntryId: string;
+    target: SearchRecordHandleTarget;
+  }): string {
+    return this.options.staging.putSearchHandle(input);
+  }
+
+  getSearchHandle(input: {
+    ownerDid: string;
+    connectorEntryId: string;
+    handle: string;
+  }): SearchRecordHandleTarget | undefined {
+    return this.options.staging.getSearchHandle(input);
   }
 
   async stagePreparedRecord(input: {

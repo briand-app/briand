@@ -41,6 +41,7 @@ import {
   ENBOX_MCP_SERVER_INSTRUCTIONS,
   JOB_STATUS_OUTPUT_SCHEMA,
   listVisibleMcpTools,
+  MCP_RESULT_META,
   MemoryMcpError,
   MemoryMcpServer,
   TOOL_REQUIRED_SCOPE,
@@ -219,6 +220,7 @@ export interface RemoteMcpRouterOptions {
   dwnRpcClient?: EnboxRpc;
   enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
   isAllowedOrigin?: (origin: string) => boolean;
+  onStateDirty?: () => void;
 }
 
 export class RemoteMcpBridgeRegistry {
@@ -243,12 +245,16 @@ export class RemoteMcpBridgeRegistry {
       dwnRpcClient?: EnboxRpc;
       enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
       background?: import('../background-workspace.js').BackgroundWorkspace;
+      onStateDirty?: () => void;
     },
   ) {
     this.enclaveReadExecutor = poolOptions?.enclaveReadExecutor;
     this.background = poolOptions?.background;
     this.siteOrigin = poolOptions?.siteOrigin;
-    this.staging = new PersistentMcpStagingStore(oauthIssuer.db);
+    this.staging = new PersistentMcpStagingStore(oauthIssuer.db, Date.now, {
+      onStateDirty: poolOptions?.onStateDirty,
+      handleSecret: oauthIssuer.deriveSecret('briand-mcp-search-handles-v1'),
+    });
     this.sessionPool = new DelegatedDwnSessionPool({
       sealer: oauthIssuer.sealer,
       defaultDwnEndpoints: poolOptions?.defaultDwnEndpoints,
@@ -1677,6 +1683,7 @@ export function mountRemoteMcpAndOAuthRoutes(
     dwnRpcClient: options.dwnRpcClient,
     enclaveReadExecutor: options.enclaveReadExecutor,
     background: options.background,
+    onStateDirty: options.onStateDirty,
   });
   const mcpRateLimits = new Map<string, { count: number; until: number }>();
 
@@ -3612,9 +3619,11 @@ export function mountRemoteMcpAndOAuthRoutes(
         },
       });
     }
+    const resultMeta = (output as Record<symbol, unknown>)[MCP_RESULT_META];
     return reply({
       content: [{ type: 'text', text: resultText(output, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
       structuredContent: output,
+      ...(resultMeta && typeof resultMeta === 'object' ? { _meta: resultMeta } : {}),
     });
   };
 

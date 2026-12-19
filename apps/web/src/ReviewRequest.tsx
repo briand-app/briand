@@ -3,6 +3,8 @@ import { AlertCircle, ArrowLeft, ArrowRight, Check, ChevronDown, LoaderCircle, P
 import type { CaptureReview } from '@briand/shared/workspace-protocol';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { clearReviewFileLink, validateReviewUploadFile } from './review-file-utils';
+export { clearReviewFileLink, validateReviewUploadFile };
 import type { ModuleAccess, ProtocolDetail } from '@briand/shared/record-schema';
 import { moduleTitle } from '@briand/shared/module-directory';
 import { plural, recordFacts, recordTitle, typeLabel } from '@briand/shared/record-display';
@@ -353,6 +355,11 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
       setFileUploadError('Connect your Enbox wallet before uploading a file.');
       return;
     }
+    const sizeError = validateReviewUploadFile(file.size);
+    if (sizeError) {
+      setFileUploadError(sizeError);
+      return;
+    }
     const key = `${reviewId}:${field}`;
     setUploadingFileKey(key);
     setFileUploadError('');
@@ -384,7 +391,7 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
     }
   }
 
-  const excerpt = first.candidate.evidence.excerpt;
+  const excerpt = first.candidate.evidence?.excerpt;
   const activeProgressText = allDelete ? 'Deleting…' : allUpdate ? 'Updating…' : 'Saving…';
   const approveBusyLabel = activeProgressText;
   const approveIdleLabel = chosen.length === reviews.length
@@ -505,15 +512,16 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                         value={chosenFile?.kind === 'file' ? chosenFile.recordId : ''}
                         disabled={busy}
                         onChange={event => {
+                          setFileUploadError('');
                           const recordId = event.target.value;
                           const fileEntry = walletFiles.find(f => f.id === recordId);
                           update(review.reviewId, {
-                            fileLinks: {
-                              ...(draft.fileLinks ?? {}),
-                              ...(recordId
-                                ? { [req.field]: { kind: 'file', recordId, name: fileEntry?.name } }
-                                : {}),
-                            },
+                            fileLinks: recordId
+                              ? {
+                                  ...(draft.fileLinks ?? {}),
+                                  [req.field]: { kind: 'file', recordId, name: fileEntry?.name },
+                                }
+                              : clearReviewFileLink(draft.fileLinks, req.field),
                           });
                         }}
                       >
@@ -523,21 +531,36 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                         ))}
                       </select>
                     )}
-                    <label className="button secondary small">
-                      {isUploading ? <LoaderCircle className="spin" size={13} /> : <Upload size={13} />}
-                      <span>{chosenFile?.name ? `Attached: ${chosenFile.name}` : isUploading ? 'Uploading…' : 'Upload file'}</span>
-                      <input
-                        type="file"
-                        hidden
-                        accept={req.accept?.join(',')}
-                        disabled={busy}
-                        onChange={event => {
-                          const picked = event.target.files?.[0];
-                          if (picked) void uploadRequestedFile(review.reviewId, req.field, picked);
-                          event.target.value = '';
-                        }}
-                      />
-                    </label>
+                    <div className="review-file-actions" style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center' }}>
+                      <label className="button secondary small">
+                        {isUploading ? <LoaderCircle className="spin" size={13} /> : <Upload size={13} />}
+                        <span>{chosenFile?.name ? `Attached: ${chosenFile.name}` : isUploading ? 'Uploading…' : 'Upload file'}</span>
+                        <input
+                          type="file"
+                          hidden
+                          accept={req.accept?.join(',')}
+                          disabled={busy}
+                          onChange={event => {
+                            const picked = event.target.files?.[0];
+                            if (picked) void uploadRequestedFile(review.reviewId, req.field, picked);
+                            event.target.value = '';
+                          }}
+                        />
+                      </label>
+                      {chosenFile && (
+                        <button
+                          type="button"
+                          className="text-button"
+                          disabled={busy}
+                          onClick={() => {
+                            setFileUploadError('');
+                            update(review.reviewId, { fileLinks: clearReviewFileLink(draft.fileLinks, req.field) });
+                          }}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}

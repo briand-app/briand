@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
@@ -37,6 +37,7 @@ import type { CaptureFileLink, CaptureFileRequest } from '@briand/shared/workspa
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
 import { protocolPaths } from '@briand/shared/record-schema';
+import { findSearchMatchOffset, matchesSearchQuery } from '@briand/shared/search-match';
 import { extractSessionMarkers } from '@briand/shared/session-markers';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { captureDescriptors, captureReadablePaths, categoryOrder, isPlatformModule, moduleAgentGuidance, moduleBoundaries, moduleCategory, moduleDescription, moduleParentSetup, moduleTitle, rankModules } from '@briand/shared/module-directory';
@@ -168,6 +169,58 @@ export interface McpSessionsPageResult {
   nextState?: McpSessionsPageState;
 }
 
+export const MCP_RESULT_META = Symbol('briand.mcpResultMeta');
+
+export interface SearchRecordHandleTarget {
+  protocol: string;
+  path: string;
+  recordId: string;
+  parentContextId?: string;
+}
+
+export function normalizeSearchHandleTarget(target: unknown): SearchRecordHandleTarget | undefined {
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return undefined;
+  const raw = target as Record<string, unknown>;
+  const protocol = typeof raw.protocol === 'string' ? raw.protocol.trim() : '';
+  const path = typeof raw.path === 'string' ? raw.path.trim() : '';
+  const recordId = typeof raw.recordId === 'string' ? raw.recordId.trim() : '';
+  const rawParent = raw.parentContextId;
+  const parentContextId =
+    rawParent === undefined || rawParent === null
+      ? undefined
+      : typeof rawParent === 'string'
+        ? rawParent.trim() || undefined
+        : null;
+  if (
+    !protocol || protocol.length > 1024 ||
+    !path || path.length > 256 ||
+    !recordId || recordId.length > 256 ||
+    parentContextId === null ||
+    (parentContextId !== undefined && parentContextId.length > 600)
+  ) {
+    return undefined;
+  }
+  return {
+    protocol,
+    path,
+    recordId,
+    ...(parentContextId ? { parentContextId } : {}),
+  };
+}
+
+export function computeSearchHandle(
+  secret: Uint8Array,
+  ownerDid: string,
+  connectorEntryId: string,
+  target: SearchRecordHandleTarget,
+): string {
+  const digest = createHmac('sha256', secret)
+    .update(canonicalJson(['rec-h-v1', ownerDid, connectorEntryId, target]), 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+  return `rec-h:${digest}`;
+}
+
 export interface MemoryMcpDataStore {
   /** False for local draft-only SQLite stores that do not hold owner-confirmed DWN memories. */
   supportsConfirmedRecall?: boolean;
@@ -215,6 +268,8 @@ export interface MemoryMcpDataStore {
   getLiveModuleRecord?(protocol: string, path: string, recordId: string, parentContextId?: string): Promise<McpModuleRecord | undefined>;
   listModuleRecords?(protocol: string, path: string): Promise<McpModuleRecord[]>;
   getModuleRecord?(protocol: string, path: string, recordId: string): Promise<McpModuleRecord | undefined>;
+  putSearchHandle?(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string;
+  getSearchHandle?(input: { ownerDid: string; connectorEntryId: string; handle: string }): SearchRecordHandleTarget | undefined;
   stagePreparedRecord?(input: {
     protocol: string;
     path: string;
@@ -243,6 +298,8 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
   }> = [];
   private readonly memoryByKey = new Map<string, { record: MemoryRecord; payloadDigest: string; grantGeneration: number }>();
   private readonly batchKeys = new Map<string, { payloadDigest: string; result?: Record<string, unknown> }>();
+  private readonly searchHandles = new Map<string, SearchRecordHandleTarget>();
+  private readonly handleSecret = randomBytes(32);
 
   constructor(initial?: {
     memories?: MemoryRecord[];
@@ -357,6 +414,19 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
     return found ? structuredClone(found) : undefined;
   }
 
+  putSearchHandle(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string {
+    const normalized = normalizeSearchHandleTarget(input.target);
+    if (!normalized) throw new Error('Invalid search handle target.');
+    const handle = computeSearchHandle(this.handleSecret, input.ownerDid, input.connectorEntryId, normalized);
+    this.searchHandles.set(`${input.ownerDid}\0${input.connectorEntryId}\0${handle}`, normalized);
+    return handle;
+  }
+
+  getSearchHandle(input: { ownerDid: string; connectorEntryId: string; handle: string }): SearchRecordHandleTarget | undefined {
+    const hit = this.searchHandles.get(`${input.ownerDid}\0${input.connectorEntryId}\0${input.handle.trim()}`);
+    return hit ? structuredClone(hit) : undefined;
+  }
+
   async stagePreparedRecord(input: {
     protocol: string;
     path: string;
@@ -418,6 +488,8 @@ export interface MemoryMcpServerOptions {
   localMode?: boolean;
   /** True only when a local review UI exists for local SQLite staged record drafts. */
   localReviewAvailable?: boolean;
+  /** Shared deadline budget in ms for OpenAI-compatible parallel `search` scans (default 4500ms). */
+  searchBudgetMs?: number;
 }
 
 const JEV_PROMPT_INJECTION_RE =
@@ -672,19 +744,43 @@ const TOOL_DEFINITIONS = [
 type ParsedSearchItemId =
   | { type: 'memory'; memoryId: string }
   | { type: 'record'; protocol: string; path: string; recordId: string; parentContextId?: string }
-  | { type: 'session'; conversationId: string };
+  | { type: 'record_handle'; handle: string }
+  | { type: 'session'; conversationId: string; messageId?: string; matchOffset?: number };
 
 function encodeSearchMemoryId(memoryId: string): string {
   return `mem:${encodeURIComponent(memoryId)}`;
 }
 
-function encodeSearchRecordId(protocol: string, path: string, recordId: string, parentContextId?: string): string {
+function encodeSearchRecordId(
+  store: MemoryMcpDataStore,
+  entry: ConnectorRegistrationEntry,
+  protocol: string,
+  path: string,
+  recordId: string,
+  parentContextId?: string,
+): string {
   const payload = parentContextId ? [protocol, path, recordId, parentContextId] : [protocol, path, recordId];
-  return `rec:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+  const compact = `rec:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+  if (compact.length <= 512) return compact;
+  if (store.putSearchHandle) {
+    return store.putSearchHandle({
+      ownerDid: entry.ownerDid,
+      connectorEntryId: entry.entryId,
+      target: { protocol, path, recordId, ...(parentContextId ? { parentContextId } : {}) },
+    });
+  }
+  return compact;
 }
 
-function encodeSearchSessionId(conversationId: string): string {
-  return `sess:${encodeURIComponent(conversationId)}`;
+function encodeSearchSessionId(conversationId: string, messageId?: string, matchOffset?: number): string {
+  if (!messageId && matchOffset === undefined) {
+    return `sess:${encodeURIComponent(conversationId)}`;
+  }
+  const payload =
+    matchOffset !== undefined
+      ? [conversationId, messageId ?? '', matchOffset]
+      : [conversationId, messageId ?? ''];
+  return `sess:v2:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
 }
 
 function parseSearchItemId(rawId: string): ParsedSearchItemId | undefined {
@@ -699,6 +795,24 @@ function parseSearchItemId(rawId: string): ParsedSearchItemId | undefined {
       return undefined;
     }
   }
+  if (trimmed.startsWith('sess:v2:')) {
+    try {
+      const decoded = JSON.parse(Buffer.from(trimmed.slice(8), 'base64url').toString('utf8'));
+      if (!Array.isArray(decoded) || (decoded.length !== 2 && decoded.length !== 3)) return undefined;
+      const [conversationId, messageId, matchOffset] = decoded;
+      if (typeof conversationId !== 'string' || !conversationId.trim() || conversationId.length > 256) return undefined;
+      if (messageId !== undefined && messageId !== '' && (typeof messageId !== 'string' || messageId.length > 256)) return undefined;
+      if (matchOffset !== undefined && (!Number.isSafeInteger(matchOffset) || matchOffset < 0)) return undefined;
+      return {
+        type: 'session',
+        conversationId: conversationId.trim(),
+        ...(typeof messageId === 'string' && messageId.trim() ? { messageId: messageId.trim() } : {}),
+        ...(matchOffset !== undefined ? { matchOffset } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
   if (trimmed.startsWith('sess:')) {
     try {
       const conversationId = decodeURIComponent(trimmed.slice(5)).trim();
@@ -707,6 +821,9 @@ function parseSearchItemId(rawId: string): ParsedSearchItemId | undefined {
     } catch {
       return undefined;
     }
+  }
+  if (/^rec-h:[a-f0-9]{32}$/.test(trimmed)) {
+    return { type: 'record_handle', handle: trimmed };
   }
   if (trimmed.startsWith('rec:')) {
     try {
@@ -720,7 +837,7 @@ function parseSearchItemId(rawId: string): ParsedSearchItemId | undefined {
       ) {
         return undefined;
       }
-      if (parentContextId !== undefined && (typeof parentContextId !== 'string' || !parentContextId.trim() || parentContextId.length > 256)) {
+      if (parentContextId !== undefined && (typeof parentContextId !== 'string' || !parentContextId.trim() || parentContextId.length > 600)) {
         return undefined;
       }
       return {
@@ -742,14 +859,21 @@ function clipText(text: string, max: number): string {
   return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max - 1).trimEnd()}…`;
 }
 
-function matchesSearchQuery(query: string, haystacks: string[]): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q || q === '*' || q === 'all') return true;
-  const combined = haystacks.join(' ').toLowerCase();
-  if (combined.includes(q)) return true;
-  const tokens = q.split(/[^a-z0-9]+/).filter(t => t.length >= 2);
-  if (tokens.length === 0) return false;
-  return tokens.every(t => combined.includes(t));
+function sliceCenteredExcerpt(text: string, max: number, matchOffset = -1): string {
+  if (text.length <= max) return text;
+  if (matchOffset < 0) return clipText(text, max);
+  const half = Math.floor(max / 2);
+  let rawStart = Math.max(0, Math.min(text.length - max, matchOffset - half));
+  let rawEnd = Math.min(text.length, rawStart + max);
+  const prefix = rawStart > 0 ? '…' : '';
+  const suffix = rawEnd < text.length ? '…' : '';
+  const innerMax = Math.max(1, max - prefix.length - suffix.length);
+  if (rawEnd === text.length && prefix) {
+    rawStart = Math.max(0, text.length - innerMax);
+  } else {
+    rawEnd = Math.min(text.length, rawStart + innerMax);
+  }
+  return `${prefix}${text.slice(rawStart, rawEnd)}${suffix}`;
 }
 
 /** The MCP Apps card that shows a save or app request, its approval link, and its progress. */
@@ -1408,6 +1532,7 @@ export class MemoryMcpServer {
     entry: ConnectorRegistrationEntry,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    internal?: { fullMatchMaxChars?: number; matchOffset?: number },
   ) {
     if (
       !entry.allowedMemoryScopes.includes('*') &&
@@ -1482,30 +1607,49 @@ export class MemoryMcpServer {
       let matchSnippet: string | undefined;
       let matchedMessage: McpSessionMessage | undefined;
       let matchedIdx = -1;
+      let matchedMessageOffset: number | undefined;
 
       if (messageId) {
         if (metadataOnly) return undefined;
         matchedIdx = cleanMessages.findIndex(m => m.id === messageId || (Boolean(m.logicalId) && m.logicalId === messageId));
+        if (matchedIdx === -1 && /^idx:\d+$/.test(messageId)) {
+          const candidate = Number(messageId.slice(4));
+          if (Number.isInteger(candidate) && candidate >= 0 && candidate < cleanMessages.length) {
+            matchedIdx = candidate;
+          }
+        }
         if (matchedIdx === -1) return undefined;
         matchedMessage = cleanMessages[matchedIdx];
-        if (q && !matchedMessage.content.toLowerCase().includes(q) && !s.title.toLowerCase().includes(q) && !effectiveSummary.toLowerCase().includes(q)) {
+        if (q && !matchesSearchQuery(q, [matchedMessage.content, s.title, effectiveSummary])) {
           return undefined;
         }
+        if (internal?.matchOffset !== undefined) {
+          matchedMessageOffset = internal.matchOffset;
+        } else if (q) {
+          const hitOff = findSearchMatchOffset(q, matchedMessage.content);
+          if (hitOff >= 0) matchedMessageOffset = hitOff;
+        }
       } else if (q) {
-        const inHeader = s.title.toLowerCase().includes(q) || effectiveSummary.toLowerCase().includes(q);
-        matchedIdx = metadataOnly ? -1 : cleanMessages.findIndex(m => m.content.toLowerCase().includes(q));
+        const inHeader = matchesSearchQuery(q, [s.title, effectiveSummary]);
+        matchedIdx = metadataOnly ? -1 : cleanMessages.findIndex(m => matchesSearchQuery(q, [m.content]));
         matchedMessage = matchedIdx >= 0 ? cleanMessages[matchedIdx] : undefined;
         if (!inHeader && !matchedMessage) return undefined;
         if (matchedMessage) {
-          const idx = matchedMessage.content.toLowerCase().indexOf(q);
-          const start = Math.max(0, idx - 100);
+          const idx = findSearchMatchOffset(q, matchedMessage.content);
+          matchedMessageOffset = idx >= 0 ? idx : 0;
+          const start = Math.max(0, matchedMessageOffset - 100);
           const rawSlice = matchedMessage.content.slice(start, start + 280).trim();
           matchSnippet = `${start > 0 ? '…' : ''}${clip(rawSlice, 290)}`;
         }
       }
 
       const verifiedMessageId = matchedMessage?.id && matchedMessage.id.trim().length > 0 ? matchedMessage.id.trim() : undefined;
+      const matchedMessageLocator =
+        verifiedMessageId ??
+        (matchedMessage?.logicalId?.trim() || undefined) ??
+        (matchedIdx >= 0 ? `idx:${matchedIdx}` : undefined);
       const citationUrl = conversationCitationUrl(this.site(), s.id, verifiedMessageId);
+      const fullMatchLimit = internal?.fullMatchMaxChars ?? 1200;
 
       let contextMessages: Array<{
         id?: string;
@@ -1520,15 +1664,21 @@ export class MemoryMcpServer {
         const center = matchedIdx >= 0 ? matchedIdx : Math.max(0, cleanMessages.length - 1);
         const winStart = matchedIdx >= 0 ? Math.max(0, center - 2) : Math.max(0, cleanMessages.length - 6);
         const winEnd = matchedIdx >= 0 ? Math.min(cleanMessages.length, center + 3) : cleanMessages.length;
-        contextMessages = cleanMessages.slice(winStart, winEnd).map((m, offsetIdx) => ({
-          ...(m.id ? { id: m.id } : {}),
-          ...(m.logicalId ? { logicalId: m.logicalId } : {}),
-          role: m.role,
-          content: clip(m.content, 1200),
-          ...(m.createdAt ? { createdAt: m.createdAt } : {}),
-          ...(matchedIdx >= 0 && winStart + offsetIdx === matchedIdx ? { isMatch: true } : {}),
-          ...(m.id ? { citationUrl: conversationCitationUrl(this.site(), s.id, m.id) } : {}),
-        }));
+        contextMessages = cleanMessages.slice(winStart, winEnd).map((m, offsetIdx) => {
+          const isMatch = matchedIdx >= 0 && winStart + offsetIdx === matchedIdx;
+          const content = isMatch
+            ? sliceCenteredExcerpt(m.content, fullMatchLimit, matchedMessageOffset ?? -1)
+            : clip(m.content, 1200);
+          return {
+            ...(m.id ? { id: m.id } : {}),
+            ...(m.logicalId ? { logicalId: m.logicalId } : {}),
+            role: m.role,
+            content,
+            ...(m.createdAt ? { createdAt: m.createdAt } : {}),
+            ...(isMatch ? { isMatch: true } : {}),
+            ...(m.id ? { citationUrl: conversationCitationUrl(this.site(), s.id, m.id) } : {}),
+          };
+        });
       }
 
       return {
@@ -1537,6 +1687,8 @@ export class MemoryMcpServer {
         summary: clip(effectiveSummary, 300),
         ...(matchSnippet ? { matchSnippet } : {}),
         ...(verifiedMessageId ? { matchedMessageId: verifiedMessageId } : {}),
+        ...(matchedMessageLocator ? { matchedMessageLocator } : {}),
+        ...(matchedMessageOffset !== undefined ? { matchedMessageOffset } : {}),
         citationUrl,
         ...(metadataOnly ? {} : { messageCount: cleanMessages.length }),
         ...(contextMessages ? { contextMessages } : {}),
@@ -2068,7 +2220,15 @@ export class MemoryMcpServer {
         typeof rec.createdAt === 'string' && rec.createdAt.trim()
           ? rec.createdAt.trim().slice(0, 64)
           : undefined;
-      messages.push({ role, content, ...(msgId ? { id: msgId } : {}), ...(createdAt ? { createdAt } : {}) });
+      const logicalId = msgId
+        ? undefined
+        : `syncmsg:${messages.length}:${createHash('sha256').update(`${role}\0${content}`).digest('hex').slice(0, 12)}`;
+      messages.push({
+        role,
+        content,
+        ...(msgId ? { id: msgId } : { logicalId }),
+        ...(createdAt ? { createdAt } : {}),
+      });
     }
     if (messages.length === 0) return undefined;
     if (this.options.background) {
@@ -3111,6 +3271,7 @@ export class MemoryMcpServer {
     single: boolean,
     effectiveScopes?: readonly string[],
     signal?: AbortSignal,
+    onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
   ) {
     const workspace = this.options.background!;
     const legacy = !ALL_SERVER_DIRECTORY_BUNDLES.some(bundle => bundle.definition.module === protocol) &&
@@ -3138,6 +3299,7 @@ export class MemoryMcpServer {
       try {
         const res = await workspace.readConnectorRecords(entry.ownerDid, this.origin(entry, effectiveScopes), input, undefined, {
           signal,
+          onRawPageCoverage,
           signVersion: row => this.signRecordVersion(entry, {
             id: row.id,
             protocol,
@@ -3294,6 +3456,7 @@ export class MemoryMcpServer {
               ? this.recordCursors.issue(binding, { mode: 'delegated', state: page.nextState })
               : undefined;
             const provenComplete = !resumedState && legacyOffset === 0 && !page.hasMore && page.coverage === 'complete';
+            onRawPageCoverage?.(page.coverage);
             const dtos = page.records.map(r => {
               const expectedVersion = this.signRecordVersion(entry, r);
               return {
@@ -4655,6 +4818,15 @@ export class MemoryMcpServer {
       case 'search': {
         this.checkReadRateLimit(entry);
         const query = String(args.query || '').trim();
+        const budgetMs = Math.max(50, this.options.searchBudgetMs ?? 4_500);
+        const startedMs = this.now();
+        const deadlineMs = startedMs + budgetMs;
+        const budgetAbort = new AbortController();
+        const onParentAbort = () => budgetAbort.abort();
+        options.signal?.addEventListener('abort', onParentAbort, { once: true });
+        const budgetTimer = setTimeout(() => budgetAbort.abort(), budgetMs);
+        budgetTimer.unref?.();
+
         const results: Array<{ id: string; title: string; url: string }> = [];
         const seenIds = new Set<string>();
         const pushResult = (item: { id: string; title: string; url: string }) => {
@@ -4675,93 +4847,288 @@ export class MemoryMcpServer {
           (entry.allowedMemoryScopes.includes('*') || entry.allowedMemoryScopes.includes('session')) &&
           (!localAllowed || localAllowed.has('session_search'));
 
-        if (canReadMemory) {
-          const memState = await this.loadFilteredMemoriesWithCoverage(entry);
-          const confirmed = memState.visible.filter(m => m.status === 'confirmed');
-          const recalled = recallMemoriesDetailed(query, confirmed, 6, { alreadyResolved: true });
-          for (const m of recalled.memories) {
-            pushResult({
-              id: encodeSearchMemoryId(m.id),
-              title: clipText(m.content, 120),
-              url: memoryCitationUrl(this.site(), m.id, false),
-            });
-          }
-        }
+        let memoryCoverage: McpSearchCoverage = 'complete';
+        let sessionCoverage: McpSearchCoverage = 'complete';
+        let collectionsAuthorized = 0;
+        let collectionsScanned = 0;
+        let collectionsTimedOut = 0;
+        let collectionsFailed = 0;
+        let collectionsPartial = 0;
+        let moduleDiscoveryFailed = false;
+        let timedOut = false;
 
-        if (canReadModule) {
-          const authorized = await this.connectorModuleScopes(entry);
-          const protocols = [...authorized].filter(uri => !isPlatformModule(uri)).slice(0, 8);
-          for (const protocol of protocols) {
-            if (results.length >= 20) break;
-            const bundleLabel =
-              ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+        const raceWithAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =>
+          new Promise<T>((resolvePromise, rejectPromise) => {
+            if (signal.aborted) {
+              rejectPromise(new Error('search_budget_exceeded'));
+              return;
+            }
+            const onAbort = () => rejectPromise(new Error('search_budget_exceeded'));
+            signal.addEventListener('abort', onAbort, { once: true });
+            promise.then(
+              value => {
+                signal.removeEventListener('abort', onAbort);
+                resolvePromise(value);
+              },
+              err => {
+                signal.removeEventListener('abort', onAbort);
+                rejectPromise(err);
+              },
+            );
+          });
+
+        try {
+          if (canReadMemory) {
             try {
-              let rows: Array<{
-                id: string;
-                protocol: string;
-                path: string;
-                parentContextId?: string;
-                data: Record<string, unknown>;
-                citationUrl?: string;
-              }> = [];
-              if (this.options.background) {
-                const res = await this.readRecords(
-                  entry,
-                  protocol,
-                  '*',
-                  { query, limit: 8 },
-                  false,
-                  effectiveScopes,
-                  options.signal,
-                );
-                if ('records' in res && Array.isArray(res.records)) {
-                  rows = res.records as typeof rows;
-                }
-              } else if (entry.allowedProtocols.includes(protocol)) {
-                const rawRows = (this.options.store.listModuleRecords
-                  ? await this.options.store.listModuleRecords(protocol, '*')
-                  : []
-                ).filter(r => !isCrdtDeltaPath(protocol, r.path));
-                rows = rawRows.map(r => this.attachRecordCitation(toMcpRecordDto(r)));
-              }
-              for (const row of rows) {
-                const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
-                if (!matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)])) {
-                  continue;
-                }
+              const memState = await raceWithAbort(this.loadFilteredMemoriesWithCoverage(entry), budgetAbort.signal);
+              if (!memState.complete) memoryCoverage = 'partial';
+              const confirmed = memState.visible.filter(m => m.status === 'confirmed');
+              const recalled = recallMemoriesDetailed(query, confirmed, 6, { alreadyResolved: true });
+              for (const m of recalled.memories) {
                 pushResult({
-                  id: encodeSearchRecordId(protocol, row.path, row.id, row.parentContextId),
-                  title: clipText(title, 120),
-                  url:
-                    row.citationUrl ||
-                    recordCitationUrl(this.site(), protocol, row.id, {
-                      path: row.path,
-                      parentContextId: row.parentContextId,
-                    }),
+                  id: encodeSearchMemoryId(m.id),
+                  title: clipText(m.content, 120),
+                  url: memoryCitationUrl(this.site(), m.id, false),
                 });
               }
             } catch {
-              // Skip any collection whose live read is unavailable or unapproved.
+              if (budgetAbort.signal.aborted || this.now() >= deadlineMs) timedOut = true;
+              memoryCoverage = 'partial';
             }
           }
-        }
 
-        if (canReadSession && results.length < 20) {
-          try {
-            const sessionRes = await this.runSessionSearch(entry, { query, limit: 5 }, options.signal);
-            for (const s of sessionRes.sessions) {
-              pushResult({
-                id: encodeSearchSessionId(s.id),
-                title: clipText(s.title || 'Conversation', 120),
-                url: s.citationUrl || conversationCitationUrl(this.site(), s.id),
-              });
+          if (canReadModule) {
+            let authorized: ReadonlySet<string> | undefined;
+            try {
+              authorized = await raceWithAbort(this.connectorModuleScopes(entry), budgetAbort.signal);
+            } catch {
+              moduleDiscoveryFailed = true;
+              if (budgetAbort.signal.aborted || this.now() >= deadlineMs) timedOut = true;
             }
-          } catch {
-            // Skip unavailable session source cleanly.
+            const protocols = authorized
+              ? [...authorized]
+                  .filter(uri => !isPlatformModule(uri) && !isReservedModule(uri))
+                  .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+              : [];
+            collectionsAuthorized = protocols.length;
+            const perCollectionHits: Array<Array<{ id: string; title: string; url: string }>> =
+              protocols.map(() => []);
+            const concurrency = 4;
+            let nextIndex = 0;
+
+            const runWorker = async () => {
+              while (nextIndex < protocols.length) {
+                if (budgetAbort.signal.aborted || this.now() >= deadlineMs) {
+                  timedOut = true;
+                  collectionsTimedOut += protocols.length - nextIndex;
+                  nextIndex = protocols.length;
+                  return;
+                }
+                const idx = nextIndex++;
+                const protocol = protocols[idx];
+                const bundleLabel =
+                  ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+                try {
+                  if (this.options.background) {
+                    let cursor: string | undefined;
+                    let pagesRead = 0;
+                    let kept = 0;
+                    let collectionComplete = true;
+                    let sawRecordsPage = false;
+                    const seenRecordKeys = new Set<string>();
+
+                    while (kept < 8 && pagesRead < 20) {
+                      if (budgetAbort.signal.aborted || this.now() >= deadlineMs) {
+                        timedOut = true;
+                        collectionsTimedOut += 1;
+                        collectionComplete = false;
+                        break;
+                      }
+                      let rawPageCoverage: 'complete' | 'partial' | undefined;
+                      const res = await raceWithAbort(
+                        this.readRecords(
+                          entry,
+                          protocol,
+                          '*',
+                          { query, limit: 8, ...(cursor ? { cursor } : {}) },
+                          false,
+                          effectiveScopes,
+                          budgetAbort.signal,
+                          raw => { rawPageCoverage = raw; },
+                        ),
+                        budgetAbort.signal,
+                      );
+                      if (budgetAbort.signal.aborted || this.now() >= deadlineMs) {
+                        timedOut = true;
+                        collectionsTimedOut += 1;
+                        collectionComplete = false;
+                        break;
+                      }
+                      if (!('records' in res) || !Array.isArray(res.records)) {
+                        collectionComplete = false;
+                        break;
+                      }
+                      sawRecordsPage = true;
+                      pagesRead += 1;
+                      const rows = res.records as Array<{
+                        id: string;
+                        protocol: string;
+                        path: string;
+                        parentContextId?: string;
+                        data: Record<string, unknown>;
+                        citationUrl?: string;
+                      }>;
+                      for (const row of rows) {
+                        if (kept >= 8) break;
+                        const dedupeKey = `${row.path}\0${row.parentContextId ?? ''}\0${row.id}`;
+                        if (seenRecordKeys.has(dedupeKey)) continue;
+                        seenRecordKeys.add(dedupeKey);
+                        const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
+                        if (!matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)])) {
+                          continue;
+                        }
+                        perCollectionHits[idx].push({
+                          id: encodeSearchRecordId(this.options.store, entry, protocol, row.path, row.id, row.parentContextId),
+                          title: clipText(title, 120),
+                          url:
+                            row.citationUrl ||
+                            recordCitationUrl(this.site(), protocol, row.id, {
+                              path: row.path,
+                              parentContextId: row.parentContextId,
+                            }),
+                        });
+                        kept += 1;
+                      }
+                      const pageCoverage =
+                        rawPageCoverage ??
+                        ('coverage' in res && typeof res.coverage === 'string' ? res.coverage : 'complete');
+                      const hasMore = 'hasMore' in res && res.hasMore === true;
+                      const nextCursor =
+                        'nextCursor' in res && typeof res.nextCursor === 'string' && res.nextCursor.trim()
+                          ? res.nextCursor.trim()
+                          : undefined;
+                      if (hasMore && kept < 8 && nextCursor && nextCursor !== cursor && pagesRead < 20) {
+                        cursor = nextCursor;
+                        continue;
+                      }
+                      if (hasMore || pageCoverage !== 'complete') {
+                        collectionComplete = false;
+                      }
+                      break;
+                    }
+                    if (sawRecordsPage) collectionsScanned += 1;
+                    if (!collectionComplete && !(budgetAbort.signal.aborted || this.now() >= deadlineMs)) {
+                      collectionsPartial += 1;
+                    }
+                  } else if (entry.allowedProtocols.includes(protocol) && this.options.store.listModuleRecords) {
+                    const rawRows = (await raceWithAbort(
+                      this.options.store.listModuleRecords(protocol, '*'),
+                      budgetAbort.signal,
+                    )).filter(r => !isCrdtDeltaPath(protocol, r.path));
+                    if (budgetAbort.signal.aborted || this.now() >= deadlineMs) {
+                      timedOut = true;
+                      collectionsTimedOut += 1;
+                      continue;
+                    }
+                    collectionsScanned += 1;
+                    const rows = rawRows.map(r => this.attachRecordCitation(toMcpRecordDto(r)));
+                    let kept = 0;
+                    for (const row of rows) {
+                      if (kept >= 8) break;
+                      const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
+                      if (!matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)])) {
+                        continue;
+                      }
+                      perCollectionHits[idx].push({
+                        id: encodeSearchRecordId(this.options.store, entry, protocol, row.path, row.id, row.parentContextId),
+                        title: clipText(title, 120),
+                        url:
+                          row.citationUrl ||
+                          recordCitationUrl(this.site(), protocol, row.id, {
+                            path: row.path,
+                            parentContextId: row.parentContextId,
+                          }),
+                      });
+                      kept += 1;
+                    }
+                  } else {
+                    collectionsPartial += 1;
+                  }
+                } catch {
+                  if (budgetAbort.signal.aborted || this.now() >= deadlineMs) {
+                    timedOut = true;
+                    collectionsTimedOut += 1;
+                  } else {
+                    collectionsFailed += 1;
+                  }
+                }
+              }
+            };
+
+            const workers = Array.from(
+              { length: Math.min(concurrency, protocols.length) },
+              () => runWorker(),
+            );
+            await Promise.all(workers);
+
+            for (let round = 0; round < 8 && results.length < 20; round += 1) {
+              for (const bucket of perCollectionHits) {
+                if (results.length >= 20) break;
+                const hit = bucket[round];
+                if (hit) pushResult(hit);
+              }
+            }
           }
+
+          if (canReadSession && results.length < 20 && !budgetAbort.signal.aborted) {
+            try {
+              const sessionRes = await raceWithAbort(
+                this.runSessionSearch(entry, { query, limit: 5 }, budgetAbort.signal),
+                budgetAbort.signal,
+              );
+              sessionCoverage = sessionRes.coverage;
+              for (const s of sessionRes.sessions) {
+                pushResult({
+                  id: encodeSearchSessionId(s.id, s.matchedMessageId ?? s.matchedMessageLocator, s.matchedMessageOffset),
+                  title: clipText(s.title || 'Conversation', 120),
+                  url: s.citationUrl || conversationCitationUrl(this.site(), s.id, s.matchedMessageId),
+                });
+              }
+            } catch {
+              if (budgetAbort.signal.aborted || this.now() >= deadlineMs) timedOut = true;
+              sessionCoverage = 'partial';
+            }
+          } else if (canReadSession) {
+            sessionCoverage = 'partial';
+          }
+        } finally {
+          clearTimeout(budgetTimer);
+          options.signal?.removeEventListener('abort', onParentAbort);
         }
 
-        return { results };
+        const partial =
+          timedOut ||
+          moduleDiscoveryFailed ||
+          collectionsTimedOut > 0 ||
+          collectionsFailed > 0 ||
+          collectionsPartial > 0 ||
+          collectionsScanned < collectionsAuthorized ||
+          memoryCoverage !== 'complete' ||
+          sessionCoverage !== 'complete';
+
+        const output = { results } as { results: Array<{ id: string; title: string; url: string }> } & Record<symbol, unknown>;
+        output[MCP_RESULT_META] = {
+          coverage: partial ? 'partial' : 'complete',
+          collectionsAuthorized,
+          collectionsScanned,
+          collectionsTimedOut,
+          collectionsFailed,
+          collectionsPartial,
+          memoryCoverage,
+          sessionCoverage,
+          timedOut,
+        };
+        return output;
       }
 
       case 'fetch': {
@@ -4797,14 +5164,23 @@ export class MemoryMcpServer {
           };
         }
 
-        if (parsed.type === 'record') {
+        if (parsed.type === 'record' || parsed.type === 'record_handle') {
           if (
             (effectiveScopes !== undefined && !effectiveScopes.includes('module:read')) ||
             (localAllowed && !localAllowed.has('record_search'))
           ) {
             throw notFound();
           }
-          if (isCrdtDeltaPath(parsed.protocol, parsed.path)) {
+          const resolvedTarget =
+            parsed.type === 'record_handle'
+              ? this.options.store.getSearchHandle?.({
+                  ownerDid: entry.ownerDid,
+                  connectorEntryId: entry.entryId,
+                  handle: parsed.handle,
+                })
+              : parsed;
+          if (!resolvedTarget) throw notFound();
+          if (isCrdtDeltaPath(resolvedTarget.protocol, resolvedTarget.path)) {
             throw notFound();
           }
           let foundRecord: {
@@ -4819,15 +5195,15 @@ export class MemoryMcpServer {
           } | undefined;
           if (this.options.background) {
             const authorized = await this.connectorModuleScopes(entry);
-            if (!authorized.has(parsed.protocol)) throw notFound();
+            if (!authorized.has(resolvedTarget.protocol)) throw notFound();
             try {
               const res = await this.readRecords(
                 entry,
-                parsed.protocol,
-                parsed.path,
+                resolvedTarget.protocol,
+                resolvedTarget.path,
                 {
-                  recordId: parsed.recordId,
-                  ...(parsed.parentContextId ? { parentContextId: parsed.parentContextId } : {}),
+                  recordId: resolvedTarget.recordId,
+                  ...(resolvedTarget.parentContextId ? { parentContextId: resolvedTarget.parentContextId } : {}),
                 },
                 true,
                 effectiveScopes,
@@ -4846,14 +5222,14 @@ export class MemoryMcpServer {
               throw err;
             }
           } else {
-            if (!entry.allowedProtocols.includes(parsed.protocol)) throw notFound();
+            if (!entry.allowedProtocols.includes(resolvedTarget.protocol)) throw notFound();
             const raw = this.options.store.getModuleRecord
-              ? await this.options.store.getModuleRecord(parsed.protocol, parsed.path, parsed.recordId)
+              ? await this.options.store.getModuleRecord(resolvedTarget.protocol, resolvedTarget.path, resolvedTarget.recordId)
               : (this.options.store.listModuleRecords
-                  ? await this.options.store.listModuleRecords(parsed.protocol, parsed.path)
+                  ? await this.options.store.listModuleRecords(resolvedTarget.protocol, resolvedTarget.path)
                   : []
-                ).find(r => r.id === parsed.recordId);
-            if (raw && !isCrdtDeltaPath(parsed.protocol, raw.path)) {
+                ).find(r => r.id === resolvedTarget.recordId);
+            if (raw && !isCrdtDeltaPath(resolvedTarget.protocol, raw.path)) {
               foundRecord = this.attachRecordCitation(toMcpRecordDto(raw));
             }
           }
@@ -4896,8 +5272,16 @@ export class MemoryMcpServer {
         }
         const sessionRes = await this.runSessionSearch(
           entry,
-          { conversationId: parsed.conversationId, limit: 1 },
+          {
+            conversationId: parsed.conversationId,
+            ...(parsed.messageId ? { messageId: parsed.messageId } : {}),
+            limit: 1,
+          },
           options.signal,
+          {
+            fullMatchMaxChars: 16_000,
+            ...(parsed.matchOffset !== undefined ? { matchOffset: parsed.matchOffset } : {}),
+          },
         );
         const session = sessionRes.sessions.find(s => s.id === parsed.conversationId);
         if (!session) throw notFound();
@@ -4912,11 +5296,12 @@ export class MemoryMcpServer {
           id: rawId,
           title: clipText(session.title || 'Conversation', 120),
           text: textLines.join('\n\n'),
-          url: session.citationUrl || conversationCitationUrl(this.site(), session.id),
+          url: session.citationUrl || conversationCitationUrl(this.site(), session.id, session.matchedMessageId),
           metadata: {
             authority: 'data-only',
             source: 'session',
             conversationId: session.id,
+            ...(session.matchedMessageId ? { messageId: session.matchedMessageId } : {}),
             ...(session.updatedAt ? { updatedAt: session.updatedAt } : {}),
             ...(session.messageCount !== undefined ? { messageCount: session.messageCount } : {}),
           },
@@ -4968,9 +5353,11 @@ export class MemoryMcpServer {
           req.params.name,
           (req.params.arguments as Record<string, unknown>) ?? {},
         );
+        const resultMeta = (out as Record<symbol, unknown>)[MCP_RESULT_META];
         return {
           content: [{ type: 'text', text: resultText(out, { uiCard: UI_CARD_TOOLS.has(req.params.name) }) }],
           structuredContent: out,
+          ...(resultMeta && typeof resultMeta === 'object' ? { _meta: resultMeta as Record<string, unknown> } : {}),
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : 'MCP tool execution failed.';

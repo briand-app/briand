@@ -246,4 +246,17 @@ test('Connected tools panel renders credential-free OAuth setup and warns before
   const html = await panel.innerHTML();
   expect(html).not.toContain('/mcp/c/');
   expect(html).not.toContain('enbox_mcp_');
+
+  // Short instructions copy button lives alongside SKILL.md actions and stays <= 1,500 chars
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const skillCard = panel.getByTestId('connector-default-instructions-card');
+  await skillCard.locator('summary').click();
+  await expect(skillCard.getByRole('button', { name: 'Copy SKILL.md' })).toBeVisible();
+  await expect(skillCard.getByRole('button', { name: 'Download SKILL.md' })).toBeVisible();
+  await skillCard.getByRole('button', { name: 'Copy short instructions' }).click();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied.length).toBeGreaterThan(200);
+  expect(copied.length).toBeLessThanOrEqual(1500);
+  expect(copied).toContain('memory_recall');
+  expect(copied).toContain('record_prepare');
 });
