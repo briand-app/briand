@@ -6,6 +6,9 @@
   "license": "AGPL-3.0",
   "description": "Shared Enbox protocol schemas, attestation verifiers, and cryptographic contracts for Briand.",
   "exports": {
+    "./memory-extraction-rules.js": "./src/memory-extraction-rules.mjs",
+    "./memory-extraction-rules": "./src/memory-extraction-rules.mjs",
+    "./memory-extraction-fixtures.json": "./src/memory-extraction-fixtures.json",
     "./*.js": "./src/*.ts",
     "./*": "./src/*.ts"
   },

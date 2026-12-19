@@ -1119,7 +1119,7 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       ].join('\n') + '\n',
     );
     const delta1 = readTranscriptJsonlDelta(transcriptFile, 0);
-    assert.equal(delta1.messageCount, 2);
+    assert.equal(delta1.messageCount, 1, 'Option 2A extracts user-authored entries only');
     assert.match(delta1.text, /Never ship plaintext secrets/);
     const delta2 = readTranscriptJsonlDelta(transcriptFile, delta1.nextOffset);
     assert.equal(delta2.messageCount, 0, 'second read from saved offset returns 0 new lines');

@@ -1,6 +1,5 @@
 import {
   detectCredentialLeak,
-  normalizeSlotKey,
   resolveMemorySet,
   type MemoryCategory,
   type MemoryKind,
@@ -8,6 +7,11 @@ import {
   type NormalizedMemoryRecord,
 } from './memory';
 import { sha256Hex } from './capability-contract';
+import {
+  EXPLICIT_MARKER_LINE_RE,
+  markerMapping,
+  normalizeSlotKey,
+} from './memory-extraction-rules.mjs';
 
 export type SessionMarkerType = 'decision' | 'preference' | 'constraint' | 'correction';
 
@@ -26,22 +30,6 @@ export interface SessionMarkerExtractionResult {
   droppedCredentials: number;
 }
 
-const MARKER_LINE_RE =
-  /^\s*(?:[-*•]\s*)?(decision|preference|constraint|correction)\s*(?:\[\s*slot\s*:\s*([^\]]+)\s*\]|\(\s*slot\s*:\s*([^)]+)\s*\))?\s*:\s*(.+?)\s*$/i;
-
-function markerMapping(markerType: SessionMarkerType): { category: MemoryCategory; kind: MemoryKind } {
-  switch (markerType) {
-    case 'decision':
-      return { category: 'project', kind: 'decision' };
-    case 'constraint':
-      return { category: 'project', kind: 'constraint' };
-    case 'preference':
-      return { category: 'preference', kind: 'preference' };
-    case 'correction':
-      return { category: 'fact', kind: 'fact' };
-  }
-}
-
 /** Deterministic extractor for explicit `Decision:`, `Preference:`, `Constraint:`,
  * and `Correction:` lines. Screens every line through `detectCredentialLeak` and
  * derives a stable SHA-256 idempotency key from `(conversationId, messageId, lineIndex)`. */
@@ -58,7 +46,7 @@ export async function extractSessionMarkers(
   let droppedCredentials = 0;
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const match = MARKER_LINE_RE.exec(lines[lineIndex]);
+    const match = EXPLICIT_MARKER_LINE_RE.exec(lines[lineIndex]);
     if (!match) continue;
     const markerType = match[1].toLowerCase() as SessionMarkerType;
     const rawSlot = match[2] ?? match[3];

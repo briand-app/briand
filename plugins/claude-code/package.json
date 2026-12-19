@@ -8,10 +8,12 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "briand-hooks": "./scripts/briand-hooks.mjs"
+    "briand-hooks": "./bin/briand-hooks.mjs"
   },
   "files": [
     ".claude-plugin/",
+    ".mcp.json",
+    "bin/",
     "hooks/",
     "skills/",
     "scripts/",

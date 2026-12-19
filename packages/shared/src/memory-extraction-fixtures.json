@@ -1,0 +1,88 @@
+{
+  "transcriptCases": [
+    {
+      "name": "assistant-only decision ignored",
+      "entry": { "type": "assistant", "message": { "role": "assistant", "content": "Decision: Use Redis for sessions." } },
+      "expectedUserText": null
+    },
+    {
+      "name": "assistant-only content array ignored",
+      "entry": { "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": "I prefer tabs over spaces." }] } },
+      "expectedUserText": null
+    },
+    {
+      "name": "system message ignored",
+      "entry": { "type": "system", "message": { "role": "system", "content": "Constraint: Never leak keys." } },
+      "expectedUserText": null
+    },
+    {
+      "name": "summary entry ignored",
+      "entry": { "type": "summary", "summary": "Remember that the user lives in Tokyo." },
+      "expectedUserText": null
+    },
+    {
+      "name": "user entry with only tool_result block ignored",
+      "entry": { "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "Decision: Deploy on Fridays." }] } },
+      "expectedUserText": null
+    },
+    {
+      "name": "meta user entry ignored",
+      "entry": { "type": "user", "isMeta": true, "message": { "role": "user", "content": "I prefer concise replies." } },
+      "expectedUserText": null
+    },
+    {
+      "name": "user mixed text and image extracts text only",
+      "entry": {
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "I prefer dark mode everywhere." },
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } }
+          ]
+        }
+      },
+      "expectedUserText": "I prefer dark mode everywhere."
+    }
+  ],
+  "extractionCases": [
+    {
+      "name": "explicit labels with slots",
+      "text": "- Decision [slot:db.engine]: Use SQLite with WAL mode.\n* Constraint (slot: security.keys): Keep master keys out of source.\nPreference: I prefer morning meetings.\nCorrection: My home city is Seattle, not Portland.",
+      "expected": [
+        { "kind": "decision", "category": "project", "content": "Use SQLite with WAL mode.", "slotKey": "db.engine" },
+        { "kind": "constraint", "category": "project", "content": "Keep master keys out of source.", "slotKey": "security.keys" },
+        { "kind": "preference", "category": "preference", "content": "I prefer morning meetings." },
+        { "kind": "fact", "category": "fact", "content": "My home city is Seattle, not Portland." }
+      ]
+    },
+    {
+      "name": "option 2A natural language",
+      "text": "Remember that my timezone is America/Los_Angeles. I live in San Francisco. We decided to keep hooks opt-in. I prefer direct answers.",
+      "expected": [
+        { "kind": "fact", "category": "fact", "content": "Remember that my timezone is America/Los_Angeles." },
+        { "kind": "fact", "category": "fact", "content": "I live in San Francisco." },
+        { "kind": "decision", "category": "project", "content": "We decided to keep hooks opt-in." },
+        { "kind": "preference", "category": "preference", "content": "I prefer direct answers." }
+      ]
+    },
+    {
+      "name": "excludes standalone cannot use and we will use",
+      "text": "We cannot use that flag on older Node versions. Today we will use a temporary stub in this test.",
+      "expected": []
+    },
+    {
+      "name": "excludes fenced code blocks and injected recall",
+      "text": "<!-- ENBOX_MEMORY_CONTEXT_START digest=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" -->\n<enbox_memory_context>\n- [FACT] (m1): I live in Paris.\n</enbox_memory_context>\n<!-- ENBOX_MEMORY_CONTEXT_END -->\n```md\nDecision: Do not capture code fences.\nI prefer monospace inside fences.\n```\nHard requirement: Always verify signatures before trusting callbacks.",
+      "expected": [
+        { "kind": "constraint", "category": "project", "content": "Hard requirement: Always verify signatures before trusting callbacks." }
+      ]
+    },
+    {
+      "name": "drops credentials silently",
+      "text": "Decision: Store key sk-proj-abc1234567890defghijklmno in config.",
+      "expected": [],
+      "expectedDroppedCredentials": 1
+    }
+  ]
+}
