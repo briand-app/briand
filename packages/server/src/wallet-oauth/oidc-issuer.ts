@@ -20,6 +20,7 @@ import {
   OAuthEnrollmentError,
   OAUTH_SUPPORTED_SCOPES,
   resolveOwnerApprovedOAuthScopes,
+  validateOwnerMemoryScopes,
   WalletConnectController,
   type DnsLookupFn,
   type RegisteredOAuthClient,
@@ -822,13 +823,16 @@ export class OAuthIssuer {
     connectorEntry: ConnectorRegistrationEntry;
     session: VerifiedWalletSession;
   }> {
-    // Pre-validate explicit scope selection before consuming the single-use transaction so
-    // an invalid form submission (e.g. zero scopes selected) leaves the transaction retryable.
+    // Pre-validate explicit scope & memory-kind selections BEFORE consuming the single-use
+    // transaction so an invalid form submission leaves the transaction retryable and prior grants intact.
     if (input.approvedScopes !== undefined) {
-      resolveOwnerApprovedOAuthScopes({
+      const preValidatedScopes = resolveOwnerApprovedOAuthScopes({
         requestedScopes: input.approvedScopes,
         ownerSelectedScopes: input.approvedScopes,
       });
+      if (input.explicitMemoryScopes === true) {
+        validateOwnerMemoryScopes(preValidatedScopes, input.allowedMemoryScopes ?? [], true);
+      }
     }
 
     const completed = this.walletTransactions.consumeVerifiedTransaction({
@@ -887,6 +891,9 @@ export class OAuthIssuer {
             completed.connectorMeta?.allowedMemoryScopes?.length ||
             input.allowedMemoryScopes?.length,
           );
+    if (input.explicitMemoryScopes === true && input.approvedScopes === undefined) {
+      validateOwnerMemoryScopes(effectiveScopes, input.allowedMemoryScopes ?? [], true);
+    }
 
     const connectorEntry = await this.connectController.upsertConnectorEntry({
       ownerDid: session.ownerDid,
@@ -897,10 +904,12 @@ export class OAuthIssuer {
       explicitMemoryScopes,
       allowedProtocols,
       allowedMemoryScopes:
-        input.allowedMemoryScopes ??
-        completed.ownerConsent?.allowedMemoryScopes ??
-        completed.connectorMeta?.allowedMemoryScopes ??
-        [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+        input.explicitMemoryScopes === true
+          ? (input.allowedMemoryScopes ?? [])
+          : (input.allowedMemoryScopes ??
+            completed.ownerConsent?.allowedMemoryScopes ??
+            completed.connectorMeta?.allowedMemoryScopes ??
+            [...DEFAULT_CONNECTOR_MEMORY_SCOPES]),
       grantedScopes: effectiveScopes,
       delegatedGrant: {
         protocol: ASSISTANT_PROTOCOL_URI,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -457,6 +457,128 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     assert.equal(expiredRow.status, 'expired');
     assert.equal(expiredRow.encrypted_payload, null);
     assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, genBeforeHtml);
+
+    // 6. Finding #1: Empty HTML form, offline-only HTML form, and memory scope with zero memory kinds all fail 400
+    // leaving grant generation and pending confirmation intact; module:read with zero memory kinds succeeds (Option A).
+    const upg4 = await startUpgrade('module:read');
+    await approveWalletTransaction(upg4.wallet_uri, h, alice.did);
+    const v4 = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ consent_mode: 'initial' }),
+    });
+    const v4Cookie = (v4.headers.get('set-cookie') || '').split(';')[0];
+    const v4Body = (await v4.json()) as { confirm_token: string };
+    const beforeInvalidGen = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration;
+
+    const emptyFormRes = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html', Cookie: v4Cookie },
+      body: new URLSearchParams({ consent_submitted: '1', confirm_token: v4Body.confirm_token, decision: 'continue' }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(emptyFormRes.status, 400);
+    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, beforeInvalidGen);
+
+    const offlineOnlyRes = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html', Cookie: v4Cookie },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        confirm_token: v4Body.confirm_token,
+        decision: 'continue',
+        approved_scopes: 'offline_access',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(offlineOnlyRes.status, 400);
+    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, beforeInvalidGen);
+
+    const memNoKindsRes = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html', Cookie: v4Cookie },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        confirm_token: v4Body.confirm_token,
+        decision: 'continue',
+        approved_scopes: 'memory:read',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(memNoKindsRes.status, 400);
+    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, beforeInvalidGen);
+
+    // Corrected resubmission: module:read with zero memory kinds succeeds (Option A)!
+    const nonMemOkRes = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html', Cookie: v4Cookie },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        confirm_token: v4Body.confirm_token,
+        decision: 'continue',
+        approved_scopes: 'module:read',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(nonMemOkRes.status, 303);
+    const nonMemConn = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.deepEqual(nonMemConn.grantedScopes, ['module:read']);
+    assert.deepEqual(nonMemConn.allowedMemoryScopes, []);
+
+    // Restore ['fact', 'preference'] and test Step 1 independent edit tracking
+    await oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: alice.did.uri,
+      clientId: client.clientId,
+      displayName: 'Test Upgrade Client',
+      mode: 'upgrade',
+      explicitMemoryScopes: true,
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedMemoryScopes: ['fact', 'preference'],
+      grantedScopes: ['memory:read', 'module:read'],
+    });
+    const upg5 = await startUpgrade('memory:propose');
+    await approveWalletTransaction(upg5.wallet_uri, h, alice.did);
+    // Scope-only edit: unchecked memory:read, checked session:read; memory group untouched
+    const scopeOnlyRes = await fetch(`${baseUrl}/oauth/authorize/${upg5.transaction_id}/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        consent_mode: 'initial',
+        consent_submitted: '1',
+        consent_edited: '1',
+        scopes_edited: '1',
+        memory_scopes_edited: '0',
+        initial_approved_scopes: 'memory:read',
+        approved_scopes: 'session:read',
+        initial_memory_scopes: 'fact preference decision constraint',
+        allowed_memory_scopes: 'fact preference decision constraint',
+      }),
+    });
+    const scopeOnlyBody = (await scopeOnlyRes.json()) as { prefill_scopes: string[]; existing_memory_scopes: string[] };
+    assert.deepEqual(scopeOnlyBody.prefill_scopes.sort(), ['memory:propose', 'module:read', 'session:read']);
+    assert.deepEqual(scopeOnlyBody.existing_memory_scopes, ['fact', 'preference'], 'scope-only edit must not expand memory kinds');
+
+    // Memory-only edit on a fresh upgrade leaves existing + requested scopes untouched
+    const upg6 = await startUpgrade('apps:manage');
+    await approveWalletTransaction(upg6.wallet_uri, h, alice.did);
+    const memOnlyRes = await fetch(`${baseUrl}/oauth/authorize/${upg6.transaction_id}/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        consent_mode: 'initial',
+        consent_submitted: '1',
+        consent_edited: '1',
+        scopes_edited: '0',
+        memory_scopes_edited: '1',
+        initial_approved_scopes: 'memory:read',
+        approved_scopes: 'memory:read',
+        initial_memory_scopes: 'fact preference decision constraint',
+        allowed_memory_scopes: 'fact preference constraint',
+      }),
+    });
+    const memOnlyBody = (await memOnlyRes.json()) as { prefill_scopes: string[]; existing_memory_scopes: string[] };
+    assert.deepEqual(memOnlyBody.prefill_scopes.sort(), ['apps:manage', 'memory:read', 'module:read']);
+    assert.deepEqual(memOnlyBody.existing_memory_scopes, ['fact', 'preference'], 'memory-only edit applies delta over saved kinds');
   } finally {
     http.closeAllConnections();
     await new Promise<void>(r => http.close(() => r()));
@@ -705,6 +827,40 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
       }),
       (err: unknown) => (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
     );
+
+    // Finding #6: mixed implicit/explicit intra-batch key collision fails atomically with zero writes
+    const cleanStore = new InMemoryMcpStore();
+    const cleanMcp = new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
+      store: cleanStore,
+    });
+    await assert.rejects(
+      () => cleanMcp.callTool('memory_propose', {
+        idempotencyKey: 'batchA',
+        items: [
+          { content: 'First implicit item content.', kind: 'fact', category: 'fact' },
+          { idempotencyKey: 'batchA:0', content: 'Second conflicting explicit item.', kind: 'fact', category: 'fact' },
+        ],
+      }),
+      (err: unknown) => (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
+    );
+    assert.equal(cleanStore.memories.length, 0, 'mixed batchA:0 collision must stage zero memories');
+
+    // Overflow hashed key collision with 240-char batch key also fails atomically with zero writes
+    const longBatchKey = 'x'.repeat(240);
+    const overflowHashKey = `mi:${createHash('sha256').update(`${longBatchKey}\0${0}`).digest('hex')}`;
+    await assert.rejects(
+      () => cleanMcp.callTool('memory_propose', {
+        idempotencyKey: longBatchKey,
+        items: [
+          { content: 'Implicit overflow item zero.', kind: 'fact', category: 'fact' },
+          { idempotencyKey: overflowHashKey, content: 'Conflicting explicit overflow item.', kind: 'fact', category: 'fact' },
+        ],
+      }),
+      (err: unknown) => (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
+    );
+    assert.equal(cleanStore.memories.length, 0, 'overflow mi:<sha256> collision must stage zero memories');
   } finally {
     http.closeAllConnections();
     await new Promise<void>(r => http.close(() => r()));

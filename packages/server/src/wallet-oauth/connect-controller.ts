@@ -129,18 +129,59 @@ export function normalizeAndValidateOAuthScopes(
   return unique;
 }
 
+const VALID_MEMORY_SCOPE_SET = new Set<string>(['*', 'fact', 'preference', 'decision', 'constraint', 'session']);
+const DATA_MEMORY_KIND_SET = new Set<string>(['*', 'fact', 'preference', 'decision', 'constraint']);
+
+/** Validates an explicit memory-kind selection under Option A:
+ *  - unknown values are rejected;
+ *  - granting `memory:read` or `memory:propose` requires at least one memory kind;
+ *  - non-memory grants (e.g. `module:read`, `apps:manage`) may save `[]`. */
+export function validateOwnerMemoryScopes(
+  approvedScopes: readonly string[],
+  memoryScopes: readonly ConnectorMemoryScope[] | undefined,
+  explicitMemoryScopes: boolean,
+): void {
+  if (!explicitMemoryScopes) return;
+  const list = memoryScopes ?? [];
+  for (const raw of list) {
+    if (!VALID_MEMORY_SCOPE_SET.has(String(raw))) {
+      throw new OAuthEnrollmentError(`Unsupported memory kind: ${String(raw)}.`, 400, 'invalid_scope');
+    }
+  }
+  const grantsMemoryScope = approvedScopes.includes('memory:read') || approvedScopes.includes('memory:propose');
+  if (grantsMemoryScope && !list.some(kind => DATA_MEMORY_KIND_SET.has(kind))) {
+    throw new OAuthEnrollmentError(
+      'Select at least one memory kind when granting memory access.',
+      400,
+      'invalid_scope',
+    );
+  }
+}
+
 /** Applies an owner's explicit scope selection, treating `offline_access` independently and requiring `apps:manage` for `apps:publish`. */
 export function resolveOwnerApprovedOAuthScopes(input: {
   requestedScopes: readonly string[];
   ownerSelectedScopes?: readonly string[];
 }): string[] {
-  if (!input.ownerSelectedScopes) {
+  if (input.ownerSelectedScopes === undefined) {
     return normalizeAndValidateOAuthScopes(input.requestedScopes);
   }
-  const validated = normalizeAndValidateOAuthScopes(input.ownerSelectedScopes, {
-    fallback: MINIMAL_INITIAL_OAUTH_SCOPES,
-  });
-  const set = new Set(validated);
+  // Never fall back to defaults when the owner explicitly submitted a scope selection
+  // (including an empty HTML checkbox group or offline_access alone).
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of input.ownerSelectedScopes) {
+    const scope = String(raw || '').trim();
+    if (!scope) continue;
+    if (!SUPPORTED_SCOPE_SET.has(scope)) {
+      throw new OAuthEnrollmentError(`Unsupported OAuth scope: ${scope}.`, 400, 'invalid_scope');
+    }
+    if (!seen.has(scope)) {
+      seen.add(scope);
+      unique.push(scope);
+    }
+  }
+  const set = new Set(unique);
   if (set.has('apps:publish') && !set.has('apps:manage')) {
     set.delete('apps:publish');
   }

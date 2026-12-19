@@ -1326,10 +1326,12 @@ function renderOAuthAuthorizeHtml(params: {
         `<li class="symbol-card"><span class="symbol-emoji" aria-hidden="true">${escapeHtml(s.emoji)}</span><span class="symbol-label">${escapeHtml(s.label)}</span></li>`,
     )
     .join('');
+  const initialApprovedScopes: string[] = [];
   const scopeOptionsHtml = OAUTH_SUPPORTED_SCOPES.map(scope => {
     const checked = prefillScopeSet
       ? prefillScopeSet.has(scope)
       : scope === 'memory:read' || (scope === 'offline_access' && params.requestedScopes.includes('offline_access'));
+    if (checked) initialApprovedScopes.push(scope);
     let tagHtml = '';
     if (isUpgrade && existingScopeSet.has(scope)) {
       tagHtml = ' <span class="opt-tag">allowed</span>';
@@ -1341,10 +1343,12 @@ function renderOAuthAuthorizeHtml(params: {
   const existingMemSet = params.existingMemoryScopes?.length
     ? new Set<string>(params.existingMemoryScopes)
     : undefined;
+  const initialMemoryScopes: string[] = [];
   const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
     const checked = existingMemSet
       ? existingMemSet.has('*') || existingMemSet.has(item.kind)
       : item.defaultChecked;
+    if (checked) initialMemoryScopes.push(item.kind);
     return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(item.label)}</span></label>`;
   }).join('');
 
@@ -1460,6 +1464,10 @@ function renderOAuthAuthorizeHtml(params: {
       <form id="verify-form" method="POST" action="/oauth/authorize/${safeTx}/verify" style="display:flex;flex-direction:column;gap:0.65rem;">
         <input type="hidden" name="consent_submitted" value="1" />
         <input type="hidden" id="consent-edited-input" name="consent_edited" value="0" />
+        <input type="hidden" id="scopes-edited-input" name="scopes_edited" value="0" />
+        <input type="hidden" id="memory-scopes-edited-input" name="memory_scopes_edited" value="0" />
+        <input type="hidden" name="initial_approved_scopes" value="${escapeHtml(initialApprovedScopes.join(' '))}" />
+        <input type="hidden" name="initial_memory_scopes" value="${escapeHtml(initialMemoryScopes.join(' '))}" />
         <input type="hidden" name="consent_mode" value="${isUpgrade ? 'upgrade_prefilled' : 'initial'}" />
         <div class="consent-heading">Choose what ${safeName} may do</div>
         <div class="consent-group">${scopeOptionsHtml}</div>
@@ -1485,11 +1493,18 @@ function renderOAuthAuthorizeHtml(params: {
       var upgradePrefilled = ${isUpgrade ? 'true' : 'false'};
       var consentEdited = false;
       var consentEditedInput = document.getElementById('consent-edited-input');
+      var scopesEditedInput = document.getElementById('scopes-edited-input');
+      var memoryEditedInput = document.getElementById('memory-scopes-edited-input');
       var submitted = false;
       if (formEl) {
-        formEl.addEventListener('change', function() {
+        formEl.addEventListener('change', function(e) {
           consentEdited = true;
           if (consentEditedInput) consentEditedInput.value = '1';
+          if (e && e.target && e.target.name === 'approved_scopes' && scopesEditedInput) {
+            scopesEditedInput.value = '1';
+          } else if (e && e.target && e.target.name === 'allowed_memory_scopes' && memoryEditedInput) {
+            memoryEditedInput.value = '1';
+          }
         });
       }
       function applyUpgradePrefill(prefillScopes, memScopes) {
@@ -2065,7 +2080,9 @@ export function mountRemoteMcpAndOAuthRoutes(
           ? parseScopeListInput(body.allowed_memory_scopes)
           : body.allowedMemoryScopes !== undefined
             ? parseScopeListInput(body.allowedMemoryScopes)
-            : undefined;
+            : consentSubmitted
+              ? []
+              : undefined;
 
       // Step 1: verify wallet callback once without mutating grants or issuing a code.
       const callbackVerified = await oauthIssuer.verifyWalletConnectCallback({
@@ -2085,17 +2102,51 @@ export function mountRemoteMcpAndOAuthRoutes(
           callbackVerified.binding.requestedScopes,
         );
         const consentEdited = body.consent_edited === '1' || body.consent_edited === true;
-        // Only merge Step 1 selections when the user actually edited the Step 1 form;
-        // otherwise keep existing + requested strictly so first-connection defaults
-        // (e.g. memory:read) never leak into an existing connector that lacked them.
-        const selectedScopes =
-          consentEdited && rawApprovedScopes !== undefined && rawApprovedScopes.length > 0
-            ? Array.from(new Set([...prefillScopes, ...rawApprovedScopes]))
-            : prefillScopes;
-        const selectedMemoryScopes =
-          consentEdited && rawMemoryScopes !== undefined && rawMemoryScopes.length > 0
-            ? (rawMemoryScopes as ConnectorMemoryScope[])
-            : existingMemoryScopes;
+        const hasSplitFlags = body.scopes_edited !== undefined || body.memory_scopes_edited !== undefined;
+        const scopesEdited = hasSplitFlags
+          ? body.scopes_edited === '1' || body.scopes_edited === true
+          : consentEdited && rawApprovedScopes !== undefined;
+        const memoryEdited = hasSplitFlags
+          ? body.memory_scopes_edited === '1' || body.memory_scopes_edited === true
+          : consentEdited && (body.allowed_memory_scopes !== undefined || body.allowedMemoryScopes !== undefined);
+        const rawInitialScopes =
+          body.initial_approved_scopes !== undefined
+            ? parseScopeListInput(body.initial_approved_scopes)
+            : undefined;
+        const rawInitialMemory =
+          body.initial_memory_scopes !== undefined
+            ? parseScopeListInput(body.initial_memory_scopes)
+            : undefined;
+
+        let selectedScopes: string[] = prefillScopes;
+        if (scopesEdited && rawApprovedScopes !== undefined) {
+          if (rawInitialScopes !== undefined) {
+            const initialSet = new Set(rawInitialScopes);
+            const postedSet = new Set(rawApprovedScopes);
+            const added = rawApprovedScopes.filter(s => !initialSet.has(s));
+            const removed = new Set(rawInitialScopes.filter(s => !postedSet.has(s)));
+            selectedScopes = Array.from(new Set([...prefillScopes.filter(s => !removed.has(s)), ...added]));
+          } else {
+            selectedScopes = rawApprovedScopes;
+          }
+        }
+
+        let selectedMemoryScopes: ConnectorMemoryScope[] = existingMemoryScopes;
+        if (memoryEdited && rawMemoryScopes !== undefined) {
+          if (rawInitialMemory !== undefined) {
+            const allConcreteKinds: ConnectorMemoryScope[] = ['fact', 'preference', 'decision', 'constraint', 'session'];
+            const baseMemory: ConnectorMemoryScope[] = existingMemoryScopes.includes('*')
+              ? allConcreteKinds
+              : [...existingMemoryScopes];
+            const initialMemSet = new Set(rawInitialMemory);
+            const postedMemSet = new Set(rawMemoryScopes);
+            const addedMem = rawMemoryScopes.filter(s => !initialMemSet.has(s)) as ConnectorMemoryScope[];
+            const removedMem = new Set(rawInitialMemory.filter(s => !postedMemSet.has(s)));
+            selectedMemoryScopes = Array.from(new Set([...baseMemory.filter(s => !removedMem.has(s)), ...addedMem]));
+          } else {
+            selectedMemoryScopes = rawMemoryScopes as ConnectorMemoryScope[];
+          }
+        }
         const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
         const challenge = oauthIssuer.walletTransactions.issueUpgradeConfirmationChallenge({
           transactionId: txId,
@@ -2151,7 +2202,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         expectedOAuthBinding: callbackVerified.binding,
         requireConfirmation: false,
         ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
-        ...(rawMemoryScopes !== undefined && rawMemoryScopes.length > 0
+        ...(rawMemoryScopes !== undefined
           ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[], explicitMemoryScopes: true }
           : { explicitMemoryScopes: false }),
       });
@@ -2320,27 +2371,27 @@ export function mountRemoteMcpAndOAuthRoutes(
     const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
     const decision = String(body.decision ?? 'continue').trim().toLowerCase();
     const consentSubmitted = body.consent_submitted === '1' || body.consent_submitted === true;
+    const rawApprovedScopes =
+      body.approved_scopes !== undefined
+        ? parseScopeListInput(body.approved_scopes)
+        : body.approvedScopes !== undefined
+          ? parseScopeListInput(body.approvedScopes)
+          : consentSubmitted
+            ? []
+            : undefined;
     const rawMemoryScopes =
       body.allowed_memory_scopes !== undefined
         ? parseScopeListInput(body.allowed_memory_scopes)
         : body.allowedMemoryScopes !== undefined
           ? parseScopeListInput(body.allowedMemoryScopes)
-          : undefined;
-    const hasExplicitMemoryScopes = rawMemoryScopes !== undefined && rawMemoryScopes.length > 0;
+          : consentSubmitted
+            ? []
+            : undefined;
     try {
       checkMcpRateLimit(`authz-confirm:${req.ip || 'unknown'}`, 30);
       if (decision === 'decline' || decision === 'cancel') {
         return handleDeclineConfirmation(res, next, txId, confirmToken, browserNonce, wantsJson, secureCookie);
       }
-
-      const rawApprovedScopes =
-        body.approved_scopes !== undefined
-          ? parseScopeListInput(body.approved_scopes)
-          : body.approvedScopes !== undefined
-            ? parseScopeListInput(body.approvedScopes)
-            : consentSubmitted
-              ? []
-              : undefined;
 
       const verified = await oauthIssuer.finalizeVerifiedWalletConnectAndIssueCode({
         walletTransactionId: txId,
@@ -2348,7 +2399,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         browserNonce,
         requireConfirmation: true,
         ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
-        ...(hasExplicitMemoryScopes
+        ...(rawMemoryScopes !== undefined
           ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[], explicitMemoryScopes: true }
           : { explicitMemoryScopes: false }),
       });
@@ -2401,11 +2452,12 @@ export function mountRemoteMcpAndOAuthRoutes(
               confirmToken,
               existingScopes: existing?.grantedScopes ?? [],
               requestedScopes: txStatus.oauthBinding.requestedScopes,
-              selectedScopes: [],
+              selectedScopes: rawApprovedScopes ?? [],
               existingMemoryScopes: existing?.allowedMemoryScopes ?? [],
-              selectedMemoryScopes: hasExplicitMemoryScopes
-                ? (rawMemoryScopes as ConnectorMemoryScope[])
-                : existing?.allowedMemoryScopes ?? [],
+              selectedMemoryScopes:
+                rawMemoryScopes !== undefined
+                  ? (rawMemoryScopes as ConnectorMemoryScope[])
+                  : existing?.allowedMemoryScopes ?? [],
               errorMessage: err.message,
             }),
           );
