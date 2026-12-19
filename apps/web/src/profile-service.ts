@@ -1,8 +1,11 @@
 import type { Enbox, MaterializedRecord, Record as DwnRecord } from '@enbox/api';
 import { ProfileDefinition, ProfileModule, type ProfileData } from '@enbox/modules';
 import { ownerDidHash } from '@briand/shared/capability-contract';
+import { isPlaceholderDisplayName } from '@briand/shared/profile-identity';
 import { browserData } from './enbox-client';
 import type { Memory } from './api';
+
+export { isPlaceholderDisplayName };
 
 export const PROFILE_PROTOCOL_URI = ProfileDefinition.module;
 export const ALLOWED_PROFILE_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const;
@@ -12,50 +15,6 @@ export const REAL_NAME_SLOT_KEY = 'profile:real_name';
 
 const REAL_NAME_PREFIX = 'Real name: ';
 const ONBOARDING_SEEN_PREFIX = 'briand:profile-onboarding:';
-
-const GENERIC_PLACEHOLDER_NAMES = new Set([
-  '',
-  'default',
-  'anonymous',
-  'my profile',
-  'new profile',
-  'user',
-  'enbox user',
-  'unnamed',
-  'untitled',
-]);
-
-const PLACEHOLDER_ADJECTIVES = new Set([
-  'able', 'agile', 'alert', 'amber', 'azure', 'bold', 'brave', 'bright', 'brisk',
-  'calm', 'clear', 'clever', 'cobalt', 'cool', 'coral', 'cosmic', 'crimson', 'crisp',
-  'curious', 'daring', 'eager', 'early', 'fair', 'fast', 'fine', 'fleet', 'fond', 'frank',
-  'free', 'fresh', 'gentle', 'glad', 'gold', 'golden', 'good', 'grand', 'great',
-  'green', 'happy', 'jade', 'jolly', 'keen', 'kind', 'light', 'lively', 'lucid', 'lucky',
-  'lunar', 'merry', 'mild', 'mint', 'misty', 'mystic', 'neat', 'nice', 'nimble', 'noble',
-  'plum', 'prime', 'proud', 'pure', 'quick', 'quiet', 'radiant', 'rapid', 'rare', 'ready',
-  'rich', 'sage', 'serene', 'sharp', 'shy', 'silent', 'silver', 'sleek', 'smart', 'smooth',
-  'soft', 'solar', 'solid', 'steady', 'stellar', 'still', 'strong', 'sunny', 'super', 'sure',
-  'sweet', 'swift', 'teal', 'tidy', 'true', 'vivid', 'warm', 'wild', 'wise', 'witty',
-]);
-
-const PLACEHOLDER_NOUNS = new Set([
-  'alpaca', 'ant', 'antelope', 'atlas', 'badger', 'bat', 'bear', 'beaver', 'bee', 'bison',
-  'bobcat', 'camel', 'caribou', 'carp', 'cat', 'cedar', 'cheetah', 'chipmunk', 'cobra',
-  'cod', 'comet', 'coral', 'cougar', 'coyote', 'crane', 'crest', 'crow', 'cub', 'deer', 'dog',
-  'dolphin', 'dove', 'dragon', 'drift', 'duck', 'eagle', 'eel', 'elk', 'ember', 'emu',
-  'falcon', 'ferret', 'finch', 'fox', 'frog', 'gazelle', 'gecko', 'giraffe', 'gnu', 'goat',
-  'gopher', 'griffin', 'gull', 'hare', 'hawk', 'hedgehog', 'heron', 'hippo', 'horse', 'ibis',
-  'iguana', 'impala', 'jackal', 'jaguar', 'jay', 'jaybird', 'kestrel', 'kid', 'kit',
-  'koala', 'koi', 'lark', 'lemur', 'leopard', 'lion', 'llama', 'loon', 'lynx',
-  'magpie', 'mamba', 'marlin', 'marmot', 'martin', 'merlin', 'mink', 'moa', 'mole',
-  'moose', 'moth', 'mouse', 'mustang', 'newt', 'nova', 'orca', 'osprey', 'otter', 'owl',
-  'panda', 'panther', 'parrot', 'pelican', 'penguin', 'phoenix', 'pike', 'pony', 'prism',
-  'puffin', 'puma', 'pup', 'python', 'quail', 'quill', 'rabbit', 'raccoon', 'ram', 'raven',
-  'ray', 'reindeer', 'rhino', 'river', 'robin', 'salmon', 'seal', 'shade', 'shark', 'sheep',
-  'shrew', 'sloth', 'snail', 'spark', 'sparrow', 'squid', 'squirrel', 'stag', 'stallion',
-  'starling', 'stork', 'swallow', 'swan', 'swift', 'tapir', 'tiger', 'toad', 'trout', 'turtle',
-  'viper', 'walrus', 'wasp', 'weasel', 'whale', 'wolf', 'wombat', 'wren', 'yak', 'zebra',
-]);
 
 export type ProfileLinkItem = {
   recordId?: string;
@@ -106,15 +65,6 @@ export type ProfileStoreAdapters = {
   flushPending?: (ownerDid: string) => Promise<unknown>;
   buildProvenance?: (ownerDid: string) => Promise<Record<string, unknown>>;
 };
-
-export function isPlaceholderDisplayName(name: string | undefined): boolean {
-  const trimmed = (name ?? '').trim();
-  const lower = trimmed.toLowerCase();
-  if (GENERIC_PLACEHOLDER_NAMES.has(lower)) return true;
-  if (!/^[A-Z][a-z]+ [A-Z][a-z]+$/.test(trimmed)) return false;
-  const [first, second] = lower.split(' ');
-  return PLACEHOLDER_ADJECTIVES.has(first) && PLACEHOLDER_NOUNS.has(second);
-}
 
 /**
  * Returns `true` when the profile is empty or still holds a wallet-generated

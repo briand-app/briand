@@ -31,6 +31,7 @@ test('renderOAuthAuthorizeHtml renders calm single-focus open stage with collaps
   assert.match(html, /<details class="advanced-box" id="advanced-permissions">/);
   assert.doesNotMatch(html, /<details class="advanced-box" id="advanced-permissions" open>/);
   assert.match(html, /id="access-mode-badge"[^>]*>Recommended</);
+  assert.match(html, /Read your Enbox identity profile \(name, bio, links — read-only\)\./);
   assert.match(html, /data-preset="recommended" aria-pressed="true"/);
   assert.match(html, /data-preset="readonly" aria-pressed="false"/);
   assert.match(html, /if \(Array\.isArray\(memScopes\)\)/);

@@ -674,3 +674,38 @@ test('PR2 re-review Finding #2: server adapter derives batch key from slice item
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('SessionStart injects [PROFILE] and [COLLECTIONS] inside data-only envelope even with zero memories; UserPromptSubmit skips empty memories', async () => {
+  const store = new InMemoryHookStateStore();
+  const mockMcp = {
+    supportsConfirmedRecall: () => true,
+    callTool: async () => ({
+      memories: [],
+      profile: {
+        ownerDid: 'did:dht:hook-owner-123',
+        exists: true,
+        displayName: 'Keen Lynx',
+        location: 'Miami, FL',
+        isPlaceholderDisplayName: true,
+      },
+      authorizedCollections: [{ uri: 'https://enbox.id/modules/events', label: 'Events' }],
+    }),
+  };
+
+  const sessionRes = await runLifecycleHook(
+    mockMcp,
+    { event: 'SessionStart', sessionId: 'sess-prof-1', prompt: 'Hello' },
+    { stateStore: store, cacheScope: { ownerDid: 'did:dht:hook-owner-123', connectorEntryId: 'c1', grantGeneration: 1, workspacePath: '/tmp/ws' } },
+  );
+  assert.ok(sessionRes.injectedContext);
+  assert.match(sessionRes.injectedContext, /authority="data-only"/);
+  assert.match(sessionRes.injectedContext, /\[PROFILE\]:.*wallet placeholder/);
+  assert.match(sessionRes.injectedContext, /\[COLLECTIONS\]:.*Events \(https:\/\/enbox\.id\/modules\/events\)/);
+
+  const promptRes = await runLifecycleHook(
+    mockMcp,
+    { event: 'UserPromptSubmit', sessionId: 'sess-prof-1', prompt: 'Hello' },
+    { stateStore: store, cacheScope: { ownerDid: 'did:dht:hook-owner-123', connectorEntryId: 'c1', grantGeneration: 1, workspacePath: '/tmp/ws' } },
+  );
+  assert.equal(promptRes.injectedContext, undefined);
+});

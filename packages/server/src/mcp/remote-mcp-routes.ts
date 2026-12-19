@@ -2767,11 +2767,16 @@ export function mountRemoteMcpAndOAuthRoutes(
       const asked = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
       const negotiated = HANDSHAKE_MCP_VERSIONS.includes(asked) ? asked : HANDSHAKE_MCP_VERSIONS.at(-1)!;
       res.setHeader('MCP-Protocol-Version', negotiated);
+      const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
+      const instructions = await mcpServer.buildInitializeInstructions({
+        expectedGrantGeneration: claims.grant_generation,
+        grantedScopes,
+      });
       return reply({
         protocolVersion: negotiated,
         capabilities,
         serverInfo,
-        instructions: ENBOX_MCP_SERVER_INSTRUCTIONS,
+        instructions,
       });
     }
     if (method === 'server/discover') {

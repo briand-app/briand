@@ -58,10 +58,12 @@ import {
   type DataEncodedRecordsWriteMessage,
   type ModuleDefinition,
 } from '@enbox/dwn-sdk-js';
+import { ProfileDefinition } from '@enbox/modules';
 import { DATA_PROTOCOL_URI, DataProtocol } from '@briand/shared/data-protocol';
 import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 
 export const CONNECT_VERIFICATION_ATTEMPTS = 5;
@@ -294,11 +296,12 @@ export function buildReadOnlyConnectPermissionRequests(
 ): { permissionRequests: ConnectPermissionRequest[]; scopeProtocols: string[] } {
   const byModuleUri = new Map<string, ModuleDefinition>();
   byModuleUri.set(ASSISTANT_PROTOCOL_URI, AssistantProtocol.definition);
+  byModuleUri.set(PROFILE_PROTOCOL_URI, ProfileDefinition as unknown as ModuleDefinition);
 
   const requested = new Set(requestedProtocols);
   const available = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle.definition]));
   for (const extra of extraDefinitions) if (!available.has(extra.module)) available.set(extra.module, extra);
-  const direct = new Set([ASSISTANT_PROTOCOL_URI]);
+  const direct = new Set([ASSISTANT_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
   const visit = (definition: ModuleDefinition, visiting = new Set<string>()) => {
     if (visiting.has(definition.module)) throw new Error('Cyclic module dependency.');
     if (byModuleUri.has(definition.module)) return;

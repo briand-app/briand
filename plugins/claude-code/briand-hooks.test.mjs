@@ -820,3 +820,48 @@ test('Finding #7: HTTP 200 MCP isError RATE_LIMITED sets nextRetryAt, skips imme
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('SessionStart injects [PROFILE] and [COLLECTIONS] with zero memories while UserPromptSubmit stays quiet on empty memories', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-hook-profile-'));
+  try {
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      accessToken: 'fake-token',
+      scopes: ['memory:read'],
+      ownerDid: 'did:dht:hook-test-owner',
+      connectorEntryId: 'conn-prof',
+      grantGeneration: 1,
+    };
+    writeJson(join(dir, 'config.json'), { enabled: true });
+    writeJson(join(dir, 'auth.json'), auth);
+    const callTool = async () => ({
+      memories: [],
+      profile: {
+        ownerDid: 'did:dht:hook-test-owner',
+        exists: true,
+        displayName: 'Liran Cohen',
+        pronouns: 'he/him',
+        isPlaceholderDisplayName: false,
+      },
+      authorizedCollections: [{ uri: 'https://enbox.id/modules/events', label: 'Events' }],
+    });
+
+    const startRes = await runHookFromPayload(
+      'SessionStart',
+      { session_id: 'sess-prof-2' },
+      { stateDir: dir, auth, forceEnabled: true, callTool },
+    );
+    assert.match(startRes.injectedContext || '', /authority="data-only"/);
+    assert.match(startRes.injectedContext || '', /\[PROFILE\]: Liran Cohen/);
+    assert.match(startRes.injectedContext || '', /\[COLLECTIONS\]:.*Events \(https:\/\/enbox\.id\/modules\/events\)/);
+
+    const promptRes = await runHookFromPayload(
+      'UserPromptSubmit',
+      { session_id: 'sess-prof-2', prompt: 'General question' },
+      { stateDir: dir, auth, forceEnabled: true, callTool },
+    );
+    assert.equal(promptRes.injectedContext, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

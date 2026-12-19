@@ -10,11 +10,19 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import { DateSort } from '@enbox/dwn-sdk-js';
+import { ProfileModule } from '@enbox/modules';
 import { connectorLineageGeneration, type ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { DATA_PROTOCOL_URI, DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol';
 import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
+import {
+  isPlaceholderDisplayName,
+  normalizeSafeHttpUrl,
+  type McpConnectedProfile,
+  type McpProfileLink,
+} from '@briand/shared/profile-identity';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { isRecord, canonicalJson, orderBySchema, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { iterateRecordPage } from '@briand/shared/typed-module';
@@ -1396,7 +1404,7 @@ export class DelegatedDwnSessionPool {
           ...entry.allowedProtocols,
         ]);
         const permissions = this.options.backgroundWrites ? ['read', 'write'] as const : ['read'] as const;
-        const internalUris = new Set<string>([ASSISTANT_PROTOCOL_URI]);
+        const internalUris = new Set<string>([ASSISTANT_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
         const catalogModules = [...scopeUris].filter(uri => !internalUris.has(uri)).flatMap(uri => {
           const known = internalWorkspaceBundle(uri) ?? ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri) ?? legacyReadBundle(uri);
           return known ? [known] : [];
@@ -1408,6 +1416,8 @@ export class DelegatedDwnSessionPool {
         const defaultsByUri = new Map<string, ModulePermissionRequest>();
         for (const req of [
           { module: AssistantProtocol, permissions },
+          // Profile is strictly read-only for delegated MCP connections, even if backgroundWrites is enabled.
+          ...(scopeUris.has(PROFILE_PROTOCOL_URI) ? [{ module: ProfileModule, permissions: ['read'] as const }] : []),
           ...catalogModules,
           ...(this.options.additionalModules ?? []),
         ]) {
@@ -1536,7 +1546,8 @@ export type MachineDelegatedReadOperation =
   | { operation: 'querySessionsPage'; conversationId?: string; state?: McpSessionsPageState; maxConversations?: number }
   | { operation: 'listModuleRecords'; protocol: string; path: string; parentContextId?: string }
   | { operation: 'queryModuleRecordsPage'; protocol: string; path: string; parentContextId?: string; query?: string; limit: number; state?: McpModuleRecordPageState; maxScanRows?: number }
-  | { operation: 'getModuleRecord'; protocol: string; path: string; recordId: string; parentContextId?: string };
+  | { operation: 'getModuleRecord'; protocol: string; path: string; recordId: string; parentContextId?: string }
+  | { operation: 'readProfile' };
 
 export interface MachineDelegatedReadResult {
   memories?: MemoryRecord[];
@@ -1548,6 +1559,7 @@ export interface MachineDelegatedReadResult {
   moduleRecords?: McpModuleRecord[];
   moduleRecordsPage?: McpModuleRecordPageResult;
   moduleRecord?: McpModuleRecord;
+  profile?: McpConnectedProfile;
 }
 
 export interface EnclaveDelegatedReadExecutor {
@@ -1557,6 +1569,124 @@ export interface EnclaveDelegatedReadExecutor {
     unsealed: SealedDelegatePayload;
     request: MachineDelegatedReadOperation;
   }): Promise<MachineDelegatedReadResult>;
+}
+
+function cleanProfileString(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length <= maxLen ? trimmed : trimmed.slice(0, maxLen).trimEnd();
+}
+
+function projectConnectedProfile(
+  ownerDid: string,
+  profileData: unknown,
+  linkRows: ReadonlyArray<{ data: unknown; contextId?: string }>,
+  options: { rootContextId?: string; updatedAt?: string } = {},
+): McpConnectedProfile {
+  if (!isRecord(profileData)) {
+    return { ownerDid, exists: false, isPlaceholderDisplayName: true };
+  }
+  const displayName = cleanProfileString(profileData.displayName, 120);
+  const bio = cleanProfileString(profileData.bio, 1000);
+  const tagline = cleanProfileString(profileData.tagline, 240);
+  const location = cleanProfileString(profileData.location, 160);
+  const pronouns = cleanProfileString(profileData.pronouns, 80);
+  const website = normalizeSafeHttpUrl(profileData.website, 500);
+  const links: McpProfileLink[] = [];
+  for (const row of linkRows) {
+    if (options.rootContextId && row.contextId && !row.contextId.startsWith(options.rootContextId)) continue;
+    if (!isRecord(row.data)) continue;
+    const url = normalizeSafeHttpUrl(row.data.url, 500);
+    const title = cleanProfileString(row.data.title, 120);
+    if (!url || !title) continue;
+    const icon = cleanProfileString(row.data.icon, 64);
+    const sortOrder =
+      typeof row.data.sortOrder === 'number' && Number.isFinite(row.data.sortOrder)
+        ? row.data.sortOrder
+        : undefined;
+    links.push({
+      title,
+      url,
+      ...(icon ? { icon } : {}),
+      ...(sortOrder !== undefined ? { sortOrder } : {}),
+    });
+  }
+  links.sort((a, b) => (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER));
+  return {
+    ownerDid,
+    exists: true,
+    ...(displayName ? { displayName } : {}),
+    ...(bio ? { bio } : {}),
+    ...(tagline ? { tagline } : {}),
+    ...(location ? { location } : {}),
+    ...(website ? { website } : {}),
+    ...(pronouns ? { pronouns } : {}),
+    ...(links.length > 0 ? { links } : {}),
+    isPlaceholderDisplayName: isPlaceholderDisplayName(displayName),
+    ...(options.updatedAt ? { updatedAt: options.updatedAt } : {}),
+  };
+}
+
+export async function queryProfileFromEnbox(enbox: Enbox): Promise<McpConnectedProfile> {
+  const page = await enbox.dwn.records.query({
+    from: enbox.connectedDid,
+    filter: {
+      module: PROFILE_PROTOCOL_URI,
+      modulePath: 'profile',
+      schema: 'https://identity.foundation/schemas/profile/profile',
+    },
+    pagination: { limit: 1 },
+  });
+  if (page.status.code === 401 || page.status.code === 403) {
+    throw Object.assign(new Error(page.status.detail || 'Unauthorized'), {
+      status: { code: page.status.code },
+    });
+  }
+  if (page.status.code >= 300) {
+    throw new MemoryMcpError('The DWN could not confirm this profile read.', 503, 'DWN_UNAVAILABLE');
+  }
+  const rec = page.records?.[0];
+  if (!rec) {
+    return { ownerDid: enbox.connectedDid, exists: false, isPlaceholderDisplayName: true };
+  }
+  let raw: unknown;
+  try {
+    raw = await rec.data.json();
+  } catch {
+    return { ownerDid: enbox.connectedDid, exists: false, isPlaceholderDisplayName: true };
+  }
+  const linkRows: Array<{ data: unknown; contextId?: string }> = [];
+  try {
+    const linkPage = await enbox.dwn.records.query({
+      from: enbox.connectedDid,
+      filter: {
+        module: PROFILE_PROTOCOL_URI,
+        modulePath: 'profile/link',
+        schema: 'https://identity.foundation/schemas/profile/link',
+        ...(rec.contextId ? { contextId: rec.contextId } : {}),
+      },
+      pagination: { limit: 20 },
+    });
+    if (linkPage.status.code === 200 && Array.isArray(linkPage.records)) {
+      for (const lr of linkPage.records) {
+        try {
+          linkRows.push({
+            data: await lr.data.json(),
+            ...(lr.contextId ? { contextId: lr.contextId } : {}),
+          });
+        } catch {
+          // Skip malformed link record.
+        }
+      }
+    }
+  } catch {
+    // External links are optional; return core profile fields even if link lookup fails.
+  }
+  return projectConnectedProfile(enbox.connectedDid, raw, linkRows, {
+    rootContextId: rec.contextId,
+    updatedAt: rec.timestamp || rec.dateCreated || undefined,
+  });
 }
 
 export async function queryMemoriesWithCoverageFromEnbox(enbox: Enbox): Promise<{ memories: MemoryRecord[]; complete: boolean }> {
@@ -2345,6 +2475,57 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
 
   async listMemories(): Promise<MemoryRecord[]> {
     return (await this.listMemoriesWithCoverage()).memories;
+  }
+
+  async readProfile(): Promise<McpConnectedProfile | undefined> {
+    const live = await this.resolveLiveDelegate();
+    if (!live) {
+      const entry = this.options.getConnectorEntry();
+      if (!entry || entry.revokedAt || !entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI)) {
+        return undefined;
+      }
+      if (!this.options.readOwnerRecords) return undefined;
+      try {
+        const profiles = await this.ownerRecords(PROFILE_PROTOCOL_URI, 'profile');
+        const root = profiles[0];
+        if (!root) {
+          return { ownerDid: this.options.ownerDid, exists: false, isPlaceholderDisplayName: true };
+        }
+        let linkRows: Array<{ data: unknown; contextId?: string }> = [];
+        try {
+          const rawLinks = await this.ownerRecords(PROFILE_PROTOCOL_URI, 'profile/link');
+          linkRows = rawLinks.slice(0, 20).map(r => ({
+            data: r.data,
+            ...(r.contextId ? { contextId: r.contextId } : {}),
+          }));
+        } catch {
+          // Links are optional.
+        }
+        return projectConnectedProfile(this.options.ownerDid, root.data, linkRows, {
+          rootContextId: root.contextId,
+          updatedAt: root.updatedAt || root.createdAt || undefined,
+        });
+      } catch (error) {
+        if (error instanceof MemoryMcpError && (error.code === 'NO_DELEGATED_SESSION' || error.code === 'REVOKED')) {
+          throw error;
+        }
+        return undefined;
+      }
+    }
+    const scopes = live.unsealed.scopeProtocols ?? live.unsealed.delegatedSession?.scopeProtocols ?? [];
+    if (!live.entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI) || !scopes.includes(PROFILE_PROTOCOL_URI)) {
+      return undefined;
+    }
+    if (live.mode === 'enclave') {
+      const res = await this.options.enclaveReadExecutor!.executeDelegatedRead({
+        ownerDid: this.options.ownerDid,
+        entry: live.entry,
+        unsealed: live.unsealed,
+        request: { operation: 'readProfile' },
+      });
+      return res.profile;
+    }
+    return this.withRemoteEnbox(live, enbox => queryProfileFromEnbox(enbox));
   }
 
   async listPurgedDigestsWithCoverage(): Promise<{ digests: ReadonlySet<string>; complete: boolean; dataAuthorized: boolean }> {

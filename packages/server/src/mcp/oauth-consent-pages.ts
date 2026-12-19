@@ -139,6 +139,7 @@ function buildAccessSummaryItems(scopes: Iterable<string>): SummaryItem[] {
       tone: 'warn',
     }];
   }
+  items.push({ title: 'Profile', detail: 'Read your Enbox identity profile (name, bio, links — read-only).' });
   if (set.has('memory:read') && set.has('memory:propose')) {
     items.push({ title: 'Memories', detail: 'Read your memories and suggest new ones for review.' });
   } else if (set.has('memory:read')) {
@@ -905,7 +906,9 @@ export function renderOAuthAuthorizeHtml(params: {
         if (dataCount === 0) {
           return [{ title: 'No permissions selected yet', detail: 'Open Customize permissions below and pick at least one item.', warn: true }];
         }
-        var items = [];
+        var items = [
+          { title: 'Profile', detail: 'Read your Enbox identity profile (name, bio, links — read-only).' }
+        ];
         if (set['memory:read'] && set['memory:propose']) {
           items.push({ title: 'Memories', detail: 'Read your memories and suggest new ones for review.' });
         } else if (set['memory:read']) {

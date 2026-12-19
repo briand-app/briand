@@ -52,6 +52,7 @@ import {
   type EnclaveAttestationProvider,
 } from '@briand/shared/enclave-attestation';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { matchWorkerNodePurgeImpact } from '@briand/shared/purge-plan';
 import { canonicalJson } from '@briand/shared/record-schema';
 import {
@@ -71,6 +72,7 @@ import {
   queryModuleRecordByIdFromEnbox,
   queryModuleRecordsFromEnbox,
   queryModuleRecordsPageFromEnbox,
+  queryProfileFromEnbox,
   hasCurrentModuleGrants,
   queryPurgedDigestsFromEnbox,
   queryPurgedDigestsWithCoverageFromEnbox,
@@ -1006,6 +1008,14 @@ export class WorkerMachineRuntime {
             op.parentContextId,
           ),
         };
+      }
+      if (op.operation === 'readProfile') {
+        const allowed = new Set([
+          ...(unsealedSession.scopeProtocols ?? []),
+          ...allowedProtocols,
+        ]).has(PROFILE_PROTOCOL_URI);
+        if (!allowed) return {};
+        return { profile: await queryProfileFromEnbox(handle.enbox) };
       }
       return {};
     } catch (err) {
