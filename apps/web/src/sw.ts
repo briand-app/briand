@@ -11,9 +11,18 @@ if (import.meta.env.PROD) {
   precacheAndRoute(self.__WB_MANIFEST);
   cleanupOutdatedCaches();
   const reserved = /^\/(?:api|auth|connect|dwn|drl|assets|admin|robots\.txt|\.well-known)(?:\/|$)|^\/admin\.html$/i;
+  const appShellHandler = createHandlerBoundToURL('index.html');
   registerRoute(
     ({ request, url }) => request.mode === 'navigate' && url.origin === self.location.origin && !reserved.test(url.pathname),
-    createHandlerBoundToURL('index.html'),
+    async options => {
+      try {
+        const res = await appShellHandler(options);
+        if (res && res.ok && !res.redirected) return res;
+      } catch {
+        // Fall back to direct network navigation below.
+      }
+      return fetch(options.request);
+    },
   );
 }
 

@@ -275,17 +275,21 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     const aliceToken = await mintBrowserToken(baseUrl, alice.did);
     const bobToken = await mintBrowserToken(baseUrl, bob.did);
 
-    // 1. First connection HTML leaves memory:propose unchecked and preserves offline_access separately
+    // 1. First connection HTML pre-checks sane opt-out defaults and keeps high-impact opt-in scopes unchecked
     const verifier = randomBytes(32).toString('base64url');
     const challenge = computeS256CodeChallenge(verifier);
     const initialHtmlRes = await fetch(
-      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read memory:propose offline_access')}`,
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read')}`,
       { headers: { Accept: 'text/html' } },
     );
     assert.equal(initialHtmlRes.status, 200);
     const initialHtml = await initialHtmlRes.text();
-    assert.doesNotMatch(initialHtml, /name="approved_scopes" value="memory:propose"\s+checked/);
-    assert.match(initialHtml, /name="approved_scopes" value="offline_access"\s+checked/);
+    for (const scope of ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'apps:manage', 'offline_access']) {
+      assert.match(initialHtml, new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`), `${scope} is checked by default`);
+    }
+    for (const scope of ['apps:publish', 'conversation:sync', 'session:read']) {
+      assert.doesNotMatch(initialHtml, new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`), `${scope} stays opt-in`);
+    }
 
     // Seed an active Alice connection with memory:read + module:read and custom memory kinds ['fact','preference']
     const seeded = await oauthIssuer.connectController.upsertConnectorEntry({

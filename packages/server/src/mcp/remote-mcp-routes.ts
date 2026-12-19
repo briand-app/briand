@@ -21,6 +21,7 @@ import {
   ALLOWED_NATIVE_REDIRECT_SCHEMES,
   isLoopbackHttpUrl,
   matchesRegisteredRedirectUri,
+  DEFAULT_CONSENT_OAUTH_SCOPES,
   MINIMAL_INITIAL_OAUTH_SCOPES,
   normalizeAndValidateOAuthScopes,
   OAUTH_SUPPORTED_SCOPES,
@@ -1356,6 +1357,7 @@ function renderOAuthAuthorizeHtml(params: {
     )
     .join('');
   const initialApprovedScopes: string[] = [];
+  const defaultConsentScopeSet = new Set<string>(DEFAULT_CONSENT_OAUTH_SCOPES);
   const selectedScopeSet =
     params.selectedScopes !== undefined ? new Set(params.selectedScopes) : undefined;
   const scopeOptionsHtml = OAUTH_SUPPORTED_SCOPES.map(scope => {
@@ -1363,7 +1365,7 @@ function renderOAuthAuthorizeHtml(params: {
       ? selectedScopeSet.has(scope)
       : prefillScopeSet
         ? prefillScopeSet.has(scope)
-        : scope === 'memory:read' || (scope === 'offline_access' && params.requestedScopes.includes('offline_access'));
+        : defaultConsentScopeSet.has(scope);
     if (checked) initialApprovedScopes.push(scope);
     let tagHtml = '';
     if (isUpgrade && existingScopeSet.has(scope)) {

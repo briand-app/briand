@@ -59,6 +59,16 @@ export const DEFAULT_OAUTH_SCOPES = OAUTH_ADVERTISED_SCOPES;
 /** Minimal default consent profile for new connections: memory recall only until the owner opts in to more. */
 export const MINIMAL_INITIAL_OAUTH_SCOPES = ['memory:read'] as const;
 
+/** Sane opt-out defaults pre-checked on interactive consent screens (every write and collection access still requires explicit owner approval in Briand; public web publishing and chat history sync remain opt-in). */
+export const DEFAULT_CONSENT_OAUTH_SCOPES = [
+  'memory:read',
+  'memory:propose',
+  'module:read',
+  'module:prepare',
+  'apps:manage',
+  'offline_access',
+] as const;
+
 const SUPPORTED_SCOPE_SET = new Set<string>(OAUTH_SUPPORTED_SCOPES);
 
 export const ALLOWED_NATIVE_REDIRECT_SCHEMES = new Set([

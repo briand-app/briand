@@ -264,7 +264,14 @@ export function ConnectorPanel({
   const [enrollClientId, setEnrollClientId] = useState('claude-code');
   const [enrollDisplayName, setEnrollDisplayName] = useState('Claude Code');
   const [enrollModules, setEnrollModules] = useState<string[]>([]);
-  const [enrollScopes, setEnrollScopes] = useState<string[]>(['memory:read', 'offline_access']);
+  const [enrollScopes, setEnrollScopes] = useState<string[]>([
+    'memory:read',
+    'memory:propose',
+    'module:read',
+    'module:prepare',
+    'apps:manage',
+    'offline_access',
+  ]);
   const [enrollMemoryScopes, setEnrollMemoryScopes] = useState<string[]>(['fact', 'preference', 'decision', 'constraint']);
   const [enrollChallenge, setEnrollChallenge] = useState<WalletEnrollChallenge | null>(null);
   const [enrollSymbols, setEnrollSymbols] = useState<WalletEnrollSymbol[] | null>(null);
