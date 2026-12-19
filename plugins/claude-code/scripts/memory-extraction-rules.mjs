@@ -305,3 +305,90 @@ export function extractHookMemoryMarkers(rawUserText, options = {}) {
 
   return { markers, droppedCredentials };
 }
+
+/** Classifies the opening prefix of an oversized (>256 KiB) JSONL line so non-user lines are skipped immediately. */
+export function classifyLargeLinePrefix(prefix) {
+  if (/"isMeta"\s*:\s*true/.test(prefix) || /"isCompactSummary"\s*:\s*true/.test(prefix)) {
+    return 'skip';
+  }
+  const roleMatch = /"role"\s*:\s*"(assistant|system|tool|user)"/i.exec(prefix);
+  if (roleMatch) {
+    return roleMatch[1].toLowerCase() === 'user' ? 'user' : 'skip';
+  }
+  const typeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(prefix);
+  if (typeMatch) {
+    return typeMatch[1].toLowerCase() === 'user' ? 'unknown' : 'skip';
+  }
+  return 'unknown';
+}
+
+/**
+ * Memory-bounded extractor for JSONL lines exceeding 256 KiB.
+ * Extracts both `"text": "..."` blocks and string-valued `"content": "..."` literals
+ * (skipping array-valued `"content"` whose text blocks are scanned individually) while
+ * rejecting non-user records, meta entries, tool/image/document/thinking blocks, and
+ * capping extracted user text at `maxUserTextBytes`.
+ */
+export function extractUserTextFromLargeJsonlLine(lineText, maxUserTextBytes = 2 * 1024 * 1024) {
+  const head = lineText.slice(0, 2048);
+  if (/"isMeta"\s*:\s*true/.test(head) || /"isCompactSummary"\s*:\s*true/.test(head)) {
+    return { userText: undefined, clipped: false };
+  }
+  const roleMatches = [...lineText.matchAll(/"role"\s*:\s*"([^"]+)"/g)].map(m => m[1].toLowerCase());
+  const topTypeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(lineText.slice(0, 4096));
+  const declaredRole = roleMatches.find(r => r === 'user' || r === 'assistant' || r === 'system' || r === 'tool');
+  if (declaredRole && declaredRole !== 'user') {
+    return { userText: undefined, clipped: false };
+  }
+  if (!declaredRole && (!topTypeMatch || topTypeMatch[1].toLowerCase() !== 'user')) {
+    return { userText: undefined, clipped: false };
+  }
+
+  const textParts = [];
+  let totalBytes = 0;
+  let clipped = false;
+  const fieldRe = /"(text|content)"\s*:\s*"/g;
+  let match;
+  while ((match = fieldRe.exec(lineText)) !== null) {
+    const keyPos = match.index;
+    const keyName = match[1];
+    const quoteStart = fieldRe.lastIndex - 1;
+    const ctxBefore = lineText.slice(Math.max(0, keyPos - 160), keyPos);
+    if (/"type"\s*:\s*"(?:image|document|tool_result|tool_use|thinking)"/i.test(ctxBefore)) continue;
+    if (keyName === 'text') {
+      const ctxAround = lineText.slice(Math.max(0, keyPos - 60), Math.min(lineText.length, keyPos + 60));
+      if (/"source"\s*:\s*\{/.test(ctxAround)) continue;
+    }
+
+    let end = quoteStart + 1;
+    let escaped = false;
+    while (end < lineText.length) {
+      const ch = lineText[end];
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') break;
+      end += 1;
+    }
+    if (end >= lineText.length) break;
+    fieldRe.lastIndex = end + 1;
+
+    try {
+      const val = JSON.parse(lineText.slice(quoteStart, end + 1));
+      if (typeof val === 'string' && val.trim()) {
+        const valBytes = Buffer.byteLength(val, 'utf8');
+        if (totalBytes + valBytes > maxUserTextBytes) {
+          const allowed = Math.max(0, maxUserTextBytes - totalBytes);
+          if (allowed > 0) textParts.push(Buffer.from(val, 'utf8').subarray(0, allowed).toString('utf8'));
+          clipped = true;
+          break;
+        }
+        textParts.push(val.trim());
+        totalBytes += valBytes;
+      }
+    } catch {
+      /* Skip malformed string literal */
+    }
+  }
+  const joined = textParts.join('\n').trim();
+  return { userText: joined || undefined, clipped };
+}

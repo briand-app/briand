@@ -34,3 +34,8 @@ export function extractHookMemoryMarkers(
   rawUserText: string,
   options?: { maxMarkers?: number; includeNaturalLanguage?: boolean },
 ): HookMarkerExtractionResult;
+export function classifyLargeLinePrefix(prefix: string): 'skip' | 'user' | 'unknown';
+export function extractUserTextFromLargeJsonlLine(
+  lineText: string,
+  maxUserTextBytes?: number,
+): { userText: string | undefined; clipped: boolean };

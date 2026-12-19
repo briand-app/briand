@@ -33,10 +33,12 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import {
+  classifyLargeLinePrefix,
   computeHookItemIdempotencyKey,
   computeMarkerDigest,
   extractHookMemoryMarkers,
   extractUserTextFromInlineTranscript,
+  extractUserTextFromLargeJsonlLine,
   extractUserTextFromTranscriptEntry,
   MEMORY_CONTEXT_CLOSE_TAG,
   MEMORY_CONTEXT_OPEN_TAG,
@@ -150,40 +152,25 @@ function tryAcquireFileLock(lockPath, nowFn, staleMs) {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   const now = nowFn();
   const lockId = randomBytes(8).toString('hex');
-  try {
-    const fd = openSync(lockPath, 'wx', 0o600);
+  const first = tryAcquireFileLockOnce(lockPath, now, lockId, staleMs);
+  if (first) return first;
+  const existing = readJsonSafe(lockPath, null);
+  const expired =
+    !existing ||
+    typeof existing.expiresAt !== 'number' ||
+    existing.expiresAt <= now ||
+    typeof existing.startedAt !== 'number' ||
+    now - existing.startedAt >= staleMs ||
+    !isProcessAlive(existing.pid);
+  if (expired) {
     try {
-      const payload = JSON.stringify({
-        pid: process.pid,
-        lockId,
-        startedAt: now,
-        expiresAt: now + staleMs,
-      });
-      writeFileSync(fd, payload);
-    } finally {
-      closeSync(fd);
+      unlinkSync(lockPath);
+    } catch {
+      /* Lost stale-lock race; caller retries */
     }
-    return { lockPath, lockId };
-  } catch (err) {
-    if (err?.code !== 'EEXIST') throw err;
-    const existing = readJsonSafe(lockPath, null);
-    const expired =
-      !existing ||
-      typeof existing.expiresAt !== 'number' ||
-      existing.expiresAt <= now ||
-      typeof existing.startedAt !== 'number' ||
-      now - existing.startedAt >= staleMs ||
-      !isProcessAlive(existing.pid);
-    if (expired) {
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        /* Lost stale-lock race; caller retries */
-      }
-      return tryAcquireFileLockOnce(lockPath, now, lockId, staleMs);
-    }
-    return undefined;
+    return tryAcquireFileLockOnce(lockPath, now, lockId, staleMs);
   }
+  return undefined;
 }
 
 function tryAcquireFileLockOnce(lockPath, now, lockId, staleMs) {
@@ -477,105 +464,13 @@ export function formatInjectedMemoryContext(memories, maxChars = MAX_INJECTED_CO
   return { block, digest };
 }
 
-/**
- * Memory-bounded extractor for JSONL lines exceeding 256 KiB.
- * Avoids buffering binary/base64 image payloads while preserving user text blocks up to 2 MiB.
- * Returns `{ userText, clipped }`.
- */
-function extractUserTextFromLargeJsonlLine(lineText) {
-  // Fast non-user rejection if explicit non-user type/role/meta appears at top-level or message.role
-  if (
-    /"isMeta"\s*:\s*true/.test(lineText.slice(0, 2048)) ||
-    /"isCompactSummary"\s*:\s*true/.test(lineText.slice(0, 2048))
-  ) {
-    return { userText: undefined, clipped: false };
-  }
-  const roleMatches = [...lineText.matchAll(/"role"\s*:\s*"([^"]+)"/g)].map(m => m[1].toLowerCase());
-  const topTypeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(lineText.slice(0, 4096));
-  const declaredRole = roleMatches.find(r => r === 'user' || r === 'assistant' || r === 'system' || r === 'tool');
-  if (declaredRole && declaredRole !== 'user') {
-    return { userText: undefined, clipped: false };
-  }
-  if (!declaredRole && (!topTypeMatch || topTypeMatch[1].toLowerCase() !== 'user')) {
-    return { userText: undefined, clipped: false };
-  }
-
-  // Extract only `"type":"text","text":"..."` or `"text":"...","type":"text"` blocks without binary blobs.
-  const textParts = [];
-  let totalBytes = 0;
-  let clipped = false;
-  let idx = 0;
-  while (idx < lineText.length) {
-    const keyPos = lineText.indexOf('"text"', idx);
-    if (keyPos < 0) break;
-    idx = keyPos + 6;
-    // Skip whitespace & colon
-    let p = idx;
-    while (p < lineText.length && /\s/.test(lineText[p])) p += 1;
-    if (lineText[p] !== ':') continue;
-    p += 1;
-    while (p < lineText.length && /\s/.test(lineText[p])) p += 1;
-    if (lineText[p] !== '"') continue;
-    // Verify nearby block is not a tool_result or image payload
-    const ctxBefore = lineText.slice(Math.max(0, keyPos - 160), keyPos);
-    const ctxAfterStart = lineText.slice(Math.max(0, keyPos - 60), Math.min(lineText.length, keyPos + 60));
-    if (/"type"\s*:\s*"(?:image|document|tool_result|tool_use|thinking)"/i.test(ctxBefore)) continue;
-    if (/"source"\s*:\s*\{/.test(ctxAfterStart)) continue;
-    // Parse JSON string literal cleanly
-    let end = p + 1;
-    let escaped = false;
-    while (end < lineText.length) {
-      const ch = lineText[end];
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') break;
-      end += 1;
-    }
-    if (end >= lineText.length) break;
-    idx = end + 1;
-    try {
-      const val = JSON.parse(lineText.slice(p, end + 1));
-      if (typeof val === 'string' && val.trim()) {
-        const valBytes = Buffer.byteLength(val, 'utf8');
-        if (totalBytes + valBytes > MAX_USER_TEXT_BYTES) {
-          const allowed = Math.max(0, MAX_USER_TEXT_BYTES - totalBytes);
-          if (allowed > 0) textParts.push(Buffer.from(val, 'utf8').subarray(0, allowed).toString('utf8'));
-          clipped = true;
-          break;
-        }
-        textParts.push(val.trim());
-        totalBytes += valBytes;
-      }
-    } catch {
-      /* Skip malformed string literal */
-    }
-  }
-  const joined = textParts.join('\n').trim();
-  return { userText: joined || undefined, clipped };
-}
-
-function classifyLargeLinePrefix(prefix) {
-  if (/"isMeta"\s*:\s*true/.test(prefix) || /"isCompactSummary"\s*:\s*true/.test(prefix)) {
-    return 'skip';
-  }
-  const roleMatch = /"role"\s*:\s*"(assistant|system|tool|user)"/i.exec(prefix);
-  if (roleMatch) {
-    return roleMatch[1].toLowerCase() === 'user' ? 'user' : 'skip';
-  }
-  const typeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(prefix);
-  if (typeMatch) {
-    return typeMatch[1].toLowerCase() === 'user' ? 'unknown' : 'skip';
-  }
-  return 'unknown';
-}
-
 function parseCompletedLineRecord(rawLineText, lineStartOffset, lineEndOffset, isLargeLine) {
   const trimmed = rawLineText.trim();
   if (!trimmed) {
     return { lineStartOffset, lineEndOffset, userText: undefined, clipped: false };
   }
   if (isLargeLine) {
-    const res = extractUserTextFromLargeJsonlLine(trimmed);
+    const res = extractUserTextFromLargeJsonlLine(trimmed, MAX_USER_TEXT_BYTES);
     return { lineStartOffset, lineEndOffset, userText: res.userText, clipped: res.clipped };
   }
   try {
@@ -625,6 +520,7 @@ export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, prior
     let filePos = startOffset;
     let lineStartOffset = startOffset;
     let lineBytes = 0;
+    let bufferedUtf8Bytes = 0;
     let lineParts = [];
     let lineDecoder = new StringDecoder('utf8');
     let skippingLargeLine = false;
@@ -636,6 +532,7 @@ export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, prior
     const resetLineAccum = nextStart => {
       lineStartOffset = nextStart;
       lineBytes = 0;
+      bufferedUtf8Bytes = 0;
       lineParts = [];
       lineDecoder = new StringDecoder('utf8');
       skippingLargeLine = false;
@@ -654,27 +551,33 @@ export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, prior
         if (cls === 'skip') {
           skippingLargeLine = true;
           lineParts = [];
+          bufferedUtf8Bytes = 0;
           return;
         }
       }
       if (largeLineMode && userTextBudgetHit) return;
       if (largeLineMode) {
-        // Keep only non-base64 text segments safely capped at MAX_USER_TEXT_BYTES + headroom
+        // Keep only non-base64 text segments safely capped at MAX_USER_TEXT_BYTES + headroom in O(1)
         const decoded = lineDecoder.write(bufSlice);
-        // Drop huge base64 data runs inside large user image lines early
         const scrubbed = decoded.replace(/"data"\s*:\s*"[A-Za-z0-9+/=]{256,}"/g, '"data":""');
-        if (Buffer.byteLength(lineParts.join(''), 'utf8') + Buffer.byteLength(scrubbed, 'utf8') > MAX_USER_TEXT_BYTES + 256 * 1024) {
+        const scrubbedBytes = Buffer.byteLength(scrubbed, 'utf8');
+        if (bufferedUtf8Bytes + scrubbedBytes > MAX_USER_TEXT_BYTES + 256 * 1024) {
           const curStr = lineParts.join('') + scrubbed;
-          const partial = extractUserTextFromLargeJsonlLine(curStr);
-          lineParts = partial.userText ? [JSON.stringify({ role: 'user', content: partial.userText })] : [];
+          const partial = extractUserTextFromLargeJsonlLine(curStr, MAX_USER_TEXT_BYTES);
+          const compacted = partial.userText ? JSON.stringify({ role: 'user', content: partial.userText }) : '';
+          lineParts = compacted ? [compacted] : [];
+          bufferedUtf8Bytes = Buffer.byteLength(compacted, 'utf8');
           userTextBudgetHit = true;
           clippedAny = true;
           return;
         }
         lineParts.push(scrubbed);
+        bufferedUtf8Bytes += scrubbedBytes;
         return;
       }
-      lineParts.push(lineDecoder.write(bufSlice));
+      const decoded = lineDecoder.write(bufSlice);
+      lineParts.push(decoded);
+      bufferedUtf8Bytes += Buffer.byteLength(decoded, 'utf8');
     };
 
     while (filePos < stat.size) {
@@ -715,7 +618,7 @@ export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, prior
       const trailing = lineParts.join('').trim();
       if (trailing) {
         if (largeLineMode) {
-          const parsedLarge = extractUserTextFromLargeJsonlLine(trailing);
+          const parsedLarge = extractUserTextFromLargeJsonlLine(trailing, MAX_USER_TEXT_BYTES);
           if (parsedLarge.userText || trailing.endsWith('}')) {
             entries.push({
               lineStartOffset,
@@ -1077,6 +980,27 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
  * with deduplication before the 200-item cap, inter-line stop when a line would overflow
  * remaining space, and intra-line resume when a single line alone has >200 markers.
  */
+function appendMarkersToPending(sessionId, cur, markers, nowMs) {
+  const capturedSet = new Set(Array.isArray(cur?.capturedDigests) ? cur.capturedDigests : []);
+  const pending = Array.isArray(cur?.pendingProposals) ? [...cur.pendingProposals] : [];
+  const pendingKeys = new Set(pending.map(p => p.itemKey));
+  for (const m of markers) {
+    if (pending.length >= MAX_PENDING_PROPOSALS) break;
+    const itemKey = computeHookItemIdempotencyKey(sessionId, m.digest);
+    if (capturedSet.has(m.digest) || pendingKeys.has(itemKey)) continue;
+    pending.push({
+      itemKey,
+      digest: m.digest,
+      content: m.content,
+      category: m.category,
+      kind: m.kind,
+      ...(m.slotKey ? { slotKey: m.slotKey } : {}),
+    });
+    pendingKeys.add(itemKey);
+  }
+  return mergeSessionState(cur, { pendingProposals: pending, updatedAt: nowMs });
+}
+
 function enqueueMarkersFromEntries(sessionId, currentState, entries, nowMs) {
   const capturedSet = new Set(Array.isArray(currentState?.capturedDigests) ? currentState.capturedDigests : []);
   const pending = Array.isArray(currentState?.pendingProposals) ? [...currentState.pendingProposals] : [];
@@ -1368,26 +1292,7 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
           if (markers.length > 0) {
             await stateStore.updateSessionAtomic(
               sessionId,
-              cur => {
-                const capturedSet = new Set(Array.isArray(cur?.capturedDigests) ? cur.capturedDigests : []);
-                const pending = Array.isArray(cur?.pendingProposals) ? [...cur.pendingProposals] : [];
-                const pendingKeys = new Set(pending.map(p => p.itemKey));
-                for (const m of markers) {
-                  if (pending.length >= MAX_PENDING_PROPOSALS) break;
-                  const itemKey = computeHookItemIdempotencyKey(sessionId, m.digest);
-                  if (capturedSet.has(m.digest) || pendingKeys.has(itemKey)) continue;
-                  pending.push({
-                    itemKey,
-                    digest: m.digest,
-                    content: m.content,
-                    category: m.category,
-                    kind: m.kind,
-                    ...(m.slotKey ? { slotKey: m.slotKey } : {}),
-                  });
-                  pendingKeys.add(itemKey);
-                }
-                return mergeSessionState(cur, { pendingProposals: pending, updatedAt: nowFn() });
-              },
+              cur => appendMarkersToPending(sessionId, cur, markers, nowFn()),
               connectionKey,
             );
           }
@@ -1435,26 +1340,7 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
             const markers = extractHookMemoryMarkers(cleaned).markers;
             await stateStore.updateSessionAtomic(
               sessionId,
-              cur => {
-                const capturedSet = new Set(Array.isArray(cur?.capturedDigests) ? cur.capturedDigests : []);
-                const pending = Array.isArray(cur?.pendingProposals) ? [...cur.pendingProposals] : [];
-                const pendingKeys = new Set(pending.map(p => p.itemKey));
-                for (const m of markers) {
-                  if (pending.length >= MAX_PENDING_PROPOSALS) break;
-                  const itemKey = computeHookItemIdempotencyKey(sessionId, m.digest);
-                  if (capturedSet.has(m.digest) || pendingKeys.has(itemKey)) continue;
-                  pending.push({
-                    itemKey,
-                    digest: m.digest,
-                    content: m.content,
-                    category: m.category,
-                    kind: m.kind,
-                    ...(m.slotKey ? { slotKey: m.slotKey } : {}),
-                  });
-                  pendingKeys.add(itemKey);
-                }
-                return mergeSessionState(cur, { pendingProposals: pending, updatedAt: nowFn() });
-              },
+              cur => appendMarkersToPending(sessionId, cur, markers, nowFn()),
               connectionKey,
             );
           }
@@ -1834,22 +1720,7 @@ export async function runCli(args = process.argv.slice(2)) {
   }
 
   if (command === 'logout') {
-    const existing = readJsonSafe(authPath, null);
-    if (existing?.mcpUrl && existing?.clientId) {
-      await withExclusiveFileLock(
-        refreshLockPath(stateDir, existing.mcpUrl, existing.clientId),
-        () => {
-          for (const file of ['auth.json', 'recall-cache.json', 'hook-sessions.json']) {
-            try {
-              unlinkSync(join(stateDir, file));
-            } catch {
-              /* Ignore missing files */
-            }
-          }
-        },
-        { waitBudgetMs: 6_000 },
-      );
-    } else {
+    const clearHookFiles = () => {
       for (const file of ['auth.json', 'recall-cache.json', 'hook-sessions.json']) {
         try {
           unlinkSync(join(stateDir, file));
@@ -1857,6 +1728,16 @@ export async function runCli(args = process.argv.slice(2)) {
           /* Ignore missing files */
         }
       }
+    };
+    const existing = readJsonSafe(authPath, null);
+    if (existing?.mcpUrl && existing?.clientId) {
+      await withExclusiveFileLock(
+        refreshLockPath(stateDir, existing.mcpUrl, existing.clientId),
+        clearHookFiles,
+        { waitBudgetMs: 6_000 },
+      );
+    } else {
+      clearHookFiles();
     }
     console.log('Cleared Briand hook credentials and cache.');
     return 0;

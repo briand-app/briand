@@ -9,6 +9,7 @@ import {
   coordinateAccessTokenRefresh,
   flushPendingProposals,
   readTranscriptEntriesDelta,
+  readTranscriptJsonlDelta,
   runHookFromPayload,
 } from './scripts/briand-hooks.mjs';
 
@@ -430,6 +431,36 @@ test('durable queue handles 199+2 inter-line pause, 201 single-line intra-line r
     assert.equal(rateRes.nextRetryAt, now429 + 42_000);
     const state429 = JSON.parse(readFileSync(join(s3Dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-merge`];
     assert.equal(state429.nextRetryAt, now429 + 42_000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('large (>256 KiB) string-content user line extracts markers while oversized assistant/tool lines are skipped', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-hooks-large-str-'));
+  try {
+    const transcript = join(dir, 'large-str.jsonl');
+    const largeUser = JSON.stringify({
+      type: 'user',
+      role: 'user',
+      content: `${'x'.repeat(270 * 1024)}\nDecision: Use SQLite WAL mode for local queues.`,
+    });
+    const largeAssistant = JSON.stringify({
+      type: 'assistant',
+      role: 'assistant',
+      content: `${'y'.repeat(270 * 1024)}\nDecision: Assistant should never be captured.`,
+    });
+    const largeTool = JSON.stringify({
+      type: 'tool_result',
+      content: `${'z'.repeat(270 * 1024)}\nDecision: Tool result should never be captured.`,
+    });
+    writeFileSync(transcript, `${largeUser}\n${largeAssistant}\n${largeTool}\n`);
+
+    const delta = readTranscriptJsonlDelta(transcript, 0);
+    assert.equal(delta.messageCount, 1);
+    assert.match(delta.text, /Use SQLite WAL mode for local queues\./);
+    assert.doesNotMatch(delta.text, /Assistant should never be captured/);
+    assert.doesNotMatch(delta.text, /Tool result should never be captured/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

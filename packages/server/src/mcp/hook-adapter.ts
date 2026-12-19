@@ -12,9 +12,11 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
+  classifyLargeLinePrefix,
   computeMarkerDigest,
   extractHookMemoryMarkers,
   extractUserTextFromInlineTranscript,
+  extractUserTextFromLargeJsonlLine,
   extractUserTextFromTranscriptEntry,
   MEMORY_CONTEXT_CLOSE_TAG,
   MEMORY_CONTEXT_OPEN_TAG,
@@ -235,57 +237,6 @@ export class FileHookStateStore implements HookStateBackend {
   }
 }
 
-function extractUserTextFromLargeJsonlLine(lineText: string): string | undefined {
-  if (/"isMeta"\s*:\s*true/.test(lineText.slice(0, 2048)) || /"isCompactSummary"\s*:\s*true/.test(lineText.slice(0, 2048))) {
-    return undefined;
-  }
-  const roleMatches = [...lineText.matchAll(/"role"\s*:\s*"([^"]+)"/g)].map(m => m[1].toLowerCase());
-  const topTypeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(lineText.slice(0, 4096));
-  const declaredRole = roleMatches.find(r => r === 'user' || r === 'assistant' || r === 'system' || r === 'tool');
-  if (declaredRole && declaredRole !== 'user') return undefined;
-  if (!declaredRole && (!topTypeMatch || topTypeMatch[1].toLowerCase() !== 'user')) return undefined;
-  const parts: string[] = [];
-  let totalBytes = 0;
-  let idx = 0;
-  while (idx < lineText.length) {
-    const keyPos = lineText.indexOf('"text"', idx);
-    if (keyPos < 0) break;
-    idx = keyPos + 6;
-    let p = idx;
-    while (p < lineText.length && /\s/.test(lineText[p])) p += 1;
-    if (lineText[p] !== ':') continue;
-    p += 1;
-    while (p < lineText.length && /\s/.test(lineText[p])) p += 1;
-    if (lineText[p] !== '"') continue;
-    const ctxBefore = lineText.slice(Math.max(0, keyPos - 160), keyPos);
-    if (/"type"\s*:\s*"(?:image|document|tool_result|tool_use|thinking)"/i.test(ctxBefore)) continue;
-    let end = p + 1;
-    let escaped = false;
-    while (end < lineText.length) {
-      const ch = lineText[end];
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') break;
-      end += 1;
-    }
-    if (end >= lineText.length) break;
-    idx = end + 1;
-    try {
-      const val = JSON.parse(lineText.slice(p, end + 1));
-      if (typeof val === 'string' && val.trim()) {
-        const valBytes = Buffer.byteLength(val, 'utf8');
-        if (totalBytes + valBytes > MAX_USER_TEXT_BYTES) break;
-        parts.push(val.trim());
-        totalBytes += valBytes;
-      }
-    } catch {
-      // Ignore malformed literal
-    }
-  }
-  const joined = parts.join('\n').trim();
-  return joined || undefined;
-}
-
 /**
  * Incrementally streams new complete JSONL lines from a Claude Code `transcript_path`
  * starting at `fromOffset` bytes in 64 KiB chunks, extracting strictly user-authored text.
@@ -311,18 +262,22 @@ export function readTranscriptJsonlDelta(
     let filePos = startOffset;
     let lineStartOffset = startOffset;
     let lineBytes = 0;
+    let bufferedUtf8Bytes = 0;
     let lineParts: string[] = [];
     let lineDecoder = new StringDecoder('utf8');
     let largeLineMode = false;
     let skippingLargeLine = false;
+    let userTextBudgetHit = false;
 
     const resetLine = (nextStart: number) => {
       lineStartOffset = nextStart;
       lineBytes = 0;
+      bufferedUtf8Bytes = 0;
       lineParts = [];
       lineDecoder = new StringDecoder('utf8');
       largeLineMode = false;
       skippingLargeLine = false;
+      userTextBudgetHit = false;
     };
 
     const pushSlice = (slice: Buffer) => {
@@ -331,17 +286,31 @@ export function readTranscriptJsonlDelta(
       if (!largeLineMode && lineBytes > LARGE_LINE_BYTES) {
         largeLineMode = true;
         const prefix = lineParts.join('').slice(0, 4096);
-        if (/"isMeta"\s*:\s*true|\"isCompactSummary\"\s*:\s*true/.test(prefix) || /"role"\s*:\s*"(?:assistant|system|tool)"/i.test(prefix) || /"type"\s*:\s*"(?:summary|system|assistant|tool|tool_result)"/i.test(prefix)) {
+        if (classifyLargeLinePrefix(prefix) === 'skip') {
           skippingLargeLine = true;
           lineParts = [];
+          bufferedUtf8Bytes = 0;
           return;
         }
       }
+      if (largeLineMode && userTextBudgetHit) return;
       const decoded = lineDecoder.write(slice);
       if (largeLineMode) {
-        lineParts.push(decoded.replace(/"data"\s*:\s*"[A-Za-z0-9+/=]{256,}"/g, '"data":""'));
+        const scrubbed = decoded.replace(/"data"\s*:\s*"[A-Za-z0-9+/=]{256,}"/g, '"data":""');
+        const scrubbedBytes = Buffer.byteLength(scrubbed, 'utf8');
+        if (bufferedUtf8Bytes + scrubbedBytes > MAX_USER_TEXT_BYTES + 256 * 1024) {
+          const partial = extractUserTextFromLargeJsonlLine(lineParts.join('') + scrubbed, MAX_USER_TEXT_BYTES);
+          const compacted = partial.userText ? JSON.stringify({ role: 'user', content: partial.userText }) : '';
+          lineParts = compacted ? [compacted] : [];
+          bufferedUtf8Bytes = Buffer.byteLength(compacted, 'utf8');
+          userTextBudgetHit = true;
+          return;
+        }
+        lineParts.push(scrubbed);
+        bufferedUtf8Bytes += scrubbedBytes;
       } else {
         lineParts.push(decoded);
+        bufferedUtf8Bytes += Buffer.byteLength(decoded, 'utf8');
       }
     };
 
@@ -365,7 +334,7 @@ export function readTranscriptJsonlDelta(
             const raw = lineParts.join('').trim();
             if (raw) {
               if (largeLineMode) {
-                const msg = extractUserTextFromLargeJsonlLine(raw);
+                const msg = extractUserTextFromLargeJsonlLine(raw, MAX_USER_TEXT_BYTES).userText;
                 if (msg) extracted.push(msg);
               } else {
                 try {
@@ -391,7 +360,7 @@ export function readTranscriptJsonlDelta(
       const trailing = lineParts.join('').trim();
       if (trailing) {
         if (largeLineMode) {
-          const msg = extractUserTextFromLargeJsonlLine(trailing);
+          const msg = extractUserTextFromLargeJsonlLine(trailing, MAX_USER_TEXT_BYTES).userText;
           if (msg || trailing.endsWith('}')) {
             if (msg) extracted.push(msg);
             nextOffset = stat.size;
