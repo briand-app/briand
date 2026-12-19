@@ -421,20 +421,30 @@ const SHARED_STYLES = `
     outline: 2px solid var(--indigo); outline-offset: 2px;
   }
   [hidden] { display: none !important; }
+  .action-card[data-stage="open"] .stage-popup,
   .action-card[data-stage="open"] .stage-symbols,
   .action-card[data-stage="open"] .stage-verified,
   .action-card[data-stage="open"] .stage-terminal { display: none; }
+  .action-card[data-stage="popup"] .stage-open,
+  .action-card[data-stage="popup"] .stage-symbols,
+  .action-card[data-stage="popup"] .stage-verified,
+  .action-card[data-stage="popup"] .stage-terminal { display: none; }
   .action-card[data-stage="symbols"] .stage-open,
+  .action-card[data-stage="symbols"] .stage-popup,
   .action-card[data-stage="symbols"] .stage-verified,
   .action-card[data-stage="symbols"] .stage-terminal { display: none; }
-  .action-card[data-stage="verified"] .steps,
   .action-card[data-stage="verified"] .stage-open,
+  .action-card[data-stage="verified"] .stage-popup,
   .action-card[data-stage="verified"] .stage-symbols,
   .action-card[data-stage="verified"] .stage-terminal { display: none; }
-  .action-card[data-stage="terminal"] .steps,
   .action-card[data-stage="terminal"] .stage-open,
+  .action-card[data-stage="terminal"] .stage-popup,
   .action-card[data-stage="terminal"] .stage-symbols,
   .action-card[data-stage="terminal"] .stage-verified { display: none; }
+  .inline-note {
+    margin: .72rem 0 0; font-size: .82rem; color: var(--pill-ink); background: var(--pill-bg);
+    border: 1px solid var(--line-strong); border-radius: 10px; padding: .5rem .72rem;
+  }
   @media (max-width: 440px) {
     body { padding: 1rem .75rem 2rem; }
     main { padding: 1.35rem 1.15rem 1.25rem; border-radius: 16px; }
@@ -591,6 +601,7 @@ export function renderOAuthAuthorizeHtml(params: {
   redirectUri?: string;
   allLoopbackRedirects?: boolean;
   walletUri?: string;
+  walletOrigin?: string;
   walletApproved?: boolean;
   verificationSymbols?: ReadonlyArray<{ id: number; emoji: string; label: string }>;
   requestedScopes: string[];
@@ -605,6 +616,17 @@ export function renderOAuthAuthorizeHtml(params: {
   const safeName = escapeHtml(params.displayName);
   const safeTx = escapeHtml(params.transactionId);
   const safeWalletUri = params.walletUri ? escapeHtml(params.walletUri) : '';
+  const popupWalletOrigin = (() => {
+    if (!params.walletOrigin) return '';
+    try {
+      return new URL(params.walletOrigin).origin;
+    } catch {
+      return '';
+    }
+  })();
+  const popupWalletUrl = popupWalletOrigin
+    ? new URL('/dweb-connect', popupWalletOrigin).toString()
+    : '';
   const safeOrigin = params.verifiedOrigin ? escapeHtml(params.verifiedOrigin) : '';
   const redirectHost = formatRedirectHost(params.redirectUri);
   const safeRedirectHost = redirectHost ? escapeHtml(redirectHost) : '';
@@ -742,20 +764,27 @@ export function renderOAuthAuthorizeHtml(params: {
       </section>
 
       <section id="action-card" class="action-card" data-stage="${initialStage}" aria-live="polite">
-        <div class="steps" aria-hidden="true">
-          <span id="step-open-chip" class="step-chip${initialStage === 'open' ? ' is-active' : ''}"><span class="step-num">1</span> Open wallet</span>
-          <span class="step-sep">·</span>
-          <span id="step-symbols-chip" class="step-chip${initialStage === 'symbols' ? ' is-active' : ''}"><span class="step-num">2</span> Match 3 symbols</span>
-        </div>
-
         <div class="stage-open">
           ${
-            safeWalletUri
-              ? `<p class="action-text">Open your Enbox Wallet to verify it’s you and finish connecting ${safeName}.</p>
+            popupWalletUrl
+              ? `<p class="action-text">Approve this connection in your Enbox Wallet.</p>
+          <button class="btn btn-full" id="open-wallet-btn" type="button">Open Enbox Wallet</button>
+          ${safeWalletUri ? `<noscript><p class="utility-row"><a class="link-btn" href="${safeWalletUri}" target="_blank" rel="noopener noreferrer">Open Enbox Wallet</a></p></noscript>` : ''}
+          <p id="popup-blocked-note" class="inline-note" hidden>Pop-up was blocked — allow pop-ups to approve in this browser${safeWalletUri ? `, or <a class="link-btn" id="relay-tab-btn" href="${safeWalletUri}" target="_blank" rel="noopener noreferrer">open in a new tab</a>.` : '.'}</p>
+          <p id="popup-closed-note" class="inline-note" hidden>Wallet window closed before connecting. Click Open Enbox Wallet to try again.</p>
+          ${safeWalletUri ? `<p class="utility-row"><span>Wallet on another browser or phone?</span><button class="link-btn" id="copy-wallet-btn" type="button">Copy wallet link</button></p>` : ''}`
+              : safeWalletUri
+                ? `<p class="action-text">Approve this connection in your Enbox Wallet.</p>
           <a class="btn btn-full" id="open-wallet-btn" href="${safeWalletUri}" target="_blank" rel="noopener noreferrer">Open Enbox Wallet</a>
           <p class="utility-row"><span>Using another browser or phone?</span><button class="link-btn" id="copy-wallet-btn" type="button">Copy wallet link</button></p>`
-              : `<p class="action-text">Approve this request in the Enbox Wallet window you already opened.</p>`
+                : `<p class="action-text">Approve this request in the Enbox Wallet window you already opened.</p>`
           }
+        </div>
+
+        <div class="stage-popup">
+          <p class="action-text">Approve the request in the Enbox Wallet window.</p>
+          <div><span id="popup-status" class="status-pill">Waiting for Enbox Wallet…</span></div>
+          <p class="utility-row"><span>Window closed or wallet elsewhere?</span><button class="link-btn" id="reopen-popup-btn" type="button">Reopen wallet</button>${safeWalletUri ? `<span>·</span><button class="link-btn" id="copy-popup-fallback-btn" type="button">Copy wallet link</button>` : ''}</p>
         </div>
 
         <div class="stage-symbols">
@@ -763,7 +792,7 @@ export function renderOAuthAuthorizeHtml(params: {
           <ul id="verify-symbols" class="symbol-grid" aria-label="Verification symbols">${symbolsHtml}</ul>
           ${
             safeWalletUri
-              ? `<p class="utility-row"><span>Wallet closed?</span><a class="link-btn" id="reopen-wallet-btn" href="${safeWalletUri}" target="_blank" rel="noopener noreferrer">Reopen wallet</a><span>·</span><button class="link-btn" id="copy-wallet-fallback-btn" type="button">Copy link</button></p>`
+              ? `<p class="utility-row"><span>Need the link again?</span><button class="link-btn" id="copy-wallet-fallback-btn" type="button">Copy link</button>${popupWalletUrl ? `<span>·</span><button class="link-btn" id="symbols-popup-btn" type="button">Approve in this browser</button>` : `<span>·</span><a class="link-btn" id="reopen-wallet-btn" href="${safeWalletUri}" target="_blank" rel="noopener noreferrer">Reopen wallet</a>`}</p>`
               : ''
           }
         </div>
@@ -790,18 +819,24 @@ export function renderOAuthAuthorizeHtml(params: {
       var txId = ${safeInlineJson(params.transactionId)};
       var appName = ${safeInlineJson(params.displayName)};
       var walletUri = ${safeInlineJson(params.walletUri ?? '')};
+      var popupWalletOrigin = ${safeInlineJson(popupWalletOrigin)};
+      var popupWalletUrl = ${safeInlineJson(popupWalletUrl)};
       var requestedScopes = ${safeInlineJson(params.requestedScopes)};
       var scopeLabels = ${safeInlineJson(OAUTH_SCOPE_LABELS)};
       var recommendedScopes = ${safeInlineJson([...DEFAULT_CONSENT_OAUTH_SCOPES])};
       var readOnlyScopes = ${safeInlineJson([...READ_ONLY_CONSENT_OAUTH_SCOPES])};
       var isUpgradePage = ${isUpgrade ? 'true' : 'false'};
       var actionCard = document.getElementById('action-card');
-      var stepOpenChip = document.getElementById('step-open-chip');
-      var stepSymbolsChip = document.getElementById('step-symbols-chip');
       var openBtn = document.getElementById('open-wallet-btn');
       var reopenBtn = document.getElementById('reopen-wallet-btn');
+      var reopenPopupBtn = document.getElementById('reopen-popup-btn');
+      var symbolsPopupBtn = document.getElementById('symbols-popup-btn');
       var copyBtn = document.getElementById('copy-wallet-btn');
+      var copyPopupFallbackBtn = document.getElementById('copy-popup-fallback-btn');
       var copyFallbackBtn = document.getElementById('copy-wallet-fallback-btn');
+      var popupStatusEl = document.getElementById('popup-status');
+      var popupBlockedNote = document.getElementById('popup-blocked-note');
+      var popupClosedNote = document.getElementById('popup-closed-note');
       var statusEl = document.getElementById('wallet-status');
       var verifiedText = document.getElementById('verified-text');
       var terminalPill = document.getElementById('terminal-pill');
@@ -821,13 +856,25 @@ export function renderOAuthAuthorizeHtml(params: {
       var upgradePrefilled = ${isUpgrade ? 'true' : 'false'};
       var consentEdited = false;
       var submitted = false;
+      var popupWin = null;
+      var popupHelloTimer = null;
+      var popupClosedTimer = null;
+      var popupGraceTimer = null;
+      var popupLoaded = false;
+      var popupSettled = false;
+      var popupMsgHandler = null;
+      var popupSessionId = 0;
+
+      var DWEB_HELLO = 'enbox-connect-hello';
+      var DWEB_LOADED = 'enbox-connect-loaded';
+      var DWEB_REQUEST = 'enbox-connect-request';
+      var DWEB_RESPONSE = 'enbox-connect-response';
+      var DWEB_ACK = 'enbox-connect-ack';
 
       function setStage(stage) {
         if (!actionCard) return;
         actionCard.dataset.stage = stage;
-        if (stepOpenChip) stepOpenChip.className = 'step-chip' + (stage === 'open' ? ' is-active' : '');
-        if (stepSymbolsChip) stepSymbolsChip.className = 'step-chip' + (stage === 'symbols' ? ' is-active' : '');
-        if (statusEl && (stage === 'verified' || stage === 'terminal')) statusEl.hidden = true;
+        if (statusEl && stage !== 'symbols' && stage !== 'open') statusEl.hidden = true;
       }
 
       function currentScopes() {
@@ -1015,8 +1062,27 @@ export function renderOAuthAuthorizeHtml(params: {
         return changed;
       }
 
+      function cleanupPopup(closeWindow) {
+        popupSessionId += 1;
+        if (popupHelloTimer) { clearInterval(popupHelloTimer); popupHelloTimer = null; }
+        if (popupClosedTimer) { clearInterval(popupClosedTimer); popupClosedTimer = null; }
+        if (popupGraceTimer) { clearTimeout(popupGraceTimer); popupGraceTimer = null; }
+        if (popupMsgHandler) {
+          window.removeEventListener('message', popupMsgHandler);
+          popupMsgHandler = null;
+        }
+        var win = popupWin;
+        popupWin = null;
+        popupLoaded = false;
+        popupSettled = true;
+        if (closeWindow && win) {
+          try { if (!win.closed) win.close(); } catch (e) {}
+        }
+      }
+
       function renderSymbols(symbols) {
         if (!symbolsEl || !Array.isArray(symbols) || symbols.length !== 3) return;
+        cleanupPopup(false);
         symbolsEl.textContent = '';
         for (var i = 0; i < symbols.length; i++) {
           var item = symbols[i];
@@ -1042,6 +1108,7 @@ export function renderOAuthAuthorizeHtml(params: {
       }
 
       function showTerminal(title, message) {
+        cleanupPopup(false);
         setStage('terminal');
         if (terminalPill) terminalPill.textContent = title;
         if (terminalText) terminalText.textContent = message;
@@ -1059,7 +1126,7 @@ export function renderOAuthAuthorizeHtml(params: {
         formEl.submit();
       }
 
-      function openWalletPopup(ev) {
+      function openRelayPopup(ev) {
         if (!walletUri) return;
         if (statusEl && !ready) {
           statusEl.hidden = false;
@@ -1067,22 +1134,204 @@ export function renderOAuthAuthorizeHtml(params: {
           statusEl.textContent = 'Waiting for Enbox Wallet…';
         }
         try {
-          var w = 480, h = 680;
-          var left = Math.max(0, Math.round((window.screen.width - w) / 2));
-          var top = Math.max(0, Math.round((window.screen.height - h) / 2));
+          var w = 500, h = 700;
+          var left = Math.max(0, Math.round((window.screenX || 0) + ((window.outerWidth || window.screen.width) - w) / 2));
+          var top = Math.max(0, Math.round((window.screenY || 0) + ((window.outerHeight || window.screen.height) - h) / 2));
           var popup = window.open(walletUri, 'enbox_wallet_oauth', 'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top);
           if (popup) ev.preventDefault();
         } catch (e) {}
+      }
+
+      function startSameBrowserPopup() {
+        if (!popupWalletUrl || !popupWalletOrigin || ready) return;
+        cleanupPopup(true);
+        if (popupBlockedNote) popupBlockedNote.hidden = true;
+        if (popupClosedNote) popupClosedNote.hidden = true;
+        if (statusEl) statusEl.hidden = true;
+        popupSettled = false;
+        popupLoaded = false;
+        var session = popupSessionId;
+
+        var onMessage = function(event) {
+          if (session !== popupSessionId || popupSettled) return;
+          if (!popupWin || event.origin !== popupWalletOrigin || event.source !== popupWin) return;
+          var msg = event.data;
+          if (!msg || typeof msg !== 'object') return;
+
+          if (msg.type === DWEB_LOADED && !popupLoaded) {
+            if (msg.walletOrigin !== popupWalletOrigin || !msg.walletEpk || typeof msg.walletEpk !== 'object') return;
+            popupLoaded = true;
+            if (popupHelloTimer) { clearInterval(popupHelloTimer); popupHelloTimer = null; }
+            if (popupStatusEl) {
+              popupStatusEl.className = 'status-pill';
+              popupStatusEl.textContent = 'Connecting to Enbox Wallet…';
+            }
+            var targetWin = popupWin;
+            fetch('/oauth/authorize/' + encodeURIComponent(txId) + '/popup-request', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ walletEpk: msg.walletEpk, walletOrigin: msg.walletOrigin }),
+            })
+              .then(function(r) {
+                return r.json().then(function(body) { return { ok: r.ok, body: body }; });
+              })
+              .then(function(res) {
+                if (session !== popupSessionId || popupSettled) return;
+                if (!res.ok || !res.body || typeof res.body.jwe !== 'string') {
+                  cleanupPopup(true);
+                  setStage('open');
+                  if (popupClosedNote) {
+                    popupClosedNote.hidden = false;
+                    popupClosedNote.textContent = (res.body && res.body.error_description) || 'Could not reach Enbox Wallet. Try again or copy the wallet link.';
+                  }
+                  return;
+                }
+                if (targetWin && !targetWin.closed) {
+                  targetWin.postMessage({ type: DWEB_REQUEST, jwe: res.body.jwe }, popupWalletOrigin);
+                }
+                if (popupStatusEl) {
+                  popupStatusEl.className = 'status-pill';
+                  popupStatusEl.textContent = 'Approve in the Enbox Wallet window…';
+                }
+              })
+              .catch(function() {
+                if (session !== popupSessionId || popupSettled) return;
+                cleanupPopup(true);
+                setStage('open');
+                if (popupClosedNote) {
+                  popupClosedNote.hidden = false;
+                  popupClosedNote.textContent = 'Could not reach Briand to prepare the wallet request. Please try again.';
+                }
+              });
+            return;
+          }
+
+          if (msg.type === DWEB_RESPONSE) {
+            if (typeof msg.payload !== 'string') return;
+            popupSettled = true;
+            if (popupHelloTimer) { clearInterval(popupHelloTimer); popupHelloTimer = null; }
+            if (popupClosedTimer) { clearInterval(popupClosedTimer); popupClosedTimer = null; }
+            if (popupGraceTimer) { clearTimeout(popupGraceTimer); popupGraceTimer = null; }
+            var ackWin = popupWin;
+            if (popupMsgHandler) {
+              window.removeEventListener('message', popupMsgHandler);
+              popupMsgHandler = null;
+            }
+            if (popupStatusEl) {
+              popupStatusEl.className = 'status-pill';
+              popupStatusEl.textContent = 'Verifying wallet approval…';
+            }
+            fetch('/oauth/authorize/' + encodeURIComponent(txId) + '/popup-response', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ payload: msg.payload }),
+            })
+              .then(function(r) {
+                return r.json().then(function(body) { return { ok: r.ok, body: body }; });
+              })
+              .then(function(res) {
+                if (session !== popupSessionId) return;
+                if (!res.ok) {
+                  setStage('open');
+                  if (popupClosedNote) {
+                    popupClosedNote.hidden = false;
+                    popupClosedNote.textContent = (res.body && res.body.error_description) || 'Could not verify wallet approval. Please try again.';
+                  }
+                  return;
+                }
+                if (res.body && res.body.denied) {
+                  try { if (ackWin && !ackWin.closed) ackWin.close(); } catch (e) {}
+                  showTerminal('Request cancelled', 'Cancelled in Enbox Wallet. Close this tab and try again from ' + appName + '.');
+                  return;
+                }
+                try {
+                  if (ackWin && !ackWin.closed) {
+                    ackWin.postMessage({ type: DWEB_ACK }, popupWalletOrigin);
+                  }
+                } catch (e) {}
+                popupWin = null;
+                pollStatusOnce();
+              })
+              .catch(function() {
+                if (session !== popupSessionId) return;
+                setStage('open');
+                if (popupClosedNote) {
+                  popupClosedNote.hidden = false;
+                  popupClosedNote.textContent = 'Could not finish verification. Please try again.';
+                }
+              });
+          }
+        };
+
+        popupMsgHandler = onMessage;
+        window.addEventListener('message', onMessage);
+
+        var w = 500, h = 700;
+        var left = Math.max(0, Math.round((window.screenX || 0) + ((window.outerWidth || window.screen.width) - w) / 2));
+        var top = Math.max(0, Math.round((window.screenY || 0) + ((window.outerHeight || window.screen.height) - h) / 2));
+        var features = 'width=' + w + ',height=' + h + ',menubar=no,toolbar=no,location=no,status=no,left=' + left + ',top=' + top;
+        var opened = null;
+        try {
+          opened = window.open(popupWalletUrl, 'enbox-dweb-connect', features);
+        } catch (e) {
+          opened = null;
+        }
+        if (!opened) {
+          cleanupPopup(false);
+          setStage('open');
+          if (popupBlockedNote) popupBlockedNote.hidden = false;
+          return;
+        }
+        popupWin = opened;
+        setStage('popup');
+        if (popupStatusEl) {
+          popupStatusEl.className = 'status-pill';
+          popupStatusEl.textContent = 'Waiting for Enbox Wallet…';
+        }
+
+        popupHelloTimer = setInterval(function() {
+          if (session !== popupSessionId || popupSettled || popupLoaded || !popupWin || popupWin.closed) {
+            if (popupHelloTimer) { clearInterval(popupHelloTimer); popupHelloTimer = null; }
+            return;
+          }
+          try {
+            popupWin.postMessage({ type: DWEB_HELLO }, popupWalletOrigin);
+          } catch (e) {}
+        }, 200);
+
+        popupClosedTimer = setInterval(function() {
+          if (session !== popupSessionId || popupSettled || !popupWin || !popupWin.closed) return;
+          if (popupClosedTimer) { clearInterval(popupClosedTimer); popupClosedTimer = null; }
+          if (!popupLoaded) {
+            cleanupPopup(false);
+            setStage('open');
+            if (popupClosedNote) {
+              popupClosedNote.hidden = false;
+              popupClosedNote.textContent = 'Wallet window closed before connecting. Click Open Enbox Wallet to try again.';
+            }
+            return;
+          }
+          popupGraceTimer = setTimeout(function() {
+            if (session !== popupSessionId || popupSettled) return;
+            cleanupPopup(false);
+            setStage('open');
+            if (popupClosedNote) {
+              popupClosedNote.hidden = false;
+              popupClosedNote.textContent = 'Wallet window closed before approving. Click Open Enbox Wallet to try again.';
+            }
+          }, 1500);
+        }, 500);
       }
 
       function copyWalletLink(btn, idleText) {
         if (!walletUri || !btn) return;
         function markCopied() {
           btn.textContent = 'Copied link';
-          if (statusEl && !ready) {
-            statusEl.hidden = false;
-            statusEl.className = 'status-pill';
-            statusEl.textContent = 'Open the link in your wallet browser to continue…';
+          var targetStatus = (actionCard && actionCard.dataset.stage === 'popup' && popupStatusEl) ? popupStatusEl : statusEl;
+          if (targetStatus && !ready) {
+            targetStatus.hidden = false;
+            targetStatus.className = 'status-pill';
+            targetStatus.textContent = 'Open the link in your wallet browser to continue…';
           }
           setTimeout(function() { btn.textContent = idleText; }, 2200);
         }
@@ -1102,10 +1351,11 @@ export function renderOAuthAuthorizeHtml(params: {
               return;
             }
           } catch (e) {}
-          if (statusEl && !ready) {
-            statusEl.hidden = false;
-            statusEl.className = 'status-pill is-denied';
-            statusEl.textContent = 'Could not copy automatically — right-click the wallet link to copy it.';
+          var targetStatus = (actionCard && actionCard.dataset.stage === 'popup' && popupStatusEl) ? popupStatusEl : statusEl;
+          if (targetStatus && !ready) {
+            targetStatus.hidden = false;
+            targetStatus.className = 'status-pill is-denied';
+            targetStatus.textContent = 'Could not copy automatically — right-click the wallet link to copy it.';
           }
         }
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1115,9 +1365,15 @@ export function renderOAuthAuthorizeHtml(params: {
         }
       }
 
-      if (openBtn) openBtn.addEventListener('click', openWalletPopup);
-      if (reopenBtn) reopenBtn.addEventListener('click', openWalletPopup);
+      if (openBtn) {
+        if (popupWalletUrl) openBtn.addEventListener('click', startSameBrowserPopup);
+        else openBtn.addEventListener('click', openRelayPopup);
+      }
+      if (reopenPopupBtn) reopenPopupBtn.addEventListener('click', startSameBrowserPopup);
+      if (symbolsPopupBtn) symbolsPopupBtn.addEventListener('click', startSameBrowserPopup);
+      if (reopenBtn) reopenBtn.addEventListener('click', openRelayPopup);
       if (copyBtn) copyBtn.addEventListener('click', function() { copyWalletLink(copyBtn, 'Copy wallet link'); });
+      if (copyPopupFallbackBtn) copyPopupFallbackBtn.addEventListener('click', function() { copyWalletLink(copyPopupFallbackBtn, 'Copy wallet link'); });
       if (copyFallbackBtn) copyFallbackBtn.addEventListener('click', function() { copyWalletLink(copyFallbackBtn, 'Copy link'); });
 
       if (formEl) {
@@ -1130,49 +1386,56 @@ export function renderOAuthAuthorizeHtml(params: {
         });
       }
 
-      if (!ready) {
-        var timer = setInterval(function() {
-          fetch('/oauth/authorize/' + encodeURIComponent(txId) + '/status')
-            .then(function(r) { return r.ok ? r.json() : null; })
-            .then(function(data) {
-              if (!data) return;
-              if (Array.isArray(data.verification_symbols) && data.verification_symbols.length === 3 && !ready) {
-                renderSymbols(data.verification_symbols);
-              }
-              if (data.has_wallet_response && !ready) {
-                ready = true;
-                clearInterval(timer);
-                setStage('verified');
-                if (data.is_upgrade && Array.isArray(data.prefill_scopes) && !upgradePrefilled && !consentEdited) {
-                  var changed = applyUpgradePrefill(data.prefill_scopes, data.existing_memory_scopes);
-                  if (changed) {
-                    if (advancedEl) advancedEl.open = true;
-                    if (verifiedText) {
-                      verifiedText.textContent = 'Review the updated permissions above, then continue to ' + appName + '.';
-                    }
-                    if (submitBtn) {
-                      submitBtn.hidden = false;
-                      submitBtn.disabled = false;
-                    }
-                    return;
+      window.addEventListener('pagehide', function() { cleanupPopup(false); });
+
+      var pollTimer = null;
+      function pollStatusOnce() {
+        if (ready) return;
+        fetch('/oauth/authorize/' + encodeURIComponent(txId) + '/status')
+          .then(function(r) { return r.ok ? r.json() : null; })
+          .then(function(data) {
+            if (!data) return;
+            if (Array.isArray(data.verification_symbols) && data.verification_symbols.length === 3 && !ready) {
+              renderSymbols(data.verification_symbols);
+            }
+            if (data.has_wallet_response && !ready) {
+              ready = true;
+              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              cleanupPopup(false);
+              setStage('verified');
+              if (data.is_upgrade && Array.isArray(data.prefill_scopes) && !upgradePrefilled && !consentEdited) {
+                var changed = applyUpgradePrefill(data.prefill_scopes, data.existing_memory_scopes);
+                if (changed) {
+                  if (advancedEl) advancedEl.open = true;
+                  if (verifiedText) {
+                    verifiedText.textContent = 'Review the updated permissions above, then continue to ' + appName + '.';
                   }
+                  if (submitBtn) {
+                    submitBtn.hidden = false;
+                    submitBtn.disabled = false;
+                  }
+                  return;
                 }
-                if (verifiedText) {
-                  verifiedText.textContent = 'Approved in Enbox Wallet — connecting to ' + appName + '…';
-                }
-                submitCompletion();
-              } else if (data.status === 'cancelled' || data.status === 'failed') {
-                clearInterval(timer);
-                showTerminal('Request cancelled', 'Cancelled in Enbox Wallet. Close this tab and try again from ' + appName + '.');
-              } else if (data.status === 'expired' || data.status === 'exhausted') {
-                clearInterval(timer);
-                showTerminal('Request expired', 'This sign-in link expired. Close this tab and start again from ' + appName + '.');
-              } else if (data.status === 'completed') {
-                clearInterval(timer);
               }
-            })
-            .catch(function() {});
-        }, 1200);
+              if (verifiedText) {
+                verifiedText.textContent = 'Approved in Enbox Wallet — connecting to ' + appName + '…';
+              }
+              submitCompletion();
+            } else if (data.status === 'cancelled' || data.status === 'failed') {
+              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              showTerminal('Request cancelled', 'Cancelled in Enbox Wallet. Close this tab and try again from ' + appName + '.');
+            } else if (data.status === 'expired' || data.status === 'exhausted') {
+              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              showTerminal('Request expired', 'This sign-in link expired. Close this tab and start again from ' + appName + '.');
+            } else if (data.status === 'completed') {
+              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            }
+          })
+          .catch(function() {});
+      }
+
+      if (!ready) {
+        pollTimer = setInterval(pollStatusOnce, 1200);
       }
     })();
   </script>

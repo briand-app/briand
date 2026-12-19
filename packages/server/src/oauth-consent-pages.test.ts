@@ -17,9 +17,15 @@ const BASE_AUTHORIZE = {
 };
 
 test('renderOAuthAuthorizeHtml renders calm single-focus open stage with collapsed advanced drawer and presets', () => {
-  const html = renderOAuthAuthorizeHtml(BASE_AUTHORIZE);
+  const html = renderOAuthAuthorizeHtml({
+    ...BASE_AUTHORIZE,
+    walletOrigin: 'https://wallet.enbox.id',
+  });
   assert.match(html, /id="action-card" class="action-card" data-stage="open"/);
-  assert.match(html, /id="open-wallet-btn"/);
+  assert.match(html, /<button class="btn btn-full" id="open-wallet-btn" type="button">Open Enbox Wallet<\/button>/);
+  assert.match(html, /id="popup-blocked-note" class="inline-note" hidden/);
+  assert.match(html, /class="stage-popup"/);
+  assert.doesNotMatch(html, /Match 3 symbols/);
   assert.match(html, /id="connect-submit-btn" type="submit" hidden/);
   assert.match(html, /id="wallet-status" class="status-pill" hidden/);
   assert.match(html, /<details class="advanced-box" id="advanced-permissions">/);

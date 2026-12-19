@@ -153,6 +153,9 @@ interface EncryptedTransactionPayload {
     responsePrivateKey: Jwk;
     walletEpk?: Jwk;
     verificationSymbols?: ConnectVerificationSymbol[];
+    popupRequest?: ConnectRequest;
+    popupRequestDigest?: string;
+    responseChannel?: 'relay' | 'popup';
     responseJwe?: string;
     connectUri?: string;
   };
@@ -1119,6 +1122,260 @@ export class WalletTransactionStore {
     });
   }
 
+  private activeResponseBinding(payload: EncryptedTransactionPayload): {
+    request: ConnectRequest;
+    requestDigest: string;
+    handshakeKey?: Jwk;
+  } | undefined {
+    if (payload.secrets?.responseChannel === 'popup') {
+      if (!payload.secrets.popupRequest || !payload.secrets.popupRequestDigest) return undefined;
+      return {
+        request: payload.secrets.popupRequest,
+        requestDigest: payload.secrets.popupRequestDigest,
+      };
+    }
+    if (!payload.secrets?.walletEpk) return undefined;
+    return {
+      request: payload.request,
+      requestDigest: payload.requestDigest,
+      handshakeKey: payload.secrets.walletEpk,
+    };
+  }
+
+  /**
+   * Seals a fresh `post_message` connect request to the wallet popup's ephemeral X25519 key
+   * so same-browser approval completes over `window.postMessage` without verification emojis.
+   * Re-calling while `awaiting_wallet` (e.g. popup closed and reopened) safely replaces the
+   * pending popup request while keeping the cross-device relay link intact.
+   */
+  async issuePopupRequest(input: {
+    transactionId: string;
+    walletEpk: Jwk;
+    walletOrigin: string;
+  }): Promise<{ jwe: string; walletOrigin: string }> {
+    if (typeof input.walletOrigin !== 'string' || input.walletOrigin !== this.walletOrigin) {
+      throw new WalletConnectError(
+        'wallet-origin-mismatch',
+        400,
+        'Wallet origin does not match configured wallet.',
+      );
+    }
+    let normalizedWalletEpk: Jwk;
+    try {
+      assertX25519PublicJwk(input.walletEpk);
+      normalizedWalletEpk = { kty: 'OKP', crv: 'X25519', x: input.walletEpk.x };
+    } catch {
+      throw new WalletConnectError('invalid-input', 400, 'Invalid wallet public key.');
+    }
+
+    const snapshot = this.runTransaction((decisionTime, markExpired) => {
+      const row = this.db
+        .prepare(`SELECT status, expires_at, encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
+        .get(input.transactionId) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
+      }
+      const status = String(row.status) as WalletTransactionStatus;
+      if (Number(row.expires_at) <= decisionTime || status === 'expired') {
+        markExpired(input.transactionId);
+        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
+      }
+      if (status !== 'awaiting_wallet') {
+        throw new WalletConnectError(
+          'request-unavailable',
+          410,
+          'Transaction is no longer awaiting wallet handshake.',
+        );
+      }
+      const payload = this.decryptPayload(
+        input.transactionId,
+        row.encrypted_payload as Uint8Array | null,
+      );
+      if (!payload.secrets?.responsePrivateKey || !payload.request) {
+        throw new WalletConnectError('integrity-failed', 500, 'Missing transport secrets.');
+      }
+      return payload;
+    });
+
+    const popupSigner = await DidJwk.create();
+    const popupRequest: ConnectRequest = {
+      ...snapshot.request,
+      clientDid: popupSigner.uri,
+      nonce: randomToken(),
+      state: randomBytes(24).toString('base64url'),
+      reply: { mode: 'post_message' },
+    };
+    if (snapshot.mode === 'authenticate') {
+      assertConnectAuthenticationRequest(popupRequest);
+    } else {
+      assertConnectRequestAuthentication(popupRequest);
+      assertConnectPermissionRequests(popupRequest.permissionRequests);
+    }
+    const popupRequestDigest = await connectAuthenticationRequestDigest(popupRequest);
+    const jwe = await sealRequest({
+      request: popupRequest,
+      signer: popupSigner,
+      encryption: {
+        mode: 'ecdh-es',
+        walletEpk: normalizedWalletEpk,
+        walletOrigin: this.walletOrigin,
+      },
+    });
+
+    this.runTransaction((decisionTime, markExpired) => {
+      const row = this.db
+        .prepare(`SELECT status, expires_at, encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
+        .get(input.transactionId) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
+      }
+      const status = String(row.status) as WalletTransactionStatus;
+      if (Number(row.expires_at) <= decisionTime || status === 'expired') {
+        markExpired(input.transactionId);
+        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
+      }
+      if (status !== 'awaiting_wallet') {
+        throw new WalletConnectError(
+          'request-unavailable',
+          410,
+          'Transaction is no longer awaiting wallet handshake.',
+        );
+      }
+      const latest = this.decryptPayload(
+        input.transactionId,
+        row.encrypted_payload as Uint8Array | null,
+      );
+      if (!latest.secrets) {
+        throw new WalletConnectError('integrity-failed', 500, 'Missing transport secrets.');
+      }
+      const nextPayload: EncryptedTransactionPayload = {
+        ...latest,
+        secrets: {
+          ...latest.secrets,
+          popupRequest,
+          popupRequestDigest,
+        },
+      };
+      this.db
+        .prepare(
+          `UPDATE wallet_transactions SET encrypted_payload = ?, updated_at = ? WHERE transaction_id = ?`,
+        )
+        .run(
+          this.encryptPayload(input.transactionId, nextPayload),
+          decisionTime,
+          input.transactionId,
+        );
+    });
+
+    return { jwe, walletOrigin: this.walletOrigin };
+  }
+
+  /**
+   * Accepts a sealed `post_message` wallet response (or `DENIED`) forwarded by the
+   * same-browser `/oauth/authorize` page. First-write-wins idempotency matches the relay callback.
+   */
+  acceptPopupResponse(input: { transactionId: string; payload: string }): { received: true; denied: boolean } {
+    const idToken = input.payload;
+    if (typeof idToken !== 'string' || idToken.length === 0) {
+      throw new WalletConnectError('invalid-input', 400, 'Missing wallet response payload.');
+    }
+    if (idToken.length > MAX_COMPACT_RESPONSE_CHARS) {
+      throw new WalletConnectError('payload-too-large', 413, 'Wallet response exceeds maximum size.');
+    }
+    if (
+      idToken !== 'DENIED' &&
+      (idToken.split('.').length !== 5 || !/^[A-Za-z0-9_.-]+$/u.test(idToken))
+    ) {
+      throw new WalletConnectError('invalid-input', 400, 'Wallet response must be DENIED or 5-part compact JWE.');
+    }
+
+    const responseHash = this.blindIndex('callback-response', idToken);
+    return this.runTransaction((decisionTime, markExpired) => {
+      const row = this.db
+        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
+        .get(input.transactionId) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
+      }
+      const status = String(row.status) as WalletTransactionStatus;
+      const expiresAt = Number(row.expires_at);
+      if (expiresAt <= decisionTime || status === 'expired') {
+        markExpired(input.transactionId);
+        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
+      }
+
+      const existingResponseHash =
+        typeof row.callback_response_hash === 'string' ? row.callback_response_hash : undefined;
+      if (existingResponseHash !== undefined) {
+        if (
+          status === 'completed' ||
+          status === 'failed' ||
+          status === 'claimed' ||
+          status === 'wallet_verified_pending_consent'
+        ) {
+          throw new WalletConnectError('request-unavailable', 410, 'Transaction is already terminal.');
+        }
+        const expectedBuf = Buffer.from(existingResponseHash, 'hex');
+        const actualBuf = Buffer.from(responseHash, 'hex');
+        if (expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf)) {
+          return { received: true, denied: idToken === 'DENIED' };
+        }
+        throw new WalletConnectError(
+          'callback-already-submitted',
+          409,
+          'A conflicting callback response was already submitted for this transaction.',
+        );
+      }
+
+      if (status !== 'awaiting_wallet') {
+        throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet.');
+      }
+      if (idToken === 'DENIED') {
+        this.db
+          .prepare(
+            `UPDATE wallet_transactions
+             SET status = 'cancelled', callback_response_hash = ?, encrypted_payload = NULL, updated_at = ?
+             WHERE transaction_id = ?`,
+          )
+          .run(responseHash, decisionTime, input.transactionId);
+        return { received: true, denied: true };
+      }
+
+      const payload = this.decryptPayload(
+        input.transactionId,
+        row.encrypted_payload as Uint8Array | null,
+      );
+      if (!payload.secrets?.popupRequest || !payload.secrets?.popupRequestDigest) {
+        throw new WalletConnectError(
+          'handshake-required',
+          409,
+          'Popup handshake must be initialized before submitting a popup response.',
+        );
+      }
+      const nextPayload: EncryptedTransactionPayload = {
+        ...payload,
+        secrets: {
+          ...payload.secrets,
+          responseChannel: 'popup',
+          responseJwe: idToken,
+        },
+      };
+      this.db
+        .prepare(
+          `UPDATE wallet_transactions
+           SET status = 'callback_received', callback_response_hash = ?, encrypted_payload = ?, updated_at = ?
+           WHERE transaction_id = ?`,
+        )
+        .run(
+          responseHash,
+          this.encryptPayload(input.transactionId, nextPayload),
+          decisionTime,
+          input.transactionId,
+        );
+      return { received: true, denied: false };
+    });
+  }
+
   /**
    * Public transport callback (`POST /wallet/connect/callback`).
    * First-write-wins idempotency: 201 on first or identical retry, 409 on conflicting submission,
@@ -1226,6 +1483,7 @@ export class WalletTransactionStore {
         ...payload,
         secrets: {
           ...payload.secrets,
+          responseChannel: 'relay',
           responseJwe: idToken,
         },
       };
@@ -1376,7 +1634,8 @@ export class WalletTransactionStore {
       payload: EncryptedTransactionPayload;
       responseJwe: string;
       responsePrivateKey: Jwk;
-      walletEpk: Jwk;
+      activeRequest: ConnectRequest;
+      walletEpk?: Jwk;
     } | undefined;
     try {
       snapshot = this.runTransaction(decisionTime => {
@@ -1387,14 +1646,16 @@ export class WalletTransactionStore {
           return undefined;
         }
         const payload = this.decryptPayload(transactionId, row.encrypted_payload as Uint8Array);
-        if (!payload.secrets?.responseJwe || !payload.secrets?.responsePrivateKey || !payload.secrets?.walletEpk) {
+        const binding = this.activeResponseBinding(payload);
+        if (!payload.secrets?.responseJwe || !payload.secrets?.responsePrivateKey || !binding) {
           return undefined;
         }
         return {
           payload,
           responseJwe: payload.secrets.responseJwe,
           responsePrivateKey: payload.secrets.responsePrivateKey,
-          walletEpk: payload.secrets.walletEpk,
+          activeRequest: binding.request,
+          walletEpk: binding.handshakeKey,
         };
       });
     } catch {
@@ -1402,19 +1663,19 @@ export class WalletTransactionStore {
     }
     if (!snapshot) return undefined;
     try {
-      const { payload, responseJwe, responsePrivateKey, walletEpk } = snapshot;
+      const { payload, responseJwe, responsePrivateKey, activeRequest, walletEpk } = snapshot;
       const expected = {
-        clientDid: payload.request.clientDid,
-        nonce: payload.request.nonce,
-        state: payload.request.state,
-        handshakeKey: walletEpk,
+        clientDid: activeRequest.clientDid,
+        nonce: activeRequest.nonce,
+        state: activeRequest.state,
+        ...(walletEpk ? { handshakeKey: walletEpk } : {}),
         ...(payload.expectedOwnerDid ? { providerDid: payload.expectedOwnerDid } : {}),
       };
       if (payload.mode === 'authenticate') {
         const authRes = await openAuthenticationResponse({ jwe: responseJwe, recipientPrivateKey: responsePrivateKey, expected });
         const proof = await verifyOwnerAuthenticationProof({
           proof: authRes.authenticationProof,
-          request: payload.request,
+          request: activeRequest,
           providerDid: authRes.providerDid,
           expected: { audience: payload.audience, challenge: payload.challenge },
           resolver: this.didResolver,
@@ -1425,7 +1686,7 @@ export class WalletTransactionStore {
       if (!connectRes.authenticationProof) return undefined;
       const proof = await verifyOwnerAuthenticationProof({
         proof: connectRes.authenticationProof,
-        request: payload.request,
+        request: activeRequest,
         providerDid: connectRes.providerDid,
         expected: { audience: payload.audience, challenge: payload.challenge },
         resolver: this.didResolver,
@@ -1448,7 +1709,9 @@ export class WalletTransactionStore {
     payload: EncryptedTransactionPayload;
     responseJwe: string;
     responsePrivateKey: Jwk;
-    walletEpk: Jwk;
+    activeRequest: ConnectRequest;
+    activeRequestDigest: string;
+    walletEpk?: Jwk;
   } {
     return this.runTransaction((decisionTime, markExpired) => {
       const row = this.db
@@ -1508,7 +1771,8 @@ export class WalletTransactionStore {
       if (!payload.secrets?.responseJwe || !payload.secrets?.responsePrivateKey) {
         throw new WalletConnectError('integrity-failed', 500, 'Missing callback ciphertext.');
       }
-      if (!payload.secrets.walletEpk) {
+      const binding = this.activeResponseBinding(payload);
+      if (!binding) {
         throw new WalletConnectError('handshake-required', 409, 'Wallet handshake key is missing.');
       }
 
@@ -1524,7 +1788,9 @@ export class WalletTransactionStore {
         payload,
         responseJwe: payload.secrets.responseJwe,
         responsePrivateKey: payload.secrets.responsePrivateKey,
-        walletEpk: payload.secrets.walletEpk,
+        activeRequest: binding.request,
+        activeRequestDigest: binding.requestDigest,
+        walletEpk: binding.handshakeKey,
       };
     });
   }
@@ -1654,27 +1920,29 @@ export class WalletTransactionStore {
     payload: EncryptedTransactionPayload,
     responseJwe: string,
     responsePrivateKey: Jwk,
-    walletEpk: Jwk,
+    activeRequest: ConnectRequest,
+    walletEpk: Jwk | undefined,
   ): Promise<{
     verifiedProof: Awaited<ReturnType<typeof verifyOwnerAuthenticationProof>>;
     verifiedSession: VerifiedWalletSession;
   }> {
     try {
+      const expected = {
+        clientDid: activeRequest.clientDid,
+        nonce: activeRequest.nonce,
+        state: activeRequest.state,
+        ...(walletEpk ? { handshakeKey: walletEpk } : {}),
+        ...(payload.expectedOwnerDid ? { providerDid: payload.expectedOwnerDid } : {}),
+      };
       if (payload.mode === 'authenticate') {
         const authRes = await openAuthenticationResponse({
           jwe: responseJwe,
           recipientPrivateKey: responsePrivateKey,
-          expected: {
-            clientDid: payload.request.clientDid,
-            nonce: payload.request.nonce,
-            state: payload.request.state,
-            handshakeKey: walletEpk,
-            ...(payload.expectedOwnerDid ? { providerDid: payload.expectedOwnerDid } : {}),
-          },
+          expected,
         });
         const verifiedProof = await verifyOwnerAuthenticationProof({
           proof: authRes.authenticationProof,
-          request: payload.request,
+          request: activeRequest,
           providerDid: authRes.providerDid,
           expected: {
             audience: payload.audience,
@@ -1698,20 +1966,14 @@ export class WalletTransactionStore {
       const connectRes = await openResponse({
         jwe: responseJwe,
         recipientPrivateKey: responsePrivateKey,
-        expected: {
-          clientDid: payload.request.clientDid,
-          nonce: payload.request.nonce,
-          state: payload.request.state,
-          handshakeKey: walletEpk,
-          ...(payload.expectedOwnerDid ? { providerDid: payload.expectedOwnerDid } : {}),
-        },
+        expected,
       });
       if (!connectRes.authenticationProof) {
         throw new Error('Missing mandatory authenticationProof in delegated connect response.');
       }
       const verifiedProof = await verifyOwnerAuthenticationProof({
         proof: connectRes.authenticationProof,
-        request: payload.request,
+        request: activeRequest,
         providerDid: connectRes.providerDid,
         expected: {
           audience: payload.audience,
@@ -1842,6 +2104,7 @@ export class WalletTransactionStore {
       reserved.payload,
       reserved.responseJwe,
       reserved.responsePrivateKey,
+      reserved.activeRequest,
       reserved.walletEpk,
     );
 
@@ -1887,7 +2150,7 @@ export class WalletTransactionStore {
       if (
         verifiedProof.audience !== reserved.payload.audience ||
         verifiedProof.challenge !== reserved.payload.challenge ||
-        verifiedProof.requestDigest !== reserved.payload.requestDigest ||
+        verifiedProof.requestDigest !== reserved.activeRequestDigest ||
         verifiedProof.expiresAt <= nowSec
       ) {
         throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');
@@ -2204,13 +2467,14 @@ export class WalletTransactionStore {
     connectorMeta?: ConnectorEnrollmentMeta;
   }> {
     const reserved = this.reserveConnectVerification(input);
-    const { payload, responseJwe, responsePrivateKey, walletEpk, attemptNumber } = reserved;
+    const { payload, responseJwe, responsePrivateKey, activeRequest, activeRequestDigest, walletEpk, attemptNumber } = reserved;
     const { verifiedProof, verifiedSession } = await this.verifyCallbackPayload(
       input.transactionId,
       attemptNumber,
       payload,
       responseJwe,
       responsePrivateKey,
+      activeRequest,
       walletEpk,
     );
 
@@ -2234,7 +2498,7 @@ export class WalletTransactionStore {
       if (
         verifiedProof.audience !== payload.audience ||
         verifiedProof.challenge !== payload.challenge ||
-        verifiedProof.requestDigest !== payload.requestDigest ||
+        verifiedProof.requestDigest !== activeRequestDigest ||
         verifiedProof.expiresAt <= nowSec
       ) {
         throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');

@@ -1438,6 +1438,7 @@ export function mountRemoteMcpAndOAuthRoutes(
           redirectUri,
           allLoopbackRedirects: isAllLoopbackRedirects(client.redirectUris),
           walletUri: created.connectUri,
+          walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
           requestedScopes,
           ...(activeExisting
             ? {
@@ -1534,6 +1535,69 @@ export function mountRemoteMcpAndOAuthRoutes(
         ...(upgradeInfo ?? {}),
       });
     } catch (err) {
+      next(err);
+    }
+  });
+
+  const checkAuthorizePopupOrigin = (req: Request, res: Response): boolean => {
+    const originHeader = req.headers.origin;
+    if (!originHeader) return true;
+    const expectedOrigin = new URL(resolveSafeBaseUrl(oauthIssuer, req)).origin;
+    if (originHeader !== expectedOrigin) {
+      res.status(403).json({
+        error: 'invalid_origin',
+        error_description: 'Request Origin is not allowed.',
+      });
+      return false;
+    }
+    return true;
+  };
+
+  oauthRouter.post('/authorize/:transactionId/popup-request', async (req, res, next) => {
+    try {
+      checkMcpRateLimit(`authz-popup-req:${req.ip || 'unknown'}`, 60);
+      if (!checkAuthorizePopupOrigin(req, res)) return;
+      const txId = String(req.params.transactionId || '');
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = await oauthIssuer.walletTransactions.issuePopupRequest({
+        transactionId: txId,
+        walletEpk: body.walletEpk as never,
+        walletOrigin: typeof body.walletOrigin === 'string' ? body.walletOrigin.trim() : '',
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(200).json({
+        jwe: result.jwe,
+        wallet_origin: result.walletOrigin,
+      });
+    } catch (err) {
+      if (err instanceof WalletConnectError) {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(err.status).json({ error: err.code, error_description: err.message });
+      }
+      next(err);
+    }
+  });
+
+  oauthRouter.post('/authorize/:transactionId/popup-response', async (req, res, next) => {
+    try {
+      checkMcpRateLimit(`authz-popup-res:${req.ip || 'unknown'}`, 30);
+      if (!checkAuthorizePopupOrigin(req, res)) return;
+      const txId = String(req.params.transactionId || '');
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = oauthIssuer.walletTransactions.acceptPopupResponse({
+        transactionId: txId,
+        payload: typeof body.payload === 'string' ? body.payload : '',
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(200).json({
+        received: true,
+        denied: result.denied,
+      });
+    } catch (err) {
+      if (err instanceof WalletConnectError) {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(err.status).json({ error: err.code, error_description: err.message });
+      }
       next(err);
     }
   });
@@ -1783,6 +1847,7 @@ export function mountRemoteMcpAndOAuthRoutes(
                 walletUri: txStatus.hasWalletResponse
                   ? undefined
                   : oauthIssuer.walletTransactions.getPendingWalletUri(txId),
+                walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
                 walletApproved: txStatus.hasWalletResponse,
                 verificationSymbols: txStatus.verificationSymbols,
                 requestedScopes: Array.isArray(txStatus.oauthBinding.requestedScopes)
@@ -1819,7 +1884,9 @@ export function mountRemoteMcpAndOAuthRoutes(
             const cspNonce = randomBytes(16).toString('base64');
             const friendlyMessage =
               err.code === 'connect-response-pending' || !txStatus.hasWalletResponse
-                ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
+                ? (txStatus.verificationSymbols?.length === 3
+                    ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
+                    : 'Finish approving in your Enbox Wallet first.')
                 : err.code === 'wallet-verification-failed'
                   ? 'Wallet verification did not match. Please try again.'
                   : err.message;
@@ -1838,6 +1905,7 @@ export function mountRemoteMcpAndOAuthRoutes(
                 redirectUri: txStatus.oauthBinding.redirectUri,
                 allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
                 walletUri,
+                walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
                 walletApproved: txStatus.hasWalletResponse,
                 verificationSymbols: txStatus.verificationSymbols,
                 requestedScopes: scopes,

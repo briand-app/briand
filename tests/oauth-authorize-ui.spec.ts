@@ -7,16 +7,72 @@ import {
 
 const TEST_NONCE = 'pw-nonce-123456';
 
+test.describe.configure({ mode: 'serial' });
+
 let server: Server;
+let walletServer: Server;
 let baseUrl: string;
+let walletOrigin: string;
 let nextStatus: Record<string, unknown> = { status: 'pending', has_wallet_response: false };
 let lastVerifyBody = '';
+let popupRequestCalls = 0;
+let popupResponseCalls = 0;
+let walletMode: 'approve' | 'stay-open' = 'approve';
+let walletSawAck = false;
 
 test.beforeAll(async () => {
+  walletServer = createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (url.pathname === '/dweb-connect') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body>
+        <p id="w">Wallet mock</p>
+        <script>
+          const openerOrigin = ${JSON.stringify(baseUrl || '')} || new URL(document.referrer).origin;
+          const mode = ${JSON.stringify(walletMode)};
+          let pinnedOrigin = null;
+          window.addEventListener('message', (event) => {
+            if (!event.data || typeof event.data !== 'object') return;
+            if (event.data.type === 'enbox-connect-hello' && !pinnedOrigin) {
+              pinnedOrigin = event.origin;
+              window.opener.postMessage({
+                type: 'enbox-connect-loaded',
+                walletOrigin: location.origin,
+                walletEpk: { kty: 'OKP', crv: 'X25519', x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' },
+              }, pinnedOrigin);
+            } else if (event.data.type === 'enbox-connect-request' && pinnedOrigin === event.origin) {
+              if (${`location.search.includes('stay=1')`}) return;
+              fetch('/__wallet-event?k=req').catch(() => {});
+              setTimeout(() => {
+                window.opener.postMessage({
+                  type: 'enbox-connect-response',
+                  payload: 'p1.p2.p3.p4.p5',
+                }, pinnedOrigin);
+              }, 80);
+            } else if (event.data.type === 'enbox-connect-ack' && pinnedOrigin === event.origin) {
+              fetch('/__wallet-event?k=ack').finally(() => window.close());
+            }
+          });
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (url.pathname === '/__wallet-event') {
+      if (url.searchParams.get('k') === 'ack') walletSawAck = true;
+      res.writeHead(200);
+      res.end('ok');
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise<void>(resolve => walletServer.listen(0, '127.0.0.1', () => resolve()));
+  const walletAddr = walletServer.address() as { port: number };
+  walletOrigin = `http://127.0.0.1:${walletAddr.port}`;
+
   server = createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     if (url.pathname === '/oauth/authorize') {
-      const mode = url.searchParams.get('mode') || 'fresh';
       const nonce = TEST_NONCE;
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
@@ -25,20 +81,12 @@ test.beforeAll(async () => {
       res.end(
         renderOAuthAuthorizeHtml({
           transactionId: 'wtx_pw_1',
-          displayName: mode === 'long' ? 'Super Long Assistant Name For Checking Mobile Wrapping' : 'Claude',
-          verifiedOrigin: mode === 'unverified' ? undefined : 'https://claude.ai',
-          redirectUri: mode === 'unverified' ? 'http://127.0.0.1:4321/callback' : 'https://claude.ai/api/mcp/auth_callback',
-          allLoopbackRedirects: mode === 'unverified',
-          walletUri: 'https://wallet.enbox.id/connect?req=pw-test',
+          displayName: 'Claude',
+          verifiedOrigin: 'https://claude.ai',
+          redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+          walletUri: `${walletOrigin}/connect/app?req=pw-test`,
+          walletOrigin,
           requestedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'apps:publish', 'offline_access'],
-          verificationSymbols:
-            mode === 'symbols'
-              ? [
-                  { id: 1, emoji: '🦊', label: 'Fox' },
-                  { id: 2, emoji: '🌙', label: 'Moon' },
-                  { id: 3, emoji: '🌲', label: 'Pine' },
-                ]
-              : undefined,
           cspNonce: nonce,
         }),
       );
@@ -61,6 +109,19 @@ test.beforeAll(async () => {
           existingMemoryScopes: ['fact', 'preference'],
         }),
       );
+      return;
+    }
+    if (url.pathname === '/oauth/authorize/wtx_pw_1/popup-request' && req.method === 'POST') {
+      popupRequestCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jwe: 'r1.r2.r3.r4.r5', wallet_origin: walletOrigin }));
+      return;
+    }
+    if (url.pathname === '/oauth/authorize/wtx_pw_1/popup-response' && req.method === 'POST') {
+      popupResponseCalls += 1;
+      nextStatus = { status: 'callback_received', has_wallet_response: true, verification_symbols: null };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ received: true, denied: false }));
       return;
     }
     if (url.pathname === '/oauth/authorize/wtx_pw_1/status') {
@@ -88,14 +149,19 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()));
+  await new Promise<void>(resolve => walletServer.close(() => resolve()));
 });
 
 test.beforeEach(() => {
   nextStatus = { status: 'pending', has_wallet_response: false };
   lastVerifyBody = '';
+  popupRequestCalls = 0;
+  popupResponseCalls = 0;
+  walletMode = 'approve';
+  walletSawAck = false;
 });
 
-test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps:publish dependency, and progressive polling states', async ({
+test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps:publish dependency, and relay symbols fallback', async ({
   page,
 }) => {
   const consoleErrors: string[] = [];
@@ -107,11 +173,9 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
 
   await page.goto(`${baseUrl}/oauth/authorize`);
 
-  // No horizontal overflow on desktop or mobile
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow).toBeLessThanOrEqual(0);
 
-  // Stage open: single primary button, hidden submit, collapsed advanced drawer
   await expect(page.locator('#action-card')).toHaveAttribute('data-stage', 'open');
   await expect(page.locator('#open-wallet-btn')).toBeVisible();
   await expect(page.locator('#connect-submit-btn')).toBeHidden();
@@ -120,8 +184,8 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
   await expect(page.locator('#access-mode-badge')).toHaveText('Recommended');
   await expect(page.locator('[data-preset="recommended"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('#requested-optin-hint')).toContainText('Publish personal apps to the web');
+  await expect(page.getByText('Match 3 symbols')).toHaveCount(0);
 
-  // Switch to Read only preset -> updates summary & scopes_edited ONLY (not memory_scopes_edited)
   await page.locator('[data-preset="readonly"]').click();
   await expect(page.locator('#access-mode-badge')).toHaveText('Read only');
   await expect(page.locator('[data-preset="readonly"]')).toHaveAttribute('aria-pressed', 'true');
@@ -133,7 +197,6 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
   );
   expect(readOnlyChecked).toEqual(['memory:read', 'module:read', 'offline_access']);
 
-  // Expand Advanced, check apps:publish -> auto-checks apps:manage, switches badge to Custom
   await page.locator('#advanced-permissions > summary').click();
   await expect(page.locator('#advanced-permissions')).toHaveAttribute('open', '');
   await page.locator('input[name="approved_scopes"][value="apps:publish"]').check();
@@ -141,15 +204,13 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
   await expect(page.locator('#access-mode-badge')).toHaveText('Custom');
   await expect(page.locator('#access-summary-list')).toContainText('public web links');
 
-  // Uncheck apps:manage -> auto-unchecks apps:publish
   await page.locator('input[name="approved_scopes"][value="apps:manage"]').uncheck();
   await expect(page.locator('input[name="approved_scopes"][value="apps:publish"]')).not.toBeChecked();
 
-  // Toggling a memory category sets memory_scopes_edited=1
   await page.locator('input[name="allowed_memory_scopes"][value="decision"]').uncheck();
   await expect(page.locator('#memory-scopes-edited-input')).toHaveValue('1');
 
-  // Polling returns 3 verification symbols -> switches cleanly to stage=symbols
+  // Relay fallback: polling returns 3 verification symbols -> switches cleanly to stage=symbols
   nextStatus = {
     status: 'pending',
     has_wallet_response: false,
@@ -162,10 +223,9 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
   await expect(page.locator('#action-card')).toHaveAttribute('data-stage', 'symbols', { timeout: 5000 });
   await expect(page.locator('#verify-symbols li')).toHaveCount(3);
   await expect(page.locator('#open-wallet-btn')).toBeHidden();
-  await expect(page.locator('#reopen-wallet-btn')).toBeVisible();
+  await expect(page.locator('#symbols-popup-btn')).toBeVisible();
   await expect(page.locator('#wallet-status')).toBeVisible();
 
-  // Polling returns terminal cancelled -> stage=terminal hides actions
   nextStatus = { status: 'cancelled', has_wallet_response: false };
   await expect(page.locator('#action-card')).toHaveAttribute('data-stage', 'terminal', { timeout: 5000 });
   await expect(page.locator('#terminal-pill')).toHaveText('Request cancelled');
@@ -173,6 +233,50 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
+});
+
+test('Same-browser dweb-connect popup approves with zero emojis, sends ack, and submits verify', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', msg => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  await page.goto(`${baseUrl}/oauth/authorize`);
+  const popupPromise = page.waitForEvent('popup');
+  await page.locator('#open-wallet-btn').click();
+  await popupPromise;
+
+  await expect(page.locator('#verify-symbols')).toBeHidden();
+  await page.waitForFunction(() => document.body.innerText === 'verified-ok', null, { timeout: 6000 });
+  expect(popupRequestCalls).toBe(1);
+  expect(popupResponseCalls).toBe(1);
+  expect(walletSawAck).toBe(true);
+  expect(lastVerifyBody).toContain('consent_submitted=1');
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test('Closing the popup before approval returns cleanly to stage=open with retry hint', async ({
+  page,
+}) => {
+  // Replace popup server route temporarily via page.addInitScript isn't needed — intercept request to stay open
+  await page.route('**/oauth/authorize/wtx_pw_1/popup-request', async route => {
+    // Fulfill with a stalled request so user closes popup before responding
+    await new Promise(r => setTimeout(r, 8000)).catch(() => undefined);
+    await route.abort().catch(() => undefined);
+  });
+  await page.goto(`${baseUrl}/oauth/authorize`);
+  const popupPromise = page.waitForEvent('popup');
+  await page.locator('#open-wallet-btn').click();
+  const popup = await popupPromise;
+  await expect(page.locator('#action-card')).toHaveAttribute('data-stage', 'popup');
+  await popup.close();
+  await expect(page.locator('#action-card')).toHaveAttribute('data-stage', 'open', { timeout: 5000 });
+  await expect(page.locator('#popup-closed-note')).toBeVisible();
 });
 
 test('OAuth authorize screen: upgrade prefill pauses for explicit Continue instead of auto-submitting', async ({
