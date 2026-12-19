@@ -960,7 +960,7 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
   }
   if (body?.result?.isError) {
     const structured = body.result.structuredContent;
-    const err = new Error(body.result.content?.[0]?.text || 'MCP tool error');
+    const err = new Error(body.result.content?.[0]?.text || structured?.message || 'MCP tool error');
     err.code = structured?.error;
     const retryAfter = structured?.retryAfter ?? structured?.retryAfterSeconds;
     if (retryAfter !== undefined) err.retryAfter = String(retryAfter);
@@ -976,12 +976,15 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
  */
 function appendMarkersToPending(sessionId, cur, markers, nowMs) {
   const capturedSet = new Set(Array.isArray(cur?.capturedDigests) ? cur.capturedDigests : []);
+  const rejectedSet = new Set(
+    (Array.isArray(cur?.rejectedProposals) ? cur.rejectedProposals : []).map(r => r?.digest).filter(Boolean),
+  );
   const pending = Array.isArray(cur?.pendingProposals) ? [...cur.pendingProposals] : [];
   const pendingKeys = new Set(pending.map(p => p.itemKey));
   for (const m of markers) {
     if (pending.length >= MAX_PENDING_PROPOSALS) break;
     const itemKey = computeHookItemIdempotencyKey(sessionId, m.digest);
-    if (capturedSet.has(m.digest) || pendingKeys.has(itemKey)) continue;
+    if (capturedSet.has(m.digest) || rejectedSet.has(m.digest) || pendingKeys.has(itemKey)) continue;
     pending.push({
       itemKey,
       digest: m.digest,
@@ -997,6 +1000,9 @@ function appendMarkersToPending(sessionId, cur, markers, nowMs) {
 
 function enqueueMarkersFromEntries(sessionId, currentState, entries, nowMs) {
   const capturedSet = new Set(Array.isArray(currentState?.capturedDigests) ? currentState.capturedDigests : []);
+  const rejectedSet = new Set(
+    (Array.isArray(currentState?.rejectedProposals) ? currentState.rejectedProposals : []).map(r => r?.digest).filter(Boolean),
+  );
   const pending = Array.isArray(currentState?.pendingProposals) ? [...currentState.pendingProposals] : [];
   const pendingKeys = new Set(pending.map(p => p.itemKey));
   let curOffset = Number.isFinite(currentState?.transcriptOffset) ? currentState.transcriptOffset : 0;
@@ -1021,7 +1027,7 @@ function enqueueMarkersFromEntries(sessionId, currentState, entries, nowMs) {
     while (consumedIdx < markers.length) {
       const m = markers[consumedIdx];
       const itemKey = computeHookItemIdempotencyKey(sessionId, m.digest);
-      if (capturedSet.has(m.digest) || pendingKeys.has(itemKey)) {
+      if (capturedSet.has(m.digest) || rejectedSet.has(m.digest) || pendingKeys.has(itemKey)) {
         consumedIdx += 1;
         continue;
       }
@@ -1084,16 +1090,40 @@ function isValidProposalItem(item) {
   return true;
 }
 
+const PERMANENT_PROPOSAL_ERROR_CODES = new Set([
+  'INVALID_ARGUMENTS',
+  'SAFETY_BLOCKED',
+  'JEV_BLOCKED',
+  'CREDENTIAL_BLOCKED',
+  'EMBEDDED_CONVERSATION_FORBIDDEN',
+  'MEMORY_KIND_MISMATCH',
+  'MEMORY_SLOT_MISMATCH',
+]);
+
 function isPermanentProposalError(err) {
-  return err?.status === 400 || err?.code === 'INVALID_ARGUMENTS' || err?.code === 'SAFETY_BLOCKED';
+  if (err?.status === 400) return true;
+  if (typeof err?.code === 'string' && PERMANENT_PROPOSAL_ERROR_CODES.has(err.code)) return true;
+  if (err?.code === 'FORBIDDEN_SCOPE' && (!err.message || /memory scope/i.test(String(err.message)))) {
+    return true;
+  }
+  if (err?.code === 'tool_error' && /Provide content \(5-1500 chars\)/i.test(String(err.message || ''))) {
+    return true;
+  }
+  return false;
 }
 
 function toRejectedProposalEntry(item, reason, nowMs) {
   const rawContent = typeof item?.content === 'string' ? item.content : '';
+  const shouldRedact =
+    reason === 'CREDENTIAL_BLOCKED' ||
+    reason === 'JEV_BLOCKED' ||
+    reason === 'SAFETY_BLOCKED' ||
+    (rawContent && detectSecretLeak(rawContent));
   return {
     ...(typeof item?.itemKey === 'string' && item.itemKey ? { itemKey: item.itemKey } : {}),
     ...(typeof item?.digest === 'string' && item.digest ? { digest: item.digest } : {}),
-    content: rawContent && detectSecretLeak(rawContent) ? '[redacted]' : rawContent.slice(0, 200),
+    ...(typeof item?.kind === 'string' && item.kind ? { kind: item.kind } : {}),
+    content: shouldRedact ? '[redacted]' : rawContent.slice(0, 200),
     reason,
     rejectedAt: nowMs,
   };
@@ -1655,6 +1685,8 @@ export function computeStatus(stateDir, nowMs = Date.now()) {
     nextStep = 'Recall-only mode (memory:propose not granted). Re-run "briand-hooks login" and check memory:propose to enable capture.';
   } else if (pendingProposalCount > 0) {
     nextStep = `Run "briand-hooks flush" to deliver ${pendingProposalCount} pending proposal(s).`;
+  } else if (rejectedProposalCount > 0) {
+    nextStep = `Ready for automatic memory recall and capture (${rejectedProposalCount} proposal(s) refused by policy).`;
   }
 
   return {

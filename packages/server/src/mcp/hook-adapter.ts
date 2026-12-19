@@ -715,14 +715,12 @@ export async function runLifecycleHook(
       };
       const seenInPass = new Set<string>();
       let allMarkers: MarkerWithOffset[] = [];
-      let allCleanedTextForDigest = '';
 
       if (transcriptEntries) {
         for (const entry of transcriptEntries) {
           if (!entry.userText) continue;
           const { cleaned } = stripInjectedMemoryContext(entry.userText);
           if (!cleaned) continue;
-          allCleanedTextForDigest += (allCleanedTextForDigest ? '\n' : '') + cleaned;
           const entryMarkers = extractHookMemoryMarkers(cleaned).markers;
           for (const marker of entryMarkers) {
             const digest = markerContentDigest(marker.kind, marker.content);
@@ -757,7 +755,6 @@ export async function runLifecycleHook(
             durationMs: Math.max(0.1, performance.now() - started),
           };
         }
-        allCleanedTextForDigest = cleaned;
         const extracted = extractHookMemoryMarkers(cleaned);
         for (const marker of extracted.markers) {
           const digest = markerContentDigest(marker.kind, marker.content);
@@ -798,9 +795,6 @@ export async function runLifecycleHook(
         };
       }
 
-      const eventDigest = input.eventId
-        ? input.eventId.slice(0, 64)
-        : computeMemoryContextDigest(allCleanedTextForDigest || 'empty').slice(0, 24);
       const computeCommittedOffset = (ackedSet: Set<string>): number | undefined => {
         if (!transcriptEntries) return nextTranscriptOffset;
         const unackedStarts = freshMarkers
@@ -823,14 +817,14 @@ export async function runLifecycleHook(
       const committedDigests = [...priorDigests];
       let checkpointedOffset = transcriptEntries ? baseTranscriptOffset : nextTranscriptOffset;
 
-      for (let offset = 0, chunkIdx = 0; offset < freshMarkers.length; offset += MAX_PROPOSE_BATCH_ITEMS, chunkIdx += 1) {
+      for (let offset = 0; offset < freshMarkers.length; offset += MAX_PROPOSE_BATCH_ITEMS) {
         if (controller.signal.aborted) break;
         const slice = freshMarkers.slice(offset, offset + MAX_PROPOSE_BATCH_ITEMS);
-        const rawBatchKey = `${input.sessionId}:${input.event}:${eventDigest}:c${chunkIdx}`;
-        const batchKey =
-          rawBatchKey.length <= 128
-            ? rawBatchKey
-            : `hook:${createHash('sha256').update(rawBatchKey).digest('hex').slice(0, 48)}:c${chunkIdx}`;
+        const itemKeys = slice.map(marker => computeHookItemIdempotencyKey(input.sessionId, marker.digest));
+        const batchKey = `batch:${createHash('sha256')
+          .update(`${input.sessionId}\0${itemKeys.join(',')}`)
+          .digest('hex')
+          .slice(0, 32)}`;
         let res: Record<string, unknown>;
         try {
           res = await mcp.callTool(
@@ -838,8 +832,8 @@ export async function runLifecycleHook(
             {
               idempotencyKey: batchKey,
               conversationExternalId: input.sessionId.slice(0, 160),
-              items: slice.map(marker => ({
-                idempotencyKey: computeHookItemIdempotencyKey(input.sessionId, marker.digest),
+              items: slice.map((marker, idx) => ({
+                idempotencyKey: itemKeys[idx],
                 content: marker.content,
                 category: marker.category,
                 kind: marker.kind,

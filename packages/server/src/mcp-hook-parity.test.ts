@@ -401,3 +401,276 @@ test('PR2 Finding #8: server runLifecycleHook removes 60-marker pre-dedup cap, f
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) and JEV_BLOCKED via real HTTP 200 MCP error envelopes without quarantining whole-connector/outage errors', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-rr1-'));
+  try {
+    const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
+    const makeMcpFetch = (mcp: MemoryMcpServer) => async (_url: string, init?: RequestInit) => {
+      const rpc = JSON.parse(String(init?.body ?? '{}')) as { id?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+      try {
+        const out = await mcp.callTool(rpc.params?.name ?? '', rpc.params?.arguments ?? {});
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: out } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      } catch (err) {
+        const e = err as { code?: string; message?: string };
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: e.message ?? 'tool error' }],
+              structuredContent: { error: e.code ?? 'tool_error', message: e.message ?? 'tool error' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+    };
+
+    const owner = 'did:example:pr2-rr1-owner';
+    const issuer = new OAuthIssuer({ masterKey: 'pr2-rr1-master-key-at-least-32-bytes!!!!' });
+
+    // (a) FORBIDDEN_SCOPE on disallowed memory kind ('decision' when only 'preference' allowed)
+    const entryPref = await issuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'pr2-rr1-pref',
+      displayName: 'Pref Only',
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedMemoryScopes: ['preference'],
+      grantedScopes: ['memory:read', 'memory:propose'],
+    });
+    const storeA = new InMemoryMcpStore();
+    const mcpA = new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => issuer.connectController.getConnectorById(entryPref.entryId),
+      store: storeA,
+      maxWritesPerMinute: 100,
+    });
+    const dirA = join(tmp, 'a');
+    mkdirSync(dirA, { recursive: true, mode: 0o700 });
+    const authA = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: entryPref.clientId,
+      authEpoch: 'e-a',
+      accessToken: 'tok-a',
+      ownerDid: owner,
+      connectorEntryId: entryPref.entryId,
+      grantGeneration: entryPref.grantGeneration,
+      scope: 'memory:read memory:propose offline_access',
+    };
+    writeFileSync(join(dirA, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
+    writeFileSync(join(dirA, 'auth.json'), JSON.stringify(authA), { mode: 0o600 });
+    const tA = join(tmp, 'tA.jsonl');
+    writeFileSync(
+      tA,
+      [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Decision: Disallowed decision item one.' } }),
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Prefer dark theme in editor.' } }),
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Prefer concise terminal diffs.' } }),
+      ].join('\n') + '\n',
+    );
+    let fetchCallsA = 0;
+    const baseFetchA = makeMcpFetch(mcpA);
+    const wrappedFetchA = async (url: string, init?: RequestInit) => {
+      fetchCallsA += 1;
+      return baseFetchA(url, init);
+    };
+    await pluginMod.runHookFromPayload(
+      'PreCompact',
+      { session_id: 'rr1-a', transcript_path: tA },
+      { stateDir: dirA, auth: authA, forceEnabled: true, fetchImpl: wrappedFetchA },
+    );
+    assert.equal(storeA.memories.length, 2);
+    assert.ok(storeA.memories.every(m => m.kind === 'preference'));
+    const statusA = pluginMod.computeStatus(dirA);
+    assert.equal(statusA.pendingProposalCount, 0);
+    assert.equal(statusA.rejectedProposalCount, 1);
+    const sessionsA = JSON.parse(readFileSync(join(dirA, 'hook-sessions.json'), 'utf8')) as Record<string, { rejectedProposals: Array<{ reason: string }> }>;
+    assert.equal(Object.values(sessionsA)[0].rejectedProposals[0].reason, 'FORBIDDEN_SCOPE');
+
+    const callsBeforeFlushA = fetchCallsA;
+    const flushA = await pluginMod.flushPendingProposals({ stateDir: dirA, auth: authA, fetchImpl: wrappedFetchA });
+    assert.equal(flushA.remainingCount, 0);
+    assert.equal(fetchCallsA, callsBeforeFlushA, 'immediate flush must not resubmit refused decision');
+
+    // (b) JEV_BLOCKED from safety classifier redacts sensitive text and isolates valid items
+    const entryAll = await issuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'pr2-rr1-all',
+      displayName: 'All Kinds',
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedMemoryScopes: ['*'],
+      grantedScopes: ['memory:read', 'memory:propose'],
+    });
+    const storeB = new InMemoryMcpStore();
+    const mcpB = new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => issuer.connectController.getConnectorById(entryAll.entryId),
+      store: storeB,
+      maxWritesPerMinute: 100,
+      safety: {
+        check: async ({ content }) => {
+          const text = JSON.stringify(content);
+          const blocked = text.includes('BAD_POLICY_TEXT');
+          return {
+            allowed: !blocked,
+            ...(blocked ? { reason: 'blocked' } : {}),
+            categories: blocked ? ['prompt-injection'] : [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'mock-safety',
+            version: '1',
+            durationMs: 1,
+          };
+        },
+      },
+    });
+    const dirB = join(tmp, 'b');
+    mkdirSync(dirB, { recursive: true, mode: 0o700 });
+    const authB = { ...authA, clientId: entryAll.clientId, connectorEntryId: entryAll.entryId, grantGeneration: entryAll.grantGeneration };
+    writeFileSync(join(dirB, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
+    writeFileSync(join(dirB, 'auth.json'), JSON.stringify(authB), { mode: 0o600 });
+    const tB = join(tmp, 'tB.jsonl');
+    writeFileSync(
+      tB,
+      [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Contains BAD_POLICY_TEXT marker.' } }),
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Keep clean spacing in tables.' } }),
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Use monospace logs in CI.' } }),
+      ].join('\n') + '\n',
+    );
+    let fetchCallsB = 0;
+    const baseFetchB = makeMcpFetch(mcpB);
+    const wrappedFetchB = async (url: string, init?: RequestInit) => {
+      fetchCallsB += 1;
+      return baseFetchB(url, init);
+    };
+    await pluginMod.runHookFromPayload(
+      'PreCompact',
+      { session_id: 'rr1-b', transcript_path: tB },
+      { stateDir: dirB, auth: authB, forceEnabled: true, fetchImpl: wrappedFetchB },
+    );
+    assert.equal(storeB.memories.length, 2);
+    const statusB = pluginMod.computeStatus(dirB);
+    assert.equal(statusB.pendingProposalCount, 0);
+    assert.equal(statusB.rejectedProposalCount, 1);
+    assert.match(statusB.nextStep, /refused by policy/i);
+    const sessionsB = JSON.parse(readFileSync(join(dirB, 'hook-sessions.json'), 'utf8')) as Record<string, { rejectedProposals: Array<{ reason: string; content: string }> }>;
+    assert.equal(Object.values(sessionsB)[0].rejectedProposals[0].reason, 'JEV_BLOCKED');
+    assert.equal(Object.values(sessionsB)[0].rejectedProposals[0].content, '[redacted]');
+
+    const callsBeforeFlushB = fetchCallsB;
+    await pluginMod.flushPendingProposals({ stateDir: dirB, auth: authB, fetchImpl: wrappedFetchB });
+    assert.equal(fetchCallsB, callsBeforeFlushB, 'immediate flush must not resubmit JEV_BLOCKED item');
+
+    // (c) SAFETY_UNAVAILABLE and REVOKED do NOT quarantine pending items
+    for (const code of ['SAFETY_UNAVAILABLE', 'REVOKED']) {
+      const dirC = join(tmp, `c-${code}`);
+      mkdirSync(dirC, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dirC, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
+      writeFileSync(join(dirC, 'auth.json'), JSON.stringify(authB), { mode: 0o600 });
+      const tC = join(tmp, `tC-${code}.jsonl`);
+      writeFileSync(tC, JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Keep pending during outage.' } }) + '\n');
+      const resC = await pluginMod.runHookFromPayload(
+        'PreCompact',
+        { session_id: `rr1-c-${code}`, transcript_path: tC },
+        {
+          stateDir: dirC,
+          auth: authB,
+          forceEnabled: true,
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: '1',
+                result: {
+                  isError: true,
+                  content: [{ type: 'text', text: code === 'REVOKED' ? 'Reconnect this tool.' : 'Safety unavailable.' }],
+                  structuredContent: { error: code },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+      );
+      assert.equal(resC.failOpen, true);
+      const stC = pluginMod.computeStatus(dirC);
+      assert.equal(stC.pendingProposalCount, 1, `${code} must keep pending item queued`);
+      assert.equal(stC.rejectedProposalCount, 0, `${code} must not quarantine pending item`);
+    }
+
+    issuer.close();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PR2 re-review Finding #2: server adapter derives batch key from slice items so rate-limit retries never collide with IDEMPOTENCY_CONFLICT', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-rr2-'));
+  try {
+    const owner = 'did:example:pr2-rr2-owner';
+    const issuer = new OAuthIssuer({ masterKey: 'pr2-rr2-master-key-at-least-32-bytes!!!!' });
+    const entry = await issuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'pr2-rr2-client',
+      displayName: 'RR2 Client',
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedMemoryScopes: ['*'],
+      grantedScopes: ['memory:read', 'memory:propose'],
+    });
+
+    const runScenario = async (name: string, contentLines: string[], eventId?: string) => {
+      let clockMs = 1_800_000_000_000;
+      const store = new InMemoryMcpStore();
+      const mcp = new MemoryMcpServer({
+        ownerDid: owner,
+        connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
+        store,
+        now: () => clockMs,
+      });
+      const hookStore = new InMemoryHookStateStore();
+      const transcriptPath = join(tmp, `${name}.jsonl`);
+      const payload = contentLines.join('');
+      writeFileSync(transcriptPath, payload);
+
+      const first = await runLifecycleHook(
+        mcp,
+        { event: 'PreCompact', sessionId: `rr2-${name}`, ...(eventId ? { eventId } : {}), transcriptPath },
+        { stateStore: hookStore, now: () => clockMs },
+      );
+      assert.equal(first.failOpen, true, `${name}: batch 2 hits default 30/min write limit`);
+      assert.equal(store.memories.length, 20, `${name}: first 20 staged`);
+
+      clockMs += 70_000;
+      const second = await runLifecycleHook(
+        mcp,
+        { event: 'PreCompact', sessionId: `rr2-${name}`, ...(eventId ? { eventId } : {}), transcriptPath },
+        { stateStore: hookStore, now: () => clockMs },
+      );
+      assert.equal(second.failOpen, false, `${name}: retry succeeds cleanly without IDEMPOTENCY_CONFLICT`);
+      assert.equal(store.memories.length, 40, `${name}: all 40 unique proposals staged`);
+      assert.equal(
+        hookStore.getSession(`rr2-${name}`)?.transcriptOffset,
+        Buffer.byteLength(payload, 'utf8'),
+        `${name}: transcript offset reaches EOF`,
+      );
+    };
+
+    // (a) 40 preference markers inside ONE JSONL user line
+    const oneLineContent = Array.from({ length: 40 }, (_, i) => `Preference: One-line preference item #${i + 1}.`).join('\n');
+    await runScenario('one-line', [`${JSON.stringify({ type: 'user', message: { role: 'user', content: oneLineContent } })}\n`]);
+
+    // (b) 40 separate JSONL lines with a fixed eventId
+    const manyLines = Array.from({ length: 40 }, (_, i) =>
+      `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Preference: Separate-line preference item #${i + 1}.` } })}\n`,
+    );
+    await runScenario('fixed-event', manyLines, 'fixed-evt-1');
+
+    issuer.close();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
