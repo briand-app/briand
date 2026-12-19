@@ -12,12 +12,11 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
-  classifyLargeLinePrefix,
+  computeHookItemIdempotencyKey,
   computeMarkerDigest,
+  createJsonlUserLineScanner,
   extractHookMemoryMarkers,
   extractUserTextFromInlineTranscript,
-  extractUserTextFromLargeJsonlLine,
-  extractUserTextFromTranscriptEntry,
   MEMORY_CONTEXT_CLOSE_TAG,
   MEMORY_CONTEXT_OPEN_TAG,
   stripInjectedMemoryContext as sharedStripInjectedMemoryContext,
@@ -37,7 +36,6 @@ const MAX_HOOK_STDIN_BYTES = 65_536;
 const MAX_PROPOSE_BATCH_ITEMS = 20;
 const MAX_STOP_TURN_MARKERS = 5;
 const TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
-const LARGE_LINE_BYTES = 256 * 1024;
 const MAX_USER_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_CAPTURED_DIGESTS = 500;
 /** Claude Code caps hook stdout context at 10,000 characters; keep safely underneath. */
@@ -237,81 +235,41 @@ export class FileHookStateStore implements HookStateBackend {
   }
 }
 
-/**
- * Incrementally streams new complete JSONL lines from a Claude Code `transcript_path`
- * starting at `fromOffset` bytes in 64 KiB chunks, extracting strictly user-authored text.
- * Partial trailing lines are left for the next read; valid final objects without a trailing
- * newline are processed; >256 KiB non-user lines are skipped through the next newline.
- */
-export function readTranscriptJsonlDelta(
+interface TranscriptDeltaEntry {
+  lineStartOffset: number;
+  lineEndOffset: number;
+  userText?: string;
+  clipped: boolean;
+}
+
+function readTranscriptEntriesDelta(
   transcriptPath: string,
   fromOffset = 0,
-): { text: string; nextOffset: number; messageCount: number } {
+): { entries: TranscriptDeltaEntry[]; nextOffset: number; messageCount: number; clipped: boolean } {
   const safeOffset = Number.isFinite(fromOffset) && fromOffset >= 0 ? Math.floor(fromOffset) : 0;
   let fd: number | undefined;
   try {
     const stat = statSync(transcriptPath);
-    if (!stat.isFile()) return { text: '', nextOffset: safeOffset, messageCount: 0 };
+    if (!stat.isFile()) return { entries: [], nextOffset: safeOffset, messageCount: 0, clipped: false };
     const startOffset = safeOffset > stat.size ? 0 : safeOffset;
     if (startOffset >= stat.size) {
-      return { text: '', nextOffset: startOffset, messageCount: 0 };
+      return { entries: [], nextOffset: startOffset, messageCount: 0, clipped: false };
     }
     fd = openSync(transcriptPath, 'r');
     const chunkBuf = Buffer.alloc(TRANSCRIPT_CHUNK_BYTES);
-    const extracted: string[] = [];
+    const entries: TranscriptDeltaEntry[] = [];
     let filePos = startOffset;
     let lineStartOffset = startOffset;
-    let lineBytes = 0;
-    let bufferedUtf8Bytes = 0;
-    let lineParts: string[] = [];
+    let lineHasBytes = false;
     let lineDecoder = new StringDecoder('utf8');
-    let largeLineMode = false;
-    let skippingLargeLine = false;
-    let userTextBudgetHit = false;
+    let scanner = createJsonlUserLineScanner(MAX_USER_TEXT_BYTES);
+    let clippedAny = false;
 
     const resetLine = (nextStart: number) => {
       lineStartOffset = nextStart;
-      lineBytes = 0;
-      bufferedUtf8Bytes = 0;
-      lineParts = [];
+      lineHasBytes = false;
       lineDecoder = new StringDecoder('utf8');
-      largeLineMode = false;
-      skippingLargeLine = false;
-      userTextBudgetHit = false;
-    };
-
-    const pushSlice = (slice: Buffer) => {
-      if (skippingLargeLine) return;
-      lineBytes += slice.length;
-      if (!largeLineMode && lineBytes > LARGE_LINE_BYTES) {
-        largeLineMode = true;
-        const prefix = lineParts.join('').slice(0, 4096);
-        if (classifyLargeLinePrefix(prefix) === 'skip') {
-          skippingLargeLine = true;
-          lineParts = [];
-          bufferedUtf8Bytes = 0;
-          return;
-        }
-      }
-      if (largeLineMode && userTextBudgetHit) return;
-      const decoded = lineDecoder.write(slice);
-      if (largeLineMode) {
-        const scrubbed = decoded.replace(/"data"\s*:\s*"[A-Za-z0-9+/=]{256,}"/g, '"data":""');
-        const scrubbedBytes = Buffer.byteLength(scrubbed, 'utf8');
-        if (bufferedUtf8Bytes + scrubbedBytes > MAX_USER_TEXT_BYTES + 256 * 1024) {
-          const partial = extractUserTextFromLargeJsonlLine(lineParts.join('') + scrubbed, MAX_USER_TEXT_BYTES);
-          const compacted = partial.userText ? JSON.stringify({ role: 'user', content: partial.userText }) : '';
-          lineParts = compacted ? [compacted] : [];
-          bufferedUtf8Bytes = Buffer.byteLength(compacted, 'utf8');
-          userTextBudgetHit = true;
-          return;
-        }
-        lineParts.push(scrubbed);
-        bufferedUtf8Bytes += scrubbedBytes;
-      } else {
-        lineParts.push(decoded);
-        bufferedUtf8Bytes += Buffer.byteLength(decoded, 'utf8');
-      }
+      scanner = createJsonlUserLineScanner(MAX_USER_TEXT_BYTES);
     };
 
     while (filePos < stat.size) {
@@ -323,29 +281,29 @@ export function readTranscriptJsonlDelta(
       while (cursor < bytesRead) {
         const nlIdx = chunk.indexOf(0x0a, cursor);
         if (nlIdx < 0) {
-          pushSlice(chunk.subarray(cursor, bytesRead));
+          const slice = chunk.subarray(cursor, bytesRead);
+          if (slice.length > 0) {
+            lineHasBytes = true;
+            scanner.feed(lineDecoder.write(slice));
+          }
           cursor = bytesRead;
         } else {
-          pushSlice(chunk.subarray(cursor, nlIdx));
-          const lineEndOffset = filePos + nlIdx + 1;
-          if (!skippingLargeLine) {
-            const tail = lineDecoder.end();
-            if (tail) lineParts.push(tail);
-            const raw = lineParts.join('').trim();
-            if (raw) {
-              if (largeLineMode) {
-                const msg = extractUserTextFromLargeJsonlLine(raw, MAX_USER_TEXT_BYTES).userText;
-                if (msg) extracted.push(msg);
-              } else {
-                try {
-                  const msg = extractUserTextFromTranscriptEntry(JSON.parse(raw));
-                  if (msg) extracted.push(msg);
-                } catch {
-                  // Ignore malformed non-JSON lines cleanly.
-                }
-              }
-            }
+          const slice = chunk.subarray(cursor, nlIdx);
+          if (slice.length > 0) {
+            lineHasBytes = true;
+            scanner.feed(lineDecoder.write(slice));
           }
+          const lineEndOffset = filePos + nlIdx + 1;
+          const tail = lineDecoder.end();
+          if (tail) scanner.feed(tail);
+          const res = scanner.finish();
+          if (res.clipped) clippedAny = true;
+          entries.push({
+            lineStartOffset,
+            lineEndOffset,
+            userText: res.userText,
+            clipped: res.clipped,
+          });
           cursor = nlIdx + 1;
           resetLine(lineEndOffset);
         }
@@ -354,36 +312,54 @@ export function readTranscriptJsonlDelta(
     }
 
     let nextOffset = lineStartOffset;
-    if (lineStartOffset < stat.size && !skippingLargeLine && (lineParts.length > 0 || lineBytes > 0)) {
+    if (lineStartOffset < stat.size && lineHasBytes) {
       const tail = lineDecoder.end();
-      if (tail) lineParts.push(tail);
-      const trailing = lineParts.join('').trim();
-      if (trailing) {
-        if (largeLineMode) {
-          const msg = extractUserTextFromLargeJsonlLine(trailing, MAX_USER_TEXT_BYTES).userText;
-          if (msg || trailing.endsWith('}')) {
-            if (msg) extracted.push(msg);
-            nextOffset = stat.size;
-          }
-        } else {
-          try {
-            const msg = extractUserTextFromTranscriptEntry(JSON.parse(trailing));
-            if (msg) extracted.push(msg);
-            nextOffset = stat.size;
-          } catch {
-            nextOffset = lineStartOffset;
-          }
-        }
+      if (tail) scanner.feed(tail);
+      const res = scanner.finish();
+      if (res.complete) {
+        if (res.clipped) clippedAny = true;
+        entries.push({
+          lineStartOffset,
+          lineEndOffset: stat.size,
+          userText: res.userText,
+          clipped: res.clipped,
+        });
+        nextOffset = stat.size;
+      } else {
+        nextOffset = lineStartOffset;
       }
-    } else if (!skippingLargeLine) {
+    } else {
       nextOffset = filePos;
     }
-    return { text: extracted.join('\n'), nextOffset, messageCount: extracted.length };
+    const messageCount = entries.filter(e => Boolean(e.userText)).length;
+    return { entries, nextOffset, messageCount, clipped: clippedAny };
   } catch {
-    return { text: '', nextOffset: safeOffset, messageCount: 0 };
+    return { entries: [], nextOffset: safeOffset, messageCount: 0, clipped: false };
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+/**
+ * Incrementally streams new complete JSONL lines from a Claude Code `transcript_path`
+ * starting at `fromOffset` bytes in 64 KiB chunks, extracting strictly user-authored text.
+ * Partial trailing lines are left for the next read; valid final objects without a trailing
+ * newline are processed; non-user envelopes and tool/image/document/thinking subtrees are
+ * skipped in O(1) memory by the shared streaming JSON scanner.
+ */
+export function readTranscriptJsonlDelta(
+  transcriptPath: string,
+  fromOffset = 0,
+): { text: string; nextOffset: number; messageCount: number } {
+  const delta = readTranscriptEntriesDelta(transcriptPath, fromOffset);
+  return {
+    text: delta.entries
+      .map(e => e.userText)
+      .filter((t): t is string => Boolean(t))
+      .join('\n'),
+    nextOffset: delta.nextOffset,
+    messageCount: delta.messageCount,
+  };
 }
 
 /**
@@ -700,8 +676,11 @@ export async function runLifecycleHook(
       }
 
       const prevSession = stateStore?.getSession(input.sessionId);
-      let sourceText = '';
+      const priorDigests = new Set(prevSession?.capturedDigests ?? []);
+      const baseTranscriptOffset = prevSession?.transcriptOffset ?? 0;
       let nextTranscriptOffset = prevSession?.transcriptOffset;
+      let transcriptEntries: TranscriptDeltaEntry[] | undefined;
+      let inlineSourceText = '';
 
       if (input.event === 'Stop') {
         // Option 2A: extract strictly user-authored text only (never lastAssistantMessage).
@@ -711,53 +690,95 @@ export async function runLifecycleHook(
             : input.transcriptText !== undefined
               ? extractUserTextFromInlineTranscript(input.transcriptText)
               : prevSession?.lastPrompt;
-        sourceText = turnPrompt ? turnPrompt.trim() : '';
+        inlineSourceText = turnPrompt ? turnPrompt.trim() : '';
       } else {
         // PreCompact & SessionEnd: incrementally read transcript_path JSONL from saved offset,
         // extracting user-authored entries only; fall back to speaker-filtered inline text.
         if (input.transcriptPath) {
-          const delta = readTranscriptJsonlDelta(input.transcriptPath, prevSession?.transcriptOffset ?? 0);
-          sourceText = delta.text;
+          const delta = readTranscriptEntriesDelta(input.transcriptPath, baseTranscriptOffset);
+          transcriptEntries = delta.entries;
           nextTranscriptOffset = delta.nextOffset;
         } else {
-          sourceText = extractUserTextFromInlineTranscript(input.transcriptText || input.prompt || '');
+          inlineSourceText = extractUserTextFromInlineTranscript(input.transcriptText || input.prompt || '');
         }
       }
 
-      const { cleaned } = stripInjectedMemoryContext(sourceText);
-      if (!cleaned) {
-        if (stateStore && input.sessionId && nextTranscriptOffset !== prevSession?.transcriptOffset) {
-          stateStore.setSession(input.sessionId, {
-            ...prevSession,
-            transcriptOffset: nextTranscriptOffset,
-            updatedAt: nowFn(),
+      const isPerTurnStop = input.event === 'Stop' && input.lastAssistantMessage !== undefined;
+      type MarkerWithOffset = {
+        content: string;
+        category: string;
+        kind: string;
+        slotKey?: string;
+        digest: string;
+        lineStartOffset?: number;
+        lineEndOffset?: number;
+      };
+      const seenInPass = new Set<string>();
+      let allMarkers: MarkerWithOffset[] = [];
+      let allCleanedTextForDigest = '';
+
+      if (transcriptEntries) {
+        for (const entry of transcriptEntries) {
+          if (!entry.userText) continue;
+          const { cleaned } = stripInjectedMemoryContext(entry.userText);
+          if (!cleaned) continue;
+          allCleanedTextForDigest += (allCleanedTextForDigest ? '\n' : '') + cleaned;
+          const entryMarkers = extractHookMemoryMarkers(cleaned).markers;
+          for (const marker of entryMarkers) {
+            const digest = markerContentDigest(marker.kind, marker.content);
+            if (priorDigests.has(digest) || seenInPass.has(digest)) continue;
+            seenInPass.add(digest);
+            allMarkers.push({
+              content: marker.content,
+              category: marker.category,
+              kind: marker.kind,
+              ...(marker.slotKey ? { slotKey: marker.slotKey } : {}),
+              digest,
+              lineStartOffset: entry.lineStartOffset,
+              lineEndOffset: entry.lineEndOffset,
+            });
+          }
+        }
+      } else {
+        const { cleaned } = stripInjectedMemoryContext(inlineSourceText);
+        if (!cleaned) {
+          if (stateStore && input.sessionId && nextTranscriptOffset !== prevSession?.transcriptOffset) {
+            stateStore.setSession(input.sessionId, {
+              ...prevSession,
+              transcriptOffset: nextTranscriptOffset,
+              updatedAt: nowFn(),
+            });
+          }
+          return {
+            exitCode: 0,
+            failOpen: false,
+            stagedCount: 0,
+            ...(nextTranscriptOffset !== undefined ? { transcriptOffset: nextTranscriptOffset } : {}),
+            durationMs: Math.max(0.1, performance.now() - started),
+          };
+        }
+        allCleanedTextForDigest = cleaned;
+        const extracted = extractHookMemoryMarkers(cleaned);
+        for (const marker of extracted.markers) {
+          const digest = markerContentDigest(marker.kind, marker.content);
+          if (priorDigests.has(digest) || seenInPass.has(digest)) continue;
+          seenInPass.add(digest);
+          allMarkers.push({
+            content: marker.content,
+            category: marker.category,
+            kind: marker.kind,
+            ...(marker.slotKey ? { slotKey: marker.slotKey } : {}),
+            digest,
           });
         }
-        return {
-          exitCode: 0,
-          failOpen: false,
-          stagedCount: 0,
-          ...(nextTranscriptOffset !== undefined ? { transcriptOffset: nextTranscriptOffset } : {}),
-          durationMs: Math.max(0.1, performance.now() - started),
-        };
       }
 
-      const eventDigest = input.eventId
-        ? input.eventId.slice(0, 64)
-        : computeMemoryContextDigest(cleaned).slice(0, 24);
-      const isPerTurnStop = input.event === 'Stop' && input.lastAssistantMessage !== undefined;
-      const extracted = extractHookMemoryMarkers(cleaned, {
-        maxMarkers: isPerTurnStop ? MAX_STOP_TURN_MARKERS : 60,
-      });
       if (controller.signal.aborted) {
         return { exitCode: 0, failOpen: true, durationMs: Math.max(0.1, performance.now() - started) };
       }
 
-      const priorDigests = new Set(prevSession?.capturedDigests ?? []);
-      const freshMarkers = extracted.markers.filter(marker => {
-        const digest = markerContentDigest(marker.kind, marker.content);
-        return !priorDigests.has(digest);
-      });
+      // Filter priorDigests before applying per-turn Stop cap; PreCompact/SessionEnd have no 60-marker cap.
+      const freshMarkers = isPerTurnStop ? allMarkers.slice(0, MAX_STOP_TURN_MARKERS) : allMarkers;
 
       // Skip empty batches cleanly without issuing an empty memory_propose call.
       if (freshMarkers.length === 0) {
@@ -777,8 +798,31 @@ export async function runLifecycleHook(
         };
       }
 
+      const eventDigest = input.eventId
+        ? input.eventId.slice(0, 64)
+        : computeMemoryContextDigest(allCleanedTextForDigest || 'empty').slice(0, 24);
+      const computeCommittedOffset = (ackedSet: Set<string>): number | undefined => {
+        if (!transcriptEntries) return nextTranscriptOffset;
+        const unackedStarts = freshMarkers
+          .filter(m => !ackedSet.has(m.digest) && m.lineStartOffset !== undefined)
+          .map(m => m.lineStartOffset as number);
+        if (unackedStarts.length === 0) return nextTranscriptOffset;
+        const earliestUnackedStart = Math.min(...unackedStarts);
+        // Advance only through the end of entries strictly before the earliest unacknowledged entry.
+        let safeOffset = baseTranscriptOffset;
+        for (const entry of transcriptEntries) {
+          if (entry.lineEndOffset <= earliestUnackedStart && entry.lineEndOffset > safeOffset) {
+            safeOffset = entry.lineEndOffset;
+          }
+        }
+        return safeOffset;
+      };
+
       let totalStaged = 0;
+      const ackedDigests = new Set<string>();
       const committedDigests = [...priorDigests];
+      let checkpointedOffset = transcriptEntries ? baseTranscriptOffset : nextTranscriptOffset;
+
       for (let offset = 0, chunkIdx = 0; offset < freshMarkers.length; offset += MAX_PROPOSE_BATCH_ITEMS, chunkIdx += 1) {
         if (controller.signal.aborted) break;
         const slice = freshMarkers.slice(offset, offset + MAX_PROPOSE_BATCH_ITEMS);
@@ -795,6 +839,7 @@ export async function runLifecycleHook(
               idempotencyKey: batchKey,
               conversationExternalId: input.sessionId.slice(0, 160),
               items: slice.map(marker => ({
+                idempotencyKey: computeHookItemIdempotencyKey(input.sessionId, marker.digest),
                 content: marker.content,
                 category: marker.category,
                 kind: marker.kind,
@@ -811,7 +856,17 @@ export async function runLifecycleHook(
           throw err;
         }
         for (const marker of slice) {
-          committedDigests.push(markerContentDigest(marker.kind, marker.content));
+          ackedDigests.add(marker.digest);
+          committedDigests.push(marker.digest);
+        }
+        checkpointedOffset = computeCommittedOffset(ackedDigests);
+        if (stateStore && input.sessionId) {
+          stateStore.setSession(input.sessionId, {
+            ...prevSession,
+            ...(checkpointedOffset !== undefined ? { transcriptOffset: checkpointedOffset } : {}),
+            capturedDigests: committedDigests.slice(-MAX_CAPTURED_DIGESTS),
+            updatedAt: nowFn(),
+          });
         }
         const results = Array.isArray(res.results) ? (res.results as Array<{ deduplicated?: boolean }>) : [];
         if (results.length > 0) {
@@ -821,20 +876,11 @@ export async function runLifecycleHook(
         }
       }
 
-      if (stateStore && input.sessionId) {
-        stateStore.setSession(input.sessionId, {
-          ...prevSession,
-          ...(nextTranscriptOffset !== undefined ? { transcriptOffset: nextTranscriptOffset } : {}),
-          capturedDigests: committedDigests.slice(-MAX_CAPTURED_DIGESTS),
-          updatedAt: nowFn(),
-        });
-      }
-
       return {
         exitCode: 0,
         failOpen: false,
         stagedCount: totalStaged,
-        ...(nextTranscriptOffset !== undefined ? { transcriptOffset: nextTranscriptOffset } : {}),
+        ...(checkpointedOffset !== undefined ? { transcriptOffset: checkpointedOffset } : {}),
         durationMs: Math.max(0.1, performance.now() - started),
       };
     }

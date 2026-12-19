@@ -240,7 +240,7 @@ export function extractHookMemoryMarkers(rawUserText, options = {}) {
       const markerType = explicit[1].toLowerCase();
       const rawSlot = explicit[2] ?? explicit[3];
       const body = explicit[4].trim();
-      if (body.length < 4 || body.length > 1500) continue;
+      if (body.length < 5 || body.length > 1500) continue;
       if (detectSecretLeak(body)) {
         droppedCredentials += 1;
         continue;
@@ -306,89 +306,428 @@ export function extractHookMemoryMarkers(rawUserText, options = {}) {
   return { markers, droppedCredentials };
 }
 
-/** Classifies the opening prefix of an oversized (>256 KiB) JSONL line so non-user lines are skipped immediately. */
-export function classifyLargeLinePrefix(prefix) {
-  if (/"isMeta"\s*:\s*true/.test(prefix) || /"isCompactSummary"\s*:\s*true/.test(prefix)) {
-    return 'skip';
-  }
-  const roleMatch = /"role"\s*:\s*"(assistant|system|tool|user)"/i.exec(prefix);
-  if (roleMatch) {
-    return roleMatch[1].toLowerCase() === 'user' ? 'user' : 'skip';
-  }
-  const typeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(prefix);
-  if (typeMatch) {
-    return typeMatch[1].toLowerCase() === 'user' ? 'unknown' : 'skip';
-  }
-  return 'unknown';
-}
-
 /**
- * Memory-bounded extractor for JSONL lines exceeding 256 KiB.
- * Extracts both `"text": "..."` blocks and string-valued `"content": "..."` literals
- * (skipping array-valued `"content"` whose text blocks are scanned individually) while
- * rejecting non-user records, meta entries, tool/image/document/thinking blocks, and
- * capping extracted user text at `maxUserTextBytes`.
+ * Streaming JSON state-machine scanner for a single JSONL transcript line.
+ * Tracks container ancestry across arbitrary chunk splits (including splits inside string
+ * escapes and literals), skips non-user envelopes and nested tool/image/document/thinking
+ * subtrees in O(1) memory, and counts only decoded direct user text toward `maxUserTextBytes`.
  */
-export function extractUserTextFromLargeJsonlLine(lineText, maxUserTextBytes = 2 * 1024 * 1024) {
-  const head = lineText.slice(0, 2048);
-  if (/"isMeta"\s*:\s*true/.test(head) || /"isCompactSummary"\s*:\s*true/.test(head)) {
-    return { userText: undefined, clipped: false };
-  }
-  const roleMatches = [...lineText.matchAll(/"role"\s*:\s*"([^"]+)"/g)].map(m => m[1].toLowerCase());
-  const topTypeMatch = /"type"\s*:\s*"(summary|system|assistant|tool|tool_result|user)"/i.exec(lineText.slice(0, 4096));
-  const declaredRole = roleMatches.find(r => r === 'user' || r === 'assistant' || r === 'system' || r === 'tool');
-  if (declaredRole && declaredRole !== 'user') {
-    return { userText: undefined, clipped: false };
-  }
-  if (!declaredRole && (!topTypeMatch || topTypeMatch[1].toLowerCase() !== 'user')) {
-    return { userText: undefined, clipped: false };
-  }
-
-  const textParts = [];
-  let totalBytes = 0;
+export function createJsonlUserLineScanner(maxUserTextBytes = 2 * 1024 * 1024) {
+  const stack = [];
+  let sawRootObject = false;
+  let rootClosed = false;
+  let syntaxError = false;
+  let rejected = false;
   let clipped = false;
-  const fieldRe = /"(text|content)"\s*:\s*"/g;
-  let match;
-  while ((match = fieldRe.exec(lineText)) !== null) {
-    const keyPos = match.index;
-    const keyName = match[1];
-    const quoteStart = fieldRe.lastIndex - 1;
-    const ctxBefore = lineText.slice(Math.max(0, keyPos - 160), keyPos);
-    if (/"type"\s*:\s*"(?:image|document|tool_result|tool_use|thinking)"/i.test(ctxBefore)) continue;
-    if (keyName === 'text') {
-      const ctxAround = lineText.slice(Math.max(0, keyPos - 60), Math.min(lineText.length, keyPos + 60));
-      if (/"source"\s*:\s*\{/.test(ctxAround)) continue;
-    }
+  let usedTextBytes = 0;
 
-    let end = quoteStart + 1;
-    let escaped = false;
-    while (end < lineText.length) {
-      const ch = lineText[end];
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') break;
-      end += 1;
-    }
-    if (end >= lineText.length) break;
-    fieldRe.lastIndex = end + 1;
+  let rootType;
+  let rootRole;
+  let messageRole;
+  let hasMessageObj = false;
+  const rootContentParts = [];
+  const rootTextParts = [];
+  const messageContentParts = [];
 
-    try {
-      const val = JSON.parse(lineText.slice(quoteStart, end + 1));
-      if (typeof val === 'string' && val.trim()) {
-        const valBytes = Buffer.byteLength(val, 'utf8');
-        if (totalBytes + valBytes > maxUserTextBytes) {
-          const allowed = Math.max(0, maxUserTextBytes - totalBytes);
-          if (allowed > 0) textParts.push(Buffer.from(val, 'utf8').subarray(0, allowed).toString('utf8'));
-          clipped = true;
-          break;
-        }
-        textParts.push(val.trim());
-        totalBytes += valBytes;
+  // Current token state
+  let inString = false;
+  let strEsc = false;
+  let unicodeLeft = 0;
+  let unicodeHex = '';
+  let strKind = 'skip'; // 'skip' | 'key' | 'meta' | 'text'
+  let strBuf = '';
+  let strBytes = 0;
+  let strTargetArr = null;
+  let strTargetIsBlock = false;
+  let strCapBytes = 0;
+
+  let inAtom = false;
+  let atomBuf = '';
+  let atomKey = '';
+  let atomInRoot = false;
+
+  const isWs = ch => ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+
+  const appendUserText = (targetArr, text, fromBlock) => {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return;
+    if (fromBlock) {
+      targetArr.push(trimmed);
+      return;
+    }
+    const remaining = maxUserTextBytes - usedTextBytes;
+    if (remaining <= 0) {
+      clipped = true;
+      return;
+    }
+    const bytes = Buffer.byteLength(trimmed, 'utf8');
+    if (bytes > remaining) {
+      targetArr.push(Buffer.from(trimmed, 'utf8').subarray(0, remaining).toString('utf8'));
+      usedTextBytes = maxUserTextBytes;
+      clipped = true;
+      return;
+    }
+    targetArr.push(trimmed);
+    usedTextBytes += bytes;
+  };
+
+  const commitBlock = blockFrame => {
+    if (rejected || blockFrame.blockType !== 'text') return;
+    if (blockFrame.clipped) clipped = true;
+    if (!blockFrame.textParts.length) return;
+    const targetArr = blockFrame.owner === 'message' ? messageContentParts : rootContentParts;
+    for (const part of blockFrame.textParts) {
+      appendUserText(targetArr, part, false);
+    }
+  };
+
+  const markValueDone = () => {
+    const top = stack[stack.length - 1];
+    if (!top) return;
+    if (top.kind === 'obj') {
+      top.expect = 'commaOrEnd';
+      top.key = '';
+    } else {
+      top.expect = 'commaOrEnd';
+    }
+  };
+
+  const enterString = () => {
+    inString = true;
+    strEsc = false;
+    unicodeLeft = 0;
+    unicodeHex = '';
+    strBuf = '';
+    strBytes = 0;
+    strKind = 'skip';
+    strTargetArr = null;
+    strTargetIsBlock = false;
+    strCapBytes = 0;
+
+    const top = stack[stack.length - 1];
+    if (!top || rejected) return;
+
+    if (top.kind === 'obj' && top.expect === 'keyOrEnd') {
+      if (top.role === 'root' || top.role === 'message' || top.role === 'block') {
+        strKind = 'key';
+        strCapBytes = 64;
       }
-    } catch {
-      /* Skip malformed string literal */
+      return;
     }
-  }
-  const joined = textParts.join('\n').trim();
-  return { userText: joined || undefined, clipped };
+    if (top.kind === 'obj' && top.expect === 'value') {
+      if (top.role === 'root') {
+        if (top.key === 'type' || top.key === 'role') {
+          strKind = 'meta';
+          strCapBytes = 64;
+        } else if (top.key === 'content' || top.key === 'text') {
+          strKind = 'text';
+          strTargetArr = top.key === 'content' ? rootContentParts : rootTextParts;
+          strCapBytes = Math.max(0, maxUserTextBytes - usedTextBytes);
+        }
+      } else if (top.role === 'message') {
+        if (top.key === 'role') {
+          strKind = 'meta';
+          strCapBytes = 64;
+        } else if (top.key === 'content') {
+          strKind = 'text';
+          strTargetArr = messageContentParts;
+          strCapBytes = Math.max(0, maxUserTextBytes - usedTextBytes);
+        }
+      } else if (top.role === 'block') {
+        if (top.key === 'type') {
+          strKind = 'meta';
+          strCapBytes = 64;
+        } else if (top.key === 'text' && (top.blockType === undefined || top.blockType === 'text')) {
+          strKind = 'text';
+          strTargetArr = top.textParts;
+          strTargetIsBlock = true;
+          strCapBytes = Math.max(0, maxUserTextBytes - usedTextBytes);
+        }
+      }
+      return;
+    }
+    if (top.kind === 'arr' && top.expect === 'valueOrEnd' && top.role === 'content') {
+      strKind = 'text';
+      strTargetArr = top.owner === 'message' ? messageContentParts : rootContentParts;
+      strCapBytes = Math.max(0, maxUserTextBytes - usedTextBytes);
+    }
+  };
+
+  const pushDecodedChar = ch => {
+    if (strKind === 'skip') return;
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (strKind === 'key' || strKind === 'meta') {
+      if (strBytes + chBytes <= strCapBytes) {
+        strBuf += ch;
+        strBytes += chBytes;
+      }
+      return;
+    }
+    // strKind === 'text'
+    if (strBytes + chBytes > strCapBytes) {
+      if (strTargetIsBlock) {
+        const top = stack[stack.length - 1];
+        if (top && top.role === 'block') top.clipped = true;
+      } else {
+        clipped = true;
+      }
+      return;
+    }
+    strBuf += ch;
+    strBytes += chBytes;
+  };
+
+  const closeString = () => {
+    inString = false;
+    const top = stack[stack.length - 1];
+    if (!top) {
+      syntaxError = true;
+      return;
+    }
+    if (top.kind === 'obj' && top.expect === 'keyOrEnd') {
+      if (strKind === 'key') top.key = strBuf;
+      top.expect = 'colon';
+      return;
+    }
+    if (strKind === 'meta') {
+      const val = strBuf.toLowerCase();
+      if (top.role === 'root') {
+        if (top.key === 'type') {
+          rootType = val;
+          if (val === 'summary' || val === 'system' || val === 'assistant' || val === 'tool' || val === 'tool_result') {
+            rejected = true;
+          }
+        } else if (top.key === 'role') {
+          rootRole = val;
+          if (val !== 'user') rejected = true;
+        }
+      } else if (top.role === 'message' && top.key === 'role') {
+        messageRole = val;
+        if (val !== 'user') rejected = true;
+      } else if (top.role === 'block' && top.key === 'type') {
+        top.blockType = val;
+        if (val !== 'text') {
+          top.textParts.length = 0;
+        }
+      }
+    } else if (strKind === 'text' && strTargetArr) {
+      if (strTargetIsBlock) {
+        if (top.blockType === undefined || top.blockType === 'text') {
+          if (strBuf.trim()) strTargetArr.push(strBuf.trim());
+        }
+      } else {
+        appendUserText(strTargetArr, strBuf, false);
+      }
+    }
+    markValueDone();
+  };
+
+  const closeAtom = () => {
+    if (!inAtom) return;
+    inAtom = false;
+    if (atomInRoot && atomBuf === 'true') {
+      if (atomKey === 'isMeta' || atomKey === 'isCompactSummary' || atomKey === 'isApiErrorMessage') {
+        rejected = true;
+      }
+    }
+    atomBuf = '';
+    atomKey = '';
+    atomInRoot = false;
+    markValueDone();
+  };
+
+  const openContainer = kind => {
+    if (stack.length === 0) {
+      if (sawRootObject || kind !== 'obj') {
+        syntaxError = true;
+        return;
+      }
+      sawRootObject = true;
+      stack.push({ kind: 'obj', role: 'root', expect: 'keyOrEnd', key: '' });
+      return;
+    }
+    const parent = stack[stack.length - 1];
+    if (kind === 'obj') {
+      let role = 'skip';
+      let owner;
+      if (!rejected && parent.kind === 'obj' && parent.expect === 'value' && parent.role === 'root' && parent.key === 'message') {
+        role = 'message';
+        hasMessageObj = true;
+      } else if (
+        !rejected &&
+        parent.kind === 'arr' &&
+        parent.expect === 'valueOrEnd' &&
+        parent.role === 'content'
+      ) {
+        role = 'block';
+        owner = parent.owner;
+      }
+      stack.push({
+        kind: 'obj',
+        role,
+        expect: 'keyOrEnd',
+        key: '',
+        ...(role === 'block' ? { owner, blockType: undefined, textParts: [] } : {}),
+      });
+    } else {
+      let role = 'skip';
+      let owner;
+      if (!rejected && parent.kind === 'obj' && parent.expect === 'value') {
+        if (parent.role === 'root' && parent.key === 'content') {
+          role = 'content';
+          owner = 'root';
+        } else if (parent.role === 'message' && parent.key === 'content') {
+          role = 'content';
+          owner = 'message';
+        }
+      }
+      stack.push({
+        kind: 'arr',
+        role,
+        expect: 'valueOrEnd',
+        ...(role === 'content' ? { owner } : {}),
+      });
+    }
+  };
+
+  const closeContainer = kind => {
+    const top = stack.pop();
+    if (!top || top.kind !== kind) {
+      syntaxError = true;
+      return;
+    }
+    if (top.kind === 'obj' && top.role === 'block') {
+      commitBlock(top);
+    }
+    if (stack.length === 0) {
+      rootClosed = true;
+      return;
+    }
+    markValueDone();
+  };
+
+  const feed = chunkStr => {
+    if (syntaxError || !chunkStr) return;
+    for (let i = 0; i < chunkStr.length; i += 1) {
+      const ch = chunkStr[i];
+      if (inString) {
+        if (unicodeLeft > 0) {
+          unicodeHex += ch;
+          unicodeLeft -= 1;
+          if (unicodeLeft === 0) {
+            const code = parseInt(unicodeHex, 16);
+            if (!Number.isNaN(code)) pushDecodedChar(String.fromCharCode(code));
+            unicodeHex = '';
+          }
+          continue;
+        }
+        if (strEsc) {
+          strEsc = false;
+          if (ch === '"') pushDecodedChar('"');
+          else if (ch === '\\') pushDecodedChar('\\');
+          else if (ch === '/') pushDecodedChar('/');
+          else if (ch === 'b') pushDecodedChar('\b');
+          else if (ch === 'f') pushDecodedChar('\f');
+          else if (ch === 'n') pushDecodedChar('\n');
+          else if (ch === 'r') pushDecodedChar('\r');
+          else if (ch === 't') pushDecodedChar('\t');
+          else if (ch === 'u') {
+            unicodeLeft = 4;
+            unicodeHex = '';
+          } else {
+            syntaxError = true;
+            return;
+          }
+          continue;
+        }
+        if (ch === '\\') {
+          strEsc = true;
+        } else if (ch === '"') {
+          closeString();
+        } else {
+          pushDecodedChar(ch);
+        }
+        continue;
+      }
+
+      if (inAtom) {
+        if (ch === ',' || ch === '}' || ch === ']' || isWs(ch)) {
+          closeAtom();
+          if (isWs(ch)) continue;
+          // fall through to handle delimiter
+        } else {
+          if (atomBuf.length < 16) atomBuf += ch;
+          continue;
+        }
+      }
+
+      if (isWs(ch)) continue;
+      if (rootClosed) {
+        syntaxError = true;
+        return;
+      }
+
+      if (ch === '{') {
+        openContainer('obj');
+      } else if (ch === '[') {
+        openContainer('arr');
+      } else if (ch === '}') {
+        closeContainer('obj');
+      } else if (ch === ']') {
+        closeContainer('arr');
+      } else if (ch === ':') {
+        const top = stack[stack.length - 1];
+        if (!top || top.kind !== 'obj' || top.expect !== 'colon') {
+          syntaxError = true;
+          return;
+        }
+        top.expect = 'value';
+      } else if (ch === ',') {
+        const top = stack[stack.length - 1];
+        if (!top || top.expect !== 'commaOrEnd') {
+          syntaxError = true;
+          return;
+        }
+        top.expect = top.kind === 'obj' ? 'keyOrEnd' : 'valueOrEnd';
+      } else if (ch === '"') {
+        enterString();
+      } else {
+        const top = stack[stack.length - 1];
+        if (!top) {
+          syntaxError = true;
+          return;
+        }
+        inAtom = true;
+        atomBuf = ch;
+        atomInRoot = top.kind === 'obj' && top.role === 'root' && top.expect === 'value';
+        atomKey = atomInRoot ? top.key : '';
+      }
+    }
+  };
+
+  const finish = () => {
+    if (inAtom && stack.length === 0) closeAtom();
+    const complete = sawRootObject && rootClosed && stack.length === 0 && !inString && !syntaxError;
+    if (!complete || rejected) {
+      return { complete, userText: undefined, clipped: false };
+    }
+    const isUser =
+      messageRole !== undefined
+        ? messageRole === 'user'
+        : rootRole !== undefined
+          ? rootRole === 'user'
+          : rootType === 'user';
+    if (!isUser) {
+      return { complete: true, userText: undefined, clipped: false };
+    }
+    const parts = hasMessageObj
+      ? messageContentParts
+      : rootContentParts.length > 0
+        ? rootContentParts
+        : rootTextParts;
+    const joined = parts.join('\n').trim();
+    return { complete: true, userText: joined || undefined, clipped };
+  };
+
+  return { feed, finish };
 }

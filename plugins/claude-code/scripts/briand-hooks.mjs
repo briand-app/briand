@@ -16,6 +16,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -33,13 +34,12 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import {
-  classifyLargeLinePrefix,
   computeHookItemIdempotencyKey,
   computeMarkerDigest,
+  createJsonlUserLineScanner,
+  detectSecretLeak,
   extractHookMemoryMarkers,
   extractUserTextFromInlineTranscript,
-  extractUserTextFromLargeJsonlLine,
-  extractUserTextFromTranscriptEntry,
   MEMORY_CONTEXT_CLOSE_TAG,
   MEMORY_CONTEXT_OPEN_TAG,
   stripInjectedMemoryContext,
@@ -55,11 +55,11 @@ const USER_AGENT = 'briand-hooks/1.0.0';
 const MAX_STDIN_BYTES = 65_536;
 const MAX_INJECTED_CONTEXT_CHARS = 9_500;
 const TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
-const LARGE_LINE_BYTES = 256 * 1024;
 const MAX_USER_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_STOP_TURN_MARKERS = 5;
 const MAX_PROPOSE_BATCH_ITEMS = 20;
 const MAX_PENDING_PROPOSALS = 200;
+const MAX_REJECTED_PROPOSALS = 50;
 const MAX_CAPTURED_DIGESTS = 500;
 const DEFAULT_CACHE_TTL_MS = 60_000;
 const REFRESH_PROACTIVE_WINDOW_MS = 60_000;
@@ -129,8 +129,7 @@ function isProcessAlive(pid) {
 
 function sleepMs(ms) {
   return new Promise(r => {
-    const t = setTimeout(r, ms);
-    t.unref?.();
+    setTimeout(r, ms);
   });
 }
 
@@ -148,43 +147,92 @@ function refreshLockPath(stateDir, mcpUrl, clientId) {
   return join(stateDir, `refresh-${hash}.lock`);
 }
 
+const CORRUPT_LOCK_GRACE_MS = 1_000;
+
+function isLockRecordExpired(existing, mtimeMs, now, staleMs) {
+  if (!existing) {
+    return now - mtimeMs >= CORRUPT_LOCK_GRACE_MS;
+  }
+  return (
+    typeof existing.expiresAt !== 'number' ||
+    existing.expiresAt <= now ||
+    typeof existing.startedAt !== 'number' ||
+    now - existing.startedAt >= staleMs ||
+    !isProcessAlive(existing.pid)
+  );
+}
+
 function tryAcquireFileLock(lockPath, nowFn, staleMs) {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   const now = nowFn();
   const lockId = randomBytes(8).toString('hex');
   const first = tryAcquireFileLockOnce(lockPath, now, lockId, staleMs);
   if (first) return first;
-  const existing = readJsonSafe(lockPath, null);
-  const expired =
-    !existing ||
-    typeof existing.expiresAt !== 'number' ||
-    existing.expiresAt <= now ||
-    typeof existing.startedAt !== 'number' ||
-    now - existing.startedAt >= staleMs ||
-    !isProcessAlive(existing.pid);
-  if (expired) {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      /* Lost stale-lock race; caller retries */
+
+  let stat;
+  try {
+    stat = statSync(lockPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return tryAcquireFileLockOnce(lockPath, now, lockId, staleMs);
     }
-    return tryAcquireFileLockOnce(lockPath, now, lockId, staleMs);
+    return undefined;
   }
-  return undefined;
+  const existing = readJsonSafe(lockPath, null);
+  if (!isLockRecordExpired(existing, stat.mtimeMs, now, staleMs)) {
+    return undefined;
+  }
+
+  // Move expired lock aside atomically, verify it wasn't replaced by a live successor, then unlink.
+  const reapPath = `${lockPath}.reap.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try {
+    renameSync(lockPath, reapPath);
+  } catch {
+    return undefined;
+  }
+  try {
+    const reaped = readJsonSafe(reapPath, null);
+    const sameRecord = existing?.lockId ? reaped?.lockId === existing.lockId : !reaped;
+    if (!sameRecord && reaped && !isLockRecordExpired(reaped, now, now, staleMs)) {
+      try {
+        linkSync(reapPath, lockPath);
+      } catch {
+        /* Another owner already holds lockPath */
+      }
+      return undefined;
+    }
+  } finally {
+    try {
+      unlinkSync(reapPath);
+    } catch {
+      /* Already removed */
+    }
+  }
+  return tryAcquireFileLockOnce(lockPath, now, lockId, staleMs);
 }
 
 function tryAcquireFileLockOnce(lockPath, now, lockId, staleMs) {
+  const tmpPath = `${lockPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
   try {
-    const fd = openSync(lockPath, 'wx', 0o600);
+    writeFileSync(tmpPath, JSON.stringify({ pid: process.pid, lockId, startedAt: now, expiresAt: now + staleMs }), {
+      mode: 0o600,
+    });
     try {
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, lockId, startedAt: now, expiresAt: now + staleMs }));
-    } finally {
-      closeSync(fd);
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      /* Ignore chmod failures on non-POSIX filesystems */
     }
+    linkSync(tmpPath, lockPath);
     return { lockPath, lockId };
   } catch (err) {
     if (err?.code === 'EEXIST') return undefined;
     throw err;
+  } finally {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      /* Already removed */
+    }
   }
 }
 
@@ -230,6 +278,18 @@ function getAuthScopes(auth) {
     ...(typeof claims.scope === 'string' ? claims.scope.split(/\s+/) : []),
   ];
   return [...new Set(raw.map(s => s.trim()).filter(Boolean))].sort();
+}
+
+function getCapabilityFlags(auth) {
+  const scopes = getAuthScopes(auth);
+  if (scopes.length === 0) {
+    return { canRecall: true, canCapture: true, scopes };
+  }
+  return {
+    canRecall: scopes.includes('memory:read'),
+    canCapture: scopes.includes('memory:propose'),
+    scopes,
+  };
 }
 
 function getTokenExpiryMs(auth) {
@@ -464,29 +524,12 @@ export function formatInjectedMemoryContext(memories, maxChars = MAX_INJECTED_CO
   return { block, digest };
 }
 
-function parseCompletedLineRecord(rawLineText, lineStartOffset, lineEndOffset, isLargeLine) {
-  const trimmed = rawLineText.trim();
-  if (!trimmed) {
-    return { lineStartOffset, lineEndOffset, userText: undefined, clipped: false };
-  }
-  if (isLargeLine) {
-    const res = extractUserTextFromLargeJsonlLine(trimmed, MAX_USER_TEXT_BYTES);
-    return { lineStartOffset, lineEndOffset, userText: res.userText, clipped: res.clipped };
-  }
-  try {
-    const parsed = JSON.parse(trimmed);
-    const userText = extractUserTextFromTranscriptEntry(parsed);
-    return { lineStartOffset, lineEndOffset, userText, clipped: false };
-  } catch {
-    return { lineStartOffset, lineEndOffset, userText: undefined, clipped: false };
-  }
-}
-
 /**
  * Streams JSONL transcript entries in 64 KiB chunks starting at `fromOffset`.
  * - Tracks file identity `(path, dev, ino)` and resets on replacement or truncation.
  * - Preserves split multibyte UTF-8 across chunk boundaries using `StringDecoder`.
- * - Skips >256 KiB non-user lines directly through the next newline without buffering.
+ * - Uses the shared streaming JSON scanner to skip non-user envelopes and nested
+ *   tool/image/document/thinking subtrees in O(1) memory across arbitrary chunk splits.
  * - Processes a valid final JSON object even without a trailing newline.
  */
 export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, priorIdentity = undefined) {
@@ -519,65 +562,16 @@ export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, prior
     const entries = [];
     let filePos = startOffset;
     let lineStartOffset = startOffset;
-    let lineBytes = 0;
-    let bufferedUtf8Bytes = 0;
-    let lineParts = [];
+    let lineHasBytes = false;
     let lineDecoder = new StringDecoder('utf8');
-    let skippingLargeLine = false;
-    let largeLineMode = false;
-    let userTextBudgetHit = false;
-    let prefixBuf = '';
+    let scanner = createJsonlUserLineScanner(MAX_USER_TEXT_BYTES);
     let clippedAny = false;
 
     const resetLineAccum = nextStart => {
       lineStartOffset = nextStart;
-      lineBytes = 0;
-      bufferedUtf8Bytes = 0;
-      lineParts = [];
+      lineHasBytes = false;
       lineDecoder = new StringDecoder('utf8');
-      skippingLargeLine = false;
-      largeLineMode = false;
-      userTextBudgetHit = false;
-      prefixBuf = '';
-    };
-
-    const appendLineSlice = (bufSlice) => {
-      if (skippingLargeLine) return;
-      lineBytes += bufSlice.length;
-      if (!largeLineMode && lineBytes > LARGE_LINE_BYTES) {
-        largeLineMode = true;
-        prefixBuf = lineParts.join('').slice(0, 4096);
-        const cls = classifyLargeLinePrefix(prefixBuf);
-        if (cls === 'skip') {
-          skippingLargeLine = true;
-          lineParts = [];
-          bufferedUtf8Bytes = 0;
-          return;
-        }
-      }
-      if (largeLineMode && userTextBudgetHit) return;
-      if (largeLineMode) {
-        // Keep only non-base64 text segments safely capped at MAX_USER_TEXT_BYTES + headroom in O(1)
-        const decoded = lineDecoder.write(bufSlice);
-        const scrubbed = decoded.replace(/"data"\s*:\s*"[A-Za-z0-9+/=]{256,}"/g, '"data":""');
-        const scrubbedBytes = Buffer.byteLength(scrubbed, 'utf8');
-        if (bufferedUtf8Bytes + scrubbedBytes > MAX_USER_TEXT_BYTES + 256 * 1024) {
-          const curStr = lineParts.join('') + scrubbed;
-          const partial = extractUserTextFromLargeJsonlLine(curStr, MAX_USER_TEXT_BYTES);
-          const compacted = partial.userText ? JSON.stringify({ role: 'user', content: partial.userText }) : '';
-          lineParts = compacted ? [compacted] : [];
-          bufferedUtf8Bytes = Buffer.byteLength(compacted, 'utf8');
-          userTextBudgetHit = true;
-          clippedAny = true;
-          return;
-        }
-        lineParts.push(scrubbed);
-        bufferedUtf8Bytes += scrubbedBytes;
-        return;
-      }
-      const decoded = lineDecoder.write(bufSlice);
-      lineParts.push(decoded);
-      bufferedUtf8Bytes += Buffer.byteLength(decoded, 'utf8');
+      scanner = createJsonlUserLineScanner(MAX_USER_TEXT_BYTES);
     };
 
     while (filePos < stat.size) {
@@ -589,20 +583,29 @@ export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, prior
       while (cursor < bytesRead) {
         const nlIdx = chunk.indexOf(0x0a, cursor);
         if (nlIdx < 0) {
-          appendLineSlice(chunk.subarray(cursor, bytesRead));
+          const slice = chunk.subarray(cursor, bytesRead);
+          if (slice.length > 0) {
+            lineHasBytes = true;
+            scanner.feed(lineDecoder.write(slice));
+          }
           cursor = bytesRead;
         } else {
-          appendLineSlice(chunk.subarray(cursor, nlIdx));
-          const lineEndOffset = filePos + nlIdx + 1;
-          if (!skippingLargeLine) {
-            const tail = lineDecoder.end();
-            if (tail) lineParts.push(tail);
-            const rec = parseCompletedLineRecord(lineParts.join(''), lineStartOffset, lineEndOffset, largeLineMode);
-            if (rec.clipped) clippedAny = true;
-            entries.push(rec);
-          } else {
-            entries.push({ lineStartOffset, lineEndOffset, userText: undefined, clipped: false });
+          const slice = chunk.subarray(cursor, nlIdx);
+          if (slice.length > 0) {
+            lineHasBytes = true;
+            scanner.feed(lineDecoder.write(slice));
           }
+          const lineEndOffset = filePos + nlIdx + 1;
+          const tail = lineDecoder.end();
+          if (tail) scanner.feed(tail);
+          const res = scanner.finish();
+          if (res.clipped) clippedAny = true;
+          entries.push({
+            lineStartOffset,
+            lineEndOffset,
+            userText: res.userText,
+            clipped: res.clipped,
+          });
           cursor = nlIdx + 1;
           resetLineAccum(lineEndOffset);
         }
@@ -612,41 +615,23 @@ export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, prior
 
     // Handle trailing final JSON object without a trailing newline
     let nextOffset = lineStartOffset;
-    if (lineStartOffset < stat.size && !skippingLargeLine && (lineParts.length > 0 || lineBytes > 0)) {
+    if (lineStartOffset < stat.size && lineHasBytes) {
       const tail = lineDecoder.end();
-      if (tail) lineParts.push(tail);
-      const trailing = lineParts.join('').trim();
-      if (trailing) {
-        if (largeLineMode) {
-          const parsedLarge = extractUserTextFromLargeJsonlLine(trailing, MAX_USER_TEXT_BYTES);
-          if (parsedLarge.userText || trailing.endsWith('}')) {
-            entries.push({
-              lineStartOffset,
-              lineEndOffset: stat.size,
-              userText: parsedLarge.userText,
-              clipped: parsedLarge.clipped || userTextBudgetHit,
-            });
-            nextOffset = stat.size;
-          }
-        } else {
-          try {
-            const parsed = JSON.parse(trailing);
-            entries.push({
-              lineStartOffset,
-              lineEndOffset: stat.size,
-              userText: extractUserTextFromTranscriptEntry(parsed),
-              clipped: false,
-            });
-            nextOffset = stat.size;
-          } catch {
-            // Incomplete trailing JSON; leave nextOffset at lineStartOffset for next read
-            nextOffset = lineStartOffset;
-          }
-        }
+      if (tail) scanner.feed(tail);
+      const res = scanner.finish();
+      if (res.complete) {
+        if (res.clipped) clippedAny = true;
+        entries.push({
+          lineStartOffset,
+          lineEndOffset: stat.size,
+          userText: res.userText,
+          clipped: res.clipped,
+        });
+        nextOffset = stat.size;
+      } else {
+        // Incomplete trailing JSON; leave nextOffset at lineStartOffset for next read
+        nextOffset = lineStartOffset;
       }
-    } else if (skippingLargeLine) {
-      // Unterminated >256 KiB non-user line: leave offset at line start until newline arrives
-      nextOffset = lineStartOffset;
     } else {
       nextOffset = filePos;
     }
@@ -754,6 +739,14 @@ function mergeSessionState(existing, patch) {
   if (patch.pendingProposals !== undefined) {
     next.pendingProposals = patch.pendingProposals.slice(0, MAX_PENDING_PROPOSALS);
   }
+  if (Array.isArray(patch.addRejectedProposals) || Array.isArray(patch.rejectedProposals)) {
+    const mergedRejected = [
+      ...(Array.isArray(cur.rejectedProposals) ? cur.rejectedProposals : []),
+      ...(Array.isArray(patch.rejectedProposals) ? patch.rejectedProposals : []),
+      ...(Array.isArray(patch.addRejectedProposals) ? patch.addRejectedProposals : []),
+    ];
+    next.rejectedProposals = mergedRejected.slice(-MAX_REJECTED_PROPOSALS);
+  }
   if (patch.nextRetryAt !== undefined) {
     if (patch.nextRetryAt === null) {
       delete next.nextRetryAt;
@@ -829,10 +822,8 @@ function createDiskStateStore(stateDir, nowFn = Date.now) {
         },
         { now: nowFn, waitBudgetMs: 2_500, staleMs: 10_000 },
       );
-      if (res.acquired) return res.value;
-      // Fallback fail-open merge when lock is momentarily saturated
-      const key = sessionStorageKey(connectionKey, sessionId);
-      return updater(readAllSessions()[key]);
+      if (res.acquired) return { ok: true, value: res.value };
+      return { ok: false, timedOut: true };
     },
     getCachedRecall(cacheKey, nowMs) {
       const all = readJsonSafe(cachePath, {});
@@ -968,8 +959,11 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
     throw err;
   }
   if (body?.result?.isError) {
+    const structured = body.result.structuredContent;
     const err = new Error(body.result.content?.[0]?.text || 'MCP tool error');
-    err.code = body.result.structuredContent?.error;
+    err.code = structured?.error;
+    const retryAfter = structured?.retryAfter ?? structured?.retryAfterSeconds;
+    if (retryAfter !== undefined) err.retryAfter = String(retryAfter);
     throw err;
   }
   return body?.result?.structuredContent || {};
@@ -1080,6 +1074,31 @@ function enqueueMarkersFromEntries(sessionId, currentState, entries, nowMs) {
   };
 }
 
+function isValidProposalItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (typeof item.itemKey !== 'string' || !item.itemKey.trim()) return false;
+  if (typeof item.content !== 'string') return false;
+  const len = item.content.trim().length;
+  if (len < 5 || len > 1500) return false;
+  if (detectSecretLeak(item.content)) return false;
+  return true;
+}
+
+function isPermanentProposalError(err) {
+  return err?.status === 400 || err?.code === 'INVALID_ARGUMENTS' || err?.code === 'SAFETY_BLOCKED';
+}
+
+function toRejectedProposalEntry(item, reason, nowMs) {
+  const rawContent = typeof item?.content === 'string' ? item.content : '';
+  return {
+    ...(typeof item?.itemKey === 'string' && item.itemKey ? { itemKey: item.itemKey } : {}),
+    ...(typeof item?.digest === 'string' && item.digest ? { digest: item.digest } : {}),
+    content: rawContent && detectSecretLeak(rawContent) ? '[redacted]' : rawContent.slice(0, 200),
+    reason,
+    rejectedAt: nowMs,
+  };
+}
+
 async function deliverPendingProposals({
   sessionId,
   connectionKey,
@@ -1090,26 +1109,62 @@ async function deliverPendingProposals({
 }) {
   const initial = stateStore.getSession(sessionId, connectionKey);
   if (!initial?.pendingProposals?.length) {
-    return { stagedCount: 0, remainingCount: 0, rateLimited: false };
+    return { stagedCount: 0, remainingCount: 0, rejectedCount: 0, rateLimited: false };
   }
   if (typeof initial.nextRetryAt === 'number' && initial.nextRetryAt > nowFn()) {
     return {
       stagedCount: 0,
       remainingCount: initial.pendingProposals.length,
+      rejectedCount: 0,
       rateLimited: true,
       nextRetryAt: initial.nextRetryAt,
     };
   }
 
   let stagedCount = 0;
+  let rejectedCount = 0;
   let rateLimited = false;
+  let lockTimedOut = false;
   let nextRetryAt;
+  let isolationRemaining = 0;
 
   while (!signal?.aborted) {
     const snap = stateStore.getSession(sessionId, connectionKey);
     const queue = Array.isArray(snap?.pendingProposals) ? snap.pendingProposals : [];
     if (queue.length === 0) break;
-    const slice = queue.slice(0, MAX_PROPOSE_BATCH_ITEMS);
+
+    // Quarantine locally invalid items before sending so poison pills cannot block valid items.
+    if (queue.some(item => !isValidProposalItem(item))) {
+      let removedInvalid = 0;
+      const quarantineRes = await stateStore.updateSessionAtomic(
+        sessionId,
+        cur => {
+          const curQueue = Array.isArray(cur?.pendingProposals) ? cur.pendingProposals : [];
+          const valid = [];
+          const invalidEntries = [];
+          for (const item of curQueue) {
+            if (isValidProposalItem(item)) valid.push(item);
+            else invalidEntries.push(toRejectedProposalEntry(item, 'invalid_item', nowFn()));
+          }
+          removedInvalid = invalidEntries.length;
+          return mergeSessionState(cur, {
+            pendingProposals: valid,
+            ...(invalidEntries.length > 0 ? { addRejectedProposals: invalidEntries } : {}),
+            updatedAt: nowFn(),
+          });
+        },
+        connectionKey,
+      );
+      if (!quarantineRes.ok) {
+        lockTimedOut = true;
+        break;
+      }
+      rejectedCount += removedInvalid;
+      continue;
+    }
+
+    const batchSize = isolationRemaining > 0 ? 1 : MAX_PROPOSE_BATCH_ITEMS;
+    const slice = queue.slice(0, batchSize);
     const itemKeys = slice.map(item => item.itemKey);
     const batchKey = `batch:${createHash('sha256')
       .update(`${sessionId}\0${itemKeys.join(',')}`)
@@ -1135,24 +1190,54 @@ async function deliverPendingProposals({
         signal,
       );
     } catch (err) {
-      if (err?.status === 429) {
+      if (err?.status === 429 || err?.code === 'RATE_LIMITED') {
         const attempts = (snap?.retryAttempts ?? 0) + 1;
         const waitMs = parseRetryAfterMs(err.retryAfter, nowFn(), attempts - 1);
         nextRetryAt = nowFn() + waitMs;
-        await stateStore.updateSessionAtomic(
+        const retryRes = await stateStore.updateSessionAtomic(
           sessionId,
           cur => mergeSessionState(cur, { nextRetryAt, retryAttempts: attempts, updatedAt: nowFn() }),
           connectionKey,
         );
+        if (!retryRes.ok) lockTimedOut = true;
         rateLimited = true;
         break;
+      }
+      if (isPermanentProposalError(err)) {
+        if (slice.length > 1) {
+          isolationRemaining = slice.length;
+          continue;
+        }
+        const poison = slice[0];
+        const reason = String(err?.code || (err?.status ? `HTTP_${err.status}` : 'INVALID_ARGUMENTS'));
+        const rejectRes = await stateStore.updateSessionAtomic(
+          sessionId,
+          cur => {
+            const remaining = (Array.isArray(cur?.pendingProposals) ? cur.pendingProposals : []).filter(
+              p => p?.itemKey !== poison.itemKey,
+            );
+            return mergeSessionState(cur, {
+              pendingProposals: remaining,
+              addRejectedProposals: [toRejectedProposalEntry(poison, reason, nowFn())],
+              updatedAt: nowFn(),
+            });
+          },
+          connectionKey,
+        );
+        if (!rejectRes.ok) {
+          lockTimedOut = true;
+          break;
+        }
+        rejectedCount += 1;
+        if (isolationRemaining > 0) isolationRemaining -= 1;
+        continue;
       }
       throw err;
     }
 
     const ackedKeys = new Set(itemKeys);
     const ackedDigests = slice.map(m => m.digest);
-    await stateStore.updateSessionAtomic(
+    const ackRes = await stateStore.updateSessionAtomic(
       sessionId,
       cur => {
         const remaining = (Array.isArray(cur?.pendingProposals) ? cur.pendingProposals : []).filter(
@@ -1168,6 +1253,11 @@ async function deliverPendingProposals({
       },
       connectionKey,
     );
+    if (!ackRes.ok) {
+      lockTimedOut = true;
+      break;
+    }
+    if (isolationRemaining > 0) isolationRemaining -= 1;
 
     if (Array.isArray(res?.results)) {
       stagedCount += res.results.filter(r => !r?.deduplicated).length;
@@ -1182,7 +1272,9 @@ async function deliverPendingProposals({
   return {
     stagedCount,
     remainingCount: Array.isArray(finalState?.pendingProposals) ? finalState.pendingProposals.length : 0,
+    rejectedCount,
     rateLimited,
+    ...(lockTimedOut ? { lockTimedOut: true } : {}),
     ...(nextRetryAt !== undefined ? { nextRetryAt } : {}),
   };
 }
@@ -1222,19 +1314,24 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
 
+  const caps = getCapabilityFlags(auth);
+
   try {
     if (eventName === 'SessionStart' || eventName === 'UserPromptSubmit') {
       const rawPrompt = String(
         payload?.prompt || payload?.user_prompt || 'What decisions and preferences apply to this session?',
       );
       const { cleaned } = stripInjectedMemoryContext(rawPrompt);
-      if (eventName === 'UserPromptSubmit' && payload?.prompt) {
+      if (eventName === 'UserPromptSubmit' && payload?.prompt && caps.canCapture) {
         const promptAt = typeof payload?.timestamp === 'number' ? payload.timestamp : nowFn();
         await stateStore.updateSessionAtomic(
           sessionId,
           cur => mergeSessionState(cur, { lastPrompt: cleaned.slice(0, 16_000), lastPromptAt: promptAt, updatedAt: nowFn() }),
           connectionKey,
         );
+      }
+      if (!caps.canRecall) {
+        return { exitCode: 0, skippedMissingScope: 'memory:read' };
       }
       if (!cleaned) return { exitCode: 0 };
 
@@ -1270,6 +1367,9 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
     }
 
     if (eventName === 'Stop' || eventName === 'PreCompact' || eventName === 'SessionEnd') {
+      if (!caps.canCapture) {
+        return { exitCode: 0, stagedCount: 0, skippedMissingScope: 'memory:propose' };
+      }
       if (eventName === 'Stop' && payload?.stop_hook_active === true) {
         return { exitCode: 0, stagedCount: 0, skippedStopHookActive: true };
       }
@@ -1290,18 +1390,21 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
         if (cleaned.trim()) {
           const markers = extractHookMemoryMarkers(cleaned, { maxMarkers: MAX_STOP_TURN_MARKERS }).markers;
           if (markers.length > 0) {
-            await stateStore.updateSessionAtomic(
+            const enqueueRes = await stateStore.updateSessionAtomic(
               sessionId,
               cur => appendMarkersToPending(sessionId, cur, markers, nowFn()),
               connectionKey,
             );
+            if (!enqueueRes.ok) {
+              return { exitCode: 0, failOpen: true, lockTimedOut: true };
+            }
           }
         }
       } else {
         const transcriptPath = payload?.transcript_path || payload?.transcriptPath;
         if (typeof transcriptPath === 'string' && transcriptPath.trim()) {
           const cleanPath = transcriptPath.trim();
-          const saved = await stateStore.updateSessionAtomic(
+          const savedRes = await stateStore.updateSessionAtomic(
             sessionId,
             cur => {
               const priorId =
@@ -1330,7 +1433,10 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
             },
             connectionKey,
           );
-          nextOffset = saved?.transcriptOffset;
+          if (!savedRes.ok) {
+            return { exitCode: 0, failOpen: true, lockTimedOut: true };
+          }
+          nextOffset = savedRes.value?.transcriptOffset;
         } else {
           const inlineUserText = extractUserTextFromInlineTranscript(
             String(payload?.transcriptText || payload?.transcript_text || payload?.prompt || ''),
@@ -1338,11 +1444,14 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
           const { cleaned } = stripInjectedMemoryContext(inlineUserText);
           if (cleaned.trim()) {
             const markers = extractHookMemoryMarkers(cleaned).markers;
-            await stateStore.updateSessionAtomic(
+            const enqueueRes = await stateStore.updateSessionAtomic(
               sessionId,
               cur => appendMarkersToPending(sessionId, cur, markers, nowFn()),
               connectionKey,
             );
+            if (!enqueueRes.ok) {
+              return { exitCode: 0, failOpen: true, lockTimedOut: true };
+            }
           }
         }
       }
@@ -1360,6 +1469,8 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
         exitCode: 0,
         stagedCount: delivered.stagedCount,
         remainingCount: delivered.remainingCount,
+        ...(delivered.rejectedCount > 0 ? { rejectedCount: delivered.rejectedCount } : {}),
+        ...(delivered.lockTimedOut ? { failOpen: true, lockTimedOut: true } : {}),
         ...(delivered.rateLimited ? { rateLimited: true, nextRetryAt: delivered.nextRetryAt } : {}),
         ...(nextOffset !== undefined ? { transcriptOffset: nextOffset } : {}),
         ...(clipped ? { clipped: true } : {}),
@@ -1387,6 +1498,18 @@ export async function flushPendingProposals(options = {}) {
   }
   const connectionKey = connectionKeyFor(auth);
   const stateStore = options.stateStore || createDiskStateStore(stateDir, nowFn);
+  const caps = getCapabilityFlags(auth);
+  if (!caps.canCapture) {
+    const remainingCount = stateStore
+      .listSessions(connectionKey)
+      .reduce((acc, s) => acc + (Array.isArray(s.state?.pendingProposals) ? s.state.pendingProposals.length : 0), 0);
+    return {
+      stagedCount: 0,
+      remainingCount,
+      rateLimited: false,
+      skippedMissingScope: 'memory:propose',
+    };
+  }
   const callTool =
     options.callTool ||
     ((name, args, signal) =>
@@ -1400,7 +1523,9 @@ export async function flushPendingProposals(options = {}) {
   timeout.unref?.();
   let totalStaged = 0;
   let totalRemaining = 0;
+  let totalRejected = 0;
   let rateLimited = false;
+  let lockTimedOut = false;
 
   try {
     const sessions = stateStore.listSessions(connectionKey);
@@ -1418,6 +1543,12 @@ export async function flushPendingProposals(options = {}) {
           nowFn,
         });
         totalStaged += delivered.stagedCount;
+        totalRejected += delivered.rejectedCount;
+        if (delivered.lockTimedOut) {
+          lockTimedOut = true;
+          totalRemaining += delivered.remainingCount;
+          break;
+        }
         if (delivered.rateLimited) {
           rateLimited = true;
           totalRemaining += delivered.remainingCount;
@@ -1431,7 +1562,7 @@ export async function flushPendingProposals(options = {}) {
         const beforeOffset = curState.transcriptOffset ?? 0;
         const beforeLineOff = curState.lineMarkerOffset ?? 0;
         const beforePending = curState.pendingProposals?.length ?? 0;
-        const updated = await stateStore.updateSessionAtomic(
+        const updatedRes = await stateStore.updateSessionAtomic(
           sessionId,
           cur => {
             const priorId = {
@@ -1454,6 +1585,12 @@ export async function flushPendingProposals(options = {}) {
           },
           connectionKey,
         );
+        if (!updatedRes.ok) {
+          lockTimedOut = true;
+          totalRemaining += beforePending;
+          break;
+        }
+        const updated = updatedRes.value;
         const afterOffset = updated?.transcriptOffset ?? 0;
         const afterLineOff = updated?.lineMarkerOffset ?? 0;
         const afterPending = updated?.pendingProposals?.length ?? 0;
@@ -1466,7 +1603,13 @@ export async function flushPendingProposals(options = {}) {
         }
       }
     }
-    return { stagedCount: totalStaged, remainingCount: totalRemaining, rateLimited };
+    return {
+      stagedCount: totalStaged,
+      remainingCount: totalRemaining,
+      ...(totalRejected > 0 ? { rejectedCount: totalRejected } : {}),
+      rateLimited,
+      ...(lockTimedOut ? { lockTimedOut: true } : {}),
+    };
   } finally {
     clearTimeout(timeout);
   }
@@ -1487,11 +1630,15 @@ export function computeStatus(stateDir, nowMs = Date.now()) {
   const captureReady = enabled && authenticated && !reconnectRequired && grantedScopes.includes('memory:propose');
   const connectionKey = authenticated ? connectionKeyFor(auth) : undefined;
   const stateStore = createDiskStateStore(stateDir, () => nowMs);
-  const pendingProposalCount = connectionKey
-    ? stateStore
-        .listSessions(connectionKey)
-        .reduce((acc, s) => acc + (Array.isArray(s.state?.pendingProposals) ? s.state.pendingProposals.length : 0), 0)
-    : 0;
+  const sessionsList = connectionKey ? stateStore.listSessions(connectionKey) : [];
+  const pendingProposalCount = sessionsList.reduce(
+    (acc, s) => acc + (Array.isArray(s.state?.pendingProposals) ? s.state.pendingProposals.length : 0),
+    0,
+  );
+  const rejectedProposalCount = sessionsList.reduce(
+    (acc, s) => acc + (Array.isArray(s.state?.rejectedProposals) ? s.state.rejectedProposals.length : 0),
+    0,
+  );
 
   let nextStep = 'Ready for automatic memory recall and capture.';
   if (!authenticated) {
@@ -1521,6 +1668,7 @@ export function computeStatus(stateDir, nowMs = Date.now()) {
     grantedScopes,
     missingScopes,
     pendingProposalCount,
+    rejectedProposalCount,
     nextStep,
     mcpUrl: auth?.mcpUrl || DEFAULT_MCP_URL,
     stateDir,
@@ -1629,7 +1777,7 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
     const tokens = await tokenRes.json();
     const claims = decodeJwtPayload(tokens.access_token);
     const lockPath = refreshLockPath(stateDir, cleanMcpUrl, clientId);
-    await withExclusiveFileLock(
+    const lockRes = await withExclusiveFileLock(
       lockPath,
       () => {
         writeSecureJsonAtomic(authPath, {
@@ -1648,6 +1796,9 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
       },
       { waitBudgetMs: 6_000 },
     );
+    if (!lockRes.acquired) {
+      throw new Error('Could not acquire credentials lock; try again.');
+    }
     const granted = getAuthScopes(readJsonSafe(authPath, {}));
     if (!granted.includes('memory:propose')) {
       console.warn(
@@ -1731,11 +1882,14 @@ export async function runCli(args = process.argv.slice(2)) {
     };
     const existing = readJsonSafe(authPath, null);
     if (existing?.mcpUrl && existing?.clientId) {
-      await withExclusiveFileLock(
+      const lockRes = await withExclusiveFileLock(
         refreshLockPath(stateDir, existing.mcpUrl, existing.clientId),
         clearHookFiles,
         { waitBudgetMs: 6_000 },
       );
+      if (!lockRes.acquired) {
+        throw new Error('Could not acquire credentials lock; try again.');
+      }
     } else {
       clearHookFiles();
     }
@@ -1745,6 +1899,12 @@ export async function runCli(args = process.argv.slice(2)) {
 
   if (command === 'flush') {
     const result = await flushPendingProposals({ stateDir });
+    if (result.skippedMissingScope === 'memory:propose') {
+      process.stderr.write(
+        'Cannot flush pending proposals: memory:propose scope was not granted. Re-run "briand-hooks login" and approve memory:propose.\n',
+      );
+      return 1;
+    }
     console.log(JSON.stringify(result, null, 2));
     return 0;
   }

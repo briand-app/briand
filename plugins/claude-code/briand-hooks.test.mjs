@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   computeStatus,
   coordinateAccessTokenRefresh,
@@ -462,6 +465,358 @@ test('large (>256 KiB) string-content user line extracts markers while oversized
     assert.doesNotMatch(delta.text, /Assistant should never be captured/);
     assert.doesNotMatch(delta.text, /Tool result should never be captured/);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Finding #2: real CLI hook waits on active sessions.lock and persists prompt; unacquired lock fails open without fake persistence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-lock-wait-'));
+  const binPath = join(dirname(fileURLToPath(import.meta.url)), 'bin/briand-hooks.mjs');
+  const httpServer = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { structuredContent: { memories: [] } } }));
+  });
+  await new Promise(r => httpServer.listen(0, '127.0.0.1', r));
+  try {
+    const port = httpServer.address().port;
+    const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+    const auth = {
+      mcpUrl,
+      clientId: 'lock-cli-client',
+      authEpoch: 'lk-1',
+      ownerDid: 'did:example:lk1',
+      connectorEntryId: 'conn-lk1',
+      grantGeneration: 1,
+      accessToken: makeJwt({ sub: 'did:example:lk1', scope: 'memory:read memory:propose offline_access', exp: Math.floor(Date.now() / 1000) + 3600 }),
+      scope: 'memory:read memory:propose offline_access',
+    };
+    const connKey = createHash('sha256').update(`${mcpUrl}\0lock-cli-client\0did:example:lk1\0conn-lk1`).digest('hex').slice(0, 16);
+    writeJson(join(dir, 'config.json'), { enabled: true });
+    writeJson(join(dir, 'auth.json'), auth);
+
+    // 1. Hold sessions.lock for 200ms while real spawned CLI waits (proves sleepMs keeps event loop alive)
+    const lockPath = join(dir, 'sessions.lock');
+    writeJson(lockPath, { pid: process.pid, lockId: 'holder-1', startedAt: Date.now(), expiresAt: Date.now() + 5_000 });
+    setTimeout(() => {
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        /* ignore */
+      }
+    }, 200);
+
+    const exitCode = await new Promise((resolveExit, rejectExit) => {
+      const child = spawn(process.execPath, [binPath, 'hook', 'UserPromptSubmit', '--state-dir', dir], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      child.on('error', rejectExit);
+      child.on('close', code => resolveExit(code));
+      child.stdin.end(JSON.stringify({ session_id: 'cli-lock-sess', prompt: 'Decision: Persist after lock release.' }));
+    });
+    assert.equal(exitCode, 0);
+    const sessions = JSON.parse(readFileSync(join(dir, 'hook-sessions.json'), 'utf8'));
+    assert.equal(sessions[`${connKey}::cli-lock-sess`]?.lastPrompt, 'Decision: Persist after lock release.');
+
+    // 2. Hold sessions.lock past wait budget (2.5s) -> Stop fails open with lockTimedOut and does not deliver unpersisted state
+    writeJson(lockPath, { pid: process.pid, lockId: 'holder-long', startedAt: Date.now(), expiresAt: Date.now() + 10_000 });
+    let proposeCalled = false;
+    const stopRes = await runHookFromPayload(
+      'Stop',
+      { session_id: 'cli-lock-timeout', prompt: 'Decision: Should not claim persisted.' },
+      {
+        stateDir: dir,
+        auth,
+        forceEnabled: true,
+        timeoutMs: 5_000,
+        callTool: async () => {
+          proposeCalled = true;
+          return { stagedCount: 1 };
+        },
+      },
+    );
+    unlinkSync(lockPath);
+    assert.equal(stopRes.exitCode, 0);
+    assert.equal(stopRes.failOpen, true);
+    assert.equal(stopRes.lockTimedOut, true);
+    assert.equal(proposeCalled, false);
+    const afterTimeout = JSON.parse(readFileSync(join(dir, 'hook-sessions.json'), 'utf8'));
+    assert.equal(afterTimeout[`${connKey}::cli-lock-timeout`], undefined);
+  } finally {
+    httpServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Finding #3: streaming JSON scanner skips 300 KiB tool_result and extracts user text after 2.6 MiB base64 image with clipped=false', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-scanner-f3-'));
+  try {
+    // 1. 300 KiB tool_result inside a role:"user" envelope produces zero user text
+    const toolFile = join(dir, 'tool-result.jsonl');
+    const bigToolLine = JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_1',
+            content: `${'Z'.repeat(300 * 1024)}\nDecision: Never capture tool output.`,
+          },
+        ],
+      },
+    });
+    writeFileSync(toolFile, `${bigToolLine}\n`);
+    const toolDelta = readTranscriptEntriesDelta(toolFile, 0);
+    assert.equal(toolDelta.messageCount, 0);
+    assert.equal(toolDelta.clipped, false);
+
+    // 2. 2.6 MiB base64 image block BEFORE user Decision text across chunk splits
+    const imgFile = join(dir, 'big-image-before-text.jsonl');
+    const bigImgBeforeText = JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(2_600_000) } },
+          { type: 'text', text: 'Decision: Preserve streaming scanner text after large image.' },
+        ],
+      },
+    });
+    writeFileSync(imgFile, `${bigImgBeforeText}\n`);
+    const imgDelta = readTranscriptEntriesDelta(imgFile, 0);
+    assert.equal(imgDelta.messageCount, 1);
+    assert.equal(imgDelta.clipped, false);
+    assert.equal(imgDelta.entries[0]?.userText, 'Decision: Preserve streaming scanner text after large image.');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Finding #4: poison-pill items are quarantined locally and via single-item isolation without blocking valid items', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-poison-'));
+  try {
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'p-client',
+      authEpoch: 'p-1',
+      ownerDid: 'did:example:p1',
+      connectorEntryId: 'conn-p1',
+      grantGeneration: 1,
+      accessToken: makeJwt({ sub: 'did:example:p1', scope: 'memory:read memory:propose offline_access', exp: Math.floor(Date.now() / 1000) + 3600 }),
+      scope: 'memory:read memory:propose offline_access',
+    };
+    const connKey = createHash('sha256').update('https://api.briand.app/mcp\0p-client\0did:example:p1\0conn-p1').digest('hex').slice(0, 16);
+    writeJson(join(dir, 'config.json'), { enabled: true });
+    writeJson(join(dir, 'auth.json'), auth);
+    writeJson(join(dir, 'hook-sessions.json'), {
+      [`${connKey}::sess-poison`]: {
+        pendingProposals: [
+          { itemKey: 'hook:bad4', digest: 'd-bad4', content: 'tiny', category: 'fact', kind: 'fact' },
+          { itemKey: 'hook:srvbad', digest: 'd-srvbad', content: 'Decision: Server rejects this item permanently.', category: 'project', kind: 'decision' },
+          { itemKey: 'hook:good1', digest: 'd-good1', content: 'Decision: Keep valid decision flowing through.', category: 'project', kind: 'decision' },
+        ],
+        capturedDigests: [],
+        updatedAt: 100,
+      },
+    });
+
+    const delivered = [];
+    const flushRes = await flushPendingProposals({
+      stateDir: dir,
+      auth,
+      callTool: async (_name, args) => {
+        if (args.items.some(i => i.idempotencyKey === 'hook:srvbad')) {
+          const err = new Error('safety blocked');
+          err.code = 'SAFETY_BLOCKED';
+          throw err;
+        }
+        for (const item of args.items) delivered.push(item.idempotencyKey);
+        return { stagedCount: args.items.length, results: args.items.map(() => ({ deduplicated: false })) };
+      },
+    });
+
+    assert.deepEqual(delivered, ['hook:good1']);
+    assert.equal(flushRes.remainingCount, 0);
+    assert.equal(flushRes.rejectedCount, 2);
+    const status = computeStatus(dir);
+    assert.equal(status.pendingProposalCount, 0);
+    assert.equal(status.rejectedProposalCount, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Finding #5: recall-only auth skips capture hooks and flush retains queued items while CLI flush exits 1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-recall-only-'));
+  const binPath = join(dirname(fileURLToPath(import.meta.url)), 'bin/briand-hooks.mjs');
+  try {
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'ro-client',
+      authEpoch: 'ro-1',
+      ownerDid: 'did:example:ro1',
+      connectorEntryId: 'conn-ro1',
+      grantGeneration: 1,
+      accessToken: makeJwt({ sub: 'did:example:ro1', scope: 'memory:read offline_access', exp: Math.floor(Date.now() / 1000) + 3600 }),
+      scope: 'memory:read offline_access',
+    };
+    const connKey = createHash('sha256').update('https://api.briand.app/mcp\0ro-client\0did:example:ro1\0conn-ro1').digest('hex').slice(0, 16);
+    const prequeued = [
+      { itemKey: 'hook:keep1', digest: 'd-keep1', content: 'Decision: Retain queued proposal until scope restored.', category: 'project', kind: 'decision' },
+    ];
+    writeJson(join(dir, 'config.json'), { enabled: true });
+    writeJson(join(dir, 'auth.json'), auth);
+    writeJson(join(dir, 'hook-sessions.json'), {
+      [`${connKey}::sess-ro`]: { pendingProposals: prequeued, capturedDigests: [], updatedAt: 100 },
+    });
+
+    const calledTools = [];
+    const callTool = async (name) => {
+      calledTools.push(name);
+      if (name === 'memory_recall') {
+        return { memories: [{ id: 'm1', kind: 'fact', content: 'User prefers dark mode.' }] };
+      }
+      throw new Error(`unexpected tool call: ${name}`);
+    };
+
+    const recallRes = await runHookFromPayload(
+      'UserPromptSubmit',
+      { session_id: 'sess-ro', prompt: 'Decision: Should not be stored while recall-only.' },
+      { stateDir: dir, auth, forceEnabled: true, callTool },
+    );
+    assert.match(recallRes.injectedContext || '', /dark mode/);
+    const afterPrompt = JSON.parse(readFileSync(join(dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-ro`];
+    assert.equal(afterPrompt.lastPrompt, undefined);
+
+    const tFile = join(dir, 'ro.jsonl');
+    writeFileSync(tFile, JSON.stringify({ type: 'user', message: { role: 'user', content: 'Decision: Never send this.' } }) + '\n');
+    for (const event of ['Stop', 'PreCompact', 'SessionEnd']) {
+      const r = await runHookFromPayload(
+        event,
+        { session_id: 'sess-ro', prompt: 'Decision: Never send.', transcript_path: tFile },
+        { stateDir: dir, auth, forceEnabled: true, callTool },
+      );
+      assert.equal(r.skippedMissingScope, 'memory:propose');
+    }
+
+    const flushRes = await flushPendingProposals({ stateDir: dir, auth, callTool });
+    assert.equal(flushRes.skippedMissingScope, 'memory:propose');
+    assert.equal(flushRes.remainingCount, 1);
+    assert.deepEqual(calledTools, ['memory_recall']);
+    const afterFlush = JSON.parse(readFileSync(join(dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-ro`];
+    assert.equal(afterFlush.pendingProposals.length, 1);
+
+    // CLI flush prints stderr and exits 1
+    const cliOutcome = await new Promise(resolveOut => {
+      let stderr = '';
+      const child = spawn(process.execPath, [binPath, 'flush', '--state-dir', dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+      child.stderr.on('data', d => { stderr += d.toString(); });
+      child.on('close', code => resolveOut({ code, stderr }));
+    });
+    assert.equal(cliOutcome.code, 1);
+    assert.match(cliOutcome.stderr, /memory:propose/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Finding #7: HTTP 200 MCP isError RATE_LIMITED sets nextRetryAt, skips immediate flush, and drains all 61 markers with stable keys after cooldown', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-rate-200-'));
+  let nowMs = 1_800_000_000_000;
+  let rateLimitFirstCall = true;
+  const seenKeys = [];
+  let httpCalls = 0;
+
+  const httpServer = createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c.toString(); });
+    req.on('end', () => {
+      httpCalls += 1;
+      const parsed = JSON.parse(body);
+      if (rateLimitFirstCall) {
+        rateLimitFirstCall = false;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: parsed.id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: 'Write rate limit exceeded.' }],
+              structuredContent: { error: 'RATE_LIMITED', retryAfterSeconds: 30 },
+            },
+          }),
+        );
+        return;
+      }
+      const items = parsed.params.arguments.items;
+      for (const item of items) seenKeys.push(item.idempotencyKey);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: parsed.id,
+          result: {
+            structuredContent: {
+              stagedCount: items.length,
+              results: items.map(() => ({ deduplicated: false })),
+            },
+          },
+        }),
+      );
+    });
+  });
+  await new Promise(r => httpServer.listen(0, '127.0.0.1', r));
+
+  try {
+    const port = httpServer.address().port;
+    const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+    const auth = {
+      mcpUrl,
+      clientId: 'rl-client',
+      authEpoch: 'rl-1',
+      ownerDid: 'did:example:rl1',
+      connectorEntryId: 'conn-rl1',
+      grantGeneration: 1,
+      accessToken: makeJwt({ sub: 'did:example:rl1', scope: 'memory:read memory:propose offline_access', exp: Math.floor(nowMs / 1000) + 3600 }),
+      scope: 'memory:read memory:propose offline_access',
+    };
+    writeJson(join(dir, 'config.json'), { enabled: true });
+    writeJson(join(dir, 'auth.json'), auth);
+
+    const tFile = join(dir, 'sixty-one.jsonl');
+    const lines = Array.from({ length: 61 }, (_, i) =>
+      JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Rule number ${i + 1} stays active.` } }),
+    ).join('\n') + '\n';
+    writeFileSync(tFile, lines);
+
+    const first = await runHookFromPayload(
+      'PreCompact',
+      { session_id: 'sess-61', transcript_path: tFile },
+      { stateDir: dir, auth, forceEnabled: true, now: () => nowMs },
+    );
+    assert.equal(first.rateLimited, true);
+    assert.equal(first.nextRetryAt, nowMs + 30_000);
+    assert.equal(httpCalls, 1);
+
+    // Immediate flush skips without making HTTP call
+    const skipped = await flushPendingProposals({ stateDir: dir, auth, now: () => nowMs + 5_000 });
+    assert.equal(skipped.rateLimited, true);
+    assert.equal(httpCalls, 1);
+
+    // After 30s cooldown, all 61 markers drain with stable hook:<32-hex> keys
+    nowMs += 30_000;
+    const drained = await flushPendingProposals({ stateDir: dir, auth, now: () => nowMs });
+    assert.equal(drained.rateLimited, false);
+    assert.equal(drained.remainingCount, 0);
+    assert.equal(seenKeys.length, 61);
+    assert.equal(new Set(seenKeys).size, 61);
+    for (const k of seenKeys) {
+      assert.match(k, /^hook:[0-9a-f]{32}$/);
+    }
+  } finally {
+    httpServer.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

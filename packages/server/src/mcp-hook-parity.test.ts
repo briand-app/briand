@@ -7,11 +7,12 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import {
+  computeMarkerDigest,
   extractHookMemoryMarkers,
   extractUserTextFromTranscriptEntry,
 } from '@briand/shared/memory-extraction-rules';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { InMemoryHookStateStore, runLifecycleHook } from './mcp/hook-adapter.js';
+import { InMemoryHookStateStore, readTranscriptJsonlDelta, runLifecycleHook } from './mcp/hook-adapter.js';
 import { InMemoryMcpStore, MemoryMcpServer } from './mcp/mcp-server.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
@@ -258,6 +259,144 @@ test('PR2: marketplace manifest, plugin metadata, icon asset, and packed npm tar
         return e.code !== 0 && typeof e.stderr === 'string' && e.stderr.includes('Usage:');
       },
     );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PR2 Finding #3: server readTranscriptJsonlDelta skips 300 KiB tool_result and extracts user text after 2.6 MiB base64 image', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-f3-srv-'));
+  try {
+    const toolFile = join(tmp, 'tool.jsonl');
+    writeFileSync(
+      toolFile,
+      `${JSON.stringify({
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', content: `${'T'.repeat(300 * 1024)}\nDecision: Ignore tool result.` }],
+        },
+      })}\n`,
+    );
+    const toolDelta = readTranscriptJsonlDelta(toolFile, 0);
+    assert.equal(toolDelta.messageCount, 0);
+    assert.equal(toolDelta.text, '');
+
+    const imgFile = join(tmp, 'img.jsonl');
+    writeFileSync(
+      imgFile,
+      `${JSON.stringify({
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'I'.repeat(2_600_000) } },
+            { type: 'text', text: 'Decision: Keep server scanner text after large image.' },
+          ],
+        },
+      })}\n`,
+    );
+    const imgDelta = readTranscriptJsonlDelta(imgFile, 0);
+    assert.equal(imgDelta.messageCount, 1);
+    assert.equal(imgDelta.text, 'Decision: Keep server scanner text after large image.');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PR2 Finding #8: server runLifecycleHook removes 60-marker pre-dedup cap, filters priorDigests first, and checkpoints per batch', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-f8-'));
+  try {
+    // 1. 61 unique decision lines -> all 61 delivered with hook:<32-hex> item keys
+    const t61 = join(tmp, 't61.jsonl');
+    const lines61 = Array.from({ length: 61 }, (_, i) =>
+      JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Invariant sixty-one #${i + 1}.` } }),
+    );
+    writeFileSync(t61, `${lines61.join('\n')}\n`);
+    const delivered61: string[] = [];
+    const store1 = new InMemoryHookStateStore();
+    await runLifecycleHook(
+      {
+        callTool: async (_name, args) => {
+          const items = (args as { items: Array<{ idempotencyKey: string; content: string }> }).items;
+          for (const item of items) {
+            assert.match(item.idempotencyKey, /^hook:[0-9a-f]{32}$/);
+            delivered61.push(item.content);
+          }
+          return { stagedCount: items.length, results: items.map(() => ({ deduplicated: false })) };
+        },
+      },
+      { event: 'PreCompact', sessionId: 's-61', transcriptPath: t61 },
+      { stateStore: store1 },
+    );
+    assert.equal(delivered61.length, 61);
+
+    // 2. 60 seen digests + 1 fresh marker -> fresh marker is delivered (per-turn Stop)
+    const priorDigests = Array.from({ length: 60 }, (_, i) =>
+      computeMarkerDigest('decision', `Already seen rule #${i + 1}.`),
+    );
+    const mixedLines = [
+      ...Array.from({ length: 60 }, (_, i) => `Decision: Already seen rule #${i + 1}.`),
+      'Decision: Brand new marker sixty-one arrives.',
+    ].join('\n');
+    const store2 = new InMemoryHookStateStore();
+    store2.setSession('s-seen', { capturedDigests: priorDigests, updatedAt: 1 });
+    const deliveredSeen: string[] = [];
+    await runLifecycleHook(
+      {
+        callTool: async (_name, args) => {
+          const items = (args as { items: Array<{ content: string }> }).items;
+          for (const item of items) deliveredSeen.push(item.content);
+          return { stagedCount: items.length, results: items.map(() => ({ deduplicated: false })) };
+        },
+      },
+      { event: 'Stop', sessionId: 's-seen', prompt: mixedLines, lastAssistantMessage: 'ok' },
+      { stateStore: store2 },
+    );
+    assert.deepEqual(deliveredSeen, ['Brand new marker sixty-one arrives.']);
+
+    // 3. Interrupted batch 2 checkpoints offset strictly after line 20 so retry delivers remaining 25 with zero loss/duplicates
+    const t45 = join(tmp, 't45.jsonl');
+    const lines45 = Array.from({ length: 45 }, (_, i) =>
+      `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Checkpointed line #${i + 1}.` } })}\n`,
+    );
+    writeFileSync(t45, lines45.join(''));
+    const offsetAfter20 = Buffer.byteLength(lines45.slice(0, 20).join(''), 'utf8');
+    const store3 = new InMemoryHookStateStore();
+    const sent45: string[] = [];
+    let calls = 0;
+    const firstPass = await runLifecycleHook(
+      {
+        callTool: async (_name, args) => {
+          calls += 1;
+          if (calls === 2) throw new Error('simulated batch-2 outage');
+          const items = (args as { items: Array<{ content: string }> }).items;
+          for (const item of items) sent45.push(item.content);
+          return { stagedCount: items.length, results: items.map(() => ({ deduplicated: false })) };
+        },
+      },
+      { event: 'PreCompact', sessionId: 's-45', transcriptPath: t45 },
+      { stateStore: store3 },
+    );
+    assert.equal(firstPass.failOpen, true);
+    assert.equal(store3.getSession('s-45')?.transcriptOffset, offsetAfter20);
+    assert.equal(sent45.length, 20);
+
+    const retryPass = await runLifecycleHook(
+      {
+        callTool: async (_name, args) => {
+          const items = (args as { items: Array<{ content: string }> }).items;
+          for (const item of items) sent45.push(item.content);
+          return { stagedCount: items.length, results: items.map(() => ({ deduplicated: false })) };
+        },
+      },
+      { event: 'PreCompact', sessionId: 's-45', transcriptPath: t45 },
+      { stateStore: store3 },
+    );
+    assert.equal(retryPass.failOpen, false);
+    assert.equal(sent45.length, 45);
+    assert.equal(new Set(sent45).size, 45);
+    assert.equal(store3.getSession('s-45')?.transcriptOffset, Buffer.byteLength(lines45.join(''), 'utf8'));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

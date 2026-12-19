@@ -1,5 +1,6 @@
 {
   "name": "briand-marketplace",
+  "description": "Official Briand marketplace for Claude Code plugins.",
   "owner": {
     "name": "Briand",
     "url": "https://briand.app"
