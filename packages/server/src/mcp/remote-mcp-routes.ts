@@ -33,8 +33,10 @@ import { WalletConnectError } from '../wallet-oauth/wallet-transactions.js';
 import {
   DelegatedConnectorMcpStore,
   DelegatedDwnSessionPool,
+  LEGACY_TELEMETRY_HEARTBEAT_MS,
   PersistentMcpStagingStore,
   type EnclaveDelegatedReadExecutor,
+  type LegacyMcpTrafficClass,
   type LegacyMcpUrlRouteKind,
 } from './delegated-dwn-store.js';
 import {
@@ -221,6 +223,9 @@ export interface RemoteMcpRouterOptions {
   enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
   isAllowedOrigin?: (origin: string) => boolean;
   onStateDirty?: () => void;
+  syntheticSmokeActors?: readonly string[];
+  telemetryHeartbeatMs?: number;
+  now?: () => number;
 }
 
 export class RemoteMcpBridgeRegistry {
@@ -233,6 +238,7 @@ export class RemoteMcpBridgeRegistry {
   private readonly connectorServers = new Map<string, MemoryMcpServer>();
   private readonly unsubscribeRevoke: () => void;
   private readonly unsubscribeConsentChange: () => void;
+  private readonly telemetryTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly oauthIssuer: OAuthIssuer,
@@ -246,15 +252,29 @@ export class RemoteMcpBridgeRegistry {
       enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
       background?: import('../background-workspace.js').BackgroundWorkspace;
       onStateDirty?: () => void;
+      telemetryHeartbeatMs?: number;
+      now?: () => number;
     },
   ) {
     this.enclaveReadExecutor = poolOptions?.enclaveReadExecutor;
     this.background = poolOptions?.background;
     this.siteOrigin = poolOptions?.siteOrigin;
-    this.staging = new PersistentMcpStagingStore(oauthIssuer.db, Date.now, {
+    this.staging = new PersistentMcpStagingStore(oauthIssuer.db, poolOptions?.now ?? Date.now, {
       onStateDirty: poolOptions?.onStateDirty,
       handleSecret: oauthIssuer.deriveSecret('briand-mcp-search-handles-v1'),
     });
+    this.staging.recordTelemetryObservation();
+    const heartbeatMs = poolOptions?.telemetryHeartbeatMs ?? LEGACY_TELEMETRY_HEARTBEAT_MS;
+    if (heartbeatMs > 0) {
+      this.telemetryTimer = setInterval(() => {
+        try {
+          this.staging.recordTelemetryObservation();
+        } catch {
+          // Best-effort heartbeat; next interval or traffic will retry.
+        }
+      }, heartbeatMs);
+      this.telemetryTimer.unref?.();
+    }
     this.sessionPool = new DelegatedDwnSessionPool({
       sealer: oauthIssuer.sealer,
       defaultDwnEndpoints: poolOptions?.defaultDwnEndpoints,
@@ -322,6 +342,7 @@ export class RemoteMcpBridgeRegistry {
   }
 
   async close(): Promise<void> {
+    if (this.telemetryTimer) clearInterval(this.telemetryTimer);
     this.unsubscribeRevoke();
     this.unsubscribeConsentChange();
     await this.sessionPool.close();
@@ -1684,7 +1705,43 @@ export function mountRemoteMcpAndOAuthRoutes(
     enclaveReadExecutor: options.enclaveReadExecutor,
     background: options.background,
     onStateDirty: options.onStateDirty,
+    telemetryHeartbeatMs: options.telemetryHeartbeatMs,
+    now: options.now,
   });
+  const syntheticActorSet = new Set(
+    (
+      options.syntheticSmokeActors ??
+      (process.env.BRIAND_SYNTHETIC_SMOKE_ACTORS || '')
+        .split(/[\s,]+/)
+    )
+      .map(s => s.trim())
+      .filter(Boolean),
+  );
+  // Classify traffic as synthetic ONLY for positively authenticated, explicitly allowlisted actors.
+  // Never trust HTTP headers, User-Agent, query params, or connector displayName.
+  const classifyLegacyTraffic = (
+    entry?: Pick<ConnectorRegistrationEntry, 'ownerDid' | 'clientId'>,
+  ): LegacyMcpTrafficClass => {
+    if (!entry) return 'real';
+    if (syntheticActorSet.has(entry.ownerDid) || syntheticActorSet.has(entry.clientId)) {
+      return 'synthetic';
+    }
+    return 'real';
+  };
+  const recordLegacyHit = (
+    entry: Pick<ConnectorRegistrationEntry, 'entryId' | 'ownerDid' | 'clientId'> | undefined,
+    routeKind: LegacyMcpUrlRouteKind,
+  ) => {
+    registry.staging.recordLegacyUrlUsage(
+      entry?.entryId || 'unauthenticated',
+      routeKind,
+      classifyLegacyTraffic(entry),
+    );
+  };
+  app.locals.getLegacyMcpUrlUsage = (opts?: { sinceDayUtc?: string; entryId?: string }) =>
+    registry.staging.listLegacyUrlUsage(opts);
+  app.locals.getLegacyMcpTelemetryReport = (opts?: { days?: number; nowMs?: number }) =>
+    registry.staging.getLegacyTelemetryReport(opts);
   const mcpRateLimits = new Map<string, { count: number; until: number }>();
 
   const checkMcpRateLimit = (key: string, limit = 120) => {
@@ -1894,7 +1951,7 @@ export function mountRemoteMcpAndOAuthRoutes(
             resource,
             requestedScopes,
           });
-          registry.staging.recordLegacyUrlUsage(issued.connectorEntry.entryId, 'presigned_authorize');
+          recordLegacyHit(issued.connectorEntry, 'presigned_authorize');
           recorded = true;
           const redirectTarget = new URL(issued.redirectUri);
           redirectTarget.searchParams.set('code', issued.code);
@@ -1905,7 +1962,7 @@ export function mountRemoteMcpAndOAuthRoutes(
           return res.redirect(303, redirectTarget.href);
         } catch (err) {
           if (!recorded) {
-            registry.staging.recordLegacyUrlUsage('unauthenticated', 'presigned_authorize');
+            recordLegacyHit(undefined, 'presigned_authorize');
           }
           throw err;
         }
@@ -3785,11 +3842,6 @@ export function mountRemoteMcpAndOAuthRoutes(
 
   // Personal Pre-Authenticated MCP URLs & ChatGPT OpenAPI Action Endpoints (/mcp/c/:connectorToken)
   // Usage is measured per UTC day and per connector entry (never logging token or URL path).
-  const recordLegacyHit = (entryId: string | undefined, routeKind: LegacyMcpUrlRouteKind) => {
-    registry.staging.recordLegacyUrlUsage(entryId || 'unauthenticated', routeKind);
-  };
-  app.locals.getLegacyMcpUrlUsage = (opts?: { sinceDayUtc?: string; entryId?: string }) =>
-    registry.staging.listLegacyUrlUsage(opts);
 
   app.options('/mcp/c/:connectorToken', handleMcpOptions);
   app.options('/mcp/c/:connectorToken/openapi.json', handleMcpOptions);
@@ -3808,7 +3860,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       checkMcpRateLimit(`mcp-c-get:${req.ip || 'unknown'}`, 600);
       const token = String(req.params.connectorToken || '').trim();
       const verified = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
-      recordLegacyHit(verified.connectorEntry.entryId, 'mcp');
+      recordLegacyHit(verified.connectorEntry, 'mcp');
       recorded = true;
       res.setHeader('Allow', 'POST, DELETE, OPTIONS');
       return res.status(405).json({
@@ -3832,7 +3884,7 @@ export function mountRemoteMcpAndOAuthRoutes(
     try {
       const token = String(req.params.connectorToken || '').trim();
       const verified = token ? await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`) : undefined;
-      recordLegacyHit(verified?.connectorEntry.entryId, 'mcp');
+      recordLegacyHit(verified?.connectorEntry, 'mcp');
     } catch {
       recordLegacyHit(undefined, 'mcp');
     }
@@ -3847,7 +3899,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       const token = String(req.params.connectorToken || '').trim();
       return await dispatchMcpRequest(req, res, token, baseUrl, {
         onVerified: entry => {
-          recordLegacyHit(entry.entryId, 'mcp');
+          recordLegacyHit(entry, 'mcp');
           recorded = true;
         },
       });
@@ -3870,7 +3922,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       checkMcpRateLimit(`mcp-openapi:${req.ip || 'unknown'}`, 60);
       const token = String(req.params.connectorToken || '').trim();
       const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
-      recordLegacyHit(connectorEntry.entryId, 'openapi');
+      recordLegacyHit(connectorEntry, 'openapi');
       recorded = true;
       const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
       return res.json(buildOpenApiSpecForConnector(baseUrl, token, connectorEntry, {
@@ -3918,7 +3970,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
       const token = String(req.params.connectorToken || '').trim();
       const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
-      recordLegacyHit(connectorEntry.entryId, 'bundle');
+      recordLegacyHit(connectorEntry, 'bundle');
       recorded = true;
       const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
       const visibleTools = listVisibleMcpTools({
@@ -3975,7 +4027,7 @@ export function mountRemoteMcpAndOAuthRoutes(
           token,
           `${baseUrl}/mcp`,
         );
-        recordLegacyHit(connectorEntry.entryId, 'tool');
+        recordLegacyHit(connectorEntry, 'tool');
         recorded = true;
         checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
         checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
