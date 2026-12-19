@@ -1124,21 +1124,35 @@ function buildUpgradeConfirmCookiePath(transactionId: string): string {
   return `/oauth/authorize/${encodeURIComponent(transactionId)}`;
 }
 
+function isSecureCookieRequest(req: Request, production: boolean): boolean {
+  return production || req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
+}
+
+function writeUpgradeConfirmCookie(
+  res: Response,
+  transactionId: string,
+  value: string,
+  maxAgeSeconds: number,
+  secure: boolean,
+): void {
+  const parts = [
+    `${OAUTH_UPGRADE_CONFIRM_COOKIE}=${value}`,
+    `Path=${buildUpgradeConfirmCookiePath(transactionId)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
 function setUpgradeConfirmCookie(
   res: Response,
   transactionId: string,
   browserNonce: string,
   secure: boolean,
 ): void {
-  const parts = [
-    `${OAUTH_UPGRADE_CONFIRM_COOKIE}=${encodeURIComponent(browserNonce)}`,
-    `Path=${buildUpgradeConfirmCookiePath(transactionId)}`,
-    'HttpOnly',
-    'SameSite=Lax',
-    'Max-Age=600',
-  ];
-  if (secure) parts.push('Secure');
-  res.setHeader('Set-Cookie', parts.join('; '));
+  writeUpgradeConfirmCookie(res, transactionId, encodeURIComponent(browserNonce), 600, secure);
 }
 
 function clearUpgradeConfirmCookie(
@@ -1146,15 +1160,7 @@ function clearUpgradeConfirmCookie(
   transactionId: string,
   secure: boolean,
 ): void {
-  const parts = [
-    `${OAUTH_UPGRADE_CONFIRM_COOKIE}=`,
-    `Path=${buildUpgradeConfirmCookiePath(transactionId)}`,
-    'HttpOnly',
-    'SameSite=Lax',
-    'Max-Age=0',
-  ];
-  if (secure) parts.push('Secure');
-  res.setHeader('Set-Cookie', parts.join('; '));
+  writeUpgradeConfirmCookie(res, transactionId, '', 0, secure);
 }
 
 function renderOAuthUpgradeConfirmHtml(params: {
@@ -2090,7 +2096,7 @@ export function mountRemoteMcpAndOAuthRoutes(
           consentEdited && rawMemoryScopes !== undefined && rawMemoryScopes.length > 0
             ? (rawMemoryScopes as ConnectorMemoryScope[])
             : existingMemoryScopes;
-        const secureCookie = oauthIssuer.production || req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
+        const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
         const challenge = oauthIssuer.walletTransactions.issueUpgradeConfirmationChallenge({
           transactionId: txId,
           expectedOAuthBinding: callbackVerified.binding,
@@ -2256,43 +2262,77 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   });
 
-  oauthRouter.post('/authorize/:transactionId/confirm', async (req, res, next) => {
-    const wantsJson =
-      typeof req.headers.accept === 'string' &&
-      req.headers.accept.includes('application/json') &&
-      !req.headers.accept.includes('text/html');
-    const txId = String(req.params.transactionId || '');
-    const secureCookie = oauthIssuer.production || req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
-    const body = (req.body || {}) as Record<string, unknown>;
-    const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
-    const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
-    const decision = String(body.decision ?? 'continue').trim().toLowerCase();
+  const handleDeclineConfirmation = (
+    res: Response,
+    next: NextFunction,
+    txId: string,
+    confirmToken: string,
+    browserNonce: string,
+    wantsJson: boolean,
+    secureCookie: boolean,
+  ) => {
     try {
-      checkMcpRateLimit(`authz-confirm:${req.ip || 'unknown'}`, 30);
-      if (decision === 'decline' || decision === 'cancel') {
-        oauthIssuer.walletTransactions.declinePendingConfirmation({
-          transactionId: txId,
-          confirmToken,
-          browserNonce,
-        });
+      oauthIssuer.walletTransactions.declinePendingConfirmation({
+        transactionId: txId,
+        confirmToken,
+        browserNonce,
+      });
+      clearUpgradeConfirmCookie(res, txId, secureCookie);
+      res.setHeader('Cache-Control', 'no-store');
+      if (wantsJson) {
+        return res.status(200).json({ status: 'cancelled', declined: true });
+      }
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      );
+      return res.status(200).type('html').send(
+        renderOAuthErrorHtml({
+          title: 'Permission update declined',
+          message: 'Your existing permissions were kept unchanged. You can close this tab.',
+        }),
+      );
+    } catch (err) {
+      if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
         clearUpgradeConfirmCookie(res, txId, secureCookie);
         res.setHeader('Cache-Control', 'no-store');
-        if (wantsJson) {
-          return res.status(200).json({ status: 'cancelled', declined: true });
-        }
         res.setHeader(
           'Content-Security-Policy',
           "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
         );
-        return res.status(200).type('html').send(
+        return res.status(err.status).type('html').send(
           renderOAuthErrorHtml({
-            title: 'Permission update declined',
-            message: 'Your existing permissions were kept unchanged. You can close this tab.',
+            title: 'Permission update could not be declined',
+            message: err.message,
           }),
         );
       }
+      return next(err);
+    }
+  };
 
-      const consentSubmitted = body.consent_submitted === '1' || body.consent_submitted === true;
+  oauthRouter.post('/authorize/:transactionId/confirm', async (req, res, next) => {
+    const wantsJson = browserWantsJson(req);
+    const txId = String(req.params.transactionId || '');
+    const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
+    const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
+    const decision = String(body.decision ?? 'continue').trim().toLowerCase();
+    const consentSubmitted = body.consent_submitted === '1' || body.consent_submitted === true;
+    const rawMemoryScopes =
+      body.allowed_memory_scopes !== undefined
+        ? parseScopeListInput(body.allowed_memory_scopes)
+        : body.allowedMemoryScopes !== undefined
+          ? parseScopeListInput(body.allowedMemoryScopes)
+          : undefined;
+    const hasExplicitMemoryScopes = rawMemoryScopes !== undefined && rawMemoryScopes.length > 0;
+    try {
+      checkMcpRateLimit(`authz-confirm:${req.ip || 'unknown'}`, 30);
+      if (decision === 'decline' || decision === 'cancel') {
+        return handleDeclineConfirmation(res, next, txId, confirmToken, browserNonce, wantsJson, secureCookie);
+      }
+
       const rawApprovedScopes =
         body.approved_scopes !== undefined
           ? parseScopeListInput(body.approved_scopes)
@@ -2301,13 +2341,6 @@ export function mountRemoteMcpAndOAuthRoutes(
             : consentSubmitted
               ? []
               : undefined;
-      const rawMemoryScopes =
-        body.allowed_memory_scopes !== undefined
-          ? parseScopeListInput(body.allowed_memory_scopes)
-          : body.allowedMemoryScopes !== undefined
-            ? parseScopeListInput(body.allowedMemoryScopes)
-            : undefined;
-      const hasExplicitMemoryScopes = rawMemoryScopes !== undefined && rawMemoryScopes.length > 0;
 
       const verified = await oauthIssuer.finalizeVerifiedWalletConnectAndIssueCode({
         walletTransactionId: txId,
@@ -2370,6 +2403,9 @@ export function mountRemoteMcpAndOAuthRoutes(
               requestedScopes: txStatus.oauthBinding.requestedScopes,
               selectedScopes: [],
               existingMemoryScopes: existing?.allowedMemoryScopes ?? [],
+              selectedMemoryScopes: hasExplicitMemoryScopes
+                ? (rawMemoryScopes as ConnectorMemoryScope[])
+                : existing?.allowedMemoryScopes ?? [],
               errorMessage: err.message,
             }),
           );
@@ -2394,40 +2430,18 @@ export function mountRemoteMcpAndOAuthRoutes(
   });
 
   oauthRouter.post('/authorize/:transactionId/cancel', (req, res, next) => {
-    const wantsJson =
-      typeof req.headers.accept === 'string' &&
-      req.headers.accept.includes('application/json') &&
-      !req.headers.accept.includes('text/html');
+    const wantsJson = browserWantsJson(req);
     const txId = String(req.params.transactionId || '');
-    const secureCookie = oauthIssuer.production || req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
+    const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
     try {
       checkMcpRateLimit(`authz-cancel:${req.ip || 'unknown'}`, 30);
-      const body = (req.body || {}) as Record<string, unknown>;
-      const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
-      const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
-      oauthIssuer.walletTransactions.declinePendingConfirmation({
-        transactionId: txId,
-        confirmToken,
-        browserNonce,
-      });
-      clearUpgradeConfirmCookie(res, txId, secureCookie);
-      res.setHeader('Cache-Control', 'no-store');
-      if (wantsJson) {
-        return res.status(200).json({ status: 'cancelled', declined: true });
-      }
-      res.setHeader(
-        'Content-Security-Policy',
-        "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
-      );
-      return res.status(200).type('html').send(
-        renderOAuthErrorHtml({
-          title: 'Permission update declined',
-          message: 'Your existing permissions were kept unchanged. You can close this tab.',
-        }),
-      );
     } catch (err) {
-      next(err);
+      return next(err);
     }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
+    const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
+    return handleDeclineConfirmation(res, next, txId, confirmToken, browserNonce, wantsJson, secureCookie);
   });
 
   // Programmatic enrollment initiation (never accepts caller-chosen PIN)

@@ -1932,6 +1932,98 @@ export class WalletTransactionStore {
    * owner DID, and initiating browser nonce (`HttpOnly; SameSite=Lax` cookie).
    * Persists only the SHA-256 hash while keeping status at `wallet_verified_pending_consent`.
    */
+  private loadPendingVerifiedTx(
+    transactionId: string,
+    decisionTime: number,
+    markExpired: (id: string) => void,
+    options: { expectedOAuthBinding?: CanonicalOAuthBinding; checkProofExpiry?: boolean; statusMessage?: string } = {},
+  ): {
+    row: Record<string, unknown>;
+    payload: EncryptedTransactionPayload;
+    verifiedCallback: NonNullable<EncryptedTransactionPayload['verifiedCallback']>;
+  } {
+    const row = this.db
+      .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
+      .get(transactionId) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
+    }
+    const status = String(row.status) as WalletTransactionStatus;
+    const expiresAt = Number(row.expires_at);
+    if (expiresAt <= decisionTime || status === 'expired') {
+      markExpired(transactionId);
+      throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
+    }
+    if (status !== 'wallet_verified_pending_consent') {
+      throw new WalletConnectError(
+        'transaction-not-pending-consent',
+        409,
+        options.statusMessage ?? `Transaction is already ${status}.`,
+      );
+    }
+    if (options.expectedOAuthBinding) {
+      const expectedBindingHash = this.blindIndex(
+        'oauth-binding',
+        canonicalJson(normalizeOAuthBinding(options.expectedOAuthBinding)),
+      );
+      if (row.oauth_binding_hash !== expectedBindingHash) {
+        throw new WalletConnectError('binding-mismatch', 400, 'OAuth binding mismatch.');
+      }
+    }
+    const payload = this.decryptPayload(
+      transactionId,
+      row.encrypted_payload as Uint8Array | null,
+    );
+    if (!payload.verifiedCallback) {
+      throw new WalletConnectError('integrity-failed', 500, 'Missing verified callback record.');
+    }
+    if (options.checkProofExpiry !== false && payload.verifiedCallback.proofExpiresAt * 1000 <= decisionTime) {
+      markExpired(transactionId);
+      throw new WalletConnectError('proof-expired', 410, 'Owner proof expired before completion.');
+    }
+    return { row, payload, verifiedCallback: payload.verifiedCallback };
+  }
+
+  private assertUpgradeConfirmBinding(
+    transactionId: string,
+    verifiedCallback: NonNullable<EncryptedTransactionPayload['verifiedCallback']>,
+    confirmToken: string | undefined,
+    browserNonce: string | undefined,
+  ): void {
+    if (
+      !verifiedCallback.confirmTokenHash ||
+      typeof confirmToken !== 'string' ||
+      confirmToken.length < 16 ||
+      confirmToken.length > 256 ||
+      typeof browserNonce !== 'string' ||
+      browserNonce.length < 16 ||
+      browserNonce.length > 256
+    ) {
+      throw new WalletConnectError(
+        'confirm-mismatch',
+        403,
+        'Confirmation token or browser binding cookie is missing or invalid.',
+      );
+    }
+    const expectedHash = Buffer.from(verifiedCallback.confirmTokenHash, 'hex');
+    const suppliedHash = hashUpgradeConfirmToken(
+      transactionId,
+      verifiedCallback.ownerDid,
+      browserNonce,
+      confirmToken,
+    );
+    if (
+      expectedHash.byteLength !== suppliedHash.byteLength ||
+      !timingSafeEqual(expectedHash, suppliedHash)
+    ) {
+      throw new WalletConnectError(
+        'confirm-mismatch',
+        403,
+        'Confirmation token does not match this browser session.',
+      );
+    }
+  }
+
   issueUpgradeConfirmationChallenge(input: {
     transactionId: string;
     expectedOAuthBinding?: CanonicalOAuthBinding;
@@ -1945,51 +2037,21 @@ export class WalletTransactionStore {
     ownerConsent?: WalletOwnerConsentSelection;
   } {
     return this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
-      }
-      if (status !== 'wallet_verified_pending_consent') {
-        throw new WalletConnectError(
-          'transaction-not-pending-consent',
-          409,
-          `Transaction is ${status} and cannot issue a confirmation challenge.`,
-        );
-      }
-      if (input.expectedOAuthBinding) {
-        const expectedBindingHash = this.blindIndex(
-          'oauth-binding',
-          canonicalJson(normalizeOAuthBinding(input.expectedOAuthBinding)),
-        );
-        if (row.oauth_binding_hash !== expectedBindingHash) {
-          throw new WalletConnectError('binding-mismatch', 400, 'OAuth binding mismatch.');
-        }
-      }
-      const payload = this.decryptPayload(
+      const { payload, verifiedCallback } = this.loadPendingVerifiedTx(
         input.transactionId,
-        row.encrypted_payload as Uint8Array | null,
+        decisionTime,
+        markExpired,
+        {
+          expectedOAuthBinding: input.expectedOAuthBinding,
+          statusMessage: 'Transaction cannot issue a confirmation challenge in its current state.',
+        },
       );
-      if (!payload.verifiedCallback) {
-        throw new WalletConnectError('integrity-failed', 500, 'Missing verified callback record.');
-      }
-      if (payload.verifiedCallback.proofExpiresAt * 1000 <= decisionTime) {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('proof-expired', 410, 'Owner proof expired before confirmation.');
-      }
 
       const confirmToken = randomBytes(32).toString('base64url');
       const browserNonce = randomBytes(32).toString('base64url');
       const confirmTokenHash = hashUpgradeConfirmToken(
         input.transactionId,
-        payload.verifiedCallback.ownerDid,
+        verifiedCallback.ownerDid,
         browserNonce,
         confirmToken,
       ).toString('hex');
@@ -2009,7 +2071,7 @@ export class WalletTransactionStore {
             }
           : {}),
         verifiedCallback: {
-          ...payload.verifiedCallback,
+          ...verifiedCallback,
           confirmTokenHash,
         },
       };
@@ -2029,8 +2091,8 @@ export class WalletTransactionStore {
       return {
         confirmToken,
         browserNonce,
-        ownerDid: payload.verifiedCallback.ownerDid,
-        session: payload.verifiedCallback.verifiedSession,
+        ownerDid: verifiedCallback.ownerDid,
+        session: verifiedCallback.verifiedSession,
         ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
         ...(nextPayload.ownerConsent ? { ownerConsent: nextPayload.ownerConsent } : {}),
       };
@@ -2055,80 +2117,20 @@ export class WalletTransactionStore {
     ownerConsent?: WalletOwnerConsentSelection;
   } {
     return this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
-      }
-      if (status !== 'wallet_verified_pending_consent') {
-        throw new WalletConnectError(
-          'transaction-not-pending-consent',
-          409,
-          `Transaction is already ${status}.`,
-        );
-      }
-      if (input.expectedOAuthBinding) {
-        const expectedBindingHash = this.blindIndex(
-          'oauth-binding',
-          canonicalJson(normalizeOAuthBinding(input.expectedOAuthBinding)),
-        );
-        if (row.oauth_binding_hash !== expectedBindingHash) {
-          throw new WalletConnectError('binding-mismatch', 400, 'OAuth binding mismatch.');
-        }
-      }
-      const payload = this.decryptPayload(
+      const { payload, verifiedCallback } = this.loadPendingVerifiedTx(
         input.transactionId,
-        row.encrypted_payload as Uint8Array | null,
+        decisionTime,
+        markExpired,
+        { expectedOAuthBinding: input.expectedOAuthBinding },
       );
-      if (!payload.verifiedCallback) {
-        throw new WalletConnectError('integrity-failed', 500, 'Missing verified callback record.');
-      }
-      if (payload.verifiedCallback.proofExpiresAt * 1000 <= decisionTime) {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('proof-expired', 410, 'Owner proof expired before completion.');
-      }
 
-      const mustConfirm = input.requireConfirmation || Boolean(payload.verifiedCallback.confirmTokenHash);
-      if (mustConfirm) {
-        if (
-          !payload.verifiedCallback.confirmTokenHash ||
-          typeof input.confirmToken !== 'string' ||
-          input.confirmToken.length < 16 ||
-          input.confirmToken.length > 256 ||
-          typeof input.browserNonce !== 'string' ||
-          input.browserNonce.length < 16 ||
-          input.browserNonce.length > 256
-        ) {
-          throw new WalletConnectError(
-            'confirm-mismatch',
-            403,
-            'Confirmation token or browser binding cookie is missing or invalid.',
-          );
-        }
-        const expectedHash = Buffer.from(payload.verifiedCallback.confirmTokenHash, 'hex');
-        const suppliedHash = hashUpgradeConfirmToken(
+      if (input.requireConfirmation || Boolean(verifiedCallback.confirmTokenHash)) {
+        this.assertUpgradeConfirmBinding(
           input.transactionId,
-          payload.verifiedCallback.ownerDid,
-          input.browserNonce,
+          verifiedCallback,
           input.confirmToken,
+          input.browserNonce,
         );
-        if (
-          expectedHash.byteLength !== suppliedHash.byteLength ||
-          !timingSafeEqual(expectedHash, suppliedHash)
-        ) {
-          throw new WalletConnectError(
-            'confirm-mismatch',
-            403,
-            'Confirmation token does not match this browser session.',
-          );
-        }
       }
 
       const updateResult = this.db
@@ -2147,7 +2149,7 @@ export class WalletTransactionStore {
       }
 
       return {
-        session: payload.verifiedCallback.verifiedSession,
+        session: verifiedCallback.verifiedSession,
         ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
         ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
         ...(payload.ownerConsent ? { ownerConsent: payload.ownerConsent } : {}),
@@ -2165,61 +2167,18 @@ export class WalletTransactionStore {
     browserNonce: string;
   }): void {
     this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
-      }
-      if (status !== 'wallet_verified_pending_consent') {
-        throw new WalletConnectError(
-          'transaction-not-pending-consent',
-          409,
-          `Transaction is already ${status}.`,
-        );
-      }
-      const payload = this.decryptPayload(
+      const { verifiedCallback } = this.loadPendingVerifiedTx(
         input.transactionId,
-        row.encrypted_payload as Uint8Array | null,
+        decisionTime,
+        markExpired,
+        { checkProofExpiry: false },
       );
-      if (
-        !payload.verifiedCallback?.confirmTokenHash ||
-        typeof input.confirmToken !== 'string' ||
-        input.confirmToken.length < 16 ||
-        input.confirmToken.length > 256 ||
-        typeof input.browserNonce !== 'string' ||
-        input.browserNonce.length < 16 ||
-        input.browserNonce.length > 256
-      ) {
-        throw new WalletConnectError(
-          'confirm-mismatch',
-          403,
-          'Confirmation token or browser binding cookie is missing or invalid.',
-        );
-      }
-      const expectedHash = Buffer.from(payload.verifiedCallback.confirmTokenHash, 'hex');
-      const suppliedHash = hashUpgradeConfirmToken(
+      this.assertUpgradeConfirmBinding(
         input.transactionId,
-        payload.verifiedCallback.ownerDid,
-        input.browserNonce,
+        verifiedCallback,
         input.confirmToken,
+        input.browserNonce,
       );
-      if (
-        expectedHash.byteLength !== suppliedHash.byteLength ||
-        !timingSafeEqual(expectedHash, suppliedHash)
-      ) {
-        throw new WalletConnectError(
-          'confirm-mismatch',
-          403,
-          'Confirmation token does not match this browser session.',
-        );
-      }
       this.db
         .prepare(
           `UPDATE wallet_transactions
