@@ -165,7 +165,7 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   memory_propose: {
     type: 'object',
     properties: {
-      content: { type: 'string', minLength: 5, maxLength: 1500, description: 'Single concise memory statement to stage for owner review (5-1500 chars).' },
+      content: { type: 'string', minLength: 5, maxLength: 1500, description: 'Single concise memory statement to stage for owner review (5-1500 chars). Provide either content OR items[] (never neither).' },
       category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'], description: 'Broad memory category (profile, preference, project, or fact).' },
       kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'], description: 'Memory kind (fact, preference, decision, or constraint).' },
       slotKey: { type: 'string', maxLength: 120, description: 'Stable key for a single mutable attribute (e.g. "home.city") so newer values supersede earlier ones in the same slot.' },
@@ -177,7 +177,7 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         type: 'array',
         minItems: 1,
         maxItems: 20,
-        description: 'Batch of concise memories to stage together under one idempotencyKey.',
+        description: 'Batch of 1-20 concise memories to stage together under one idempotencyKey. Provide either items[] OR content (never neither).',
         items: {
           type: 'object',
           properties: {
@@ -188,12 +188,13 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
             supersedesId: { type: 'string', maxLength: 200, description: 'Confirmed memory ID from memory_recall that this item replaces or corrects.' },
             expectedVersion: { type: 'string', minLength: 1, maxLength: 256, description: 'Version handle from memory_recall guarding this correction against concurrent edits.' },
             evidence: { ...MEMORY_EVIDENCE_SCHEMA, description: 'Optional short excerpts supporting this memory.' },
+            idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Optional stable per-item key so retries across changed batch boundaries deduplicate cleanly.' },
           },
           required: ['content'],
           additionalProperties: false,
         },
       },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable caller-chosen key so retries deduplicate cleanly without creating duplicate proposals.' },
+      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Required stable caller-chosen request key (1-240 chars) so retries deduplicate cleanly without creating duplicate proposals.' },
     },
     required: ['idempotencyKey'],
     additionalProperties: false,
@@ -639,6 +640,9 @@ export function validateMcpToolArguments(
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a non-empty idempotencyKey.' } };
       }
       if (args.items !== undefined) {
+        if (!Array.isArray(args.items) || args.items.length < 1 || args.items.length > 20) {
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide 1-20 items or content (5-1500 chars) along with idempotencyKey.' } };
+        }
         for (const item of args.items as Array<Record<string, unknown>>) {
           if (typeof item.content !== 'string' || item.content.trim().length < 5) {
             return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Each memory item requires trimmed content between 5 and 1500 characters.' } };
@@ -646,10 +650,13 @@ export function validateMcpToolArguments(
           if (item.expectedVersion !== undefined && !nonEmptyString(item.expectedVersion, 256)) {
             return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
           }
+          if (item.idempotencyKey !== undefined && !nonEmptyString(item.idempotencyKey, 240)) {
+            return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Item idempotencyKey must be a non-empty string up to 240 characters.' } };
+          }
         }
       } else {
         if (typeof args.content !== 'string' || args.content.trim().length < 5) {
-          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide content (5-1500 chars) or items[] and an idempotencyKey.' } };
+          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide content (5-1500 chars) or items[] (1-20 items) along with idempotencyKey.' } };
         }
         if (args.expectedVersion !== undefined && !nonEmptyString(args.expectedVersion, 256)) {
           return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };

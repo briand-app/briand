@@ -1100,6 +1100,194 @@ function buildUpgradePrefillScopes(
   return [...set];
 }
 
+const OAUTH_UPGRADE_CONFIRM_COOKIE = 'briand_oauth_confirm';
+
+function parseCookieHeader(req: Request, name: string): string | undefined {
+  const raw = req.headers.cookie;
+  if (!raw) return undefined;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim() === name) {
+      const value = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
+function buildUpgradeConfirmCookiePath(transactionId: string): string {
+  return `/oauth/authorize/${encodeURIComponent(transactionId)}`;
+}
+
+function isSecureCookieRequest(req: Request, production: boolean): boolean {
+  return production || req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
+}
+
+function writeUpgradeConfirmCookie(
+  res: Response,
+  transactionId: string,
+  value: string,
+  maxAgeSeconds: number,
+  secure: boolean,
+): void {
+  const parts = [
+    `${OAUTH_UPGRADE_CONFIRM_COOKIE}=${value}`,
+    `Path=${buildUpgradeConfirmCookiePath(transactionId)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function setUpgradeConfirmCookie(
+  res: Response,
+  transactionId: string,
+  browserNonce: string,
+  secure: boolean,
+): void {
+  writeUpgradeConfirmCookie(res, transactionId, encodeURIComponent(browserNonce), 600, secure);
+}
+
+function clearUpgradeConfirmCookie(
+  res: Response,
+  transactionId: string,
+  secure: boolean,
+): void {
+  writeUpgradeConfirmCookie(res, transactionId, '', 0, secure);
+}
+
+function renderOAuthUpgradeConfirmHtml(params: {
+  transactionId: string;
+  displayName: string;
+  verifiedOrigin?: string;
+  redirectUri?: string;
+  allLoopbackRedirects?: boolean;
+  confirmToken: string;
+  existingScopes: string[];
+  requestedScopes: string[];
+  selectedScopes?: string[];
+  existingMemoryScopes: ConnectorMemoryScope[];
+  selectedMemoryScopes?: ConnectorMemoryScope[];
+  errorMessage?: string;
+}): string {
+  const safeName = escapeHtml(params.displayName);
+  const safeTx = escapeHtml(params.transactionId);
+  const safeToken = escapeHtml(params.confirmToken);
+  const safeOrigin = params.verifiedOrigin ? escapeHtml(params.verifiedOrigin) : '';
+  const redirectHost = formatRedirectHost(params.redirectUri);
+  const safeRedirectHost = redirectHost ? escapeHtml(redirectHost) : '';
+  const safeErr = params.errorMessage ? escapeHtml(params.errorMessage) : '';
+  const existingScopeSet = new Set(params.existingScopes);
+  const requestedScopeSet = new Set(params.requestedScopes);
+  const checkedScopeSet = new Set(
+    params.selectedScopes ?? buildUpgradePrefillScopes(params.existingScopes, params.requestedScopes),
+  );
+  const scopeOptionsHtml = OAUTH_SUPPORTED_SCOPES.map(scope => {
+    const checked = checkedScopeSet.has(scope);
+    let tagHtml = '';
+    if (existingScopeSet.has(scope)) {
+      tagHtml = ' <span class="opt-tag">allowed</span>';
+    } else if (requestedScopeSet.has(scope)) {
+      tagHtml = ' <span class="opt-tag">new · requested</span>';
+    }
+    return `<label class="consent-row"><input type="checkbox" name="approved_scopes" value="${escapeHtml(scope)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(formatOAuthScopeLabel(scope))}${tagHtml}</span></label>`;
+  }).join('');
+  const memSource = params.selectedMemoryScopes ?? params.existingMemoryScopes;
+  const memSet = new Set<string>(memSource);
+  const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
+    const checked = memSet.has('*') || memSet.has(item.kind);
+    return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(item.label)}</span></label>`;
+  }).join('');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <title>Confirm updated access for ${safeName}</title>
+  <style>
+    :root {
+      --ink: #17182b; --ink-2: #474a60; --ink-3: #7a7d92; --indigo: #2f4bf0; --amber: #ffb627;
+      --line: #ece5d8; --line-strong: #dcd2c0; --paper: #fbf8f2; --card: #ffffff; --step-bg: #fdfbf6;
+      --badge-v-bg: #e4e9ff; --badge-v-ink: #2f4bf0; --badge-u-bg: #f6f1e7; --badge-u-ink: #474a60;
+      --pill-bg: #fff0cc; --pill-ink: #8a4b06; --ok-bg: #dcf3e7; --ok-ink: #12684a;
+      --err-bg: #fdeeea; --err-line: #f5d2c8; --err-ink: #9c3620;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #f4f0e7; --ink-2: #c5c6d8; --ink-3: #9093ad; --indigo: #4b66ff; --amber: #ffb627;
+        --line: #2a2d47; --line-strong: #3b3f61; --paper: #121322; --card: #1b1d31; --step-bg: #232641;
+        --badge-v-bg: #262b5a; --badge-v-ink: #b3bfff; --badge-u-bg: #232641; --badge-u-ink: #c5c6d8;
+        --pill-bg: #3b2f12; --pill-ink: #ffcf73; --ok-bg: #153a2c; --ok-ink: #86e3ba;
+        --err-bg: #3c1c17; --err-line: #6c3026; --err-ink: #ffb0a0;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; background: var(--paper); color: var(--ink); margin: 0; padding: 2.5rem 1rem; }
+    main { max-width: 470px; margin: 0 auto; background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 1.9rem 1.75rem 1.5rem; box-shadow: 0 1px 2px rgba(23,24,43,.04), 0 18px 48px -20px rgba(23,24,43,.22); }
+    .brand { display: flex; align-items: center; gap: .7rem; margin-bottom: 1.2rem; }
+    .brand svg { width: 50px; height: 50px; }
+    .brand-name { font-family: Georgia, 'Times New Roman', serif; font-weight: 700; font-size: 1.45rem; letter-spacing: -.02em; color: var(--ink); }
+    .brand-name span { color: var(--amber); }
+    h1 { font-family: Georgia, 'Times New Roman', serif; font-size: 1.45rem; line-height: 1.2; margin: 0 0 .5rem; }
+    .subtitle { font-size: .92rem; color: var(--ink-2); margin: 0 0 1rem; line-height: 1.5; }
+    .badge { display: inline-block; font-size: .76rem; font-weight: 650; padding: .24rem .7rem; border-radius: 999px; margin-bottom: .6rem; }
+    .verified { background: var(--badge-v-bg); color: var(--badge-v-ink); }
+    .unverified { background: var(--badge-u-bg); color: var(--badge-u-ink); }
+    .ok-pill { display: inline-flex; align-items: center; gap: .4rem; font-size: .82rem; font-weight: 600; padding: .35rem .75rem; border-radius: 99px; background: var(--ok-bg); color: var(--ok-ink); margin-bottom: .75rem; }
+    .step-card { background: var(--step-bg); border: 1px solid var(--line); border-radius: 14px; padding: 1rem 1.05rem; margin: .8rem 0; }
+    .warn { background: var(--pill-bg); color: var(--pill-ink); border: 1px solid var(--line-strong); padding: .65rem .85rem; border-radius: 11px; margin: .5rem 0 .85rem; font-size: .85rem; line-height: 1.45; }
+    .err { background: var(--err-bg); color: var(--err-ink); border: 1px solid var(--err-line); padding: .65rem .85rem; border-radius: 11px; margin-bottom: .85rem; font-size: .9rem; line-height: 1.45; }
+    .redirect-info { font-size: .85rem; color: var(--ink-2); margin: 0 0 .7rem; line-height: 1.4; }
+    .consent-group { display: flex; flex-direction: column; gap: .38rem; margin: .5rem 0 .8rem; }
+    .consent-heading { font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-3); margin: .65rem 0 .25rem; }
+    .consent-row { display: flex; align-items: center; gap: .5rem; font-size: .86rem; color: var(--ink); cursor: pointer; }
+    .opt-tag { font-size: .72rem; color: var(--ink-3); background: var(--badge-u-bg); padding: .1rem .4rem; border-radius: 999px; margin-left: .25rem; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; margin-top: .5rem; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; background: linear-gradient(180deg, #4b66ff, #2f4bf0); color: #fff; border: none; border-radius: 11px; padding: .72rem 1.2rem; font-weight: 650; cursor: pointer; font-size: .95rem; }
+    .btn-secondary { display: inline-flex; align-items: center; justify-content: center; background: var(--card); color: var(--ink); border: 1px solid var(--line-strong); border-radius: 11px; padding: .68rem 1rem; font-weight: 600; cursor: pointer; font-size: .88rem; }
+    .fine-print { font-size: .78rem; color: var(--ink-3); margin: .9rem 0 0; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">${BRIAND_MARK_SVG}<span class="brand-name">Briand<span>.</span></span></div>
+    <h1>Confirm updated access for ${safeName}</h1>
+    <div class="ok-pill">✓ Wallet verified</div>
+    <p class="subtitle">Your existing ${safeName} connection has saved permissions. Review them alongside newly requested permissions before continuing. Nothing changes unless you click Continue.</p>
+    ${safeOrigin ? `<div class="badge verified">Verified domain: ${safeOrigin}</div>` : `<div class="badge unverified">Unverified app</div>`}
+    ${safeRedirectHost ? `<p class="redirect-info">Redirects to <strong>${safeRedirectHost}</strong></p>` : ''}
+    ${params.allLoopbackRedirects ? `<div class="warn" role="note">Local app warning: this app only redirects to a local loopback address (${safeRedirectHost || 'localhost'}). Only continue if you launched it yourself.</div>` : ''}
+    ${safeErr ? `<div class="err" role="alert">${safeErr}</div>` : ''}
+    <div class="step-card">
+      <form id="confirm-upgrade-form" method="POST" action="/oauth/authorize/${safeTx}/confirm">
+        <input type="hidden" name="consent_submitted" value="1" />
+        <input type="hidden" name="confirm_token" value="${safeToken}" />
+        <div class="consent-heading">Permissions</div>
+        <div class="consent-group">${scopeOptionsHtml}</div>
+        <div class="consent-heading">Memory kinds</div>
+        <div class="consent-group">${memoryKindOptionsHtml}</div>
+        <div class="btn-row">
+          <button class="btn" type="submit" name="decision" value="continue">Continue to ${safeName}</button>
+          <button class="btn-secondary" type="submit" name="decision" value="decline">Decline</button>
+        </div>
+      </form>
+    </div>
+    <p class="fine-print">Declining keeps your existing ${safeName} permissions unchanged.</p>
+  </main>
+</body>
+</html>`;
+}
+
 function renderOAuthAuthorizeHtml(params: {
   transactionId: string;
   displayName: string;
@@ -1112,6 +1300,8 @@ function renderOAuthAuthorizeHtml(params: {
   requestedScopes: string[];
   existingScopes?: string[];
   existingMemoryScopes?: ConnectorMemoryScope[];
+  selectedScopes?: string[];
+  selectedMemoryScopes?: ConnectorMemoryScope[];
   isUpgrade?: boolean;
   cspNonce: string;
   errorMessage?: string;
@@ -1138,10 +1328,16 @@ function renderOAuthAuthorizeHtml(params: {
         `<li class="symbol-card"><span class="symbol-emoji" aria-hidden="true">${escapeHtml(s.emoji)}</span><span class="symbol-label">${escapeHtml(s.label)}</span></li>`,
     )
     .join('');
+  const initialApprovedScopes: string[] = [];
+  const selectedScopeSet =
+    params.selectedScopes !== undefined ? new Set(params.selectedScopes) : undefined;
   const scopeOptionsHtml = OAUTH_SUPPORTED_SCOPES.map(scope => {
-    const checked = prefillScopeSet
-      ? prefillScopeSet.has(scope)
-      : scope === 'memory:read' || (scope === 'offline_access' && params.requestedScopes.includes('offline_access'));
+    const checked = selectedScopeSet
+      ? selectedScopeSet.has(scope)
+      : prefillScopeSet
+        ? prefillScopeSet.has(scope)
+        : scope === 'memory:read' || (scope === 'offline_access' && params.requestedScopes.includes('offline_access'));
+    if (checked) initialApprovedScopes.push(scope);
     let tagHtml = '';
     if (isUpgrade && existingScopeSet.has(scope)) {
       tagHtml = ' <span class="opt-tag">allowed</span>';
@@ -1150,13 +1346,14 @@ function renderOAuthAuthorizeHtml(params: {
     }
     return `<label class="consent-row"><input type="checkbox" name="approved_scopes" value="${escapeHtml(scope)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(formatOAuthScopeLabel(scope))}${tagHtml}</span></label>`;
   }).join('');
-  const existingMemSet = params.existingMemoryScopes?.length
-    ? new Set<string>(params.existingMemoryScopes)
-    : undefined;
+  const memSource = params.selectedMemoryScopes ?? params.existingMemoryScopes;
+  const existingMemSet = memSource !== undefined ? new Set<string>(memSource) : undefined;
+  const initialMemoryScopes: string[] = [];
   const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
-    const checked = existingMemSet
+    const checked = existingMemSet !== undefined
       ? existingMemSet.has('*') || existingMemSet.has(item.kind)
       : item.defaultChecked;
+    if (checked) initialMemoryScopes.push(item.kind);
     return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(item.label)}</span></label>`;
   }).join('');
 
@@ -1271,6 +1468,12 @@ function renderOAuthAuthorizeHtml(params: {
       <ul id="verify-symbols" class="symbol-grid" aria-label="Verification symbols" ${initialSymbols.length === 3 ? '' : 'hidden'}>${symbolsHtml}</ul>
       <form id="verify-form" method="POST" action="/oauth/authorize/${safeTx}/verify" style="display:flex;flex-direction:column;gap:0.65rem;">
         <input type="hidden" name="consent_submitted" value="1" />
+        <input type="hidden" id="consent-edited-input" name="consent_edited" value="0" />
+        <input type="hidden" id="scopes-edited-input" name="scopes_edited" value="0" />
+        <input type="hidden" id="memory-scopes-edited-input" name="memory_scopes_edited" value="0" />
+        <input type="hidden" name="initial_approved_scopes" value="${escapeHtml(initialApprovedScopes.join(' '))}" />
+        <input type="hidden" name="initial_memory_scopes" value="${escapeHtml(initialMemoryScopes.join(' '))}" />
+        <input type="hidden" name="consent_mode" value="${isUpgrade ? 'upgrade_prefilled' : 'initial'}" />
         <div class="consent-heading">Choose what ${safeName} may do</div>
         <div class="consent-group">${scopeOptionsHtml}</div>
         <div class="consent-heading">Memory kinds</div>
@@ -1294,9 +1497,20 @@ function renderOAuthAuthorizeHtml(params: {
       var ready = ${approved ? 'true' : 'false'};
       var upgradePrefilled = ${isUpgrade ? 'true' : 'false'};
       var consentEdited = false;
+      var consentEditedInput = document.getElementById('consent-edited-input');
+      var scopesEditedInput = document.getElementById('scopes-edited-input');
+      var memoryEditedInput = document.getElementById('memory-scopes-edited-input');
       var submitted = false;
       if (formEl) {
-        formEl.addEventListener('change', function() { consentEdited = true; });
+        formEl.addEventListener('change', function(e) {
+          consentEdited = true;
+          if (consentEditedInput) consentEditedInput.value = '1';
+          if (e && e.target && e.target.name === 'approved_scopes' && scopesEditedInput) {
+            scopesEditedInput.value = '1';
+          } else if (e && e.target && e.target.name === 'allowed_memory_scopes' && memoryEditedInput) {
+            memoryEditedInput.value = '1';
+          }
+        });
       }
       function applyUpgradePrefill(prefillScopes, memScopes) {
         if (!formEl || !Array.isArray(prefillScopes)) return false;
@@ -1311,7 +1525,7 @@ function renderOAuthAuthorizeHtml(params: {
             changed = true;
           }
         }
-        if (Array.isArray(memScopes) && memScopes.length) {
+        if (Array.isArray(memScopes)) {
           var memSet = {};
           for (var k = 0; k < memScopes.length; k++) memSet[memScopes[k]] = true;
           var memBoxes = formEl.querySelectorAll('input[name="allowed_memory_scopes"]');
@@ -1319,6 +1533,7 @@ function renderOAuthAuthorizeHtml(params: {
             var shouldCheckMem = Boolean(memSet['*'] || memSet[memBoxes[m].value]);
             if (memBoxes[m].checked !== shouldCheckMem) {
               memBoxes[m].checked = shouldCheckMem;
+              changed = true;
             }
           }
         }
@@ -1785,19 +2000,33 @@ export function mountRemoteMcpAndOAuthRoutes(
       checkMcpRateLimit(`authz-status:${req.ip || 'unknown'}`, 120);
       const txId = String(req.params.transactionId || '');
       const status = oauthIssuer.walletTransactions.getTransactionStatus(txId);
+      const browserOwner = auth.account(req);
       let upgradeInfo: {
         is_upgrade: boolean;
         existing_scopes: string[];
         prefill_scopes: string[];
         existing_memory_scopes: ConnectorMemoryScope[];
       } | undefined;
-      if (status.hasWalletResponse && status.oauthBinding) {
-        const resolvedOwner =
-          auth.account(req) ??
-          (await oauthIssuer.walletTransactions.peekCallbackOwnerDid(txId));
-        if (resolvedOwner) {
+      // Never disclose existing permissions or prefill unless a verified Briand browser
+      // session matches the verified callback owner. Verify the callback at most once.
+      if (browserOwner && status.hasWalletResponse && status.oauthBinding) {
+        let verifiedOwner: string | undefined;
+        if (status.status === 'wallet_verified_pending_consent') {
+          verifiedOwner = oauthIssuer.walletTransactions.getCachedVerifiedOwnerDid(txId);
+        } else if (status.status === 'callback_received') {
+          try {
+            const verified = await oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
+              transactionId: txId,
+              expectedOAuthBinding: status.oauthBinding,
+            });
+            verifiedOwner = verified.ownerDid;
+          } catch {
+            verifiedOwner = undefined;
+          }
+        }
+        if (verifiedOwner && browserOwner === verifiedOwner) {
           const existing = oauthIssuer.connectController.getConnectorByClient(
-            resolvedOwner,
+            browserOwner,
             status.oauthBinding.clientId,
           );
           if (existing && !existing.revokedAt) {
@@ -1811,16 +2040,20 @@ export function mountRemoteMcpAndOAuthRoutes(
           }
         }
       }
+      const latestStatus =
+        browserOwner && status.status === 'callback_received'
+          ? oauthIssuer.walletTransactions.getTransactionStatus(txId)
+          : status;
       res.setHeader('Cache-Control', 'no-store');
       res.json({
-        transaction_id: status.transactionId,
-        mode: status.mode,
-        status: status.status,
-        has_wallet_response: status.hasWalletResponse,
-        verification_symbols: status.verificationSymbols ?? null,
-        attempts_used: status.attemptsUsed,
-        attempts_remaining: status.attemptsRemaining,
-        expires_at: new Date(status.expiresAt).toISOString(),
+        transaction_id: latestStatus.transactionId,
+        mode: latestStatus.mode,
+        status: latestStatus.status,
+        has_wallet_response: latestStatus.hasWalletResponse,
+        verification_symbols: latestStatus.verificationSymbols ?? null,
+        attempts_used: latestStatus.attemptsUsed,
+        attempts_remaining: latestStatus.attemptsRemaining,
+        expires_at: new Date(latestStatus.expiresAt).toISOString(),
         ...(upgradeInfo ?? {}),
       });
     } catch (err) {
@@ -1838,6 +2071,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       checkMcpRateLimit(`authz-verify:${req.ip || 'unknown'}`, 30);
       const body = (req.body || {}) as Record<string, unknown>;
       const consentSubmitted = body.consent_submitted === '1' || body.consent_submitted === true;
+      const consentMode = typeof body.consent_mode === 'string' ? body.consent_mode.trim() : '';
       const rawApprovedScopes =
         body.approved_scopes !== undefined
           ? parseScopeListInput(body.approved_scopes)
@@ -1851,22 +2085,131 @@ export function mountRemoteMcpAndOAuthRoutes(
           ? parseScopeListInput(body.allowed_memory_scopes)
           : body.allowedMemoryScopes !== undefined
             ? parseScopeListInput(body.allowedMemoryScopes)
+            : consentSubmitted
+              ? []
+              : undefined;
+
+      // Step 1: verify wallet callback once without mutating grants or issuing a code.
+      const callbackVerified = await oauthIssuer.verifyWalletConnectCallback({
+        walletTransactionId: txId,
+      });
+      const browserOwner = auth.account(req);
+      const isConfirmedUpgradeFromMatchingBrowser =
+        consentMode === 'upgrade_prefilled' &&
+        Boolean(browserOwner) &&
+        browserOwner === callbackVerified.ownerDid;
+
+      if (callbackVerified.isUpgrade && !isConfirmedUpgradeFromMatchingBrowser) {
+        const existingScopes = callbackVerified.existingConnector?.grantedScopes ?? [];
+        const existingMemoryScopes = callbackVerified.existingConnector?.allowedMemoryScopes ?? [];
+        const prefillScopes = buildUpgradePrefillScopes(
+          existingScopes,
+          callbackVerified.binding.requestedScopes,
+        );
+        const consentEdited = body.consent_edited === '1' || body.consent_edited === true;
+        const hasSplitFlags = body.scopes_edited !== undefined || body.memory_scopes_edited !== undefined;
+        const scopesEdited = hasSplitFlags
+          ? body.scopes_edited === '1' || body.scopes_edited === true
+          : consentEdited && rawApprovedScopes !== undefined;
+        const memoryEdited = hasSplitFlags
+          ? body.memory_scopes_edited === '1' || body.memory_scopes_edited === true
+          : consentEdited && (body.allowed_memory_scopes !== undefined || body.allowedMemoryScopes !== undefined);
+        const rawInitialScopes =
+          body.initial_approved_scopes !== undefined
+            ? parseScopeListInput(body.initial_approved_scopes)
             : undefined;
+        const rawInitialMemory =
+          body.initial_memory_scopes !== undefined
+            ? parseScopeListInput(body.initial_memory_scopes)
+            : undefined;
+
+        let selectedScopes: string[] = prefillScopes;
+        if (scopesEdited && rawApprovedScopes !== undefined) {
+          if (rawInitialScopes !== undefined) {
+            const initialSet = new Set(rawInitialScopes);
+            const postedSet = new Set(rawApprovedScopes);
+            const added = rawApprovedScopes.filter(s => !initialSet.has(s));
+            const removed = new Set(rawInitialScopes.filter(s => !postedSet.has(s)));
+            selectedScopes = Array.from(new Set([...prefillScopes.filter(s => !removed.has(s)), ...added]));
+          } else {
+            selectedScopes = rawApprovedScopes;
+          }
+        }
+
+        let selectedMemoryScopes: ConnectorMemoryScope[] = existingMemoryScopes;
+        if (memoryEdited && rawMemoryScopes !== undefined) {
+          if (rawInitialMemory !== undefined) {
+            const allConcreteKinds: ConnectorMemoryScope[] = ['fact', 'preference', 'decision', 'constraint', 'session'];
+            const baseMemory: ConnectorMemoryScope[] = existingMemoryScopes.includes('*')
+              ? allConcreteKinds
+              : [...existingMemoryScopes];
+            const initialMemSet = new Set(rawInitialMemory);
+            const postedMemSet = new Set(rawMemoryScopes);
+            const addedMem = rawMemoryScopes.filter(s => !initialMemSet.has(s)) as ConnectorMemoryScope[];
+            const removedMem = new Set(rawInitialMemory.filter(s => !postedMemSet.has(s)));
+            selectedMemoryScopes = Array.from(new Set([...baseMemory.filter(s => !removedMem.has(s)), ...addedMem]));
+          } else {
+            selectedMemoryScopes = rawMemoryScopes as ConnectorMemoryScope[];
+          }
+        }
+        const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
+        const challenge = oauthIssuer.walletTransactions.issueUpgradeConfirmationChallenge({
+          transactionId: txId,
+          expectedOAuthBinding: callbackVerified.binding,
+        });
+        setUpgradeConfirmCookie(res, txId, challenge.browserNonce, secureCookie);
+        res.setHeader('Cache-Control', 'no-store');
+        if (wantsJson) {
+          return res.status(200).json({
+            status: 'wallet_verified_pending_consent',
+            requires_consent_confirmation: true,
+            transaction_id: txId,
+            confirm_token: challenge.confirmToken,
+            is_upgrade: true,
+            existing_scopes: existingScopes,
+            requested_scopes: callbackVerified.binding.requestedScopes,
+            prefill_scopes: selectedScopes,
+            existing_memory_scopes: selectedMemoryScopes,
+          });
+        }
+        res.setHeader(
+          'Content-Security-Policy',
+          `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; ${buildAuthorizeFormActionCsp(callbackVerified.binding.redirectUri)}; frame-ancestors 'none'`,
+        );
+        return res.status(200).type('html').send(
+          renderOAuthUpgradeConfirmHtml({
+            transactionId: txId,
+            displayName: callbackVerified.client.displayName,
+            verifiedOrigin: callbackVerified.client.verifiedOrigin,
+            redirectUri: callbackVerified.binding.redirectUri,
+            allLoopbackRedirects: isAllLoopbackRedirects(callbackVerified.client.redirectUris),
+            confirmToken: challenge.confirmToken,
+            existingScopes,
+            requestedScopes: callbackVerified.binding.requestedScopes,
+            selectedScopes,
+            existingMemoryScopes,
+            selectedMemoryScopes,
+          }),
+        );
+      }
+
       if (rawApprovedScopes !== undefined || rawMemoryScopes !== undefined) {
         oauthIssuer.walletTransactions.setOwnerConsent(txId, {
           ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
-          ...(rawMemoryScopes !== undefined && rawMemoryScopes.length > 0
+          ...(rawMemoryScopes !== undefined
             ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[] }
             : {}),
         });
       }
 
-      const verified = await oauthIssuer.verifyWalletConnectAndIssueCode({
+      const verified = await oauthIssuer.finalizeVerifiedWalletConnectAndIssueCode({
         walletTransactionId: txId,
+        expectedOAuthBinding: callbackVerified.binding,
+        requireConfirmation: false,
         ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
-        ...(rawMemoryScopes !== undefined && rawMemoryScopes.length > 0
-          ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[] }
-          : {}),
+        ...(rawMemoryScopes !== undefined
+          ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[], explicitMemoryScopes: true }
+          : { explicitMemoryScopes: false }),
       });
       const redirectTarget = new URL(verified.redirectUri);
       redirectTarget.searchParams.set('code', verified.code);
@@ -1913,6 +2256,75 @@ export function mountRemoteMcpAndOAuthRoutes(
               : "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
           );
         };
+        if (err instanceof OAuthEnrollmentError && err.code === 'invalid_scope') {
+          let txStatus: ReturnType<typeof oauthIssuer.walletTransactions.getTransactionStatus> | undefined;
+          try {
+            txStatus = oauthIssuer.walletTransactions.getTransactionStatus(txId);
+          } catch {
+            txStatus = undefined;
+          }
+          if (
+            txStatus &&
+            txStatus.oauthBinding &&
+            !['expired', 'exhausted', 'failed', 'completed', 'cancelled'].includes(txStatus.status)
+          ) {
+            const client = oauthIssuer.connectController.getClient(txStatus.oauthBinding.clientId);
+            const verifiedOwner = oauthIssuer.walletTransactions.getCachedVerifiedOwnerDid(txId);
+            const browserOwner = auth.account(req);
+            const existingConn =
+              browserOwner && verifiedOwner && browserOwner === verifiedOwner && client
+                ? oauthIssuer.connectController.getConnectorByClient(verifiedOwner, client.clientId)
+                : undefined;
+            const activeExisting = existingConn && !existingConn.revokedAt ? existingConn : undefined;
+            const body = (req.body || {}) as Record<string, unknown>;
+            const consentSubmitted = body.consent_submitted === '1' || body.consent_submitted === true;
+            const retryApprovedScopes =
+              body.approved_scopes !== undefined
+                ? parseScopeListInput(body.approved_scopes)
+                : body.approvedScopes !== undefined
+                  ? parseScopeListInput(body.approvedScopes)
+                  : consentSubmitted
+                    ? []
+                    : undefined;
+            const retryMemoryScopes =
+              body.allowed_memory_scopes !== undefined
+                ? parseScopeListInput(body.allowed_memory_scopes)
+                : body.allowedMemoryScopes !== undefined
+                  ? parseScopeListInput(body.allowedMemoryScopes)
+                  : consentSubmitted
+                    ? []
+                    : undefined;
+            const cspNonce = randomBytes(16).toString('base64');
+            setHtmlHeaders(cspNonce, txStatus.oauthBinding.redirectUri);
+            return res.status(err.status).type('html').send(
+              renderOAuthAuthorizeHtml({
+                transactionId: txStatus.transactionId,
+                displayName: client?.displayName ?? 'Your AI tool',
+                verifiedOrigin: client?.verifiedOrigin,
+                redirectUri: txStatus.oauthBinding.redirectUri,
+                allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
+                walletUri: txStatus.hasWalletResponse
+                  ? undefined
+                  : oauthIssuer.walletTransactions.getPendingWalletUri(txId),
+                walletApproved: txStatus.hasWalletResponse,
+                verificationSymbols: txStatus.verificationSymbols,
+                requestedScopes: Array.isArray(txStatus.oauthBinding.requestedScopes)
+                  ? txStatus.oauthBinding.requestedScopes
+                  : [],
+                isUpgrade: Boolean(activeExisting),
+                existingScopes: activeExisting?.grantedScopes,
+                existingMemoryScopes: activeExisting?.allowedMemoryScopes,
+                selectedScopes: retryApprovedScopes ?? [],
+                selectedMemoryScopes:
+                  retryMemoryScopes !== undefined
+                    ? (retryMemoryScopes as ConnectorMemoryScope[])
+                    : activeExisting?.allowedMemoryScopes,
+                cspNonce,
+                errorMessage: err.message,
+              }),
+            );
+          }
+        }
         if (err instanceof WalletConnectError) {
           let txStatus: ReturnType<typeof oauthIssuer.walletTransactions.getTransactionStatus> | undefined;
           try {
@@ -1973,6 +2385,189 @@ export function mountRemoteMcpAndOAuthRoutes(
       }
       next(err);
     }
+  });
+
+  const handleDeclineConfirmation = (
+    res: Response,
+    next: NextFunction,
+    txId: string,
+    confirmToken: string,
+    browserNonce: string,
+    wantsJson: boolean,
+    secureCookie: boolean,
+  ) => {
+    try {
+      oauthIssuer.walletTransactions.declinePendingConfirmation({
+        transactionId: txId,
+        confirmToken,
+        browserNonce,
+      });
+      clearUpgradeConfirmCookie(res, txId, secureCookie);
+      res.setHeader('Cache-Control', 'no-store');
+      if (wantsJson) {
+        return res.status(200).json({ status: 'cancelled', declined: true });
+      }
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      );
+      return res.status(200).type('html').send(
+        renderOAuthErrorHtml({
+          title: 'Permission update declined',
+          message: 'Your existing permissions were kept unchanged. You can close this tab.',
+        }),
+      );
+    } catch (err) {
+      if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
+        clearUpgradeConfirmCookie(res, txId, secureCookie);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        );
+        return res.status(err.status).type('html').send(
+          renderOAuthErrorHtml({
+            title: 'Permission update could not be declined',
+            message: err.message,
+          }),
+        );
+      }
+      return next(err);
+    }
+  };
+
+  oauthRouter.post('/authorize/:transactionId/confirm', async (req, res, next) => {
+    const wantsJson = browserWantsJson(req);
+    const txId = String(req.params.transactionId || '');
+    const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
+    const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
+    const decision = String(body.decision ?? 'continue').trim().toLowerCase();
+    const consentSubmitted = body.consent_submitted === '1' || body.consent_submitted === true;
+    const rawApprovedScopes =
+      body.approved_scopes !== undefined
+        ? parseScopeListInput(body.approved_scopes)
+        : body.approvedScopes !== undefined
+          ? parseScopeListInput(body.approvedScopes)
+          : consentSubmitted
+            ? []
+            : undefined;
+    const rawMemoryScopes =
+      body.allowed_memory_scopes !== undefined
+        ? parseScopeListInput(body.allowed_memory_scopes)
+        : body.allowedMemoryScopes !== undefined
+          ? parseScopeListInput(body.allowedMemoryScopes)
+          : consentSubmitted
+            ? []
+            : undefined;
+    try {
+      checkMcpRateLimit(`authz-confirm:${req.ip || 'unknown'}`, 30);
+      if (decision === 'decline' || decision === 'cancel') {
+        return handleDeclineConfirmation(res, next, txId, confirmToken, browserNonce, wantsJson, secureCookie);
+      }
+
+      const verified = await oauthIssuer.finalizeVerifiedWalletConnectAndIssueCode({
+        walletTransactionId: txId,
+        confirmToken,
+        browserNonce,
+        requireConfirmation: true,
+        ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
+        ...(rawMemoryScopes !== undefined
+          ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[], explicitMemoryScopes: true }
+          : { explicitMemoryScopes: false }),
+      });
+
+      clearUpgradeConfirmCookie(res, txId, secureCookie);
+      const redirectTarget = new URL(verified.redirectUri);
+      redirectTarget.searchParams.set('code', verified.code);
+      if (verified.state) {
+        redirectTarget.searchParams.set('state', verified.state);
+      }
+      redirectTarget.searchParams.set('iss', oauthIssuer.getOpenIdConfiguration(resolveSafeBaseUrl(oauthIssuer, req)).issuer);
+      res.setHeader('Cache-Control', 'no-store');
+      if (wantsJson) {
+        return res.status(200).json({
+          code: verified.code,
+          redirect_uri: verified.redirectUri,
+          redirect_to: redirectTarget.href,
+          state: verified.state ?? null,
+          owner_did: verified.ownerDid,
+          entry_id: verified.connectorEntry.entryId,
+          spiffe_id: verified.connectorEntry.spiffeId,
+          grant_generation: verified.connectorEntry.grantGeneration,
+        });
+      }
+      return res.redirect(303, redirectTarget.href);
+    } catch (err) {
+      if (!wantsJson && err instanceof OAuthEnrollmentError && err.code === 'invalid_scope') {
+        const verifiedOwner = oauthIssuer.walletTransactions.getCachedVerifiedOwnerDid(txId);
+        const txStatus = (() => {
+          try { return oauthIssuer.walletTransactions.getTransactionStatus(txId); } catch { return undefined; }
+        })();
+        if (verifiedOwner && txStatus?.oauthBinding && txStatus.status === 'wallet_verified_pending_consent') {
+          const existing = oauthIssuer.connectController.getConnectorByClient(
+            verifiedOwner,
+            txStatus.oauthBinding.clientId,
+          );
+          const client = oauthIssuer.connectController.getClient(txStatus.oauthBinding.clientId);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader(
+            'Content-Security-Policy',
+            `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; ${buildAuthorizeFormActionCsp(txStatus.oauthBinding.redirectUri)}; frame-ancestors 'none'`,
+          );
+          return res.status(err.status).type('html').send(
+            renderOAuthUpgradeConfirmHtml({
+              transactionId: txId,
+              displayName: client?.displayName ?? 'Your AI tool',
+              verifiedOrigin: client?.verifiedOrigin,
+              redirectUri: txStatus.oauthBinding.redirectUri,
+              allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
+              confirmToken,
+              existingScopes: existing?.grantedScopes ?? [],
+              requestedScopes: txStatus.oauthBinding.requestedScopes,
+              selectedScopes: rawApprovedScopes ?? [],
+              existingMemoryScopes: existing?.allowedMemoryScopes ?? [],
+              selectedMemoryScopes:
+                rawMemoryScopes !== undefined
+                  ? (rawMemoryScopes as ConnectorMemoryScope[])
+                  : existing?.allowedMemoryScopes ?? [],
+              errorMessage: err.message,
+            }),
+          );
+        }
+      }
+      if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError || err instanceof EntitlementError)) {
+        clearUpgradeConfirmCookie(res, txId, secureCookie);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        );
+        return res.status(err.status).type('html').send(
+          renderOAuthErrorHtml({
+            title: 'Permission update could not be completed',
+            message: err.message,
+          }),
+        );
+      }
+      next(err);
+    }
+  });
+
+  oauthRouter.post('/authorize/:transactionId/cancel', (req, res, next) => {
+    const wantsJson = browserWantsJson(req);
+    const txId = String(req.params.transactionId || '');
+    const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
+    try {
+      checkMcpRateLimit(`authz-cancel:${req.ip || 'unknown'}`, 30);
+    } catch (err) {
+      return next(err);
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
+    const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
+    return handleDeclineConfirmation(res, next, txId, confirmToken, browserNonce, wantsJson, secureCookie);
   });
 
   // Programmatic enrollment initiation (never accepts caller-chosen PIN)

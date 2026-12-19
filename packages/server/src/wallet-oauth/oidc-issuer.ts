@@ -20,8 +20,10 @@ import {
   OAuthEnrollmentError,
   OAUTH_SUPPORTED_SCOPES,
   resolveOwnerApprovedOAuthScopes,
+  validateOwnerMemoryScopes,
   WalletConnectController,
   type DnsLookupFn,
+  type RegisteredOAuthClient,
 } from './connect-controller.js';
 
 export {
@@ -38,6 +40,7 @@ import {
   WalletTransactionStore,
   type CanonicalOAuthBinding,
   type VerifiedWalletSession,
+  type WalletOwnerConsentSelection,
 } from './wallet-transactions.js';
 import {
   HkdfSqliteWorkloadSealer,
@@ -749,11 +752,69 @@ export class OAuthIssuer {
    * `completeClaimedTransaction`), seals the delegated DWN session with `WorkloadSealer`,
    * and issues a single-use OAuth 2.1 authorization code.
    */
-  async verifyWalletConnectAndIssueCode(input: {
+  /**
+   * Step 1 of split wallet verification: cryptographically verifies the wallet callback once,
+   * transitions the transaction to `wallet_verified_pending_consent`, and checks whether this
+   * connection is an upgrade of an existing active connector — without mutating grants or
+   * issuing an authorization code.
+   */
+  async verifyWalletConnectCallback(input: {
     walletTransactionId: string;
     expectedOAuthBinding?: CanonicalOAuthBinding;
+  }): Promise<{
+    ownerDid: string;
+    session: VerifiedWalletSession;
+    binding: CanonicalOAuthBinding;
+    client: RegisteredOAuthClient;
+    isUpgrade: boolean;
+    existingConnector?: ConnectorRegistrationEntry;
+    ownerConsent?: WalletOwnerConsentSelection;
+    alreadyVerified: boolean;
+  }> {
+    const verified = await this.walletTransactions.verifyWalletCallbackOnce({
+      transactionId: input.walletTransactionId,
+      expectedOAuthBinding: input.expectedOAuthBinding,
+    });
+    const binding = verified.oauthBinding;
+    if (!binding) {
+      throw new OAuthEnrollmentError(
+        'Wallet transaction does not carry an OAuth authorization binding.',
+        400,
+        'invalid_request',
+      );
+    }
+    const client = this.connectController.getClient(binding.clientId);
+    if (!client) {
+      throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
+    }
+    const existingConnector = this.connectController.getConnectorByClient(verified.ownerDid, client.clientId);
+    const isUpgrade = Boolean(existingConnector && !existingConnector.revokedAt);
+    return {
+      ownerDid: verified.ownerDid,
+      session: verified.session,
+      binding,
+      client,
+      isUpgrade,
+      ...(isUpgrade ? { existingConnector } : {}),
+      ...(verified.ownerConsent ? { ownerConsent: verified.ownerConsent } : {}),
+      alreadyVerified: verified.alreadyVerified,
+    };
+  }
+
+  /**
+   * Step 2 of split wallet verification: validates requested scopes BEFORE consuming the
+   * pending transaction, atomically consumes `wallet_verified_pending_consent -> completed`,
+   * updates the connector grant, and issues a single OAuth 2.1 authorization code.
+   */
+  async finalizeVerifiedWalletConnectAndIssueCode(input: {
+    walletTransactionId: string;
+    expectedOAuthBinding?: CanonicalOAuthBinding;
+    confirmToken?: string;
+    browserNonce?: string;
+    requireConfirmation: boolean;
     allowedMemoryScopes?: ConnectorMemoryScope[];
     approvedScopes?: string[];
+    explicitMemoryScopes?: boolean;
   }): Promise<{
     code: string;
     redirectUri: string;
@@ -762,14 +823,24 @@ export class OAuthIssuer {
     connectorEntry: ConnectorRegistrationEntry;
     session: VerifiedWalletSession;
   }> {
-    const claimed = await this.walletTransactions.verifyAndClaim({
+    // Pre-validate explicit scope & memory-kind selections BEFORE consuming the single-use
+    // transaction so an invalid form submission leaves the transaction retryable and prior grants intact.
+    if (input.approvedScopes !== undefined) {
+      const preValidatedScopes = resolveOwnerApprovedOAuthScopes({
+        requestedScopes: input.approvedScopes,
+        ownerSelectedScopes: input.approvedScopes,
+      });
+      if (input.explicitMemoryScopes === true) {
+        validateOwnerMemoryScopes(preValidatedScopes, input.allowedMemoryScopes ?? [], true);
+      }
+    }
+
+    const completed = this.walletTransactions.consumeVerifiedTransaction({
       transactionId: input.walletTransactionId,
       expectedOAuthBinding: input.expectedOAuthBinding,
-    });
-    const completed = this.walletTransactions.completeClaimedTransaction({
-      transactionId: input.walletTransactionId,
-      claimToken: claimed.claimToken,
-      expectedOAuthBinding: input.expectedOAuthBinding,
+      confirmToken: input.confirmToken,
+      browserNonce: input.browserNonce,
+      requireConfirmation: input.requireConfirmation,
     });
 
     const binding = completed.oauthBinding;
@@ -812,11 +883,15 @@ export class OAuthIssuer {
       requestedScopes: mergedRequestedScopes,
       ownerSelectedScopes,
     });
-    const explicitMemoryScopes = Boolean(
-      completed.ownerConsent?.allowedMemoryScopes?.length ||
-      completed.connectorMeta?.allowedMemoryScopes?.length ||
-      input.allowedMemoryScopes?.length,
-    );
+    const explicitMemoryScopes =
+      input.explicitMemoryScopes !== undefined
+        ? input.explicitMemoryScopes
+        : completed.ownerConsent?.allowedMemoryScopes !== undefined ||
+          completed.connectorMeta?.allowedMemoryScopes !== undefined ||
+          input.allowedMemoryScopes !== undefined;
+    if (input.explicitMemoryScopes === true && input.approvedScopes === undefined) {
+      validateOwnerMemoryScopes(effectiveScopes, input.allowedMemoryScopes ?? [], true);
+    }
 
     const connectorEntry = await this.connectController.upsertConnectorEntry({
       ownerDid: session.ownerDid,
@@ -827,10 +902,12 @@ export class OAuthIssuer {
       explicitMemoryScopes,
       allowedProtocols,
       allowedMemoryScopes:
-        completed.ownerConsent?.allowedMemoryScopes ??
-        completed.connectorMeta?.allowedMemoryScopes ??
-        input.allowedMemoryScopes ??
-        [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+        input.explicitMemoryScopes === true
+          ? (input.allowedMemoryScopes ?? [])
+          : (input.allowedMemoryScopes ??
+            completed.ownerConsent?.allowedMemoryScopes ??
+            completed.connectorMeta?.allowedMemoryScopes ??
+            [...DEFAULT_CONNECTOR_MEMORY_SCOPES]),
       grantedScopes: effectiveScopes,
       delegatedGrant: {
         protocol: ASSISTANT_PROTOCOL_URI,
@@ -863,6 +940,37 @@ export class OAuthIssuer {
       connectorEntry,
       session,
     };
+  }
+
+  /**
+   * Completes a verified `@enbox/connect` `delegate-read` transaction in one step for
+   * programmatic/non-interactive callers, seals the delegated DWN session with `WorkloadSealer`,
+   * and issues a single-use OAuth 2.1 authorization code.
+   */
+  async verifyWalletConnectAndIssueCode(input: {
+    walletTransactionId: string;
+    expectedOAuthBinding?: CanonicalOAuthBinding;
+    allowedMemoryScopes?: ConnectorMemoryScope[];
+    approvedScopes?: string[];
+  }): Promise<{
+    code: string;
+    redirectUri: string;
+    state?: string;
+    ownerDid: string;
+    connectorEntry: ConnectorRegistrationEntry;
+    session: VerifiedWalletSession;
+  }> {
+    await this.verifyWalletConnectCallback({
+      walletTransactionId: input.walletTransactionId,
+      expectedOAuthBinding: input.expectedOAuthBinding,
+    });
+    return this.finalizeVerifiedWalletConnectAndIssueCode({
+      walletTransactionId: input.walletTransactionId,
+      expectedOAuthBinding: input.expectedOAuthBinding,
+      requireConfirmation: false,
+      allowedMemoryScopes: input.allowedMemoryScopes,
+      approvedScopes: input.approvedScopes,
+    });
   }
 
   /**
