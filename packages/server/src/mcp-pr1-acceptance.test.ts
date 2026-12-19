@@ -578,6 +578,124 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     });
     const memOnlyBody = (await memOnlyRes.json()) as { prefill_scopes: string[]; existing_memory_scopes: string[] };
     assert.deepEqual(memOnlyBody.prefill_scopes.sort(), ['apps:manage', 'memory:read', 'module:read']);
+    assert.deepEqual(memOnlyBody.existing_memory_scopes, ['fact', 'preference']);
+
+    // 7. Re-review Finding #3: explicitly empty allowedMemoryScopes stays empty across
+    // initial upgrade HTML render, polling JS, unedited upgrade POST, and subsequent memory request.
+    const aliceToken2 = await mintBrowserToken(baseUrl, alice.did);
+    await oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: alice.did.uri,
+      clientId: client.clientId,
+      displayName: 'Test Upgrade Client',
+      mode: 'upgrade',
+      explicitMemoryScopes: true,
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedMemoryScopes: [],
+      grantedScopes: ['module:read'],
+    });
+    const emptyMemPageRes = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('module:read')}`,
+      { headers: { Accept: 'text/html', Authorization: `Bearer ${aliceToken2}` } },
+    );
+    assert.equal(emptyMemPageRes.status, 200);
+    const emptyMemHtml = await emptyMemPageRes.text();
+    assert.doesNotMatch(emptyMemHtml, /name="allowed_memory_scopes"[^>]*\schecked\b/);
+    assert.match(emptyMemHtml, /name="initial_memory_scopes" value=""/);
+    assert.match(emptyMemHtml, /if \(Array\.isArray\(memScopes\)\)/);
+    const emptyTxMatch = /action="\/oauth\/authorize\/([^/]+)\/verify"/.exec(emptyMemHtml);
+    assert.ok(emptyTxMatch?.[1]);
+    const emptyTxId = emptyTxMatch[1];
+    const emptyStatusJson = (await (await fetch(`${baseUrl}/oauth/authorize/${emptyTxId}/status`)).json()) as { transaction_id: string };
+    assert.equal(emptyStatusJson.transaction_id, emptyTxId);
+    const emptyWalletRes = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('module:read')}&format=json`,
+      { headers: { Authorization: `Bearer ${aliceToken2}` } },
+    );
+    const emptyWalletTx = (await emptyWalletRes.json()) as { transaction_id: string; wallet_uri: string };
+    await approveWalletTransaction(emptyWalletTx.wallet_uri, h, alice.did);
+    const uneditedRes = await fetch(`${baseUrl}/oauth/authorize/${emptyWalletTx.transaction_id}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+        Authorization: `Bearer ${aliceToken2}`,
+      },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_edited: '0',
+        scopes_edited: '0',
+        memory_scopes_edited: '0',
+        consent_mode: 'upgrade_prefilled',
+        initial_approved_scopes: 'module:read',
+        initial_memory_scopes: '',
+        approved_scopes: 'module:read',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(uneditedRes.status, 303);
+    const afterUnedited = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.deepEqual(afterUnedited.grantedScopes, ['module:read']);
+    assert.deepEqual(afterUnedited.allowedMemoryScopes, []);
+
+    // Requesting memory:read afterward keeps all 4 memory checkboxes unchecked, requires selecting a kind (400 retryable form), then succeeds with 'fact'.
+    const memReqPageRes = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read')}`,
+      { headers: { Accept: 'text/html', Authorization: `Bearer ${aliceToken2}` } },
+    );
+    assert.equal(memReqPageRes.status, 200);
+    const memReqHtml = await memReqPageRes.text();
+    assert.match(memReqHtml, /name="approved_scopes" value="memory:read"[^>]*\schecked\b/);
+    assert.match(memReqHtml, /name="approved_scopes" value="module:read"[^>]*\schecked\b/);
+    assert.doesNotMatch(memReqHtml, /name="allowed_memory_scopes"[^>]*\schecked\b/);
+    const memReqWalletRes = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read')}&format=json`,
+      { headers: { Authorization: `Bearer ${aliceToken2}` } },
+    );
+    const memReqTx = (await memReqWalletRes.json()) as { transaction_id: string; wallet_uri: string };
+    await approveWalletTransaction(memReqTx.wallet_uri, h, alice.did);
+    const memReqFailRes = await fetch(`${baseUrl}/oauth/authorize/${memReqTx.transaction_id}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+        Authorization: `Bearer ${aliceToken2}`,
+      },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_mode: 'upgrade_prefilled',
+        approved_scopes: 'memory:read module:read',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(memReqFailRes.status, 400);
+    const memReqFailHtml = await memReqFailRes.text();
+    assert.doesNotMatch(memReqFailHtml, /name="allowed_memory_scopes"[^>]*\schecked\b/);
+    assert.match(memReqFailHtml, /id="verify-form"/);
+    assert.deepEqual(
+      oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.allowedMemoryScopes,
+      [],
+    );
+    const memReqOkParams = new URLSearchParams({
+      consent_submitted: '1',
+      consent_mode: 'upgrade_prefilled',
+      allowed_memory_scopes: 'fact',
+    });
+    memReqOkParams.append('approved_scopes', 'memory:read');
+    memReqOkParams.append('approved_scopes', 'module:read');
+    const memReqOkRes = await fetch(`${baseUrl}/oauth/authorize/${memReqTx.transaction_id}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+        Authorization: `Bearer ${aliceToken2}`,
+      },
+      body: memReqOkParams.toString(),
+      redirect: 'manual',
+    });
+    assert.equal(memReqOkRes.status, 303);
+    const afterMemOk = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.deepEqual(afterMemOk.grantedScopes?.sort(), ['memory:read', 'module:read']);
+    assert.deepEqual(afterMemOk.allowedMemoryScopes, ['fact']);
     assert.deepEqual(memOnlyBody.existing_memory_scopes, ['fact', 'preference'], 'memory-only edit applies delta over saved kinds');
   } finally {
     http.closeAllConnections();

@@ -886,11 +886,9 @@ export class OAuthIssuer {
     const explicitMemoryScopes =
       input.explicitMemoryScopes !== undefined
         ? input.explicitMemoryScopes
-        : Boolean(
-            completed.ownerConsent?.allowedMemoryScopes?.length ||
-            completed.connectorMeta?.allowedMemoryScopes?.length ||
-            input.allowedMemoryScopes?.length,
-          );
+        : completed.ownerConsent?.allowedMemoryScopes !== undefined ||
+          completed.connectorMeta?.allowedMemoryScopes !== undefined ||
+          input.allowedMemoryScopes !== undefined;
     if (input.explicitMemoryScopes === true && input.approvedScopes === undefined) {
       validateOwnerMemoryScopes(effectiveScopes, input.allowedMemoryScopes ?? [], true);
     }

@@ -1300,6 +1300,8 @@ function renderOAuthAuthorizeHtml(params: {
   requestedScopes: string[];
   existingScopes?: string[];
   existingMemoryScopes?: ConnectorMemoryScope[];
+  selectedScopes?: string[];
+  selectedMemoryScopes?: ConnectorMemoryScope[];
   isUpgrade?: boolean;
   cspNonce: string;
   errorMessage?: string;
@@ -1327,10 +1329,14 @@ function renderOAuthAuthorizeHtml(params: {
     )
     .join('');
   const initialApprovedScopes: string[] = [];
+  const selectedScopeSet =
+    params.selectedScopes !== undefined ? new Set(params.selectedScopes) : undefined;
   const scopeOptionsHtml = OAUTH_SUPPORTED_SCOPES.map(scope => {
-    const checked = prefillScopeSet
-      ? prefillScopeSet.has(scope)
-      : scope === 'memory:read' || (scope === 'offline_access' && params.requestedScopes.includes('offline_access'));
+    const checked = selectedScopeSet
+      ? selectedScopeSet.has(scope)
+      : prefillScopeSet
+        ? prefillScopeSet.has(scope)
+        : scope === 'memory:read' || (scope === 'offline_access' && params.requestedScopes.includes('offline_access'));
     if (checked) initialApprovedScopes.push(scope);
     let tagHtml = '';
     if (isUpgrade && existingScopeSet.has(scope)) {
@@ -1340,12 +1346,11 @@ function renderOAuthAuthorizeHtml(params: {
     }
     return `<label class="consent-row"><input type="checkbox" name="approved_scopes" value="${escapeHtml(scope)}" ${checked ? 'checked' : ''} /><span>${escapeHtml(formatOAuthScopeLabel(scope))}${tagHtml}</span></label>`;
   }).join('');
-  const existingMemSet = params.existingMemoryScopes?.length
-    ? new Set<string>(params.existingMemoryScopes)
-    : undefined;
+  const memSource = params.selectedMemoryScopes ?? params.existingMemoryScopes;
+  const existingMemSet = memSource !== undefined ? new Set<string>(memSource) : undefined;
   const initialMemoryScopes: string[] = [];
   const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
-    const checked = existingMemSet
+    const checked = existingMemSet !== undefined
       ? existingMemSet.has('*') || existingMemSet.has(item.kind)
       : item.defaultChecked;
     if (checked) initialMemoryScopes.push(item.kind);
@@ -1520,7 +1525,7 @@ function renderOAuthAuthorizeHtml(params: {
             changed = true;
           }
         }
-        if (Array.isArray(memScopes) && memScopes.length) {
+        if (Array.isArray(memScopes)) {
           var memSet = {};
           for (var k = 0; k < memScopes.length; k++) memSet[memScopes[k]] = true;
           var memBoxes = formEl.querySelectorAll('input[name="allowed_memory_scopes"]');
@@ -2191,7 +2196,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       if (rawApprovedScopes !== undefined || rawMemoryScopes !== undefined) {
         oauthIssuer.walletTransactions.setOwnerConsent(txId, {
           ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
-          ...(rawMemoryScopes !== undefined && rawMemoryScopes.length > 0
+          ...(rawMemoryScopes !== undefined
             ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[] }
             : {}),
         });
@@ -2251,6 +2256,75 @@ export function mountRemoteMcpAndOAuthRoutes(
               : "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
           );
         };
+        if (err instanceof OAuthEnrollmentError && err.code === 'invalid_scope') {
+          let txStatus: ReturnType<typeof oauthIssuer.walletTransactions.getTransactionStatus> | undefined;
+          try {
+            txStatus = oauthIssuer.walletTransactions.getTransactionStatus(txId);
+          } catch {
+            txStatus = undefined;
+          }
+          if (
+            txStatus &&
+            txStatus.oauthBinding &&
+            !['expired', 'exhausted', 'failed', 'completed', 'cancelled'].includes(txStatus.status)
+          ) {
+            const client = oauthIssuer.connectController.getClient(txStatus.oauthBinding.clientId);
+            const verifiedOwner = oauthIssuer.walletTransactions.getCachedVerifiedOwnerDid(txId);
+            const browserOwner = auth.account(req);
+            const existingConn =
+              browserOwner && verifiedOwner && browserOwner === verifiedOwner && client
+                ? oauthIssuer.connectController.getConnectorByClient(verifiedOwner, client.clientId)
+                : undefined;
+            const activeExisting = existingConn && !existingConn.revokedAt ? existingConn : undefined;
+            const body = (req.body || {}) as Record<string, unknown>;
+            const consentSubmitted = body.consent_submitted === '1' || body.consent_submitted === true;
+            const retryApprovedScopes =
+              body.approved_scopes !== undefined
+                ? parseScopeListInput(body.approved_scopes)
+                : body.approvedScopes !== undefined
+                  ? parseScopeListInput(body.approvedScopes)
+                  : consentSubmitted
+                    ? []
+                    : undefined;
+            const retryMemoryScopes =
+              body.allowed_memory_scopes !== undefined
+                ? parseScopeListInput(body.allowed_memory_scopes)
+                : body.allowedMemoryScopes !== undefined
+                  ? parseScopeListInput(body.allowedMemoryScopes)
+                  : consentSubmitted
+                    ? []
+                    : undefined;
+            const cspNonce = randomBytes(16).toString('base64');
+            setHtmlHeaders(cspNonce, txStatus.oauthBinding.redirectUri);
+            return res.status(err.status).type('html').send(
+              renderOAuthAuthorizeHtml({
+                transactionId: txStatus.transactionId,
+                displayName: client?.displayName ?? 'Your AI tool',
+                verifiedOrigin: client?.verifiedOrigin,
+                redirectUri: txStatus.oauthBinding.redirectUri,
+                allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
+                walletUri: txStatus.hasWalletResponse
+                  ? undefined
+                  : oauthIssuer.walletTransactions.getPendingWalletUri(txId),
+                walletApproved: txStatus.hasWalletResponse,
+                verificationSymbols: txStatus.verificationSymbols,
+                requestedScopes: Array.isArray(txStatus.oauthBinding.requestedScopes)
+                  ? txStatus.oauthBinding.requestedScopes
+                  : [],
+                isUpgrade: Boolean(activeExisting),
+                existingScopes: activeExisting?.grantedScopes,
+                existingMemoryScopes: activeExisting?.allowedMemoryScopes,
+                selectedScopes: retryApprovedScopes ?? [],
+                selectedMemoryScopes:
+                  retryMemoryScopes !== undefined
+                    ? (retryMemoryScopes as ConnectorMemoryScope[])
+                    : activeExisting?.allowedMemoryScopes,
+                cspNonce,
+                errorMessage: err.message,
+              }),
+            );
+          }
+        }
         if (err instanceof WalletConnectError) {
           let txStatus: ReturnType<typeof oauthIssuer.walletTransactions.getTransactionStatus> | undefined;
           try {

@@ -1285,7 +1285,7 @@ export class WalletConnectController {
       mode: 'upgrade',
       allowedProtocols: input.allowedProtocols ?? [ASSISTANT_PROTOCOL_URI],
       allowedMemoryScopes: input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-      explicitMemoryScopes: Boolean(input.allowedMemoryScopes?.length),
+      explicitMemoryScopes: input.allowedMemoryScopes !== undefined,
       ...(input.grantedScopes ? { grantedScopes: input.grantedScopes } : {}),
       delegatedGrant: input.delegatedGrant ?? {
         protocol: ASSISTANT_PROTOCOL_URI,
@@ -1355,7 +1355,7 @@ export class WalletConnectController {
       mode: 'upgrade',
       allowedProtocols: input.allowedProtocols ?? input.scopeProtocols ?? [ASSISTANT_PROTOCOL_URI],
       allowedMemoryScopes: input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-      explicitMemoryScopes: Boolean(input.allowedMemoryScopes?.length),
+      explicitMemoryScopes: input.allowedMemoryScopes !== undefined,
       ...(input.grantedScopes ? { grantedScopes: input.grantedScopes } : {}),
       delegatedGrant: {
         protocol: ASSISTANT_PROTOCOL_URI,
