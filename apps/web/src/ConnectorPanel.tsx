@@ -224,6 +224,9 @@ function verifiedDomainLabel(verifiedOrigin?: string): string | null {
   }
 }
 
+import { BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
+export { BRIAND_SHORT_INSTRUCTIONS };
+
 export function ConnectorPanel({
   ownerDid,
   connected,
@@ -1135,6 +1138,9 @@ export function ConnectorPanel({
           </p>
           <pre className="code-block">{briandAgentSkill}</pre>
           <div className="card-actions">
+            <button type="button" className="button secondary" onClick={() => void copyValue('short-instructions', BRIAND_SHORT_INSTRUCTIONS)}>
+              <Copy size={15} /> {copyLabel('short-instructions', 'Copy short instructions')}
+            </button>
             <button type="button" className="button secondary" onClick={() => void copyValue('default-prompt-snippet', briandAgentSkill)}>
               <Copy size={15} /> {copyLabel('default-prompt-snippet', 'Copy SKILL.md')}
             </button>

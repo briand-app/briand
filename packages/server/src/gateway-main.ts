@@ -30,6 +30,7 @@ import type { AppPublisher } from './microapp-service.js';
 import { R2AppPublisher } from './r2-app-publisher.js';
 import { AppDataSources } from './app-data-sources.js';
 import { FeedbackStore } from './feedback-store.js';
+import type { LegacyMcpTelemetryReport } from './mcp/delegated-dwn-store.js';
 
 export interface GatewayAdminContext {
   cfg: GatewayConfig;
@@ -43,6 +44,7 @@ export interface GatewayAdminContext {
   onStateDirty: () => void;
   onStateFlush: () => Promise<void>;
   getDiagnostics: () => readonly Record<string, unknown>[];
+  getLegacyMcpTelemetryReport?: (options?: { days?: number; nowMs?: number }) => LegacyMcpTelemetryReport;
   fetch?: typeof fetch;
 }
 
@@ -390,6 +392,9 @@ export async function startGateway(
         })
       : undefined);
   const dataSources = new AppDataSources({ secret: coordinator.deriveBackgroundSecret('app-data-sources') });
+  let readLegacyMcpTelemetryReport:
+    | ((options?: { days?: number; nowMs?: number }) => LegacyMcpTelemetryReport)
+    | undefined;
   const adminRouter = deps.createAdminRouter?.({
     cfg,
     env,
@@ -402,6 +407,12 @@ export async function startGateway(
     onStateDirty,
     onStateFlush,
     getDiagnostics: () => [...recentDiagnostics],
+    getLegacyMcpTelemetryReport: options => {
+      if (!readLegacyMcpTelemetryReport) {
+        throw new Error('Legacy MCP telemetry is unavailable.');
+      }
+      return readLegacyMcpTelemetryReport(options);
+    },
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
   });
 
@@ -421,6 +432,7 @@ export async function startGateway(
     feedbackStore,
     onStateDirty,
     onStateFlush,
+    syntheticSmokeActors: parseCsvList(env.BRIAND_SYNTHETIC_SMOKE_ACTORS),
     adminRouter,
     adminOrigins: deps.adminOrigins,
     adminHost: deps.adminHost,
@@ -446,6 +458,7 @@ export async function startGateway(
     walletOrigins,
     appModelVariants: cfg.appModelVariants,
   });
+  readLegacyMcpTelemetryReport = app.locals.getLegacyMcpTelemetryReport;
 
   const server = await new Promise<Server>((resolveListen, rejectListen) => {
     const listening = app.listen(cfg.port, cfg.host, () => resolveListen(listening));

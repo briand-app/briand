@@ -3,6 +3,7 @@ import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, type CaptureFileLink, type CapturePolicy } from '@briand/shared/workspace-protocol';
 import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, schemaAllowsFileReference } from '@briand/shared/files-protocol';
+import { matchesSearchQuery } from '@briand/shared/search-match';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { findModule, isPlatformModule, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
 import { compileModuleDraft, verifyCompiledModule } from '@briand/shared/module-compiler';
@@ -312,6 +313,7 @@ export class BackgroundWorkspace {
     options?: {
       signal?: AbortSignal;
       maxScanRows?: number;
+      onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void;
       signVersion?: (row: { id: string; path: string; parentContextId?: string; dataCid?: string }) => string | undefined;
     },
   ) {
@@ -453,7 +455,7 @@ export class BackgroundWorkspace {
       for (const row of page.records ?? []) {
         scannedCount++;
         const dto = toMcpRecordDto({ ...row, protocol: module });
-        const matches = !query || JSON.stringify(dto.data).toLowerCase().includes(query);
+        const matches = !query || matchesSearchQuery(query, [JSON.stringify(dto.data)]);
         if (!matches) continue;
         if (skippedLegacy < legacyOffset) {
           skippedLegacy++;
@@ -500,6 +502,7 @@ export class BackgroundWorkspace {
         })
       : undefined;
 
+    options?.onRawPageCoverage?.(hitScanBudget && !hasMore ? 'partial' : 'complete');
     return {
       ...base,
       coverage: (provenComplete ? 'complete' : 'partial') as 'complete' | 'partial',
