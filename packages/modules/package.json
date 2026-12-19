@@ -10,7 +10,7 @@
     "./chat-index.json": "./chat-index.json"
   },
   "dependencies": {
-    "@enbox/modules": "0.2.128"
+    "@enbox/modules": "0.2.131"
   },
   "scripts": {
     "refresh": "node scripts/refresh-module-directory.mjs"

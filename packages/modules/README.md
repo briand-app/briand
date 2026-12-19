@@ -1,6 +1,6 @@
 # Briand module directory
 
-Briand uses the checked-in directory for browser, chat and connector discovery, including offline. The pure module bundle snapshot below comes from [Enbox ee98d720](https://github.com/enboxorg/enbox/tree/ee98d720/packages/modules) (`dist/artifacts/index.json`, `definition.json`, and `schemas/*.json`, emitted at build time by `bun run generate`). The SDK dependency `@enbox/modules@0.2.128` supplies wallet definitions and does not include those projections.
+Briand uses the checked-in directory for browser, chat and connector discovery, including offline. The pure module bundle snapshot below comes from [Enbox ee98d720](https://github.com/enboxorg/enbox/tree/ee98d720/packages/modules) (`dist/artifacts/index.json`, `definition.json`, and `schemas/*.json`, emitted at build time by `bun run generate`). The SDK dependency `@enbox/modules@0.2.131` supplies wallet definitions and does not include those projections.
 
 From the Briand repository root, verify the snapshot against a built Enbox checkout at the pinned commit. Set `ENBOX_REPO` to that checkout (or pass a built `packages/modules` directory directly).
 
