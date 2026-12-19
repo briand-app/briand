@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  READ_ONLY_CONSENT_OAUTH_SCOPES,
+  renderOAuthAuthorizeHtml,
+  renderOAuthUpgradeConfirmHtml,
+} from './mcp/oauth-consent-pages.js';
+
+const BASE_AUTHORIZE = {
+  transactionId: 'wtx_test123',
+  displayName: 'Claude',
+  verifiedOrigin: 'https://claude.ai',
+  redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+  walletUri: 'https://wallet.enbox.id/connect?req=abc',
+  requestedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'offline_access'],
+  cspNonce: 'nonce-abc-123',
+};
+
+test('renderOAuthAuthorizeHtml renders calm single-focus open stage with collapsed advanced drawer and presets', () => {
+  const html = renderOAuthAuthorizeHtml(BASE_AUTHORIZE);
+  assert.match(html, /id="action-card" class="action-card" data-stage="open"/);
+  assert.match(html, /id="open-wallet-btn"/);
+  assert.match(html, /id="connect-submit-btn" type="submit" hidden/);
+  assert.match(html, /id="wallet-status" class="status-pill" hidden/);
+  assert.match(html, /<details class="advanced-box" id="advanced-permissions">/);
+  assert.doesNotMatch(html, /<details class="advanced-box" id="advanced-permissions" open>/);
+  assert.match(html, /id="access-mode-badge"[^>]*>Recommended</);
+  assert.match(html, /data-preset="recommended" aria-pressed="true"/);
+  assert.match(html, /data-preset="readonly" aria-pressed="false"/);
+  assert.match(html, /if \(Array\.isArray\(memScopes\)\)/);
+  assert.doesNotMatch(html, /\bon(?:click|change|submit|load|error)=/i);
+  assert.doesNotMatch(html, /innerHTML/i);
+  assert.doesNotMatch(html, /Secure OAuth sign-in/i);
+  for (const scope of ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'apps:manage', 'offline_access']) {
+    assert.match(html, new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`));
+  }
+  for (const scope of ['apps:publish', 'conversation:sync', 'session:read']) {
+    assert.doesNotMatch(html, new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`));
+  }
+  assert.equal(READ_ONLY_CONSENT_OAUTH_SCOPES.includes('module:prepare' as never), false);
+});
+
+test('renderOAuthAuthorizeHtml switches initial stage for symbols, verified+error, opt-in hints, and escapes untrusted strings', () => {
+  const symbolsHtml = renderOAuthAuthorizeHtml({
+    ...BASE_AUTHORIZE,
+    verificationSymbols: [
+      { id: 1, emoji: '🦊', label: 'Fox' },
+      { id: 2, emoji: '🌙', label: 'Moon' },
+      { id: 3, emoji: '🌲', label: 'Pine' },
+    ],
+  });
+  assert.match(symbolsHtml, /data-stage="symbols"/);
+  assert.match(symbolsHtml, /Fox/);
+  assert.match(symbolsHtml, /Moon/);
+  assert.match(symbolsHtml, /Pine/);
+  assert.match(symbolsHtml, /id="wallet-status" class="status-pill">Waiting for approval in Enbox Wallet…/);
+
+  const verifiedErrHtml = renderOAuthAuthorizeHtml({
+    ...BASE_AUTHORIZE,
+    walletApproved: true,
+    errorMessage: 'Select at least one permission.',
+    requestedScopes: ['memory:read', 'apps:publish'],
+  });
+  assert.match(verifiedErrHtml, /data-stage="verified"/);
+  assert.match(verifiedErrHtml, /<details class="advanced-box" id="advanced-permissions" open>/);
+  assert.match(verifiedErrHtml, /id="connect-submit-btn" type="submit">Continue to Claude</);
+  assert.match(verifiedErrHtml, /id="requested-optin-hint"/);
+  assert.match(verifiedErrHtml, /Publish personal apps to the web/);
+  assert.doesNotMatch(verifiedErrHtml, /name="approved_scopes" value="apps:publish"\s+checked/);
+
+  const xssHtml = renderOAuthAuthorizeHtml({
+    ...BASE_AUTHORIZE,
+    displayName: '<img src=x onerror=alert(1)>',
+    verifiedOrigin: undefined,
+    redirectUri: 'https://evil.example/cb?x="><script>alert(2)</script>',
+    allLoopbackRedirects: true,
+    errorMessage: '<b>bad</b>',
+  });
+  assert.doesNotMatch(xssHtml, /<img src=x/);
+  assert.doesNotMatch(xssHtml, /<script>alert\(2\)/);
+  assert.doesNotMatch(xssHtml, /<b>bad<\/b>/);
+  assert.match(xssHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(xssHtml, /Unverified app/);
+  assert.match(xssHtml, /loopback/i);
+});
+
+test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing summary, and preserves required tags', () => {
+  const html = renderOAuthUpgradeConfirmHtml({
+    transactionId: 'wtx_upg',
+    displayName: 'Claude',
+    verifiedOrigin: 'https://claude.ai',
+    redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+    confirmToken: 'tok-xyz',
+    existingScopes: ['memory:read', 'module:read'],
+    requestedScopes: ['apps:publish'],
+    existingMemoryScopes: ['fact', 'preference'],
+  });
+  assert.doesNotMatch(html, /<script/i);
+  assert.doesNotMatch(html, /\bon(?:click|change|submit|load|error)=/i);
+  assert.match(html, /What’s changing/);
+  assert.match(html, /Already allowed/);
+  assert.match(html, /Adding/);
+  assert.match(html, /<span class="opt-tag">allowed<\/span>/);
+  assert.match(html, /<span class="opt-tag">new · requested<\/span>/);
+  assert.match(html, /name="confirm_token" value="tok-xyz"/);
+  assert.doesNotMatch(html, /<details class="advanced-box" id="advanced-permissions" open>/);
+
+  const errHtml = renderOAuthUpgradeConfirmHtml({
+    transactionId: 'wtx_upg',
+    displayName: 'Claude',
+    confirmToken: 'tok-xyz',
+    existingScopes: ['memory:read'],
+    requestedScopes: [],
+    existingMemoryScopes: ['fact'],
+    errorMessage: 'Pick at least one memory category.',
+  });
+  assert.match(errHtml, /<details class="advanced-box" id="advanced-permissions" open>/);
+  assert.match(errHtml, /No new permissions requested/);
+});
