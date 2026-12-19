@@ -1,5 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { mockBrowserData } from './browser-data-mock';
+
+const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 
 const ts = '2026-11-10T12:00:00.000Z';
 
@@ -74,6 +77,7 @@ async function setupConnectorsMock(page: Page) {
   ];
 
   const revokedEntryIds: string[] = [];
+  const grantedCalls: Array<{ entryId: string; module: string; access: string }> = [];
 
   await page.route(
     url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
@@ -150,6 +154,23 @@ async function setupConnectorsMock(page: Page) {
           ),
         });
       }
+      if (path === '/api/background/session' && method === 'GET') {
+        return json({ ready: true, modules: [EVENTS_URI] });
+      }
+      if (path === '/api/background/access' && method === 'GET') {
+        return json({ ready: true });
+      }
+      const grantMatch = /^\/api\/connectors\/([^/]+)\/modules\/grant$/.exec(path);
+      if (grantMatch && method === 'POST') {
+        const entryId = decodeURIComponent(grantMatch[1]);
+        const target = connectors.find(c => c.entryId === entryId);
+        if (!target) return json({ error: 'Not found' }, 404);
+        const modUri = String(body?.module || '');
+        const access = String(body?.access || 'read');
+        target.moduleAccess = { ...(target.moduleAccess ?? {}), [modUri]: access };
+        grantedCalls.push({ entryId, module: modUri, access });
+        return json({ connector: target });
+      }
       const revokeMatch = /^\/api\/connectors\/([^/]+)\/revoke$/.exec(path);
       if (revokeMatch && method === 'POST') {
         const entryId = decodeURIComponent(revokeMatch[1]);
@@ -164,7 +185,7 @@ async function setupConnectorsMock(page: Page) {
     },
   );
 
-  return { connectors, revokedEntryIds, records };
+  return { connectors, revokedEntryIds, grantedCalls, records };
 }
 
 async function openNavigation(page: Page) {
@@ -259,4 +280,41 @@ test('Connected tools panel renders credential-free OAuth setup and warns before
   expect(copied.length).toBeLessThanOrEqual(1500);
   expect(copied).toContain('memory_recall');
   expect(copied).toContain('record_prepare');
+});
+
+test('Connected tools panel grants per-collection access inline and guides memory-only connections to reconnect', async ({
+  page,
+}) => {
+  const mock = await setupConnectorsMock(page);
+  mock.connectors[0].grantedScopes = ['memory:read', 'module:read', 'offline_access'];
+  mock.connectors[1].grantedScopes = ['memory:read', 'offline_access'];
+
+  await page.goto('/');
+  await openNavigation(page);
+  await page.getByRole('button', { name: 'Connected tools' }).click();
+
+  const panel = page.getByRole('region', { name: 'Connected tools' });
+  await expect(panel).toBeVisible();
+
+  // Memory-only connector shows reconnect hint and hides collection picker
+  const memOnlyCard = panel.getByTestId('connector-card-dcr-9988776655443322');
+  await expect(memOnlyCard.getByTestId('connector-grant-scope-hint-dcr-9988776655443322')).toContainText(
+    'Read approved collections',
+  );
+  await expect(memOnlyCard.getByTestId('connector-grant-open-dcr-9988776655443322')).toHaveCount(0);
+
+  // Connector with module:read grants Events inline and shows the new pill
+  const verifiedCard = panel.getByTestId('connector-card-cimd-claude.ai-11223344');
+  await expect(verifiedCard).toContainText('None yet');
+  await verifiedCard.getByTestId('connector-grant-open-cimd-claude.ai-11223344').click();
+  const form = verifiedCard.getByTestId('connector-grant-form-cimd-claude.ai-11223344');
+  await form.getByLabel('Collection').selectOption(EVENTS_URI);
+  await form.getByRole('button', { name: 'Allow' }).click();
+
+  await expect(verifiedCard.getByTestId(`connector-module-cimd-claude.ai-11223344-${EVENTS_URI}`)).toContainText(
+    'Events (Read)',
+  );
+  expect(mock.grantedCalls).toEqual([
+    { entryId: 'conn-verified-claude', module: EVENTS_URI, access: 'read' },
+  ]);
 });

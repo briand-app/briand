@@ -4376,6 +4376,70 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   });
 
+  connectorApiRouter.post('/:entryId/modules/grant', async (req, res, next) => {
+    try {
+      const ownerDid = await auth.requireManagement(req, { fresh: true });
+      const entryId = String(req.params.entryId || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const moduleUri = typeof body.module === 'string' ? body.module.trim() : '';
+      if (!moduleUri || moduleUri.length > 1024 || !moduleUri.startsWith('https://') || isReservedModule(moduleUri)) {
+        throw new TurnError(400, 'Choose a personal data collection to grant.');
+      }
+      const rawAccess = body.access === undefined ? 'read' : body.access;
+      if (rawAccess !== 'read' && rawAccess !== 'write') {
+        throw new TurnError(400, 'Choose read or write access.');
+      }
+      const access = rawAccess;
+      const entry = oauthIssuer.connectController.getConnectorById(entryId);
+      if (!entry || entry.ownerDid !== ownerDid || entry.revokedAt) {
+        throw new TurnError(404, 'Active connector registration entry not found.');
+      }
+      if (entry.grantedScopes !== undefined) {
+        if (access === 'write' && !entry.grantedScopes.includes('module:prepare')) {
+          throw new TurnError(400, 'This connection cannot save to collections yet. Reconnect it with “Prepare saves for your approval” enabled.');
+        }
+        if (
+          access === 'read' &&
+          !entry.grantedScopes.includes('module:read') &&
+          !entry.grantedScopes.includes('module:prepare')
+        ) {
+          throw new TurnError(400, 'This connection does not have collection read permission yet. Reconnect it with “Read approved collections” enabled.');
+        }
+      }
+      if (options.background) {
+        let ready = false;
+        try {
+          const check = await options.background.data(ownerDid, { operation: 'check-access', module: moduleUri, access });
+          ready = Boolean(check.ready);
+        } catch (err) {
+          const problem = err as { status?: unknown; code?: string };
+          if (
+            problem.status === 401 ||
+            problem.status === 403 ||
+            ['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes(problem.code ?? '')
+          ) {
+            throw new TurnError(403, 'Wallet access is still required for this collection.');
+          }
+          throw err;
+        }
+        if (!ready) {
+          throw new TurnError(403, 'Wallet access is still required for this collection.');
+        }
+      }
+      oauthIssuer.connectController.approveConnectorModules(
+        ownerDid,
+        entry.spiffeId,
+        connectorLineageGeneration(entry),
+        [moduleUri],
+        access,
+      );
+      const updated = oauthIssuer.connectController.getConnectorById(entryId);
+      res.json({ connector: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   connectorApiRouter.post('/:entryId/modules/revoke', async (req, res, next) => {
     try {
       const ownerDid = await auth.requireManagement(req, { fresh: true });

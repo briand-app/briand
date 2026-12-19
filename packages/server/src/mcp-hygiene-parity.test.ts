@@ -13,6 +13,7 @@ import {
   ENBOX_MCP_SERVER_INSTRUCTIONS,
   InMemoryMcpStore,
   listVisibleMcpTools,
+  MCP_RESULT_META,
   MEMORY_MCP_TOOLS,
   MemoryMcpServer,
   SAVE_CARD_URI,
@@ -767,4 +768,221 @@ test('MCP self-review bug fixes: record_search(recordId) without path, inferred 
       }),
     /rate limit/i,
   );
+});
+
+test('protocol_list and search clarify unauthorized collections vs empty wallet, and POST /api/connectors/:entryId/modules/grant enforces scope + wallet checks', async () => {
+  const ownerDid = 'did:dht:empty-collections-owner';
+  const entryRead = {
+    ...(await createDefaultLocalConnectorEntry({
+      ownerDid,
+      clientId: 'read-only-no-collections',
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    })),
+    grantedScopes: ['memory:read', 'module:read'],
+  };
+  const entryMemOnly = {
+    ...(await createDefaultLocalConnectorEntry({
+      ownerDid,
+      clientId: 'mem-only-no-collections',
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    })),
+    grantedScopes: ['memory:read'],
+  };
+  const store = new InMemoryMcpStore();
+  const mcpRead = new MemoryMcpServer({
+    ownerDid,
+    connectorEntry: entryRead,
+    store,
+    siteOrigin: 'https://briand.example',
+  });
+  const mcpMemOnly = new MemoryMcpServer({
+    ownerDid,
+    connectorEntry: entryMemOnly,
+    store,
+    siteOrigin: 'https://briand.example',
+  });
+
+  // 1. protocol_list({ includeDirectory: false }) explains empty authorized list != empty wallet
+  const authOnlyRead = (await mcpRead.callTool('protocol_list', { includeDirectory: false })) as {
+    next?: string;
+    directoryModules: unknown[];
+  };
+  assert.deepEqual(authOnlyRead.directoryModules, []);
+  assert.match(authOnlyRead.next ?? '', /not mean the owner’s wallet is empty/i);
+  assert.match(authOnlyRead.next ?? '', /briand\.example\/\?view=connections/);
+
+  const authOnlyMem = (await mcpMemOnly.callTool('protocol_list', { includeDirectory: false })) as {
+    next?: string;
+    directoryModules: unknown[];
+  };
+  assert.deepEqual(authOnlyMem.directoryModules, []);
+  assert.match(authOnlyMem.next ?? '', /lacks the module:read scope/i);
+  assert.match(authOnlyMem.next ?? '', /Do not tell the user their wallet lacks a collection/i);
+
+  // 2. protocol_list query & module views explain access: "none" means unauthorized for this connection
+  const queryRes = (await mcpRead.callTool('protocol_list', { query: 'events' })) as { next?: string };
+  assert.match(queryRes.next ?? '', /access "none" means unauthorized for this connection/i);
+
+  const queryMemRes = (await mcpMemOnly.callTool('protocol_list', { query: 'events' })) as { next?: string };
+  assert.match(queryMemRes.next ?? '', /lacks module:read/i);
+
+  const detailRead = (await mcpRead.callTool('protocol_list', { module: EVENTS_URI })) as {
+    module: { access: string; accessNote?: string };
+  };
+  assert.equal(detailRead.module.access, 'none');
+  assert.match(detailRead.module.accessNote ?? '', /wallet may still contain records/i);
+
+  const detailMem = (await mcpMemOnly.callTool('protocol_list', { module: EVENTS_URI })) as {
+    module: { access: string; accessNote?: string };
+  };
+  assert.equal(detailMem.module.access, 'none');
+  assert.match(detailMem.module.accessNote ?? '', /lacks the module:read scope/i);
+
+  // 3. search sets _meta.moduleScopeGranted while keeping top-level body strictly { results }
+  const searchRead = (await mcpRead.callTool('search', { query: 'calendar' })) as Record<string, unknown> &
+    Record<symbol, { moduleScopeGranted?: boolean }>;
+  assert.deepEqual(Object.keys(searchRead), ['results']);
+  assert.equal(searchRead[MCP_RESULT_META].moduleScopeGranted, true);
+
+  const searchMem = (await mcpMemOnly.callTool('search', { query: 'calendar' })) as Record<string, unknown> &
+    Record<symbol, { moduleScopeGranted?: boolean }>;
+  assert.deepEqual(Object.keys(searchMem), ['results']);
+  assert.equal(searchMem[MCP_RESULT_META].moduleScopeGranted, false);
+
+  // 4. POST /api/connectors/:entryId/modules/grant enforces scopes, reserved check, and wallet access
+  const f = await createBackgroundDwnHarness();
+  const owner = f.owner.did.uri;
+  const eventsBundle = PROTOCOL_CATALOG.find(b => b.id === 'events')!;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'grant-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'grant-jobs.sqlite'), secret: 'test-grant-ledger-secret-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
+      dwn.execute(req, options?.assertActive),
+  } as unknown as CloudCoordinator;
+  const origin = 'http://127.0.0.1:5173';
+  const auth = new InferenceAuth({ audience: origin, managementVerifier: async () => true });
+  const oauthIssuer = new OAuthIssuer({ masterKey: 'test-grant-oauth-master-key-at-least-32-bytes' });
+  const workspace = new BackgroundWorkspace(coordinator, { connectorAccess: oauthIssuer.connectController });
+  workspace.start();
+
+  const app = express();
+  app.use((req, _res, next) => {
+    if (req.path.startsWith('/api/')) return express.json()(req, _res, next);
+    next();
+  });
+  app.post('/api/auth/challenge', (req, res) => res.json(auth.challenge(req, res)));
+  app.post('/api/auth/session', async (req, res, next) => {
+    try { res.json(await auth.establish(req, res, req.body)); } catch (err) { next(err); }
+  });
+  const registry = mountRemoteMcpAndOAuthRoutes(app, { auth, oauthIssuer, background: workspace });
+  app.use((err: { status?: number; message?: string; code?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(err.status ?? 500).json({ error: err.message ?? 'error', code: err.code });
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  try {
+    const { enbox } = await f.acquire();
+    const delegateDid = enbox.delegateDid!;
+    const signer = await (await enbox.agent.did.get({ didUri: delegateDid }))!.getSigner();
+    const mgmtGrant = f.sessionPayload.delegateGrants.find(message => {
+      const g = DwnPermissionGrant.parse(message);
+      return g.scope.interface === 'Records' && 'module' in g.scope && g.scope.module === WORKSPACE_PROTOCOL_URI && g.scope.method === 'Write';
+    })!;
+    const challenge = await (await fetch(`${baseUrl}/api/auth/challenge`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: '{}',
+    })).json();
+    const proof = await syntheticAccountProof(challenge, delegateDid, { ownerDid: owner, grant: mgmtGrant }, data => signer.sign({ data }));
+    const sessionRes = await fetch(`${baseUrl}/api/auth/session`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(proof),
+    });
+    assert.equal(sessionRes.status, 200);
+    const mgmtToken = ((await sessionRes.json()) as { token: string }).token;
+
+    const memEntry = await oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'grant-mem-only',
+      displayName: 'Mem Only',
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedMemoryScopes: ['fact'],
+      grantedScopes: ['memory:read'],
+    });
+    const readEntry = await oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'grant-read-only',
+      displayName: 'Read Only',
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedMemoryScopes: ['fact'],
+      grantedScopes: ['memory:read', 'module:read'],
+    });
+
+    const postGrant = (entryId: string, body: Record<string, unknown>) =>
+      fetch(`${baseUrl}/api/connectors/${entryId}/modules/grant`, {
+        method: 'POST',
+        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    // Reserved module rejected
+    assert.equal((await postGrant(readEntry.entryId, { module: WORKSPACE_PROTOCOL_URI, access: 'read' })).status, 400);
+    // Scope ceilings enforced
+    assert.equal((await postGrant(memEntry.entryId, { module: EVENTS_URI, access: 'read' })).status, 400);
+    assert.equal((await postGrant(readEntry.entryId, { module: EVENTS_URI, access: 'write' })).status, 400);
+    // Wallet access not yet granted -> 403
+    assert.equal((await postGrant(readEntry.entryId, { module: EVENTS_URI, access: 'read' })).status, 403);
+
+    // Approve Events in wallet and seed one event record
+    await f.approveModule(eventsBundle);
+    await dwn.execute({
+      operation: 'commit',
+      module: EVENTS_URI,
+      path: 'event',
+      operationId: 'seed-event-1',
+      data: { title: 'Team Sync', startsAt: '2026-12-20T15:00:00Z' },
+    });
+
+    // Grant Events read succeeds without bumping grantGeneration
+    const okRes = await postGrant(readEntry.entryId, { module: EVENTS_URI, access: 'read' });
+    assert.equal(okRes.status, 200);
+    const okJson = (await okRes.json()) as {
+      connector: { grantGeneration: number; moduleAccess?: Record<string, string> };
+    };
+    assert.equal(okJson.connector.grantGeneration, readEntry.grantGeneration);
+    assert.equal(okJson.connector.moduleAccess?.[EVENTS_URI], 'read');
+
+    // Subsequent record_search returns the seeded event without access_needed
+    const readMcp = new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => oauthIssuer.connectController.getConnectorById(readEntry.entryId),
+      background: workspace,
+      store: new InMemoryMcpStore(),
+      siteOrigin: 'https://briand.example',
+    });
+    const found = (await readMcp.callTool('record_search', { protocol: EVENTS_URI, path: 'event' })) as {
+      records: Array<{ data: { title: string } }>;
+    };
+    assert.equal(found.records.length, 1);
+    assert.equal(found.records[0].data.title, 'Team Sync');
+  } finally {
+    await registry.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    runner.close();
+    ledger.close();
+    dwn.close();
+    oauthIssuer.close();
+    await f.close();
+  }
 });

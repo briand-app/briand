@@ -248,7 +248,7 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
       paths: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', maxLength: 256 }, description: 'Up to 8 specific record paths within the selected module to inspect.' },
       limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum collections to list per page.' },
       cursor: { type: 'string', maxLength: 32, description: 'Pagination cursor from a previous protocol_list call.' },
-      includeDirectory: { type: 'boolean', description: 'When true, include catalog collections not yet installed in the owner’s wallet.' },
+      includeDirectory: { type: 'boolean', description: 'When false, list only collections already authorized for this connection (not all collections in the owner’s wallet). Defaults to true.' },
     },
     additionalProperties: false,
   },

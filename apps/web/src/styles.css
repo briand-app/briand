@@ -942,6 +942,10 @@ code { font-family: var(--mono); font-size: .88em; }
 .pill-remove { display: inline-flex; align-items: center; justify-content: center; margin-left: 4px; padding: 2px; border: 0; border-radius: 999px; background: transparent; color: inherit; opacity: .7; cursor: pointer; }
 .pill-remove:hover:not(:disabled) { opacity: 1; background: rgba(0, 0, 0, .08); }
 .pill-remove:disabled { opacity: .4; cursor: default; }
+.connection-grant-empty { color: var(--ink-3); }
+.connection-grant-hint { margin: 4px 0 0; font-size: 12.5px; color: var(--ink-3); }
+.connection-grant-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.page .connection-grant-form select { width: auto; max-width: 100%; padding: 5px 10px; font-size: 12.5px; }
 .connection-row .card-actions { margin-top: 0; flex-shrink: 0; }
 .connection-row.revoked { opacity: .7; }
 .trust-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; }

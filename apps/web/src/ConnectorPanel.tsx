@@ -8,6 +8,7 @@ import {
   FileCode2,
   LoaderCircle,
   Plug,
+  Plus,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
@@ -28,7 +29,10 @@ import {
   confirmStagedConnectorMemory,
   gatewayApi,
 } from './approval-service.js';
+import { isConnectDeniedError } from '@enbox/auth';
 import { watchChanges } from './change-stream';
+import { browserBackground } from './background-client';
+import { withApprovalReason } from './wallet-approval';
 
 export interface ConnectorPanelProps {
   ownerDid?: string;
@@ -204,6 +208,12 @@ function formatScopeLabel(scope: string): string {
   }
 }
 
+const CONNECT_CANCELLED = '[@enbox/browser] Connect cancelled.';
+
+const GRANTABLE_COLLECTIONS = PROTOCOL_CATALOG
+  .filter(item => !isPlatformModule(item.definition.module))
+  .sort((a, b) => a.label.localeCompare(b.label));
+
 function formatProtocolLabel(protocolUri: string): string {
   try {
     const parsed = new URL(protocolUri);
@@ -243,6 +253,10 @@ export function ConnectorPanel({
   const [loading, setLoading] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [revokingModuleKey, setRevokingModuleKey] = useState<string | null>(null);
+  const [grantingEntryId, setGrantingEntryId] = useState<string | null>(null);
+  const [grantModuleUri, setGrantModuleUri] = useState<string>('');
+  const [grantAccess, setGrantAccess] = useState<'read' | 'write'>('read');
+  const [grantBusyEntryId, setGrantBusyEntryId] = useState<string | null>(null);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [error, setError] = useState('');
 
@@ -486,6 +500,63 @@ export function ConnectorPanel({
       setError(errorText(err));
     } finally {
       setRevokingModuleKey(null);
+    }
+  }
+
+  function openGrantPicker(
+    conn: ConnectorRegistrationEntry,
+    grantable: typeof GRANTABLE_COLLECTIONS,
+    canRead: boolean,
+    canWrite: boolean,
+  ) {
+    const first = grantable[0]?.definition.module ?? '';
+    const existing = first ? conn.moduleAccess?.[first] : undefined;
+    setGrantingEntryId(conn.entryId);
+    setGrantModuleUri(first);
+    setGrantAccess(existing === 'read' || (!canRead && canWrite) ? 'write' : 'read');
+    setError('');
+  }
+
+  async function handleGrantModule(
+    conn: ConnectorRegistrationEntry,
+    moduleUri: string,
+    access: 'read' | 'write',
+  ) {
+    if (!ownerDid || !moduleUri) return;
+    setGrantBusyEntryId(conn.entryId);
+    setError('');
+    const label = PROTOCOL_CATALOG.find(item => item.definition.module === moduleUri)?.label ?? formatProtocolLabel(moduleUri);
+    try {
+      await withApprovalReason(
+        { purpose: `Let ${conn.displayName} ${access === 'write' ? 'read and save' : 'read'} ${label} through Briand.` },
+        () => browserBackground.authorize([moduleUri], true, access),
+      );
+    } catch (err) {
+      if (isConnectDeniedError(err) || (err instanceof Error && err.message === CONNECT_CANCELLED)) {
+        setError('Wallet approval wasn’t completed. Try again when ready.');
+      } else {
+        setError(errorText(err));
+      }
+      setGrantBusyEntryId(null);
+      return;
+    }
+    try {
+      const res = await gatewayApi<{ connector: ConnectorRegistrationEntry }>(
+        `/connectors/${encodeURIComponent(conn.entryId)}/modules/grant`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ module: moduleUri, access }),
+        },
+        ownerDid,
+      );
+      setConnectors(prev =>
+        prev.map(item => (item.entryId === conn.entryId ? res.connector : item)),
+      );
+      setGrantingEntryId(prev => (prev === conn.entryId ? null : prev));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setGrantBusyEntryId(null);
     }
   }
 
@@ -1068,31 +1139,110 @@ export function ConnectorPanel({
         {!revoked && (() => {
           const accessEntries = Object.entries(conn.moduleAccess ?? {});
           const extraProtocols = conn.allowedProtocols.filter(uri => !conn.moduleAccess?.[uri]);
+          const canReadCollections = !conn.grantedScopes || conn.grantedScopes.includes('module:read');
+          const canWriteCollections = !conn.grantedScopes || conn.grantedScopes.includes('module:prepare');
+          const grantable = GRANTABLE_COLLECTIONS.filter(item => {
+            const cur = conn.moduleAccess?.[item.definition.module];
+            return canWriteCollections ? cur !== 'write' : !cur;
+          });
+          const isGrantingHere = grantingEntryId === conn.entryId;
+          const isGrantBusy = grantBusyEntryId === conn.entryId;
+          const selectedUri = grantable.some(item => item.definition.module === grantModuleUri)
+            ? grantModuleUri
+            : (grantable[0]?.definition.module ?? '');
+          const selectedExisting = selectedUri ? conn.moduleAccess?.[selectedUri] : undefined;
+          const effectiveAccess: 'read' | 'write' =
+            selectedExisting === 'read' || (!canReadCollections && canWriteCollections)
+              ? 'write'
+              : (!canWriteCollections ? 'read' : grantAccess);
           return <div className="connection-scope">
             <div><strong>Memory kinds:</strong> {conn.allowedMemoryScopes.map(formatScopeLabel).join(', ')}</div>
             {conn.grantedScopes && conn.grantedScopes.length > 0 && (
               <div><strong>Permissions:</strong> {conn.grantedScopes.map(formatGrantedScopeLabel).join(', ')}</div>
             )}
-            {accessEntries.length > 0 && <div className="connection-modules">
+            <div className="connection-modules">
               <strong>Collection access:</strong>{' '}
-              {accessEntries.map(([uri, access]) => {
-                const busyKey = `${conn.entryId}:${uri}`;
-                const isBusy = revokingModuleKey === busyKey;
-                const label = PROTOCOL_CATALOG.find(item => item.definition.module === uri)?.label ?? formatProtocolLabel(uri);
-                return <span key={uri} className="pill" data-testid={`connector-module-${conn.clientId}-${uri}`}>
-                  {label} ({access === 'write' ? 'Read & save' : 'Read'})
-                  <button
-                    type="button"
-                    className="pill-remove"
-                    aria-label={`Revoke ${label} access for ${conn.displayName}`}
-                    disabled={isBusy}
-                    onClick={() => void handleRevokeModule(conn.entryId, uri)}
+              {accessEntries.length > 0
+                ? accessEntries.map(([uri, access]) => {
+                    const busyKey = `${conn.entryId}:${uri}`;
+                    const isBusy = revokingModuleKey === busyKey;
+                    const label = PROTOCOL_CATALOG.find(item => item.definition.module === uri)?.label ?? formatProtocolLabel(uri);
+                    return <span key={uri} className="pill" data-testid={`connector-module-${conn.clientId}-${uri}`}>
+                      {label} ({access === 'write' ? 'Read & save' : 'Read'})
+                      <button
+                        type="button"
+                        className="pill-remove"
+                        aria-label={`Revoke ${label} access for ${conn.displayName}`}
+                        disabled={isBusy}
+                        onClick={() => void handleRevokeModule(conn.entryId, uri)}
+                      >
+                        {isBusy ? <LoaderCircle size={11} className="spin" /> : <X size={11} />}
+                      </button>
+                    </span>;
+                  })
+                : <span className="connection-grant-empty">None yet</span>}
+              {(canReadCollections || canWriteCollections) && grantable.length > 0 && !isGrantingHere && (
+                <button
+                  type="button"
+                  className="button secondary small"
+                  data-testid={`connector-grant-open-${conn.clientId}`}
+                  onClick={() => openGrantPicker(conn, grantable, canReadCollections, canWriteCollections)}
+                >
+                  <Plus size={13} /> Allow collection
+                </button>
+              )}
+            </div>
+            {(canReadCollections || canWriteCollections) && grantable.length > 0 && isGrantingHere && (
+              <form
+                className="connection-grant-form"
+                data-testid={`connector-grant-form-${conn.clientId}`}
+                onSubmit={event => {
+                  event.preventDefault();
+                  void handleGrantModule(conn, selectedUri, effectiveAccess);
+                }}
+              >
+                <select
+                  aria-label="Collection"
+                  value={selectedUri}
+                  disabled={isGrantBusy}
+                  onChange={event => {
+                    const nextUri = event.target.value;
+                    setGrantModuleUri(nextUri);
+                    if (conn.moduleAccess?.[nextUri] === 'read') setGrantAccess('write');
+                    else if (!canReadCollections && canWriteCollections) setGrantAccess('write');
+                    else if (!canWriteCollections) setGrantAccess('read');
+                  }}
+                >
+                  {grantable.map(item => {
+                    const uri = item.definition.module;
+                    const suffix = conn.moduleAccess?.[uri] === 'read' ? ' (upgrade to Read & save)' : '';
+                    return <option key={uri} value={uri}>{item.label}{suffix}</option>;
+                  })}
+                </select>
+                {canReadCollections && canWriteCollections && selectedExisting !== 'read' && (
+                  <select
+                    aria-label="Access level"
+                    value={effectiveAccess}
+                    disabled={isGrantBusy}
+                    onChange={event => setGrantAccess(event.target.value === 'write' ? 'write' : 'read')}
                   >
-                    {isBusy ? <LoaderCircle size={11} className="spin" /> : <X size={11} />}
-                  </button>
-                </span>;
-              })}
-            </div>}
+                    <option value="read">Read</option>
+                    <option value="write">Read & save</option>
+                  </select>
+                )}
+                <button type="submit" className="button primary small" disabled={isGrantBusy || !selectedUri}>
+                  {isGrantBusy ? <><LoaderCircle size={13} className="spin" /> Allowing…</> : 'Allow'}
+                </button>
+                <button type="button" className="button secondary small" disabled={isGrantBusy} onClick={() => setGrantingEntryId(null)}>
+                  Cancel
+                </button>
+              </form>
+            )}
+            {!canReadCollections && !canWriteCollections && (
+              <p className="connection-grant-hint" data-testid={`connector-grant-scope-hint-${conn.clientId}`}>
+                Reconnect {conn.displayName} with “Read approved collections” enabled to grant collection access.
+              </p>
+            )}
             {extraProtocols.length > 0 && <div><strong>Data it can use:</strong> {extraProtocols.map(formatProtocolLabel).join(', ')}</div>}
           </div>;
         })()}

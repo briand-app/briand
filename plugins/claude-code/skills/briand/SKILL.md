@@ -21,7 +21,7 @@ Briand is the user's personal AI workspace backed by their own encrypted Enbox w
 
 ## 3. Save or update structured records (`protocol_list` -> `record_prepare`)
 
-1. Discover the right collection module URI with `protocol_list(query)` (pass `includeDirectory: true` to see collections not yet installed in the wallet).
+1. Discover the right collection module URI with `protocol_list(query)` (defaults to the full catalog; `access: "none"` or an empty `includeDirectory: false` list only means this connection lacks permission yet, not that the wallet is empty).
 2. Inspect the collection's exact paths and field schemas with `protocol_list(module: "<moduleUri>")`.
 3. Before updating an existing record, call `record_search` to get its `recordId` and `expectedVersion`.
 4. Send **one** `record_prepare` batch containing all items for the user's request, with:
