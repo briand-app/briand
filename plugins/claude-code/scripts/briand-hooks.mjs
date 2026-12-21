@@ -1441,7 +1441,14 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
       }
 
       const recalled = await callTool('memory_recall', { query, mode: 'current', limit: 6 }, controller.signal);
-      const memories = Array.isArray(recalled?.memories) ? recalled.memories : [];
+      const rawMemories = Array.isArray(recalled?.memories) ? recalled.memories : [];
+      const coreMemories = Array.isArray(recalled?.coreContext) ? recalled.coreContext : [];
+      const memories =
+        rawMemories.length > 0
+          ? rawMemories
+          : eventName === 'SessionStart'
+            ? coreMemories
+            : [];
       const profile = recalled?.profile && typeof recalled.profile === 'object' && !Array.isArray(recalled.profile)
         ? recalled.profile
         : undefined;

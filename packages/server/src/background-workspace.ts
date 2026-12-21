@@ -4,6 +4,13 @@ import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shar
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, type CaptureFileLink, type CapturePolicy } from '@briand/shared/workspace-protocol';
 import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import { matchesSearchQuery } from '@briand/shared/search-match';
+import {
+  compareRecordsByTemporalSort,
+  extractRecordTimestampMs,
+  matchesTemporalWindow,
+  parseTemporalBound,
+  type RecordSortOrder,
+} from '@briand/shared/record-temporal';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { findModule, isPlatformModule, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
 import { compileModuleDraft, verifyCompiledModule } from '@briand/shared/module-compiler';
@@ -322,6 +329,15 @@ export class BackgroundWorkspace {
       (input.recordId !== undefined && (typeof input.recordId !== 'string' || !input.recordId || input.recordId.length > 256))) {
       throw new JobExecutionError('INVALID_READ', 'Choose a valid collection and record.', false);
     }
+    const sinceBound = parseTemporalBound(input.since, 'start');
+    if (!sinceBound.ok) throw new JobExecutionError('INVALID_READ', sinceBound.message, false);
+    const untilBound = parseTemporalBound(input.until, 'end');
+    if (!untilBound.ok) throw new JobExecutionError('INVALID_READ', untilBound.message, false);
+    if (sinceBound.ms !== undefined && untilBound.ms !== undefined && sinceBound.ms > untilBound.ms) {
+      throw new JobExecutionError('INVALID_READ', 'since must be earlier than or equal to until.', false);
+    }
+    const sort: RecordSortOrder | undefined =
+      input.sort === 'recent' || input.sort === 'oldest' ? input.sort : undefined;
     if (input.path !== '*' && isCrdtDeltaPath(module, input.path)) {
       throw new JobExecutionError('MODULE_PATH_NOT_FOUND', 'This collection is unavailable.', false);
     }
@@ -397,7 +413,7 @@ export class BackgroundWorkspace {
       path: input.path,
       parentContextId: parentContextId ?? '',
       query,
-      ordering: 'default',
+      ordering: `${sort ?? 'default'}|${sinceBound.normalized ?? ''}|${untilBound.normalized ?? ''}`,
     });
 
     let pathIndex = 0;
@@ -434,7 +450,9 @@ export class BackgroundWorkspace {
       pageRecords.push(overflowQueue.shift()!);
     }
 
-    while (pageRecords.length < limit && pathIndex < paths.length && scannedCount < maxScanRows) {
+    const sortCollectAll = Boolean(sort && !resumedFromCursor && legacyOffset === 0);
+    const collectedForSort: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
+    while ((sortCollectAll || pageRecords.length < limit) && pathIndex < paths.length && scannedCount < maxScanRows) {
       if (options?.signal?.aborted) {
         hitScanBudget = true;
         break;
@@ -455,8 +473,13 @@ export class BackgroundWorkspace {
       for (const row of page.records ?? []) {
         scannedCount++;
         const dto = toMcpRecordDto({ ...row, protocol: module });
-        const matches = !query || matchesSearchQuery(query, [JSON.stringify(dto.data)]);
-        if (!matches) continue;
+        const matchesQuery = !query || matchesSearchQuery(query, [JSON.stringify(dto.data)]);
+        const matchesWindow = matchesTemporalWindow(
+          extractRecordTimestampMs(dto.data, row.updatedAt),
+          sinceBound.ms,
+          untilBound.ms,
+        );
+        if (!matchesQuery || !matchesWindow) continue;
         if (skippedLegacy < legacyOffset) {
           skippedLegacy++;
           continue;
@@ -468,8 +491,13 @@ export class BackgroundWorkspace {
           dataCid: row.dataCid,
         });
         const record = { ...dto, ...(expectedVersion ? { expectedVersion } : {}) };
-        if (pageRecords.length < limit) pageRecords.push(record);
-        else overflowQueue.push(record);
+        if (sortCollectAll) {
+          collectedForSort.push(record);
+        } else if (pageRecords.length < limit) {
+          pageRecords.push(record);
+        } else {
+          overflowQueue.push(record);
+        }
       }
 
       if (page.cursor !== undefined && page.cursor !== null) {
@@ -487,6 +515,14 @@ export class BackgroundWorkspace {
       if (scannedCount >= maxScanRows && (providerCursor !== undefined || pathIndex < paths.length)) {
         hitScanBudget = true;
         break;
+      }
+    }
+
+    if (sortCollectAll && sort) {
+      collectedForSort.sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
+      for (const record of collectedForSort) {
+        if (pageRecords.length < limit) pageRecords.push(record);
+        else overflowQueue.push(record);
       }
     }
 

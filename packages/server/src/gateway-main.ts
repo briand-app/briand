@@ -19,6 +19,7 @@ import { AttachmentAnalyzer } from './media-analysis.js';
 import { OpenRouterImageGenerator } from './image-generation.js';
 import { OpenRouterSpeechTranscriber } from './speech-transcription.js';
 import { OpenRouterSpeechSynthesizer } from './speech-synthesis.js';
+import { MemorySemanticIndex, OpenRouterEmbeddingProvider } from './memory-embeddings.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import type { MachineProvisioner } from './machine-provisioner.js';
@@ -286,6 +287,16 @@ export async function startGateway(
         protectedValues,
       })
     : undefined;
+  const semanticIndex =
+    cfg.apiKey && cfg.embeddingModel
+      ? new MemorySemanticIndex({
+          provider: new OpenRouterEmbeddingProvider({
+            apiKey: cfg.apiKey,
+            model: cfg.embeddingModel,
+            fetch: usageMeter.fetch,
+          }),
+        })
+      : undefined;
   let machineProvisioner: MachineProvisioner | undefined = deps.machineProvisioner;
   let machineProvider: 'cloudflare' | 'local' = machineProvisioner ? 'cloudflare' : 'local';
   if (!machineProvisioner && cfg.cfWorkersControlUrl) {
@@ -427,6 +438,7 @@ export async function startGateway(
     webFetchTool,
     codeSandbox,
     usageLedger,
+    semanticIndex,
     entitlementLedger,
     blindTokenVerifier,
     feedbackStore,

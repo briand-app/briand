@@ -25,6 +25,13 @@ import {
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { isRecord, canonicalJson, orderBySchema, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { matchesSearchQuery } from '@briand/shared/search-match';
+import {
+  compareRecordsByTemporalSort,
+  extractRecordTimestampMs,
+  matchesTemporalWindow,
+  parseTemporalBound,
+  type RecordSortOrder,
+} from '@briand/shared/record-temporal';
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../protocols.js';
@@ -1545,7 +1552,7 @@ export type MachineDelegatedReadOperation =
   | { operation: 'listSessions' }
   | { operation: 'querySessionsPage'; conversationId?: string; state?: McpSessionsPageState; maxConversations?: number }
   | { operation: 'listModuleRecords'; protocol: string; path: string; parentContextId?: string }
-  | { operation: 'queryModuleRecordsPage'; protocol: string; path: string; parentContextId?: string; query?: string; limit: number; state?: McpModuleRecordPageState; maxScanRows?: number }
+  | { operation: 'queryModuleRecordsPage'; protocol: string; path: string; parentContextId?: string; query?: string; since?: string; until?: string; sort?: RecordSortOrder; limit: number; state?: McpModuleRecordPageState; maxScanRows?: number }
   | { operation: 'getModuleRecord'; protocol: string; path: string; recordId: string; parentContextId?: string }
   | { operation: 'readProfile' };
 
@@ -2157,6 +2164,9 @@ export async function queryModuleRecordsPageFromEnbox(
     allowDataCatalog: boolean;
     parentContextId?: string;
     query?: string;
+    since?: string;
+    until?: string;
+    sort?: RecordSortOrder;
     limit: number;
     state?: McpModuleRecordPageState;
     maxScanRows?: number;
@@ -2167,6 +2177,11 @@ export async function queryModuleRecordsPageFromEnbox(
   const limit = Math.max(1, Math.min(50, Math.floor(options.limit || 25)));
   const maxScanRows = Math.max(limit, Math.min(options.maxScanRows ?? 500, 1_000));
   const query = options.query && options.query !== '*' ? options.query.trim().toLowerCase() : '';
+  const sinceBound = parseTemporalBound(options.since, 'start');
+  const untilBound = parseTemporalBound(options.until, 'end');
+  const sinceMs = sinceBound.ok ? sinceBound.ms : undefined;
+  const untilMs = untilBound.ok ? untilBound.ms : undefined;
+  const sort = options.sort === 'recent' || options.sort === 'oldest' ? options.sort : undefined;
 
   const bundle = await resolveCatalogBundleFromEnbox(enbox, protocol, allowDataCatalog);
   if (!bundle) {
@@ -2208,7 +2223,9 @@ export async function queryModuleRecordsPageFromEnbox(
   }
 
   let hitScanBudget = false;
-  while (matched.length < limit && pathIndex < selectedPaths.length && scannedCount < maxScanRows) {
+  const sortCollectAll = Boolean(sort && !options.state);
+  const collectedForSort: McpModuleRecord[] = [];
+  while ((sortCollectAll || matched.length < limit) && pathIndex < selectedPaths.length && scannedCount < maxScanRows) {
     if (signal?.aborted) {
       hitScanBudget = true;
       break;
@@ -2274,8 +2291,14 @@ export async function queryModuleRecordsPageFromEnbox(
       // Apply the same scrubbed projection before matching/counting.
       const scrubbed = toMcpRecordDto(item);
       const isMatch = !query || matchesSearchQuery(query, [JSON.stringify(scrubbed.data)]);
-      if (isMatch) {
-        if (matched.length < limit) matched.push(item);
+      const inWindow = matchesTemporalWindow(
+        extractRecordTimestampMs(scrubbed.data, item.updatedAt),
+        sinceMs,
+        untilMs,
+      );
+      if (isMatch && inWindow) {
+        if (sortCollectAll) collectedForSort.push(item);
+        else if (matched.length < limit) matched.push(item);
         else overflowQueue.push(item);
       }
     }
@@ -2297,6 +2320,14 @@ export async function queryModuleRecordsPageFromEnbox(
     if (scannedCount >= maxScanRows && (providerCursor !== undefined || pathIndex < selectedPaths.length)) {
       hitScanBudget = true;
       break;
+    }
+  }
+
+  if (sortCollectAll && sort) {
+    collectedForSort.sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
+    for (const item of collectedForSort) {
+      if (matched.length < limit) matched.push(item);
+      else overflowQueue.push(item);
     }
   }
 
@@ -2870,6 +2901,9 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     path: string;
     parentContextId?: string;
     query?: string;
+    since?: string;
+    until?: string;
+    sort?: RecordSortOrder;
     limit: number;
     state?: McpModuleRecordPageState;
     maxScanRows?: number;
@@ -2890,6 +2924,9 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
           path: input.path,
           ...(input.parentContextId ? { parentContextId: input.parentContextId } : {}),
           ...(input.query ? { query: input.query } : {}),
+          ...(input.since ? { since: input.since } : {}),
+          ...(input.until ? { until: input.until } : {}),
+          ...(input.sort ? { sort: input.sort } : {}),
           limit: input.limit,
           ...(input.state ? { state: input.state } : {}),
           ...(input.maxScanRows ? { maxScanRows: input.maxScanRows } : {}),
@@ -2909,6 +2946,9 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
         allowDataCatalog: scopes.includes(DATA_PROTOCOL_URI),
         parentContextId: input.parentContextId,
         query: input.query,
+        since: input.since,
+        until: input.until,
+        sort: input.sort,
         limit: input.limit,
         state: input.state,
         maxScanRows: input.maxScanRows,

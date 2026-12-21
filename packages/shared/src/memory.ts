@@ -462,6 +462,82 @@ export function isActiveMemory(record: MemoryRecord): boolean {
   return status !== 'superseded' && status !== 'hidden';
 }
 
+export function isTemporallyActive(record: MemoryRecord, nowIso?: string): boolean {
+  if (!nowIso) return true;
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs)) return true;
+  for (const bound of [record.effectiveUntil, record.expiresAt]) {
+    if (typeof bound === 'string' && bound.trim()) {
+      const boundMs = Date.parse(bound);
+      if (Number.isFinite(boundMs) && boundMs < nowMs) return false;
+    }
+  }
+  if (typeof record.validFrom === 'string' && record.validFrom.trim()) {
+    const startMs = Date.parse(record.validFrom);
+    if (Number.isFinite(startMs) && startMs > nowMs) return false;
+  }
+  return true;
+}
+
+export function stemWord(word: string): string {
+  const lower = word.toLowerCase();
+  if (lower.length < 4) return lower;
+  if (lower.endsWith('ies') && lower.length > 4) return `${lower.slice(0, -3)}y`;
+  if (lower.endsWith('ing') && lower.length > 5) return lower.slice(0, -3);
+  if (lower.endsWith('ed') && lower.length > 4) return lower.slice(0, -2);
+  if (lower.endsWith('es') && lower.length > 4) return lower.slice(0, -2);
+  if (lower.endsWith('s') && !lower.endsWith('ss') && lower.length > 3) return lower.slice(0, -1);
+  return lower;
+}
+
+export const PERSONAL_CONCEPT_CLUSTERS: ReadonlyArray<{ id: string; terms: ReadonlySet<string> }> = [
+  {
+    id: 'dining_diet',
+    terms: new Set(['dinner', 'lunch', 'breakfast', 'meal', 'eat', 'eating', 'food', 'restaurant', 'restaurants', 'diet', 'dietary', 'vegetarian', 'vegan', 'gluten', 'allergy', 'allergic', 'allergies', 'dairy', 'peanut', 'nut', 'kosher', 'halal', 'coffee', 'tea', 'recipe', 'cook', 'cooking']),
+  },
+  {
+    id: 'location_travel',
+    terms: new Set(['city', 'live', 'lives', 'living', 'home', 'neighborhood', 'wynwood', 'miami', 'austin', 'nyc', 'brooklyn', 'travel', 'trip', 'flight', 'flights', 'airport', 'hotel', 'hotels', 'airline', 'seat', 'window', 'aisle', 'weekend', 'destination', 'timezone', 'local', 'near', 'nearby', 'commute', 'drive']),
+  },
+  {
+    id: 'schedule_time',
+    terms: new Set(['schedule', 'calendar', 'meeting', 'meetings', 'event', 'events', 'appointment', 'morning', 'afternoon', 'evening', 'night', 'tonight', 'today', 'tomorrow', 'weekend', 'week', 'month', 'deadline', 'reminder', 'time', 'available', 'availability', 'busy', 'free']),
+  },
+  {
+    id: 'finance_money',
+    terms: new Set(['budget', 'cost', 'price', 'spend', 'spending', 'money', 'bill', 'bills', 'rent', 'invoice', 'tax', 'taxes', 'salary', 'bank', 'credit', 'card', 'invest', 'investment', 'stock', 'stocks', 'portfolio', 'watchlist', 'expense', 'expenses', 'subscription', 'payment']),
+  },
+  {
+    id: 'work_code',
+    terms: new Set(['work', 'project', 'projects', 'code', 'coding', 'repo', 'typescript', 'javascript', 'python', 'react', 'node', 'bun', 'test', 'tests', 'deploy', 'deployment', 'architecture', 'database', 'sql', 'sqlite', 'postgres', 'api', 'server', 'client', 'editor', 'git', 'branch', 'lockfile', 'package']),
+  },
+  {
+    id: 'health_fitness',
+    terms: new Set(['health', 'workout', 'workouts', 'gym', 'run', 'running', 'exercise', 'sleep', 'medical', 'doctor', 'medication', 'vitamin', 'weight', 'calorie', 'calories', 'injury', 'pain', 'therapy', 'wellness']),
+  },
+  {
+    id: 'people_family',
+    terms: new Set(['family', 'wife', 'husband', 'partner', 'spouse', 'kid', 'kids', 'child', 'children', 'son', 'daughter', 'mom', 'mother', 'dad', 'father', 'brother', 'sister', 'friend', 'friends', 'colleague', 'team', 'manager', 'birthday', 'dog', 'cat', 'pet']),
+  },
+  {
+    id: 'style_communication',
+    terms: new Set(['tone', 'style', 'concise', 'brief', 'briefing', 'short', 'detailed', 'format', 'summary', 'bullet', 'bullets', 'email', 'write', 'writing', 'draft', 'voice', 'formal', 'casual', 'emoji', 'language', 'pronoun', 'pronouns']),
+  },
+];
+
+export function conceptClustersForTokens(tokens: Iterable<string>): Set<string> {
+  const matched = new Set<string>();
+  for (const token of tokens) {
+    const stemmed = stemWord(token);
+    for (const cluster of PERSONAL_CONCEPT_CLUSTERS) {
+      if (cluster.terms.has(token) || cluster.terms.has(stemmed)) {
+        matched.add(cluster.id);
+      }
+    }
+  }
+  return matched;
+}
+
 /** Detects concurrent active single-slot heads (e.g. synced from two offline devices
  * without a superseding edge) so assistant and MCP clients abstain rather than guessing. */
 export function detectSlotConflicts<T extends MemoryRecord>(
@@ -501,12 +577,12 @@ export function detectSlotConflicts<T extends MemoryRecord>(
   return conflicts;
 }
 
-/** Lexical + status/kind weighted recall with conflict-abstention diagnostics. */
+/** Lexical + stemmed + concept-cluster + status/kind weighted recall with temporal filtering and conflict-abstention diagnostics. */
 export function recallMemoriesDetailed<T extends MemoryRecord>(
   query: string,
   memories: readonly T[],
   limit = 8,
-  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean },
+  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean; nowIso?: string },
 ): RecallMemoriesResult<T> {
   const boundedLimit = Math.max(0, Math.min(limit, 20));
   if (boundedLimit === 0) {
@@ -523,11 +599,15 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
     ? resolvedBase.filter(memory => memory.status === 'confirmed')
     : resolvedBase;
   const terms = new Set(words(query));
+  const termStems = new Set([...terms].map(stemWord));
+  const queryConcepts = conceptClustersForTokens(terms);
   const generalRecall = /\b(remember|know)\b.{0,30}\b(me|myself|about me)\b/i.test(query);
+  const nowMs = options?.nowIso ? Date.parse(options.nowIso) : NaN;
+  const hasNowMs = Number.isFinite(nowMs);
 
   const scored = resolved
     .map((memory, index) => {
-      if (!isActiveMemory(memory)) {
+      if (!isActiveMemory(memory) || !isTemporallyActive(memory, options?.nowIso)) {
         return { memory, score: 0, index };
       }
       if (options?.confirmedOnly && memory.status !== 'confirmed') {
@@ -539,17 +619,48 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
       const tokens = new Set(words(memory.content));
       const slotTokens = memory.slotKey ? words(memory.slotKey.replace(/[:._-]+/g, ' ')) : [];
       for (const token of slotTokens) tokens.add(token);
+      const tokenStems = new Set([...tokens].map(stemWord));
       const keywordTokens = new Set<string>();
+      const keywordStems = new Set<string>();
       if (Array.isArray(memory.keywords)) {
         for (const kw of memory.keywords) {
-          for (const token of words(kw.replace(/[:._-]+/g, ' '))) keywordTokens.add(token);
+          for (const token of words(kw.replace(/[:._-]+/g, ' '))) {
+            keywordTokens.add(token);
+            keywordStems.add(stemWord(token));
+          }
         }
       }
 
       let baseScore = 0;
+      const matchedTerm = new Set<string>();
       for (const term of terms) {
-        if (tokens.has(term)) baseScore += 3;
-        else if (keywordTokens.has(term)) baseScore += 2;
+        const stem = stemWord(term);
+        if (tokens.has(term)) {
+          baseScore += 3;
+          matchedTerm.add(term);
+        } else if (tokenStems.has(stem) || keywordTokens.has(term) || keywordStems.has(stem)) {
+          baseScore += 2;
+          matchedTerm.add(term);
+        }
+      }
+      // Also catch stemmed collisions when query carries unique stems not already counted.
+      if (baseScore === 0) {
+        for (const stem of termStems) {
+          if (tokenStems.has(stem) || keywordStems.has(stem)) {
+            baseScore += 2;
+          }
+        }
+      }
+      if (queryConcepts.size > 0) {
+        const memoryConcepts = conceptClustersForTokens([...tokens, ...keywordTokens]);
+        let conceptBoost = 0;
+        for (const cid of queryConcepts) {
+          if (memoryConcepts.has(cid)) {
+            conceptBoost += 1.5;
+            if (conceptBoost >= 3) break;
+          }
+        }
+        baseScore += Math.min(3, conceptBoost);
       }
       if (memory.category === 'profile' || memory.category === 'preference') baseScore += 1;
       if (generalRecall) baseScore += 1;
@@ -559,6 +670,13 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
       let score = baseScore;
       if (memory.status === 'confirmed') score += 2;
       if (memory.kind === 'decision' || memory.kind === 'constraint') score += 2;
+      if (hasNowMs) {
+        const recMs = Date.parse(memoryDate(memory));
+        if (Number.isFinite(recMs) && recMs <= nowMs) {
+          const ageDays = Math.max(0, (nowMs - recMs) / 86_400_000);
+          score += 0.5 * Math.max(0, 1 - ageDays / 365);
+        }
+      }
       return { memory, score, index };
     })
     .filter(item => item.score > 0)
@@ -602,12 +720,120 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
   };
 }
 
+/** Selects a compact, deduplicated core brief of durable profile, constraint, and preference memories. */
+export function selectCoreMemories<T extends MemoryRecord>(
+  memories: readonly T[],
+  excludeIds: ReadonlySet<string>,
+  limit = 5,
+  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean; nowIso?: string },
+): T[] {
+  const boundedLimit = Math.max(0, Math.min(Math.floor(limit), 10));
+  if (boundedLimit === 0) return [];
+  const resolved = options?.alreadyResolved
+    ? (memories as readonly NormalizedMemoryRecord<T>[])
+    : resolveMemorySet(memories);
+
+  const priorityOf = (m: NormalizedMemoryRecord<T>): number => {
+    if (m.kind === 'constraint' || (typeof m.slotKey === 'string' && m.slotKey.startsWith('profile:'))) return 3;
+    if (m.category === 'profile') return 2;
+    if (m.kind === 'preference') return 1;
+    return 0;
+  };
+
+  return resolved
+    .filter(m => {
+      if (excludeIds.has(m.id)) return false;
+      if (!isActiveMemory(m) || !isTemporallyActive(m, options?.nowIso)) return false;
+      if (options?.confirmedOnly && m.status !== 'confirmed') return false;
+      if (detectCredentialLeak(m.content).leaked) return false;
+      return priorityOf(m) > 0;
+    })
+    .sort((a, b) =>
+      priorityOf(b) - priorityOf(a) ||
+      (b.salience ?? 0.5) - (a.salience ?? 0.5) ||
+      memoryDate(b).localeCompare(memoryDate(a)) ||
+      a.id.localeCompare(b.id),
+    )
+    .slice(0, boundedLimit);
+}
+
+/** Blends lexical and semantic rankings using Reciprocal Rank Fusion while preserving conflict abstention. */
+export function fuseRecallRankings<T extends MemoryRecord>(
+  lexical: readonly T[],
+  semanticRanked: ReadonlyArray<{ id: string; score: number }>,
+  allCandidates: readonly T[],
+  limit = 8,
+  options?: { alreadyResolved?: boolean; nowIso?: string; k?: number },
+): RecallMemoriesResult<T> {
+  const boundedLimit = Math.max(0, Math.min(limit, 20));
+  if (boundedLimit === 0) return { memories: [], conflict: false, conflicts: [] };
+  const k = options?.k ?? 60;
+  const resolved = options?.alreadyResolved
+    ? (allCandidates as readonly NormalizedMemoryRecord<T>[])
+    : resolveMemorySet(allCandidates);
+  const byId = new Map<string, NormalizedMemoryRecord<T>>();
+  for (const m of resolved) {
+    if (isActiveMemory(m) && isTemporallyActive(m, options?.nowIso) && !detectCredentialLeak(m.content).leaked) {
+      byId.set(m.id, m);
+    }
+  }
+
+  const rrfScores = new Map<string, number>();
+  lexical.forEach((m, idx) => {
+    if (!byId.has(m.id)) return;
+    rrfScores.set(m.id, (rrfScores.get(m.id) ?? 0) + 1 / (k + idx + 1));
+  });
+  const sortedSemantic = [...semanticRanked]
+    .filter(item => byId.has(item.id) && Number.isFinite(item.score))
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  sortedSemantic.forEach((item, idx) => {
+    rrfScores.set(item.id, (rrfScores.get(item.id) ?? 0) + 1 / (k + idx + 1));
+  });
+
+  const ranked = [...rrfScores.entries()]
+    .map(([id, score]) => ({ memory: byId.get(id)!, score }))
+    .sort((a, b) =>
+      b.score - a.score ||
+      (b.memory.salience ?? 0.5) - (a.memory.salience ?? 0.5) ||
+      memoryDate(b.memory).localeCompare(memoryDate(a.memory)) ||
+      a.memory.id.localeCompare(b.memory.id),
+    );
+
+  const allConflicts = detectSlotConflicts(resolved, undefined, { alreadyResolved: true });
+  const matchedSlots = new Set(ranked.map(item => item.memory.slotKey).filter((s): s is string => !!s));
+  const relevantConflicts = allConflicts.filter(conflict => matchedSlots.has(conflict.slotKey));
+
+  const selected: T[] = [];
+  const selectedIds = new Set<string>();
+  for (const conflict of relevantConflicts) {
+    for (const candidate of conflict.candidates) {
+      if (byId.has(candidate.id) && !selectedIds.has(candidate.id) && selected.length < boundedLimit) {
+        selected.push(candidate);
+        selectedIds.add(candidate.id);
+      }
+    }
+  }
+  for (const item of ranked) {
+    if (selected.length >= boundedLimit) break;
+    if (!selectedIds.has(item.memory.id)) {
+      selected.push(item.memory);
+      selectedIds.add(item.memory.id);
+    }
+  }
+
+  return {
+    memories: selected,
+    conflict: relevantConflicts.length > 0,
+    conflicts: relevantConflicts,
+  };
+}
+
 /** Lexical recall keeps the source records, rather than creating unsupported summaries. */
 export function recallMemories<T extends MemoryRecord>(
   query: string,
   memories: T[],
   limit = 8,
-  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean },
+  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean; nowIso?: string },
 ): T[] {
   return recallMemoriesDetailed(query, memories, limit, options).memories;
 }

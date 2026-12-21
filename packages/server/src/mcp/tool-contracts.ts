@@ -1,6 +1,7 @@
 import Ajv, { type ErrorObject, type ValidateFunction } from 'ajv';
 import { MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
+import { parseTemporalBound } from '@briand/shared/record-temporal';
 import { MAX_CAPTURE_BATCH_RECORDS } from '../capture-service.js';
 
 /** Canonical 15 user-facing MCP tools (excluding internal compatibility aliases). */
@@ -165,36 +166,36 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   memory_propose: {
     type: 'object',
     properties: {
-      content: { type: 'string', minLength: 5, maxLength: 1500, description: 'Single concise memory statement to stage for owner review (5-1500 chars). Provide either content OR items[] (never neither).' },
-      category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'], description: 'Broad memory category (profile, preference, project, or fact).' },
-      kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'], description: 'Memory kind (fact, preference, decision, or constraint).' },
-      slotKey: { type: 'string', maxLength: 120, description: 'Stable key for a single mutable attribute (e.g. "home.city") so newer values supersede earlier ones in the same slot.' },
-      supersedesId: { type: 'string', maxLength: 200, description: 'Confirmed memory ID returned by memory_recall that this proposal replaces or corrects.' },
-      expectedVersion: { type: 'string', minLength: 1, maxLength: 256, description: 'Version handle from memory_recall used to guard corrections against concurrent edits.' },
-      conversationExternalId: { type: 'string', maxLength: 160, description: 'Optional client conversation identifier linking staged memories to their source session.' },
-      evidence: { ...MEMORY_EVIDENCE_SCHEMA, description: 'Optional short excerpts pointing to the source messages supporting this memory.' },
+      content: { type: 'string', minLength: 5, maxLength: 1500, description: 'Single memory (5-1500 chars); provide content or items[].' },
+      category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'], description: 'Memory category.' },
+      kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'], description: 'Memory kind.' },
+      slotKey: { type: 'string', maxLength: 120, description: 'Stable key for a mutable attribute (e.g. "home.city").' },
+      supersedesId: { type: 'string', maxLength: 200, description: 'Memory ID from memory_recall to replace.' },
+      expectedVersion: { type: 'string', minLength: 1, maxLength: 256, description: 'Version handle from memory_recall for conflict checks.' },
+      conversationExternalId: { type: 'string', maxLength: 160, description: 'Optional client thread ID.' },
+      evidence: { ...MEMORY_EVIDENCE_SCHEMA, description: 'Source excerpts supporting this memory.' },
       items: {
         type: 'array',
         minItems: 1,
         maxItems: 20,
-        description: 'Batch of 1-20 concise memories to stage together under one idempotencyKey. Provide either items[] OR content (never neither).',
+        description: 'Batch of 1-20 memories under one idempotencyKey.',
         items: {
           type: 'object',
           properties: {
-            content: { type: 'string', minLength: 5, maxLength: 1500, description: 'Concise memory statement (5-1500 chars).' },
+            content: { type: 'string', minLength: 5, maxLength: 1500 },
             category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'] },
             kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] },
-            slotKey: { type: 'string', maxLength: 120, description: 'Stable key for a mutable attribute so newer values supersede earlier ones in the same slot.' },
-            supersedesId: { type: 'string', maxLength: 200, description: 'Confirmed memory ID from memory_recall that this item replaces or corrects.' },
-            expectedVersion: { type: 'string', minLength: 1, maxLength: 256, description: 'Version handle from memory_recall guarding this correction against concurrent edits.' },
-            evidence: { ...MEMORY_EVIDENCE_SCHEMA, description: 'Optional short excerpts supporting this memory.' },
-            idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Optional stable per-item key so retries across changed batch boundaries deduplicate cleanly.' },
+            slotKey: { type: 'string', maxLength: 120 },
+            supersedesId: { type: 'string', maxLength: 200 },
+            expectedVersion: { type: 'string', minLength: 1, maxLength: 256 },
+            evidence: { ...MEMORY_EVIDENCE_SCHEMA },
+            idempotencyKey: { type: 'string', minLength: 1, maxLength: 240 },
           },
           required: ['content'],
           additionalProperties: false,
         },
       },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Required stable caller-chosen request key (1-240 chars) so retries deduplicate cleanly without creating duplicate proposals.' },
+      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable caller key for safe retries (1-240 chars).' },
     },
     required: ['idempotencyKey'],
     additionalProperties: false,
@@ -243,25 +244,28 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
     type: 'object',
     properties: {
       query: { type: 'string', maxLength: 200, description: 'Search collections by name, topic, or keywords.' },
-      module: { type: 'string', maxLength: 1024, description: 'A collection module URI (same URI accepted as "protocol" or "modules" by other tools) to inspect its record paths and field schemas.' },
-      path: { type: 'string', maxLength: 256, description: 'Optional record path within the selected module to inspect.' },
-      paths: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', maxLength: 256 }, description: 'Up to 8 specific record paths within the selected module to inspect.' },
-      limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum collections to list per page.' },
-      cursor: { type: 'string', maxLength: 32, description: 'Pagination cursor from a previous protocol_list call.' },
-      includeDirectory: { type: 'boolean', description: 'When false, list only collections already authorized for this connection (not all collections in the owner’s wallet). Defaults to true.' },
+      module: { type: 'string', maxLength: 1024, description: 'Module URI to inspect paths and field schemas.' },
+      path: { type: 'string', maxLength: 256, description: 'Record path to inspect.' },
+      paths: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', maxLength: 256 }, description: 'Up to 8 paths to inspect.' },
+      limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Max collections per page.' },
+      cursor: { type: 'string', maxLength: 32, description: 'Pagination cursor.' },
+      includeDirectory: { type: 'boolean', description: 'False returns only authorized collections, not the full wallet.' },
     },
     additionalProperties: false,
   },
   record_search: {
     type: 'object',
     properties: {
-      protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Collection module URI as returned by protocol_list (same identifier as "module"/"modules").' },
-      path: { type: 'string', minLength: 1, maxLength: 256, description: 'Record path within the collection (or "*" for top-level paths).' },
-      recordId: { type: 'string', minLength: 1, maxLength: 256, description: 'Exact record ID to fetch one record directly.' },
-      parentContextId: { type: 'string', maxLength: 600, description: 'Parent record contextId required when reading nested child records (for example stocks inside a watchlist).' },
-      query: { type: 'string', maxLength: 500, description: 'Optional keyword filter across matching records.' },
-      limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum records to return per page (1-50).' },
-      cursor: { type: 'string', minLength: 1, maxLength: 64, description: 'Opaque pagination cursor returned by a previous record_search call.' },
+      protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Module URI from protocol_list.' },
+      path: { type: 'string', minLength: 1, maxLength: 256, description: 'Record path (or "*" for top-level).' },
+      recordId: { type: 'string', minLength: 1, maxLength: 256, description: 'Exact record ID to fetch.' },
+      parentContextId: { type: 'string', maxLength: 600, description: 'Parent contextId for nested child records.' },
+      query: { type: 'string', maxLength: 500, description: 'Keyword filter across records.' },
+      since: { type: 'string', maxLength: 64, description: 'Lower date bound (YYYY-MM-DD or ISO-8601).' },
+      until: { type: 'string', maxLength: 64, description: 'Upper date bound (YYYY-MM-DD or ISO-8601).' },
+      sort: { type: 'string', enum: ['recent', 'oldest'], description: 'Sort by record date: recent or oldest.' },
+      limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max records per page (1-50).' },
+      cursor: { type: 'string', minLength: 1, maxLength: 64, description: 'Opaque pagination cursor.' },
     },
     required: ['protocol'],
     additionalProperties: false,
@@ -277,22 +281,22 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         items: {
           type: 'object',
           properties: {
-            protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Collection module URI as returned by protocol_list (same identifier as "module"/"modules").' },
-            path: { type: 'string', maxLength: 256, description: 'Record type path within the collection from protocol_list(module).' },
-            operation: { type: 'string', enum: ['create', 'update'], description: 'Whether to create a new record or update an existing one.' },
-            recordId: { type: 'string', minLength: 1, maxLength: 256, description: 'Existing record ID when updating a record.' },
-            expectedVersion: { type: 'string', minLength: 1, maxLength: 256, description: 'Version handle from record_search required on updates to detect concurrent edits.' },
-            data: { type: 'object', additionalProperties: true, description: 'Record fields matching the schema returned by protocol_list(module).' },
-            removeFields: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Top-level field names to clear when updating a record.' },
+            protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Module URI from protocol_list.' },
+            path: { type: 'string', maxLength: 256, description: 'Record path from protocol_list.' },
+            operation: { type: 'string', enum: ['create', 'update'], description: 'create or update.' },
+            recordId: { type: 'string', minLength: 1, maxLength: 256, description: 'Existing record ID for updates.' },
+            expectedVersion: { type: 'string', minLength: 1, maxLength: 256, description: 'Version handle from record_search.' },
+            data: { type: 'object', additionalProperties: true, description: 'Fields matching protocol_list schema.' },
+            removeFields: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Top-level fields to clear on update.' },
             fileLinks: {
               type: 'array',
               maxItems: 8,
-              description: 'Optional owner-selected Enbox file attachments referencing existing selection tokens.',
+              description: 'Owner-selected file references.',
               items: {
                 type: 'object',
                 properties: {
-                  field: { type: 'string', minLength: 1, maxLength: 80, description: 'Schema field name that accepts an Enbox file reference.' },
-                  selectionRef: { type: 'string', minLength: 1, maxLength: 1024, description: 'Signed file-selection token issued by Briand UI for an owner-chosen file (never raw bytes).' },
+                  field: { type: 'string', minLength: 1, maxLength: 80 },
+                  selectionRef: { type: 'string', minLength: 1, maxLength: 1024, description: 'Signed Briand file selection token.' },
                 },
                 required: ['field', 'selectionRef'],
                 additionalProperties: false,
@@ -301,32 +305,31 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
             fileRequests: {
               type: 'array',
               maxItems: 8,
-              description: 'Ask the owner to pick or upload an Enbox file for named file-reference fields at the approvalUrl in Briand (never send file bytes over MCP).',
+              description: 'Ask the owner to attach a file in Briand.',
               items: {
                 type: 'object',
                 properties: {
-                  field: { type: 'string', minLength: 1, maxLength: 80, description: 'Schema field name that accepts an Enbox file reference.' },
-                  label: { type: 'string', minLength: 1, maxLength: 120, description: 'Optional human-friendly label shown when prompting the owner to attach the file.' },
+                  field: { type: 'string', minLength: 1, maxLength: 80 },
+                  label: { type: 'string', minLength: 1, maxLength: 120 },
                   accept: {
                     type: 'array',
                     maxItems: 10,
                     items: { type: 'string', minLength: 1, maxLength: 80 },
-                    description: 'Optional accepted MIME types or extensions (e.g. ["application/pdf", "image/*"]).',
                   },
                 },
                 required: ['field'],
                 additionalProperties: false,
               },
             },
-            parentContextId: { type: 'string', maxLength: 600, description: 'Existing parent record contextId when saving a nested child record.' },
+            parentContextId: { type: 'string', maxLength: 600, description: 'Parent contextId for nested records.' },
             parent: {
               type: 'object',
-              description: 'Inline parent record to create atomically if the parent does not yet exist.',
+              description: 'Inline parent record to create if missing.',
               properties: {
-                protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Parent collection module URI as returned by protocol_list.' },
+                protocol: { type: 'string', minLength: 1, maxLength: 1024 },
                 path: { type: 'string', minLength: 1, maxLength: 256 },
                 data: { type: 'object', additionalProperties: true },
-                parentContextId: { type: 'string', maxLength: 600, description: 'Grandparent contextId if the inline parent is itself nested.' },
+                parentContextId: { type: 'string', maxLength: 600 },
               },
               required: ['path', 'data'],
               additionalProperties: false,
@@ -336,9 +339,9 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
           additionalProperties: false,
         },
       },
-      sourceText: { type: 'string', maxLength: 64000, description: 'The user’s own words or source excerpt justifying this save request.' },
-      timeZone: { type: 'string', maxLength: 64, description: 'Owner’s IANA time zone (e.g. "America/New_York") used to complete local date-times missing a UTC offset.' },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable caller-chosen key so retries return the same pending/completed request without duplicating saves.' },
+      sourceText: { type: 'string', maxLength: 64000, description: 'User words justifying this save.' },
+      timeZone: { type: 'string', maxLength: 64, description: 'Owner IANA time zone (e.g. America/New_York).' },
+      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable key for safe retries.' },
     },
     required: ['items', 'idempotencyKey'],
     additionalProperties: false,
@@ -346,8 +349,8 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   module_install: {
     type: 'object',
     properties: {
-      protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Collection module URI as returned by protocol_list (same identifier as "module"/"modules").' },
-      access: { type: 'string', enum: ['read', 'write'], description: 'Requested wallet access level ("read" or "write").' },
+      protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Module URI from protocol_list.' },
+      access: { type: 'string', enum: ['read', 'write'], description: 'Wallet access level.' },
       idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable key to deduplicate access-request retries.' },
     },
     required: ['protocol', 'idempotencyKey'],
@@ -366,12 +369,12 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         type: 'array',
         minItems: 1,
         items: { type: 'string', minLength: 1, maxLength: 1024 },
-        description: 'Collection module URIs as returned by protocol_list (same URIs as "protocol"/"module") that the app uses.',
+        description: 'Module URIs from protocol_list.',
       },
       writeModules: {
         type: 'array',
         items: { type: 'string', minLength: 1, maxLength: 1024 },
-        description: 'Optional subset of module URIs (from protocol_list) the app may edit; pass [] for read-only.',
+        description: 'Editable module URIs ([] for read-only).',
       },
       appId: { type: 'string', minLength: 1, maxLength: 200, description: 'Existing app ID from app_list when revising an app.' },
       publish: { type: 'boolean', description: 'When true, publish automatically after build verification (requires apps:publish scope).' },
@@ -682,7 +685,7 @@ export function validateMcpToolArguments(
       }
       return { ok: true, args };
 
-    case 'record_search':
+    case 'record_search': {
       if (!nonEmptyString(args.protocol, 1024)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a protocol URI or collection name.' } };
       }
@@ -692,7 +695,15 @@ export function validateMcpToolArguments(
       if (args.cursor !== undefined && !nonEmptyString(args.cursor, 64)) {
         return { ok: false, issue: { code: 'INVALID_CURSOR', message: 'cursor must be a non-empty string up to 64 characters.' } };
       }
+      const since = parseTemporalBound(args.since, 'start');
+      if (!since.ok) return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: since.message } };
+      const until = parseTemporalBound(args.until, 'end');
+      if (!until.ok) return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: until.message } };
+      if (since.ms !== undefined && until.ms !== undefined && since.ms > until.ms) {
+        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'since must be earlier than or equal to until.' } };
+      }
       return { ok: true, args };
+    }
 
     case 'record_get':
       if (!nonEmptyString(args.protocol, 1024) || !nonEmptyString(args.path, 256) || !nonEmptyString(args.recordId, 256)) {

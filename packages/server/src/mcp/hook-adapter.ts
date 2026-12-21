@@ -704,9 +704,18 @@ export async function runLifecycleHook(
       if (controller.signal.aborted) {
         return { exitCode: 0, failOpen: true, durationMs: Math.max(0.1, performance.now() - started) };
       }
-      const memories = Array.isArray(recalled.memories)
+      const rawMemories = Array.isArray(recalled.memories)
         ? (recalled.memories as Array<{ id: string; content: string; kind?: string }>)
         : [];
+      const coreMemories = Array.isArray(recalled.coreContext)
+        ? (recalled.coreContext as Array<{ id: string; content: string; kind?: string }>)
+        : [];
+      const memories =
+        rawMemories.length > 0
+          ? rawMemories
+          : input.event === 'SessionStart'
+            ? coreMemories
+            : [];
       const profile = recalled.profile && typeof recalled.profile === 'object' && !Array.isArray(recalled.profile)
         ? (recalled.profile as HookRecallContextExtras['profile'])
         : undefined;

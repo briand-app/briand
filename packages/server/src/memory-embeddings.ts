@@ -1,0 +1,272 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { detectCredentialLeak, type MemoryRecord } from '@briand/shared/memory';
+import { withUsageScope } from './usage-meter.js';
+
+export const DEFAULT_EMBEDDING_MODEL = 'openai/text-embedding-3-small';
+const OPENROUTER_EMBEDDINGS_ENDPOINT = 'https://openrouter.ai/api/v1/embeddings';
+const MAX_EMBED_TEXT_CHARS = 1_200;
+const MAX_CANDIDATE_MEMORIES = 150;
+
+export interface MemoryEmbeddingProvider {
+  readonly model: string;
+  embed(texts: readonly string[], options?: { signal?: AbortSignal }): Promise<number[][]>;
+}
+
+export class OpenRouterEmbeddingProvider implements MemoryEmbeddingProvider {
+  readonly model: string;
+  private readonly apiKey: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly endpoint: string;
+
+  constructor(options: {
+    apiKey: string;
+    model?: string;
+    fetch?: typeof fetch;
+    endpoint?: string;
+  }) {
+    this.apiKey = options.apiKey;
+    this.model = options.model || DEFAULT_EMBEDDING_MODEL;
+    this.fetchImpl = options.fetch ?? fetch;
+    this.endpoint = options.endpoint ?? OPENROUTER_EMBEDDINGS_ENDPOINT;
+  }
+
+  async embed(texts: readonly string[], options?: { signal?: AbortSignal }): Promise<number[][]> {
+    if (!texts.length) return [];
+    const response = await this.fetchImpl(this.endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+        'x-enbox-usage-purpose': 'memory',
+      },
+      body: JSON.stringify({
+        model: this.model,
+        input: texts,
+      }),
+      signal: options?.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Embeddings provider returned HTTP ${response.status}.`);
+    }
+    const body = (await response.json()) as {
+      data?: Array<{ index?: unknown; embedding?: unknown }>;
+    };
+    if (!Array.isArray(body?.data) || body.data.length !== texts.length) {
+      throw new Error('Embeddings provider returned an invalid payload.');
+    }
+    const ordered = [...body.data].sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0));
+    return ordered.map((row, idx) => {
+      if (row.index !== undefined && Number(row.index) !== idx) {
+        throw new Error('Embeddings provider returned mismatched indices.');
+      }
+      if (!Array.isArray(row.embedding) || row.embedding.length === 0) {
+        throw new Error('Embeddings provider returned an empty vector.');
+      }
+      const vec: number[] = new Array(row.embedding.length);
+      for (let i = 0; i < row.embedding.length; i += 1) {
+        const val = Number(row.embedding[i]);
+        if (!Number.isFinite(val)) {
+          throw new Error('Embeddings provider returned a non-finite vector entry.');
+        }
+        vec[i] = val;
+      }
+      return vec;
+    });
+  }
+}
+
+function normalizeText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, MAX_EMBED_TEXT_CHARS);
+}
+
+function normalizeVector(raw: readonly number[]): Float32Array | undefined {
+  let normSq = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const v = raw[i]!;
+    if (!Number.isFinite(v)) return undefined;
+    normSq += v * v;
+  }
+  if (normSq <= 0) return undefined;
+  const inv = 1 / Math.sqrt(normSq);
+  const out = new Float32Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    out[i] = raw[i]! * inv;
+  }
+  return out;
+}
+
+function dot(a: Float32Array, b: Float32Array): number {
+  if (a.length !== b.length) return -1;
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 1) sum += a[i]! * b[i]!;
+  return sum;
+}
+
+/**
+ * Pure in-memory, per-owner LRU semantic vector cache.
+ * Zero plaintext memory text is persisted to disk or shared across owners.
+ */
+export class MemorySemanticIndex {
+  private readonly provider: MemoryEmbeddingProvider;
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+  private readonly defaultTimeoutMs: number;
+  private readonly minCosine: number;
+  private readonly now: () => number;
+  private readonly cache = new Map<string, { vec: Float32Array; expiresAt: number }>();
+
+  constructor(options: {
+    provider: MemoryEmbeddingProvider;
+    maxEntries?: number;
+    ttlMs?: number;
+    defaultTimeoutMs?: number;
+    minCosine?: number;
+    now?: () => number;
+  }) {
+    this.provider = options.provider;
+    this.maxEntries = Math.max(10, options.maxEntries ?? 4_000);
+    this.ttlMs = Math.max(1_000, options.ttlMs ?? 30 * 60_000);
+    this.defaultTimeoutMs = Math.max(50, options.defaultTimeoutMs ?? 1_200);
+    this.minCosine = options.minCosine ?? 0.28;
+    this.now = options.now ?? Date.now;
+  }
+
+  private cacheKey(ownerDid: string, normalizedText: string): string {
+    const hash = createHash('sha256').update(normalizedText, 'utf8').digest('hex');
+    return `${ownerDid}\0${this.provider.model}\0${hash}`;
+  }
+
+  private getCached(key: string, nowMs: number): Float32Array | undefined {
+    const entry = this.cache.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= nowMs) {
+      this.cache.delete(key);
+      return undefined;
+    }
+    // Refresh LRU position
+    this.cache.delete(key);
+    this.cache.set(key, entry);
+    return entry.vec;
+  }
+
+  private setCached(key: string, vec: Float32Array, nowMs: number): void {
+    this.cache.delete(key);
+    while (this.cache.size >= this.maxEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+    }
+    this.cache.set(key, { vec, expiresAt: nowMs + this.ttlMs });
+  }
+
+  /** Drops every cached vector belonging to `ownerDid` immediately (e.g. on revocation). */
+  evictOwner(ownerDid: string): void {
+    const prefix = `${ownerDid}\0`;
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(prefix)) this.cache.delete(key);
+    }
+  }
+
+  /**
+   * Ranks candidate memories by cosine similarity to `query` using batched embeddings.
+   * Always fails open to `[]` on timeout, abort, entitlement refusal, or provider failure.
+   */
+  async rankMemories(input: {
+    ownerDid: string;
+    query: string;
+    memories: readonly MemoryRecord[];
+    limit?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<Array<{ id: string; score: number }>> {
+    const normalizedQuery = normalizeText(input.query);
+    if (!normalizedQuery || normalizedQuery === '*' || normalizedQuery.toLowerCase() === 'all') {
+      return [];
+    }
+    if (detectCredentialLeak(normalizedQuery).leaked) return [];
+    if (!input.memories.length || input.signal?.aborted) return [];
+
+    const nowMs = this.now();
+    const limit = Math.max(1, Math.min(input.limit ?? 12, 20));
+    const candidates: Array<{ id: string; text: string; key: string; vec?: Float32Array }> = [];
+    const seenIds = new Set<string>();
+    const uncachedTextToKey = new Map<string, string>();
+
+    for (const mem of input.memories) {
+      if (candidates.length >= MAX_CANDIDATE_MEMORIES) break;
+      if (!mem?.id || seenIds.has(mem.id)) continue;
+      const text = normalizeText(mem.content ?? '');
+      if (!text || detectCredentialLeak(text).leaked) continue;
+      seenIds.add(mem.id);
+      const key = this.cacheKey(input.ownerDid, text);
+      const cached = this.getCached(key, nowMs);
+      candidates.push({ id: mem.id, text, key, vec: cached });
+      if (!cached && !uncachedTextToKey.has(text)) {
+        uncachedTextToKey.set(text, key);
+      }
+    }
+    if (!candidates.length) return [];
+
+    const queryKey = this.cacheKey(input.ownerDid, normalizedQuery);
+    let queryVec = this.getCached(queryKey, nowMs);
+    const textsToEmbed: string[] = [];
+    if (!queryVec) textsToEmbed.push(normalizedQuery);
+    const uncachedEntries = [...uncachedTextToKey.entries()];
+    for (const [text] of uncachedEntries) {
+      textsToEmbed.push(text);
+    }
+
+    if (textsToEmbed.length > 0) {
+      const controller = new AbortController();
+      const timeoutMs = Math.max(50, input.timeoutMs ?? this.defaultTimeoutMs);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      timer.unref?.();
+      const onParentAbort = () => controller.abort();
+      input.signal?.addEventListener('abort', onParentAbort, { once: true });
+      try {
+        const vectors = await withUsageScope(
+          { accountId: input.ownerDid, operationId: `mcp-embed-${randomUUID()}`, purpose: 'memory' },
+          () => this.provider.embed(textsToEmbed, { signal: controller.signal }),
+        );
+        if (controller.signal.aborted || vectors.length !== textsToEmbed.length) {
+          return [];
+        }
+        let cursor = 0;
+        if (!queryVec) {
+          const normalized = normalizeVector(vectors[cursor++]!);
+          if (!normalized) return [];
+          queryVec = normalized;
+          this.setCached(queryKey, queryVec, this.now());
+        }
+        const vecByKey = new Map<string, Float32Array>();
+        for (const [, key] of uncachedEntries) {
+          const normalized = normalizeVector(vectors[cursor++]!);
+          if (normalized) {
+            this.setCached(key, normalized, this.now());
+            vecByKey.set(key, normalized);
+          }
+        }
+        for (const cand of candidates) {
+          if (!cand.vec) cand.vec = vecByKey.get(cand.key);
+        }
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timer);
+        input.signal?.removeEventListener('abort', onParentAbort);
+      }
+    }
+
+    if (!queryVec) return [];
+    const scored: Array<{ id: string; score: number }> = [];
+    for (const cand of candidates) {
+      if (!cand.vec) continue;
+      const score = dot(queryVec, cand.vec);
+      if (score >= this.minCosine) {
+        scored.push({ id: cand.id, score });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+    return scored.slice(0, limit);
+  }
+}

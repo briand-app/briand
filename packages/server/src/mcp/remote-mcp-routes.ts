@@ -58,6 +58,14 @@ import {
   UI_CARD_TOOLS,
 } from './mcp-server.js';
 import { CANONICAL_MCP_TOOL_NAMES } from './tool-contracts.js';
+import { getMcpSkill, listMcpSkills, MCP_SKILLS_EXTENSION } from './mcp-skills.js';
+import {
+  buildElicitationInputRequests,
+  MCP_TASKS_EXTENSION,
+  signMrtrRequestState,
+  verifyMrtrRequestState,
+} from './mcp-tasks.js';
+import type { MemorySemanticIndex } from '../memory-embeddings.js';
 import { resultText } from './presentation.js';
 import { BRIAND_MARK_SVG } from './brand.js';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
@@ -80,6 +88,11 @@ const HANDSHAKE_ALLOWED_RPC_METHODS = new Set([
   'resources/list',
   'resources/templates/list',
   'resources/read',
+  'skills/list',
+  'skills/get',
+  'tasks/get',
+  'tasks/update',
+  'tasks/cancel',
 ]);
 
 const STATELESS_ALLOWED_RPC_METHODS = new Set([
@@ -91,6 +104,11 @@ const STATELESS_ALLOWED_RPC_METHODS = new Set([
   'resources/list',
   'resources/templates/list',
   'resources/read',
+  'skills/list',
+  'skills/get',
+  'tasks/get',
+  'tasks/update',
+  'tasks/cancel',
 ]);
 
 const MCP_TRUSTED_BROWSER_ORIGINS = new Set([
@@ -214,6 +232,7 @@ export interface RemoteMcpRouterOptions {
   auth: InferenceAuth;
   oauthIssuer: OAuthIssuer;
   safety?: Pick<SafetyChecker, 'check'>;
+  semanticIndex?: MemorySemanticIndex;
   walletOrigins?: readonly string[];
   defaultDwnEndpoints?: readonly string[];
   didResolver?: ConnectAuthenticationResolver;
@@ -233,6 +252,7 @@ export class RemoteMcpBridgeRegistry {
   readonly sessionPool: DelegatedDwnSessionPool;
   private readonly enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
   private readonly background?: import('../background-workspace.js').BackgroundWorkspace;
+  private readonly semanticIndex?: MemorySemanticIndex;
   private readonly connectorStores = new Map<string, DelegatedConnectorMcpStore>();
   private readonly connectorServers = new Map<string, MemoryMcpServer>();
   private readonly unsubscribeRevoke: () => void;
@@ -250,6 +270,7 @@ export class RemoteMcpBridgeRegistry {
       dwnRpcClient?: EnboxRpc;
       enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
       background?: import('../background-workspace.js').BackgroundWorkspace;
+      semanticIndex?: MemorySemanticIndex;
       onStateDirty?: () => void;
       telemetryHeartbeatMs?: number;
       now?: () => number;
@@ -257,6 +278,7 @@ export class RemoteMcpBridgeRegistry {
   ) {
     this.enclaveReadExecutor = poolOptions?.enclaveReadExecutor;
     this.background = poolOptions?.background;
+    this.semanticIndex = poolOptions?.semanticIndex;
     this.siteOrigin = poolOptions?.siteOrigin;
     this.staging = new PersistentMcpStagingStore(oauthIssuer.db, poolOptions?.now ?? Date.now, {
       onStateDirty: poolOptions?.onStateDirty,
@@ -290,6 +312,7 @@ export class RemoteMcpBridgeRegistry {
       }
       this.connectorServers.delete(entryId);
       this.connectorStores.delete(entryId);
+      this.semanticIndex?.evictOwner(ownerDid);
       void this.sessionPool.evictForConnector(ownerDid, entryId);
     });
     this.unsubscribeConsentChange = oauthIssuer.connectController.changes.add(ownerDid => {
@@ -297,6 +320,7 @@ export class RemoteMcpBridgeRegistry {
         this.connectorServers.delete(entry.entryId);
         this.connectorStores.delete(entry.entryId);
       }
+      this.semanticIndex?.evictOwner(ownerDid);
     });
   }
 
@@ -330,6 +354,7 @@ export class RemoteMcpBridgeRegistry {
         connectorEntry: () => this.oauthIssuer.connectController.getConnectorById(entryId),
         store: this.getStoreForConnector(ownerDid, entryId),
         safety: this.safety,
+        semanticIndex: this.semanticIndex,
         production: this.oauthIssuer.production,
         background: this.background,
         siteOrigin: this.siteOrigin,
@@ -1117,6 +1142,7 @@ export function mountRemoteMcpAndOAuthRoutes(
     dwnRpcClient: options.dwnRpcClient,
     enclaveReadExecutor: options.enclaveReadExecutor,
     background: options.background,
+    semanticIndex: options.semanticIndex,
     onStateDirty: options.onStateDirty,
     telemetryHeartbeatMs: options.telemetryHeartbeatMs,
     now: options.now,
@@ -2594,7 +2620,7 @@ export function mountRemoteMcpAndOAuthRoutes(
     let expectedTargetName = '';
     if (isJsonRpc && (method === 'tools/call' || method === 'prompts/get')) {
       expectedTargetName = typeof params.name === 'string' ? params.name : '';
-    } else if (isJsonRpc && method === 'resources/read') {
+    } else if (isJsonRpc && (method === 'resources/read' || method === 'skills/get')) {
       expectedTargetName = typeof params.uri === 'string' ? params.uri : '';
     }
     if (headerNameRaw) {
@@ -2760,7 +2786,11 @@ export function mountRemoteMcpAndOAuthRoutes(
       tools: { listChanged: false },
       prompts: { listChanged: false },
       resources: {},
-      extensions: { [MCP_APPS_EXTENSION]: {} },
+      extensions: {
+        [MCP_APPS_EXTENSION]: {},
+        [MCP_SKILLS_EXTENSION]: {},
+        ...(options.background ? { [MCP_TASKS_EXTENSION]: {} } : {}),
+      },
     };
 
     if (method === 'initialize') {
@@ -2852,7 +2882,7 @@ export function mountRemoteMcpAndOAuthRoutes(
           expectedGrantGeneration: claims.grant_generation,
           grantedScopes,
         });
-        const isPublicUiResource = requestedUri.startsWith('ui://');
+        const isPublicUiResource = requestedUri.startsWith('ui://') || requestedUri.startsWith('skill://');
         return reply({
           ...resourceResult,
           ...(stateless
@@ -2879,6 +2909,101 @@ export function mountRemoteMcpAndOAuthRoutes(
           });
         }
         throw error;
+      }
+    }
+
+    if (method === 'skills/list') {
+      return reply({
+        ...listMcpSkills(),
+        ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'public' } : {}),
+      });
+    }
+    if (method === 'skills/get') {
+      try {
+        const skillResult = getMcpSkill(String(params.uri || ''));
+        return reply({
+          ...skillResult,
+          ...(stateless ? { ttlMs: 3_600_000, cacheScope: 'public' } : {}),
+        });
+      } catch (error) {
+        if (error instanceof MemoryMcpError) {
+          return res.json({
+            jsonrpc: '2.0',
+            id: requestId,
+            error: {
+              code: error.code === 'SKILL_NOT_FOUND' ? -32602 : -32000,
+              message: error.message,
+              ...(error.code === 'SKILL_NOT_FOUND' ? { data: { uri: String(params.uri || '') } } : {}),
+            },
+          });
+        }
+        throw error;
+      }
+    }
+    if (method === 'tasks/get' || method === 'tasks/update' || method === 'tasks/cancel') {
+      const taskId = typeof params.taskId === 'string' ? params.taskId.trim() : '';
+      if (!taskId) {
+        return res.json({
+          jsonrpc: '2.0',
+          id: requestId,
+          error: { code: -32602, message: `${method} requires params.taskId.` },
+        });
+      }
+      try {
+        if (method === 'tasks/get') {
+          const task = await mcpServer.getTask(taskId, {
+            expectedGrantGeneration: claims.grant_generation,
+            grantedScopes,
+          });
+          return reply({ task });
+        }
+        if (method === 'tasks/update') {
+          if (!isRecord(params.inputResponses)) {
+            return res.json({
+              jsonrpc: '2.0',
+              id: requestId,
+              error: { code: -32602, message: 'tasks/update requires params.inputResponses.' },
+            });
+          }
+          await mcpServer.updateTask(taskId, params.inputResponses, {
+            expectedGrantGeneration: claims.grant_generation,
+            grantedScopes,
+          });
+          return reply({});
+        }
+        await mcpServer.cancelTask(taskId, {
+          expectedGrantGeneration: claims.grant_generation,
+          grantedScopes,
+        });
+        return reply({});
+      } catch (error) {
+        if (
+          error instanceof MemoryMcpError &&
+          error.code === 'INSUFFICIENT_SCOPE' &&
+          (connectorEntry.verifiedOrigin === 'https://chatgpt.com' ||
+            (registeredClient?.registrationKind === 'cimd' &&
+              registeredClient.verifiedOrigin === 'https://chatgpt.com'))
+        ) {
+          const metaUrl = `${resolveSafeBaseUrl(oauthIssuer, req)}/.well-known/oauth-protected-resource`;
+          return reply({
+            isError: true,
+            content: [{ type: 'text', text: error.message }],
+            _meta: {
+              'mcp/www_authenticate': [
+                formatInsufficientScopeWwwAuthenticate(metaUrl, error.requiredScope, error.message, 'openai'),
+              ],
+            },
+          });
+        }
+        if (!(error instanceof MemoryMcpError) || error.status === 401 || error.code === 'INSUFFICIENT_SCOPE') {
+          throw error;
+        }
+        const rpcCode = ['NOT_FOUND', 'INVALID_TASK_ID', 'INVALID_ARGUMENTS'].includes(error.code) ? -32602 : -32000;
+        return res.json({
+          jsonrpc: '2.0',
+          id: requestId,
+          error: { code: rpcCode, message: error.message, data: { errorCode: error.code } },
+        });
       }
     }
 
@@ -2936,21 +3061,42 @@ export function mountRemoteMcpAndOAuthRoutes(
     };
     res.on('close', onClose);
 
-    // Plan 05: Resolve inputResponses BEFORE invoking the original tool so approvals
-    // never silently re-run side-effecting tools or settle edited proposals / newer questions.
+    // Plan 05 / 2026-07-28 MRTR: Verify signed requestState when supplied and resolve inputResponses
+    // BEFORE invoking the original tool so approvals never silently re-run side-effecting tools.
     if (params.inputResponses !== undefined) {
       try {
+        const mrtrSecret = oauthIssuer.deriveSecret('briand-mcp-mrtr-state-v1');
+        let verifiedState: ReturnType<typeof verifyMrtrRequestState>;
+        if (params.requestState !== undefined) {
+          verifiedState = verifyMrtrRequestState(mrtrSecret, params.requestState);
+          if (!verifiedState || verifiedState.continuationKey !== continuationKey) {
+            return reply({
+              isError: true,
+              content: [{ type: 'text', text: 'This continuation state is invalid or no longer matches the request.' }],
+              structuredContent: { error: 'STALE_CONTINUATION', message: 'Invalid or mismatched requestState.' },
+            });
+          }
+        }
+        const answerResp = isRecord(params.inputResponses) ? params.inputResponses.answer : undefined;
         const approveResp =
           isRecord(params.inputResponses) && isRecord(params.inputResponses.approve)
             ? params.inputResponses.approve
             : undefined;
-        const action = typeof approveResp?.action === 'string' ? approveResp.action : 'accept';
+        const action = typeof approveResp?.action === 'string'
+          ? approveResp.action
+          : isRecord(answerResp) && typeof answerResp.action === 'string'
+            ? answerResp.action
+            : 'accept';
         const stored = registry.staging.getInputContinuation(continuationKey);
         if (
           !stored ||
           stored.ownerDid !== connectorEntry.ownerDid ||
           stored.actorSpiffeId !== connectorEntry.spiffeId ||
-          stored.grantGeneration !== lineage
+          stored.grantGeneration !== lineage ||
+          (verifiedState &&
+            (verifiedState.jobId !== stored.jobId ||
+              verifiedState.decisionType !== stored.decisionType ||
+              verifiedState.decisionRound !== stored.decisionRound))
         ) {
           if (action === 'decline' || action === 'cancel') {
             const declined = {
@@ -2967,6 +3113,60 @@ export function mountRemoteMcpAndOAuthRoutes(
             isError: true,
             content: [{ type: 'text', text: 'This approval continuation is no longer active. Check job_status or open the approval link in Briand.' }],
             structuredContent: { error: 'STALE_CONTINUATION', message: 'This approval continuation is no longer active.' },
+          });
+        }
+
+        if (answerResp !== undefined && stored.decisionType === 'clarification' && action !== 'decline' && action !== 'cancel') {
+          if (stored.status === 'accepted' && stored.outcome) {
+            return reply({
+              content: [{ type: 'text', text: resultText(stored.outcome, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+              structuredContent: stored.outcome,
+            });
+          }
+          const live = await mcpServer.callTool(
+            'job_status',
+            { jobId: stored.jobId, waitSeconds: 0 },
+            { expectedGrantGeneration: claims.grant_generation, grantedScopes, signal: controller.signal },
+          );
+          const liveDecision = deriveDecisionDescriptor(live);
+          if (
+            String(live.status ?? '') !== 'waiting_review' ||
+            liveDecision.decisionType !== stored.decisionType ||
+            liveDecision.decisionRound !== stored.decisionRound
+          ) {
+            const pendingOutcome: Record<string, unknown> = {
+              ...live,
+              staleContinuation: true,
+              message: 'The pending question changed before this response arrived. Review the updated request in Briand.',
+            };
+            return reply({
+              content: [{ type: 'text', text: resultText(pendingOutcome, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+              structuredContent: pendingOutcome,
+            });
+          }
+          const roundPart = Number(stored.decisionRound.split(':')[0]);
+          const expectedRound = Number.isInteger(roundPart) && roundPart > 0 ? roundPart : undefined;
+          const expectedQuestion =
+            typeof live.question === 'string' && live.question.trim() ? live.question.trim() : undefined;
+          await mcpServer.updateTask(
+            stored.jobId,
+            { answer: answerResp },
+            {
+              expectedGrantGeneration: claims.grant_generation,
+              grantedScopes,
+              ...(expectedRound !== undefined ? { expectedRound } : {}),
+              ...(expectedQuestion ? { expectedQuestion } : {}),
+            },
+          );
+          const refreshed = await mcpServer.callTool(
+            'job_status',
+            { jobId: stored.jobId, waitSeconds: 0 },
+            { expectedGrantGeneration: claims.grant_generation, grantedScopes, signal: controller.signal },
+          );
+          registry.staging.settleInputContinuation(continuationKey, 'accepted', refreshed);
+          return reply({
+            content: [{ type: 'text', text: resultText(refreshed, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
+            structuredContent: refreshed,
           });
         }
 
@@ -3121,46 +3321,77 @@ export function mountRemoteMcpAndOAuthRoutes(
       res.off('close', onClose);
     }
 
-    // A client that can open a URL for the user does it now and returns inputResponses;
-    // persist continuation correlation so resume reads authoritative state without repeating the tool.
-    // Never prompt the owner for operator-only waiting_configuration states.
-    const urlElicitation = isRecord(clientCapabilities.elicitation) && isRecord(clientCapabilities.elicitation.url);
+    // SEP-2663: If a stateless 2026-07-28 client declares io.modelcontextprotocol/tasks,
+    // return a durable server-directed Task handle for non-terminal background jobs.
+    const clientExtensions = isRecord(clientCapabilities.extensions) ? clientCapabilities.extensions : {};
+    const clientSupportsTasks = Boolean(options.background && isRecord(clientExtensions[MCP_TASKS_EXTENSION]));
     if (
       stateless &&
-      urlElicitation &&
-      typeof output.approvalUrl === 'string' &&
+      clientSupportsTasks &&
       typeof output.jobId === 'string' &&
-      output.status !== 'waiting_configuration'
+      !['succeeded', 'failed', 'cancelled'].includes(String(output.status ?? ''))
     ) {
-      const decision = deriveDecisionDescriptor(output);
-      registry.staging.saveInputContinuation({
-        continuationKey,
-        ownerDid: connectorEntry.ownerDid,
-        actorSpiffeId: connectorEntry.spiffeId,
-        grantGeneration: lineage,
-        toolName,
-        inputDigest,
-        jobId: output.jobId,
-        decisionType: decision.decisionType,
-        decisionRound: decision.decisionRound,
+      const task = await mcpServer.getTask(output.jobId, {
+        expectedGrantGeneration: claims.grant_generation,
+        grantedScopes,
       });
       return res.json({
         jsonrpc: '2.0',
         id: requestId,
         result: {
-          resultType: 'input_required',
-          inputRequests: {
-            approve: {
-              method: 'elicitation/create',
-              params: {
-                mode: 'url',
-                url: output.approvalUrl,
-                message: `${typeof output.headline === 'string' ? output.headline + '. ' : ''}${typeof output.message === 'string' ? output.message : 'Approve this request in Briand.'}`,
-              },
-            },
+          resultType: 'task',
+          task,
+          _meta: {
+            'io.modelcontextprotocol/serverInfo': serverInfo,
           },
         },
       });
+    }
+
+    // A client that can prompt via URL or form elicitation gets MRTR input_required with signed requestState.
+    // Never prompt the owner for operator-only waiting_configuration states.
+    const urlElicitation = isRecord(clientCapabilities.elicitation) && isRecord(clientCapabilities.elicitation.url);
+    const formElicitation = isRecord(clientCapabilities.elicitation) && isRecord(clientCapabilities.elicitation.form);
+    if (
+      stateless &&
+      (urlElicitation || formElicitation) &&
+      typeof output.jobId === 'string' &&
+      output.status !== 'waiting_configuration'
+    ) {
+      const inputRequests = buildElicitationInputRequests(output, {
+        allowForm: formElicitation,
+        allowUrl: urlElicitation,
+      });
+      if (inputRequests) {
+        const decision = deriveDecisionDescriptor(output);
+        registry.staging.saveInputContinuation({
+          continuationKey,
+          ownerDid: connectorEntry.ownerDid,
+          actorSpiffeId: connectorEntry.spiffeId,
+          grantGeneration: lineage,
+          toolName,
+          inputDigest,
+          jobId: output.jobId,
+          decisionType: decision.decisionType,
+          decisionRound: decision.decisionRound,
+        });
+        const mrtrSecret = oauthIssuer.deriveSecret('briand-mcp-mrtr-state-v1');
+        const requestState = signMrtrRequestState(mrtrSecret, {
+          continuationKey,
+          jobId: output.jobId,
+          decisionType: decision.decisionType,
+          decisionRound: decision.decisionRound,
+        });
+        return res.json({
+          jsonrpc: '2.0',
+          id: requestId,
+          result: {
+            resultType: 'input_required',
+            requestState,
+            inputRequests,
+          },
+        });
+      }
     }
     const resultMeta = (output as Record<symbol, unknown>)[MCP_RESULT_META];
     return reply({
