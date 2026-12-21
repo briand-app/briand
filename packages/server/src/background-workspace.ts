@@ -4,6 +4,7 @@ import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shar
 import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID, type CaptureFileLink, type CapturePolicy } from '@briand/shared/workspace-protocol';
 import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import { matchesSearchQuery } from '@briand/shared/search-match';
+import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import {
   compareRecordsByTemporalSort,
   extractRecordTimestampMs,
@@ -49,6 +50,7 @@ import { JobExecutionError, JobWaitError, type BackgroundJobHandler, type JobExe
 import { InferenceError, type InferenceProvider } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
 import type { SafetyChecker } from './safety-classifier.js';
+import type { MemorySemanticIndex } from './memory-embeddings.js';
 import { BackgroundChatService, validateBackgroundChat } from './background-chat.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
 import type { ImageGenerator } from './image-generation.js';
@@ -59,6 +61,8 @@ import type { AppDataSources } from './app-data-sources.js';
 import { currentUsageScope } from './usage-meter.js';
 import { BackgroundSyncService } from './background-sync.js';
 import { MemoryDreamService } from './memory-dream-service.js';
+import { RoutineService } from './routine-service.js';
+import type { WebPushService } from './web-push.js';
 
 /** Wallet operations this slow are logged, so a slow spell names its cause. */
 const SLOW_DATA_MS = 2000;
@@ -103,7 +107,9 @@ export class BackgroundWorkspace {
   readonly inference?: InferenceProvider;
   readonly microapps: MicroAppService;
   readonly memoryDream: MemoryDreamService;
+  readonly routines: RoutineService;
   readonly moduleAuthoringMode: ModuleAuthoringMode;
+  readonly semanticIndex?: MemorySemanticIndex;
   private readonly safety?: SafetyChecker;
   private readonly connectorAccess?: ConnectorAccess;
   /** How long a request may sit fully decided before looking at the list continues it. */
@@ -115,10 +121,11 @@ export class BackgroundWorkspace {
     overflow: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }>;
     seenProviderCursors: string[];
   }>;
-  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; now?: () => number; cursorTtlMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[]; canRunDream?: (ownerDid: string) => boolean; moduleAuthoring?: ModuleAuthoringMode } = {}) {
+  constructor(readonly coordinator: CloudCoordinator, options: { decidedGraceMs?: number; now?: () => number; cursorTtlMs?: number; connectorAccess?: ConnectorAccess; inference?: InferenceProvider; safety?: SafetyChecker; semanticIndex?: MemorySemanticIndex; webPush?: WebPushService; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch; publisher?: AppPublisher; dataSources?: AppDataSources; dataSourceUrl?: string; requireSafety?: boolean; appModelVariants?: readonly AppModelVariant[]; canRunDream?: (ownerDid: string) => boolean; canRunRoutine?: (ownerDid: string) => boolean; moduleAuthoring?: ModuleAuthoringMode } = {}) {
     this.recordCursors = new OpaqueCursorStore({ prefix: 'rc_', now: options.now, ttlMs: options.cursorTtlMs });
     this.connectorAccess = options.connectorAccess;
     this.safety = options.safety;
+    this.semanticIndex = options.semanticIndex;
     this.decidedGraceMs = options.decidedGraceMs ?? 20_000;
     this.moduleAuthoringMode =
       options.moduleAuthoring ??
@@ -173,6 +180,7 @@ export class BackgroundWorkspace {
     const searchTools = options.searchTools ? () => options.searchTools!().map(tool => ({ ...tool, execute: (args: Record<string, unknown>, context: Parameters<typeof tool.execute>[1]) => { attributed(); return tool.execute(args, context); } })) : undefined;
     const chat = new BackgroundChatService(this, {
       safety: options.safety,
+      semanticIndex: options.semanticIndex,
       attachmentAnalyzer: options.attachmentAnalyzer ? { analyze: (input, context) => { attributed(); return options.attachmentAnalyzer!.analyze(input, context); } } : undefined,
       imageGenerator: options.imageGenerator ? { model: options.imageGenerator.model, generate: (input, context) => { attributed(); return options.imageGenerator!.generate(input, context); } } : undefined,
       codeSandbox: options.codeSandbox,
@@ -220,6 +228,15 @@ export class BackgroundWorkspace {
     this.register('memory.propose', (input, context) => sync.memory(input, context));
     this.memoryDream = new MemoryDreamService(this, { safety: options.safety, canRunDream: options.canRunDream });
     this.register('memory.dream', (input, context) => this.memoryDream.run(input, context));
+    this.routines = new RoutineService(this, {
+      safety: options.safety,
+      webPush: options.webPush,
+      searchTools,
+      webFetchTool: options.webFetchTool,
+      canRunRoutine: options.canRunRoutine,
+      now: options.now,
+    });
+    this.register('routine.run', (input, context) => this.routines.run(input, context));
   }
   register(kind: BackgroundJobKind, handler: BackgroundJobHandler): void {
     this.coordinator.jobRunner.register(kind, async (input, context) => {
@@ -451,7 +468,10 @@ export class BackgroundWorkspace {
     }
 
     const sortCollectAll = Boolean(sort && !resumedFromCursor && legacyOffset === 0);
+    const useSemantic = Boolean(query && !resumedFromCursor && legacyOffset === 0 && this.semanticIndex);
     const collectedForSort: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
+    const semanticCandidates: Array<{ record: ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }; text: string; lexical: boolean }> = [];
+    const bundleLabel = findModule(module)?.bundle.label ?? '';
     while ((sortCollectAll || pageRecords.length < limit) && pathIndex < paths.length && scannedCount < maxScanRows) {
       if (options?.signal?.aborted) {
         hitScanBudget = true;
@@ -479,18 +499,29 @@ export class BackgroundWorkspace {
           sinceBound.ms,
           untilBound.ms,
         );
-        if (!matchesQuery || !matchesWindow) continue;
+        if (!matchesWindow) continue;
+        const expectedVersion =
+          matchesQuery || (useSemantic && semanticCandidates.length < 150)
+            ? options?.signVersion?.({
+                id: row.id,
+                path: row.path,
+                parentContextId: row.parentContextId,
+                dataCid: row.dataCid,
+              })
+            : undefined;
+        const record = { ...dto, ...(expectedVersion ? { expectedVersion } : {}) };
+        if (useSemantic && semanticCandidates.length < 150) {
+          semanticCandidates.push({
+            record,
+            text: summarizeRecordForEmbedding({ protocol: module, path: dto.path, data: dto.data }, bundleLabel),
+            lexical: matchesQuery,
+          });
+        }
+        if (!matchesQuery) continue;
         if (skippedLegacy < legacyOffset) {
           skippedLegacy++;
           continue;
         }
-        const expectedVersion = options?.signVersion?.({
-          id: row.id,
-          path: row.path,
-          parentContextId: row.parentContextId,
-          dataCid: row.dataCid,
-        });
-        const record = { ...dto, ...(expectedVersion ? { expectedVersion } : {}) };
         if (sortCollectAll) {
           collectedForSort.push(record);
         } else if (pageRecords.length < limit) {
@@ -515,6 +546,44 @@ export class BackgroundWorkspace {
       if (scannedCount >= maxScanRows && (providerCursor !== undefined || pathIndex < paths.length)) {
         hitScanBudget = true;
         break;
+      }
+    }
+
+    if (useSemantic && this.semanticIndex && semanticCandidates.length > 0 && pageRecords.length < limit && !options?.signal?.aborted) {
+      const embedItems = semanticCandidates
+        .filter(c => c.text.length > 0)
+        .map(c => ({ id: c.record.id, text: c.text }));
+      if (embedItems.length > 0) {
+        const semHits = await this.semanticIndex.rankItems({
+          ownerDid: owner,
+          query,
+          items: embedItems,
+          limit: Math.max(limit, 12),
+          minCosine: 0.30,
+          timeoutMs: 800,
+          signal: options?.signal,
+        });
+        if (semHits.length > 0) {
+          const allRecords = semanticCandidates.map(c => c.record);
+          const lexicalRecords = semanticCandidates.filter(c => c.lexical).map(c => c.record);
+          const fused = fuseRecordRankings(lexicalRecords, semHits, allRecords, allRecords.length);
+          if (sortCollectAll) {
+            const seen = new Set(collectedForSort.map(r => r.id));
+            for (const rec of fused) {
+              if (!seen.has(rec.id)) {
+                collectedForSort.push(rec);
+                seen.add(rec.id);
+              }
+            }
+          } else {
+            pageRecords.length = 0;
+            overflowQueue.length = 0;
+            for (const rec of fused) {
+              if (pageRecords.length < limit) pageRecords.push(rec);
+              else overflowQueue.push(rec);
+            }
+          }
+        }
       }
     }
 
@@ -631,6 +700,7 @@ export class BackgroundWorkspace {
       'apps.refresh': 'Refresh app data',
       'records.read': 'Read saved records', 'module.access': 'Allow module access',
       'conversation.sync': 'Sync connected conversation', 'memory.propose': 'Save memory proposal', 'memory.dream': 'Consolidate memories',
+      'routine.run': 'Run routine',
     };
     const job = this.coordinator.jobs.enqueue({ ownerDid: owner, kind, title: titles[kind], input, idempotencyKey: `${kind}:${requestId}`, origin, parentId });
     this.coordinator.jobRunner.tick();

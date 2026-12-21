@@ -288,6 +288,16 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
               keywords: ['nut allergy', 'food restrictions', 'dietary'],
             },
           ],
+          entityLinks: [
+            {
+              memoryId: blindMem.recordId,
+              entities: ['Person:Sarah', 'health:peanuts'],
+            },
+            {
+              memoryId: constraintMem.recordId,
+              entities: ['place:hotels'],
+            },
+          ],
         }),
         reasoningDetails: [],
         usage: { promptTokens: 100, completionTokens: 80, totalTokens: 180 },
@@ -328,6 +338,15 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     assert.equal(seatMem.status, 'confirmed');
     assert.equal(seatMem.originClass, 'user');
     assert.equal(seatMem.evidence?.[0]?.conversationId, c1.recordId);
+
+    // Entity linking rides along in Pass B without altering memory text or protected rules
+    const linkedBlind = allMems.find(m => m.id === blindMem.recordId);
+    assert.ok(linkedBlind?.entities?.includes('person:sarah'));
+    assert.ok(linkedBlind?.entities?.includes('health:peanuts'));
+    assert.equal(linkedBlind?.content, 'Severe reaction to legumes like peanuts');
+    const linkedConstraint = allMems.find(m => m.id === constraintMem.recordId);
+    assert.ok(linkedConstraint?.entities?.includes('place:hotels'));
+    assert.equal(linkedConstraint?.content, 'Never spend more than $500 per night on hotels');
     assert.equal(seatMem.evidence?.[0]?.messageId, m1.recordId);
 
     // 2. External synced conversation synthesis stays unreviewed + agent origin (anti-MINJA)

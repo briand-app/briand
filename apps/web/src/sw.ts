@@ -41,3 +41,58 @@ self.addEventListener('message', event => {
   // checks. Initial install naturally activates; updates otherwise remain waiting.
   if (event.data?.type === 'SKIP_WAITING') event.waitUntil(self.skipWaiting());
 });
+
+self.addEventListener('push', event => {
+  let title = 'Briand';
+  let body = 'Open Briand to view this update.';
+  let url = '/?view=activity';
+  let tag = 'briand-update';
+  try {
+    const data = event.data?.json() as { title?: unknown; body?: unknown; url?: unknown; tag?: unknown } | undefined;
+    if (typeof data?.title === 'string' && data.title.trim()) title = data.title.trim().slice(0, 80);
+    if (typeof data?.body === 'string' && data.body.trim()) body = data.body.trim().slice(0, 180);
+    if (typeof data?.url === 'string' && data.url.trim()) {
+      const parsed = new URL(data.url, self.location.origin);
+      if (parsed.origin === self.location.origin) url = parsed.toString();
+    }
+    if (typeof data?.tag === 'string' && data.tag.trim()) tag = data.tag.trim().slice(0, 80);
+  } catch {
+    const rawText = event.data?.text();
+    if (rawText && rawText.trim()) body = rawText.trim().slice(0, 180);
+  }
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      tag,
+      icon: '/apple-touch-icon.png',
+      badge: '/favicon.svg',
+      data: { url },
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const rawUrl = typeof event.notification.data?.url === 'string' ? event.notification.data.url : '/?view=activity';
+  let targetUrl = `${self.location.origin}/?view=activity`;
+  try {
+    const parsed = new URL(rawUrl, self.location.origin);
+    if (parsed.origin === self.location.origin) targetUrl = parsed.toString();
+  } catch {
+    // Fall back to Inbox.
+  }
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clientList => {
+      for (const client of clientList) {
+        if (new URL(client.url).origin === self.location.origin) {
+          await client.focus();
+          if ('navigate' in client) {
+            try { await client.navigate(targetUrl); } catch { /* Ignore cross-state navigation errors. */ }
+          }
+          return;
+        }
+      }
+      return self.clients.openWindow(targetUrl);
+    }),
+  );
+});

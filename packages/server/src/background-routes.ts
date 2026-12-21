@@ -14,6 +14,8 @@ import { connectorLineageGeneration } from '@briand/shared/capability-contract';
 import { MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
 import { issueFileSelectionHandle } from './mcp/file-selection.js';
 import type { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
+import type { WebPushService } from './web-push.js';
+import { ROUTINE_CADENCES, ROUTINE_KINDS } from '@briand/shared/routines';
 
 const string = (value: unknown, label: string, max = 240): string => {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new TurnError(400, `Invalid ${label}.`);
@@ -22,7 +24,7 @@ const string = (value: unknown, label: string, max = 240): string => {
 function exact(body: unknown, fields: string[]): asserts body is Record<string, any> {
   if (!isRecord(body) || Object.keys(body).some(key => !fields.includes(key))) throw new TurnError(400, 'Unsupported request fields.');
 }
-export function createBackgroundRouter(options: { auth: InferenceAuth; workspace: BackgroundWorkspace; changes?: ChangeFeed; oauthIssuer?: OAuthIssuer }): Router {
+export function createBackgroundRouter(options: { auth: InferenceAuth; workspace: BackgroundWorkspace; changes?: ChangeFeed; oauthIssuer?: OAuthIssuer; webPush?: WebPushService }): Router {
   const router = Router();
   const { workspace } = options;
   const owner = (req: Request) => {
@@ -393,6 +395,103 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     exact(req.body, ['memoryId']);
     const memory = await workspace.memoryDream.restoreMemory(owner(req), string(req.body.memoryId, 'memory ID', 200));
     res.json({ memory });
+  });
+  router.get('/routines', (req, res) => {
+    res.json(workspace.routines.list(owner(req)));
+  });
+  router.post('/routines', (req, res) => {
+    exact(req.body, ['name', 'kind', 'prompt', 'cadence', 'hourLocal', 'timeZone', 'modules', 'allowWebSearch', 'stageReviews', 'notifyPush', 'enabled']);
+    const kind = typeof req.body.kind === 'string' && (ROUTINE_KINDS as readonly string[]).includes(req.body.kind) ? req.body.kind : undefined;
+    if (!kind) throw new TurnError(400, 'Choose "briefing" or "watch".');
+    const cadence = typeof req.body.cadence === 'string' && (ROUTINE_CADENCES as readonly string[]).includes(req.body.cadence) ? req.body.cadence : undefined;
+    if (!cadence) throw new TurnError(400, 'Choose a valid cadence.');
+    const routine = workspace.routines.create(owner(req), {
+      name: string(req.body.name, 'routine name', 80),
+      kind: kind as 'briefing' | 'watch',
+      prompt: string(req.body.prompt, 'routine instructions', 2_000),
+      cadence: cadence as 'hourly' | 'every_6h' | 'daily' | 'weekdays' | 'weekly',
+      ...(req.body.hourLocal !== undefined ? { hourLocal: req.body.hourLocal } : {}),
+      ...(req.body.timeZone !== undefined ? { timeZone: req.body.timeZone } : {}),
+      ...(req.body.modules !== undefined ? { modules: req.body.modules } : {}),
+      ...(req.body.allowWebSearch !== undefined ? { allowWebSearch: Boolean(req.body.allowWebSearch) } : {}),
+      ...(req.body.stageReviews !== undefined ? { stageReviews: Boolean(req.body.stageReviews) } : {}),
+      ...(req.body.notifyPush !== undefined ? { notifyPush: Boolean(req.body.notifyPush) } : {}),
+      ...(req.body.enabled !== undefined ? { enabled: Boolean(req.body.enabled) } : {}),
+    });
+    res.status(201).json({ routine });
+  });
+  router.patch('/routines/:id', (req, res) => {
+    exact(req.body, ['name', 'kind', 'prompt', 'cadence', 'hourLocal', 'timeZone', 'modules', 'allowWebSearch', 'stageReviews', 'notifyPush', 'enabled']);
+    const routine = workspace.routines.update(owner(req), string(req.params.id, 'routine ID', 160), req.body);
+    res.json({ routine });
+  });
+  router.delete('/routines/:id', (req, res) => {
+    const deleted = workspace.routines.delete(owner(req), string(req.params.id, 'routine ID', 160));
+    if (!deleted) throw new TurnError(404, 'Routine not found.');
+    res.json({ ok: true });
+  });
+  router.post('/routines/:id/run', (req, res) => {
+    exact(req.body ?? {}, ['requestId']);
+    const requestId = req.body?.requestId !== undefined ? string(req.body.requestId, 'request ID', 160) : `routine-manual-${Date.now()}`;
+    const job = workspace.routines.runNow(owner(req), string(req.params.id, 'routine ID', 160), requestId);
+    res.status(202).json({ job });
+  });
+  router.get('/briefings', (req, res) => {
+    const data = workspace.routines.list(owner(req));
+    res.json({ briefings: data.briefings, unreadCount: data.unreadCount });
+  });
+  router.post('/briefings/:id/read', (req, res) => {
+    const briefing = workspace.routines.markBriefingRead(owner(req), string(req.params.id, 'briefing ID', 160));
+    res.json({ briefing });
+  });
+  router.delete('/briefings/:id', (req, res) => {
+    const deleted = workspace.routines.deleteBriefing(owner(req), string(req.params.id, 'briefing ID', 160));
+    if (!deleted) throw new TurnError(404, 'Briefing not found.');
+    res.json({ ok: true });
+  });
+  router.get('/push/config', (req, res) => {
+    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
+    res.json(options.webPush.getConfig(owner(req)));
+  });
+  router.post('/push/subscribe', async (req, res) => {
+    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
+    exact(req.body, ['endpoint', 'keys', 'label']);
+    if (!isRecord(req.body.keys)) throw new TurnError(400, 'Provide Web Push subscription keys.');
+    try {
+      const subscription = await options.webPush.subscribe(owner(req), {
+        endpoint: req.body.endpoint,
+        keys: { p256dh: req.body.keys.p256dh, auth: req.body.keys.auth },
+        label: req.body.label,
+      });
+      res.status(201).json({ subscription });
+    } catch (error) {
+      throw new TurnError(400, error instanceof Error ? error.message : 'Invalid push subscription.');
+    }
+  });
+  router.delete('/push/subscriptions/:id', (req, res) => {
+    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
+    const deleted = options.webPush.unsubscribe(owner(req), string(req.params.id, 'subscription ID', 160));
+    if (!deleted) throw new TurnError(404, 'Notification device not found.');
+    res.json({ ok: true });
+  });
+  router.put('/push/preferences', (req, res) => {
+    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
+    exact(req.body, ['pushEnabled', 'notifyRoutineBriefing', 'notifyWatchAlert', 'notifyJobNeedsYou', 'notifyAppReady']);
+    for (const key of Object.keys(req.body)) {
+      if (typeof req.body[key] !== 'boolean') throw new TurnError(400, `${key} must be a boolean.`);
+    }
+    const preferences = options.webPush.updatePreferences(owner(req), req.body);
+    res.json({ preferences });
+  });
+  router.post('/push/test', async (req, res) => {
+    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
+    const result = await options.webPush.notifyOwner(owner(req), 'test', {
+      title: 'Briand notifications are on',
+      body: 'You’ll get a nudge here when a routine finishes or a request needs you.',
+      url: '/?view=activity&tab=briefings',
+      tag: 'briand-test',
+    });
+    res.json(result);
   });
   router.use((error: unknown, _req: Request, _res: unknown, next: (error?: unknown) => void) => {
     if (error instanceof JobWaitError) return next(Object.assign(new TurnError(error.status === 'waiting_permission' ? 403 : error.status === 'waiting_configuration' ? 503 : 409, error.message), { code: error.code }));

@@ -168,15 +168,17 @@ export class MemorySemanticIndex {
   }
 
   /**
-   * Ranks candidate memories by cosine similarity to `query` using batched embeddings.
+   * Ranks arbitrary secret-scrubbed `{ id, text }` items (memories, collection records,
+   * or `files/v1` metadata) by cosine similarity to `query` using batched embeddings.
    * Always fails open to `[]` on timeout, abort, entitlement refusal, or provider failure.
    */
-  async rankMemories(input: {
+  async rankItems(input: {
     ownerDid: string;
     query: string;
-    memories: readonly MemoryRecord[];
+    items: ReadonlyArray<{ id: string; text: string }>;
     limit?: number;
     timeoutMs?: number;
+    minCosine?: number;
     signal?: AbortSignal;
   }): Promise<Array<{ id: string; score: number }>> {
     const normalizedQuery = normalizeText(input.query);
@@ -184,23 +186,24 @@ export class MemorySemanticIndex {
       return [];
     }
     if (detectCredentialLeak(normalizedQuery).leaked) return [];
-    if (!input.memories.length || input.signal?.aborted) return [];
+    if (!input.items.length || input.signal?.aborted) return [];
 
     const nowMs = this.now();
-    const limit = Math.max(1, Math.min(input.limit ?? 12, 20));
+    const limit = Math.max(1, Math.min(input.limit ?? 12, 50));
+    const minCosine = input.minCosine ?? this.minCosine;
     const candidates: Array<{ id: string; text: string; key: string; vec?: Float32Array }> = [];
     const seenIds = new Set<string>();
     const uncachedTextToKey = new Map<string, string>();
 
-    for (const mem of input.memories) {
+    for (const item of input.items) {
       if (candidates.length >= MAX_CANDIDATE_MEMORIES) break;
-      if (!mem?.id || seenIds.has(mem.id)) continue;
-      const text = normalizeText(mem.content ?? '');
+      if (!item?.id || seenIds.has(item.id)) continue;
+      const text = normalizeText(item.text ?? '');
       if (!text || detectCredentialLeak(text).leaked) continue;
-      seenIds.add(mem.id);
+      seenIds.add(item.id);
       const key = this.cacheKey(input.ownerDid, text);
       const cached = this.getCached(key, nowMs);
-      candidates.push({ id: mem.id, text, key, vec: cached });
+      candidates.push({ id: item.id, text, key, vec: cached });
       if (!cached && !uncachedTextToKey.has(text)) {
         uncachedTextToKey.set(text, key);
       }
@@ -262,11 +265,33 @@ export class MemorySemanticIndex {
     for (const cand of candidates) {
       if (!cand.vec) continue;
       const score = dot(queryVec, cand.vec);
-      if (score >= this.minCosine) {
+      if (score >= minCosine) {
         scored.push({ id: cand.id, score });
       }
     }
     scored.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
     return scored.slice(0, limit);
+  }
+
+  /**
+   * Ranks candidate memories by cosine similarity to `query` using batched embeddings.
+   * Always fails open to `[]` on timeout, abort, entitlement refusal, or provider failure.
+   */
+  async rankMemories(input: {
+    ownerDid: string;
+    query: string;
+    memories: readonly MemoryRecord[];
+    limit?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<Array<{ id: string; score: number }>> {
+    return this.rankItems({
+      ownerDid: input.ownerDid,
+      query: input.query,
+      items: input.memories.map(m => ({ id: m.id, text: m.content ?? '' })),
+      limit: Math.max(1, Math.min(input.limit ?? 12, 20)),
+      timeoutMs: input.timeoutMs,
+      signal: input.signal,
+    });
   }
 }

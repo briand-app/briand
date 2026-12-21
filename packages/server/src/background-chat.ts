@@ -17,13 +17,26 @@ import { APP_MODEL_VARIANT_ID_PATTERN } from '@briand/shared/app-model-variants'
 import {
   buildMemoryExtractionRequest,
   detectCredentialLeak,
+  fuseRecallRankings,
   isActiveMemory,
+  isTemporallyActive,
   normalizeMemoryRecord,
   parseMemoryCandidates,
-  recallMemories,
+  recallMemoriesDetailed,
   resolveMemorySet,
+  selectCoreMemories,
   type MemoryRecord,
 } from '@briand/shared/memory';
+import { matchesSearchQuery } from '@briand/shared/search-match';
+import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
+import {
+  compareRecordsByTemporalSort,
+  extractRecordTimestampMs,
+  matchesTemporalWindow,
+  parseTemporalBound,
+  type RecordSortOrder,
+} from '@briand/shared/record-temporal';
+import type { MemorySemanticIndex } from './memory-embeddings.js';
 import { extractSessionMarkers } from '@briand/shared/session-markers';
 import { filterPurgedMemories } from '@briand/shared/purge-plan';
 import { isRecord, validRecordParent, canonicalJson } from '@briand/shared/record-schema';
@@ -51,6 +64,12 @@ import { completeDateTimes, knownTimeZone } from './record-repair.js';
 import { validateImportedSchema } from './schema-validation.js';
 import type { AssistantTurnTrace, MemoryExtractTrace, TraceUsage, TurnPassTrace } from '@briand/shared/traces';
 import { errorOrigin } from './error-origin.js';
+import {
+  ROUTINE_CADENCES,
+  ROUTINE_KINDS,
+  type RoutineCadence,
+  type RoutineKind,
+} from '@briand/shared/routines';
 import { GEOCODE_ATTRIBUTION, geocodePublicPlaces, MAX_GEOCODE_QUERIES, MAX_GEOCODE_QUERY_CHARS } from './geocode.js';
 import { writeTrace, writeTraceBestEffort } from './trace-writer.js';
 
@@ -745,7 +764,7 @@ export async function confirmedWatchlistAnswer(symbols: string[], result: unknow
 
 /** All context selection, tools and final writes survive the browser request. */
 export class BackgroundChatService {
-  constructor(private readonly workspace: BackgroundWorkspace, private readonly options: { safety?: Pick<SafetyChecker, 'check'>; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch } = {}) {}
+  constructor(private readonly workspace: BackgroundWorkspace, private readonly options: { safety?: Pick<SafetyChecker, 'check'>; semanticIndex?: MemorySemanticIndex; attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>; imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>; codeSandbox?: CodeSandboxRunner; webFetchTool?: () => InferenceTool; searchTools?: () => readonly InferenceTool[]; geocodeFetch?: typeof fetch } = {}) {}
 
   /** Fast post-turn episodic memory capture: zero-LLM explicit markers always + gated lightweight
    * LLM extraction (disableReasoning) when the user explicitly shares a durable personal preference,
@@ -1590,7 +1609,27 @@ export class BackgroundChatService {
         const allMemories = memoryRows.map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord));
         const suppressed = new Set(purgeRows.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])]).filter((value): value is string => typeof value === 'string'));
         const memories = await filterPurgedMemories(allMemories, suppressed);
-        const recalledUserMemories = recallMemories(input.text, memories, 8, { confirmedOnly: true }).map(memory => ({ id: memory.id, content: memory.content, kind: memory.kind, originClass: memory.originClass, status: memory.status }));
+        const nowIso = new Date().toISOString();
+        let detailedRecall = recallMemoriesDetailed(input.text, memories, 8, { confirmedOnly: true, nowIso });
+        if (this.options.semanticIndex && !context.signal.aborted) {
+          const semCandidates = memories.filter(
+            m => m.status === 'confirmed' && isActiveMemory(m) && isTemporallyActive(m, nowIso) && !detectCredentialLeak(m.content).leaked,
+          );
+          const semHits = await this.options.semanticIndex.rankMemories({
+            ownerDid: owner,
+            query: input.text,
+            memories: semCandidates,
+            limit: 12,
+            timeoutMs: 800,
+            signal: context.signal,
+          });
+          if (semHits.length > 0) {
+            detailedRecall = fuseRecallRankings(detailedRecall.memories, semHits, memories, 8, { nowIso });
+          }
+        }
+        const matchedIds = new Set(detailedRecall.memories.map(m => m.id));
+        const coreMemories = selectCoreMemories(memories, matchedIds, 4, { confirmedOnly: true, nowIso });
+        const recalledUserMemories = [...detailedRecall.memories, ...coreMemories].map(memory => ({ id: memory.id, content: memory.content, kind: memory.kind, originClass: memory.originClass, status: memory.status }));
         state.recalledMemories = recalledUserMemories;
         const recalled: MemoryContext[] = [...recalledUserMemories];
         const readFreshSavedRecords = () => Object.values(state.saves ?? {}).flatMap(save => (save.outcome?.result as { records?: unknown[] })?.records ?? []);
@@ -1972,11 +2011,14 @@ export class BackgroundChatService {
               : !dir.some(entry => entry.bundle.source !== 'catalog');
             return { result: chatModuleDirectory(dir, access.modules ?? [], args), trustedResult };
           }),
-          tool('module_records', 'Read or search an existing collection in the user’s DWN. For a nested path, use the contextId of its parent record. Supports optional case-insensitive text filtering via query and a limit (up to 100). Never call this on an unauthorized collection just to check for duplicates before saving—call records_save directly instead. Only call this on an unauthorized collection when the user explicitly asked to view, search, update, or remove their existing records.', {
+          tool('module_records', 'Read or search an existing collection in the user’s DWN using hybrid keyword + semantic matching and optional date bounds. For a nested path, use the contextId of its parent record. Never call this on an unauthorized collection just to check for duplicates before saving—call records_save directly instead. Only call this on an unauthorized collection when the user explicitly asked to view, search, update, or remove their existing records.', {
             module: { type: 'string' },
             path: { type: 'string' },
             parentContextId: { type: 'string' },
-            query: { type: 'string', maxLength: 300, description: 'Optional case-insensitive substring filter over record fields.' },
+            query: { type: 'string', maxLength: 300, description: 'Optional keyword or natural-language semantic search query over records.' },
+            since: { type: 'string', maxLength: 64, description: 'Optional inclusive lower date bound (YYYY-MM-DD or ISO-8601).' },
+            until: { type: 'string', maxLength: 64, description: 'Optional inclusive upper date bound (YYYY-MM-DD or ISO-8601).' },
+            sort: { type: 'string', enum: ['recent', 'oldest'], description: 'Optional chronological sort order (undated records last).' },
             limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum matching records to return (default 25).' },
           }, ['module', 'path'], async args => {
             const module = String(args.module), pathName = String(args.path);
@@ -1985,11 +2027,54 @@ export class BackgroundChatService {
               return { result: { status: 'unknown_collection', message: 'Choose a collection from module_directory.' } };
             }
             if (!validRecordParent(pathName, args.parentContextId)) return { result: { status: 'parent_required', message: 'Select the parent record using module_records.' } };
-            const queryText = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+            const sinceBound = parseTemporalBound(args.since, 'start');
+            if (!sinceBound.ok) return { result: { status: 'invalid_arguments', message: sinceBound.message } };
+            const untilBound = parseTemporalBound(args.until, 'end');
+            if (!untilBound.ok) return { result: { status: 'invalid_arguments', message: untilBound.message } };
+            if (sinceBound.ms !== undefined && untilBound.ms !== undefined && sinceBound.ms > untilBound.ms) {
+              return { result: { status: 'invalid_arguments', message: 'since must be earlier than or equal to until.' } };
+            }
+            const sort: RecordSortOrder | undefined = args.sort === 'recent' || args.sort === 'oldest' ? args.sort : undefined;
+            const queryText = typeof args.query === 'string' ? args.query.trim() : '';
             const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.max(1, Math.min(100, args.limit)) : 25;
             try {
               const records = await this.workspace.capture.records(owner, module, pathName, context, undefined, args.parentContextId as string | undefined);
-              const matched = queryText ? records.filter(row => JSON.stringify(row.data).toLowerCase().includes(queryText)) : records;
+              const windowed = records.filter(row =>
+                matchesTemporalWindow(
+                  extractRecordTimestampMs(row.data, row.updatedAt),
+                  sinceBound.ms,
+                  untilBound.ms,
+                ),
+              );
+              let matched = queryText
+                ? windowed.filter(row => matchesSearchQuery(queryText, [JSON.stringify(row.data)]))
+                : windowed;
+              if (queryText && this.options.semanticIndex && windowed.length > 0 && !context.signal.aborted) {
+                const items = windowed
+                  .slice(0, 150)
+                  .map(row => ({
+                    id: row.id,
+                    text: summarizeRecordForEmbedding({ protocol: module, path: pathName, data: row.data }, item.bundle.label),
+                  }))
+                  .filter(entry => entry.text.length > 0);
+                if (items.length > 0) {
+                  const semHits = await this.options.semanticIndex.rankItems({
+                    ownerDid: owner,
+                    query: queryText,
+                    items,
+                    limit: Math.max(limit, 12),
+                    minCosine: 0.30,
+                    timeoutMs: 800,
+                    signal: context.signal,
+                  });
+                  if (semHits.length > 0) {
+                    matched = fuseRecordRankings(matched, semHits, windowed, windowed.length);
+                  }
+                }
+              }
+              if (sort) {
+                matched = [...matched].sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
+              }
               return { result: { records: matched.slice(0, limit), total: matched.length, collectionTotal: records.length, incomplete: matched.length > limit } };
             } catch (error) {
               if (!(error instanceof JobWaitError)) throw error;
@@ -1998,6 +2083,67 @@ export class BackgroundChatService {
                 result: {
                   status: error.status,
                   message: `${item.bundle.label} is not authorized in the user’s wallet yet. If you only wanted to check for duplicates before saving new records, proceed with records_save directly—Briand will show your results and proposed records first, ask for wallet access only if the user approves, and deduplicate automatically before writing. Otherwise, briefly explain inline in your reply why you need access to ${item.bundle.label} so the user understands before clicking Allow access.`,
+                },
+              };
+            }
+          }),
+          tool('files_search', 'Search metadata (name, mediaType, description, notes, tags) for files saved in the user’s Enbox Files collection using keyword and semantic matching. Never reads raw file bytes.', {
+            query: { type: 'string', maxLength: 300, description: 'Optional keyword or natural-language search query over file metadata.' },
+            limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum files to return (default 15).' },
+          }, [], async args => {
+            const queryText = typeof args.query === 'string' ? args.query.trim() : '';
+            const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.max(1, Math.min(50, args.limit)) : 15;
+            try {
+              const rows = await this.workspace.capture.records(owner, FILES_PROTOCOL_URI, 'file', context);
+              let matched = queryText
+                ? rows.filter(row => matchesSearchQuery(queryText, [summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'), JSON.stringify(row.data)]))
+                : rows;
+              if (queryText && this.options.semanticIndex && rows.length > 0 && !context.signal.aborted) {
+                const items = rows
+                  .slice(0, 150)
+                  .map(row => ({
+                    id: row.id,
+                    text: summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'),
+                  }))
+                  .filter(entry => entry.text.length > 0);
+                if (items.length > 0) {
+                  const semHits = await this.options.semanticIndex.rankItems({
+                    ownerDid: owner,
+                    query: queryText,
+                    items,
+                    limit: Math.max(limit, 12),
+                    minCosine: 0.30,
+                    timeoutMs: 800,
+                    signal: context.signal,
+                  });
+                  if (semHits.length > 0) {
+                    matched = fuseRecordRankings(matched, semHits, rows, rows.length);
+                  }
+                }
+              }
+              return {
+                result: {
+                  files: matched.slice(0, limit).map(row => ({
+                    recordId: row.id,
+                    name: typeof row.data.name === 'string' ? row.data.name : undefined,
+                    mediaType: typeof row.data.mediaType === 'string' ? row.data.mediaType : undefined,
+                    byteLength: typeof row.data.byteLength === 'number' ? row.data.byteLength : undefined,
+                    description: typeof row.data.description === 'string' ? row.data.description : undefined,
+                    notes: typeof row.data.notes === 'string' ? row.data.notes : undefined,
+                    tags: Array.isArray(row.data.tags) ? row.data.tags : undefined,
+                    updatedAt: row.updatedAt,
+                  })),
+                  total: matched.length,
+                  collectionTotal: rows.length,
+                },
+              };
+            } catch (error) {
+              if (!(error instanceof JobWaitError)) throw error;
+              waits.push(error);
+              return {
+                result: {
+                  status: error.status,
+                  message: 'Files is not authorized in the user’s wallet yet. Briefly explain inline why you need access to Files before the user approves.',
                 },
               };
             }
@@ -2577,6 +2723,79 @@ export class BackgroundChatService {
               };
             },
           ),
+          tool('routines_list', 'List the user’s scheduled proactive routines (briefings and condition watches) and recent briefing headlines.', {}, [], async () => {
+            const { routines, briefings, unreadCount } = this.workspace.routines.list(owner);
+            return {
+              result: {
+                routines,
+                unreadCount,
+                recentBriefings: briefings.slice(0, 8).map(b => ({
+                  id: b.id,
+                  routineId: b.routineId,
+                  routineName: b.routineName,
+                  kind: b.kind,
+                  triggered: b.triggered,
+                  headline: b.headline,
+                  summary: b.summary,
+                  createdAt: b.createdAt,
+                  readAt: b.readAt,
+                })),
+              },
+            };
+          }),
+          tool('routine_save', 'Create or update a proactive scheduled briefing or condition watch routine (e.g. "Every weekday at 8am, review my Events and Tasks and write me a brief"). Routines read data, optionally check the web, deliver Inbox briefings + push notifications, and can optionally stage Inbox review cards — they never auto-write collections silently.', {
+            routineId: { type: 'string', maxLength: 160, description: 'Existing routine ID when updating an existing routine.' },
+            name: { type: 'string', minLength: 1, maxLength: 80, description: 'Short routine title.' },
+            kind: { type: 'string', enum: [...ROUTINE_KINDS], description: '"briefing" always posts a summary; "watch" alerts only when the condition matches.' },
+            prompt: { type: 'string', minLength: 5, maxLength: 2000, description: 'Instructions for what the routine should check and summarize.' },
+            cadence: { type: 'string', enum: [...ROUTINE_CADENCES], description: 'How often the routine runs.' },
+            hourLocal: { type: 'integer', minimum: 0, maximum: 23, description: 'Local hour (0–23) for daily/weekdays/weekly routines.' },
+            timeZone: { type: 'string', maxLength: 64, description: 'IANA time zone (e.g. America/New_York).' },
+            modules: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 2048 }, description: 'Optional collection module URIs to inspect.' },
+            allowWebSearch: { type: 'boolean', description: 'Allow read-only web search/fetch during runs.' },
+            stageReviews: { type: 'boolean', description: 'Allow proposing Inbox review cards (never auto-writes).' },
+            notifyPush: { type: 'boolean', description: 'Send a Web Push notification when triggered.' },
+            enabled: { type: 'boolean', description: 'Whether the schedule is active.' },
+          }, ['name', 'kind', 'prompt', 'cadence'], async args => {
+            const routineId = typeof args.routineId === 'string' && args.routineId.trim() ? args.routineId.trim() : undefined;
+            const kind = (ROUTINE_KINDS as readonly string[]).includes(String(args.kind)) ? (args.kind as RoutineKind) : 'briefing';
+            const cadence = (ROUTINE_CADENCES as readonly string[]).includes(String(args.cadence)) ? (args.cadence as RoutineCadence) : 'daily';
+            const timeZone = typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone.trim() : knownTimeZone(input.timeZone);
+            const saved = routineId
+              ? this.workspace.routines.update(owner, routineId, {
+                  name: String(args.name),
+                  kind,
+                  prompt: String(args.prompt),
+                  cadence,
+                  ...(args.hourLocal !== undefined ? { hourLocal: Number(args.hourLocal) } : {}),
+                  ...(timeZone ? { timeZone } : {}),
+                  ...(Array.isArray(args.modules) ? { modules: args.modules as string[] } : {}),
+                  ...(typeof args.allowWebSearch === 'boolean' ? { allowWebSearch: args.allowWebSearch } : {}),
+                  ...(typeof args.stageReviews === 'boolean' ? { stageReviews: args.stageReviews } : {}),
+                  ...(typeof args.notifyPush === 'boolean' ? { notifyPush: args.notifyPush } : {}),
+                  ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+                })
+              : this.workspace.routines.create(owner, {
+                  name: String(args.name),
+                  kind,
+                  prompt: String(args.prompt),
+                  cadence,
+                  ...(args.hourLocal !== undefined ? { hourLocal: Number(args.hourLocal) } : {}),
+                  ...(timeZone ? { timeZone } : {}),
+                  ...(Array.isArray(args.modules) ? { modules: args.modules as string[] } : {}),
+                  allowWebSearch: args.allowWebSearch === true,
+                  stageReviews: args.stageReviews === true,
+                  notifyPush: args.notifyPush !== false,
+                  enabled: args.enabled !== false,
+                });
+            return { result: { status: routineId ? 'updated' : 'created', routine: saved } };
+          }),
+          tool('routine_delete', 'Delete one of the user’s scheduled routines.', {
+            routineId: { type: 'string', minLength: 1, maxLength: 160 },
+          }, ['routineId'], async args => {
+            const deleted = this.workspace.routines.delete(owner, String(args.routineId).trim());
+            return { result: { status: deleted ? 'deleted' : 'not_found' } };
+          }),
           tool('apps_list', 'List the user’s personal apps, their current version IDs, and confirmed published URLs.', {}, [], async () => ({ result: { apps: (await this.workspace.apps(owner)).apps.map(app => ({ appId: app.appId, name: app.name, currentVersion: app.currentVersion, publishedVersion: app.publishedVersion, publishedUrl: app.publishedUrl })) } })),
           tool('app_build', 'Build a preview that helps the user accomplish a task with their selected collections. The builder can choose the task from the module definitions. Pass any specific requirements the user gave in request. Omit modules to reuse the last confirmed save. Omit writeModules to let the builder choose the minimum access its workflow needs. Use [] if the user wants a read-only app. The app requests access when its user connects a wallet.', { request: { type: 'string', maxLength: MAX_APP_REQUEST_LENGTH }, modules: { type: 'array', minItems: 1, items: { type: 'string' } }, writeModules: { type: 'array', items: { type: 'string' } }, appId: { type: 'string' }, publish: { type: 'boolean' } }, [], async args => {
             const appCtx = await hasAppBuildContext();
@@ -3927,6 +4146,10 @@ export class BackgroundChatService {
             case 'generate_image': return 'Generating image';
             case 'attachment_inspect': return 'Inspecting attached file';
             case 'files_save_attachment': return 'Saving file to Enbox Files';
+            case 'files_search': return 'Searching your files';
+            case 'routines_list': return 'Checking your routines';
+            case 'routine_save': return 'Saving routine';
+            case 'routine_delete': return 'Removing routine';
             case 'notebook_read': return 'Reading Notebook';
             case 'notebook_write': return 'Updating Notebook';
             case 'geocode_places': return 'Locating venues';

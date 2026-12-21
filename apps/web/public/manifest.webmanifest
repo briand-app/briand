@@ -1,0 +1,21 @@
+{
+  "name": "Briand — your AI sidekick",
+  "short_name": "Briand",
+  "description": "Briand remembers what matters, stores your data in your own Enbox Node, and builds personal tools from it.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fbf8f2",
+  "theme_color": "#fbf8f2",
+  "icons": [
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

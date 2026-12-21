@@ -4,7 +4,7 @@ import type { WebSource } from './web-sources.js';
 /** Public job contract. Queue leases and sealed inputs never cross this boundary. */
 export const BACKGROUND_JOB_KINDS = [
   'assistant.turn', 'capture.records', 'capture.undo', 'apps.suggest', 'apps.build',
-  'apps.publish', 'apps.refresh', 'conversation.sync', 'memory.propose', 'memory.dream', 'records.read', 'module.access',
+  'apps.publish', 'apps.refresh', 'conversation.sync', 'memory.propose', 'memory.dream', 'routine.run', 'records.read', 'module.access',
 ] as const;
 export type BackgroundJobKind = typeof BACKGROUND_JOB_KINDS[number];
 export type BackgroundJobStatus =

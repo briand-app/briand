@@ -13,6 +13,15 @@ import {
   type BackgroundJobStatus,
   type BackgroundSchedule,
 } from '@briand/shared/background-jobs';
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  MAX_BRIEFINGS_PER_OWNER,
+  MAX_PUSH_SUBSCRIPTIONS_PER_OWNER,
+  type NotificationPreferences,
+  type PushSubscriptionPublic,
+  type RoutineBriefing,
+  type RoutineDefinition,
+} from '@briand/shared/routines';
 import { sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
 import type { ModuleOverlapDraft } from '@briand/shared/module-decision';
@@ -143,6 +152,39 @@ export class BackgroundJobLedger {
         created_at INTEGER NOT NULL,
         PRIMARY KEY(owner_did, job_id, retry_key),
         FOREIGN KEY(job_id) REFERENCES background_jobs(id)
+      );
+      CREATE TABLE IF NOT EXISTS background_routines (
+        id TEXT PRIMARY KEY,
+        owner_did TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS background_routines_owner ON background_routines(owner_did, created_at);
+      CREATE TABLE IF NOT EXISTS background_routine_briefings (
+        id TEXT PRIMARY KEY,
+        owner_did TEXT NOT NULL,
+        routine_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        read_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS background_briefings_owner ON background_routine_briefings(owner_did, created_at DESC);
+      CREATE TABLE IF NOT EXISTS background_push_subscriptions (
+        id TEXT PRIMARY KEY,
+        owner_did TEXT NOT NULL,
+        endpoint_hash TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(owner_did, endpoint_hash)
+      );
+      CREATE INDEX IF NOT EXISTS background_push_owner ON background_push_subscriptions(owner_did);
+      CREATE TABLE IF NOT EXISTS background_notification_prefs (
+        owner_did TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
       );
     `);
     // Parent IDs were formerly kept only in the encrypted payload. New builds
@@ -1007,16 +1049,20 @@ export class BackgroundJobLedger {
     if (!row) return undefined;
     return this.unseal(owner, row.id, 'schedule', row.payload).input;
   }
-  upsertSchedule(input: { ownerDid: string; id: string; kind: BackgroundJobKind; title: string; input: unknown; intervalMs: number; enabled: boolean }): BackgroundSchedule {
+  upsertSchedule(input: { ownerDid: string; id: string; kind: BackgroundJobKind; title: string; input: unknown; intervalMs: number; enabled: boolean; nextRunAt?: number }): BackgroundSchedule {
     boundedText(input.ownerDid, 'owner', 2048); boundedText(input.id, 'schedule ID', 160); boundedText(input.title, 'schedule title', 160);
     if (!input.ownerDid.startsWith('did:') || !BACKGROUND_JOB_KINDS.includes(input.kind) || !Number.isSafeInteger(input.intervalMs) || input.intervalMs < 60_000 || input.intervalMs > 31 * 86400_000) throw new BackgroundJobError('Invalid refresh schedule.', 'INVALID_SCHEDULE');
     return this.transaction(() => {
       const existing = this.db.prepare('SELECT * FROM background_schedules WHERE id=?').get(input.id) as Row | undefined;
       if (existing && existing.owner_did !== input.ownerDid) throw new BackgroundJobError('Schedule not found.', 'SCHEDULE_NOT_FOUND', 404);
       const now = this.now();
+      const nextRunAt =
+        typeof input.nextRunAt === 'number' && Number.isFinite(input.nextRunAt) && input.nextRunAt > 0
+          ? Math.floor(input.nextRunAt)
+          : now + input.intervalMs;
       this.db.prepare(`INSERT INTO background_schedules(id,owner_did,kind,payload,interval_ms,enabled,next_run_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,payload=excluded.payload,interval_ms=excluded.interval_ms,enabled=excluded.enabled,next_run_at=excluded.next_run_at,updated_at=excluded.updated_at`)
-        .run(input.id, input.ownerDid, input.kind, this.seal(input.ownerDid, input.id, 'schedule', { title: input.title, input: input.input }), input.intervalMs, input.enabled ? 1 : 0, now + input.intervalMs, existing?.created_at ?? now, now);
+        .run(input.id, input.ownerDid, input.kind, this.seal(input.ownerDid, input.id, 'schedule', { title: input.title, input: input.input }), input.intervalMs, input.enabled ? 1 : 0, nextRunAt, existing?.created_at ?? now, now);
       return this.listSchedules(input.ownerDid).find(schedule => schedule.id === input.id)!;
     });
   }
@@ -1026,6 +1072,264 @@ export class BackgroundJobLedger {
   }
   deleteSchedule(owner: string, id: string): void {
     this.db.prepare('DELETE FROM background_schedules WHERE owner_did=? AND id=?').run(owner, id);
+  }
+
+  // ─── Encrypted Routines, Briefings & Web Push Subscriptions ───
+  listRoutines(owner: string): RoutineDefinition[] {
+    const rows = this.db
+      .prepare('SELECT * FROM background_routines WHERE owner_did=? ORDER BY created_at, id')
+      .all(owner) as Row[];
+    return rows.map(row => this.unseal(owner, row.id, 'routine', row.payload) as RoutineDefinition);
+  }
+  getRoutine(owner: string, id: string): RoutineDefinition | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM background_routines WHERE owner_did=? AND id=?')
+      .get(owner, id) as Row | undefined;
+    return row ? (this.unseal(owner, row.id, 'routine', row.payload) as RoutineDefinition) : undefined;
+  }
+  upsertRoutine(owner: string, routine: RoutineDefinition): RoutineDefinition {
+    boundedText(owner, 'owner', 2048);
+    boundedText(routine.id, 'routine ID', 160);
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT owner_did, created_at FROM background_routines WHERE id=?')
+        .get(routine.id) as { owner_did?: string; created_at?: number } | undefined;
+      if (existing && existing.owner_did !== owner) {
+        throw new BackgroundJobError('Routine not found.', 'ROUTINE_NOT_FOUND', 404);
+      }
+      const now = this.now();
+      const createdMs = existing?.created_at ?? (Date.parse(routine.createdAt) || now);
+      const stored: RoutineDefinition = { ...routine, createdAt: iso(createdMs), updatedAt: iso(now) };
+      this.db
+        .prepare(
+          `INSERT INTO background_routines(id, owner_did, enabled, payload, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, payload=excluded.payload, updated_at=excluded.updated_at`,
+        )
+        .run(routine.id, owner, stored.enabled ? 1 : 0, this.seal(owner, routine.id, 'routine', stored), createdMs, now);
+      return stored;
+    });
+  }
+  deleteRoutine(owner: string, id: string, scheduleId?: string): boolean {
+    return this.transaction(() => {
+      const res = this.db.prepare('DELETE FROM background_routines WHERE owner_did=? AND id=?').run(owner, id);
+      if (scheduleId) {
+        this.db.prepare('DELETE FROM background_schedules WHERE owner_did=? AND id=?').run(owner, scheduleId);
+      }
+      return Number(res.changes ?? 0) > 0;
+    });
+  }
+
+  listBriefings(owner: string, limit = MAX_BRIEFINGS_PER_OWNER): RoutineBriefing[] {
+    const capped = Math.max(1, Math.min(MAX_BRIEFINGS_PER_OWNER, Math.floor(limit)));
+    const rows = this.db
+      .prepare('SELECT * FROM background_routine_briefings WHERE owner_did=? ORDER BY created_at DESC, id DESC LIMIT ?')
+      .all(owner, capped) as Row[];
+    return rows.map(row => {
+      const data = this.unseal(owner, row.id, 'briefing', row.payload) as RoutineBriefing;
+      return row.read_at ? { ...data, readAt: iso(Number(row.read_at)) } : data;
+    });
+  }
+  saveBriefing(owner: string, briefing: RoutineBriefing): RoutineBriefing {
+    boundedText(owner, 'owner', 2048);
+    boundedText(briefing.id, 'briefing ID', 160);
+    return this.transaction(() => {
+      const createdMs = Date.parse(briefing.createdAt) || this.now();
+      const stored: RoutineBriefing = { ...briefing, createdAt: iso(createdMs) };
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO background_routine_briefings(id, owner_did, routine_id, payload, read_at, created_at)
+           VALUES(?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          stored.id,
+          owner,
+          stored.routineId,
+          this.seal(owner, stored.id, 'briefing', stored),
+          stored.readAt ? Date.parse(stored.readAt) || null : null,
+          createdMs,
+        );
+      const stale = this.db
+        .prepare(
+          `SELECT id FROM background_routine_briefings WHERE owner_did=? ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?`,
+        )
+        .all(owner, MAX_BRIEFINGS_PER_OWNER) as Array<{ id: string }>;
+      for (const row of stale) {
+        this.db.prepare('DELETE FROM background_routine_briefings WHERE owner_did=? AND id=?').run(owner, row.id);
+      }
+      return stored;
+    });
+  }
+  markBriefingRead(owner: string, id: string): RoutineBriefing | undefined {
+    return this.transaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM background_routine_briefings WHERE owner_did=? AND id=?')
+        .get(owner, id) as Row | undefined;
+      if (!row) return undefined;
+      const now = row.read_at ? Number(row.read_at) : this.now();
+      if (!row.read_at) {
+        this.db
+          .prepare('UPDATE background_routine_briefings SET read_at=? WHERE owner_did=? AND id=?')
+          .run(now, owner, id);
+      }
+      const data = this.unseal(owner, row.id, 'briefing', row.payload) as RoutineBriefing;
+      return { ...data, readAt: iso(now) };
+    });
+  }
+  deleteBriefing(owner: string, id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM background_routine_briefings WHERE owner_did=? AND id=?')
+      .run(owner, id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private pushEndpointHash(owner: string, endpoint: string): string {
+    return createHmac('sha256', this.key).update(`push\0${owner}\0${endpoint}`).digest('hex');
+  }
+  listPushSubscriptions(owner: string): Array<{
+    id: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    label: string;
+    endpointHost: string;
+    createdAt: string;
+    lastDeliveredAt?: string;
+    lastError?: string;
+  }> {
+    const rows = this.db
+      .prepare('SELECT * FROM background_push_subscriptions WHERE owner_did=? ORDER BY created_at DESC, id DESC')
+      .all(owner) as Row[];
+    return rows.map(row => this.unseal(owner, row.id, 'push-sub', row.payload));
+  }
+  listPublicPushSubscriptions(owner: string): PushSubscriptionPublic[] {
+    return this.listPushSubscriptions(owner).map(sub => ({
+      id: sub.id,
+      label: sub.label,
+      endpointHost: sub.endpointHost,
+      createdAt: sub.createdAt,
+      ...(sub.lastDeliveredAt ? { lastDeliveredAt: sub.lastDeliveredAt } : {}),
+      ...(sub.lastError ? { lastError: sub.lastError } : {}),
+    }));
+  }
+  upsertPushSubscription(
+    owner: string,
+    sub: {
+      id: string;
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+      label: string;
+      endpointHost: string;
+    },
+  ): PushSubscriptionPublic {
+    boundedText(owner, 'owner', 2048);
+    boundedText(sub.endpoint, 'push endpoint', 2048);
+    const endpointHash = this.pushEndpointHash(owner, sub.endpoint);
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT id, created_at FROM background_push_subscriptions WHERE owner_did=? AND endpoint_hash=?')
+        .get(owner, endpointHash) as { id: string; created_at: number } | undefined;
+      const now = this.now();
+      const id = existing?.id ?? sub.id;
+      const createdMs = existing?.created_at ?? now;
+      if (!existing) {
+        const countRow = this.db
+          .prepare('SELECT COUNT(*) AS count FROM background_push_subscriptions WHERE owner_did=?')
+          .get(owner) as { count: number };
+        if (Number(countRow.count) >= MAX_PUSH_SUBSCRIPTIONS_PER_OWNER) {
+          throw new BackgroundJobError(
+            `You can register up to ${MAX_PUSH_SUBSCRIPTIONS_PER_OWNER} notification devices. Remove an old device first.`,
+            'PUSH_SUBSCRIPTION_LIMIT',
+            409,
+          );
+        }
+      }
+      const stored = {
+        id,
+        endpoint: sub.endpoint,
+        p256dh: sub.p256dh,
+        auth: sub.auth,
+        label: sub.label.slice(0, 80) || 'Browser device',
+        endpointHost: sub.endpointHost.slice(0, 120),
+        createdAt: iso(createdMs),
+      };
+      this.db
+        .prepare(
+          `INSERT INTO background_push_subscriptions(id, owner_did, endpoint_hash, payload, created_at, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?)
+           ON CONFLICT(owner_did, endpoint_hash) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+        )
+        .run(id, owner, endpointHash, this.seal(owner, id, 'push-sub', stored), createdMs, now);
+      return {
+        id: stored.id,
+        label: stored.label,
+        endpointHost: stored.endpointHost,
+        createdAt: stored.createdAt,
+      };
+    });
+  }
+  updatePushSubscriptionDelivery(
+    owner: string,
+    id: string,
+    update: { lastDeliveredAt?: string; lastError?: string | null },
+  ): void {
+    this.transaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM background_push_subscriptions WHERE owner_did=? AND id=?')
+        .get(owner, id) as Row | undefined;
+      if (!row) return;
+      const current = this.unseal(owner, row.id, 'push-sub', row.payload);
+      const next = {
+        ...current,
+        ...(update.lastDeliveredAt ? { lastDeliveredAt: update.lastDeliveredAt } : {}),
+      };
+      if (update.lastError === null) delete next.lastError;
+      else if (typeof update.lastError === 'string') next.lastError = update.lastError.slice(0, 160);
+      this.db
+        .prepare('UPDATE background_push_subscriptions SET payload=?, updated_at=? WHERE owner_did=? AND id=?')
+        .run(this.seal(owner, id, 'push-sub', next), this.now(), owner, id);
+    });
+  }
+  deletePushSubscription(owner: string, id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM background_push_subscriptions WHERE owner_did=? AND id=?')
+      .run(owner, id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getNotificationPreferences(owner: string): NotificationPreferences {
+    const row = this.db
+      .prepare('SELECT payload FROM background_notification_prefs WHERE owner_did=?')
+      .get(owner) as { payload: string } | undefined;
+    if (!row) return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+    const stored = this.unseal(owner, 'notification-prefs', 'prefs', row.payload) as Partial<NotificationPreferences>;
+    return {
+      pushEnabled: typeof stored?.pushEnabled === 'boolean' ? stored.pushEnabled : DEFAULT_NOTIFICATION_PREFERENCES.pushEnabled,
+      notifyRoutineBriefing: typeof stored?.notifyRoutineBriefing === 'boolean' ? stored.notifyRoutineBriefing : DEFAULT_NOTIFICATION_PREFERENCES.notifyRoutineBriefing,
+      notifyWatchAlert: typeof stored?.notifyWatchAlert === 'boolean' ? stored.notifyWatchAlert : DEFAULT_NOTIFICATION_PREFERENCES.notifyWatchAlert,
+      notifyJobNeedsYou: typeof stored?.notifyJobNeedsYou === 'boolean' ? stored.notifyJobNeedsYou : DEFAULT_NOTIFICATION_PREFERENCES.notifyJobNeedsYou,
+      notifyAppReady: typeof stored?.notifyAppReady === 'boolean' ? stored.notifyAppReady : DEFAULT_NOTIFICATION_PREFERENCES.notifyAppReady,
+    };
+  }
+  setNotificationPreferences(owner: string, patch: Partial<NotificationPreferences>): NotificationPreferences {
+    boundedText(owner, 'owner', 2048);
+    return this.transaction(() => {
+      const current = this.getNotificationPreferences(owner);
+      const next: NotificationPreferences = {
+        pushEnabled: typeof patch.pushEnabled === 'boolean' ? patch.pushEnabled : current.pushEnabled,
+        notifyRoutineBriefing: typeof patch.notifyRoutineBriefing === 'boolean' ? patch.notifyRoutineBriefing : current.notifyRoutineBriefing,
+        notifyWatchAlert: typeof patch.notifyWatchAlert === 'boolean' ? patch.notifyWatchAlert : current.notifyWatchAlert,
+        notifyJobNeedsYou: typeof patch.notifyJobNeedsYou === 'boolean' ? patch.notifyJobNeedsYou : current.notifyJobNeedsYou,
+        notifyAppReady: typeof patch.notifyAppReady === 'boolean' ? patch.notifyAppReady : current.notifyAppReady,
+      };
+      this.db
+        .prepare(
+          `INSERT INTO background_notification_prefs(owner_did, payload, updated_at) VALUES(?, ?, ?)
+           ON CONFLICT(owner_did) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+        )
+        .run(owner, this.seal(owner, 'notification-prefs', 'prefs', next), this.now());
+      return next;
+    });
   }
   enqueueDueSchedules(): number {
     return this.transaction(() => {

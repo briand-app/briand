@@ -79,6 +79,8 @@ export interface MemoryRecord {
   salience?: number;
   /** Optional MemDream lexical recall index terms (sanitized, lowercase). */
   keywords?: string[];
+  /** Optional canonical entity links (e.g. "person:sarah", "place:miami", "project:briand"). */
+  entities?: string[];
   /** Optional ISO-8601 expiration timestamp for time-bounded facts. */
   expiresAt?: string;
   /** Trace ID of the dream consolidation cycle that last created or updated this memory. */
@@ -356,6 +358,28 @@ export function sanitizeMemoryKeywords(raw: unknown): string[] | undefined {
   return out.length ? out : undefined;
 }
 
+export function sanitizeMemoryEntities(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s:._-]+/gu, '')
+      .replace(/\s+/g, '-')
+      .replace(/:+/g, ':')
+      .replace(/^[:._-]+|[:._-]+$/g, '')
+      .slice(0, 60);
+    if (cleaned.length < 2 || seen.has(cleaned) || detectCredentialLeak(cleaned).leaked) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= 12) break;
+  }
+  return out.length ? out : undefined;
+}
+
 const ARCHIVE_REASONS = new Set<MemoryArchiveReason>(['expired', 'merged', 'reconciled']);
 
 /** Normalizes legacy flat memory records seamlessly into confirmed user memories
@@ -378,6 +402,7 @@ export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): Normal
     typeof record.sourceMessageId === 'string' ? record.sourceMessageId : undefined,
   );
   const keywords = sanitizeMemoryKeywords(record.keywords);
+  const entities = sanitizeMemoryEntities(record.entities);
   const salience =
     typeof record.salience === 'number' && Number.isFinite(record.salience)
       ? Math.max(0, Math.min(1, Number(record.salience.toFixed(3))))
@@ -394,6 +419,7 @@ export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): Normal
     ...(slotKey ? { slotKey } : { slotKey: undefined }),
     evidence,
     ...(keywords ? { keywords } : { keywords: undefined }),
+    ...(entities ? { entities } : { entities: undefined }),
     ...(salience !== undefined ? { salience } : { salience: undefined }),
     ...(archiveReason ? { archiveReason } : { archiveReason: undefined }),
     ...(validProvenance ? { provenance: validProvenance } : {}),
@@ -582,7 +608,7 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
   query: string,
   memories: readonly T[],
   limit = 8,
-  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean; nowIso?: string },
+  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean; nowIso?: string; conceptBoost?: boolean },
 ): RecallMemoriesResult<T> {
   const boundedLimit = Math.max(0, Math.min(limit, 20));
   if (boundedLimit === 0) {
@@ -600,10 +626,11 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
     : resolvedBase;
   const terms = new Set(words(query));
   const termStems = new Set([...terms].map(stemWord));
-  const queryConcepts = conceptClustersForTokens(terms);
   const generalRecall = /\b(remember|know)\b.{0,30}\b(me|myself|about me)\b/i.test(query);
   const nowMs = options?.nowIso ? Date.parse(options.nowIso) : NaN;
   const hasNowMs = Number.isFinite(nowMs);
+  const enableConceptBoost = options?.conceptBoost ?? hasNowMs;
+  const queryConcepts = enableConceptBoost ? conceptClustersForTokens(terms) : new Set<string>();
 
   const scored = resolved
     .map((memory, index) => {
@@ -625,6 +652,14 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
       if (Array.isArray(memory.keywords)) {
         for (const kw of memory.keywords) {
           for (const token of words(kw.replace(/[:._-]+/g, ' '))) {
+            keywordTokens.add(token);
+            keywordStems.add(stemWord(token));
+          }
+        }
+      }
+      if (Array.isArray(memory.entities)) {
+        for (const ent of memory.entities) {
+          for (const token of words(ent.replace(/[:._-]+/g, ' '))) {
             keywordTokens.add(token);
             keywordStems.add(stemWord(token));
           }
@@ -833,7 +868,7 @@ export function recallMemories<T extends MemoryRecord>(
   query: string,
   memories: T[],
   limit = 8,
-  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean; nowIso?: string },
+  options?: { alreadyResolved?: boolean; confirmedOnly?: boolean; nowIso?: string; conceptBoost?: boolean },
 ): T[] {
   return recallMemoriesDetailed(query, memories, limit, options).memories;
 }

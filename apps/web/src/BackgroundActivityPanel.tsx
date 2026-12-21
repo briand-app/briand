@@ -13,6 +13,7 @@ import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
 import { AppBuildCard } from './ContextApp';
 import { BriandMark } from './BriandMark';
 import { jobStep } from './job-progress';
+import { RoutinesPanel } from './RoutinesPanel';
 import { useSharedReceipts } from './workspace-stores';
 import { errorText, isEntitlementErrorCode } from './ui';
 import './background-workspace.css';
@@ -54,6 +55,38 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
   const [receiptDetail, setReceiptDetail] = useState<ReceiptDetailResponse | null>(null);
   const [receiptLoading, setReceiptLoading] = useState(Boolean(receiptId));
   const [receiptMissing, setReceiptMissing] = useState(false);
+  const [inboxTab, setInboxTab] = useState<'activity' | 'briefings'>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('tab') === 'briefings' ? 'briefings' : 'activity';
+    } catch {
+      return 'activity';
+    }
+  });
+  const [unreadBriefings, setUnreadBriefings] = useState(0);
+  useEffect(() => {
+    if (!connected || !ownerDid || jobId || receiptId) {
+      setUnreadBriefings(0);
+      return;
+    }
+    const fetchUnread = () => {
+      void backgroundApi<{ unreadCount: number }>('/briefings')
+        .then(res => setUnreadBriefings(Number(res.unreadCount) || 0))
+        .catch(() => {});
+    };
+    fetchUnread();
+    return watchChanges(ownerDid, 'routines', fetchUnread);
+  }, [connected, ownerDid, jobId, receiptId]);
+  const switchInboxTab = (tab: 'activity' | 'briefings') => {
+    setInboxTab(tab);
+    try {
+      const url = new URL(window.location.href);
+      if (tab === 'briefings') url.searchParams.set('tab', 'briefings');
+      else url.searchParams.delete('tab');
+      window.history.replaceState({}, '', url.toString());
+    } catch {
+      // Ignore history API restrictions.
+    }
+  };
   const loadFocusedReceipt = useCallback(async () => {
     if (!receiptId || !connected || !ownerDid) return;
     setReceiptLoading(true);
@@ -219,7 +252,42 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
   const isInitialLoading = (loadingJobs || loadingReviews) && !jobs.length && !reviews.length && !jobError && !reviewError;
   // "Caught up" only when nothing anywhere on this page is waiting for you.
   const showEmpty = !isInitialLoading && !actionable.length && !recentVisible.length && !jobError && (!!jobId || !reviews.length && !memories.length && !legacyOpen);
-  return <section className="background-page" aria-label="Background activity"><header className="background-heading"><div>{jobId && <button className="background-back" onClick={onBack}><ArrowLeft size={15}/> All activity</button>}<h1>{jobId ? 'Your request' : 'Inbox'}</h1>{!jobId && <p>Approvals, items to review, and active background work.</p>}</div></header>
+  return <section className="background-page" aria-label="Background activity"><header className="background-heading"><div>{jobId && <button className="background-back" onClick={onBack}><ArrowLeft size={15}/> All activity</button>}<h1>{jobId ? 'Your request' : 'Inbox'}</h1>{!jobId && <p>Approvals, proactive briefings, routines, and active background work.</p>}</div></header>
+    {!jobId && (
+      <div className="inbox-mode-tabs" role="tablist" aria-label="Inbox sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={inboxTab === 'activity'}
+          className={`inbox-mode-tab${inboxTab === 'activity' ? ' is-active' : ''}`}
+          onClick={() => switchInboxTab('activity')}
+        >
+          Activity
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={inboxTab === 'briefings'}
+          className={`inbox-mode-tab${inboxTab === 'briefings' ? ' is-active' : ''}`}
+          onClick={() => switchInboxTab('briefings')}
+        >
+          Briefings &amp; Routines
+          {unreadBriefings > 0 && <span className="count alert-pill">{unreadBriefings}</span>}
+        </button>
+      </div>
+    )}
+    {!jobId && inboxTab === 'briefings' && (
+      <RoutinesPanel ownerDid={ownerDid} connected={connected} onUnreadChange={setUnreadBriefings} />
+    )}
+    {(jobId || inboxTab === 'activity') && <>
+    {!jobId && unreadBriefings > 0 && (
+      <div className="routines-unread-banner">
+        <span>{unreadBriefings} unread {unreadBriefings === 1 ? 'briefing' : 'briefings'} from your routines.</span>
+        <button type="button" className="button secondary small" onClick={() => switchInboxTab('briefings')}>
+          Open briefings
+        </button>
+      </div>
+    )}
     {(error || receiptsError || jobError || reviewError) && <p className="background-error" role="alert">{error || receiptsError || jobError || reviewError}</p>}
     {isInitialLoading && <div className="background-empty" role="status"><BriandMark thinking size={72}/><p>{jobId ? 'Loading request…' : 'Loading your inbox…'}</p></div>}
     {(reviews.length > 0 || !jobId && memories.length > 0) && <section className="review-section"><h2>Needs your review</h2>{reviewRequests(reviews).map(group => <ReviewRequest key={group[0].jobId} reviews={group} onDecided={decided}/>)}{!jobId && memories.map(memory => <article className="capture-review-card" key={memory.id}><div><span className="background-status">Suggested memory</span><p>{memory.content}</p></div><div className="review-actions"><button className="button primary" disabled={!!busy} onClick={() => void act(memory.id, async () => { await onConfirmMemory?.(memory); })}>Confirm</button><button className="button secondary" disabled={!!busy} onClick={() => void act(memory.id, async () => { await onDismissMemory?.(memory); })}>Dismiss</button></div></article>)}</section>}
@@ -236,5 +304,6 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
     })}</div></details>}
     {!jobId && activityLogJobs.length > 0 && <details className="legacy-review"><summary>Activity log ({activityLogJobs.length})</summary><div className="background-job-list">{activityLogJobs.slice(0, 40).map(renderJob)}</div></details>}
     {!jobId && legacy && legacyOpen && <details className="legacy-review" open={legacyExpanded} onToggle={event => setLegacyExpanded(event.currentTarget.open)}><summary>From connected tools and earlier sessions</summary>{legacy}</details>}
+    </>}
   </section>;
 }

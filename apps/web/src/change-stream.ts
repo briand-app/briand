@@ -1,8 +1,8 @@
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { backgroundApi, openChangeStream } from './background-client';
 
-/** Gateway state a view can watch: jobs, the connector queue, reviews, save receipts, apps, or the module directory. */
-export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps' | 'directory';
+/** Gateway state a view can watch: jobs, the connector queue, reviews, save receipts, apps, the module directory, or routines. */
+export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps' | 'directory' | 'routines';
 /**
  * What a change carried: the jobs that changed, or the reviews now waiting. Undefined means
  * "read the endpoint": the data was too large, not in the Gateway's memory, or possibly
@@ -11,7 +11,7 @@ export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps
 export type ChangeDetail = { jobs?: BackgroundJob[]; reviews?: unknown[] } | undefined;
 type Listener = (detail: ChangeDetail) => void;
 
-const TOPICS: readonly ChangeTopic[] = ['jobs', 'connectors', 'reviews', 'receipts', 'apps', 'directory'];
+const TOPICS: readonly ChangeTopic[] = ['jobs', 'connectors', 'reviews', 'receipts', 'apps', 'directory', 'routines'];
 /** Only while the stream is down (visible tabs only): a cheap check for job events, and the connector queue. */
 const FALLBACK_MS = { jobs: 3000, connectors: 6000 } as const;
 /** The Gateway pings every 25 s; silence this long means the connection is dead. */

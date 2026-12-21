@@ -45,7 +45,9 @@ const FAST_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.suggest', 'apps.
 const BUILD_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.build'];
 /** Memory dreaming runs in its own lowest-priority lane (global concurrency 1) so it never blocks interactive work. */
 const DREAM_JOB_KINDS: readonly BackgroundJobKind[] = ['memory.dream'];
-type RunnerLane = 'main' | 'passive' | 'app-fast' | 'app-build' | 'dream';
+/** Proactive routines & watches run in a dedicated single-concurrency lane. */
+const ROUTINE_JOB_KINDS: readonly BackgroundJobKind[] = ['routine.run'];
+type RunnerLane = 'main' | 'passive' | 'app-fast' | 'app-build' | 'dream' | 'routine';
 
 const DEFAULT_JOB_TIMEOUT_MS = 3 * 60_000;
 const KIND_TIMEOUT_MS: Partial<Record<BackgroundJobKind, number>> = {
@@ -57,6 +59,7 @@ const KIND_TIMEOUT_MS: Partial<Record<BackgroundJobKind, number>> = {
   'apps.refresh': 3 * 60_000,
   'memory.propose': 2 * 60_000,
   'memory.dream': 6 * 60_000,
+  'routine.run': 3 * 60_000,
 };
 
 /** Runs bounded concurrent jobs across accounts in dedicated lanes (interactive/main, fast app ops, and slow app builds),
@@ -99,12 +102,13 @@ export class BackgroundJobRunner {
       try { this.ledger.enqueuePendingFollowups(); }
       catch { this.options.onDiagnostic?.({ code: 'BACKGROUND_OUTBOX_UNAVAILABLE' }); }
       const kinds = [...this.handlers.keys()];
-      const mainKinds = kinds.filter(kind => !APP_JOB_KINDS.includes(kind) && !DREAM_JOB_KINDS.includes(kind));
+      const mainKinds = kinds.filter(kind => !APP_JOB_KINDS.includes(kind) && !DREAM_JOB_KINDS.includes(kind) && !ROUTINE_JOB_KINDS.includes(kind));
       const interactiveKinds = mainKinds.filter(kind => kind === 'assistant.turn');
       const passiveKinds = mainKinds.filter(kind => kind !== 'assistant.turn');
       const fastAppKinds = kinds.filter(kind => FAST_APP_JOB_KINDS.includes(kind));
       const buildAppKinds = kinds.filter(kind => BUILD_APP_JOB_KINDS.includes(kind));
       const dreamKinds = kinds.filter(kind => DREAM_JOB_KINDS.includes(kind));
+      const routineKinds = kinds.filter(kind => ROUTINE_JOB_KINDS.includes(kind));
       try {
         this.fill(interactiveKinds, this.concurrency, 'main', interactiveKinds);
         this.fill(passiveKinds, Math.max(2, Math.floor(this.concurrency / 2)), 'passive', passiveKinds);
@@ -118,6 +122,9 @@ export class BackgroundJobRunner {
       try {
         this.fill(dreamKinds, 1, 'dream', dreamKinds);
       } catch { this.options.onDiagnostic?.({ code: 'BACKGROUND_DREAM_QUEUE_UNAVAILABLE' }); }
+      try {
+        this.fill(routineKinds, 1, 'routine', routineKinds);
+      } catch { this.options.onDiagnostic?.({ code: 'BACKGROUND_ROUTINE_QUEUE_UNAVAILABLE' }); }
     } finally { this.ticking = false; }
   }
   /** Starts jobs of one lane until its limit is reached or nothing is due. */

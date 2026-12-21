@@ -1,6 +1,6 @@
 import express, {type Request,type Response,type NextFunction} from 'express';
 import { dirname, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
@@ -28,6 +28,8 @@ import type { MemorySemanticIndex } from './memory-embeddings.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import { MIN_DREAM_CREDITS_MICROS } from './memory-dream-service.js';
+import { MIN_ROUTINE_CREDITS_MICROS } from './routine-service.js';
+import { WebPushService } from './web-push.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { ChangeFeed } from './change-feed.js';
 import type { AppPublisher } from './microapp-service.js';
@@ -40,7 +42,7 @@ import { buildAccountOverview } from './account-overview.js';
 import { FeedbackValidationError, type FeedbackStore } from './feedback-store.js';
 import { OnboardingHandoffError, OnboardingStorageHandoffStore } from './onboarding-handoff.js';
 
-export interface AppOptions { auth:InferenceAuth; inference?:InferenceProvider; safety?:SafetyChecker; protectedValues?:string[]; origin?:string; production?:boolean; turns?:InferenceTurns; searchTools?:()=>readonly InferenceTool[]; webFetchTool?:()=>InferenceTool; codeSandbox?:CodeSandboxRunner; usageLedger?:UsageLedger; semanticIndex?:MemorySemanticIndex; attachmentAnalyzer?:Pick<AttachmentAnalyzer,'analyze'>; imageGenerator?:Pick<ImageGenerator,'model'|'generate'>; speechTranscriber?:Pick<SpeechTranscriptionProvider,'transcribe'>; speechSynthesizer?:Pick<SpeechSynthesisProvider,'model'|'defaultVoice'|'voices'|'synthesize'>; fleetLedger?:FleetLedger; coordinator?:CloudCoordinator; machineProvisioner?:MachineProvisioner; oauthIssuer?:OAuthIssuer; oauthMasterKey?:string; oauthDbPath?:string; publicIssuerUrl?:string; walletConnectUrl?:string; walletOrigins?:readonly string[]; defaultDwnEndpoints?:readonly string[]; didResolver?:ConnectAuthenticationResolver; didDhtNetwork?:DidDhtNetworkConfig; dwnRpcClient?:EnboxRpc; appPublisher?:AppPublisher; dataSources?:AppDataSources; appModelVariants?:readonly AppModelVariant[]; entitlementLedger?:EntitlementLedger; blindTokenVerifier?:BriandBlindTokenVerifier; feedbackStore?:FeedbackStore; adminRouter?:express.Router; adminOrigins?:readonly string[]; adminHost?:string; adminHtmlPath?:string; webDistDir?:string; provider?:'cloudflare'|'local'; mintUrl?:string; dwnEastUrl?:string; dwnWestUrl?:string; dwnEastAdminToken?:string; dwnWestAdminToken?:string; onStateDirty?:()=>void; onStateFlush?:()=>Promise<void>; syntheticSmokeActors?:readonly string[]; telemetryHeartbeatMs?:number }
+export interface AppOptions { auth:InferenceAuth; inference?:InferenceProvider; safety?:SafetyChecker; protectedValues?:string[]; origin?:string; production?:boolean; turns?:InferenceTurns; searchTools?:()=>readonly InferenceTool[]; webFetchTool?:()=>InferenceTool; codeSandbox?:CodeSandboxRunner; usageLedger?:UsageLedger; semanticIndex?:MemorySemanticIndex; vapidPublicKey?:string; vapidPrivateKey?:string; vapidSubject?:string; webPush?:WebPushService; attachmentAnalyzer?:Pick<AttachmentAnalyzer,'analyze'>; imageGenerator?:Pick<ImageGenerator,'model'|'generate'>; speechTranscriber?:Pick<SpeechTranscriptionProvider,'transcribe'>; speechSynthesizer?:Pick<SpeechSynthesisProvider,'model'|'defaultVoice'|'voices'|'synthesize'>; fleetLedger?:FleetLedger; coordinator?:CloudCoordinator; machineProvisioner?:MachineProvisioner; oauthIssuer?:OAuthIssuer; oauthMasterKey?:string; oauthDbPath?:string; publicIssuerUrl?:string; walletConnectUrl?:string; walletOrigins?:readonly string[]; defaultDwnEndpoints?:readonly string[]; didResolver?:ConnectAuthenticationResolver; didDhtNetwork?:DidDhtNetworkConfig; dwnRpcClient?:EnboxRpc; appPublisher?:AppPublisher; dataSources?:AppDataSources; appModelVariants?:readonly AppModelVariant[]; entitlementLedger?:EntitlementLedger; blindTokenVerifier?:BriandBlindTokenVerifier; feedbackStore?:FeedbackStore; adminRouter?:express.Router; adminOrigins?:readonly string[]; adminHost?:string; adminHtmlPath?:string; webDistDir?:string; provider?:'cloudflare'|'local'; mintUrl?:string; dwnEastUrl?:string; dwnWestUrl?:string; dwnEastAdminToken?:string; dwnWestAdminToken?:string; onStateDirty?:()=>void; onStateFlush?:()=>Promise<void>; syntheticSmokeActors?:readonly string[]; telemetryHeartbeatMs?:number }
 const text=(value:unknown,label:string,max=32000)=>{if(typeof value!=='string'||!value.trim()||value.length>max)throw new TurnError(400,`${label} must contain 1–${max} characters.`);return value;};
 const exact=(value:Record<string,unknown>,keys:string[])=>{if(Object.keys(value).some(key=>!keys.includes(key)))throw new TurnError(400,'Unsupported request fields.');};
 function contextInput(value:Record<string,unknown>):{messages:ChatMessage[];memories:MemoryContext[];coordinate:boolean}{
@@ -89,7 +91,7 @@ const errorMessage=(error:unknown,expandedSecrets:readonly string[]=[])=>error i
 
 /** No DWN, wallet delegate, filesystem persistence or user-record API lives here.
  * The browser supplies bounded untrusted context and owns every data operation. */
-export function createApp({auth,inference,safety,protectedValues,origin,production=false,turns=new InferenceTurns(),searchTools,webFetchTool,codeSandbox,usageLedger,semanticIndex,attachmentAnalyzer,imageGenerator,speechTranscriber,speechSynthesizer,fleetLedger,coordinator:passedCoordinator,machineProvisioner,oauthIssuer,oauthMasterKey,oauthDbPath,publicIssuerUrl,walletConnectUrl,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,appPublisher,dataSources,appModelVariants,entitlementLedger,blindTokenVerifier,feedbackStore,adminRouter,adminOrigins,adminHost,adminHtmlPath,webDistDir=resolve('apps/web/dist'),provider,mintUrl,dwnEastUrl,dwnWestUrl,dwnEastAdminToken,dwnWestAdminToken,onStateDirty,onStateFlush,syntheticSmokeActors,telemetryHeartbeatMs}:AppOptions){
+export function createApp({auth,inference,safety,protectedValues,origin,production=false,turns=new InferenceTurns(),searchTools,webFetchTool,codeSandbox,usageLedger,semanticIndex,vapidPublicKey,vapidPrivateKey,vapidSubject,webPush:passedWebPush,attachmentAnalyzer,imageGenerator,speechTranscriber,speechSynthesizer,fleetLedger,coordinator:passedCoordinator,machineProvisioner,oauthIssuer,oauthMasterKey,oauthDbPath,publicIssuerUrl,walletConnectUrl,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,appPublisher,dataSources,appModelVariants,entitlementLedger,blindTokenVerifier,feedbackStore,adminRouter,adminOrigins,adminHost,adminHtmlPath,webDistDir=resolve('apps/web/dist'),provider,mintUrl,dwnEastUrl,dwnWestUrl,dwnEastAdminToken,dwnWestAdminToken,onStateDirty,onStateFlush,syntheticSmokeActors,telemetryHeartbeatMs}:AppOptions){
  const management = new WorkspaceManagementVerifier({ rpc: dwnRpcClient, didResolver, didDhtNetwork, defaultDwnEndpoints, production });
  auth.configureManagementVerifier((owner, grantId) => management.check(owner, grantId));
  const app=express();app.disable('x-powered-by');app.enable('case sensitive routing');
@@ -153,7 +155,32 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
       }
     }
   : undefined;
- const backgroundWorkspace = new BackgroundWorkspace(coordinator, { connectorAccess: activeOAuthIssuer.connectController, inference, safety, attachmentAnalyzer, imageGenerator, codeSandbox: activeCodeSandbox, webFetchTool: activeWebFetchTool, searchTools, publisher: appPublisher, dataSources, requireSafety: production, dataSourceUrl: publicIssuerUrl ? `${publicIssuerUrl.replace(/\/+$/, '')}/api/app-data` : undefined, appModelVariants, canRunDream });
+ const siteOrigin = configuredOrigins.includes('https://briand.app') ? 'https://briand.app' : configuredOrigins.includes('https://briand.pages.dev') ? 'https://briand.pages.dev' : configuredOrigins[0] ?? (production ? 'https://briand.app' : 'http://localhost:5173');
+ const vapidSecret =
+  typeof coordinator.deriveBackgroundSecret === 'function'
+   ? coordinator.deriveBackgroundSecret('briand-web-push-vapid-v1')
+   : createHash('sha256').update(activeOAuthIssuer.deriveSecret('briand-web-push-vapid-v1'), 'utf8').digest();
+ const webPush = passedWebPush ?? new WebPushService({
+  jobs: coordinator.jobs,
+  vapidSecret,
+  vapidPublicKey,
+  vapidPrivateKey,
+  vapidSubject,
+  siteOrigin,
+ });
+ const canRunRoutine = entitlementLedger
+  ? (ownerDid: string): boolean => {
+      try {
+        const spent = usageLedger?.accountSpentMicros(ownerDid) ?? 0;
+        const st = entitlementLedger.getAccountStatus(ownerDid, spent, false);
+        if (!st.entitlementsEnforced) return true;
+        return !st.suspended && st.vmSeatActive && st.llmRemainingMicros >= MIN_ROUTINE_CREDITS_MICROS;
+      } catch {
+        return false;
+      }
+    }
+  : undefined;
+ const backgroundWorkspace = new BackgroundWorkspace(coordinator, { connectorAccess: activeOAuthIssuer.connectController, inference, safety, semanticIndex, webPush, attachmentAnalyzer, imageGenerator, codeSandbox: activeCodeSandbox, webFetchTool: activeWebFetchTool, searchTools, publisher: appPublisher, dataSources, requireSafety: production, dataSourceUrl: publicIssuerUrl ? `${publicIssuerUrl.replace(/\/+$/, '')}/api/app-data` : undefined, appModelVariants, canRunDream, canRunRoutine });
  app.locals.backgroundWorkspace = backgroundWorkspace;
  backgroundWorkspace.start();
  app.locals.oauthIssuer=activeOAuthIssuer;
@@ -164,10 +191,41 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   jobs:(owner,ids)=>ids.length?{jobs:ids.flatMap(id=>{try{return[coordinator.jobs.get(owner,id)];}catch{return[];}})}:undefined,
   reviews:owner=>{const reviews=backgroundWorkspace.cachedReviews(owner);return reviews?{reviews}:undefined;},
  });
+ const notifiedJobTransitions=new Map<string,number>();
+ const shouldNotifyJob=(key:string)=>{
+  const now=Date.now();
+  if(notifiedJobTransitions.size>2000){for(const[k,exp]of notifiedJobTransitions)if(exp<now)notifiedJobTransitions.delete(k);}
+  if((notifiedJobTransitions.get(key)??0)>now)return false;
+  notifiedJobTransitions.set(key,now+6*60*60_000);
+  return true;
+ };
  const stopChanges=[
-  coordinator.jobs.changes.add((owner,id)=>changes.notify(owner,'jobs',id)),
+  coordinator.jobs.changes.add((owner,id)=>{
+   changes.notify(owner,'jobs',id);
+   if(!id)return;
+   try{
+    const job=coordinator.jobs.get(owner,id);
+    if(job.kind==='routine.run')return;
+    const dedupeKey=`${job.id}:${job.status}:${job.stage}`;
+    if((job.status==='waiting_permission'||job.status==='waiting_review')&&shouldNotifyJob(dedupeKey)){
+     void webPush.notifyOwner(owner,'job_needs_you',{
+      title:job.status==='waiting_permission'?'Wallet access needed':'Needs your review',
+      body:`${job.title||'A request'} is waiting in Briand Inbox.`,
+      url:`/?view=activity&job=${encodeURIComponent(job.id)}`,
+      tag:`job-${job.id}`,
+     });
+    }else if((job.kind==='apps.build'||job.kind==='apps.publish')&&job.status==='succeeded'&&shouldNotifyJob(dedupeKey)){
+     void webPush.notifyOwner(owner,'app_ready',{
+      title:job.kind==='apps.publish'?'Your app is live':'Your app is ready',
+      body:`${job.title||'Personal app'} finished in Briand.`,
+      url:`/?view=apps`,
+      tag:`app-${job.id}`,
+     });
+    }
+   }catch{/* Best-effort push notification; never disrupt job events. */}
+  }),
   activeOAuthIssuer.connectController.changes.add(owner=>changes.notify(owner,'connectors')),
-  backgroundWorkspace.listingChanges.add((owner,topic)=>changes.notify(owner,topic as 'reviews'|'receipts'|'apps'|'directory')),
+  backgroundWorkspace.listingChanges.add((owner,topic)=>changes.notify(owner,topic as 'reviews'|'receipts'|'apps'|'directory'|'routines')),
  ];
  // Called first on shutdown: open streams would otherwise hold the server's drain open.
  app.locals.closeChanges=()=>{changes.close();for(const stop of stopChanges.splice(0))stop();};
@@ -499,8 +557,7 @@ export function createApp({auth,inference,safety,protectedValues,origin,producti
   res.json(await dataSources.readCapability(text(req.body.token,'Source capability',33000),text(req.body.sourceId,'Source ID',40),req.body.parameters));
  });
  app.use('/api/fleet',createFleetRouter({auth,coordinator}));
- app.use('/api/background',createBackgroundRouter({auth,workspace:backgroundWorkspace,changes,oauthIssuer:activeOAuthIssuer}));
- const siteOrigin = configuredOrigins.includes('https://briand.app') ? 'https://briand.app' : configuredOrigins.includes('https://briand.pages.dev') ? 'https://briand.pages.dev' : configuredOrigins[0] ?? (production ? 'https://briand.app' : 'http://localhost:5173');
+ app.use('/api/background',createBackgroundRouter({auth,workspace:backgroundWorkspace,changes,oauthIssuer:activeOAuthIssuer,webPush}));
   mcpRegistry=mountRemoteMcpAndOAuthRoutes(app,{auth,oauthIssuer:activeOAuthIssuer,safety,semanticIndex,siteOrigin,walletOrigins,defaultDwnEndpoints,didResolver,didDhtNetwork,dwnRpcClient,enclaveReadExecutor:coordinator,background:backgroundWorkspace,isAllowedOrigin,onStateDirty,syntheticSmokeActors,telemetryHeartbeatMs});
  stopChanges.push(mcpRegistry.staging.changes.add(owner=>changes.notify(owner,'connectors')));
  app.locals.mcpRegistry=mcpRegistry;

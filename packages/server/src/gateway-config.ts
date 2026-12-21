@@ -55,6 +55,9 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
       env.ENBOX_EMBEDDING_MODEL === 'off'
         ? null
         : (env.ENBOX_EMBEDDING_MODEL || 'openai/text-embedding-3-small'),
+    vapidPublicKey: (env.ENBOX_VAPID_PUBLIC_KEY || '').trim(),
+    vapidPrivateKey: (env.ENBOX_VAPID_PRIVATE_KEY || '').trim(),
+    vapidSubject: (env.ENBOX_VAPID_SUBJECT || '').trim() || 'mailto:notifications@briand.app',
     usageDatabase,
     entitlementsDatabase,
     entitlementsEnforced: env.ENBOX_ENTITLEMENTS_ENFORCED === 'true',

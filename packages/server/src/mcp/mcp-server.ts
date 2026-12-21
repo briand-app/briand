@@ -48,6 +48,7 @@ import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { findSearchMatchOffset, matchesSearchQuery } from '@briand/shared/search-match';
+import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import {
   compareRecordsByTemporalSort,
   extractRecordTimestampMs,
@@ -5158,15 +5159,40 @@ export class MemoryMcpServer {
           };
         });
         const hasTemporalFilter = sinceBound.ms !== undefined || untilBound.ms !== undefined;
-        let filteredRows = scrubbedRows.filter(r => {
-          const matchesQ = !effectiveQ || JSON.stringify(r.data).toLowerCase().includes(effectiveQ);
-          const matchesWindow = matchesTemporalWindow(
+        const windowedRows = scrubbedRows.filter(r =>
+          matchesTemporalWindow(
             extractRecordTimestampMs(r.data, r.updatedAt),
             sinceBound.ms,
             untilBound.ms,
-          );
-          return matchesQ && matchesWindow;
-        });
+          ),
+        );
+        let filteredRows = effectiveQ
+          ? windowedRows.filter(r => matchesSearchQuery(effectiveQ, [JSON.stringify(r.data)]))
+          : windowedRows;
+        if (effectiveQ && this.options.semanticIndex && windowedRows.length > 0 && !options.signal?.aborted) {
+          const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+          const items = windowedRows
+            .slice(0, 150)
+            .map(r => ({
+              id: r.id,
+              text: summarizeRecordForEmbedding({ protocol, path: r.path, data: r.data }, bundleLabel),
+            }))
+            .filter(entry => entry.text.length > 0);
+          if (items.length > 0) {
+            const semHits = await this.options.semanticIndex.rankItems({
+              ownerDid: entry.ownerDid,
+              query: effectiveQ,
+              items,
+              limit: Math.max(limit, 12),
+              minCosine: 0.30,
+              timeoutMs: 800,
+              signal: options.signal,
+            });
+            if (semHits.length > 0) {
+              filteredRows = fuseRecordRankings(filteredRows, semHits, windowedRows, windowedRows.length);
+            }
+          }
+        }
         if (!hasTemporalFilter && filteredRows.length === 0 && scrubbedRows.length > 0 && scrubbedRows.length <= limit && offset === 0) {
           filteredRows = scrubbedRows;
         }
@@ -5635,13 +5661,38 @@ export class MemoryMcpServer {
                     }
                     collectionsScanned += 1;
                     const rows = rawRows.map(r => this.attachRecordCitation(toMcpRecordDto(r)));
-                    let kept = 0;
-                    for (const row of rows) {
-                      if (kept >= 8) break;
+                    let matchedRows = rows.filter(row => {
                       const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
-                      if (!matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)])) {
-                        continue;
+                      return matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)]);
+                    });
+                    if (matchedRows.length < 4 && this.options.semanticIndex && rows.length > 0 && !budgetAbort.signal.aborted && this.now() < deadlineMs) {
+                      const items = rows
+                        .slice(0, 150)
+                        .map(row => ({
+                          id: row.id,
+                          text: summarizeRecordForEmbedding({ protocol, path: row.path, data: row.data }, bundleLabel),
+                        }))
+                        .filter(item => item.text.length > 0);
+                      if (items.length > 0) {
+                        const semHits = await raceWithAbort(
+                          this.options.semanticIndex.rankItems({
+                            ownerDid: entry.ownerDid,
+                            query,
+                            items,
+                            limit: 8,
+                            minCosine: 0.30,
+                            timeoutMs: Math.max(50, Math.min(800, deadlineMs - this.now())),
+                            signal: budgetAbort.signal,
+                          }),
+                          budgetAbort.signal,
+                        ).catch(() => [] as Array<{ id: string; score: number }>);
+                        if (semHits.length > 0) {
+                          matchedRows = fuseRecordRankings(matchedRows, semHits, rows, 8);
+                        }
                       }
+                    }
+                    for (const row of matchedRows.slice(0, 8)) {
+                      const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
                       perCollectionHits[idx].push({
                         id: encodeSearchRecordId(this.options.store, entry, protocol, row.path, row.id, row.parentContextId),
                         title: clipText(title, 120),
@@ -5652,7 +5703,6 @@ export class MemoryMcpServer {
                             parentContextId: row.parentContextId,
                           }),
                       });
-                      kept += 1;
                     }
                   } else {
                     collectionsPartial += 1;
@@ -5679,6 +5729,66 @@ export class MemoryMcpServer {
                 if (results.length >= 20) break;
                 const hit = bucket[round];
                 if (hit) pushResult(hit);
+              }
+            }
+
+            // Also search `files/v1` metadata (never raw bytes) when authorized.
+            if (authorized?.has(FILES_PROTOCOL_URI) && results.length < 20 && !budgetAbort.signal.aborted && this.now() < deadlineMs) {
+              try {
+                let fileRows: Array<{ id: string; protocol: string; path: string; parentContextId?: string; data: Record<string, unknown>; citationUrl?: string }> = [];
+                if (this.options.background) {
+                  const res = await raceWithAbort(
+                    this.readRecords(entry, FILES_PROTOCOL_URI, 'file', { query, limit: 8 }, false, effectiveScopes, budgetAbort.signal),
+                    budgetAbort.signal,
+                  );
+                  if ('records' in res && Array.isArray(res.records)) {
+                    fileRows = res.records as typeof fileRows;
+                  }
+                } else if (entry.allowedProtocols.includes(FILES_PROTOCOL_URI) && this.options.store.listModuleRecords) {
+                  const rawFiles = await raceWithAbort(
+                    this.options.store.listModuleRecords(FILES_PROTOCOL_URI, 'file'),
+                    budgetAbort.signal,
+                  );
+                  const dtoFiles = rawFiles.map(r => this.attachRecordCitation(toMcpRecordDto(r)));
+                  let matchedFiles = dtoFiles.filter(row =>
+                    matchesSearchQuery(query, [summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'), JSON.stringify(row.data)]),
+                  );
+                  if (matchedFiles.length < 4 && this.options.semanticIndex && dtoFiles.length > 0 && !budgetAbort.signal.aborted && this.now() < deadlineMs) {
+                    const items = dtoFiles
+                      .slice(0, 150)
+                      .map(row => ({ id: row.id, text: summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files') }))
+                      .filter(item => item.text.length > 0);
+                    if (items.length > 0) {
+                      const semHits = await raceWithAbort(
+                        this.options.semanticIndex.rankItems({
+                          ownerDid: entry.ownerDid,
+                          query,
+                          items,
+                          limit: 6,
+                          minCosine: 0.30,
+                          timeoutMs: Math.max(50, Math.min(800, deadlineMs - this.now())),
+                          signal: budgetAbort.signal,
+                        }),
+                        budgetAbort.signal,
+                      ).catch(() => [] as Array<{ id: string; score: number }>);
+                      if (semHits.length > 0) {
+                        matchedFiles = fuseRecordRankings(matchedFiles, semHits, dtoFiles, 6);
+                      }
+                    }
+                  }
+                  fileRows = matchedFiles.slice(0, 6);
+                }
+                for (const row of fileRows) {
+                  if (results.length >= 20) break;
+                  const title = (typeof row.data.name === 'string' && row.data.name.trim()) || recordTitle(row.data) || 'Saved file';
+                  pushResult({
+                    id: encodeSearchRecordId(this.options.store, entry, FILES_PROTOCOL_URI, 'file', row.id, row.parentContextId),
+                    title: clipText(title, 120),
+                    url: row.citationUrl || recordCitationUrl(this.site(), FILES_PROTOCOL_URI, row.id, { path: 'file', parentContextId: row.parentContextId }),
+                  });
+                }
+              } catch {
+                // Fail open: file metadata search never breaks unified search coverage.
               }
             }
           }
