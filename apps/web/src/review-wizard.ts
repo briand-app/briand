@@ -1,4 +1,4 @@
-import type { CaptureReview, CaptureValidationIssue } from '@briand/shared/workspace-protocol';
+import type { CaptureReview, CaptureUncertainField, CaptureValidationIssue } from '@briand/shared/workspace-protocol';
 import type { JsonSchema } from '@briand/shared/json-schema';
 import { displayValue, humanize, isTechnicalField } from '@briand/shared/record-display';
 
@@ -8,6 +8,7 @@ export interface ReviewDraftState {
   recordId?: string;
   parentContextId?: string;
   fileLinks?: Record<string, { kind: 'file' | 'attachment'; recordId: string; name?: string }>;
+  keepOriginalFiles?: boolean;
   allFields: boolean;
   showAllSummary?: boolean;
 }
@@ -41,6 +42,10 @@ export function reviewValidationIssues(review: CaptureReview): CaptureValidation
   return [];
 }
 
+export function reviewUncertainFields(review: CaptureReview): CaptureUncertainField[] {
+  return Array.isArray(review.candidate.uncertainFields) ? review.candidate.uncertainFields : [];
+}
+
 export function reviewHasSchemaIssue(review: CaptureReview): boolean {
   return reviewValidationIssues(review).length > 0 || /schema|Correct the/i.test(review.reason);
 }
@@ -53,7 +58,7 @@ export function reviewNeedsChoice(review: CaptureReview, draft?: Pick<ReviewDraf
 }
 
 export function reviewNeedsAttention(review: CaptureReview, draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>): boolean {
-  return reviewHasSchemaIssue(review) || reviewNeedsChoice(review, draft) || review.candidate.operation === 'delete';
+  return reviewHasSchemaIssue(review) || reviewUncertainFields(review).length > 0 || reviewNeedsChoice(review, draft) || review.candidate.operation === 'delete';
 }
 
 /**
@@ -124,6 +129,7 @@ export function canOneClickSaveAll(
   return selected.every(review =>
     review.candidate.operation !== 'delete'
     && !reviewHasSchemaIssue(review)
+    && reviewUncertainFields(review).length === 0
     && !reviewNeedsChoice(review, drafts[review.reviewId]),
   );
 }
@@ -136,6 +142,8 @@ export function reviewBadges(
   const badges: ReviewBadge[] = [];
   const fixCount = reviews.filter(reviewHasSchemaIssue).length;
   if (fixCount > 0) badges.push({ label: fixCount === 1 ? 'Needs 1 fix' : `Needs ${fixCount} fixes`, tone: 'warn' });
+  const uncertainCount = reviews.reduce((sum, r) => sum + reviewUncertainFields(r).length, 0);
+  if (uncertainCount > 0) badges.push({ label: 'Check details', tone: 'warn' });
   if (reviews.some(r => reviewNeedsChoice(r, drafts[r.reviewId]))) badges.push({ label: 'Choose match', tone: 'warn' });
   if (reviews.some(r => r.candidate.operation === 'delete')) badges.push({ label: 'Delete', tone: 'danger' });
   if (reviews.some(r => /sensitive/i.test(r.reason))) badges.push({ label: 'Sensitive', tone: 'accent' });

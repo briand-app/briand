@@ -7,7 +7,7 @@ export { isTransientWorkspaceConnectError } from './error-text';
 import { browserWorkers } from './workers-client';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
-import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background-jobs';
+import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
 import { setServerModuleAuthoringMode, type ModuleAuthoringMode } from './module-authoring';
 
 export async function backgroundApi<T>(path: string, options?: RequestInit): Promise<T> {
@@ -255,6 +255,21 @@ class BrowserBackgroundClient {
   async jobs(): Promise<BackgroundJob[]> { return (await backgroundApi<{ jobs: BackgroundJob[] }>('/jobs')).jobs; }
 }
 export const browserBackground = new BrowserBackgroundClient();
+export async function steerJob(jobId: string, text: string): Promise<{ job: BackgroundJob; steering: JobSteeringNote }> {
+  return backgroundApi<{ job: BackgroundJob; steering: JobSteeringNote }>(
+    `/jobs/${encodeURIComponent(jobId)}/steer`,
+    { method: 'POST', body: JSON.stringify({ text }) },
+  );
+}
+export async function decideTurnPlan(
+  jobId: string,
+  decision: { action: 'approve' | 'skip'; steps?: TurnPlanStep[]; userNote?: string },
+): Promise<{ job: BackgroundJob }> {
+  return backgroundApi<{ job: BackgroundJob }>(
+    `/jobs/${encodeURIComponent(jobId)}/plan`,
+    { method: 'POST', body: JSON.stringify(decision) },
+  );
+}
 export function useBackgroundConnection(): BackgroundConnection {
   return useSyncExternalStore(browserBackground.subscribe, browserBackground.getSnapshot);
 }

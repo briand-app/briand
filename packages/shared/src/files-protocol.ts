@@ -117,3 +117,58 @@ export function schemaAllowsFileReference(
     ? { allowed: true, isArray: false }
     : { allowed: false, isArray: false };
 }
+
+const PRIORITY_FILE_FIELDS = [
+  'receiptFile',
+  'documentFile',
+  'sources',
+  'files',
+  'attachments',
+  'file',
+  'documents',
+  'photos',
+  'images',
+  'scans',
+  'evidence',
+];
+
+function schemaPinsFilesProtocol(node: unknown, depth = 0): boolean {
+  if (depth > 8 || !node || typeof node !== 'object') return false;
+  const obj = node as Record<string, unknown>;
+  if (isRecord(obj.properties)) {
+    const modProp = obj.properties.moduleUri;
+    if (isRecord(modProp)) {
+      if (modProp.const === FILES_PROTOCOL_URI) return true;
+      if (Array.isArray(modProp.enum) && modProp.enum.includes(FILES_PROTOCOL_URI)) return true;
+    }
+  }
+  if (obj.items !== undefined && schemaPinsFilesProtocol(obj.items, depth + 1)) return true;
+  for (const kw of ['anyOf', 'oneOf', 'allOf'] as const) {
+    if (Array.isArray(obj[kw]) && (obj[kw] as unknown[]).some(branch => schemaPinsFilesProtocol(branch, depth + 1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Lists top-level schema properties that accept a Files `RecordReference`,
+ * restricted to file-specific field names or schemas that explicitly pin `files/v1`,
+ * ordered with common receipt/document/evidence fields first.
+ */
+export function findFileReferenceFields(schema: unknown): Array<{ field: string; isArray: boolean }> {
+  if (!isRecord(schema) || !isRecord(schema.properties)) return [];
+  const matches: Array<{ field: string; isArray: boolean }> = [];
+  for (const [field, propSchema] of Object.entries(schema.properties)) {
+    const check = schemaAllowsFileReference(schema, field);
+    if (!check.allowed) continue;
+    if (!FILE_LINK_FIELD_RE.test(field) && !schemaPinsFilesProtocol(propSchema)) continue;
+    matches.push({ field, isArray: check.isArray });
+  }
+  const rank = (field: string) => {
+    const lower = field.toLowerCase();
+    const idx = PRIORITY_FILE_FIELDS.findIndex(name => name.toLowerCase() === lower);
+    return idx >= 0 ? idx : PRIORITY_FILE_FIELDS.length;
+  };
+  return matches.sort((a, b) => rank(a.field) - rank(b.field) || a.field.localeCompare(b.field));
+}

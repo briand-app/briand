@@ -283,3 +283,48 @@
   .field-row { grid-template-columns: 1fr; }
   .type-badges { display: none; }
 }
+
+.review-facts > span.is-uncertain {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--amber-soft);
+  color: var(--ink);
+  border: 1px solid var(--amber);
+}
+.review-uncertain-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  background: var(--amber-soft);
+  color: var(--ink);
+}
+.review-linked-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.review-keep-files {
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+.editor-field.is-uncertain input,
+.editor-field.is-uncertain select,
+.editor-field.is-uncertain textarea {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+}
+.editor-verify-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--amber-soft);
+  color: var(--ink);
+  border: 1px solid var(--amber);
+}

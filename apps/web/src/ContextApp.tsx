@@ -5,7 +5,7 @@ import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type { AppBuildProposal, AppBuildQuestion, PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { backgroundApi, browserBackground } from './background-client';
+import { backgroundApi, browserBackground, steerJob } from './background-client';
 import { browserData } from './enbox-client';
 import { approveJobAccess, cancelJob, jobPermission, needsRenewal, renewJobAccess } from './job-access';
 import { JobAccessCard, RenewAccessCard } from './JobAccessCard';
@@ -87,6 +87,8 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
   const [sharingVersion, setSharingVersion] = useState<string | undefined>(undefined);
   const checkingShareRef = useRef(false);
   const [busy, setBusy] = useState(false);
+  const [steerDraft, setSteerDraft] = useState('');
+  const [steeringBusy, setSteeringBusy] = useState(false);
   const lock = useRef(false);
   const [error, setError] = useState('');
   const [heroPreview, setHeroPreview] = useState<AppPreviewScreenshot | undefined>(undefined);
@@ -319,6 +321,46 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
     {!permission && active && needsRenewal(active) && <RenewAccessCard title={name} busy={busy} onRenew={() => void action(() => renewJobAccess(active))} onCancel={() => void action(() => cancelJob(active.id))}/>}
     {question && active && <AppDecision key={decisionKey} job={active} question={question} busy={busy}
       onAnswer={(answer, approveSharing) => void action(() => backgroundApi(`/jobs/${encodeURIComponent(active.id)}/answer`, {method: 'POST', body: JSON.stringify({answer, approveSharing})}))}/>}
+    {active && active.kind === 'apps.build' && ['queued', 'running'].includes(active.status) && !permission && !needsRenewal(active) && (
+      <div className="app-steer-box">
+        {active.progress?.steerings && active.progress.steerings.length > 0 && (
+          <div className="steering-pills">
+            {active.progress.steerings.map(note => (
+              <span key={note.id} className={`steering-pill is-${note.status}`}>
+                {note.status === 'applied' ? 'Applied' : 'Queued'}: {note.text}
+              </span>
+            ))}
+          </div>
+        )}
+        <form
+          className="app-steer-form"
+          onSubmit={event => {
+            event.preventDefault();
+            const trimmed = steerDraft.trim();
+            if (!trimmed || steeringBusy) return;
+            setSteeringBusy(true);
+            setError('');
+            void steerJob(active.id, trimmed)
+              .then(() => { setSteerDraft(''); reload(); lookup.reload(); })
+              .catch(err => setError(errorText(err)))
+              .finally(() => setSteeringBusy(false));
+          }}
+        >
+          <input
+            type="text"
+            value={steerDraft}
+            maxLength={1500}
+            disabled={steeringBusy}
+            aria-label="Guide this app build"
+            placeholder="Guide this build mid-flight (e.g. make it mobile-first)…"
+            onChange={event => setSteerDraft(event.target.value)}
+          />
+          <button type="submit" className="button secondary small" disabled={steeringBusy || !steerDraft.trim()}>
+            {steeringBusy ? <LoaderCircle size={13} className="spin" /> : 'Steer'}
+          </button>
+        </form>
+      </div>
+    )}
     <div className="app-card-actions">
       {active && ['queued', 'running'].includes(active.status) && !permission && !needsRenewal(active) && (
         <button type="button" className="button secondary" disabled={busy} onClick={() => void action(() => cancelJob(active.id))}>Cancel</button>

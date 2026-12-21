@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Ajv, { type ValidateFunction } from 'ajv';
 import type { ProtocolAction } from '@briand/shared/record-schema';
+import type { TurnPlanPreview } from '@briand/shared/background-jobs';
 import { EntitlementError } from './entitlement-ledger.js';
 import { MAX_WEB_SOURCES, sanitizeWebSources, webSourceIdentity, type WebSource } from '@briand/shared/web-sources';
 import { parseDsmlToolCalls, stripDsmlMarkup, visibleBeforeDsml } from '@briand/shared/worker-triggers';
@@ -219,6 +220,7 @@ export interface ToolRun {
 export class InferenceToolError extends Error {}
 export type InferenceEvent = { type: 'delta'; content: string } | { type: 'reasoning'; content: string } | { type: 'agent'; agent: AgentRun }
   | { type: 'tool'; tool: ToolRun } | { type: 'action'; action: ProtocolAction }
+  | { type: 'steering'; text: string }
   | { type: 'policy'; stage: string; status: 'running' | 'completed' | 'blocked'; message: string };
 export interface InferencePolicy {
   version: string; model: string;
@@ -254,6 +256,14 @@ export interface InferenceRequest {
   userTimeZone?: string;
   /** True when the reply will be spoken aloud in conversational voice mode. */
   voiceMode?: boolean;
+  /** True for zero-prompt multimodal quick capture turns that extract attached files into review cards. */
+  quickCapture?: boolean;
+  /** True when the message came from voice dictation and may contain multiple items to split across modules. */
+  voiceDump?: boolean;
+  /** Owner-approved editable turn plan preview guiding this execution. */
+  approvedPlan?: TurnPlanPreview;
+  /** Server-only hook drained before each round to inject mid-flight steering notes from the user. */
+  pollSteering?: () => readonly string[];
   /**
    * False when the looking-up is already done (a turn resumed after the owner approved what it found): searching
    * and delegating are not offered, and the reply is written from what is in the conversation.
@@ -672,6 +682,22 @@ export class OpenRouterClient implements InferenceProvider {
           if (input.voiceMode) {
             lines.push('You are in live voice mode: the user will hear your reply read aloud. Be concise and conversational (1–4 short sentences unless detail is requested), avoid markdown headings, bullet lists, tables, raw URLs, code syntax, or awkward symbols, and mention briefly if a review card, permission prompt, chart, or app preview appears on screen.');
           }
+          if (input.quickCapture) {
+            lines.push('Quick capture mode: inspect the attached file observations, choose the best matching collection(s) via module_directory, and call records_save directly with sourceAttachmentIds (matching the attached recordIds), requireReview: true, and uncertainFields for any blurry, obscured, missing, or inferred fields so Briand presents one clean Save card with the original file linked. Keep your accompanying reply to 1–3 concise sentences confirming what you staged for review.');
+          }
+          if (input.voiceDump) {
+            lines.push('Voice dictation mode: if the spoken text contains multiple distinct actionable items (such as tasks, events, reminders, expenses, bookmarks, contacts, or notes), split them into their respective collections in parallel via records_save (flagging ambiguous times, dates, or amounts in uncertainFields) so Briand stages one combined review card. If it is a normal question or conversation, answer normally.');
+          }
+          if (input.approvedPlan?.status === 'approved' && input.approvedPlan.steps.length > 0) {
+            const enabledSteps = input.approvedPlan.steps.filter(step => step.enabled).map(step => `- DO: ${step.title}${step.detail ? ` (${step.detail})` : ''}`);
+            const skippedSteps = input.approvedPlan.steps.filter(step => !step.enabled).map(step => `- SKIP: ${step.title}`);
+            lines.push(
+              'Approved execution plan (follow enabled steps and respect skipped steps):',
+              ...enabledSteps,
+              ...skippedSteps,
+              ...(input.approvedPlan.userNote ? [`Extra user guidance: ${input.approvedPlan.userNote}`] : []),
+            );
+          }
           lines.push(`Current server UTC time: ${new Date().toISOString().slice(0, 16)}Z.`);
           return '\n\n## Runtime Context\n' + lines.join('\n');
         })();
@@ -749,6 +775,18 @@ export class OpenRouterClient implements InferenceProvider {
     const isResearch = (name: string) => name === 'delegate_task' || name.startsWith('web_');
     const actTools = [...externalTools.values()].filter(({ tool }) => !isResearch(tool.definition.function.name));
     for (let round = 0; round < MAX_TOTAL_ROUNDS; round++) {
+      if (input.pollSteering) {
+        const pendingSteerings = input.pollSteering();
+        for (const rawNote of pendingSteerings) {
+          const note = typeof rawNote === 'string' ? rawNote.trim() : '';
+          if (!note) continue;
+          messages.push({
+            role: 'user',
+            content: `[Mid-turn steering from the user — apply immediately to your remaining steps and reply]: ${note}`,
+          });
+          emit({ type: 'steering', text: note });
+        }
+      }
       const now = Date.now();
       const researchTimeExpired = round > 0 && now >= softResearchDeadlineMs;
       const finalTimeExpired = round > 0 && now >= softFinalDeadlineMs;

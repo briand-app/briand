@@ -1,6 +1,7 @@
-import { Check, ChevronDown, LoaderCircle, Share2, X, Zap } from 'lucide-react';
-import type { AnyTraceRecord, AppBuildTrace, AppPublishTrace, AssistantTurnTrace, CaptureTrace, MemoryExtractTrace } from '@briand/shared/traces';
-import type { Activity, Run } from './api';
+import { useState } from 'react';
+import { Check, ChevronDown, Database, ExternalLink, LoaderCircle, MessageCircle, Pencil, RotateCcw, Share2, Trash2, X, Zap } from 'lucide-react';
+import type { AnyTraceRecord, AppBuildTrace, AppPublishTrace, AssistantTurnTrace, CaptureTrace, MemoryExtractTrace, TraceReferencedRecord } from '@briand/shared/traces';
+import type { Activity, Memory, Run } from './api';
 
 type InspectableTrace = (Run | AnyTraceRecord) & { id?: string; traceId?: string };
 
@@ -12,6 +13,21 @@ const kindLabels: Record<string, string> = {
   'apps.publish': 'App publish',
   'capture.records': 'Record capture',
   'memory.extract': 'Memory extraction',
+};
+
+const matchReasonLabels: Record<string, string> = {
+  lexical: 'Direct match',
+  semantic: 'Semantic',
+  entity: 'Entity link',
+  core: 'Core',
+};
+
+const recordActionLabels: Record<TraceReferencedRecord['action'], string> = {
+  read: 'Read',
+  saved: 'Saved',
+  updated: 'Updated',
+  deleted: 'Deleted',
+  duplicate: 'Already saved',
 };
 
 function fmtDuration(ms: number | undefined): string {
@@ -51,11 +67,27 @@ function renderPolicySection(policy: AssistantTurnTrace['policy']) {
   );
 }
 
-function AssistantTurnDetails({ trace }: { trace: AssistantTurnTrace }) {
+interface ProvenanceCallbacks {
+  memories?: Memory[];
+  onCorrectMemory?: (memoryId: string, newContent: string) => Promise<void> | void;
+  onForgetMemory?: (memory: Memory) => void;
+  onOpenConversation?: (conversationId: string) => void;
+  onOpenModule?: (moduleUri: string) => void;
+  onUndoReceipt?: (operationId: string) => Promise<void> | void;
+}
+
+function AssistantTurnDetails({ trace, provenance }: { trace: AssistantTurnTrace; provenance: ProvenanceCallbacks }) {
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [undoingOpId, setUndoingOpId] = useState<string | null>(null);
   const reasoning = fmtReasoning(trace.reasoningDetails);
   const rounds = trace.rounds ?? [];
   const passes = trace.passes ?? [];
   const toolRuns = trace.toolRuns ?? [];
+  const memoryMap = new Map((provenance.memories ?? []).map(m => [m.id, m]));
+  const referenced = trace.referencedRecords ?? [];
+  const steerings = trace.steerings ?? [];
   return <>
     {trace.error && (
       <div className="trace-error-box" role="status">
@@ -64,14 +96,142 @@ function AssistantTurnDetails({ trace }: { trace: AssistantTurnTrace }) {
         {trace.error.at && <small>{trace.error.at}</small>}
       </div>
     )}
-    {trace.recalledMemories && trace.recalledMemories.length > 0 && (
-      <details className="reasoning">
-        <summary>Memories used ({trace.recalledMemories.length})</summary>
+    {trace.plan && trace.plan.steps.length > 0 && (
+      <details className="reasoning" open={trace.plan.status === 'approved'}>
+        <summary>Execution plan ({trace.plan.status})</summary>
         <div className="trace-sublist">
-          {trace.recalledMemories.map(mem => (
-            <div key={mem.id} className="trace-subrow">
-              <span>{mem.kind || 'memory'}</span>
-              <span>{mem.content}</span>
+          {trace.plan.steps.map(step => (
+            <div key={step.id} className="trace-subrow">
+              <span>{step.enabled ? '✓' : '−'} {step.title}</span>
+              <small>{step.enabled ? 'Run' : 'Skipped'}</small>
+            </div>
+          ))}
+          {trace.plan.userNote && <small className="provenance-meta">Note: {trace.plan.userNote}</small>}
+        </div>
+      </details>
+    )}
+    {steerings.length > 0 && (
+      <details className="reasoning" open>
+        <summary>Steering applied ({steerings.length})</summary>
+        <div className="trace-sublist">
+          {steerings.map(note => (
+            <div key={note.id} className="trace-subrow">
+              <span>{note.text}</span>
+              <small>{note.appliedAt ? clock(note.appliedAt) : 'Queued'}</small>
+            </div>
+          ))}
+        </div>
+      </details>
+    )}
+    {trace.recalledMemories && trace.recalledMemories.length > 0 && (
+      <details className="reasoning" open>
+        <summary>Memories used ({trace.recalledMemories.length})</summary>
+        <div className="provenance-list">
+          {trace.recalledMemories.map(mem => {
+            const liveMemory = memoryMap.get(mem.id);
+            const isEditing = editingMemoryId === mem.id;
+            const originDate = mem.updatedAt ? new Date(mem.updatedAt).toLocaleDateString() : undefined;
+            const sourceConvId = mem.source?.conversationId ?? liveMemory?.sourceConversationId;
+            return (
+              <div key={mem.id} className="provenance-card">
+                <div className="provenance-card-head">
+                  <span className="provenance-badges">
+                    <span className="pill muted">{mem.kind || 'memory'}</span>
+                    {mem.matchReason && <span className="pill muted">{matchReasonLabels[mem.matchReason] ?? mem.matchReason}</span>}
+                  </span>
+                  {originDate && <small className="provenance-meta">{originDate}</small>}
+                </div>
+                {isEditing ? (
+                  <div className="provenance-edit">
+                    <textarea
+                      aria-label="Correct memory"
+                      rows={2}
+                      value={editDraft}
+                      onChange={event => setEditDraft(event.target.value)}
+                    />
+                    <div className="provenance-actions">
+                      <button
+                        type="button"
+                        className="button primary small"
+                        disabled={savingId === mem.id || !editDraft.trim()}
+                        onClick={() => {
+                          if (!provenance.onCorrectMemory) return;
+                          setSavingId(mem.id);
+                          void Promise.resolve(provenance.onCorrectMemory(mem.id, editDraft.trim()))
+                            .finally(() => { setSavingId(null); setEditingMemoryId(null); });
+                        }}
+                      >
+                        {savingId === mem.id ? <LoaderCircle size={12} className="spin" /> : <Check size={12} />}
+                        Save
+                      </button>
+                      <button type="button" className="text-button" onClick={() => setEditingMemoryId(null)}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="provenance-text">{liveMemory?.content ?? mem.content}</p>
+                )}
+                <div className="provenance-actions">
+                  {sourceConvId && provenance.onOpenConversation && (
+                    <button type="button" className="text-button" onClick={() => provenance.onOpenConversation!(sourceConvId)}>
+                      <MessageCircle size={12} /> Source chat
+                    </button>
+                  )}
+                  {!isEditing && liveMemory && provenance.onCorrectMemory && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => { setEditingMemoryId(mem.id); setEditDraft(liveMemory.content); }}
+                    >
+                      <Pencil size={12} /> Correct
+                    </button>
+                  )}
+                  {liveMemory && provenance.onForgetMemory && (
+                    <button type="button" className="text-button" onClick={() => provenance.onForgetMemory!(liveMemory)}>
+                      <Trash2 size={12} /> Forget
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </details>
+    )}
+    {referenced.length > 0 && (
+      <details className="reasoning" open>
+        <summary><Database size={13} aria-hidden="true" /> Records used &amp; saved ({referenced.length})</summary>
+        <div className="provenance-list">
+          {referenced.map(rec => (
+            <div key={`${rec.module}:${rec.path}:${rec.recordId}`} className="provenance-card">
+              <div className="provenance-card-head">
+                <span className="provenance-badges">
+                  <span className="pill muted">{rec.moduleLabel || 'Collection'}</span>
+                  <span className="pill muted">{recordActionLabels[rec.action]}</span>
+                </span>
+              </div>
+              <p className="provenance-text">{rec.title || rec.recordId.slice(0, 18)}</p>
+              <div className="provenance-actions">
+                {provenance.onOpenModule && (
+                  <button type="button" className="text-button" onClick={() => provenance.onOpenModule!(rec.module)}>
+                    <ExternalLink size={12} /> Open in Data
+                  </button>
+                )}
+                {rec.operationId && rec.action !== 'read' && rec.action !== 'duplicate' && provenance.onUndoReceipt && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={undoingOpId === rec.operationId}
+                    onClick={() => {
+                      setUndoingOpId(rec.operationId!);
+                      void Promise.resolve(provenance.onUndoReceipt!(rec.operationId!))
+                        .finally(() => setUndoingOpId(null));
+                    }}
+                  >
+                    {undoingOpId === rec.operationId ? <LoaderCircle size={12} className="spin" /> : <RotateCcw size={12} />}
+                    {rec.action === 'deleted' ? 'Restore' : 'Undo'}
+                  </button>
+                )}
+              </div>
             </div>
           ))}
         </div>
@@ -204,18 +364,27 @@ function AppBuildDetails({ trace }: { trace: AppBuildTrace }) {
   </>;
 }
 
-/** Side panel beside a conversation: live progress and full trace details. */
+/** Side panel beside a conversation: live progress, memory/record provenance, and full trace details. */
 export default function ResponseDetails({
   runs,
   activities,
+  focusedTraceId,
+  memories,
+  onCorrectMemory,
+  onForgetMemory,
+  onOpenConversation,
+  onOpenModule,
+  onUndoReceipt,
   onShareFeedback,
   onClose,
 }: {
   runs: InspectableTrace[];
   activities: Activity[];
+  focusedTraceId?: string;
   onShareFeedback?: () => void;
   onClose(): void;
-}) {
+} & ProvenanceCallbacks) {
+  const provenance: ProvenanceCallbacks = { memories, onCorrectMemory, onForgetMemory, onOpenConversation, onOpenModule, onUndoReceipt };
   return <aside className="detail-panel" aria-label="Response details">
     <div className="panel-heading">
       <div><Zap size={17} /><h2>Response details</h2></div>
@@ -243,10 +412,11 @@ export default function ResponseDetails({
       {[...runs].reverse().map((run, idx) => {
         const kind = ('kind' in run && typeof run.kind === 'string') ? run.kind : 'assistant.turn';
         const key = run.id || run.traceId || `${kind}:${idx}`;
+        const isFocused = Boolean(focusedTraceId && (run.traceId === focusedTraceId || run.id === focusedTraceId));
         const label = kindLabels[kind] || 'Trace';
         const usage = 'usage' in run ? run.usage : undefined;
         const model = 'model' in run ? run.model : undefined;
-        return <details className="run-card" key={key}>
+        return <details className="run-card" key={key} open={isFocused || (idx === 0 && !focusedTraceId)}>
           <summary>
             <span>
               <Zap size={15} />
@@ -267,7 +437,7 @@ export default function ResponseDetails({
             {'url' in run && typeof (run as AppPublishTrace).url === 'string' && <div><dt>Published URL</dt><dd>{(run as AppPublishTrace).url}</dd></div>}
             {'extractedCount' in run && typeof (run as CaptureTrace).extractedCount === 'number' && <div><dt>Extracted</dt><dd>{(run as CaptureTrace).extractedCount}</dd></div>}
           </dl>
-          {kind === 'assistant.turn' && <AssistantTurnDetails trace={run as AssistantTurnTrace} />}
+          {kind === 'assistant.turn' && <AssistantTurnDetails trace={run as AssistantTurnTrace} provenance={provenance} />}
           {kind === 'apps.build' && <AppBuildDetails trace={run as AppBuildTrace} />}
           {(kind === 'capture.records' || kind === 'apps.publish' || kind === 'memory.extract') && (() => {
             const generic = run as CaptureTrace | AppPublishTrace | MemoryExtractTrace;
@@ -304,7 +474,7 @@ export default function ResponseDetails({
       {!runs.length && !activities.length && <div className="empty-state">
         <div className="empty-icon"><Zap size={22} /></div>
         <h3>Nothing to show yet</h3>
-        <p>Details about each reply, app build, and capture in this conversation appear here.</p>
+        <p>Details about each reply, memory/record provenance, app build, and capture appear here.</p>
       </div>}
     </div>
   </aside>;

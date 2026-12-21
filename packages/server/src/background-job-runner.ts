@@ -21,6 +21,8 @@ export interface JobExecutionContext {
   readonly assertLeaseActive?: () => void;
   /** Persists a final cleanup checkpoint while the lease is still held after execution-deadline expiry. */
   readonly cleanupCheckpoint?: (stage: string, value: unknown) => void;
+  /** Atomically drains pending mid-flight steering notes attached to this job. */
+  readonly consumeSteerings?: () => Array<{ id: string; text: string; createdAt: string }>;
   /** A save may first need to read the existing record for deduplication. */
   readonly savingRecords?: boolean;
   assertActive(): void;
@@ -156,6 +158,7 @@ export class BackgroundJobRunner {
       cleanupSignal: controller.signal,
       assertLeaseActive: () => { controller.signal.throwIfAborted(); this.ledger.assertLease(lease); },
       cleanupCheckpoint: (stage, value) => { controller.signal.throwIfAborted(); this.ledger.assertLease(lease); this.ledger.checkpoint(lease, stage, value); },
+      consumeSteerings: () => { context.assertActive(); return this.ledger.consumeSteerings(lease); },
       assertActive: () => { signal.throwIfAborted(); this.ledger.assertLease(lease); },
       checkpoint: (stage, value) => { context.assertActive(); this.ledger.checkpoint(lease, stage, value); },
     };

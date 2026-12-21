@@ -2,6 +2,7 @@
 import { activatePolyfills, clearDrlCache } from '@enbox/browser';
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from 'workbox-precaching';
 import { registerRoute } from 'workbox-routing';
+import { savePendingShare } from './share-target';
 
 declare let self: ServiceWorkerGlobalScope & { __WB_MANIFEST: Array<{ url: string; revision: string | null }> };
 
@@ -25,6 +26,31 @@ if (import.meta.env.PROD) {
     },
   );
 }
+
+// Intercept same-origin PWA Share Target POSTs locally (never uploading raw
+// shared files to a web server) and hand them to the app via IndexedDB.
+self.addEventListener('fetch', event => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== 'POST' || url.origin !== self.location.origin || url.pathname !== '/share-target') {
+    return;
+  }
+  event.respondWith((async () => {
+    try {
+      const formData = await event.request.formData();
+      const title = typeof formData.get('title') === 'string' ? String(formData.get('title')) : undefined;
+      const text = typeof formData.get('text') === 'string' ? String(formData.get('text')) : undefined;
+      const sharedUrl = typeof formData.get('url') === 'string' ? String(formData.get('url')) : undefined;
+      const files = formData
+        .getAll('files')
+        .filter((entry): entry is File => entry instanceof File && entry.size > 0)
+        .map(file => ({ name: file.name, type: file.type, lastModified: file.lastModified, blob: file }));
+      const shareId = await savePendingShare({ title, text, url: sharedUrl, files });
+      return Response.redirect(`/?share=${encodeURIComponent(shareId)}`, 303);
+    } catch {
+      return Response.redirect('/?share_retry=1', 303);
+    }
+  })());
+});
 
 // Enbox owns DRL fetch interception and clients.claim() during activation.
 // Omit onCacheCheck: private record/DRL responses are never opted into caching.

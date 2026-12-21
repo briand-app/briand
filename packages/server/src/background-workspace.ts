@@ -96,6 +96,7 @@ export interface ReviewDecision {
   recordId?: string;
   parentContextId?: string;
   fileLinks?: ReviewFileAttachmentChoice[];
+  keepOriginalFiles?: boolean;
 }
 
 export type ModuleAuthoringMode = 'opt-in' | 'enabled' | 'disabled';
@@ -1220,6 +1221,46 @@ export class BackgroundWorkspace {
       event: 'machine_suspend_failed', reason: error instanceof Error ? error.message : 'unknown',
     })));
   }
+  async steerJob(owner: string, jobId: string, text: string) {
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed || trimmed.length > 1500) {
+      throw new BackgroundJobError('Steering notes must be between 1 and 1,500 characters.', 'INVALID_STEERING', 400);
+    }
+    if (this.safety) {
+      const verdict = await this.safety.check({
+        stage: 'input',
+        intent: 'Mid-flight user steering guidance for an active assistant turn or app build.',
+        content: { text: trimmed },
+      });
+      if (!verdict.allowed) {
+        throw new BackgroundJobError('That steering note could not pass safety checks.', 'STEERING_POLICY_BLOCKED', 422);
+      }
+    }
+    const result = this.coordinator.jobs.addSteering(owner, jobId, trimmed);
+    return result;
+  }
+  async decideTurnPlan(
+    owner: string,
+    jobId: string,
+    decision: { action: 'approve' | 'skip'; steps?: import('@briand/shared/background-jobs').TurnPlanStep[]; userNote?: string },
+  ) {
+    if (this.safety && decision.action === 'approve' && (decision.steps?.length || decision.userNote?.trim())) {
+      const verdict = await this.safety.check({
+        stage: 'input',
+        intent: 'Owner-edited execution plan preview for a compound assistant request.',
+        content: {
+          steps: (decision.steps ?? []).map(step => ({ title: step.title, ...(step.detail ? { detail: step.detail } : {}), enabled: step.enabled })),
+          ...(decision.userNote?.trim() ? { userNote: decision.userNote.trim() } : {}),
+        },
+      });
+      if (!verdict.allowed) {
+        throw new BackgroundJobError('That plan update could not pass safety checks.', 'PLAN_POLICY_BLOCKED', 422);
+      }
+    }
+    const job = this.coordinator.jobs.decidePlan(owner, jobId, decision);
+    this.coordinator.jobRunner.tick();
+    return job;
+  }
   /** Records every decision first, then resumes each affected job once, so a request saves as a whole. */
   async decideReviews(owner: string, decisions: ReviewDecision[], requestId: string) {
     const pending = new Map((await this.capture.reviews(owner)).map(review => [review.reviewId, review]));
@@ -1304,6 +1345,7 @@ export class BackgroundWorkspace {
             decision.recordId,
             decision.parentContextId,
             verifiedFiles,
+            decision.keepOriginalFiles,
           ));
         }
         catch (error) { failures.push(error); }

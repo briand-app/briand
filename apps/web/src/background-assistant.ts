@@ -24,6 +24,8 @@ export interface AssistantTurnInput {
   message: string;
   coordinate: boolean;
   voiceMode?: boolean;
+  quickCapture?: boolean;
+  voiceDump?: boolean;
   signal: AbortSignal;
   onEvent: (event: Record<string, unknown>) => void;
 }
@@ -85,14 +87,14 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
   input.onEvent({ type: 'status', status: 'Sending to Briand…', steps: [] });
   const appModelVariant = getActiveAppModelVariant();
   const allowModuleAuthoring = isModuleAuthoringEnabled();
-  let job = await browserBackground.submit('assistant.turn', { text: input.message, conversationKey, ...(timeZone() ? { timeZone: timeZone() } : {}), ...(input.conversationId ? { conversationId: input.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(appModelVariant ? { appModelVariant } : {}), ...(allowModuleAuthoring ? { allowModuleAuthoring: true } : {}), ...(input.voiceMode ? { voiceMode: true } : {}) }, requestId);
+  let job = await browserBackground.submit('assistant.turn', { text: input.message, conversationKey, ...(timeZone() ? { timeZone: timeZone() } : {}), ...(input.conversationId ? { conversationId: input.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(appModelVariant ? { appModelVariant } : {}), ...(allowModuleAuthoring ? { allowModuleAuthoring: true } : {}), ...(input.voiceMode ? { voiceMode: true } : {}), ...(input.quickCapture ? { quickCapture: true } : {}), ...(input.voiceDump ? { voiceDump: true } : {}), planPreview: 'auto' }, requestId);
   if (input.signal.aborted) {
     void cancelJob(job.id).catch(() => {});
     input.signal.throwIfAborted();
   }
   input.onEvent({ type: 'accepted', job });
   input.onEvent({ type: 'user-message', message: { id: `pending-${job.id}`, logicalId: `${job.id}-user`, role: 'user', content: input.message, createdAt: job.createdAt, attachments } });
-  input.onEvent({ type: 'status', status: turnStep(job), steps: job.progress?.steps ?? [] });
+  input.onEvent({ type: 'status', status: turnStep(job), steps: job.progress?.steps ?? [], ...(job.progress?.steerings?.length ? { steerings: job.progress.steerings } : {}) });
   input.onEvent({ type: 'activity', activity: { id: job.id, label: turnStep(job), status: job.status === 'queued' ? 'pending' : 'running', detail: 'Updates live as Briand works.' } });
   let conversationId: string | undefined;
   let userMessageId: string | undefined;
@@ -108,7 +110,7 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
     const progress = job.progress;
     if (job.status === 'running' || job.status === 'queued') {
       const statusLabel = turnStep(job);
-      input.onEvent({ type: 'status', status: statusLabel, steps: progress?.steps ?? [] });
+      input.onEvent({ type: 'status', status: statusLabel, steps: progress?.steps ?? [], ...(progress?.steerings?.length ? { steerings: progress.steerings } : {}) });
       for (const step of progress?.steps ?? []) {
         const signature = `${step.id}:${step.status}:${step.label}`;
         if (!emittedSteps.has(signature)) {

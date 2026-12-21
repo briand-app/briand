@@ -199,6 +199,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
         // No unreviewed text, reasoning, action payload, or tool result crosses to
         // the browser. Progress contains only application-selected status labels.
         if (this.containsSecret(event)) return;
+        if (event.type === 'steering') emit({ type: 'steering', text: 'Applying your guidance' });
         if (event.type === 'agent') emit({ type: 'agent', agent: { id: event.agent.id, role: event.agent.role, status: event.agent.status, task: 'Working on the current request.' } });
         if (event.type === 'tool') emit({ type: 'tool', tool: { id: event.tool.id, name: event.tool.name, status: event.tool.status, arguments: {}, ...(event.tool.error ? { error: 'The operation could not be completed.' } : {}) } });
       } });

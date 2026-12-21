@@ -45,6 +45,15 @@ export interface CaptureFileRequest {
   label?: string;
   accept?: string[];
 }
+export interface CaptureUncertainField {
+  field: string;
+  reason?: string;
+}
+export interface CaptureSourceAttachment {
+  recordId: string;
+  filename?: string;
+  mimeType?: string;
+}
 export interface CaptureCandidate {
   id: string;
   operation?: 'save' | 'update' | 'delete';
@@ -71,6 +80,12 @@ export interface CaptureCandidate {
   fileLinks?: CaptureFileLink[];
   /** Requested file attachment fields awaiting owner file selection/upload in Briand UI (no file bytes pass through MCP). */
   fileRequests?: CaptureFileRequest[];
+  /** Extracted fields with low confidence highlighted for owner verification before saving. */
+  uncertainFields?: CaptureUncertainField[];
+  /** Source chat attachments associated with this candidate (used for auto-linking or optional Enbox Files promotion). */
+  sourceAttachments?: CaptureSourceAttachment[];
+  /** When true, promotes sourceAttachments into portable Enbox Files (`files/v1`) even when the record schema has no file field. */
+  keepOriginalFiles?: boolean;
 }
 export interface CaptureValidationIssue {
   path: string;

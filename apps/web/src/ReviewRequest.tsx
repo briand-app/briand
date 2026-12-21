@@ -24,6 +24,7 @@ import {
   reviewFieldDiffs,
   reviewHasSchemaIssue,
   reviewSubtitle,
+  reviewUncertainFields,
   reviewValidationIssues,
   shouldUseReviewWizard,
   WIZARD_PAGE_SIZE,
@@ -190,6 +191,9 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         data: structuredClone(review.candidate.data),
         recordId: review.candidate.recordId,
         parentContextId: review.parentChoices?.length ? review.candidate.parentContextId : undefined,
+        ...(review.candidate.sourceAttachments?.length && !review.candidate.fileLinks?.length
+          ? { keepOriginalFiles: review.candidate.keepOriginalFiles ?? true }
+          : {}),
         allFields: false,
         showAllSummary: false,
       },
@@ -289,10 +293,16 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
           mergeAccess(mod, level);
         }
         const attached = Object.values(drafts[review.reviewId]?.fileLinks ?? {});
-        if (attached.some(item => item.kind === 'attachment')) {
+        const hasLinkedAttachments = Boolean(review.candidate.fileLinks?.some(link => link.kind === 'attachment'));
+        const wantsKeepOriginal = Boolean(
+          review.candidate.sourceAttachments?.length &&
+          !review.candidate.fileLinks?.length &&
+          drafts[review.reviewId]?.keepOriginalFiles !== false,
+        );
+        if (attached.some(item => item.kind === 'attachment') || hasLinkedAttachments || wantsKeepOriginal) {
           mergeAccess(ATTACHMENT_PROTOCOL_URI, 'read');
           mergeAccess(FILES_PROTOCOL_URI, 'write');
-        } else if (attached.length > 0) {
+        } else if (attached.length > 0 || review.candidate.fileLinks?.length) {
           mergeAccess(FILES_PROTOCOL_URI, 'read');
         }
       }
@@ -315,6 +325,7 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         const chosenFileLinks = Object.entries(draft?.fileLinks ?? {})
           .filter(([, item]) => Boolean(item?.recordId))
           .map(([field, item]) => ({ field, kind: item.kind, recordId: item.recordId }));
+        const hasKeepChoice = Boolean(review.candidate.sourceAttachments?.length && !review.candidate.fileLinks?.length);
         return review.candidate.operation === 'delete'
           ? { reviewId: review.reviewId, verdict: 'approved', ...(draft?.recordId ? { recordId: draft.recordId } : {}) }
           : {
@@ -324,6 +335,7 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               ...(draft?.recordId ? { recordId: draft.recordId } : {}),
               ...(chosenParent ? { parentContextId: chosenParent } : {}),
               ...(chosenFileLinks.length ? { fileLinks: chosenFileLinks } : {}),
+              ...(hasKeepChoice ? { keepOriginalFiles: draft?.keepOriginalFiles !== false } : {}),
             };
       });
       await backgroundApi('/reviews', { method: 'POST', body: JSON.stringify({ decisions, requestId: crypto.randomUUID() }) });
@@ -408,12 +420,17 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
     const shownFacts = draft.showAllSummary ? fullFacts : summaryFacts;
     const diffs = review.before ? reviewFieldDiffs(review.before, draft.data, schema, 6) : [];
     const issues = reviewValidationIssues(review);
+    const uncertainList = reviewUncertainFields(review);
+    const uncertainSet = new Set(uncertainList.map(item => item.field));
+    const uncertainReasons = new Map(uncertainList.map(item => [item.field, item.reason]));
     const done = standing(review) !== 'pending';
     const isDeleteItem = review.candidate.operation === 'delete';
     const isEditing = editingReviewId === review.reviewId && !done && !isDeleteItem;
     const opBadge = mixedOps && isDeleteItem ? 'Delete'
       : mixedOps && (review.candidate.operation === 'update' || Boolean(review.before)) ? 'Update'
       : undefined;
+    const autoLinkedFiles = (review.candidate.fileLinks ?? []).filter(link => link.name);
+    const standaloneSources = !review.candidate.fileLinks?.length ? (review.candidate.sourceAttachments ?? []) : [];
 
     return (
       <li key={review.reviewId} className={'review-item' + (draft.selected ? '' : ' is-skipped') + (isDeleteItem ? ' is-delete' : '')}>
@@ -444,7 +461,15 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               </span>
             ) : shownFacts.length > 0 && (
               <span className="review-facts">
-                {shownFacts.map(fact => <span key={fact.key} title={fact.label}>{fact.value}</span>)}
+                {shownFacts.map(fact => (
+                  <span
+                    key={fact.key}
+                    className={uncertainSet.has(fact.key) ? 'is-uncertain' : undefined}
+                    title={uncertainReasons.get(fact.key) || fact.label}
+                  >
+                    {fact.value}
+                  </span>
+                ))}
               </span>
             )}
             {!isEditing && diffs.length === 0 && hasMoreFields && (
@@ -457,6 +482,34 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               </button>
             )}
           </div>
+          {uncertainList.length > 0 && !done && (
+            <p className="review-uncertain-note" role="status">
+              <AlertCircle size={13} aria-hidden="true" />
+              <span>
+                Verify: {uncertainList.map(item => `${item.field}${item.reason ? ` (${item.reason})` : ''}`).join(', ')}
+              </span>
+            </p>
+          )}
+          {autoLinkedFiles.length > 0 && !done && (
+            <div className="review-linked-files">
+              {autoLinkedFiles.map(link => (
+                <span key={`${link.field}:${link.targetRecordId}`} className="pill muted">
+                  <Paperclip size={11} aria-hidden="true" /> Will link {link.name}
+                </span>
+              ))}
+            </div>
+          )}
+          {standaloneSources.length > 0 && !done && (
+            <label className="background-check review-keep-files">
+              <input
+                type="checkbox"
+                checked={draft.keepOriginalFiles !== false}
+                disabled={busy}
+                onChange={event => update(review.reviewId, { keepOriginalFiles: event.target.checked })}
+              />
+              Also save original {standaloneSources.length === 1 ? 'file' : 'files'} ({standaloneSources.map(att => att.filename || 'attachment').join(', ')}) to Enbox Files
+            </label>
+          )}
           {issues.length > 0 && !done && (
             <ul className="review-issues" role="alert">
               {issues.map((issue, idx) => (
@@ -572,6 +625,7 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 schema={schema}
                 value={draft.data}
                 everyField={draft.allFields}
+                highlightedFields={uncertainSet}
                 onChange={data => update(review.reviewId, { data })}
               />
               {!draft.allFields && (

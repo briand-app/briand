@@ -88,6 +88,42 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
     const job = workspace.coordinator.jobs.answer(owner(req), string(req.params.id, 'job ID'), answer, req.body.approveSharing === true);
     workspace.coordinator.jobRunner.tick(); res.status(202).json({ job });
   });
+  router.post('/jobs/:id/steer', async (req, res) => {
+    exact(req.body, ['text']);
+    const text = string(req.body.text, 'steering note', 1500);
+    try {
+      res.status(202).json(await workspace.steerJob(owner(req), string(req.params.id, 'job ID'), text));
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      const status = (error as { status?: number }).status;
+      if (status && code) throw Object.assign(new TurnError(status, error instanceof Error ? error.message : 'Steering rejected.'), { code });
+      throw error;
+    }
+  });
+  router.post('/jobs/:id/plan', async (req, res) => {
+    exact(req.body, ['action', 'steps', 'userNote']);
+    const action = req.body.action === 'approve' ? 'approve' : req.body.action === 'skip' ? 'skip' : undefined;
+    if (!action) throw new TurnError(400, 'Choose "approve" or "skip".');
+    if (req.body.steps !== undefined && (!Array.isArray(req.body.steps) || req.body.steps.length > 8)) {
+      throw new TurnError(400, 'Provide at most 8 plan steps.');
+    }
+    if (req.body.userNote !== undefined && (typeof req.body.userNote !== 'string' || req.body.userNote.length > 800)) {
+      throw new TurnError(400, 'Plan note must be 800 characters or fewer.');
+    }
+    try {
+      const job = await workspace.decideTurnPlan(owner(req), string(req.params.id, 'job ID'), {
+        action,
+        ...(req.body.steps !== undefined ? { steps: req.body.steps } : {}),
+        ...(req.body.userNote !== undefined ? { userNote: req.body.userNote } : {}),
+      });
+      res.status(202).json({ job });
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      const status = (error as { status?: number }).status;
+      if (status && code) throw Object.assign(new TurnError(status, error instanceof Error ? error.message : 'Plan decision rejected.'), { code });
+      throw error;
+    }
+  });
   router.get('/jobs/:id/module-proposal', (req, res) => {
     res.json(workspace.getModuleProposal(owner(req), string(req.params.id, 'job ID')));
   });
@@ -219,8 +255,9 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
   // One request's records are decided together; the single-review form is kept for older tabs.
   const reviewDecision = (value: unknown): ReviewDecision => {
     if (!isRecord(value)) throw new TurnError(400, 'Invalid review decision.');
-    exact(value, ['reviewId', 'verdict', 'data', 'recordId', 'parentContextId', 'fileLinks']);
+    exact(value, ['reviewId', 'verdict', 'data', 'recordId', 'parentContextId', 'fileLinks', 'keepOriginalFiles']);
     if (!['approved', 'dismissed'].includes(value.verdict as string) || (value.data !== undefined && !isRecord(value.data))) throw new TurnError(400, 'Invalid review decision.');
+    if (value.keepOriginalFiles !== undefined && typeof value.keepOriginalFiles !== 'boolean') throw new TurnError(400, 'keepOriginalFiles must be a boolean.');
     let fileLinks: ReviewDecision['fileLinks'];
     if (value.fileLinks !== undefined) {
       if (!Array.isArray(value.fileLinks) || value.fileLinks.length > 8) {
@@ -245,6 +282,7 @@ export function createBackgroundRouter(options: { auth: InferenceAuth; workspace
       ...(value.recordId === undefined ? {} : { recordId: string(value.recordId, 'record ID') }),
       ...(value.parentContextId === undefined ? {} : { parentContextId: string(value.parentContextId, 'parent context ID', 600) }),
       ...(fileLinks?.length ? { fileLinks } : {}),
+      ...(value.keepOriginalFiles !== undefined ? { keepOriginalFiles: value.keepOriginalFiles } : {}),
     };
   };
   router.post('/reviews', async (req, res) => {

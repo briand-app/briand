@@ -2,27 +2,32 @@
 
 Tracked in priority order so future sessions preserve what we agreed on without losing context.
 
-## In Progress / Shipping Next
+## Shipped
 
-### #2 — Semantic Search Across Structured Collections & Files + Entity Linking
-- Extend per-owner, ephemeral in-memory embeddings (`MemorySemanticIndex.rankItems`) from `MemoryRecord`s to structured collections (Notes, Bookmarks, Events, Tasks, etc.) and `files/v1` metadata (names, descriptions, notes, tags — never raw bytes).
-- Wire hybrid lexical + semantic RRF ranking (`fuseRecordRankings`) into Briand chat (`background-chat.ts` hybrid memory recall, `module_records`, `files_search`), `BackgroundWorkspace.readConnectorRecords`, MCP `record_search`, and MCP unified `search` while preserving strict `[since, until]` windows, credential scrubbing, and the 15-tool MCP budget.
-- Add lightweight entity links (`person:*`, `place:*`, `project:*`) to `MemoryRecord.entities`, extracted during `memory.dream` Pass B with zero extra LLM calls and boosted in `recallMemoriesDetailed`.
+### #2 — Semantic Search Across Structured Collections & Files + Entity Linking *(Shipped `2c1d387`)*
+- Extended per-owner, ephemeral in-memory embeddings (`MemorySemanticIndex.rankItems`) from `MemoryRecord`s to structured collections (Notes, Bookmarks, Events, Tasks, etc.) and `files/v1` metadata (names, descriptions, notes, tags — never raw bytes).
+- Wired hybrid lexical + semantic RRF ranking (`fuseRecordRankings`) into Briand chat (`background-chat.ts` hybrid memory recall, `module_records`, `files_search`), `BackgroundWorkspace.readConnectorRecords`, MCP `record_search`, and MCP unified `search` while preserving strict `[since, until]` windows, credential scrubbing, and the 15-tool MCP budget.
+- Added lightweight entity links (`person:*`, `place:*`, `project:*`) to `MemoryRecord.entities`, extracted during `memory.dream` Pass B with zero extra LLM calls and boosted in `recallMemoriesDetailed`.
 
-### #3 — Proactive Routines, Watches & Web Push Notifications
+### #3 — Proactive Routines, Watches & Web Push Notifications *(Shipped `2c1d387`)*
 - **Channels:** Web Push (browser & installed PWA via RFC 8291 `aes128gcm` + RFC 8292 ES256 VAPID, zero external bots or accounts) + Inbox briefings.
 - **UI Placement:** Inside Inbox (**Activity** + **Briefings & Routines** tabs, keeping the 6-item sidebar clean), Settings → Notifications, and natural-language tools in Chat (`routines_list`, `routine_save`, `routine_delete`).
 - **Safety Boundary:** Read, web-check, synthesize briefings, and optionally stage Inbox review cards (`capture.records` with `requireReview: true`) — never silently auto-write collections.
 - **Triggers:** Scheduled `briefing` and condition `watch` routines (timezone-aware cadences: `hourly`, `every_6h`, `daily`, `weekdays`, `weekly`), plus Web Push alerts for jobs waiting on the owner and finished app builds.
 
+### #7 — Zero-Prompt Multimodal Quick Capture + PWA Share Target *(Shipped)*
+- Drop, paste, or share any screenshot, PDF, receipt, flyer, or boarding pass into the composer (or via mobile PWA Share Target `POST /share-target` → IndexedDB handoff) → stage with a 1-click **Quick capture** button (empty-text Send also triggers Quick Capture).
+- Auto-detects collection(s), extracts fields with low-confidence highlights (`uncertainFields`), auto-links original attachments into native `files/v1` schema reference fields when supported, and otherwise offers an optional checked-by-default **"Also save original file to Enbox Files"** checkbox on the Save review card.
+- Voice dictation drafts (`voiceDump`) split multi-item spoken dumps across collections in one combined approval card.
+
+### #6 — Mid-Flight Steering, Editable Plan Previews & Provenance Inspector *(Shipped)*
+- Encrypted, lease-safe mid-turn and mid-build steering notes (`POST /api/background/jobs/:id/steer`) injected at the next checkpoint without cancelling the running job (including post-verify app rebuild passes with `lastVerified` fallback).
+- Compact editable plan previews (`TURN_PLAN_PREVIEW` via `POST /api/background/jobs/:id/plan`) before compound multi-step requests (simple turns, single lookups, single saves, voiceMode, and quickCapture stay instant).
+- Memory/record provenance inspector inside `ResponseDetails` with match-reason badges (`Direct match`, `Semantic`, `Entity link`, `Core`), Source chat jump, inline Correct / Forget, Open in Data, and Undo / Restore.
+
 ---
 
 ## Next Up
-
-### #7 — Zero-Prompt Multimodal Quick Capture + PWA Share Target
-- Drop any screenshot, PDF, receipt, flyer, or boarding pass → detect module, extract fields with low-confidence highlights, link original `files/v1` record, and stage one clean Save card.
-- Voice dump → multi-module batch split (e.g., Task + Event in one approval card).
-- Mobile PWA Share Target for sharing links, images, and text straight into Briand.
 
 ### #5 — Rich Interactive Widgets (Briand Chat & External MCP Hosts)
 - Inline editable fields inside approval cards before clicking Save.

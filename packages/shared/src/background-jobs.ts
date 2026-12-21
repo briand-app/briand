@@ -34,6 +34,28 @@ export interface JobProgressStep {
   detail?: string;
 }
 
+export interface JobSteeringNote {
+  id: string;
+  text: string;
+  status: 'queued' | 'applied';
+  createdAt: string;
+  appliedAt?: string;
+}
+
+export interface TurnPlanStep {
+  id: string;
+  title: string;
+  detail?: string;
+  enabled: boolean;
+}
+
+export interface TurnPlanPreview {
+  summary: string;
+  steps: TurnPlanStep[];
+  status: 'pending' | 'approved' | 'skipped';
+  userNote?: string;
+}
+
 export interface BackgroundJob {
   id: string;
   kind: BackgroundJobKind;
@@ -58,6 +80,8 @@ export interface BackgroundJob {
     answerReady?: boolean;
     activity?: string;
     steps?: JobProgressStep[];
+    steerings?: JobSteeringNote[];
+    plan?: TurnPlanPreview;
     conversation?: Record<string, unknown>;
     userMessage?: Record<string, unknown>;
     appName?: string;

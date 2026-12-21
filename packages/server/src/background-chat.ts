@@ -72,6 +72,10 @@ import {
 } from '@briand/shared/routines';
 import { GEOCODE_ATTRIBUTION, geocodePublicPlaces, MAX_GEOCODE_QUERIES, MAX_GEOCODE_QUERY_CHARS } from './geocode.js';
 import { writeTrace, writeTraceBestEffort } from './trace-writer.js';
+import { draftTurnPlan, isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from './turn-plan.js';
+import { recordTitle } from '@briand/shared/record-display';
+import type { TurnPlanPreview } from '@briand/shared/background-jobs';
+import type { TraceReferencedRecord } from '@briand/shared/traces';
 
 const IDENTITY_DOCUMENT_MODULE = 'https://enbox.id/modules/identity-documents/v1';
 const MAX_GENERATED_IMAGES_PER_TURN = 2;
@@ -130,6 +134,12 @@ export interface BackgroundChatInput {
   appModelVariant?: string;
   /** True when the turn comes from live voice mode so replies are concise and natural aloud. */
   voiceMode?: boolean;
+  /** True for zero-prompt multimodal quick capture turns (extract attached files into a review card). */
+  quickCapture?: boolean;
+  /** True when the message came from voice dictation (supports multi-module batch splits). */
+  voiceDump?: boolean;
+  /** Controls editable plan previews for compound multi-step turns (default 'never' for headless compatibility). */
+  planPreview?: 'auto' | 'always' | 'never';
   /** Explicit owner opt-in allowing Briand to propose a new private collection when built-ins fall short. */
   allowModuleAuthoring?: boolean;
 }
@@ -185,6 +195,9 @@ interface ChatCheckpoint {
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   passes?: TurnPassTrace[];
   recalledMemories?: AssistantTurnTrace['recalledMemories'];
+  referencedRecords?: TraceReferencedRecord[];
+  appliedSteerings?: Array<{ id: string; text: string; createdAt: string; appliedAt: string }>;
+  plan?: TurnPlanPreview;
   systemPrompt?: string;
 }
 
@@ -540,11 +553,14 @@ export function validateBackgroundChat(value: unknown): BackgroundChatInput {
   if (!isRecord(value) || typeof value.text !== 'string' || value.text.length > 32000 || typeof value.conversationKey !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(value.conversationKey) || (value.conversationId !== undefined && (typeof value.conversationId !== 'string' || value.conversationId.length > 256))) throw new JobExecutionError('INVALID_CHAT', 'Provide a message and a stable conversation key.', false);
   if (value.appModelVariant !== undefined && (typeof value.appModelVariant !== 'string' || !APP_MODEL_VARIANT_ID_PATTERN.test(value.appModelVariant))) throw new JobExecutionError('INVALID_APP_VARIANT', 'Choose a supported app builder variant.', false);
   if (value.voiceMode !== undefined && typeof value.voiceMode !== 'boolean') throw new JobExecutionError('INVALID_CHAT', 'Voice mode must be a boolean.', false);
+  if (value.quickCapture !== undefined && typeof value.quickCapture !== 'boolean') throw new JobExecutionError('INVALID_CHAT', 'Quick capture flag must be a boolean.', false);
+  if (value.voiceDump !== undefined && typeof value.voiceDump !== 'boolean') throw new JobExecutionError('INVALID_CHAT', 'Voice dump flag must be a boolean.', false);
+  if (value.planPreview !== undefined && !['auto', 'always', 'never'].includes(String(value.planPreview))) throw new JobExecutionError('INVALID_CHAT', 'Invalid plan preview mode.', false);
   if (value.allowModuleAuthoring !== undefined && typeof value.allowModuleAuthoring !== 'boolean') throw new JobExecutionError('INVALID_CHAT', 'Module authoring opt-in must be a boolean.', false);
   const attachments = sanitizeAttachmentRefs(value.attachments).map(({ analysis: _analysis, pendingSync: _pending, ...ref }) => ref);
   if (!value.text.trim() && !attachments.length) throw new JobExecutionError('EMPTY_CHAT', 'Enter a message or attach a file.', false);
   const timeZone = knownTimeZone(value.timeZone);
-  return { text: value.text, conversationKey: value.conversationKey, ...(value.conversationId ? { conversationId: value.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(timeZone ? { timeZone } : {}), ...(value.appModelVariant ? { appModelVariant: value.appModelVariant } : {}), ...(value.voiceMode ? { voiceMode: true } : {}), ...(value.allowModuleAuthoring ? { allowModuleAuthoring: true } : {}) };
+  return { text: value.text, conversationKey: value.conversationKey, ...(value.conversationId ? { conversationId: value.conversationId } : {}), ...(attachments.length ? { attachments } : {}), ...(timeZone ? { timeZone } : {}), ...(value.appModelVariant ? { appModelVariant: value.appModelVariant } : {}), ...(value.voiceMode ? { voiceMode: true } : {}), ...(value.quickCapture ? { quickCapture: true } : {}), ...(value.voiceDump ? { voiceDump: true } : {}), ...(value.planPreview ? { planPreview: value.planPreview as BackgroundChatInput['planPreview'] } : {}), ...(value.allowModuleAuthoring ? { allowModuleAuthoring: true } : {}) };
 }
 
 /** Tool-generated publication flags only act on an affirmative request in
@@ -918,7 +934,11 @@ export class BackgroundChatService {
           analyzed.push({ ...ref, analysis: { status: 'failed', coverage: 'Use a question of 8,000 characters or fewer for attachment analysis. Your full message and original file are saved.' } });
           continue;
         }
-        const result = await this.options.attachmentAnalyzer.analyze({ filename: attachment.filename, mimeType: attachment.mimeType, data: attachment.data, question: input.text || 'Review the attached document.' }, { signal: context.signal });
+        const quickCapturePrompt =
+          input.quickCapture === true || (!input.text.trim() && (input.attachments?.length ?? 0) > 0)
+            ? 'Transcribe all visible text and structured details accurately: document type, titles, merchant/venue names, dates, times, totals/amounts/currency, addresses, line items, confirmation or reference numbers, contact info, and note any blurry, cut-off, or uncertain fields.'
+            : input.text || 'Review the attached document.';
+        const result = await this.options.attachmentAnalyzer.analyze({ filename: attachment.filename, mimeType: attachment.mimeType, data: attachment.data, question: quickCapturePrompt }, { signal: context.signal });
         let portraitRef: AttachmentRef | undefined;
         if (result.status === 'ready' && result.documentPortrait?.detected && ['image/jpeg', 'image/png', 'image/webp'].includes(attachment.mimeType)) {
           try {
@@ -1068,6 +1088,9 @@ export class BackgroundChatService {
             recalledMemoryIds: state.recalledMemories.map(m => m.id),
             recalledMemories: state.recalledMemories,
           } : {}),
+          ...(state.referencedRecords?.length ? { referencedRecords: state.referencedRecords } : {}),
+          ...(state.appliedSteerings?.length ? { steerings: state.appliedSteerings } : {}),
+          ...(state.plan ? { plan: state.plan } : {}),
           ...(state.attachments?.length ? { attachments: state.attachments } : {}),
           ...(state.steps?.length ? { steps: state.steps } : {}),
           ...(ans ? {
@@ -1132,12 +1155,14 @@ export class BackgroundChatService {
         if (input.attachments?.length) noteStep('attachments', 'Reviewed attached files', 'completed', 'attachments_analyzed');
         else persist('attachments_analyzed');
       }
-      const directWatchlistTickers = !state.directCaptureDone ? watchlistCandidates(input.text) : undefined;
+      const isQuickCapture = input.quickCapture === true || (!input.text.trim() && state.attachments.length > 0);
+      const directWatchlistTickers = !state.directCaptureDone && !isQuickCapture ? watchlistCandidates(input.text) : undefined;
       const needsImmediateUserWrite =
         Boolean(directWatchlistTickers) ||
         Object.keys(state.saves ?? {}).length > 0 ||
         Boolean(state.moduleProposal) ||
-        Boolean(state.answer);
+        Boolean(state.answer) ||
+        Boolean(state.plan);
       const startUserMessageWrite = () => {
         state.userCreatedAt ??= new Date().toISOString();
         persist('user_message_prepared');
@@ -1162,6 +1187,35 @@ export class BackgroundChatService {
       };
       if (!state.userMessage && needsImmediateUserWrite) {
         await startUserMessageWrite();
+      }
+      if (
+        !state.plan &&
+        !state.resumedFromWait &&
+        !state.directCaptureDone &&
+        !Object.keys(state.saves ?? {}).length &&
+        (input.planPreview === 'always' ||
+          (input.planPreview === 'auto' &&
+            isCompoundMultiStepRequest(input.text, {
+              hasAttachments: state.attachments.length > 0,
+              quickCapture: isQuickCapture,
+              voiceMode: Boolean(input.voiceMode),
+              voiceDump: Boolean(input.voiceDump),
+            })))
+      ) {
+        if (!state.userMessage) await startUserMessageWrite();
+        noteStep('plan', 'Drafting execution plan', 'running', 'planning_turn');
+        state.plan = await draftTurnPlan(inference, input.text, {
+          signal: context.signal,
+          timeZone: input.timeZone,
+          hasAttachments: state.attachments.length > 0,
+        });
+        noteStep('plan', 'Plan ready for review', 'completed', 'plan_preview');
+        throw new JobWaitError(
+          'waiting_review',
+          TURN_PLAN_WAIT_CODE,
+          'Review or edit this plan before Briand starts.',
+          { planPreview: state.plan },
+        );
       }
       let prefetchedPurgeRows: BackgroundDataRecord[] | undefined;
       let prefetchedDirectory: DirectoryModule[] | undefined;
@@ -1610,7 +1664,18 @@ export class BackgroundChatService {
         const suppressed = new Set(purgeRows.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])]).filter((value): value is string => typeof value === 'string'));
         const memories = await filterPurgedMemories(allMemories, suppressed);
         const nowIso = new Date().toISOString();
-        let detailedRecall = recallMemoriesDetailed(input.text, memories, 8, { confirmedOnly: true, nowIso });
+        const lexicalDetailed = recallMemoriesDetailed(input.text, memories, 8, { confirmedOnly: true, nowIso });
+        const lexicalIds = new Set(lexicalDetailed.memories.map(m => m.id));
+        const entityMatchIds = new Set(
+          memories
+            .filter(m => Array.isArray(m.entities) && m.entities.some(ent => {
+              const token = ent.split(':').slice(1).join(':').trim().toLowerCase();
+              return token.length >= 2 && input.text.toLowerCase().includes(token);
+            }))
+            .map(m => m.id),
+        );
+        let detailedRecall = lexicalDetailed;
+        let semanticMatchedIds = new Set<string>();
         if (this.options.semanticIndex && !context.signal.aborted) {
           const semCandidates = memories.filter(
             m => m.status === 'confirmed' && isActiveMemory(m) && isTemporallyActive(m, nowIso) && !detectCredentialLeak(m.content).leaked,
@@ -1624,14 +1689,62 @@ export class BackgroundChatService {
             signal: context.signal,
           });
           if (semHits.length > 0) {
+            semanticMatchedIds = new Set(semHits.map(hit => hit.id));
             detailedRecall = fuseRecallRankings(detailedRecall.memories, semHits, memories, 8, { nowIso });
           }
         }
         const matchedIds = new Set(detailedRecall.memories.map(m => m.id));
         const coreMemories = selectCoreMemories(memories, matchedIds, 4, { confirmedOnly: true, nowIso });
-        const recalledUserMemories = [...detailedRecall.memories, ...coreMemories].map(memory => ({ id: memory.id, content: memory.content, kind: memory.kind, originClass: memory.originClass, status: memory.status }));
+        const toTraceMemory = (memory: MemoryRecord, matchReason: 'lexical' | 'semantic' | 'entity' | 'core') => {
+          const ev = memory.evidence?.[0];
+          const source: NonNullable<NonNullable<AssistantTurnTrace['recalledMemories']>[number]['source']> = {
+            ...(memory.sourceConversationId || ev?.conversationId ? { conversationId: memory.sourceConversationId ?? ev?.conversationId } : {}),
+            ...(memory.sourceMessageId || ev?.messageId ? { sourceMessageId: memory.sourceMessageId ?? ev?.messageId } : {}),
+            ...(memory.provenance?.displayName ? { displayName: memory.provenance.displayName } : {}),
+            ...(memory.provenance?.verifiedOrigin ? { verifiedOrigin: memory.provenance.verifiedOrigin } : {}),
+            ...(ev?.protocol ? { protocol: ev.protocol } : {}),
+            ...(ev?.recordId ? { recordId: ev.recordId } : {}),
+          };
+          return {
+            id: memory.id,
+            content: memory.content,
+            kind: memory.kind,
+            originClass: memory.originClass,
+            status: memory.status,
+            matchReason,
+            ...(memory.updatedAt ? { updatedAt: memory.updatedAt } : {}),
+            ...(memory.entities?.length ? { entities: memory.entities.slice(0, 8) } : {}),
+            ...(Object.keys(source).length ? { source } : {}),
+          };
+        };
+        const recalledUserMemories = [
+          ...detailedRecall.memories.map(memory => {
+            const matchReason: 'lexical' | 'semantic' | 'entity' =
+              entityMatchIds.has(memory.id) ? 'entity'
+                : !lexicalIds.has(memory.id) && semanticMatchedIds.has(memory.id) ? 'semantic'
+                  : 'lexical';
+            return toTraceMemory(memory, matchReason);
+          }),
+          ...coreMemories.map(memory => toTraceMemory(memory, 'core')),
+        ];
         state.recalledMemories = recalledUserMemories;
         const recalled: MemoryContext[] = [...recalledUserMemories];
+        const recordReferenced = (entry: TraceReferencedRecord) => {
+          const list = (state.referencedRecords ??= []);
+          const existingIdx = list.findIndex(item => item.module === entry.module && item.path === entry.path && item.recordId === entry.recordId);
+          if (existingIdx >= 0) {
+            const prev = list[existingIdx]!;
+            const nextAction = prev.action === 'read' ? entry.action : prev.action;
+            list[existingIdx] = {
+              ...prev,
+              ...entry,
+              action: nextAction,
+              ...(entry.operationId ? { operationId: entry.operationId } : {}),
+            };
+          } else if (list.length < 40) {
+            list.push(entry);
+          }
+        };
         const readFreshSavedRecords = () => Object.values(state.saves ?? {}).flatMap(save => (save.outcome?.result as { records?: unknown[] })?.records ?? []);
         const getNonProposalSaveEntries = () =>
           Object.entries(state.saves ?? {}).filter(([key]) => !key.startsWith('proposal-initial:'));
@@ -1791,7 +1904,15 @@ export class BackgroundChatService {
             const base = rawContent || (sanitizeAttachmentRefs(record.data.attachments).length ? '(Attached files)' : '');
             return { role: record.data.role as 'user' | 'assistant', content: withAttachmentNote(base, record.data.attachments) };
           }),
-          { role: 'user' as const, content: withAttachmentNote(input.text || 'Please review the attached files.', state.attachments) },
+          {
+            role: 'user' as const,
+            content: withAttachmentNote(
+              input.text || (isQuickCapture
+                ? 'Extract structured items from the attached file(s) and stage a Save card in the right collection(s) with low-confidence fields highlighted.'
+                : 'Please review the attached files.'),
+              state.attachments,
+            ),
+          },
         ];
         const tool = (name: string, description: string, properties: Record<string, unknown>, required: string[], execute: InferenceTool['execute']): InferenceTool => ({ definition: { type: 'function', function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } }, execute });
         // Every save in a turn runs; the turn then waits once for all of them (see combinedWait).
@@ -2075,6 +2196,16 @@ export class BackgroundChatService {
               if (sort) {
                 matched = [...matched].sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
               }
+              for (const row of matched.slice(0, 12)) {
+                recordReferenced({
+                  module,
+                  moduleLabel: item.bundle.label,
+                  path: pathName,
+                  recordId: row.id,
+                  ...(recordTitle(row.data) ? { title: String(recordTitle(row.data)).slice(0, 120) } : {}),
+                  action: 'read',
+                });
+              }
               return { result: { records: matched.slice(0, limit), total: matched.length, collectionTotal: records.length, incomplete: matched.length > limit } };
             } catch (error) {
               if (!(error instanceof JobWaitError)) throw error;
@@ -2121,9 +2252,20 @@ export class BackgroundChatService {
                   }
                 }
               }
+              const slicedFiles = matched.slice(0, limit);
+              for (const row of slicedFiles.slice(0, 8)) {
+                recordReferenced({
+                  module: FILES_PROTOCOL_URI,
+                  moduleLabel: 'Files',
+                  path: 'file',
+                  recordId: row.id,
+                  ...(typeof row.data.name === 'string' && row.data.name.trim() ? { title: row.data.name.trim().slice(0, 120) } : {}),
+                  action: 'read',
+                });
+              }
               return {
                 result: {
-                  files: matched.slice(0, limit).map(row => ({
+                  files: slicedFiles.map(row => ({
                     recordId: row.id,
                     name: typeof row.data.name === 'string' ? row.data.name : undefined,
                     mediaType: typeof row.data.mediaType === 'string' ? row.data.mediaType : undefined,
@@ -2148,7 +2290,7 @@ export class BackgroundChatService {
               };
             }
           }),
-          tool('records_save', `Save explicitly requested module records (up to ${MAX_CAPTURE_BATCH_RECORDS} per call; split larger lists across multiple calls) with schema validation, deduplication and confirmed DWN receipts. For nested paths, pass parentContextId when known, parent: { module?, path, data, parentContextId? } to create a new parent together (including a nested parent under an existing grandparent), or omit both to let Briand attach to the matching existing parent or ask the owner to choose. Permission or sensitive-data review is handled by Briand. Use practical defaults and do not ask optional follow-up questions.`, { module: { type: 'string' }, path: { type: 'string' }, parentContextId: { type: 'string', description: 'For nested records, the selected direct parent’s contextId.' }, parent: { type: 'object', description: 'Optional new parent record to create before saving these nested records together. If the parent path is itself nested, pass parent.parentContextId or omit it to let Briand attach to the matching existing grandparent.', properties: { module: { type: 'string' }, path: { type: 'string' }, data: { type: 'object' }, parentContextId: { type: 'string' } }, required: ['path', 'data'], additionalProperties: false }, records: { type: 'array', minItems: 1, maxItems: MAX_CAPTURE_BATCH_RECORDS, items: { type: 'object' } } }, ['module', 'path', 'records'], async args => {
+          tool('records_save', `Save explicitly requested module records (up to ${MAX_CAPTURE_BATCH_RECORDS} per call; split larger lists across multiple calls) with schema validation, deduplication and confirmed DWN receipts. For nested paths, pass parentContextId when known, parent: { module?, path, data, parentContextId? } to create a new parent together (including a nested parent under an existing grandparent), or omit both to let Briand attach to the matching existing parent or ask the owner to choose. Permission or sensitive-data review is handled by Briand. Use practical defaults and do not ask optional follow-up questions.`, { module: { type: 'string' }, path: { type: 'string' }, parentContextId: { type: 'string', description: 'For nested records, the selected direct parent’s contextId.' }, parent: { type: 'object', description: 'Optional new parent record to create before saving these nested records together. If the parent path is itself nested, pass parent.parentContextId or omit it to let Briand attach to the matching existing grandparent.', properties: { module: { type: 'string' }, path: { type: 'string' }, data: { type: 'object' }, parentContextId: { type: 'string' } }, required: ['path', 'data'], additionalProperties: false }, records: { type: 'array', minItems: 1, maxItems: MAX_CAPTURE_BATCH_RECORDS, items: { type: 'object' } }, sourceAttachmentIds: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 256 }, description: 'Optional attachment recordIds from conversation_attachments to link or offer saving alongside these records.' }, requireReview: { type: 'boolean', description: 'Set true when extracted fields should always be reviewed by the user before saving.' }, uncertainFields: { type: 'array', maxItems: 24, items: { type: 'object', properties: { recordIndex: { type: 'integer', minimum: 0, maximum: MAX_CAPTURE_BATCH_RECORDS - 1 }, field: { type: 'string', maxLength: 100 }, reason: { type: 'string', maxLength: 160 } }, required: ['field'], additionalProperties: false }, description: 'Optional list of fields that were blurry, partially obscured, missing, or inferred and should be highlighted for verification.' } }, ['module', 'path', 'records'], async args => {
             if (!Array.isArray(args.records) || !args.records.length || args.records.length > MAX_CAPTURE_BATCH_RECORDS || args.records.some(value => !isRecord(value))) throw new JobExecutionError('INVALID_RECORDS', `Provide one to ${MAX_CAPTURE_BATCH_RECORDS} record objects.`, false);
             if (args.parent !== undefined && args.parentContextId !== undefined) return { result: { status: 'invalid_records', message: 'Provide either parentContextId or parent, not both.' } };
             const directoryList = await getDirectory();
@@ -2286,6 +2428,44 @@ export class BackgroundChatService {
                 }
               }
             }
+            const requestedAttIds = Array.isArray(args.sourceAttachmentIds)
+              ? args.sourceAttachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map(id => id.trim())
+              : isQuickCapture && state.attachments?.length
+                ? state.attachments.map(att => att.recordId)
+                : [];
+            const boundSourceAttachments = [...new Set(requestedAttIds)]
+              .map(id => knownAttachments.get(id))
+              .filter((ref): ref is AttachmentRef => Boolean(ref))
+              .slice(0, 4)
+              .map(ref => ({ recordId: ref.recordId, filename: ref.filename, mimeType: ref.mimeType }));
+            const uncertainByRecord = new Map<number, Array<{ field: string; reason?: string }>>();
+            if (Array.isArray(args.uncertainFields)) {
+              for (const entry of args.uncertainFields) {
+                if (!isRecord(entry) || typeof entry.field !== 'string' || !entry.field.trim()) continue;
+                const targetIdx =
+                  typeof entry.recordIndex === 'number' && Number.isInteger(entry.recordIndex) && entry.recordIndex >= 0 && entry.recordIndex < records.length
+                    ? entry.recordIndex
+                    : 0;
+                const list = uncertainByRecord.get(targetIdx) ?? [];
+                if (list.length < 12) {
+                  list.push({
+                    field: entry.field.trim().slice(0, 100),
+                    ...(typeof entry.reason === 'string' && entry.reason.trim() ? { reason: entry.reason.trim().slice(0, 160) } : {}),
+                  });
+                }
+                uncertainByRecord.set(targetIdx, list);
+              }
+            }
+            const forceReview =
+              args.requireReview === true ||
+              isQuickCapture ||
+              uncertainByRecord.size > 0 ||
+              (input.voiceDump === true && Object.keys(state.saves ?? {}).length > 0);
+            const attachCandidateMeta = (index: number) => ({
+              ...(forceReview ? { requireReview: true } : {}),
+              ...(boundSourceAttachments.length ? { sourceAttachments: boundSourceAttachments } : {}),
+              ...(uncertainByRecord.get(index)?.length ? { uncertainFields: uncertainByRecord.get(index)! } : {}),
+            });
             const candidates: CaptureInput['candidates'] = parentInput
               ? (() => {
                 const rootKey = `parent-${key.slice(0, 16)}`;
@@ -2298,12 +2478,13 @@ export class BackgroundChatService {
                     data: parentInput.data,
                     excerpt: input.text,
                     confidence: 0.99,
+                    ...(forceReview ? { requireReview: true } : {}),
                   },
-                  ...records.map(data => ({ module: String(args.module), path: String(args.path), parentKey: rootKey, data, excerpt: input.text, confidence: 0.99 })),
+                  ...records.map((data, index) => ({ module: String(args.module), path: String(args.path), parentKey: rootKey, data, excerpt: input.text, confidence: 0.99, ...attachCandidateMeta(index) })),
                 ];
               })()
-              : records.map(data => ({ module: String(args.module), path: String(args.path), parentContextId: args.parentContextId as string | undefined, data, excerpt: input.text, confidence: 0.99 }));
-            try { return { result: (await saveRecords(key, candidates, { preVetted: inTurnPreVetted })).result }; }
+              : records.map((data, index) => ({ module: String(args.module), path: String(args.path), parentContextId: args.parentContextId as string | undefined, data, excerpt: input.text, confidence: 0.99, ...attachCandidateMeta(index) }));
+            try { return { result: (await saveRecords(key, candidates, { preVetted: inTurnPreVetted, ...(forceReview ? { requireReview: true } : {}) })).result }; }
             catch (error) {
               if (error instanceof JobExecutionError && error.code === 'PARENT_RECORD_REQUIRED') {
                 const parentSetup = collection ? boundParentSetup(moduleParentSetup(collection.bundle, directoryList.map(entry => entry.bundle)), [String(args.path)], 6_000) : undefined;
@@ -4254,9 +4435,23 @@ export class BackgroundChatService {
           !needsLiveWebLookup(input.text) &&
           !needsDeepReasoning(input.text)
         );
-        const answer = await inference.run({ execution: 'background', ...(finishing ? { research: false } : {}), ...(resumeContext ? { resumeContext } : {}), ...(prefetchedStatus?.modules ? { authorizedModules: prefetchedStatus.modules } : {}), ...(input.timeZone ? { userTimeZone: input.timeZone } : {}), ...(input.voiceMode ? { voiceMode: true } : {}), ...(disableReasoning ? { disableReasoning: true } : {}), recordResults: freshSaved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>, messages, memories: recalled, ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}), tools, signal: context.signal, onEvent: event => {
+        const pollSteering = () => {
+          const incoming = context.consumeSteerings?.() ?? [];
+          if (!incoming.length) return [];
+          const appliedAt = new Date().toISOString();
+          const list = (state.appliedSteerings ??= []);
+          for (const item of incoming) {
+            list.push({ id: item.id, text: item.text, createdAt: item.createdAt, appliedAt });
+            noteStep(`steer-${item.id}`, `Applied guidance: ${item.text.slice(0, 80)}`, 'completed', 'applying_steering');
+          }
+          return incoming.map(item => item.text);
+        };
+        const answer = await inference.run({ execution: 'background', ...(finishing ? { research: false } : {}), ...(resumeContext ? { resumeContext } : {}), ...(prefetchedStatus?.modules ? { authorizedModules: prefetchedStatus.modules } : {}), ...(input.timeZone ? { userTimeZone: input.timeZone } : {}), ...(input.voiceMode ? { voiceMode: true } : {}), ...(isQuickCapture ? { quickCapture: true } : {}), ...(input.voiceDump ? { voiceDump: true } : {}), ...(state.plan?.status === 'approved' ? { approvedPlan: state.plan } : {}), pollSteering, ...(disableReasoning ? { disableReasoning: true } : {}), recordResults: freshSaved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>, messages, memories: recalled, ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}), tools, signal: context.signal, onEvent: event => {
           context.assertActive();
-          if (event.type === 'tool') {
+          if (event.type === 'steering') {
+            state.activity = 'Applying your guidance';
+            persist('applying_steering');
+          } else if (event.type === 'tool') {
             const label = toolLabel(event.tool);
             noteStep(`tool-${event.tool.id}`, label, event.tool.status === 'running' ? 'running' : event.tool.status === 'failed' ? 'failed' : 'completed', 'answering');
             if (event.tool.status !== 'running') { state.activity = 'Analyzing results'; persist('answering'); }
@@ -4450,6 +4645,34 @@ export class BackgroundChatService {
           subagents: state.answer.subagents,
           ...(state.answer.policy ? { policy: state.answer.policy } : {}),
         });
+      }
+      const dirForProvenance = prefetchedDirectory ?? [];
+      for (const save of Object.values(state.saves ?? {})) {
+        const res = save.outcome?.result;
+        if (!isRecord(res) || !Array.isArray(res.records)) continue;
+        for (const rec of res.records) {
+          if (!isRecord(rec) || typeof rec.module !== 'string' || typeof rec.recordId !== 'string') continue;
+          const action: TraceReferencedRecord['action'] =
+            rec.status === 'deleted' ? 'deleted'
+              : rec.status === 'duplicate' ? 'duplicate'
+                : rec.operation === 'update' ? 'updated'
+                  : 'saved';
+          const list = (state.referencedRecords ??= []);
+          const existingIdx = list.findIndex(item => item.module === rec.module && item.recordId === rec.recordId);
+          const candidateTitle = save.input.candidates?.find(c => c.module === rec.module && c.path === rec.path)?.data;
+          const dirLabel = dirForProvenance.find(d => d.bundle.definition.module === rec.module)?.bundle.label;
+          const entry: TraceReferencedRecord = {
+            module: rec.module,
+            ...(dirLabel ? { moduleLabel: dirLabel } : {}),
+            path: typeof rec.path === 'string' ? rec.path : '',
+            recordId: rec.recordId,
+            ...(candidateTitle && recordTitle(candidateTitle) ? { title: String(recordTitle(candidateTitle)).slice(0, 120) } : {}),
+            action,
+            ...(typeof rec.candidateId === 'string' && rec.candidateId ? { operationId: rec.candidateId } : {}),
+          };
+          if (existingIdx >= 0) list[existingIdx] = { ...list[existingIdx], ...entry };
+          else if (list.length < 40) list.push(entry);
+        }
       }
       const fullTrace = buildTurnTrace('completed');
       const written = await writeTrace(this.workspace, owner, fullTrace, context);

@@ -8,6 +8,7 @@ import { watchChanges } from './change-stream';
 import { useBackgroundJobs } from './use-background-jobs';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
 import { ModuleProposalCard } from './ModuleProposalCard';
+import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
 import { jobModuleProposal } from '@briand/shared/module-proposal';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
 import { AppBuildCard } from './ContextApp';
@@ -138,6 +139,7 @@ export default function BackgroundActivityPanel({ initializing = false, connecte
       }
       if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} onChange={reload}/>;
       if (job.status === 'waiting_review' && jobModuleProposal(job)) return <ModuleProposalCard key={job.id} job={job} onChange={reload}/>;
+      if (jobPlanPreview(job)) return <TurnPlanCard key={job.id} job={job} onChanged={reload}/>;
       if (jobId && ['queued', 'running', 'succeeded', 'cancelled'].includes(job.status)) {
         const complete = job.status === 'succeeded';
         const cancelled = job.status === 'cancelled';

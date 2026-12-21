@@ -12,7 +12,11 @@ import {
   type BackgroundJobKind,
   type BackgroundJobStatus,
   type BackgroundSchedule,
+  type JobSteeringNote,
+  type TurnPlanPreview,
+  type TurnPlanStep,
 } from '@briand/shared/background-jobs';
+import { detectCredentialLeak } from '@briand/shared/memory';
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   MAX_BRIEFINGS_PER_OWNER,
@@ -186,6 +190,16 @@ export class BackgroundJobLedger {
         payload TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS background_job_steerings (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        owner_did TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        applied_at INTEGER,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY(job_id) REFERENCES background_jobs(id)
+      );
+      CREATE INDEX IF NOT EXISTS background_job_steerings_job ON background_job_steerings(owner_did, job_id, created_at);
     `);
     // Parent IDs were formerly kept only in the encrypted payload. New builds
     // can retrieve their publication directly, including after queue restarts.
@@ -334,6 +348,20 @@ export class BackgroundJobLedger {
       waitingDraftText && Array.isArray(checkpoint?.draft?.sources) && checkpoint.draft.sources.length
         ? sanitizeWebSources(checkpoint.draft.sources)
         : undefined;
+    const steerings =
+      row.stage !== 'forgotten' && (row.kind === 'assistant.turn' || row.kind === 'apps.build')
+        ? this.listSteerings(row.owner_did, row.id)
+        : [];
+    const planPreview =
+      row.stage !== 'forgotten' &&
+      row.kind === 'assistant.turn' &&
+      checkpoint?.plan &&
+      typeof checkpoint.plan === 'object' &&
+      !Array.isArray(checkpoint.plan) &&
+      typeof checkpoint.plan.summary === 'string' &&
+      Array.isArray(checkpoint.plan.steps)
+        ? (checkpoint.plan as TurnPlanPreview)
+        : undefined;
     const progress =
       checkpoint ||
       conversationProgress ||
@@ -344,7 +372,9 @@ export class BackgroundJobLedger {
       appFormatRepairs !== undefined ||
       appVisualRepairs !== undefined ||
       verification ||
-      publicationState
+      publicationState ||
+      steerings.length > 0 ||
+      planPreview
         ? {
             ...(typeof checkpoint?.partialText === 'string' ? { text: checkpoint.partialText } : {}),
             ...(waitingDraftText ? { draftText: waitingDraftText } : {}),
@@ -352,6 +382,8 @@ export class BackgroundJobLedger {
             ...(checkpoint?.answerReady === true ? { answerReady: true } : {}),
             ...(typeof checkpoint?.activity === 'string' && checkpoint.activity.trim() ? { activity: checkpoint.activity.slice(0, 120) } : {}),
             ...(Array.isArray(checkpoint?.steps) ? { steps: checkpoint.steps.slice(-12) } : {}),
+            ...(steerings.length ? { steerings } : {}),
+            ...(planPreview ? { plan: planPreview } : {}),
             ...(conversationProgress ? { conversation: conversationProgress } : {}),
             ...(userMessageProgress ? { userMessage: userMessageProgress } : {}),
             ...(appName ? { appName } : {}),
@@ -652,7 +684,7 @@ export class BackgroundJobLedger {
         for (const item of decoded) {
           if (forgotten.has(item.row.id)) continue;
           const refs = sourceReferences([item.payload, item.checkpoint, item.result]);
-          if (![...refs].some(reference => targets.has(reference))) continue;
+          if (!targets.has(item.row.id) && ![...refs].some(reference => targets.has(reference))) continue;
           forgotten.add(item.row.id); targets.add(item.row.id);
           // External transcript IDs must also remain suppressed after resync.
           for (const reference of refs) targets.add(reference);
@@ -660,6 +692,7 @@ export class BackgroundJobLedger {
         }
       }
       for (const { row, payload } of decoded) if (forgotten.has(row.id)) {
+        this.db.prepare('DELETE FROM background_job_steerings WHERE owner_did=? AND job_id=?').run(owner, row.id);
         this.db.prepare("UPDATE background_jobs SET payload=?,checkpoint=NULL,result=NULL,error=NULL,status='cancelled',stage='forgotten',lease_token=NULL,lease_until=NULL,lease_generation=lease_generation+1,updated_at=?,completed_at=? WHERE id=?")
           .run(this.seal(owner, row.id, 'payload', { title: 'Forgotten work', input: null, origin: payload.origin }), this.now(), this.now(), row.id);
         this.event({ id: row.id, owner_did: owner, status: 'cancelled', stage: 'forgotten' });
@@ -836,6 +869,161 @@ export class BackgroundJobLedger {
       this.db.prepare("UPDATE background_jobs SET payload=?,status='queued',stage='queued',error=NULL,result=NULL,completed_at=NULL,max_attempts=attempts+3,available_at=?,updated_at=? WHERE id=?")
         .run(this.seal(owner, id, 'payload', payload), this.now(), this.now(), id);
       this.event({ id, owner_did: owner, status: 'queued', stage: 'queued' });
+      return this.get(owner, id);
+    });
+  }
+  /** Lists encrypted mid-flight steering notes attached to a job (ordered oldest-first, max 10). */
+  listSteerings(owner: string, jobId: string): JobSteeringNote[] {
+    const rows = this.db
+      .prepare('SELECT id, payload, applied_at, created_at FROM background_job_steerings WHERE owner_did=? AND job_id=? ORDER BY created_at ASC, rowid ASC LIMIT 10')
+      .all(owner, jobId) as Array<{ id: string; payload: string; applied_at: number | null; created_at: number }>;
+    return rows.map(row => {
+      const decoded = this.unseal(owner, jobId, 'steering', row.payload) as { text?: unknown } | undefined;
+      const appliedAt = row.applied_at !== null && row.applied_at !== undefined ? iso(Number(row.applied_at)) : undefined;
+      return {
+        id: row.id,
+        text: typeof decoded?.text === 'string' ? decoded.text : '',
+        status: appliedAt ? 'applied' : 'queued',
+        createdAt: iso(Number(row.created_at)),
+        ...(appliedAt ? { appliedAt } : {}),
+      };
+    });
+  }
+  /** Adds an encrypted mid-flight steering nudge without mutating the running job checkpoint. */
+  addSteering(owner: string, id: string, rawText: string): { job: BackgroundJob; steering: JobSteeringNote } {
+    if (typeof rawText !== 'string') throw new BackgroundJobError('Provide a short steering note.', 'INVALID_STEERING', 400);
+    const text = rawText.trim();
+    if (!text || text.length > 1500) {
+      throw new BackgroundJobError('Steering notes must be between 1 and 1,500 characters.', 'INVALID_STEERING', 400);
+    }
+    if (detectCredentialLeak(text).leaked) {
+      throw new BackgroundJobError('Do not put passwords, API keys, or secrets in a steering note.', 'INVALID_STEERING', 400);
+    }
+    return this.transaction(() => {
+      const row = this.row(owner, id);
+      if (
+        (row.kind !== 'assistant.turn' && row.kind !== 'apps.build') ||
+        !['queued', 'running', 'waiting_review', 'waiting_permission'].includes(row.status)
+      ) {
+        throw new BackgroundJobError('This job cannot accept steering right now.', 'JOB_NOT_STEERABLE', 409);
+      }
+      const existingCount = Number(
+        (this.db.prepare('SELECT COUNT(*) AS n FROM background_job_steerings WHERE owner_did=? AND job_id=?').get(owner, id) as { n: number }).n,
+      );
+      if (existingCount >= 10) {
+        throw new BackgroundJobError('This job already has the maximum of 10 steering notes.', 'JOB_STEERING_LIMIT', 400);
+      }
+      const now = this.now();
+      const steeringId = `steer-${randomUUID()}`;
+      this.db
+        .prepare('INSERT INTO background_job_steerings(id, job_id, owner_did, payload, applied_at, created_at) VALUES(?,?,?,?,NULL,?)')
+        .run(steeringId, id, owner, this.seal(owner, id, 'steering', { text }), now);
+      this.changes.emit(owner, id);
+      const steering: JobSteeringNote = { id: steeringId, text, status: 'queued', createdAt: iso(now) };
+      return { job: this.publicJob(this.row(owner, id)), steering };
+    });
+  }
+  /** Atomically consumes pending steering notes under an active job lease. */
+  consumeSteerings(lease: JobLease): Array<{ id: string; text: string; createdAt: string }> {
+    return this.transaction(() => {
+      this.assertLease(lease);
+      const rows = this.db
+        .prepare('SELECT id, payload, created_at FROM background_job_steerings WHERE owner_did=? AND job_id=? AND applied_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT 10')
+        .all(lease.ownerDid, lease.job.id) as Array<{ id: string; payload: string; created_at: number }>;
+      if (!rows.length) return [];
+      const now = this.now();
+      const update = this.db.prepare('UPDATE background_job_steerings SET applied_at=? WHERE owner_did=? AND job_id=? AND id=?');
+      const consumed: Array<{ id: string; text: string; createdAt: string }> = [];
+      for (const row of rows) {
+        const decoded = this.unseal(lease.ownerDid, lease.job.id, 'steering', row.payload) as { text?: unknown } | undefined;
+        update.run(now, lease.ownerDid, lease.job.id, row.id);
+        if (typeof decoded?.text === 'string' && decoded.text.trim()) {
+          consumed.push({ id: row.id, text: decoded.text.trim(), createdAt: iso(Number(row.created_at)) });
+        }
+      }
+      this.changes.emit(lease.ownerDid, lease.job.id);
+      return consumed;
+    });
+  }
+  /** Approves or skips an editable turn plan preview and re-queues the assistant turn. */
+  decidePlan(
+    owner: string,
+    id: string,
+    decision: { action: 'approve' | 'skip'; steps?: TurnPlanStep[]; userNote?: string },
+  ): BackgroundJob {
+    return this.transaction(() => {
+      const row = this.row(owner, id);
+      const storedError = row.error ? this.unseal(owner, id, 'error', row.error) : undefined;
+      if (row.kind !== 'assistant.turn' || row.status !== 'waiting_review' || storedError?.code !== 'TURN_PLAN_PREVIEW') {
+        throw new BackgroundJobError('This job is not waiting for plan review.', 'JOB_NOT_WAITING', 409);
+      }
+      const checkpoint = (row.checkpoint ? this.unseal(owner, id, 'checkpoint', row.checkpoint) : {}) as Record<string, unknown>;
+      const currentPlan = checkpoint.plan as TurnPlanPreview | undefined;
+      if (!currentPlan || currentPlan.status !== 'pending') {
+        throw new BackgroundJobError('This plan was already decided.', 'STALE_TURN_PLAN', 409);
+      }
+      let nextPlan: TurnPlanPreview;
+      if (decision.action === 'skip') {
+        nextPlan = { ...currentPlan, status: 'skipped' };
+      } else {
+        const rawSteps = decision.steps ?? currentPlan.steps;
+        if (!Array.isArray(rawSteps) || rawSteps.length < 1 || rawSteps.length > 8) {
+          throw new BackgroundJobError('Provide between 1 and 8 plan steps.', 'INVALID_PLAN', 400);
+        }
+        const seenIds = new Set<string>();
+        const cleanSteps: TurnPlanStep[] = [];
+        for (let idx = 0; idx < rawSteps.length; idx++) {
+          const item = rawSteps[idx];
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new BackgroundJobError('Invalid plan step.', 'INVALID_PLAN', 400);
+          }
+          const stepId = typeof item.id === 'string' && item.id.trim() && item.id.length <= 64 ? item.id.trim() : `step-${idx + 1}`;
+          if (seenIds.has(stepId)) {
+            throw new BackgroundJobError('Duplicate plan step ID.', 'INVALID_PLAN', 400);
+          }
+          seenIds.add(stepId);
+          const title = typeof item.title === 'string' ? item.title.trim() : '';
+          if (!title || title.length > 160) {
+            throw new BackgroundJobError('Each plan step needs a short title (1–160 characters).', 'INVALID_PLAN', 400);
+          }
+          const detail = typeof item.detail === 'string' && item.detail.trim() ? item.detail.trim().slice(0, 240) : undefined;
+          if (typeof item.enabled !== 'boolean') {
+            throw new BackgroundJobError('Each plan step must specify whether it is enabled.', 'INVALID_PLAN', 400);
+          }
+          if (detectCredentialLeak(title).leaked || (detail && detectCredentialLeak(detail).leaked)) {
+            throw new BackgroundJobError('Do not put passwords, API keys, or secrets in plan steps.', 'INVALID_PLAN', 400);
+          }
+          cleanSteps.push({ id: stepId, title, ...(detail ? { detail } : {}), enabled: item.enabled });
+        }
+        if (!cleanSteps.some(step => step.enabled)) {
+          throw new BackgroundJobError('Keep at least one step enabled before running the plan.', 'INVALID_PLAN', 400);
+        }
+        let userNote: string | undefined;
+        if (decision.userNote !== undefined) {
+          if (typeof decision.userNote !== 'string' || decision.userNote.length > 800) {
+            throw new BackgroundJobError('Plan note must be 800 characters or fewer.', 'INVALID_PLAN', 400);
+          }
+          const trimmedNote = decision.userNote.trim();
+          if (trimmedNote) {
+            if (detectCredentialLeak(trimmedNote).leaked) {
+              throw new BackgroundJobError('Do not put passwords, API keys, or secrets in plan notes.', 'INVALID_PLAN', 400);
+            }
+            userNote = trimmedNote;
+          }
+        }
+        nextPlan = {
+          summary: currentPlan.summary,
+          steps: cleanSteps,
+          status: 'approved',
+          ...(userNote ? { userNote } : {}),
+        };
+      }
+      const nextCheckpoint = { ...checkpoint, plan: nextPlan };
+      const now = this.now();
+      this.db
+        .prepare("UPDATE background_jobs SET checkpoint=?, status='queued', stage='plan_approved', error=NULL, result=NULL, completed_at=NULL, max_attempts=attempts+3, available_at=?, updated_at=? WHERE id=?")
+        .run(this.seal(owner, id, 'checkpoint', nextCheckpoint), now, now, id);
+      this.event({ id, owner_did: owner, status: 'queued', stage: 'plan_approved' });
       return this.get(owner, id);
     });
   }

@@ -83,15 +83,17 @@ import type { PurgePreviewPlan } from '@briand/shared/purge-plan';
 import { fetchRemoteInboxSnapshot, type PreparedConnectorModuleDraft } from './inbox-service';
 import { serviceWorkerUpdates } from './browser-startup';
 import { runBackgroundAssistant } from './background-assistant';
-import { backgroundApi, browserBackground, describeBackgroundStage, useBackgroundConnection } from './background-client';
+import { backgroundApi, browserBackground, describeBackgroundStage, steerJob, useBackgroundConnection } from './background-client';
 import { useBackgroundJobs } from './use-background-jobs';
 import { watchChanges } from './change-stream';
-import { isTerminalJob, type BackgroundJob, type JobProgressStep } from '@briand/shared/background-jobs';
+import { isTerminalJob, type BackgroundJob, type JobProgressStep, type JobSteeringNote } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import { BriandMark, BriandWordmark } from './BriandMark';
 import { AppBuildCard, CollectionApp, messageAppJobs } from './ContextApp';
 import type { AppDraft } from './AppCreator';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
+import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
+import { consumePendingShare, extractUrlShareParams, formatSharedDraftText } from './share-target';
 import { InlineSaveReceipt } from './InlineSaveReceipt';
 import { clearOwnerWorkspaceStores } from './workspace-stores';
 import { turnStep } from './job-progress';
@@ -143,7 +145,7 @@ import { MessageActions, MessageSources, actionRecords } from './MessageActions'
 import ResponseDetails from './ResponseDetails';
 import FeedbackDialog from './FeedbackDialog';
 import { collectConversationTraces, jobConversationId } from './trace-bundle';
-import type { FeedbackFailureContext, FeedbackRating, FeedbackRecord } from '@briand/shared/traces';
+import type { AnyTraceRecord, AssistantTurnTrace, FeedbackFailureContext, FeedbackRating, FeedbackRecord } from '@briand/shared/traces';
 import ConversationImport from './ConversationImport';
 import { Sidebar, WorkspaceNavigation, initialView, primaryView, type PrimaryView, type WorkspaceView } from './Sidebar';
 import { stripDsmlMarkup } from '@briand/shared/worker-triggers';
@@ -267,6 +269,11 @@ export default function App() {
   const [enablingAttachments, setEnablingAttachments] = useState(false);
   const [removingAttachment, setRemovingAttachment] = useState<string | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
+  const [shareBanner, setShareBanner] = useState<string>('');
+  const [focusedTraceId, setFocusedTraceId] = useState<string | undefined>(undefined);
+  const [steerBusy, setSteerBusy] = useState(false);
+  const [turnSteerings, setTurnSteerings] = useState<JobSteeringNote[]>([]);
+  const draftFromDictationRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [loadingChat, setLoadingChat] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
@@ -916,6 +923,7 @@ export default function App() {
     const saved = composerSelectionRef.current;
     composerSelectionRef.current = null;
     const { combined, caret } = composeDictatedDraft(saved, spokenText);
+    draftFromDictationRef.current = true;
     setDraft(combined);
     requestAnimationFrame(() => {
       const el = composer.current;
@@ -1463,6 +1471,45 @@ export default function App() {
     document.addEventListener('visibilitychange', scrubOnVisibility);
     return () => document.removeEventListener('visibilitychange', scrubOnVisibility);
   }, [refreshStatus, refreshData, resumePendingWorkflow, refreshInboxBadge]);
+
+  // Consume incoming PWA Share Target payloads (from Service Worker IndexedDB or URL query params)
+  // into the composer as a staged draft with 1-click Quick Capture — never silently sending.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const shareId = url.searchParams.get('share');
+    const shareRetry = url.searchParams.get('share_retry');
+    const urlShare = extractUrlShareParams(url.searchParams);
+    if (!shareId && !shareRetry && !urlShare) return;
+    for (const key of ['share', 'share_retry', 'share_title', 'share_text', 'share_url', 'title']) {
+      url.searchParams.delete(key);
+    }
+    window.history.replaceState(null, '', url);
+    if (shareRetry) {
+      setShareBanner('Briand just finished installing offline support — share that item again to open it right here.');
+      return;
+    }
+    if (shareId) {
+      void consumePendingShare(shareId).then(payload => {
+        if (!payload) return;
+        const formatted = formatSharedDraftText(payload);
+        if (formatted) setDraft(prev => (prev.trim() ? `${prev.trim()}\n${formatted}` : formatted));
+        if (payload.files.length) addFiles(payload.files);
+        setShareBanner(
+          payload.files.length
+            ? `Shared ${payload.files.length === 1 ? payload.files[0]!.name : `${payload.files.length} files`} — click Quick capture or Send when ready.`
+            : 'Shared note ready — press Send when ready.',
+        );
+      }).catch(() => {});
+      return;
+    }
+    if (urlShare) {
+      const formatted = formatSharedDraftText(urlShare);
+      if (formatted) {
+        setDraft(prev => (prev.trim() ? `${prev.trim()}\n${formatted}` : formatted));
+        setShareBanner('Shared link ready — press Send when ready.');
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (messages.length && !userScrolled.current)
@@ -2207,12 +2254,16 @@ export default function App() {
     customMessage?: string,
     preservedAttachments?: AttachmentRef[],
     voiceHooks?: VoiceTurnCallbacks & { voiceMode?: boolean },
-    options?: { fromDictation?: boolean },
+    options?: { fromDictation?: boolean; quickCapture?: boolean },
   ) {
     event?.preventDefault();
     const rawDraft = customMessage !== undefined ? customMessage : draft;
-    const carriedAttachments = customMessage !== undefined && !options?.fromDictation ? sanitizeAttachmentRefs(preservedAttachments) : [];
-    const sendingDrafts = customMessage === undefined || options?.fromDictation ? draftAttachments : [];
+    const carriedAttachments = customMessage !== undefined && !options?.fromDictation && !options?.quickCapture ? sanitizeAttachmentRefs(preservedAttachments) : [];
+    const sendingDrafts = customMessage === undefined || options?.fromDictation || options?.quickCapture ? draftAttachments : [];
+    const isQuickCapture = options?.quickCapture === true || (!rawDraft.trim() && sendingDrafts.length > 0 && !voiceHooks?.voiceMode);
+    const isVoiceDump = Boolean(options?.fromDictation || (customMessage === undefined && draftFromDictationRef.current));
+    if (customMessage === undefined) draftFromDictationRef.current = false;
+    setShareBanner('');
     if (
       (!rawDraft.trim() && !sendingDrafts.length && !carriedAttachments.length) ||
       busy ||
@@ -2280,6 +2331,7 @@ export default function App() {
     setActivities([]);
     setTurnStatus(sendingDrafts.length ? 'Uploading files…' : 'Connecting to workspace…');
     setTurnSteps([]);
+    setTurnSteerings([]);
     setTurnStartedAt(Date.now());
     userScrolled.current = false;
     setMessages(previous => [
@@ -2319,6 +2371,8 @@ export default function App() {
         message: content,
         coordinate: false,
         ...(voiceHooks?.voiceMode ? { voiceMode: true } : {}),
+        ...(isQuickCapture ? { quickCapture: true } : {}),
+        ...(isVoiceDump ? { voiceDump: true } : {}),
         signal: abort.signal,
         onEvent: event => {
           if (browserData.getSnapshot().did !== turnOwner) {
@@ -2335,6 +2389,7 @@ export default function App() {
               voiceHooks?.onStatus(event.status);
             }
             if (Array.isArray(event.steps)) setTurnSteps(event.steps as JobProgressStep[]);
+            if (Array.isArray(event.steerings)) setTurnSteerings(event.steerings as JobSteeringNote[]);
           }
           if (event.type === 'conversation') {
             const conversation = event.conversation as Conversation;
@@ -2388,7 +2443,7 @@ export default function App() {
                   createdAt: new Date().toISOString(),
                 },
               ]);
-              if (customMessage === undefined || options?.fromDictation) {
+              if (customMessage === undefined || options?.fromDictation || options?.quickCapture) {
                 setDraft(current => (current === typedDraft ? '' : current));
                 setDraftAttachments([]);
               }
@@ -2975,7 +3030,24 @@ export default function App() {
       )
     : undefined;
 
-  function renderThinking(label: string, steps: JobProgressStep[], showElapsed = false) {
+  async function sendSteering() {
+    const targetJobId = activeJobId.current ?? conversationWork[0]?.id;
+    const text = draft.trim();
+    if (!targetJobId || !text || steerBusy) return;
+    setSteerBusy(true);
+    try {
+      const res = await steerJob(targetJobId, text);
+      setDraft(current => (current.trim() === text ? '' : current));
+      setTurnSteerings(res.job.progress?.steerings ?? []);
+      backgroundWork.reload();
+    } catch (problem) {
+      setAppError(problem);
+    } finally {
+      setSteerBusy(false);
+    }
+  }
+
+  function renderThinking(label: string, steps: JobProgressStep[], showElapsed = false, steerings: JobSteeringNote[] = []) {
     return <div className="thinking-box">
       <div className="thinking">
         <span className="thinking-dot" aria-hidden="true" />
@@ -2984,6 +3056,15 @@ export default function App() {
         <span className="thinking-label" role="status">{label}</span>
         {showElapsed && elapsedSec >= 2 && <span className="thinking-elapsed" aria-hidden="true">· {elapsedSec}s</span>}
       </div>
+      {steerings.length > 0 && (
+        <div className="steering-pills">
+          {steerings.map(note => (
+            <span key={note.id} className={`steering-pill is-${note.status}`}>
+              {note.status === 'applied' ? 'Applied' : 'Queued'}: {note.text}
+            </span>
+          ))}
+        </div>
+      )}
       {showElapsed && elapsedSec >= 6 && /workspace|waking|starting/i.test(label) && (
         <p className="thinking-hint">Your Briand workspace is warming up — this usually takes just a moment.</p>
       )}
@@ -3066,7 +3147,7 @@ export default function App() {
         ) : (
           (m.content || isAssistant || !hasAttachments) && <div className="markdown">
             {m.content ? <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>{m.content}</ReactMarkdown>
-              : busy && isAssistant ? renderThinking(turnStatus, turnSteps, true)
+              : busy && isAssistant ? renderThinking(turnStatus, turnSteps, true, turnSteerings)
                 : <p className="muted">No response was saved.</p>}
           </div>
         )}
@@ -3190,7 +3271,29 @@ export default function App() {
             {isLastAssistant && canManageChatTurns && lastUserMessageId && (
               <button type="button" className="text-button" onClick={() => void regenerateLast()}><RotateCcw size={14} /> Regenerate</button>
             )}
-            {runs.length > 0 && <button className="text-button" onClick={() => setDetailsOpen(true)}><Zap size={14} /> Response details</button>}
+            {runs.length > 0 && (() => {
+              const matchedTrace = runs.find(r => (r as AnyTraceRecord).traceId === m.runId || r.id === m.runId) as AssistantTurnTrace | undefined;
+              const memCount = matchedTrace?.recalledMemories?.length ?? 0;
+              const recCount = matchedTrace?.referencedRecords?.length ?? 0;
+              const provLabel = memCount || recCount
+                ? `Used ${[
+                    memCount ? `${memCount} ${memCount === 1 ? 'memory' : 'memories'}` : '',
+                    recCount ? `${recCount} ${recCount === 1 ? 'record' : 'records'}` : '',
+                  ].filter(Boolean).join(' · ')}`
+                : 'Response details';
+              return (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    setFocusedTraceId(matchedTrace?.traceId ?? m.runId);
+                    setDetailsOpen(true);
+                  }}
+                >
+                  <Zap size={14} /> {provLabel}
+                </button>
+              );
+            })()}
           </div>;
         })()}
         {!isAssistant && !isEditingThis && <div className="user-message-tools">
@@ -3231,6 +3334,15 @@ export default function App() {
 
       <main id="main-content" tabIndex={-1} className="main" onDragOver={dragFiles} onDrop={dropFiles}
         onDragLeave={event => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDraggingFiles(false); }}>
+        {draggingFiles && status?.connected && (
+          <div className="drop-capture-overlay" aria-hidden="true">
+            <div className="drop-capture-card">
+              <Sparkles size={22} />
+              <strong>Drop to Quick Capture</strong>
+              <span>Stage files to auto-detect collections or ask a question</span>
+            </div>
+          </div>
+        )}
         <header className={`topbar ${workspaceView === 'chat' ? '' : 'page-topbar'}`}>
           <div className="topbar-left">
             <button ref={menuButton} aria-expanded={sidebar} aria-controls="workspace-sidebar" className="icon-button mobile-menu"
@@ -3551,7 +3663,7 @@ export default function App() {
                         <div className="message-author">Briand</div>
                         <div className="markdown">
                           {job.progress?.text ? <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>{job.progress.text}</ReactMarkdown>
-                            : renderThinking(turnStep(job), job.progress?.steps ?? [])}
+                            : renderThinking(turnStep(job), job.progress?.steps ?? [], false, job.progress?.steerings ?? [])}
                         </div>
                       </div>
                     </article>)}
@@ -3680,6 +3792,7 @@ export default function App() {
                       const waitCard = (() => {
                         if (waitsForWallet(job)) return <JobAccessPrompt job={job} reason={lastAsked ? { said: lastAsked } : undefined} onChange={backgroundWork.reload} />;
                         if (job.status === 'waiting_review' && jobModuleProposal(job)) return <ModuleProposalCard job={job} inChat onChange={backgroundWork.reload} />;
+                        if (jobPlanPreview(job)) return <TurnPlanCard job={job} onChanged={backgroundWork.reload} />;
                         if (jobReviews.length) return <ReviewRequest inChat reviews={jobReviews} onDecided={() => { backgroundWork.reload(); void pendingReviews.refresh(); }} />;
                         if (job.status === 'waiting_review' && backgroundConnection.phase === 'connecting') {
                           return <span className="live-activity" role="status"><LoaderCircle size={15} className="spin" /><span>Loading your review…</span></span>;
@@ -3741,14 +3854,21 @@ export default function App() {
                 <span>Allow attachment access to open the files in this chat.</span>
                 <button disabled={busy || enablingAttachments} onClick={() => void enableAttachments()}>Enable attachments</button>
               </div>}
-              <form className={`composer ${draggingFiles ? 'attachment-dragging' : ''} ${voice.phase !== 'idle' ? 'voice-active' : ''}`} onSubmit={e => { if (voice.phase !== 'idle') { e.preventDefault(); return; } void send(e); }}>
+              {shareBanner && (
+                <div className="notice-banner share-banner" role="status">
+                  <span>{shareBanner}</span>
+                  <button type="button" aria-label="Dismiss notice" onClick={() => setShareBanner('')}><X size={14} /></button>
+                </div>
+              )}
+              <form className={`composer ${draggingFiles ? 'attachment-dragging' : ''} ${voice.phase !== 'idle' ? 'voice-active' : ''}`} onSubmit={e => { if (voice.phase !== 'idle') { e.preventDefault(); return; } if (busy || conversationWork.length > 0) { e.preventDefault(); void sendSteering(); return; } void send(e); }}>
                 <AttachmentComposer files={draftAttachments} onRemove={id => void removeAttachment(id)} disabled={busy || !!removingAttachment || voice.phase !== 'idle'}
-                  authorized={attachmentsAllowed} enabling={enablingAttachments} onEnable={() => void enableAttachments()} connected={dataConnected} />
+                  authorized={attachmentsAllowed} enabling={enablingAttachments} onEnable={() => void enableAttachments()} connected={dataConnected}
+                  onQuickCapture={dataConnected && attachmentsAllowed && draftAttachments.length > 0 && !busy ? () => void send(undefined, undefined, undefined, undefined, { quickCapture: true }) : undefined} />
                 <VoiceDictationNotice message={voice.notice} onDismiss={voice.dismissNotice} />
                 <textarea
                   ref={composer}
                   aria-label="Message Briand"
-                  placeholder={voice.phase === 'recording' ? 'Listening…' : voice.phase === 'transcribing' ? 'Transcribing…' : selected ? 'Reply to Briand…' : 'Ask Briand anything, or share something worth remembering…'}
+                  placeholder={voice.phase === 'recording' ? 'Listening…' : voice.phase === 'transcribing' ? 'Transcribing…' : (busy || conversationWork.length > 0) ? 'Send guidance mid-flight (or press Stop)…' : selected ? 'Reply to Briand…' : 'Ask Briand anything, or share something worth remembering…'}
                   value={draft}
                   readOnly={voice.phase !== 'idle'}
                   onChange={e => setDraft(e.target.value)}
@@ -3761,7 +3881,11 @@ export default function App() {
                       }
                       return;
                     }
-                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); }
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      if (busy || conversationWork.length > 0) void sendSteering();
+                      else void send();
+                    }
                     else if (e.key === 'ArrowUp' && !draft && canManageChatTurns && lastUserMessageId) {
                       const lastUser = shownMessages.find(message => message.id === lastUserMessageId);
                       if (lastUser) { e.preventDefault(); setEditingMessageId(lastUser.id); setEditingDraft(lastUser.content); }
@@ -3793,10 +3917,24 @@ export default function App() {
                             onStart={() => void voice.start()}
                           />
                         )}
-                        {(busy || conversationWork.length > 0) ? <button type="button" className="send-button stop" disabled={stopping} aria-label="Stop response" title="Stop response"
-                          onClick={() => void stopTurn()}>
-                          <Square size={14} fill="currentColor" />
-                        </button> : (dataConnected && !needsRenewal && status?.speechReady && status?.ttsReady && isVoiceCaptureSupported() && !draft.trim() && !draftAttachments.length) ? (
+                        {(busy || conversationWork.length > 0) ? (
+                          <div className="composer-running-actions">
+                            {draft.trim() && (activeJobId.current || conversationWork[0]?.id) && (
+                              <button
+                                type="button"
+                                className="button secondary small composer-steer-btn"
+                                disabled={steerBusy}
+                                onClick={() => void sendSteering()}
+                              >
+                                {steerBusy ? <LoaderCircle size={13} className="spin" /> : 'Steer'}
+                              </button>
+                            )}
+                            <button type="button" className="send-button stop" disabled={stopping} aria-label="Stop response" title="Stop response"
+                              onClick={() => void stopTurn()}>
+                              <Square size={14} fill="currentColor" />
+                            </button>
+                          </div>
+                        ) : (dataConnected && !needsRenewal && status?.speechReady && status?.ttsReady && isVoiceCaptureSupported() && !draft.trim() && !draftAttachments.length) ? (
                           <VoiceModeButton
                             disabled={loadingChat || enablingAttachments || !!removingAttachment}
                             onStart={openVoiceMode}
@@ -3823,8 +3961,30 @@ export default function App() {
             <ResponseDetails
               runs={runs}
               activities={activities}
+              focusedTraceId={focusedTraceId}
+              memories={memories}
+              onCorrectMemory={async (memoryId, newContent) => {
+                const { created, superseded } = await browserData.supersedeMemory(memoryId, {
+                  content: newContent,
+                  status: 'confirmed',
+                  originClass: 'user',
+                });
+                setMemories(prev => {
+                  if (!superseded || created.id === memoryId) {
+                    return prev.map(m => (m.id === memoryId ? created : m));
+                  }
+                  return [created, ...prev.map(m => (m.id === memoryId ? superseded : m))];
+                });
+              }}
+              onForgetMemory={memory => void forgetMemory(memory)}
+              onOpenConversation={conversationId => void selectConversation(conversationId)}
+              onOpenModule={openSavedModule}
+              onUndoReceipt={async operationId => {
+                await browserBackground.submit('capture.undo', { operationId }, `undo:${operationId}`);
+                backgroundWork.reload();
+              }}
               onShareFeedback={current && browser.did ? () => setFeedbackModal({ rating: 'note' }) : undefined}
-              onClose={() => setDetailsOpen(false)}
+              onClose={() => { setDetailsOpen(false); setFocusedTraceId(undefined); }}
             />
           )}
         </div>

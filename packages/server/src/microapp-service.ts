@@ -101,6 +101,10 @@ interface BuildCheckpoint {
   planningFailures?: number;
   /** Separate counter for truncated planning outputs (`finishReason === 'length'`) so truncations do not starve semantic plan repairs. */
   planningTruncations?: number;
+  /** Mid-flight user steering notes consumed during this app build. */
+  appliedSteerings?: Array<{ id: string; text: string; createdAt: string; appliedAt: string }>;
+  /** Number of steering-triggered rebuild passes after a verified candidate. */
+  steeringPasses?: number;
   /** Pinned UTC calendar date (YYYY-MM-DD) shared across planning, generation, fixtures, and remote builds even across UTC midnight. */
   fixtureDate?: string;
   /** A plan waiting on the owner's consent to share fields; reused once they allow it. */
@@ -717,7 +721,23 @@ export class MicroAppService {
         (binding.permissions.includes('write') && !allowedWrites.has(binding.module)) ||
         (binding.permissions.includes('delete') && !allowedDeletes.has(binding.module))
       )) throw new JobExecutionError('APP_ACCESS_CHANGED', 'App permissions changed during this build. Start a new build with the current access.', false);
+      const drainSteerings = (stage = 'applying_steering'): string[] => {
+        const incoming = context.consumeSteerings?.() ?? [];
+        if (!incoming.length) return [];
+        const appliedAt = new Date().toISOString();
+        const list = (state.appliedSteerings ??= []);
+        for (const item of incoming) {
+          list.push({ id: item.id, text: item.text, createdAt: item.createdAt, appliedAt });
+        }
+        persistCheckpoint(stage);
+        return incoming.map(item => item.text);
+      };
+      const effectiveClarifications = () => [
+        ...(input.clarifications ?? []),
+        ...(state.appliedSteerings ?? []).map(item => `[Mid-build user guidance]: ${item.text}`),
+      ];
       while (!state.manifest) {
+        drainSteerings('planning_app');
         const planStartedAt = new Date().toISOString();
         const planStartMs = Date.now();
         let planMessages: ReturnType<typeof appPlanningMessages> | undefined;
@@ -779,7 +799,7 @@ export class MicroAppService {
           stage: 'planning',
         });
         planMessages = approvedPlan ? undefined : appPlanningMessages({
-          request: input.request, clarifications: input.clarifications ?? [], previousApp,
+          request: input.request, clarifications: effectiveClarifications(), previousApp,
           repairDiagnostics: state.planningDiagnostics,
           currentDate,
           ...(interactiveMode ? { interactive: interactiveMode } : {}),
@@ -1202,6 +1222,7 @@ export class MicroAppService {
       while (!artifact) {
         let pendingCodeAttempt: AppCodeAttemptTrace | undefined;
         if (!state.source) {
+          drainSteerings('applying_steering');
           const isVisualRepair = Boolean(state.repairSource && state.nextRepairKind === 'visual');
           const isTruncationRetry = state.lastCodeTruncated === true;
           const isSourceRepair = Boolean(state.repairSource && !isVisualRepair);
@@ -1270,7 +1291,7 @@ export class MicroAppService {
               system: isRepair
                 ? buildAppRepairInstructions(codeCapabilities)
                 : buildAppGenerationInstructions(codeCapabilities),
-              prompt: appGenerationPrompt({ request: input.request, clarifications: input.clarifications ?? [], currentDate: state.fixtureDate!, workflow: state.workflow, ...(state.design ? { design: state.design } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}), manifest: { ...portableManifest(state.manifest!), services: undefined }, modules: selected.map(({ bundle }, index) => {
+              prompt: appGenerationPrompt({ request: input.request, clarifications: effectiveClarifications(), currentDate: state.fixtureDate!, workflow: state.workflow, ...(state.design ? { design: state.design } : {}), ...(state.verificationChecks?.length ? { verificationChecks: state.verificationChecks } : {}), manifest: { ...portableManifest(state.manifest!), services: undefined }, modules: selected.map(({ bundle }, index) => {
                 const binding = state.manifest!.bindings.find(binding => binding.module === bundle.definition.module);
                 const description = moduleDescription(bundle);
                 const agentGuidance = moduleAgentGuidance(bundle);
@@ -1696,6 +1717,32 @@ export class MicroAppService {
         if (pendingCodeAttempt) {
           pendingCodeAttempt.buildCheck = { ok: true };
           state.codeAttempts!.push(pendingCodeAttempt);
+        }
+        const postVerifySteerings = drainSteerings('applying_steering');
+        if (
+          postVerifySteerings.length > 0 &&
+          (state.steeringPasses ?? 0) < 2 &&
+          remainingLlmBudgetMs(BUILD_FINALIZE_RESERVE_MS) >= MIN_LLM_BUDGET_MS &&
+          state.source
+        ) {
+          lastVerified = { artifact, source: state.source };
+          state.lastVerified = {
+            versionId: artifact.versionId,
+            digest: artifact.digest,
+            source: state.source,
+            ...(artifact.verification ? { verification: artifact.verification } : {}),
+          };
+          state.verification = artifact.verification;
+          state.steeringPasses = (state.steeringPasses ?? 0) + 1;
+          state.repairSource = state.source;
+          state.repairDiagnostics =
+            'Apply these live user steering instructions while preserving all passing functionality:\n' +
+            postVerifySteerings.map(noteText => `- ${noteText}`).join('\n');
+          state.nextRepairKind = 'source';
+          state.source = undefined;
+          artifact = undefined;
+          persistCheckpoint('applying_steering');
+          continue;
         }
       }
       const finalVerification = state.artifact?.verification ?? artifact.verification ?? state.verification;

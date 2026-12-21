@@ -1,6 +1,6 @@
 import type { AttachmentRef } from './attachments.js';
 import type { WebSource } from './web-sources.js';
-import type { JobProgressStep } from './background-jobs.js';
+import type { JobProgressStep, TurnPlanPreview } from './background-jobs.js';
 
 export interface TraceUsage {
   promptTokens: number;
@@ -82,6 +82,27 @@ export interface TurnPassTrace {
   error?: TraceErrorInfo;
 }
 
+export interface TraceReferencedRecord {
+  module: string;
+  moduleLabel?: string;
+  path: string;
+  recordId: string;
+  title?: string;
+  action: 'read' | 'saved' | 'updated' | 'deleted' | 'duplicate';
+  operationId?: string;
+}
+
+export interface TraceRecalledMemorySource {
+  conversationId?: string;
+  sourceMessageId?: string;
+  sourceType?: string;
+  displayName?: string;
+  verifiedOrigin?: string;
+  protocol?: string;
+  path?: string;
+  recordId?: string;
+}
+
 export interface AssistantTurnTrace {
   schemaVersion: 1;
   traceId: string;
@@ -100,7 +121,20 @@ export interface AssistantTurnTrace {
   appModelVariant?: string;
   systemPrompt?: string;
   recalledMemoryIds?: string[];
-  recalledMemories?: Array<{ id: string; content: string; kind?: string; originClass?: string; status?: string }>;
+  recalledMemories?: Array<{
+    id: string;
+    content: string;
+    kind?: string;
+    originClass?: string;
+    status?: string;
+    matchReason?: 'lexical' | 'semantic' | 'entity' | 'core';
+    updatedAt?: string;
+    entities?: string[];
+    source?: TraceRecalledMemorySource;
+  }>;
+  referencedRecords?: TraceReferencedRecord[];
+  steerings?: Array<{ id: string; text: string; createdAt: string; appliedAt?: string }>;
+  plan?: TurnPlanPreview;
   attachments?: AttachmentRef[];
   steps?: JobProgressStep[];
   reasoningDetails?: Array<Record<string, unknown> & { text?: string; summary?: string }>;
