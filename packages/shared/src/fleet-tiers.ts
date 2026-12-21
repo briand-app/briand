@@ -110,12 +110,15 @@ export interface MonthlyCostEstimate {
 export function estimateMonthlyInfraCost(tierId: FleetTierId, activeHours: number): MonthlyCostEstimate {
   const tier = FLEET_TIERS[tierId];
   const clampedHours = Math.max(0, Math.min(730, activeHours));
-  const storageCostUsd = Number((tier.volumeGb * WORKER_VOLUME_USD_PER_GB_MONTH + WORKER_ROOTFS_FLOOR_USD_MONTH).toFixed(2));
+  const storageCostUsd = Number(
+    (tier.volumeGb * WORKER_VOLUME_USD_PER_GB_MONTH + WORKER_ROOTFS_FLOOR_USD_MONTH).toFixed(2),
+  );
   const computeCostUsd = Number((clampedHours * tier.hourlyComputeUsd).toFixed(2));
   const totalInfraCostUsd = Number((storageCostUsd + computeCostUsd).toFixed(2));
-  const breakEvenActiveHours = tier.monthlyPriceUsd <= storageCostUsd
-    ? 0
-    : Math.floor((tier.monthlyPriceUsd - storageCostUsd) / tier.hourlyComputeUsd);
+  const breakEvenActiveHours =
+    tier.monthlyPriceUsd <= storageCostUsd
+      ? 0
+      : Math.floor((tier.monthlyPriceUsd - storageCostUsd) / tier.hourlyComputeUsd);
   return {
     tier: tierId,
     activeHours: clampedHours,

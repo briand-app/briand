@@ -6,13 +6,7 @@ export interface ShareAppUrls {
   sampleDataUrl?: string;
 }
 
-const DISALLOWED_SHARE_HOSTS = new Set([
-  'localhost',
-  '127.0.0.1',
-  '::1',
-  'wallet.enbox.id',
-  'mint.enbox.id',
-]);
+const DISALLOWED_SHARE_HOSTS = new Set(['localhost', '127.0.0.1', '::1', 'wallet.enbox.id', 'mint.enbox.id']);
 
 const DISALLOWED_SHARE_PATH_RE =
   /(?:^|\/)(?:api|artifact|artifacts|jobs|connect|connectors|invite|invites|wallet|approve|oauth|background)(?:\/|$)/i;

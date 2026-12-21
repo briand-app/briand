@@ -123,12 +123,12 @@ export function buildElicitationInputRequests(
   }
 
   if (allowUrl && typeof presented.approvalUrl === 'string' && presented.approvalUrl.trim()) {
-    const headline = typeof presented.headline === 'string' && presented.headline.trim()
-      ? `${presented.headline.trim()}. `
-      : '';
-    const detail = typeof presented.message === 'string' && presented.message.trim()
-      ? presented.message.trim()
-      : 'Approve this request in Briand.';
+    const headline =
+      typeof presented.headline === 'string' && presented.headline.trim() ? `${presented.headline.trim()}. ` : '';
+    const detail =
+      typeof presented.message === 'string' && presented.message.trim()
+        ? presented.message.trim()
+        : 'Approve this request in Briand.';
     return {
       approve: {
         method: 'elicitation/create',
@@ -149,16 +149,9 @@ export function projectJobToMcpTask(
   options: { uiCard?: boolean; ttlMs?: number } = {},
 ): McpTaskView {
   const status = mapJobStatusToTaskStatus(job);
-  const pollIntervalMs =
-    status === 'working'
-      ? 2_000
-      : status === 'input_required'
-        ? 5_000
-        : 0;
+  const pollIntervalMs = status === 'working' ? 2_000 : status === 'input_required' ? 5_000 : 0;
   const statusMessage =
-    typeof presented.message === 'string' && presented.message.trim()
-      ? presented.message.trim()
-      : statusSentence(job);
+    typeof presented.message === 'string' && presented.message.trim() ? presented.message.trim() : statusSentence(job);
 
   const view: McpTaskView = {
     taskId: job.id,

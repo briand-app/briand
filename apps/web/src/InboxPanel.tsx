@@ -28,10 +28,7 @@ import {
   type PreparedConnectorModuleDraft,
   type ServerStagedConnectorProposal,
 } from './inbox-service';
-import {
-  browserWorkers,
-  type PendingFleetProposalItem,
-} from './workers-client';
+import { browserWorkers, type PendingFleetProposalItem } from './workers-client';
 import { watchChanges } from './change-stream';
 import { errorText } from './ui';
 import './inbox.css';
@@ -45,10 +42,7 @@ export interface InboxPanelProps {
   onConnect: () => void;
   onMemorySaved?: () => void;
   onOpenModule?: (protocolIdOrUri?: string) => void;
-  onPendingCountChange?: (
-    count: number,
-    remoteCounts?: { remoteTotal: number; connectorMemoryIds: string[] },
-  ) => void;
+  onPendingCountChange?: (count: number, remoteCounts?: { remoteTotal: number; connectorMemoryIds: string[] }) => void;
 }
 
 function formatProtocolLabel(protocolUri: string): string {
@@ -132,35 +126,27 @@ export function InboxPanel({
     return watchChanges(ownerDid, 'connectors', () => void refreshQueue());
   }, [active, connected, ownerDid, refreshQueue]);
 
-  const totalPending =
-    workerProposals.length +
-    connectorProposals.length +
-    preparedDrafts.length;
-  const filterTabs = ([
-    ['all', `All (${totalPending})`, totalPending],
-    ['workers', `Briefings (${workerProposals.length})`, workerProposals.length],
-    ['connectors', `Connected Tools (${connectorProposals.length})`, connectorProposals.length],
-    ['drafts', `Module Drafts (${preparedDrafts.length})`, preparedDrafts.length],
-  ] as const).filter(([tabId, , count]) => tabId === 'all' || count > 0);
+  const totalPending = workerProposals.length + connectorProposals.length + preparedDrafts.length;
+  const filterTabs = (
+    [
+      ['all', `All (${totalPending})`, totalPending],
+      ['workers', `Briefings (${workerProposals.length})`, workerProposals.length],
+      ['connectors', `Connected Tools (${connectorProposals.length})`, connectorProposals.length],
+      ['drafts', `Module Drafts (${preparedDrafts.length})`, preparedDrafts.length],
+    ] as const
+  ).filter(([tabId, , count]) => tabId === 'all' || count > 0);
 
   useEffect(() => {
     onPendingCountChangeRef.current?.(
       totalPending,
       hasLoadedSnapshot
         ? {
-            remoteTotal:
-              workerProposals.length + connectorProposals.length + preparedDrafts.length,
+            remoteTotal: workerProposals.length + connectorProposals.length + preparedDrafts.length,
             connectorMemoryIds: connectorProposals.map(item => item.memory.id),
           }
         : undefined,
     );
-  }, [
-    totalPending,
-    hasLoadedSnapshot,
-    workerProposals.length,
-    connectorProposals,
-    preparedDrafts.length,
-  ]);
+  }, [totalPending, hasLoadedSnapshot, workerProposals.length, connectorProposals, preparedDrafts.length]);
 
   async function approveWorkerItem(item: PendingFleetProposalItem) {
     // Ensure any starter module target protocol is installed before committing if custom protocol
@@ -295,9 +281,7 @@ export function InboxPanel({
   const batchEligibleWorkerProposals = useMemo(
     () =>
       workerProposals.filter(
-        item =>
-          Boolean(item.workerSignature) &&
-          !(item.taintLabels ?? []).includes('untrusted-external'),
+        item => Boolean(item.workerSignature) && !(item.taintLabels ?? []).includes('untrusted-external'),
       ),
     [workerProposals],
   );
@@ -326,9 +310,7 @@ export function InboxPanel({
         ? `Approved ${approved} signed worker proposal${approved === 1 ? '' : 's'}.`
         : 'No signed worker proposals were approved.';
     const failedText =
-      failed > 0
-        ? ` ${failed} could not be verified and ${failed === 1 ? 'was' : 'were'} left for review.`
-        : '';
+      failed > 0 ? ` ${failed} could not be verified and ${failed === 1 ? 'was' : 'were'} left for review.` : '';
     setNotice(`${approvedText}${failedText}`);
     if (firstError) setError(firstError);
     setBatchBusy(false);
@@ -347,7 +329,8 @@ export function InboxPanel({
 
   return (
     <section className="inbox-workspace" role="region" aria-label="Review Inbox">
-      {connected && <div className="inbox-header-actions">
+      {connected && (
+        <div className="inbox-header-actions">
           {connected && verifiedCount > 0 && (
             <button
               type="button"
@@ -356,15 +339,12 @@ export function InboxPanel({
               disabled={batchBusy || Boolean(busyKey)}
               onClick={() => void handleApproveAllVerified()}
             >
-              {batchBusy ? (
-                <LoaderCircle size={13} className="spin" />
-              ) : (
-                <CheckCheck size={13} />
-              )}
+              {batchBusy ? <LoaderCircle size={13} className="spin" /> : <CheckCheck size={13} />}
               Save all briefings ({verifiedCount})
             </button>
           )}
-      </div>}
+        </div>
+      )}
 
       {error && (
         <div className="error-banner" role="alert">
@@ -387,9 +367,7 @@ export function InboxPanel({
         <div className="inbox-empty">
           <Inbox size={28} />
           <h3>Connect your Enbox Wallet to review staged items</h3>
-          <p>
-            Items are verified and saved directly to your Enbox Node.
-          </p>
+          <p>Items are verified and saved directly to your Enbox Node.</p>
           <button type="button" className="button primary" onClick={onConnect}>
             Connect Enbox Wallet
           </button>
@@ -397,22 +375,24 @@ export function InboxPanel({
       ) : (
         <>
           {/* Filters appear only when items span more than one kind; empty kinds are hidden. */}
-          {filterTabs.length > 2 && <div className="inbox-toolbar">
-            <div className="inbox-tabs" role="tablist" aria-label="Filter inbox items">
-              {filterTabs.map(([tabId, label]) => (
-                <button
-                  key={tabId}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === tabId}
-                  className={`inbox-tab ${filter === tabId ? 'active' : ''}`}
-                  onClick={() => setFilter(tabId)}
-                >
-                  {label}
-                </button>
-              ))}
+          {filterTabs.length > 2 && (
+            <div className="inbox-toolbar">
+              <div className="inbox-tabs" role="tablist" aria-label="Filter inbox items">
+                {filterTabs.map(([tabId, label]) => (
+                  <button
+                    key={tabId}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === tabId}
+                    className={`inbox-tab ${filter === tabId ? 'active' : ''}`}
+                    onClick={() => setFilter(tabId)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>}
+          )}
 
           {loading && !hasLoadedSnapshot && visibleCount === 0 ? (
             <div className="inbox-empty" role="status">
@@ -423,9 +403,7 @@ export function InboxPanel({
             <div className="inbox-empty" data-testid="inbox-empty-state">
               <Inbox size={28} />
               <h3>Inbox zero.</h3>
-              <p>
-                No new briefings or tool suggestions are waiting right now.
-              </p>
+              <p>No new briefings or tool suggestions are waiting right now.</p>
             </div>
           ) : (
             <div className="inbox-list">
@@ -481,11 +459,7 @@ export function InboxPanel({
                           disabled={isItemBusy}
                           onClick={() => void handleApproveWorker(item)}
                         >
-                          {isItemBusy ? (
-                            <LoaderCircle size={13} className="spin" />
-                          ) : (
-                            <Check size={13} />
-                          )}
+                          {isItemBusy ? <LoaderCircle size={13} className="spin" /> : <Check size={13} />}
                           Save to My Data
                         </button>
                         <button
@@ -506,9 +480,7 @@ export function InboxPanel({
                   const isItemBusy = busyKey === `conn:${item.proposalId}` || batchBusy;
                   const domain = verifiedDomainLabel(item.memory.provenance?.verifiedOrigin);
                   const toolName =
-                    item.memory.provenance?.displayName ||
-                    item.memory.provenance?.clientId ||
-                    'Connected tool';
+                    item.memory.provenance?.displayName || item.memory.provenance?.clientId || 'Connected tool';
                   return (
                     <article
                       key={`conn-${item.proposalId}`}
@@ -542,11 +514,7 @@ export function InboxPanel({
                           disabled={isItemBusy}
                           onClick={() => void handleApproveConnector(item)}
                         >
-                          {isItemBusy ? (
-                            <LoaderCircle size={13} className="spin" />
-                          ) : (
-                            <Check size={13} />
-                          )}
+                          {isItemBusy ? <LoaderCircle size={13} className="spin" /> : <Check size={13} />}
                           Approve &amp; Save
                         </button>
                         <button
@@ -606,11 +574,7 @@ export function InboxPanel({
                           disabled={isItemBusy}
                           onClick={() => void handleApproveDraft(draft)}
                         >
-                          {isItemBusy ? (
-                            <LoaderCircle size={13} className="spin" />
-                          ) : (
-                            <Check size={13} />
-                          )}
+                          {isItemBusy ? <LoaderCircle size={13} className="spin" /> : <Check size={13} />}
                           Save
                         </button>
                         {onOpenModule && (
@@ -635,7 +599,6 @@ export function InboxPanel({
                     </article>
                   );
                 })}
-
             </div>
           )}
         </>

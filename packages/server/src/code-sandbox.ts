@@ -5,7 +5,6 @@ import sharp from 'sharp';
 import {
   ALLOWED_BACKGROUND_TEXT_MIMES,
   attachmentFilename,
-  MAX_BACKGROUND_ATTACHMENT_BYTES,
   sniffImageMimeType,
   validateBackgroundTextAttachment,
 } from '@briand/shared/attachments';
@@ -104,9 +103,7 @@ export function sanitizeSvgForRaster(rawSvg: string): string {
   return clean;
 }
 
-export async function rasterizeSvgToPng(
-  svg: string,
-): Promise<{ bytes: Buffer; width: number; height: number }> {
+export async function rasterizeSvgToPng(svg: string): Promise<{ bytes: Buffer; width: number; height: number }> {
   const clean = sanitizeSvgForRaster(svg);
   const pngBytes = await sharp(Buffer.from(clean, 'utf8'), {
     density: 144,
@@ -639,7 +636,10 @@ export async function executeCodeLocally(
   if (!input || typeof input.code !== 'string' || !input.code.trim() || input.code.length > MAX_CODE_CHARS) {
     throw new Error(`Code must be a non-empty script of at most ${MAX_CODE_CHARS} characters.`);
   }
-  const timeoutMs = Math.max(500, Math.min(MAX_CODE_TIMEOUT_MS, Math.floor(input.timeoutMs ?? DEFAULT_CODE_TIMEOUT_MS)));
+  const timeoutMs = Math.max(
+    500,
+    Math.min(MAX_CODE_TIMEOUT_MS, Math.floor(input.timeoutMs ?? DEFAULT_CODE_TIMEOUT_MS)),
+  );
   const stagedData = {
     collections: input.data?.collections && typeof input.data.collections === 'object' ? input.data.collections : {},
     params: input.data?.params && typeof input.data.params === 'object' ? input.data.params : {},
@@ -784,9 +784,7 @@ export class LocalCodeSandboxRunner implements CodeSandboxRunner {
 }
 
 export class RemoteCodeSandboxRunner implements CodeSandboxRunner {
-  constructor(
-    private readonly options: { remoteUrl: string; fetch?: typeof fetch; timeoutMs?: number },
-  ) {}
+  constructor(private readonly options: { remoteUrl: string; fetch?: typeof fetch; timeoutMs?: number }) {}
 
   async run(input: CodeSandboxInput, signal?: AbortSignal): Promise<CodeSandboxOutput> {
     const deadline = AbortSignal.timeout(this.options.timeoutMs ?? 25_000);

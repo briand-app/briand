@@ -14,7 +14,7 @@ export async function shutdownServer(
   let idleTimer: ReturnType<typeof setInterval> | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
-      server.close(error => error ? reject(error) : resolve());
+      server.close(error => (error ? reject(error) : resolve()));
       // Connections that were active when close() began can become idle later.
       idleTimer = setInterval(() => server.closeIdleConnections(), 100);
       idleTimer.unref();

@@ -1,11 +1,6 @@
 import { TRANSPORT_REASONS } from './error-origin.js';
 import { DEFAULT_DWN_ENDPOINTS } from './dwn-endpoints.js';
-import {
-  createHash,
-  hkdfSync,
-  randomBytes,
-  randomUUID,
-} from 'node:crypto';
+import { createHash, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,15 +17,10 @@ import {
   type WorkloadRegistrationEntry,
 } from '@briand/shared/capability-contract';
 import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import type { FleetTierId } from '@briand/shared/fleet-tiers';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { matchWorkerNodePurgeImpact } from '@briand/shared/purge-plan';
-import {
-  sha256BodyHex,
-  signSplitPlaneAssertion,
-  type GatewayToMachineClaims,
-} from '@briand/shared/split-plane-auth';
+import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 import type {
   PendingWorkerProposal,
   WorkerActionRecord,
@@ -42,11 +32,7 @@ import type {
   WorkerTraceRecord,
 } from '@briand/shared/worker-node-protocol';
 import { isIncompleteOrToolMarkupWorkerOutput } from '@briand/shared/worker-triggers';
-import {
-  FleetLedger,
-  type FleetMachineState,
-  type FleetWorkerSlot,
-} from './fleet-ledger.js';
+import { FleetLedger, type FleetMachineState, type FleetWorkerSlot } from './fleet-ledger.js';
 import type { MachineProvisioner, ProvisionedMachine } from './machine-provisioner.js';
 import { loadOrCreateGatewaySigningKey } from './gateway-signing-key.js';
 import type { InferenceProvider, InferenceTool } from './inference.js';
@@ -62,10 +48,7 @@ import type {
 import { MemoryMcpError } from './mcp/mcp-server.js';
 import { redactProtectedSecrets, expandProtectedSecrets } from './policy.js';
 import type { SafetyCategory, SafetyChecker } from './safety-classifier.js';
-import type {
-  EnclaveDelegatedSessionBridge,
-  SealedDelegatePayload,
-} from './wallet-oauth/workload-sealer.js';
+import type { EnclaveDelegatedSessionBridge, SealedDelegatePayload } from './wallet-oauth/workload-sealer.js';
 import type { UseBwrapMode } from './worker-sandbox.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-runner.js';
@@ -185,8 +168,11 @@ function resolveDefaultTriggerMasterSecret(ledger: FleetLedger, explicitKey?: st
   }
   if (ledger.databasePath !== ':memory:') {
     const path = `${ledger.databasePath}.local-key`;
-    try { writeFileSync(path, randomBytes(32), { flag: 'wx', mode: 0o600 }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    try {
+      writeFileSync(path, randomBytes(32), { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
     const key = readFileSync(path);
     if (key.length !== 32) throw new Error('The local background storage key is invalid.');
     return key;
@@ -266,7 +252,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     this.lotsRootDir = options.lotsRootDir ?? resolveDefaultLotsRootDir(options.fleetLedger);
     this.triggerMasterSecret = resolveDefaultTriggerMasterSecret(options.fleetLedger, options.oauthMasterKey);
     this.jobs = new BackgroundJobLedger({
-      path: options.fleetLedger.databasePath === ':memory:' ? ':memory:' : `${options.fleetLedger.databasePath}.jobs.sqlite`,
+      path:
+        options.fleetLedger.databasePath === ':memory:'
+          ? ':memory:'
+          : `${options.fleetLedger.databasePath}.jobs.sqlite`,
       secret: this.triggerMasterSecret,
     });
     this.jobRunner = new BackgroundJobRunner(
@@ -315,7 +304,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     this.provisioner = provisioner;
 
     if (provisioner instanceof LocalWorkerMachineProvisioner) {
-      void gatewayKeysPromise.then(keys => provisioner.setGatewayDefaults({ gatewayPublicKeyJwk: keys.publicKeyJwk }), () => {});
+      void gatewayKeysPromise.then(
+        keys => provisioner.setGatewayDefaults({ gatewayPublicKeyJwk: keys.publicKeyJwk }),
+        () => {},
+      );
     }
   }
 
@@ -332,23 +324,49 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   }
 
   /** Generic data work uses the account background delegate, with no named slot. */
-  async executeBackgroundData(accountId: string, request: BackgroundDataOperation, options: {
-    signal?: AbortSignal; assertActive?: () => void; expiresAt?: () => number;
-  } = {}): Promise<BackgroundDataResult> {
-    options.signal?.throwIfAborted(); options.assertActive?.();
-    if (!this.fleetLedger.getMachine(accountId)) throw new MemoryMcpError('Connect your wallet before starting this operation.', 401, 'NO_DELEGATED_SESSION');
-    const readOnly = request.operation === 'status' || request.operation === 'check-access' || request.operation === 'query' || request.operation === 'exists' || request.operation === 'read-file' || request.operation === 'notebook-read';
-    const timeoutMs = request.operation === 'status' || request.operation === 'check-access' ? this.requestTimeouts.check : this.requestTimeouts.data;
+  async executeBackgroundData(
+    accountId: string,
+    request: BackgroundDataOperation,
+    options: {
+      signal?: AbortSignal;
+      assertActive?: () => void;
+      expiresAt?: () => number;
+    } = {},
+  ): Promise<BackgroundDataResult> {
+    options.signal?.throwIfAborted();
+    options.assertActive?.();
+    if (!this.fleetLedger.getMachine(accountId))
+      throw new MemoryMcpError('Connect your wallet before starting this operation.', 401, 'NO_DELEGATED_SESSION');
+    const readOnly =
+      request.operation === 'status' ||
+      request.operation === 'check-access' ||
+      request.operation === 'query' ||
+      request.operation === 'exists' ||
+      request.operation === 'read-file' ||
+      request.operation === 'notebook-read';
+    const timeoutMs =
+      request.operation === 'status' || request.operation === 'check-access'
+        ? this.requestTimeouts.check
+        : this.requestTimeouts.data;
     return this.whileActive(accountId, async () => {
       for (let attempt = 1; ; attempt++) {
         const began = performance.now();
         const machine = await this.wakeMachine(accountId);
         const sent = performance.now();
-        options.signal?.throwIfAborted(); options.assertActive?.();
+        options.signal?.throwIfAborted();
+        options.assertActive?.();
         try {
-          const response = await this.sendSignedMachineRequest<{ result: BackgroundDataResult; timing?: { workerMs?: number; sessionMs?: number } }>(
-            accountId, machine, 'POST', '/internal/worker/background/data',
-            { request, expiresAt: options.expiresAt?.() ?? Date.now() + 30_000 }, options.signal, timeoutMs,
+          const response = await this.sendSignedMachineRequest<{
+            result: BackgroundDataResult;
+            timing?: { workerMs?: number; sessionMs?: number };
+          }>(
+            accountId,
+            machine,
+            'POST',
+            '/internal/worker/background/data',
+            { request, expiresAt: options.expiresAt?.() ?? Date.now() + 30_000 },
+            options.signal,
+            timeoutMs,
           );
           // Where a slow one spent its time: getting the machine ready (machineMs), the round trip to it
           // (requestMs), of which the worker took workerMs, of which checking the wallet session took sessionMs.
@@ -357,26 +375,56 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
           const ms = Math.max(0, Math.round(ended - began));
           const machineMs = Math.max(0, Math.round(sent - began));
           const requestMs = Math.max(0, ms - machineMs);
-          if (ms >= this.slowOperationMs) console.warn(JSON.stringify({ event: 'slow_worker_operation', operation: request.operation,
-            ...('module' in request ? { module: request.module } : {}), ...('path' in request ? { path: request.path } : {}),
-            ms, machineMs, requestMs, workerMs: response.timing?.workerMs, sessionMs: response.timing?.sessionMs, attempt }));
+          if (ms >= this.slowOperationMs)
+            console.warn(
+              JSON.stringify({
+                event: 'slow_worker_operation',
+                operation: request.operation,
+                ...('module' in request ? { module: request.module } : {}),
+                ...('path' in request ? { path: request.path } : {}),
+                ms,
+                machineMs,
+                requestMs,
+                workerMs: response.timing?.workerMs,
+                sessionMs: response.timing?.sessionMs,
+                attempt,
+              }),
+            );
           return response.result;
         } catch (error) {
           // The worker went quiet or the connection broke. Nothing was changed by a read, so ask once more
           // (the wake above re-checks the machine); a write is left for its job to retry with its own receipt.
           if (!readOnly || attempt > 1 || options.signal?.aborted || !isWorkerUnreachable(error)) throw error;
-          console.warn(JSON.stringify({ event: 'worker_request_retried', operation: request.operation, code: (error as { code?: string }).code ?? 'CONNECTION' }));
+          console.warn(
+            JSON.stringify({
+              event: 'worker_request_retried',
+              operation: request.operation,
+              code: (error as { code?: string }).code ?? 'CONNECTION',
+            }),
+          );
         }
       }
     });
   }
 
-  async appArtifact(accountId: string, request: { operation: 'build'; package: AppBuildPackage } | { operation: 'read'; appId: string; versionId: string }, signal?: AbortSignal): Promise<AppArtifact> {
+  async appArtifact(
+    accountId: string,
+    request: { operation: 'build'; package: AppBuildPackage } | { operation: 'read'; appId: string; versionId: string },
+    signal?: AbortSignal,
+  ): Promise<AppArtifact> {
     signal?.throwIfAborted();
     return this.whileActive(accountId, async () => {
       const machine = await this.wakeMachine(accountId);
       signal?.throwIfAborted();
-      const response = await this.sendSignedMachineRequest<{ artifact: AppArtifact }>(accountId, machine, 'POST', `/internal/worker/background/apps/${request.operation}`, request.operation === 'build' ? request.package : { appId: request.appId, versionId: request.versionId }, signal, request.operation === 'build' ? this.requestTimeouts.build : this.requestTimeouts.data);
+      const response = await this.sendSignedMachineRequest<{ artifact: AppArtifact }>(
+        accountId,
+        machine,
+        'POST',
+        `/internal/worker/background/apps/${request.operation}`,
+        request.operation === 'build' ? request.package : { appId: request.appId, versionId: request.versionId },
+        signal,
+        request.operation === 'build' ? this.requestTimeouts.build : this.requestTimeouts.data,
+      );
       return response.artifact;
     });
   }
@@ -581,10 +629,12 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       this.idleTimers.delete(accountId);
       if (this.closed || this.inFlight.has(accountId)) return;
       void this.suspendMachine(accountId, { onlyIfIdle: true }).catch(error => {
-        console.warn(JSON.stringify({
-          event: 'machine_idle_suspend_failed',
-          reason: error instanceof Error ? error.message : 'unknown',
-        }));
+        console.warn(
+          JSON.stringify({
+            event: 'machine_idle_suspend_failed',
+            reason: error instanceof Error ? error.message : 'unknown',
+          }),
+        );
         // Still running, so still owed a suspension: try again after another idle period.
         this.scheduleIdleSuspendIfNeeded(accountId);
       });
@@ -645,8 +695,12 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     if (existing && existing.machineId !== provisioned.machineId) {
       // Sealed credentials cannot be transplanted to a replacement machine.
       // Keep historical records; the next background run asks for new access.
-      for (const op of this.fleetLedger.listMachineOps<QueuedDelegatedSession | { evict: true }>(accountId, MACHINE_OP_DELEGATED_SESSION)) {
-        if ('envelope' in op.payload && op.payload.envelope.machineId !== provisioned.machineId) this.fleetLedger.deleteMachineOp(op.opId);
+      for (const op of this.fleetLedger.listMachineOps<QueuedDelegatedSession | { evict: true }>(
+        accountId,
+        MACHINE_OP_DELEGATED_SESSION,
+      )) {
+        if ('envelope' in op.payload && op.payload.envelope.machineId !== provisioned.machineId)
+          this.fleetLedger.deleteMachineOp(op.opId);
       }
       this.syncedAwakeMachines.delete(accountId);
     }
@@ -677,7 +731,12 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     const checked = this.verifiedAwake.get(accountId);
     if (checked !== undefined && Date.now() - checked < VERIFIED_AWAKE_MS && !this.suspending.has(accountId)) {
       const row = this.fleetLedger.getMachine(accountId);
-      if (row?.status === 'running' && row.internalUrl && this.syncedAwakeMachines.has(accountId) && this.fleetLedger.countMachineOps(accountId) === 0) {
+      if (
+        row?.status === 'running' &&
+        row.internalUrl &&
+        this.syncedAwakeMachines.has(accountId) &&
+        this.fleetLedger.countMachineOps(accountId) === 0
+      ) {
         this.scheduleIdleSuspendIfNeeded(accountId);
         return this.ledgerMachineToProvisioned(row);
       }
@@ -695,19 +754,21 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       const preCheck = this.fleetLedger.getMachine(accountId)!;
 
       const keys = await this.gatewayKeysPromise;
-      const woke = await this.provisioner.wakeMachine(ensured.machineId, {
-        ownerDid: accountId,
-        tier: preCheck.tier,
-        gatewayPrivateKey: keys.privateKey,
-        gatewayPublicKeyJwk: keys.publicKeyJwk,
-      }).catch(error => {
-        // A wake that failed may still have started the machine: the runtime may have completed a start after this side gave
-        // up on it, and the machine then ran for ten minutes recorded as suspended, so nothing suspended it.
-        // Record it as running. It is then owed a suspension, by the idle timer or after a restart, and
-        // suspending a machine that never came up does nothing.
-        this.fleetLedger.markMachineAwake(accountId);
-        throw error;
-      });
+      const woke = await this.provisioner
+        .wakeMachine(ensured.machineId, {
+          ownerDid: accountId,
+          tier: preCheck.tier,
+          gatewayPrivateKey: keys.privateKey,
+          gatewayPublicKeyJwk: keys.publicKeyJwk,
+        })
+        .catch(error => {
+          // A wake that failed may still have started the machine: the runtime may have completed a start after this side gave
+          // up on it, and the machine then ran for ten minutes recorded as suspended, so nothing suspended it.
+          // Record it as running. It is then owed a suspension, by the idle timer or after a restart, and
+          // suspending a machine that never came up does nothing.
+          this.fleetLedger.markMachineAwake(accountId);
+          throw error;
+        });
 
       this.fleetLedger.markMachineAwake(accountId);
       const updated = this.fleetLedger.updateMachineMetadata(accountId, {
@@ -720,18 +781,24 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       const provisionResult = this.ledgerMachineToProvisioned(updated);
       const awake = Date.now();
 
-      if (
-        !this.syncedAwakeMachines.has(accountId) ||
-        this.fleetLedger.countMachineOps(accountId) > 0
-      ) {
+      if (!this.syncedAwakeMachines.has(accountId) || this.fleetLedger.countMachineOps(accountId) > 0) {
         await this.syncStateToAwakeMachine(accountId, provisionResult);
       }
 
       // Where a slow wake spent its time: waiting out a suspension, finding/ensuring the container (lookupMs),
       // starting it and seeing it healthy (startMs), and handing it what was queued (syncMs).
       const ms = Date.now() - began;
-      if (ms >= this.slowOperationMs) console.warn(JSON.stringify({ event: 'slow_machine_wake', ms, suspendWaitMs: waited - began,
-        lookupMs: found - waited, startMs: awake - found, syncMs: Date.now() - awake }));
+      if (ms >= this.slowOperationMs)
+        console.warn(
+          JSON.stringify({
+            event: 'slow_machine_wake',
+            ms,
+            suspendWaitMs: waited - began,
+            lookupMs: found - waited,
+            startMs: awake - found,
+            syncMs: Date.now() - awake,
+          }),
+        );
       this.verifiedAwake.set(accountId, Date.now());
       return provisionResult;
     })();
@@ -753,7 +820,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
    * Suspends the recorded machine. This never provisions: a machine destroyed
    * outside the Gateway is already idle, and the next wake recreates it.
    */
-  async suspendMachine(accountId: string, options: { onlyIfIdle?: boolean } = {}): Promise<ProvisionedMachine | undefined> {
+  async suspendMachine(
+    accountId: string,
+    options: { onlyIfIdle?: boolean } = {},
+  ): Promise<ProvisionedMachine | undefined> {
     this.clearIdleTimer(accountId);
     const pendingSync = this.backgroundSyncs.get(accountId);
     if (pendingSync) {
@@ -763,7 +833,8 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     const row = this.fleetLedger.getMachine(accountId);
     if (!row || row.status !== 'running') return row && this.ledgerMachineToProvisioned(row);
     // Work that began while this was waiting keeps the machine: idling out is never worth a lost request.
-    if (options.onlyIfIdle && (this.inFlight.has(accountId) || this.wakeInFlight.has(accountId))) return this.ledgerMachineToProvisioned(row);
+    if (options.onlyIfIdle && (this.inFlight.has(accountId) || this.wakeInFlight.has(accountId)))
+      return this.ledgerMachineToProvisioned(row);
     this.verifiedAwake.delete(accountId);
     // Registered in the same step as the check above, with nothing awaited between: from here a new request
     // sees the suspension and waits for it, ledger update included, before waking the machine again.
@@ -777,10 +848,16 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       this.syncedAwakeMachines.delete(accountId);
       return this.ledgerMachineToProvisioned(this.fleetLedger.markMachineSuspended(accountId));
     })();
-    const settled = task.then(() => {}, () => {});
+    const settled = task.then(
+      () => {},
+      () => {},
+    );
     this.suspending.set(accountId, settled);
-    try { return await task; }
-    finally { if (this.suspending.get(accountId) === settled) this.suspending.delete(accountId); }
+    try {
+      return await task;
+    } finally {
+      if (this.suspending.get(accountId) === settled) this.suspending.delete(accountId);
+    }
   }
 
   async getMachineEnclavePublicKey(accountId: string): Promise<{
@@ -870,18 +947,21 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   }
 
   async evictMachineDelegatedSession(ownerDid: string, contextId: string): Promise<void> {
-    const opId = this.fleetLedger.enqueueMachineOp({ accountId: ownerDid, kind: MACHINE_OP_DELEGATED_SESSION, dedupeKey: contextId, payload: { contextId, evict: true } });
+    const opId = this.fleetLedger.enqueueMachineOp({
+      accountId: ownerDid,
+      kind: MACHINE_OP_DELEGATED_SESSION,
+      dedupeKey: contextId,
+      payload: { contextId, evict: true },
+    });
     this.syncedAwakeMachines.delete(ownerDid);
     const ledgerMachine = this.fleetLedger.getMachine(ownerDid);
     if (ledgerMachine?.status === 'running' && ledgerMachine.internalUrl) {
       const machine = this.ledgerMachineToProvisioned(ledgerMachine);
-      await this.sendSignedMachineRequest(
-        ownerDid,
-        machine,
-        'DELETE',
-        '/internal/worker/dwn/delegated-session',
-        { contextId },
-      ).then(() => this.fleetLedger.deleteMachineOp(opId)).catch(() => {});
+      await this.sendSignedMachineRequest(ownerDid, machine, 'DELETE', '/internal/worker/dwn/delegated-session', {
+        contextId,
+      })
+        .then(() => this.fleetLedger.deleteMachineOp(opId))
+        .catch(() => {});
     }
   }
 
@@ -895,7 +975,12 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       throw new Error(`Connector "${input.entry.entryId}" has no enclave-sealed delegated session envelope.`);
     }
     const machine = await this.wakeMachine(input.ownerDid);
-    if (input.unsealed.enclaveDelegatedEnvelope.machineId !== machine.machineId) throw new MemoryMcpError('This connector was authorized for an earlier worker machine. Renew its wallet access in Briand.', 401, 'NO_DELEGATED_SESSION');
+    if (input.unsealed.enclaveDelegatedEnvelope.machineId !== machine.machineId)
+      throw new MemoryMcpError(
+        'This connector was authorized for an earlier worker machine. Renew its wallet access in Briand.',
+        401,
+        'NO_DELEGATED_SESSION',
+      );
     const invokeRead = async () =>
       this.sendSignedMachineRequest<{ ok: true; result: MachineDelegatedReadResult }>(
         input.ownerDid,
@@ -918,18 +1003,12 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       const msg = err instanceof Error ? err.message : String(err);
       // Re-sync the sealed envelope if the VM did not yet have this session on its volume
       if (status === 404 || /not found|no delegated session/i.test(msg)) {
-        await this.sendSignedMachineRequest(
-          input.ownerDid,
-          machine,
-          'POST',
-          '/internal/worker/dwn/delegated-session',
-          {
-            contextId: input.entry.entryId,
-            grantGeneration: input.entry.grantGeneration,
-            allowedProtocols: input.unsealed.allowedProtocols,
-            envelope: input.unsealed.enclaveDelegatedEnvelope,
-          },
-        );
+        await this.sendSignedMachineRequest(input.ownerDid, machine, 'POST', '/internal/worker/dwn/delegated-session', {
+          contextId: input.entry.entryId,
+          grantGeneration: input.entry.grantGeneration,
+          allowedProtocols: input.unsealed.allowedProtocols,
+          envelope: input.unsealed.enclaveDelegatedEnvelope,
+        });
         try {
           const retried = await invokeRead();
           return retried.result;
@@ -1003,10 +1082,18 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       this.verifiedAwake.delete(accountId);
       if (deadline.aborted) {
         console.warn(JSON.stringify({ event: 'worker_request_timeout', path, ms: timeoutMs }));
-        throw Object.assign(new Error('Briand’s worker for your account did not answer in time. Try again.'), { status: 504, code: 'WORKER_TIMEOUT' });
+        throw Object.assign(new Error('Briand’s worker for your account did not answer in time. Try again.'), {
+          status: 504,
+          code: 'WORKER_TIMEOUT',
+        });
       }
       // A refused or reset connection: the machine was not reachable at all.
-      if (error instanceof TypeError) throw Object.assign(new Error('Briand’s worker for your account could not be reached. Try again.'), { status: 503, code: 'WORKER_UNREACHABLE', cause: error });
+      if (error instanceof TypeError)
+        throw Object.assign(new Error('Briand’s worker for your account could not be reached. Try again.'), {
+          status: 503,
+          code: 'WORKER_UNREACHABLE',
+          cause: error,
+        });
       throw error;
     }
     // It answered, so it is up: keep trusting it through a burst of requests.
@@ -1023,7 +1110,9 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
           res.status >= 400 ? res.status : 403,
         );
       }
-      const err = new Error(String(json.error ?? `Worker Machine request ${method} ${path} failed (${res.status}).`)) as Error & {
+      const err = new Error(
+        String(json.error ?? `Worker Machine request ${method} ${path} failed (${res.status}).`),
+      ) as Error & {
         status?: number;
         code?: string;
         verification?: unknown;
@@ -1033,7 +1122,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       if (json.verification && typeof json.verification === 'object') err.verification = json.verification;
       // Where in the worker an unexpected error came from (a place, never its text).
       if (typeof json.at === 'string') (err as { workerAt?: string }).workerAt = json.at.slice(0, 80);
-      if (Array.isArray(json.transport)) (err as { transport?: string[] }).transport = json.transport.filter((reason: unknown): reason is string => (TRANSPORT_REASONS as readonly unknown[]).includes(reason));
+      if (Array.isArray(json.transport))
+        (err as { transport?: string[] }).transport = json.transport.filter((reason: unknown): reason is string =>
+          (TRANSPORT_REASONS as readonly unknown[]).includes(reason),
+        );
       throw err;
     }
     return json as T;
@@ -1044,7 +1136,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
     // Deliver queued operations in order; each is removed only after the machine accepts it,
     // so a failure mid-sync leaves the remainder queued for the next wake.
-    for (const op of this.fleetLedger.listMachineOps<QueuedDelegatedSession | { contextId: string; evict: true }>(accountId, MACHINE_OP_DELEGATED_SESSION)) {
+    for (const op of this.fleetLedger.listMachineOps<QueuedDelegatedSession | { contextId: string; evict: true }>(
+      accountId,
+      MACHINE_OP_DELEGATED_SESSION,
+    )) {
       try {
         await this.sendSignedMachineRequest(
           accountId,
@@ -1182,12 +1277,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     });
 
     this.saveMirrorFromMachineNode(input.accountId, res.node);
-    this.fleetLedger.recordProposalVerdict(
-      input.accountId,
-      input.proposalId,
-      input.verdict,
-      res.proposal,
-    );
+    this.fleetLedger.recordProposalVerdict(input.accountId, input.proposalId, input.verdict, res.proposal);
     return structuredClone(res.proposal);
   }
 
@@ -1239,8 +1329,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
     for (const slot of slots) {
       const mirror = this.loadOrInitMirrorSnapshot(slot);
-      const { affectedRunIds, matchingProposals, matchingMemories, contextScrubbed } =
-        matchWorkerNodePurgeImpact(mirror, targetRecords, targetConvs);
+      const { affectedRunIds, matchingProposals, matchingMemories, contextScrubbed } = matchWorkerNodePurgeImpact(
+        mirror,
+        targetRecords,
+        targetConvs,
+      );
 
       const removedProposalIds = new Set<string>(matchingProposals.map(prop => prop.id || prop.proposalId));
       const beforeProposals = mirror.proposals.length;
@@ -1339,7 +1432,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     }
 
     if (cleanRecordIds.length > 0 || cleanConvIds.length > 0) {
-      const opId = this.fleetLedger.enqueueMachineOp({ accountId, kind: MACHINE_OP_PURGE, payload: { recordIds: cleanRecordIds, conversationIds: cleanConvIds, jobIds } satisfies QueuedPurge });
+      const opId = this.fleetLedger.enqueueMachineOp({
+        accountId,
+        kind: MACHINE_OP_PURGE,
+        payload: { recordIds: cleanRecordIds, conversationIds: cleanConvIds, jobIds } satisfies QueuedPurge,
+      });
       this.syncedAwakeMachines.delete(accountId);
       const ledgerMachine = this.fleetLedger.getMachine(accountId);
       if (ledgerMachine?.status === 'running' && ledgerMachine.internalUrl) {
@@ -1358,7 +1455,9 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
               this.saveMirrorFromMachineNode(accountId, updatedNode);
             }
           })
-          .catch(() => { /* Already queued durably for the next wake. */ })
+          .catch(() => {
+            /* Already queued durably for the next wake. */
+          })
           .finally(() => {
             if (this.backgroundSyncs.get(accountId) === bg) {
               this.backgroundSyncs.delete(accountId);
@@ -1451,8 +1550,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     let ledgerMachine = this.fleetLedger.getMachine(accountId);
     const nowMs = Date.parse(this.now()) || Date.now();
     const attestationStale =
-      !ledgerMachine?.enclaveAttestation ||
-      Date.parse(ledgerMachine.enclaveAttestation.expiresAt) <= nowMs + 300_000;
+      !ledgerMachine?.enclaveAttestation || Date.parse(ledgerMachine.enclaveAttestation.expiresAt) <= nowMs + 300_000;
     let machine: ProvisionedMachine;
     if (!ledgerMachine || attestationStale) {
       machine = await this.ensureMachine(accountId);
@@ -1494,8 +1592,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       this.provisioner.listLiveVolumes?.().catch(() => null) ?? Promise.resolve(null),
     ]);
 
-    const liveById = new Map((liveMachines ?? []).map((m) => [m.id, m]));
-    const volumeByMachineId = new Map((liveVolumes ?? []).filter((v) => v.attachedMachineId).map((v) => [v.attachedMachineId!, v]));
+    const liveById = new Map((liveMachines ?? []).map(m => [m.id, m]));
+    const volumeByMachineId = new Map(
+      (liveVolumes ?? []).filter(v => v.attachedMachineId).map(v => [v.attachedMachineId!, v]),
+    );
     const matchedLiveIds = new Set<string>();
 
     const entries: Array<{
@@ -1513,7 +1613,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       orphaned: boolean;
       name?: string;
       ownerDidHash?: string;
-    }> = ledgerRows.map((row) => {
+    }> = ledgerRows.map(row => {
       const live = liveById.get(row.machineId);
       if (live) matchedLiveIds.add(live.id);
       const vol = volumeByMachineId.get(row.machineId);
@@ -1564,7 +1664,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   async adminDestroyMachine(machineIdOrAccountId: string, options: { deleteVolume?: boolean } = {}) {
     const deleteVolume = options.deleteVolume ?? true;
     const all = this.fleetLedger.listAllMachines();
-    const match = all.find((m) => m.machineId === machineIdOrAccountId || m.accountId === machineIdOrAccountId);
+    const match = all.find(m => m.machineId === machineIdOrAccountId || m.accountId === machineIdOrAccountId);
 
     if (match) {
       this.clearIdleTimer(match.accountId);
@@ -1582,7 +1682,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     }
 
     const live = (await this.provisioner.listLiveMachines?.().catch(() => [])) ?? [];
-    const liveMatch = live.find((m) => m.id === machineIdOrAccountId);
+    const liveMatch = live.find(m => m.id === machineIdOrAccountId);
     const liveVolId = liveMatch?.volumeId;
     const result = this.provisioner.destroyMachine
       ? await this.provisioner.destroyMachine(machineIdOrAccountId, {

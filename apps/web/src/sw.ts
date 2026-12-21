@@ -14,7 +14,8 @@ if (import.meta.env.PROD) {
   const reserved = /^\/(?:api|auth|connect|dwn|drl|assets|admin|robots\.txt|\.well-known)(?:\/|$)|^\/admin\.html$/i;
   const appShellHandler = createHandlerBoundToURL('index.html');
   registerRoute(
-    ({ request, url }) => request.mode === 'navigate' && url.origin === self.location.origin && !reserved.test(url.pathname),
+    ({ request, url }) =>
+      request.mode === 'navigate' && url.origin === self.location.origin && !reserved.test(url.pathname),
     async options => {
       try {
         const res = await appShellHandler(options);
@@ -34,22 +35,24 @@ self.addEventListener('fetch', event => {
   if (event.request.method !== 'POST' || url.origin !== self.location.origin || url.pathname !== '/share-target') {
     return;
   }
-  event.respondWith((async () => {
-    try {
-      const formData = await event.request.formData();
-      const title = typeof formData.get('title') === 'string' ? String(formData.get('title')) : undefined;
-      const text = typeof formData.get('text') === 'string' ? String(formData.get('text')) : undefined;
-      const sharedUrl = typeof formData.get('url') === 'string' ? String(formData.get('url')) : undefined;
-      const files = formData
-        .getAll('files')
-        .filter((entry): entry is File => entry instanceof File && entry.size > 0)
-        .map(file => ({ name: file.name, type: file.type, lastModified: file.lastModified, blob: file }));
-      const shareId = await savePendingShare({ title, text, url: sharedUrl, files });
-      return Response.redirect(`/?share=${encodeURIComponent(shareId)}`, 303);
-    } catch {
-      return Response.redirect('/?share_retry=1', 303);
-    }
-  })());
+  event.respondWith(
+    (async () => {
+      try {
+        const formData = await event.request.formData();
+        const title = typeof formData.get('title') === 'string' ? String(formData.get('title')) : undefined;
+        const text = typeof formData.get('text') === 'string' ? String(formData.get('text')) : undefined;
+        const sharedUrl = typeof formData.get('url') === 'string' ? String(formData.get('url')) : undefined;
+        const files = formData
+          .getAll('files')
+          .filter((entry): entry is File => entry instanceof File && entry.size > 0)
+          .map(file => ({ name: file.name, type: file.type, lastModified: file.lastModified, blob: file }));
+        const shareId = await savePendingShare({ title, text, url: sharedUrl, files });
+        return Response.redirect(`/?share=${encodeURIComponent(shareId)}`, 303);
+      } catch {
+        return Response.redirect('/?share_retry=1', 303);
+      }
+    })(),
+  );
 });
 
 // Enbox owns DRL fetch interception and clients.claim() during activation.
@@ -113,7 +116,11 @@ self.addEventListener('notificationclick', event => {
         if (new URL(client.url).origin === self.location.origin) {
           await client.focus();
           if ('navigate' in client) {
-            try { await client.navigate(targetUrl); } catch { /* Ignore cross-state navigation errors. */ }
+            try {
+              await client.navigate(targetUrl);
+            } catch {
+              /* Ignore cross-state navigation errors. */
+            }
           }
           return;
         }

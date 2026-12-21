@@ -57,10 +57,7 @@ function buildOriginChecker(options: {
     if (allowedExact.has(norm)) return norm;
     if (!options.production) {
       const parsed = new URL(norm);
-      if (
-        parsed.protocol === 'http:' &&
-        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-      ) {
+      if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
         return norm;
       }
     }
@@ -70,7 +67,10 @@ function buildOriginChecker(options: {
 
 function isStrictJsonContentType(rawHeader: string | undefined): boolean {
   if (typeof rawHeader !== 'string' || !rawHeader.trim()) return false;
-  const parts = rawHeader.split(';').map(s => s.trim()).filter(Boolean);
+  const parts = rawHeader
+    .split(';')
+    .map(s => s.trim())
+    .filter(Boolean);
   if (parts.length === 0) return false;
   if (parts[0].toLowerCase() !== 'application/json') {
     return false;
@@ -88,7 +88,10 @@ function isStrictJsonContentType(rawHeader: string | undefined): boolean {
 
 function isStrictFormUrlEncodedContentType(rawHeader: string | undefined): boolean {
   if (typeof rawHeader !== 'string' || !rawHeader.trim()) return false;
-  const parts = rawHeader.split(';').map(s => s.trim()).filter(Boolean);
+  const parts = rawHeader
+    .split(';')
+    .map(s => s.trim())
+    .filter(Boolean);
   if (parts.length === 0) return false;
   if (parts[0].toLowerCase() !== 'application/x-www-form-urlencoded') {
     return false;
@@ -111,11 +114,7 @@ function isIdentityContentEncoding(rawHeader: string | string[] | undefined): bo
   return trimmed === '' || trimmed === 'identity';
 }
 
-async function readBoundedCallbackStream(
-  req: Request,
-  maxBytes: number,
-  deadlineMs: number,
-): Promise<string> {
+async function readBoundedCallbackStream(req: Request, maxBytes: number, deadlineMs: number): Promise<string> {
   const startedAt = performance.now();
 
   const contentLengthHeader = req.headers['content-length'];
@@ -152,26 +151,20 @@ async function readBoundedCallbackStream(
     };
 
     const timer = setTimeout(() => {
-      finishError(
-        new WalletConnectError('request-timeout', 408, 'Callback body read exceeded 5,000 ms deadline.'),
-      );
+      finishError(new WalletConnectError('request-timeout', 408, 'Callback body read exceeded 5,000 ms deadline.'));
     }, deadlineMs);
     timer.unref?.();
 
     const onData = (chunk: Buffer | string) => {
       if (settled) return;
       if (performance.now() - startedAt > deadlineMs) {
-        finishError(
-          new WalletConnectError('request-timeout', 408, 'Callback body read exceeded 5,000 ms deadline.'),
-        );
+        finishError(new WalletConnectError('request-timeout', 408, 'Callback body read exceeded 5,000 ms deadline.'));
         return;
       }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
       totalBytes += buf.byteLength;
       if (totalBytes > maxBytes) {
-        finishError(
-          new WalletConnectError('payload-too-large', 413, 'Callback body exceeds 96 KiB limit.'),
-        );
+        finishError(new WalletConnectError('payload-too-large', 413, 'Callback body exceeds 96 KiB limit.'));
         return;
       }
       chunks.push(buf);
@@ -180,9 +173,7 @@ async function readBoundedCallbackStream(
     const onEnd = () => {
       if (settled) return;
       if (performance.now() - startedAt > deadlineMs) {
-        finishError(
-          new WalletConnectError('request-timeout', 408, 'Callback body read exceeded 5,000 ms deadline.'),
-        );
+        finishError(new WalletConnectError('request-timeout', 408, 'Callback body read exceeded 5,000 ms deadline.'));
         return;
       }
       const raw = Buffer.concat(chunks, totalBytes).toString('utf8');
@@ -217,21 +208,13 @@ function parseExactCallbackForm(rawBody: string): { state: string; idToken: stri
   }
   const rawPairs = rawBody.split('&');
   if (rawPairs.length !== 2) {
-    throw new WalletConnectError(
-      'invalid-input',
-      400,
-      'Callback form must contain exactly state and id_token fields.',
-    );
+    throw new WalletConnectError('invalid-input', 400, 'Callback form must contain exactly state and id_token fields.');
   }
 
   const params = new URLSearchParams(rawBody);
   const entries = [...params.entries()];
   if (entries.length !== 2) {
-    throw new WalletConnectError(
-      'invalid-input',
-      400,
-      'Callback form must contain exactly state and id_token fields.',
-    );
+    throw new WalletConnectError('invalid-input', 400, 'Callback form must contain exactly state and id_token fields.');
   }
 
   let state: string | undefined;
@@ -242,11 +225,7 @@ function parseExactCallbackForm(rawBody: string): { state: string; idToken: stri
     } else if (key === 'id_token' && idToken === undefined) {
       idToken = value;
     } else {
-      throw new WalletConnectError(
-        'invalid-input',
-        400,
-        'Unexpected or duplicate form field in callback payload.',
-      );
+      throw new WalletConnectError('invalid-input', 400, 'Unexpected or duplicate form field in callback payload.');
     }
   }
 
@@ -259,15 +238,8 @@ function parseExactCallbackForm(rawBody: string): { state: string; idToken: stri
   if (idToken.length > MAX_ID_TOKEN_CHARS) {
     throw new WalletConnectError('payload-too-large', 413, 'id_token exceeds 65,536 characters.');
   }
-  if (
-    idToken !== 'DENIED' &&
-    (idToken.split('.').length !== 5 || !/^[A-Za-z0-9_.-]+$/u.test(idToken))
-  ) {
-    throw new WalletConnectError(
-      'invalid-input',
-      400,
-      'id_token must be DENIED or a 5-part compact JWE.',
-    );
+  if (idToken !== 'DENIED' && (idToken.split('.').length !== 5 || !/^[A-Za-z0-9_.-]+$/u.test(idToken))) {
+    throw new WalletConnectError('invalid-input', 400, 'id_token must be DENIED or a 5-part compact JWE.');
   }
 
   return { state, idToken };
@@ -358,11 +330,7 @@ export function createWalletConnectRoutes(options: WalletConnectRoutesOptions): 
     production: options.production,
   });
 
-  const applyCors = (
-    req: Request,
-    res: Response,
-    allowedMethods: readonly ('GET' | 'POST')[],
-  ): boolean => {
+  const applyCors = (req: Request, res: Response, allowedMethods: readonly ('GET' | 'POST')[]): boolean => {
     setNoStoreSecurityHeaders(res);
     const originHeader = req.headers.origin;
     if (typeof originHeader !== 'string') {
@@ -450,25 +418,13 @@ export function createWalletConnectRoutes(options: WalletConnectRoutesOptions): 
     if (!checkRateLimit(req, res, 'handshake', 60)) return;
     try {
       if (!isIdentityContentEncoding(req.headers['content-encoding'])) {
-        throw new WalletConnectError(
-          'unsupported-media-type',
-          415,
-          'Content-Encoding must be identity.',
-        );
+        throw new WalletConnectError('unsupported-media-type', 415, 'Content-Encoding must be identity.');
       }
       if (!isStrictJsonContentType(req.headers['content-type'])) {
-        throw new WalletConnectError(
-          'unsupported-media-type',
-          415,
-          'Content-Type must be application/json.',
-        );
+        throw new WalletConnectError('unsupported-media-type', 415, 'Content-Type must be application/json.');
       }
 
-      const rawBody = await readBoundedCallbackStream(
-        req,
-        MAX_HANDSHAKE_BODY_BYTES,
-        CALLBACK_BODY_DEADLINE_MS,
-      );
+      const rawBody = await readBoundedCallbackStream(req, MAX_HANDSHAKE_BODY_BYTES, CALLBACK_BODY_DEADLINE_MS);
       const { state, walletEpk } = parseExactHandshakeJson(rawBody);
       const { created } = await options.store.acceptWalletHandshake({ state, walletEpk });
       res.status(created ? 201 : 200).json({ received: true });
@@ -486,11 +442,7 @@ export function createWalletConnectRoutes(options: WalletConnectRoutesOptions): 
     if (!checkRateLimit(req, res, 'callback', 60)) return;
     try {
       if (!isIdentityContentEncoding(req.headers['content-encoding'])) {
-        throw new WalletConnectError(
-          'unsupported-media-type',
-          415,
-          'Content-Encoding must be identity.',
-        );
+        throw new WalletConnectError('unsupported-media-type', 415, 'Content-Encoding must be identity.');
       }
       if (!isStrictFormUrlEncodedContentType(req.headers['content-type'])) {
         throw new WalletConnectError(
@@ -500,11 +452,7 @@ export function createWalletConnectRoutes(options: WalletConnectRoutesOptions): 
         );
       }
 
-      const rawBody = await readBoundedCallbackStream(
-        req,
-        MAX_CALLBACK_BODY_BYTES,
-        CALLBACK_BODY_DEADLINE_MS,
-      );
+      const rawBody = await readBoundedCallbackStream(req, MAX_CALLBACK_BODY_BYTES, CALLBACK_BODY_DEADLINE_MS);
       const { state, idToken } = parseExactCallbackForm(rawBody);
       options.store.acceptWalletCallback({ state, idToken });
       res.status(201).json({ received: true });

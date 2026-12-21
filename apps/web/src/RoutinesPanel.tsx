@@ -5,12 +5,7 @@ import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Trash2 } fr
 import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } from '@briand/shared/routines';
 import { backgroundApi } from './background-client';
 import { watchChanges } from './change-stream';
-import {
-  fetchPushConfig,
-  getPushPermissionState,
-  isWebPushSupported,
-  subscribeToWebPush,
-} from './push-client';
+import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from './push-client';
 import { errorText } from './ui';
 
 const CADENCE_LABELS: Record<RoutineCadence, string> = {
@@ -108,10 +103,7 @@ export function RoutinesPanel({
   }, [connected, ownerDid, load]);
 
   const showPushBanner =
-    isWebPushSupported() &&
-    getPushPermissionState() !== 'denied' &&
-    Boolean(pushVapidKey) &&
-    pushCount === 0;
+    isWebPushSupported() && getPushPermissionState() !== 'denied' && Boolean(pushVapidKey) && pushCount === 0;
 
   async function enablePush() {
     if (!pushVapidKey) return;
@@ -176,16 +168,31 @@ export function RoutinesPanel({
 
   return (
     <div className="routines-workspace">
-      {error && <p className="background-error" role="alert">{error}</p>}
-      {pushNotice && <p className="background-notice" role="status">{pushNotice}</p>}
+      {error && (
+        <p className="background-error" role="alert">
+          {error}
+        </p>
+      )}
+      {pushNotice && (
+        <p className="background-notice" role="status">
+          {pushNotice}
+        </p>
+      )}
 
       {showPushBanner && (
         <div className="routines-push-banner">
           <div className="routines-push-copy">
             <Bell size={16} />
-            <span>Get browser notifications when a routine posts a briefing, a watch triggers, or a request needs you.</span>
+            <span>
+              Get browser notifications when a routine posts a briefing, a watch triggers, or a request needs you.
+            </span>
           </div>
-          <button type="button" className="button secondary small" disabled={pushBusy} onClick={() => void enablePush()}>
+          <button
+            type="button"
+            className="button secondary small"
+            disabled={pushBusy}
+            onClick={() => void enablePush()}
+          >
             {pushBusy ? <LoaderCircle size={13} className="spin" /> : null}
             Enable notifications
           </button>
@@ -197,14 +204,14 @@ export function RoutinesPanel({
         {loading && !briefings.length ? (
           <p className="background-muted">Loading briefings…</p>
         ) : briefings.length === 0 ? (
-          <p className="background-muted">No briefings yet. Create a routine below or ask Briand in chat (for example: &ldquo;Every weekday at 8am, review my Events and Tasks&rdquo;).</p>
+          <p className="background-muted">
+            No briefings yet. Create a routine below or ask Briand in chat (for example: &ldquo;Every weekday at 8am,
+            review my Events and Tasks&rdquo;).
+          </p>
         ) : (
           <div className="background-job-list">
             {briefings.map(brief => (
-              <article
-                className={`routine-briefing-card${brief.readAt ? '' : ' is-unread'}`}
-                key={brief.id}
-              >
+              <article className={`routine-briefing-card${brief.readAt ? '' : ' is-unread'}`} key={brief.id}>
                 <header className="routine-briefing-header">
                   <div>
                     <span className={`background-status${brief.kind === 'watch' ? ' is-watch' : ''}`}>
@@ -212,7 +219,9 @@ export function RoutinesPanel({
                     </span>
                     {!brief.readAt && <span className="routine-unread-dot" aria-label="Unread" />}
                     <h3>{brief.headline}</h3>
-                    <small>{brief.routineName} · {new Date(brief.createdAt).toLocaleString()}</small>
+                    <small>
+                      {brief.routineName} · {new Date(brief.createdAt).toLocaleString()}
+                    </small>
                   </div>
                   <div className="job-actions">
                     {!brief.readAt && (
@@ -220,7 +229,11 @@ export function RoutinesPanel({
                         type="button"
                         className="button secondary small"
                         disabled={!!busy}
-                        onClick={() => void act(`read:${brief.id}`, () => backgroundApi(`/briefings/${encodeURIComponent(brief.id)}/read`, { method: 'POST' }))}
+                        onClick={() =>
+                          void act(`read:${brief.id}`, () =>
+                            backgroundApi(`/briefings/${encodeURIComponent(brief.id)}/read`, { method: 'POST' }),
+                          )
+                        }
                       >
                         <Check size={13} /> Mark read
                       </button>
@@ -230,7 +243,11 @@ export function RoutinesPanel({
                       className="icon-button"
                       aria-label={`Dismiss ${brief.headline}`}
                       disabled={!!busy}
-                      onClick={() => void act(`del-b:${brief.id}`, () => backgroundApi(`/briefings/${encodeURIComponent(brief.id)}`, { method: 'DELETE' }))}
+                      onClick={() =>
+                        void act(`del-b:${brief.id}`, () =>
+                          backgroundApi(`/briefings/${encodeURIComponent(brief.id)}`, { method: 'DELETE' }),
+                        )
+                      }
                     >
                       <Trash2 size={14} />
                     </button>
@@ -259,11 +276,7 @@ export function RoutinesPanel({
       <section className="activity-grouping">
         <div className="routines-section-head">
           <h2>Routines</h2>
-          <button
-            type="button"
-            className="button secondary small"
-            onClick={() => setCreating(prev => !prev)}
-          >
+          <button type="button" className="button secondary small" onClick={() => setCreating(prev => !prev)}>
             <Plus size={14} /> {creating ? 'Close' : 'New routine'}
           </button>
         </div>
@@ -342,27 +355,38 @@ export function RoutinesPanel({
                 {busy === 'create' ? <LoaderCircle size={14} className="spin" /> : null}
                 Save routine
               </button>
-              <button type="button" className="button secondary" onClick={() => setCreating(false)}>Cancel</button>
+              <button type="button" className="button secondary" onClick={() => setCreating(false)}>
+                Cancel
+              </button>
             </div>
           </form>
         )}
 
         {routines.length === 0 && !loading ? (
-          <p className="background-muted">No routines configured yet. Routines only read your authorized data, optionally check the web, and never auto-save records without your approval.</p>
+          <p className="background-muted">
+            No routines configured yet. Routines only read your authorized data, optionally check the web, and never
+            auto-save records without your approval.
+          </p>
         ) : (
           <div className="background-job-list">
             {routines.map(rt => (
               <article className="background-job" key={rt.id}>
-                <div className="job-state-icon"><Clock size={18} /></div>
+                <div className="job-state-icon">
+                  <Clock size={18} />
+                </div>
                 <div className="job-description">
-                  <h3>{rt.name} <span className="background-status">{rt.kind === 'watch' ? 'Watch' : 'Briefing'}</span></h3>
+                  <h3>
+                    {rt.name} <span className="background-status">{rt.kind === 'watch' ? 'Watch' : 'Briefing'}</span>
+                  </h3>
                   <p>
                     <span>{rt.enabled ? 'Active' : 'Paused'}</span> · {formatCadence(rt)}
                     {rt.nextRunAt && rt.enabled ? ` · Next: ${new Date(rt.nextRunAt).toLocaleString()}` : ''}
                   </p>
                   <p className="background-muted">{rt.prompt}</p>
                   {rt.lastSummary && (
-                    <small>Last run{rt.lastRunAt ? ` (${new Date(rt.lastRunAt).toLocaleString()})` : ''}: {rt.lastSummary}</small>
+                    <small>
+                      Last run{rt.lastRunAt ? ` (${new Date(rt.lastRunAt).toLocaleString()})` : ''}: {rt.lastSummary}
+                    </small>
                   )}
                 </div>
                 <div className="job-actions">
@@ -370,7 +394,14 @@ export function RoutinesPanel({
                     type="button"
                     className="button secondary small"
                     disabled={!!busy}
-                    onClick={() => void act(`run:${rt.id}`, () => backgroundApi(`/routines/${encodeURIComponent(rt.id)}/run`, { method: 'POST', body: JSON.stringify({}) }))}
+                    onClick={() =>
+                      void act(`run:${rt.id}`, () =>
+                        backgroundApi(`/routines/${encodeURIComponent(rt.id)}/run`, {
+                          method: 'POST',
+                          body: JSON.stringify({}),
+                        }),
+                      )
+                    }
                   >
                     {busy === `run:${rt.id}` ? <LoaderCircle size={13} className="spin" /> : <Play size={13} />} Run now
                   </button>
@@ -378,7 +409,14 @@ export function RoutinesPanel({
                     type="button"
                     className="button secondary small"
                     disabled={!!busy}
-                    onClick={() => void act(`toggle:${rt.id}`, () => backgroundApi(`/routines/${encodeURIComponent(rt.id)}`, { method: 'PATCH', body: JSON.stringify({ enabled: !rt.enabled }) }))}
+                    onClick={() =>
+                      void act(`toggle:${rt.id}`, () =>
+                        backgroundApi(`/routines/${encodeURIComponent(rt.id)}`, {
+                          method: 'PATCH',
+                          body: JSON.stringify({ enabled: !rt.enabled }),
+                        }),
+                      )
+                    }
                   >
                     {rt.enabled ? 'Pause' : 'Resume'}
                   </button>
@@ -387,7 +425,11 @@ export function RoutinesPanel({
                     className="icon-button"
                     aria-label={`Delete ${rt.name}`}
                     disabled={!!busy}
-                    onClick={() => void act(`del:${rt.id}`, () => backgroundApi(`/routines/${encodeURIComponent(rt.id)}`, { method: 'DELETE' }))}
+                    onClick={() =>
+                      void act(`del:${rt.id}`, () =>
+                        backgroundApi(`/routines/${encodeURIComponent(rt.id)}`, { method: 'DELETE' }),
+                      )
+                    }
                   >
                     <Trash2 size={14} />
                   </button>

@@ -1,10 +1,5 @@
 import type { BackgroundJob } from './background-jobs.js';
-import type {
-  CompiledModuleProposal,
-  DraftFieldKind,
-  ModuleDraft,
-  ModuleDraftDiff,
-} from './module-compiler.js';
+import type { CompiledModuleProposal, DraftFieldKind, ModuleDraft, ModuleDraftDiff } from './module-compiler.js';
 import type { ModuleAlternativeGap, ModuleOverlapMatch } from './module-decision.js';
 import { isRecord, type ProtocolBundle } from './record-schema.js';
 
@@ -34,12 +29,7 @@ export interface ModuleProposalIngestionState {
     failed: number;
   };
 }
-export type ModuleProposalStatus =
-  | 'pending'
-  | 'importing'
-  | 'imported'
-  | 'use_existing'
-  | 'cancelled';
+export type ModuleProposalStatus = 'pending' | 'importing' | 'imported' | 'use_existing' | 'cancelled';
 
 export interface ModuleProposalColumnSummary {
   name: string;
@@ -119,12 +109,7 @@ export interface ModuleProposalCheckpoint {
 }
 
 export type ModuleProposalDecisionAction =
-  | 'reserve_import'
-  | 'approve_imported'
-  | 'bump_version'
-  | 'edit'
-  | 'use_existing'
-  | 'cancel';
+  'reserve_import' | 'approve_imported' | 'bump_version' | 'edit' | 'use_existing' | 'cancel';
 
 export interface ModuleProposalDecisionRequest {
   proposalId: string;

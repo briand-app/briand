@@ -330,20 +330,13 @@ export async function hybridSearchRecords<
   const windowed =
     options.sinceMs !== undefined || options.untilMs !== undefined
       ? options.rows.filter(row =>
-          matchesTemporalWindow(
-            extractRecordTimestampMs(row.data, row.updatedAt),
-            options.sinceMs,
-            options.untilMs,
-          ),
+          matchesTemporalWindow(extractRecordTimestampMs(row.data, row.updatedAt), options.sinceMs, options.untilMs),
         )
       : [...options.rows];
   const query = options.query?.trim() ?? '';
   let matched = query
     ? windowed.filter(row =>
-        matchesSearchQuery(
-          query,
-          options.lexicalFields ? [...options.lexicalFields(row)] : [JSON.stringify(row.data)],
-        ),
+        matchesSearchQuery(query, options.lexicalFields ? [...options.lexicalFields(row)] : [JSON.stringify(row.data)]),
       )
     : windowed;
   const wantSemantic =
@@ -368,13 +361,13 @@ export async function hybridSearchRecords<
       }))
       .filter(entry => entry.text.length > 0);
     if (items.length > 0) {
-      const semHits = await options.semanticIndex!
-        .rankItems({
+      const semHits = await options
+        .semanticIndex!.rankItems({
           ownerDid: options.ownerDid,
           query,
           items,
           limit: options.semanticLimit ?? Math.max(options.limit ?? 12, 12),
-          minCosine: 0.30,
+          minCosine: 0.3,
           timeoutMs: options.semanticTimeoutMs ?? 800,
           signal: options.signal,
         })

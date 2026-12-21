@@ -21,11 +21,15 @@ import { R2AppPublisher } from './r2-app-publisher.js';
 const sha = (buf: Buffer | string) => createHash('sha256').update(buf).digest('hex');
 
 function makeArtifact(appId = 'app-test123456', versionNum = 1): AppArtifact {
-  const indexHtml = Buffer.from(`<!doctype html><html><script src="./host.js" defer></script><body>v${versionNum}</body></html>`);
+  const indexHtml = Buffer.from(
+    `<!doctype html><html><script src="./host.js" defer></script><body>v${versionNum}</body></html>`,
+  );
   const hostJs = Buffer.from(`console.log("host v${versionNum}");`);
   const swJs = Buffer.from(`self.addEventListener('fetch', () => {});`);
   const manifestJson = Buffer.from(JSON.stringify({ runtimeVersion: 1, appId }));
-  const headers = Buffer.from('/*\n  Content-Security-Policy: default-src \'self\'\n  Referrer-Policy: no-referrer\n\n/sw.js\n  Cache-Control: no-cache\n');
+  const headers = Buffer.from(
+    "/*\n  Content-Security-Policy: default-src 'self'\n  Referrer-Policy: no-referrer\n\n/sw.js\n  Cache-Control: no-cache\n",
+  );
   const rawFiles = [
     { path: 'index.html', buf: indexHtml },
     { path: 'host.js', buf: hostJs },
@@ -80,7 +84,12 @@ test('app slug wordlists contain 256 unique safe lowercase words and generate va
 test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids collisions, enforces headers, and unpublishes cleanly', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'r2-pub-'));
   const remoteReleases = new Map<string, any>();
-  const firstCandidate = appSlugCandidate('secret-key-at-least-32-bytes-long-ok', 'did:dht:alice', 'app-alpha123456', 0);
+  const firstCandidate = appSlugCandidate(
+    'secret-key-at-least-32-bytes-long-ok',
+    'did:dht:alice',
+    'app-alpha123456',
+    0,
+  );
   // Pre-occupy the very first candidate remotely to verify collision skipping.
   remoteReleases.set(firstCandidate, { slug: firstCandidate });
 
@@ -114,8 +123,12 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
     publicDomain: 'on.briand.app',
     ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
     fetch: mockFetch,
-    onStateDirty: () => { dirtyCount++; },
-    onStateFlush: async () => { flushCount++; },
+    onStateDirty: () => {
+      dirtyCount++;
+    },
+    onStateFlush: async () => {
+      flushCount++;
+    },
   });
 
   try {
@@ -129,7 +142,11 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
 
     const uploaded = remoteReleases.get(slug);
     assert.ok(uploaded);
-    assert.equal(uploaded.files.some((f: { path: string }) => f.path === '_headers'), false, '_headers is never exposed as a static asset');
+    assert.equal(
+      uploaded.files.some((f: { path: string }) => f.path === '_headers'),
+      false,
+      '_headers is never exposed as a static asset',
+    );
     assert.match(uploaded.headersText, /Referrer-Policy:\s*strict-origin/);
     assert.ok(dirtyCount >= 1);
     assert.equal(flushCount, 1);
@@ -270,8 +287,12 @@ test('R2AppPublisher migrates legacy PagesAppPublisher app_publications schema a
         publicDomain: 'on.briand.app',
         ownershipSecret: secret,
         fetch: mockFetch,
-        onStateDirty: () => { dirtyCount++; },
-        onStateFlush: async () => { flushCount++; },
+        onStateDirty: () => {
+          dirtyCount++;
+        },
+        onStateFlush: async () => {
+          flushCount++;
+        },
       });
 
       try {
@@ -299,7 +320,9 @@ test('R2AppPublisher migrates legacy PagesAppPublisher app_publications schema a
       try {
         const legacyRow = verifyDb
           .prepare('SELECT request_id, hosting_digest, receipt_json FROM app_publications WHERE request_id=?')
-          .get('legacy-req-1') as { request_id: string; hosting_digest: string | null; receipt_json: string | null } | undefined;
+          .get('legacy-req-1') as
+          | { request_id: string; hosting_digest: string | null; receipt_json: string | null }
+          | undefined;
         assert.ok(legacyRow);
         assert.equal(legacyRow.request_id, 'legacy-req-1');
         assert.equal(legacyRow.hosting_digest, 'hosting-legacy');
@@ -315,7 +338,9 @@ test('R2AppPublisher migrates legacy PagesAppPublisher app_publications schema a
         publicDomain: 'on.briand.app',
         ownershipSecret: secret,
         fetch: mockFetch,
-        onStateDirty: () => { reopenDirtyCount++; },
+        onStateDirty: () => {
+          reopenDirtyCount++;
+        },
       });
       try {
         assert.equal(reopenDirtyCount, 0);
@@ -349,7 +374,10 @@ test('R2AppPublisher uploads branded SVG and PNG app icons with exact MIME types
   });
   try {
     const rawFiles = [
-      { path: 'index.html', buf: Buffer.from('<!doctype html><html><link rel="icon" type="image/svg+xml" href="./icon.svg"></html>') },
+      {
+        path: 'index.html',
+        buf: Buffer.from('<!doctype html><html><link rel="icon" type="image/svg+xml" href="./icon.svg"></html>'),
+      },
       { path: 'host.js', buf: Buffer.from('console.log("host");') },
       { path: 'sw.js', buf: Buffer.from('self.addEventListener("fetch", () => {});') },
       { path: 'manifest.json', buf: Buffer.from(JSON.stringify({ runtimeVersion: 1, appId: 'app-icons-mime1' })) },
@@ -383,7 +411,10 @@ test('R2AppPublisher uploads branded SVG and PNG app icons with exact MIME types
 test('R2AppPublisher preserves monotonic generations and last_slug across unpublish and restart so retries remain fenced and cleanups stay retryable', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'r2-pub-gen-'));
   const dbPath = join(dir, 'pub-gen.sqlite');
-  const hostState = new Map<string, { state: 'active' | 'deleted'; generation: number; deploymentId?: string; versionId?: string }>();
+  const hostState = new Map<
+    string,
+    { state: 'active' | 'deleted'; generation: number; deploymentId?: string; versionId?: string }
+  >();
   const deleteUrls: string[] = [];
 
   let abortFirstPut = true;
@@ -395,7 +426,8 @@ test('R2AppPublisher preserves monotonic generations and last_slug across unpubl
       const slug = decodeURIComponent(metaMatch[1]!);
       const entry = hostState.get(slug);
       if (!entry) return new Response('Not found', { status: 404 });
-      if (entry.state === 'deleted') return Response.json({ error: 'Deleted', state: 'deleted', generation: entry.generation }, { status: 404 });
+      if (entry.state === 'deleted')
+        return Response.json({ error: 'Deleted', state: 'deleted', generation: entry.generation }, { status: 404 });
       return Response.json(entry, { status: 200 });
     }
     const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
@@ -406,18 +438,32 @@ test('R2AppPublisher preserves monotonic generations and last_slug across unpubl
       return new Response(null, { status: hostState.has(slug) ? 200 : 404 });
     }
     if (method === 'PUT') {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { generation: number; versionId: string; publishedAt: string; hostingDigest: string };
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        generation: number;
+        versionId: string;
+        publishedAt: string;
+        hostingDigest: string;
+      };
       if (abortFirstPut) {
         abortFirstPut = false;
         throw new Error('Caller aborted mid-upload');
       }
       const cur = hostState.get(slug);
       if (cur && (cur.generation > body.generation || (cur.state === 'deleted' && cur.generation >= body.generation))) {
-        return Response.json({ ok: false, code: 'RELEASE_SUPERSEDED', currentGeneration: cur.generation, state: cur.state }, { status: 409 });
+        return Response.json(
+          { ok: false, code: 'RELEASE_SUPERSEDED', currentGeneration: cur.generation, state: cur.state },
+          { status: 409 },
+        );
       }
       const deploymentId = `${slug}-g${body.generation}-${body.hostingDigest.slice(0, 8)}`;
       hostState.set(slug, { state: 'active', generation: body.generation, deploymentId, versionId: body.versionId });
-      return Response.json({ ok: true, slug, deploymentId, publishedAt: body.publishedAt, generation: body.generation });
+      return Response.json({
+        ok: true,
+        slug,
+        deploymentId,
+        publishedAt: body.publishedAt,
+        generation: body.generation,
+      });
     }
     if (method === 'DELETE') {
       deleteUrls.push(url.pathname + url.search);

@@ -2,11 +2,7 @@ import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 import { DEFAULT_CONSENT_OAUTH_SCOPES, OAUTH_SUPPORTED_SCOPES } from '../wallet-oauth/connect-controller.js';
 import { BRIAND_MARK_SVG } from './brand.js';
 
-export const READ_ONLY_CONSENT_OAUTH_SCOPES = [
-  'memory:read',
-  'module:read',
-  'offline_access',
-] as const;
+export const READ_ONLY_CONSENT_OAUTH_SCOPES = ['memory:read', 'module:read', 'offline_access'] as const;
 
 export const OAUTH_SCOPE_LABELS: Record<string, string> = {
   'memory:read': 'Read your memories',
@@ -29,11 +25,7 @@ const CORE_CONSENT_SCOPES = [
   'offline_access',
 ] as const;
 
-const OPTIONAL_CONSENT_SCOPES = [
-  'session:read',
-  'conversation:sync',
-  'apps:publish',
-] as const;
+const OPTIONAL_CONSENT_SCOPES = ['session:read', 'conversation:sync', 'apps:publish'] as const;
 
 const SCOPE_HINTS: Record<string, string> = {
   'memory:read': 'Uses facts and preferences you choose below',
@@ -133,11 +125,13 @@ function buildAccessSummaryItems(scopes: Iterable<string>): SummaryItem[] {
   const items: SummaryItem[] = [];
   const dataCount = [...set].filter(s => s !== 'offline_access').length;
   if (dataCount === 0) {
-    return [{
-      title: 'No permissions selected yet',
-      detail: 'Open Customize permissions below and pick at least one item.',
-      tone: 'warn',
-    }];
+    return [
+      {
+        title: 'No permissions selected yet',
+        detail: 'Open Customize permissions below and pick at least one item.',
+        tone: 'warn',
+      },
+    ];
   }
   items.push({ title: 'Profile', detail: 'Read your Enbox identity profile (name, bio, links — read-only).' });
   if (set.has('memory:read') && set.has('memory:propose')) {
@@ -557,7 +551,9 @@ export function renderOAuthUpgradeConfirmHtml(params: {
         <div class="change-label">Already allowed</div>
         <div class="pill-group">${
           params.existingScopes.length
-            ? params.existingScopes.map(scope => `<span class="change-pill">${escapeHtml(formatOAuthScopeLabel(scope))}</span>`).join('')
+            ? params.existingScopes
+                .map(scope => `<span class="change-pill">${escapeHtml(formatOAuthScopeLabel(scope))}</span>`)
+                .join('')
             : `<span class="consent-hint">None saved yet</span>`
         }</div>
       </div>
@@ -565,7 +561,9 @@ export function renderOAuthUpgradeConfirmHtml(params: {
         <div class="change-label">Adding</div>
         <div class="pill-group">${
           addedScopes.length
-            ? addedScopes.map(scope => `<span class="change-pill is-new">+ ${escapeHtml(formatOAuthScopeLabel(scope))}</span>`).join('')
+            ? addedScopes
+                .map(scope => `<span class="change-pill is-new">+ ${escapeHtml(formatOAuthScopeLabel(scope))}</span>`)
+                .join('')
             : `<span class="consent-hint">No new permissions requested — keeping your current access.</span>`
         }</div>
       </div>
@@ -625,9 +623,7 @@ export function renderOAuthAuthorizeHtml(params: {
       return '';
     }
   })();
-  const popupWalletUrl = popupWalletOrigin
-    ? new URL('/dweb-connect', popupWalletOrigin).toString()
-    : '';
+  const popupWalletUrl = popupWalletOrigin ? new URL('/dweb-connect', popupWalletOrigin).toString() : '';
   const safeOrigin = params.verifiedOrigin ? escapeHtml(params.verifiedOrigin) : '';
   const redirectHost = formatRedirectHost(params.redirectUri);
   const safeRedirectHost = redirectHost ? escapeHtml(redirectHost) : '';
@@ -649,8 +645,7 @@ export function renderOAuthAuthorizeHtml(params: {
     .join('');
 
   const defaultConsentScopeSet = new Set<string>(DEFAULT_CONSENT_OAUTH_SCOPES);
-  const selectedScopeSet =
-    params.selectedScopes !== undefined ? new Set(params.selectedScopes) : undefined;
+  const selectedScopeSet = params.selectedScopes !== undefined ? new Set(params.selectedScopes) : undefined;
   const initialApprovedScopes = OAUTH_SUPPORTED_SCOPES.filter(scope =>
     selectedScopeSet
       ? selectedScopeSet.has(scope)
@@ -678,9 +673,8 @@ export function renderOAuthAuthorizeHtml(params: {
   const existingMemSet = memSource !== undefined ? new Set<string>(memSource) : undefined;
   const initialMemoryScopes: string[] = [];
   const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
-    const checked = existingMemSet !== undefined
-      ? existingMemSet.has('*') || existingMemSet.has(item.kind)
-      : item.defaultChecked;
+    const checked =
+      existingMemSet !== undefined ? existingMemSet.has('*') || existingMemSet.has(item.kind) : item.defaultChecked;
     if (checked) initialMemoryScopes.push(item.kind);
     return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span class="consent-copy"><span class="consent-label">${escapeHtml(item.label)}</span></span></label>`;
   }).join('');
@@ -688,9 +682,10 @@ export function renderOAuthAuthorizeHtml(params: {
   const initialMode = detectAccessMode(checkedScopeSet);
   const summaryHtml = renderSummaryListItems(buildAccessSummaryItems(checkedScopeSet));
   const uncheckedRequested = params.requestedScopes.filter(scope => !checkedScopeSet.has(scope));
-  const uncheckedRequestedHint = !isUpgrade && uncheckedRequested.length
-    ? `${safeName} also requested ${escapeHtml(uncheckedRequested.map(scope => `“${formatOAuthScopeLabel(scope)}”`).join(', '))} — enable below if you want.`
-    : '';
+  const uncheckedRequestedHint =
+    !isUpgrade && uncheckedRequested.length
+      ? `${safeName} also requested ${escapeHtml(uncheckedRequested.map(scope => `“${formatOAuthScopeLabel(scope)}”`).join(', '))} — enable below if you want.`
+      : '';
   const initialStage: 'open' | 'symbols' | 'verified' = approved
     ? 'verified'
     : initialSymbols.length === 3

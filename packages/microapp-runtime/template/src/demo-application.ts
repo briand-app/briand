@@ -10,11 +10,7 @@ import type {
   TypedMaterializedRecord,
 } from '@enbox/browser';
 import { createBlobUrlPool } from '@enbox/browser';
-import {
-  normalizeRecordForSchema,
-  prepareForwardCompatiblePatch,
-  validateBriandRefs,
-} from './record-normalize';
+import { normalizeRecordForSchema, prepareForwardCompatiblePatch, validateBriandRefs } from './record-normalize';
 import {
   createParent,
   deletePreviewRecord,
@@ -38,7 +34,13 @@ import {
   type ObservedCollectionStore,
 } from './runtime';
 
-function recordDemoMutation(operation: 'create' | 'update' | 'delete', moduleUri: string, path: string, recordId: string, data: Record<string, unknown>) {
+function recordDemoMutation(
+  operation: 'create' | 'update' | 'delete',
+  moduleUri: string,
+  path: string,
+  recordId: string,
+  data: Record<string, unknown>,
+) {
   const prevCount = Number(document.documentElement.dataset.briandDemoWrites || '0');
   document.documentElement.dataset.briandDemoWrites = String((Number.isFinite(prevCount) ? prevCount : 0) + 1);
   try {
@@ -71,10 +73,7 @@ function makeDemoMaterialized<T>(moduleUri: string, path: string, row: PreviewRo
   return Object.freeze({ record, value: structuredClone(row.data) as T });
 }
 
-function applyCollectionFilterAndSort(
-  rows: PreviewRow[],
-  options?: AppCollectionOptions,
-): PreviewRow[] {
+function applyCollectionFilterAndSort(rows: PreviewRow[], options?: AppCollectionOptions): PreviewRow[] {
   let next = [...rows];
   const filter = options?.filter;
   if (filter && typeof filter === 'object') {
@@ -94,16 +93,26 @@ function createDemoCommand<Input, Output>(runImpl: (input: Input) => Promise<Out
   const listeners = new Set<(snapshot: StoreCommandState<Input>) => void>();
   let pending: Input[] = [];
   let lastError: Error | undefined;
-  let state: StoreCommandState<Input> = Object.freeze({ pendingCount: 0, pendingInputs: Object.freeze([]), error: undefined });
+  let state: StoreCommandState<Input> = Object.freeze({
+    pendingCount: 0,
+    pendingInputs: Object.freeze([]),
+    error: undefined,
+  });
   const publish = () => {
-    state = Object.freeze({ pendingCount: pending.length, pendingInputs: Object.freeze([...pending]), error: lastError });
+    state = Object.freeze({
+      pendingCount: pending.length,
+      pendingInputs: Object.freeze([...pending]),
+      error: lastError,
+    });
     for (const listener of [...listeners]) listener(state);
   };
   return {
     getSnapshot: () => state,
     subscribe(listener: (snapshot: StoreCommandState<Input>) => void) {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      return () => {
+        listeners.delete(listener);
+      };
     },
     reset() {
       lastError = undefined;
@@ -154,7 +163,9 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       dataListeners.set(key, set);
     }
     set.add(fn);
-    return () => { set!.delete(fn); };
+    return () => {
+      set!.delete(fn);
+    };
   };
 
   let connected = !boot.demoSplash;
@@ -184,9 +195,13 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     getSnapshot: () => connSnapshot,
     subscribe(listener: (snapshot: ConnectionSnapshot) => void) {
       connListeners.add(listener);
-      return () => { connListeners.delete(listener); };
+      return () => {
+        connListeners.delete(listener);
+      };
     },
-    async initialize() { return connSnapshot; },
+    async initialize() {
+      return connSnapshot;
+    },
     async connect() {
       connected = true;
       publishConn();
@@ -207,8 +222,12 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       publishConn();
       return connSnapshot;
     },
-    async refreshDwnEndpoints() { return connSnapshot; },
-    async retryRemote() { return connSnapshot; },
+    async refreshDwnEndpoints() {
+      return connSnapshot;
+    },
+    async retryRemote() {
+      return connSnapshot;
+    },
     async dispose() {
       demoAbort.abort();
       blobUrlPool.dispose();
@@ -351,12 +370,23 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       getSnapshot: () => snapshot,
       subscribe(listener) {
         listeners.add(listener);
-        return () => { listeners.delete(listener); };
+        return () => {
+          listeners.delete(listener);
+        };
       },
-      retain() { return () => {}; },
-      async ready() { return snapshot as any; },
-      async retry() { republish(); },
-      async refresh() { republish(); return snapshot as any; },
+      retain() {
+        return () => {};
+      },
+      async ready() {
+        return snapshot as any;
+      },
+      async retry() {
+        republish();
+      },
+      async refresh() {
+        republish();
+        return snapshot as any;
+      },
       async loadMore() {
         visibleLimit += pageLimit;
         republish();
@@ -384,7 +414,9 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       }
       return {
         collection: (path: string, options?: AppCollectionOptions) => demoStoreApi.collection(moduleUri, path, options),
-        native: () => { throw new Error('Direct native DWN handles are unavailable in demo mode.'); },
+        native: () => {
+          throw new Error('Direct native DWN handles are unavailable in demo mode.');
+        },
       };
     },
     collection(moduleUri: string, path: string, options?: AppCollectionOptions): any {
@@ -419,14 +451,22 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     ): ObservedCollectionStore<TypedMaterializedRecord<T>> {
       const { descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');
       if (!descriptor.parentPath) throw new Error('This record does not have a parent.');
-      const normalized = [...new Set(parentContextIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0))].sort();
+      const normalized = [
+        ...new Set(parentContextIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)),
+      ].sort();
       const key = JSON.stringify([moduleUri, path, normalized]);
       let cached = childrenCache.get(key);
       if (!cached) {
         const listeners = new Set<(snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void>();
         const compute = (): StoreCollectionState<TypedMaterializedRecord<T>> => {
           if (!connected) {
-            return Object.freeze({ status: 'idle', records: Object.freeze([]), hasMore: false, current: false, isLoadingMore: false });
+            return Object.freeze({
+              status: 'idle',
+              records: Object.freeze([]),
+              hasMore: false,
+              current: false,
+              isLoadingMore: false,
+            });
           }
           const rows = previewRows(fixtures, moduleUri, descriptor, undefined, normalized).records;
           return Object.freeze({
@@ -448,14 +488,29 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
           getSnapshot: () => snapshot,
           subscribe(listener: (snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void) {
             listeners.add(listener);
-            return () => { listeners.delete(listener); };
+            return () => {
+              listeners.delete(listener);
+            };
           },
-          retain() { return () => {}; },
-          async ready() { return snapshot as any; },
-          async retry() { republish(); },
-          async refresh() { republish(); return snapshot as any; },
+          retain() {
+            return () => {};
+          },
+          async ready() {
+            return snapshot as any;
+          },
+          async retry() {
+            republish();
+          },
+          async refresh() {
+            republish();
+            return snapshot as any;
+          },
           async loadMore() {},
-          async close() { unsubData(); unsubConn(); listeners.clear(); },
+          async close() {
+            unsubData();
+            unsubConn();
+            listeners.clear();
+          },
         };
         childrenCache.set(key, cached);
       }
@@ -468,16 +523,18 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
         }
         if (!ref?.recordId) return undefined;
         const row = (fixtures[`${FILES_PROTOCOL_URI}#file`] ?? []).find(item => item.id === ref.recordId);
-        const mimeType = String(row?.data?.mediaType || 'image/png').split(';')[0].trim().toLowerCase();
+        const mimeType = String(row?.data?.mediaType || 'image/png')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
         const filename = String(row?.data?.name || 'sample-attachment.png');
         const isInlineImage = isSafeInlineImageMime(mimeType);
         // Tiny valid 1x1 PNG bytes for safe raster image preview in demo mode.
         const png1x1 = new Uint8Array([
-          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-          0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
-          0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
-          0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
-          0x44, 0xae, 0x42, 0x60, 0x82,
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+          0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+          0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18,
+          0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ]);
         const safeBlob = isInlineImage
           ? new Blob([png1x1], { type: mimeType })
@@ -499,13 +556,17 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     connection,
     subscribe(listener) {
       appListeners.add(listener);
-      return () => { appListeners.delete(listener); };
+      return () => {
+        appListeners.delete(listener);
+      };
     },
     store(definition: any): any {
       if (definition === AppStore) return demoStoreApi;
       throw new TypeError('Application.store: unknown store definition in demo runtime.');
     },
-    async initialize() { return connSnapshot; },
+    async initialize() {
+      return connSnapshot;
+    },
     async dispose() {
       await connection.dispose();
       appListeners.clear();

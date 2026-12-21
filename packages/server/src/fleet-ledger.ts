@@ -244,12 +244,8 @@ export class FleetLedger {
           updated_at = ?
       WHERE account_id = ?
     `);
-    this.listWorkersStmt = this.db.prepare(
-      `SELECT * FROM fleet_workers WHERE account_id = ? ORDER BY slot_index ASC`,
-    );
-    this.getWorkerSlotStmt = this.db.prepare(
-      `SELECT * FROM fleet_workers WHERE account_id = ? AND slot_index = ?`,
-    );
+    this.listWorkersStmt = this.db.prepare(`SELECT * FROM fleet_workers WHERE account_id = ? ORDER BY slot_index ASC`);
+    this.getWorkerSlotStmt = this.db.prepare(`SELECT * FROM fleet_workers WHERE account_id = ? AND slot_index = ?`);
     this.updateWorkerStmt = this.db.prepare(`
       UPDATE fleet_workers
       SET worker_did = ?, name = ?, role = ?, specialty = ?, dwn_endpoints = ?, status = ?, updated_at = ?
@@ -288,9 +284,7 @@ export class FleetLedger {
     this.listPendingProposalsStmt = this.db.prepare(
       `SELECT * FROM fleet_pending_proposals WHERE account_id = ? AND status = 'pending' ORDER BY updated_at DESC`,
     );
-    this.listAllProposalsForAccountStmt = this.db.prepare(
-      `SELECT * FROM fleet_pending_proposals WHERE account_id = ?`,
-    );
+    this.listAllProposalsForAccountStmt = this.db.prepare(`SELECT * FROM fleet_pending_proposals WHERE account_id = ?`);
     this.listSlotPendingProposalsStmt = this.db.prepare(
       `SELECT proposal_id FROM fleet_pending_proposals WHERE account_id = ? AND slot_index = ? AND status = 'pending'`,
     );
@@ -391,7 +385,7 @@ export class FleetLedger {
         ? null
         : updates.internalUrl !== undefined
           ? updates.internalUrl
-          : current.internalUrl ?? null;
+          : (current.internalUrl ?? null);
 
     this.updateMachineMetaStmt.run(
       updates.machineId ?? current.machineId,
@@ -647,10 +641,9 @@ export class FleetLedger {
         this.deletePendingProposalStmt.run(input.accountId, pid);
       }
     }
-    const existingSlotPending = this.listSlotPendingProposalsStmt.all(
-      input.accountId,
-      input.slotIndex,
-    ) as Array<{ proposal_id: string }>;
+    const existingSlotPending = this.listSlotPendingProposalsStmt.all(input.accountId, input.slotIndex) as Array<{
+      proposal_id: string;
+    }>;
     for (const row of existingSlotPending) {
       if (!activePendingIds.has(row.proposal_id)) {
         this.deletePendingProposalStmt.run(input.accountId, row.proposal_id);
@@ -768,9 +761,9 @@ export class FleetLedger {
 
   /** Returns the persisted (sealed) Gateway signing key, if one exists. */
   getGatewaySigningKey(): { keyId: string; publicKeyJwkJson: string; sealedPrivateJson: string } | undefined {
-    const row = this.db
-      .prepare(`SELECT * FROM fleet_gateway_keys ORDER BY created_at DESC LIMIT 1`)
-      .get() as Record<string, unknown> | undefined;
+    const row = this.db.prepare(`SELECT * FROM fleet_gateway_keys ORDER BY created_at DESC LIMIT 1`).get() as
+      | Record<string, unknown>
+      | undefined;
     if (!row) return undefined;
     return {
       keyId: String(row.key_id),
@@ -824,7 +817,10 @@ export class FleetLedger {
     return opId;
   }
 
-  listMachineOps<T = unknown>(accountId: string, kind: string): Array<{ opId: string; dedupeKey?: string; payload: T }> {
+  listMachineOps<T = unknown>(
+    accountId: string,
+    kind: string,
+  ): Array<{ opId: string; dedupeKey?: string; payload: T }> {
     const rows = this.db
       .prepare(
         `SELECT op_id, dedupe_key, payload_json FROM fleet_pending_machine_ops WHERE account_id = ? AND kind = ? ORDER BY created_at ASC, rowid ASC`,
@@ -838,13 +834,13 @@ export class FleetLedger {
   }
 
   countMachineOps(accountId: string, kind?: string): number {
-    const row = (kind
-      ? this.db
-          .prepare(`SELECT COUNT(*) AS cnt FROM fleet_pending_machine_ops WHERE account_id = ? AND kind = ?`)
-          .get(accountId, kind)
-      : this.db
-          .prepare(`SELECT COUNT(*) AS cnt FROM fleet_pending_machine_ops WHERE account_id = ?`)
-          .get(accountId)) as { cnt: number } | undefined;
+    const row = (
+      kind
+        ? this.db
+            .prepare(`SELECT COUNT(*) AS cnt FROM fleet_pending_machine_ops WHERE account_id = ? AND kind = ?`)
+            .get(accountId, kind)
+        : this.db.prepare(`SELECT COUNT(*) AS cnt FROM fleet_pending_machine_ops WHERE account_id = ?`).get(accountId)
+    ) as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);
   }
 
@@ -853,12 +849,10 @@ export class FleetLedger {
   }
 
   listAllMachines(): FleetMachineState[] {
-    const rows = this.db
-      .prepare(`SELECT account_id FROM fleet_machines ORDER BY updated_at DESC`)
-      .all() as Array<{ account_id: string }>;
-    return rows
-      .map((row) => this.getMachine(String(row.account_id)))
-      .filter((m): m is FleetMachineState => Boolean(m));
+    const rows = this.db.prepare(`SELECT account_id FROM fleet_machines ORDER BY updated_at DESC`).all() as Array<{
+      account_id: string;
+    }>;
+    return rows.map(row => this.getMachine(String(row.account_id))).filter((m): m is FleetMachineState => Boolean(m));
   }
 
   deleteAccountMachine(accountId: string): boolean {

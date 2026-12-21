@@ -82,26 +82,21 @@ export async function writeTrace(
   const conversationId = 'conversationId' in trace ? trace.conversationId : undefined;
   const appId = 'appId' in trace ? trace.appId : undefined;
   const payloads: string[] = [];
-  for (let cursor = 0; cursor < serialized.length;) {
+  for (let cursor = 0; cursor < serialized.length; ) {
     const partIndex = payloads.length;
     const chunkTraceId = `${trace.traceId}:chunk:${partIndex}`;
-    const { payload, nextCursor } = sliceJsonForChunk(
-      serialized,
-      cursor,
-      MAX_SINGLE_TRACE_BYTES,
-      candidate => ({
-        schemaVersion: 1,
-        traceId: chunkTraceId,
-        kind: 'trace.chunk',
-        parentTraceId: trace.traceId,
-        ...(conversationId ? { conversationId } : {}),
-        ...(appId ? { appId } : {}),
-        partIndex,
-        totalParts: 9999,
-        payload: candidate,
-        createdAt: trace.createdAt,
-      }),
-    );
+    const { payload, nextCursor } = sliceJsonForChunk(serialized, cursor, MAX_SINGLE_TRACE_BYTES, candidate => ({
+      schemaVersion: 1,
+      traceId: chunkTraceId,
+      kind: 'trace.chunk',
+      parentTraceId: trace.traceId,
+      ...(conversationId ? { conversationId } : {}),
+      ...(appId ? { appId } : {}),
+      partIndex,
+      totalParts: 9999,
+      payload: candidate,
+      createdAt: trace.createdAt,
+    }));
     payloads.push(payload);
     cursor = nextCursor;
   }
@@ -137,7 +132,9 @@ export async function writeTrace(
     ...(conversationId ? { conversationId } : {}),
     ...(appId ? { appId } : {}),
     ...('userMessageId' in trace && trace.userMessageId ? { userMessageId: trace.userMessageId } : {}),
-    ...('assistantMessageId' in trace && trace.assistantMessageId ? { assistantMessageId: trace.assistantMessageId } : {}),
+    ...('assistantMessageId' in trace && trace.assistantMessageId
+      ? { assistantMessageId: trace.assistantMessageId }
+      : {}),
     status: trace.status,
     ...('model' in trace && trace.model ? { model: trace.model } : {}),
     ...('usage' in trace && trace.usage ? { usage: trace.usage } : {}),
@@ -161,12 +158,14 @@ export async function writeTraceBestEffort(
   try {
     return await writeTrace(workspace, owner, trace, context);
   } catch (error) {
-    console.warn(JSON.stringify({
-      event: 'trace_write_failed',
-      kind: trace.kind,
-      traceId: trace.traceId,
-      ...describeFailure(error),
-    }));
+    console.warn(
+      JSON.stringify({
+        event: 'trace_write_failed',
+        kind: trace.kind,
+        traceId: trace.traceId,
+        ...describeFailure(error),
+      }),
+    );
     return undefined;
   }
 }

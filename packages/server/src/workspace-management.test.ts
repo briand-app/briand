@@ -15,92 +15,216 @@ import { createBackgroundDwnHarness } from './test-support/background-dwn-harnes
 test('control APIs require explicit broad workspace-write authority and recheck public revocation without any gateway DWN key', async () => {
   const f = await createBackgroundDwnHarness();
   const previousLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
-  Object.defineProperty(globalThis, 'location', {value:{origin:'http://localhost:5173'},configurable:true});
+  Object.defineProperty(globalThis, 'location', { value: { origin: 'http://localhost:5173' }, configurable: true });
   const origin = 'http://localhost:5173';
-  const auth = new InferenceAuth({audience:origin});
-  const app = createApp({auth,origin,didResolver:f.harness.agent.did,dwnRpcClient:f.rpc});
-  const server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
-  const base=`http://127.0.0.1:${(server.address() as {port:number}).port}`;
-  const verifier=new WorkspaceManagementVerifier({rpc:f.rpc,didResolver:f.harness.agent.did});
+  const auth = new InferenceAuth({ audience: origin });
+  const app = createApp({ auth, origin, didResolver: f.harness.agent.did, dwnRpcClient: f.rpc });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const verifier = new WorkspaceManagementVerifier({ rpc: f.rpc, didResolver: f.harness.agent.did });
   try {
-    const {enbox}=await f.acquire();
-    const delegateDid=enbox.delegateDid!;
-    const signer=await(await enbox.agent.did.get({didUri:delegateDid}))!.getSigner();
-    const choose=(module:string,method:string)=>f.sessionPayload.delegateGrants.find(message=>{const grant=DwnPermissionGrant.parse(message);return grant.scope.interface==='Records'&&'module' in grant.scope&&grant.scope.module===module&&grant.scope.method===method;})!;
-    const publicGrant=(message:any)=>({recordId:message.recordId,contextId:message.contextId,descriptor:message.descriptor,authorization:{signature:message.authorization.signature},encodedData:message.encodedData});
-    const management=publicGrant(choose(WORKSPACE_PROTOCOL_URI,'Write'));
-    const read=publicGrant(choose(ASSISTANT_PROTOCOL_URI,'Read'));
-    const login=async(grant:unknown)=>{
-      const challenge=await(await fetch(base+'/api/auth/challenge',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:'{}'})).json();
-      const proof=grant===management?await signInferenceChallenge(enbox,challenge,true):await syntheticAccountProof(challenge,delegateDid,{ownerDid:f.owner.did.uri,grant},data=>signer.sign({data}));
-      const response=await fetch(base+'/api/auth/session',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify(proof)});
-      return {status:response.status,body:await response.json()};
+    const { enbox } = await f.acquire();
+    const delegateDid = enbox.delegateDid!;
+    const signer = await (await enbox.agent.did.get({ didUri: delegateDid }))!.getSigner();
+    const choose = (module: string, method: string) =>
+      f.sessionPayload.delegateGrants.find(message => {
+        const grant = DwnPermissionGrant.parse(message);
+        return (
+          grant.scope.interface === 'Records' &&
+          'module' in grant.scope &&
+          grant.scope.module === module &&
+          grant.scope.method === method
+        );
+      })!;
+    const publicGrant = (message: any) => ({
+      recordId: message.recordId,
+      contextId: message.contextId,
+      descriptor: message.descriptor,
+      authorization: { signature: message.authorization.signature },
+      encodedData: message.encodedData,
+    });
+    const management = publicGrant(choose(WORKSPACE_PROTOCOL_URI, 'Write'));
+    const read = publicGrant(choose(ASSISTANT_PROTOCOL_URI, 'Read'));
+    const login = async (grant: unknown) => {
+      const challenge = await (
+        await fetch(base + '/api/auth/challenge', {
+          method: 'POST',
+          headers: { Origin: origin, 'Content-Type': 'application/json' },
+          body: '{}',
+        })
+      ).json();
+      const proof =
+        grant === management
+          ? await signInferenceChallenge(enbox, challenge, true)
+          : await syntheticAccountProof(challenge, delegateDid, { ownerDid: f.owner.did.uri, grant }, data =>
+              signer.sign({ data }),
+            );
+      const response = await fetch(base + '/api/auth/session', {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify(proof),
+      });
+      return { status: response.status, body: await response.json() };
     };
-    const ownerSigner=await f.owner.did.getSigner();
-    for(const restrictions of [{modulePath:'receipt'},{contextId:management.recordId}]){
-      const narrowed=await PermissionsModule.createGrant({signer:{keyId:ownerSigner.keyId,algorithm:ownerSigner.algorithm,sign:data=>ownerSigner.sign({data})},grantedTo:delegateDid,dateExpires:new Date(Date.now()+60000).toISOString().replace('Z','000Z'),delegated:true,scope:{interface:DwnInterfaceName.Records,method:DwnMethodName.Write,module:WORKSPACE_PROTOCOL_URI,...restrictions}});
-      assert.equal((await login(narrowed.dataEncodedMessage)).status,401,'Narrow record authority must not become workspace administration.');
+    const ownerSigner = await f.owner.did.getSigner();
+    for (const restrictions of [{ modulePath: 'receipt' }, { contextId: management.recordId }]) {
+      const narrowed = await PermissionsModule.createGrant({
+        signer: {
+          keyId: ownerSigner.keyId,
+          algorithm: ownerSigner.algorithm,
+          sign: data => ownerSigner.sign({ data }),
+        },
+        grantedTo: delegateDid,
+        dateExpires: new Date(Date.now() + 60000).toISOString().replace('Z', '000Z'),
+        delegated: true,
+        scope: {
+          interface: DwnInterfaceName.Records,
+          method: DwnMethodName.Write,
+          module: WORKSPACE_PROTOCOL_URI,
+          ...restrictions,
+        },
+      });
+      assert.equal(
+        (await login(narrowed.dataEncodedMessage)).status,
+        401,
+        'Narrow record authority must not become workspace administration.',
+      );
     }
-    const weak=await login(read);assert.equal(weak.status,200);assert.equal(weak.body.canManageWorkspace,undefined);
-    for(const path of ['/api/background/jobs','/api/background/apps','/api/connectors','/api/fleet/status']){
-      const response=await fetch(base+path,{headers:{Origin:origin,Authorization:`Bearer ${weak.body.token}`}});
-      assert.equal(response.status,403,path);
-      assert.equal((await response.json()).code,'WORKSPACE_MANAGEMENT_REQUIRED');
+    const weak = await login(read);
+    assert.equal(weak.status, 200);
+    assert.equal(weak.body.canManageWorkspace, undefined);
+    for (const path of ['/api/background/jobs', '/api/background/apps', '/api/connectors', '/api/fleet/status']) {
+      const response = await fetch(base + path, {
+        headers: { Origin: origin, Authorization: `Bearer ${weak.body.token}` },
+      });
+      assert.equal(response.status, 403, path);
+      assert.equal((await response.json()).code, 'WORKSPACE_MANAGEMENT_REQUIRED');
     }
-    const strong=await login(management);assert.equal(strong.status,200);assert.equal(strong.body.canManageWorkspace,true);
-    assert.equal((await fetch(base+'/api/background/jobs',{headers:{Origin:origin,Authorization:`Bearer ${strong.body.token}`}})).status,200);
-    const parsed=DwnPermissionGrant.parse(management);
-    assert.equal(await verifier.check(f.owner.did.uri,parsed.id),true);
-    await f.harness.agent.permissions.createRevocation({author:f.owner.did.uri,grant:parsed,store:true});
-    assert.equal(await verifier.check(f.owner.did.uri,parsed.id),false);
+    const strong = await login(management);
+    assert.equal(strong.status, 200);
+    assert.equal(strong.body.canManageWorkspace, true);
+    assert.equal(
+      (
+        await fetch(base + '/api/background/jobs', {
+          headers: { Origin: origin, Authorization: `Bearer ${strong.body.token}` },
+        })
+      ).status,
+      200,
+    );
+    const parsed = DwnPermissionGrant.parse(management);
+    assert.equal(await verifier.check(f.owner.did.uri, parsed.id), true);
+    await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant: parsed, store: true });
+    assert.equal(await verifier.check(f.owner.did.uri, parsed.id), false);
     // Reads may reuse a check for up to a minute; any change is re-checked live.
-    const write=await fetch(base+'/api/background/jobs',{method:'POST',headers:{Origin:origin,Authorization:`Bearer ${strong.body.token}`,'Content-Type':'application/json'},body:'{}'});
-    assert.equal(write.status,401,'A revoked management capability cannot change background work.');
-    assert.equal((await fetch(base+'/api/background/jobs',{headers:{Origin:origin,Authorization:`Bearer ${strong.body.token}`}})).status,401,'Revocation also ends the session for reads.');
-    assert.equal((await login(management)).status,401,'A revoked management capability cannot mint another session.');
-    await assert.rejects(verifyWorkloadGrantProof(read,f.owner.did.uri,delegateDid,[WORKSPACE_PROTOCOL_URI],Date.now(),true,'Write'));
+    const write = await fetch(base + '/api/background/jobs', {
+      method: 'POST',
+      headers: { Origin: origin, Authorization: `Bearer ${strong.body.token}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(write.status, 401, 'A revoked management capability cannot change background work.');
+    assert.equal(
+      (
+        await fetch(base + '/api/background/jobs', {
+          headers: { Origin: origin, Authorization: `Bearer ${strong.body.token}` },
+        })
+      ).status,
+      401,
+      'Revocation also ends the session for reads.',
+    );
+    assert.equal((await login(management)).status, 401, 'A revoked management capability cannot mint another session.');
+    await assert.rejects(
+      verifyWorkloadGrantProof(read, f.owner.did.uri, delegateDid, [WORKSPACE_PROTOCOL_URI], Date.now(), true, 'Write'),
+    );
   } finally {
-    if(previousLocation)Object.defineProperty(globalThis,'location',previousLocation);else delete (globalThis as any).location;
-    app.locals.closeInference();await new Promise<void>(resolve=>server.close(()=>resolve()));await verifier.close();await f.close();
+    if (previousLocation) Object.defineProperty(globalThis, 'location', previousLocation);
+    else delete (globalThis as any).location;
+    app.locals.closeInference();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await verifier.close();
+    await f.close();
   }
 });
 
 test('permission lookup failures remain closed and distinguish identity, endpoint and transport problems', async () => {
   const endpoints = ['https://first.dwn.test', 'https://second.dwn.test'];
-  let advertised = [...endpoints], resolved = true, calls = 0;
+  let advertised = [...endpoints],
+    resolved = true,
+    calls = 0;
   let statuses: Array<number | 'unreachable'> = [404, 404];
   const verifier = new WorkspaceManagementVerifier({
     retryDelaysMs: [],
-    didResolver: { resolve: async () => ({ didDocument: resolved ? { id: 'did:example:owner', service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: advertised }] } : undefined }) } as any,
-    rpc: { sendDwnRequest: async ({ dwnUrl }: { dwnUrl: string }) => { calls++; const code = statuses[endpoints.indexOf(dwnUrl)]; if (code === 'unreachable') throw new Error('Transport details must not reach the client'); return { status: { code } }; } } as any,
+    didResolver: {
+      resolve: async () => ({
+        didDocument: resolved
+          ? {
+              id: 'did:example:owner',
+              service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: advertised }],
+            }
+          : undefined,
+      }),
+    } as any,
+    rpc: {
+      sendDwnRequest: async ({ dwnUrl }: { dwnUrl: string }) => {
+        calls++;
+        const code = statuses[endpoints.indexOf(dwnUrl)];
+        if (code === 'unreachable') throw new Error('Transport details must not reach the client');
+        return { status: { code } };
+      },
+    } as any,
   });
   try {
-    assert.equal(await verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), true);
+    assert.equal(
+      await verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+      true,
+    );
     statuses = [404, 'unreachable'];
-    await assert.rejects(verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_DWN_UNAVAILABLE' && JSON.stringify(error.endpointStatuses) === '[404,"unreachable"]');
+    await assert.rejects(
+      verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+      error =>
+        error instanceof WorkspacePermissionCheckError &&
+        error.code === 'WORKSPACE_DWN_UNAVAILABLE' &&
+        JSON.stringify(error.endpointStatuses) === '[404,"unreachable"]',
+    );
     statuses = [200, 'unreachable'];
-    assert.equal(await verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), false, 'A known revocation must win even if another endpoint is down.');
-    advertised = ['https://username:password@invalid.dwn.test']; const before = calls;
-    await assert.rejects(verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_DWN_INVALID');
+    assert.equal(
+      await verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+      false,
+      'A known revocation must win even if another endpoint is down.',
+    );
+    advertised = ['https://username:password@invalid.dwn.test'];
+    const before = calls;
+    await assert.rejects(
+      verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+      error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_DWN_INVALID',
+    );
     assert.equal(calls, before, 'Never contact an endpoint containing credentials.');
     resolved = false;
-    await assert.rejects(verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_IDENTITY_UNAVAILABLE');
-  } finally { await verifier.close(); }
+    await assert.rejects(
+      verifier.check('did:example:owner', 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+      error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_IDENTITY_UNAVAILABLE',
+    );
+  } finally {
+    await verifier.close();
+  }
 });
 
 test('an identity without DWN services checks only the configured default, without failing over on an outage', async () => {
   const calls: string[] = [];
-  let available = true, revoked = false;
+  let available = true,
+    revoked = false;
   const primary = 'https://primary.dwn.test';
   const verifier = new WorkspaceManagementVerifier({
     retryDelaysMs: [],
     defaultDwnEndpoints: [primary, 'https://unused.dwn.test'],
     didResolver: { resolve: async () => ({ didDocument: { id: 'did:jwk:synthetic', verificationMethod: [] } }) } as any,
-    rpc: { sendDwnRequest: async ({ dwnUrl }: { dwnUrl: string }) => {
-      calls.push(dwnUrl);
-      if (!available || dwnUrl !== primary) throw new Error('Unavailable data server');
-      return { status: { code: revoked ? 200 : 404 } };
-    } } as any,
+    rpc: {
+      sendDwnRequest: async ({ dwnUrl }: { dwnUrl: string }) => {
+        calls.push(dwnUrl);
+        if (!available || dwnUrl !== primary) throw new Error('Unavailable data server');
+        return { status: { code: revoked ? 200 : 404 } };
+      },
+    } as any,
   });
   try {
     const grant = 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -109,9 +233,17 @@ test('an identity without DWN services checks only the configured default, witho
     revoked = true;
     assert.equal(await verifier.check('did:jwk:synthetic', grant), false);
     available = false;
-    await assert.rejects(verifier.check('did:jwk:synthetic', grant), error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_DWN_UNAVAILABLE');
-    assert.ok(calls.every(endpoint => endpoint === primary), 'An unreachable default must never silently switch revocation authority.');
-  } finally { await verifier.close(); }
+    await assert.rejects(
+      verifier.check('did:jwk:synthetic', grant),
+      error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_DWN_UNAVAILABLE',
+    );
+    assert.ok(
+      calls.every(endpoint => endpoint === primary),
+      'An unreachable default must never silently switch revocation authority.',
+    );
+  } finally {
+    await verifier.close();
+  }
 });
 
 test('retries transient DID resolution and DWN read errors once-to-twice, but never retries invalid DWN URLs or confirmed revocations', async () => {
@@ -125,7 +257,12 @@ test('retries transient DID resolution and DWN read errors once-to-twice, but ne
       resolve: async () => {
         resolveAttempt++;
         if (resolveAttempt === 1) return { didDocument: undefined };
-        return { didDocument: { id: 'did:dht:new-user', service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: 'https://dwn.test' }] } };
+        return {
+          didDocument: {
+            id: 'did:dht:new-user',
+            service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: 'https://dwn.test' }],
+          },
+        };
       },
     } as any,
     rpc: { sendDwnRequest: async () => ({ status: { code: 404 } }) } as any,
@@ -142,7 +279,12 @@ test('retries transient DID resolution and DWN read errors once-to-twice, but ne
   const dwnRetryVerifier = new WorkspaceManagementVerifier({
     retryDelaysMs: [10, 20],
     didResolver: {
-      resolve: async () => ({ didDocument: { id: 'did:dht:user2', service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: 'https://dwn.test' }] } }),
+      resolve: async () => ({
+        didDocument: {
+          id: 'did:dht:user2',
+          service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: 'https://dwn.test' }],
+        },
+      }),
     } as any,
     rpc: {
       sendDwnRequest: async () => {
@@ -167,7 +309,12 @@ test('retries transient DID resolution and DWN read errors once-to-twice, but ne
     didResolver: {
       resolve: async () => {
         invalidResolveCalls++;
-        return { didDocument: { id: 'did:dht:bad-url', service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: 'https://user:pass@bad.dwn.test' }] } };
+        return {
+          didDocument: {
+            id: 'did:dht:bad-url',
+            service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: 'https://user:pass@bad.dwn.test' }],
+          },
+        };
       },
     } as any,
     rpc: {
@@ -178,7 +325,10 @@ test('retries transient DID resolution and DWN read errors once-to-twice, but ne
     } as any,
   });
   try {
-    await assert.rejects(invalidVerifier.check('did:dht:bad-url', grant), error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_DWN_INVALID');
+    await assert.rejects(
+      invalidVerifier.check('did:dht:bad-url', grant),
+      error => error instanceof WorkspacePermissionCheckError && error.code === 'WORKSPACE_DWN_INVALID',
+    );
     assert.equal(invalidResolveCalls, 1);
     assert.equal(invalidRpcCalls, 0);
   } finally {
@@ -189,7 +339,12 @@ test('retries transient DID resolution and DWN read errors once-to-twice, but ne
   const revokedVerifier = new WorkspaceManagementVerifier({
     retryDelaysMs: [10, 20],
     didResolver: {
-      resolve: async () => ({ didDocument: { id: 'did:dht:revoked', service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: 'https://dwn.test' }] } }),
+      resolve: async () => ({
+        didDocument: {
+          id: 'did:dht:revoked',
+          service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: 'https://dwn.test' }],
+        },
+      }),
     } as any,
     rpc: {
       sendDwnRequest: async () => {
@@ -213,7 +368,13 @@ test('retries transient DID resolution and DWN read errors once-to-twice, but ne
       resolve: async () => ({
         didDocument: {
           id: 'did:dht:inactive',
-          service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: ['https://east.dwn.test', 'https://west.dwn.test'] }],
+          service: [
+            {
+              id: '#dwn',
+              type: 'DecentralizedWebNode',
+              serviceEndpoint: ['https://east.dwn.test', 'https://west.dwn.test'],
+            },
+          ],
         },
       }),
     } as any,
@@ -242,7 +403,13 @@ test('retries transient DID resolution and DWN read errors once-to-twice, but ne
       resolve: async () => ({
         didDocument: {
           id: 'did:dht:mixed',
-          service: [{ id: '#dwn', type: 'DecentralizedWebNode', serviceEndpoint: ['https://east.dwn.test', 'https://west.dwn.test'] }],
+          service: [
+            {
+              id: '#dwn',
+              type: 'DecentralizedWebNode',
+              serviceEndpoint: ['https://east.dwn.test', 'https://west.dwn.test'],
+            },
+          ],
         },
       }),
     } as any,

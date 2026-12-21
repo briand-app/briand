@@ -177,7 +177,13 @@ async function installMockAudioAndMic(page: Page, options: { playbackMs?: number
           return osc;
         }
         createBuffer(_ch: number, len: number, sr: number) {
-          return { duration: len / sr, length: len, numberOfChannels: 1, sampleRate: sr, getChannelData: () => new Float32Array(len) };
+          return {
+            duration: len / sr,
+            length: len,
+            numberOfChannels: 1,
+            sampleRate: sr,
+            getChannelData: () => new Float32Array(len),
+          };
         }
         createBufferSource() {
           let timer: ReturnType<typeof setTimeout> | undefined;
@@ -300,8 +306,30 @@ async function setupVoiceAssistantFixture(
           mintUrl: 'https://mint.enbox.id',
           walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
           entitlements: null,
-          llmUsage: { totalSpentMicros: 0, periodSpentMicros: 0, periodInputTokens: 0, periodOutputTokens: 0, periodCalls: 0, from: null, to: null, byPurpose: [] },
-          workspace: { provisioned: true, provider: 'local', status: 'running', region: 'local', tier: null, vcpus: null, memoryMb: null, volumeGb: null, activeComputeSeconds: 0, activeHours: 0, activeStartedAt: null, updatedAt: null },
+          llmUsage: {
+            totalSpentMicros: 0,
+            periodSpentMicros: 0,
+            periodInputTokens: 0,
+            periodOutputTokens: 0,
+            periodCalls: 0,
+            from: null,
+            to: null,
+            byPurpose: [],
+          },
+          workspace: {
+            provisioned: true,
+            provider: 'local',
+            status: 'running',
+            region: 'local',
+            tier: null,
+            vcpus: null,
+            memoryMb: null,
+            volumeGb: null,
+            activeComputeSeconds: 0,
+            activeHours: 0,
+            activeStartedAt: null,
+            updatedAt: null,
+          },
           storage: { dwnNodes: [] },
         });
       }
@@ -343,7 +371,9 @@ async function setupVoiceAssistantFixture(
       const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
       if (history) {
         const [, id, kind] = history;
-        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+        return json({
+          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
+        });
       }
       return json({ error: `Unexpected endpoint ${path}` }, 500);
     },
@@ -356,7 +386,9 @@ async function setupVoiceAssistantFixture(
   return { records, requests };
 }
 
-test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and respects Settings voice choice', async ({ page }) => {
+test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and respects Settings voice choice', async ({
+  page,
+}) => {
   const mock = await setupVoiceAssistantFixture(page, { playbackMs: 600 });
   await page.goto('/');
 
@@ -373,7 +405,9 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
   const stopBtn = page.getByRole('button', { name: 'Stop reading aloud', exact: true });
   await expect(stopBtn).toContainText('Stop');
   await expect(page.locator('.message-assistant.is-reading')).toHaveCount(1);
-  await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(1);
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length)
+    .toBeGreaterThanOrEqual(1);
   const speakReq = mock.requests.find(r => r.path === '/api/inference/speak');
   expect(speakReq!.body.voice).toBe('en_paul_neutral');
   expect(speakReq!.body.text).toContain('design sync');
@@ -383,7 +417,9 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
 
   await stopBtn.click();
   await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
-  expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedPlaybackCount)).toBeGreaterThanOrEqual(1);
+  expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedPlaybackCount)).toBeGreaterThanOrEqual(
+    1,
+  );
 
   // Open Settings, switch voice to Jane, preview it, then return to Chat and confirm Read Aloud uses Jane
   const openMenu = page.getByRole('button', { name: 'Open navigation' });
@@ -393,19 +429,28 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
   await expect(voiceSelect).toBeVisible();
   await voiceSelect.selectOption('gb_jane_neutral');
   await page.getByRole('button', { name: 'Preview', exact: true }).click();
-  await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(2);
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length)
+    .toBeGreaterThanOrEqual(2);
   const previewReq = mock.requests.filter(r => r.path === '/api/inference/speak').at(-1);
   expect(previewReq!.body.voice).toBe('gb_jane_neutral');
 
   if (await openMenu.isVisible()) await openMenu.click();
-  await page.getByRole('button', { name: /Check my schedule/ }).first().click();
+  await page
+    .getByRole('button', { name: /Check my schedule/ })
+    .first()
+    .click();
   await page.getByRole('button', { name: 'Read aloud', exact: true }).click();
-  await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(3);
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length)
+    .toBeGreaterThanOrEqual(3);
   const secondReadReq = mock.requests.filter(r => r.path === '/api/inference/speak').at(-1);
   expect(secondReadReq!.body.voice).toBe('gb_jane_neutral');
 });
 
-test('Conversational Voice Mode records, submits voiceMode=true turn, speaks reply, switches voices, keeps dialog focus, and releases mic on close', async ({ page }) => {
+test('Conversational Voice Mode records, submits voiceMode=true turn, speaks reply, switches voices, keeps dialog focus, and releases mic on close', async ({
+  page,
+}) => {
   const mock = await setupVoiceAssistantFixture(page, { playbackMs: 300 });
   await page.goto('/');
 
@@ -437,11 +482,15 @@ test('Conversational Voice Mode records, submits voiceMode=true turn, speaks rep
   await expect(dialog.locator('.voice-caption-assistant')).not.toContainText('**');
   await expect(dialog.locator('.voice-caption-assistant')).not.toContainText('https://');
 
-  await expect.poll(() => mock.requests.filter(r => r.path === '/api/background/jobs' && r.method === 'POST').length).toBeGreaterThanOrEqual(1);
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/background/jobs' && r.method === 'POST').length)
+    .toBeGreaterThanOrEqual(1);
   const jobSubmit = mock.requests.find(r => r.path === '/api/background/jobs' && r.method === 'POST');
   expect(jobSubmit!.body.input.voiceMode).toBe(true);
 
-  await expect.poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length).toBeGreaterThanOrEqual(1);
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length)
+    .toBeGreaterThanOrEqual(1);
   const speakReq = mock.requests.find(r => r.path === '/api/inference/speak');
   expect(speakReq!.body.voice).toBe('gb_jane_neutral');
 
@@ -453,7 +502,9 @@ test('Conversational Voice Mode records, submits voiceMode=true turn, speaks rep
   // Closing releases mic tracks and leaves the persisted spoken turn visible in chat
   await dialog.getByRole('button', { name: 'End voice session', exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedTracks.length)).toBeGreaterThanOrEqual(1);
+  expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedTracks.length)).toBeGreaterThanOrEqual(
+    1,
+  );
   await expect(page.locator('.message-assistant')).toContainText('design sync');
 });
 
@@ -502,14 +553,18 @@ test('hides Voice Mode trigger and Read Aloud when ttsReady is false', async ({ 
   await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toHaveCount(0);
 });
 
-test('Voice Mode plays gentle thinking sound cue only on slower turns and stops cleanly when speaking starts', async ({ page }) => {
+test('Voice Mode plays gentle thinking sound cue only on slower turns and stops cleanly when speaking starts', async ({
+  page,
+}) => {
   await installMockAudioAndMic(page, { playbackMs: 180 });
   await mockBrowserData(page, { connected: true });
 
   const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
   const wavPayload = makeSyntheticWavBytes();
   let releaseTurn!: () => void;
-  const turnGate = new Promise<void>(resolve => { releaseTurn = resolve; });
+  const turnGate = new Promise<void>(resolve => {
+    releaseTurn = resolve;
+  });
 
   await page.route(
     url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
@@ -570,7 +625,9 @@ test('Voice Mode plays gentle thinking sound cue only on slower turns and stops 
       const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
       if (history) {
         const [, id, kind] = history;
-        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+        return json({
+          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
+        });
       }
       return json({ error: `Unexpected endpoint ${path}` }, 500);
     },
@@ -611,7 +668,9 @@ test('Voice Mode plays gentle thinking sound cue only on slower turns and stops 
   expect(allStopped).toBe(true);
 });
 
-test('Voice Mode streams live user caption while speaking and hands off directly to thinking on pause', async ({ page }) => {
+test('Voice Mode streams live user caption while speaking and hands off directly to thinking on pause', async ({
+  page,
+}) => {
   await page.addInitScript(() => {
     const state = { speaking: false };
     (window as any).__voiceModeStream = state;
@@ -663,7 +722,13 @@ test('Voice Mode streams live user caption while speaking and hands off directly
         return Promise.resolve();
       }
       createBuffer(_ch: number, len: number, sr: number) {
-        return { duration: len / sr, length: len, numberOfChannels: 1, sampleRate: sr, getChannelData: () => new Float32Array(len) };
+        return {
+          duration: len / sr,
+          length: len,
+          numberOfChannels: 1,
+          sampleRate: sr,
+          getChannelData: () => new Float32Array(len),
+        };
       }
       createBufferSource() {
         const node = {
@@ -816,7 +881,9 @@ test('Voice Mode streams live user caption while speaking and hands off directly
       const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
       if (history) {
         const [, id, kind] = history;
-        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+        return json({
+          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
+        });
       }
       return json({ error: `Unexpected endpoint ${path}` }, 500);
     },
@@ -854,13 +921,19 @@ test('VoiceAcknowledgementCoordinator skips fast turns, speaks varied context-aw
   expect(classifyStatusLabel('Thinking…')).toBeNull();
   expect(classifyStatusLabel('Searching the web')).toEqual({ category: 'web' });
   expect(classifyStatusLabel('Checking Calendar')).toEqual({ category: 'records', collection: 'Calendar' });
-  expect(classifyStatusLabel('Saving to Stock Watchlists')).toEqual({ category: 'saving', collection: 'Stock Watchlists' });
+  expect(classifyStatusLabel('Saving to Stock Watchlists')).toEqual({
+    category: 'saving',
+    collection: 'Stock Watchlists',
+  });
   expect(classifyStatusLabel('Analyzing results')).toEqual({ category: 'wrapping_up' });
 
   // Intent classification distinguishes live web, personal records, brainstorming, and quick trivia
   expect(classifyTranscriptIntent("What's the weather in Miami?").category).toBe('web');
   expect(classifyTranscriptIntent('What is on my calendar tomorrow?').category).toBe('records');
-  expect(classifyTranscriptIntent("I'm going to Miami BitDevs tonight, what are some good topics I can think about?").category).toBe('thinking');
+  expect(
+    classifyTranscriptIntent("I'm going to Miami BitDevs tonight, what are some good topics I can think about?")
+      .category,
+  ).toBe('thinking');
   expect(classifyTranscriptIntent('What is the capital of France?').delayMs).toBeGreaterThanOrEqual(2000);
 
   // Picker never repeats the same phrase back-to-back
@@ -914,7 +987,9 @@ test('VoiceAcknowledgementCoordinator skips fast turns, speaks varied context-aw
   liveCoord.stop();
 });
 
-test('Voice Mode speaks an ephemeral acknowledgement during slow thinking without polluting captions or saved chat', async ({ page }) => {
+test('Voice Mode speaks an ephemeral acknowledgement during slow thinking without polluting captions or saved chat', async ({
+  page,
+}) => {
   await installMockAudioAndMic(page, { playbackMs: 120 });
   await mockBrowserData(page, { connected: true });
 
@@ -922,7 +997,9 @@ test('Voice Mode speaks an ephemeral acknowledgement during slow thinking withou
   const speakBodies: Array<{ text: string; voice: string }> = [];
   const wavPayload = makeSyntheticWavBytes();
   let releaseTurn!: () => void;
-  const turnGate = new Promise<void>(resolve => { releaseTurn = resolve; });
+  const turnGate = new Promise<void>(resolve => {
+    releaseTurn = resolve;
+  });
 
   await page.route(
     url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
@@ -984,7 +1061,9 @@ test('Voice Mode speaks an ephemeral acknowledgement during slow thinking withou
       const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
       if (history) {
         const [, id, kind] = history;
-        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+        return json({
+          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
+        });
       }
       return json({ error: `Unexpected endpoint ${path}` }, 500);
     },
@@ -1020,7 +1099,9 @@ test('Voice Mode speaks an ephemeral acknowledgement during slow thinking withou
 
   // Release the real turn -> Briand speaks the actual answer cleanly and returns to Listening…
   releaseTurn();
-  await expect(dialog.locator('.voice-caption-assistant')).toContainText('silent payments, covenants', { timeout: 5000 });
+  await expect(dialog.locator('.voice-caption-assistant')).toContainText('silent payments, covenants', {
+    timeout: 5000,
+  });
   await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible({ timeout: 5000 });
   expect(speakBodies.some(b => b.text.includes('silent payments'))).toBe(true);
 

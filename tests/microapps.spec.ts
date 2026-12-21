@@ -21,11 +21,36 @@ const artifacts = new Map<string, AppArtifact>();
 const requests: string[] = [];
 function pkg(source: string): AppBuildPackage {
   const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
-  return { manifest: { schemaVersion: 1, appId: 'app-browser-test', name: 'Personal watchlist', description: 'Watchlist dashboard', runtimeVersion: 1, bindings: [{ module: STOCKS_PROTOCOL_URI, fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'), paths: ['holding'], permissions: ['read'] }], dataSources: [] }, modules: [{ ...bundle, paths: protocolPaths(bundle) }], source: { tsx: source, css: 'body{font-family:system-ui;background:#f7f8f5;color:#263f30;margin:0}main{padding:32px}input,button{padding:10px;margin:8px}li{padding:12px;border-bottom:1px solid #ddd}' } };
+  return {
+    manifest: {
+      schemaVersion: 1,
+      appId: 'app-browser-test',
+      name: 'Personal watchlist',
+      description: 'Watchlist dashboard',
+      runtimeVersion: 1,
+      bindings: [
+        {
+          module: STOCKS_PROTOCOL_URI,
+          fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
+          paths: ['holding'],
+          permissions: ['read'],
+        },
+      ],
+      dataSources: [],
+    },
+    modules: [{ ...bundle, paths: protocolPaths(bundle) }],
+    source: {
+      tsx: source,
+      css: 'body{font-family:system-ui;background:#f7f8f5;color:#263f30;margin:0}main{padding:32px}input,button{padding:10px;margin:8px}li{padding:12px;border-bottom:1px solid #ddd}',
+    },
+  };
 }
 test.beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'briand-microapp-browser-'));
-  store = new MicroAppArtifactStore({ rootDir: join(dir, 'artifacts'), sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }) });
+  store = new MicroAppArtifactStore({
+    rootDir: join(dir, 'artifacts'),
+    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+  });
   const nested = pkg(`import React,{useState} from 'react';
     import {useFeature,useStore} from '@enbox/react';
     import {AppStore,EMPTY_COLLECTION_STATE} from './runtime';
@@ -63,17 +88,24 @@ test.beforeAll(async () => {
   Object.assign(nestedBundle.definition.structure.holding, { $immutable: true });
   nestedBundle.paths = protocolPaths(nestedBundle);
   nested.modules = [nestedBundle];
-  nested.manifest.bindings[0].fingerprint = createHash('sha256').update(moduleFingerprintSource(nestedBundle)).digest('hex');
+  nested.manifest.bindings[0].fingerprint = createHash('sha256')
+    .update(moduleFingerprintSource(nestedBundle))
+    .digest('hex');
   nested.manifest.bindings[0].paths.push('holding/note');
   nested.manifest.bindings[0].permissions.push('write', 'delete');
   artifacts.set('nested', await store.build(nested));
   const pair = pkg("import React from 'react'; export default function App(){return <main>My lists</main>;}");
-  const selected = ['devices','warranties'].map(id => findModule(id)!.bundle);
+  const selected = ['devices', 'warranties'].map(id => findModule(id)!.bundle);
   pair.manifest.bindings = selected.map((bundle, index) => ({
-    module: bundle.definition.module, fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
-    paths: appBindingPaths(bundle), permissions: index === 0 ? ['read','write','delete'] : ['read'],
+    module: bundle.definition.module,
+    fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
+    paths: appBindingPaths(bundle),
+    permissions: index === 0 ? ['read', 'write', 'delete'] : ['read'],
   }));
-  pair.modules = [...selected,findModule('belongings')!.bundle].map(bundle => ({ ...bundle, paths: protocolPaths(bundle) }));
+  pair.modules = [...selected, findModule('belongings')!.bundle].map(bundle => ({
+    ...bundle,
+    paths: protocolPaths(bundle),
+  }));
   artifacts.set('pair', await store.build(pair));
   const notebook = findModule('notebook')!.bundle;
   const realtime = findModule('notebook-realtime')!.bundle;
@@ -105,11 +137,20 @@ test.beforeAll(async () => {
     }`);
   notebookApp.modules = [realtime, notebook].map(bundle => ({ ...bundle, paths: protocolPaths(bundle) }));
   notebookApp.manifest.bindings = notebookApp.modules.map(bundle => ({
-    module: bundle.definition.module, fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
-    paths: appBindingPaths(bundle), permissions: bundle.id === realtime.id ? ['read', 'write'] : ['read'],
+    module: bundle.definition.module,
+    fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
+    paths: appBindingPaths(bundle),
+    permissions: bundle.id === realtime.id ? ['read', 'write'] : ['read'],
   }));
   artifacts.set('notebook', await store.build(notebookApp));
-  artifacts.set('watchlist', await store.build(pkg(`import React,{useState} from 'react';import{useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const app=useFeature(AppStore);const{records,error}=useStore(app.collection('${STOCKS_PROTOCOL_URI}','holding'));const[filter,setFilter]=useState('');return <main><h1>My watchlist</h1><label>Filter<input aria-label="Filter" value={filter} onChange={e=>setFilter(e.target.value)}/></label>{error?<p>{error.message}</p>:null}<ul>{records.filter(r=>String(r.value.symbol).includes(filter)).map(r=><li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul></main>}`)));
+  artifacts.set(
+    'watchlist',
+    await store.build(
+      pkg(
+        `import React,{useState} from 'react';import{useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const app=useFeature(AppStore);const{records,error}=useStore(app.collection('${STOCKS_PROTOCOL_URI}','holding'));const[filter,setFilter]=useState('');return <main><h1>My watchlist</h1><label>Filter<input aria-label="Filter" value={filter} onChange={e=>setFilter(e.target.value)}/></label>{error?<p>{error.message}</p>:null}<ul>{records.filter(r=>String(r.value.symbol).includes(filter)).map(r=><li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul></main>}`,
+      ),
+    ),
+  );
   const tasksBundle = findModule('tasks')!.bundle;
   const tasksModuleUri = tasksBundle.definition.module;
   const formPkg: AppBuildPackage = {
@@ -119,7 +160,14 @@ test.beforeAll(async () => {
       name: 'Planner Forms App',
       description: 'Planner with native form pickers and live updates',
       runtimeVersion: 1,
-      bindings: [{ module: tasksModuleUri, fingerprint: createHash('sha256').update(moduleFingerprintSource(tasksBundle)).digest('hex'), paths: ['task'], permissions: ['read', 'write'] }],
+      bindings: [
+        {
+          module: tasksModuleUri,
+          fingerprint: createHash('sha256').update(moduleFingerprintSource(tasksBundle)).digest('hex'),
+          paths: ['task'],
+          permissions: ['read', 'write'],
+        },
+      ],
       dataSources: [],
     },
     modules: [{ ...tasksBundle, paths: protocolPaths(tasksBundle) }],
@@ -170,22 +218,29 @@ test.beforeAll(async () => {
   };
   artifacts.set('form', await store.build(formPkg));
   const stocksBundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
-  const stocksBinding = { module: STOCKS_PROTOCOL_URI, fingerprint: createHash('sha256').update(moduleFingerprintSource(stocksBundle)).digest('hex'), paths: ['holding'], permissions: ['read'] as Array<'read' | 'write' | 'delete'> };
+  const stocksBinding = {
+    module: STOCKS_PROTOCOL_URI,
+    fingerprint: createHash('sha256').update(moduleFingerprintSource(stocksBundle)).digest('hex'),
+    paths: ['holding'],
+    permissions: ['read'] as Array<'read' | 'write' | 'delete'>,
+  };
   const stocksModule = { ...stocksBundle, paths: protocolPaths(stocksBundle) };
-  artifacts.set('splash', await store.build({
-    manifest: {
-      schemaVersion: 1,
-      appId: 'app-splash-test',
-      name: 'Studio Archive',
-      description: 'Curated creative archive.',
-      runtimeVersion: 1,
-      bindings: [stocksBinding],
-      dataSources: [],
-    },
-    modules: [stocksModule],
-    requireWalletUi: true,
-    source: {
-      tsx: `import React from 'react';
+  artifacts.set(
+    'splash',
+    await store.build({
+      manifest: {
+        schemaVersion: 1,
+        appId: 'app-splash-test',
+        name: 'Studio Archive',
+        description: 'Curated creative archive.',
+        runtimeVersion: 1,
+        bindings: [stocksBinding],
+        dataSources: [],
+      },
+      modules: [stocksModule],
+      requireWalletUi: true,
+      source: {
+        tsx: `import React from 'react';
         import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
         import { AppStore, appMeta } from './runtime';
         export default function App() {
@@ -197,36 +252,57 @@ test.beforeAll(async () => {
           }
           return <main><h1>Studio Workspace</h1><ul>{records.map(r => <li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul></main>;
         }`,
-      css: 'main{min-height:100dvh;padding:32px;background:#101420;color:#eef2ff}button{padding:10px 18px}',
-    },
-  }));
-  artifacts.set('autoconnect', await store.build({
-    manifest: {
-      schemaVersion: 1,
-      appId: 'app-autoconnect-test',
-      name: 'Autoconnect Probe',
-      description: 'Probes trusted user activation for wallet calls.',
-      runtimeVersion: 1,
-      bindings: [stocksBinding],
-      dataSources: [],
-    },
-    modules: [stocksModule],
-    requireWalletUi: true,
-    source: {
-      tsx: `import React, { useEffect } from 'react';
+        css: 'main{min-height:100dvh;padding:32px;background:#101420;color:#eef2ff}button{padding:10px 18px}',
+      },
+    }),
+  );
+  artifacts.set(
+    'autoconnect',
+    await store.build({
+      manifest: {
+        schemaVersion: 1,
+        appId: 'app-autoconnect-test',
+        name: 'Autoconnect Probe',
+        description: 'Probes trusted user activation for wallet calls.',
+        runtimeVersion: 1,
+        bindings: [stocksBinding],
+        dataSources: [],
+      },
+      modules: [stocksModule],
+      requireWalletUi: true,
+      source: {
+        tsx: `import React, { useEffect } from 'react';
         import { useEnboxConnection } from '@enbox/react';
         export default function App() {
           const conn = useEnboxConnection();
           useEffect(() => { void conn.connect().catch(() => {}); }, []);
           return <main><h1>Autoconnect Guard</h1>{conn.connectionError ? <p role="alert">{conn.connectionError.message}</p> : null}<button type="button" onClick={() => void conn.connect()}>Manual Connect</button></main>;
         }`,
-      css: 'main{min-height:100dvh;padding:32px}',
-    },
-  }));
-  artifacts.set('drawer', await store.build(pkg(`import React,{useState}from'react';export default function App(){const[open,setOpen]=useState<'none'|'drawer'|'modal'>('none');const[cardClicks,setCardClicks]=useState(0);const[actionClicks,setActionClicks]=useState(0);const[title,setTitle]=useState('');return <main><button type="button" onClick={()=>setOpen('drawer')}>New Event</button><button type="button" onClick={()=>setOpen('modal')}>Open Modal</button><div role="button" tabIndex={0} onClick={()=>setCardClicks(c=>c+1)}><span>Event card ({cardClicks})</span><button type="button" onClick={e=>{e.stopPropagation();setActionClicks(c=>c+1);}}>Star ({actionClicks})</button></div>{open==='drawer'&&<div data-testid="drawer-backdrop" style={{position:'fixed',inset:0,padding:'64px'}} onClick={()=>setOpen('none')}><div role="dialog" aria-label="Event drawer" style={{padding:'24px'}} onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setOpen('none');}}><h2>Create Event</h2><input aria-label="Event title" autoFocus value={title} onChange={e=>setTitle(e.target.value)}/></div></div>}{open==='modal'&&<div data-testid="modal-backdrop" style={{position:'fixed',inset:0,padding:'64px'}} onClick={e=>{if(e.target===e.currentTarget)setOpen('none');}}><div role="dialog" aria-label="Confirm modal" style={{padding:'24px'}}><input aria-label="Modal input" autoFocus/></div></div>}</main>}`)));
+        css: 'main{min-height:100dvh;padding:32px}',
+      },
+    }),
+  );
+  artifacts.set(
+    'drawer',
+    await store.build(
+      pkg(
+        `import React,{useState}from'react';export default function App(){const[open,setOpen]=useState<'none'|'drawer'|'modal'>('none');const[cardClicks,setCardClicks]=useState(0);const[actionClicks,setActionClicks]=useState(0);const[title,setTitle]=useState('');return <main><button type="button" onClick={()=>setOpen('drawer')}>New Event</button><button type="button" onClick={()=>setOpen('modal')}>Open Modal</button><div role="button" tabIndex={0} onClick={()=>setCardClicks(c=>c+1)}><span>Event card ({cardClicks})</span><button type="button" onClick={e=>{e.stopPropagation();setActionClicks(c=>c+1);}}>Star ({actionClicks})</button></div>{open==='drawer'&&<div data-testid="drawer-backdrop" style={{position:'fixed',inset:0,padding:'64px'}} onClick={()=>setOpen('none')}><div role="dialog" aria-label="Event drawer" style={{padding:'24px'}} onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setOpen('none');}}><h2>Create Event</h2><input aria-label="Event title" autoFocus value={title} onChange={e=>setTitle(e.target.value)}/></div></div>}{open==='modal'&&<div data-testid="modal-backdrop" style={{position:'fixed',inset:0,padding:'64px'}} onClick={e=>{if(e.target===e.currentTarget)setOpen('none');}}><div role="dialog" aria-label="Confirm modal" style={{padding:'24px'}}><input aria-label="Modal input" autoFocus/></div></div>}</main>}`,
+      ),
+    ),
+  );
   // Even when a script evades static checks with dynamic strings, AppStore and fetchDataSource refuse undeclared Enbox modules/sources at runtime.
-  artifacts.set('isolated', await store.build(pkg(`import React,{useEffect,useState}from'react';import{useFeature}from'@enbox/react';import{AppStore,fetchDataSource}from'./runtime';export default function App(){const app=useFeature(AppStore);const[result,setResult]=useState('checking');useEffect(()=>{void(async()=>{const checks:string[]=[];const mod:string=['https://enbox.id','private','other'].join('/');const path:string=['sec','ret'].join('');const src:string=['un','declared'].join('');try{app.collection(mod,path);checks.push('scope exposed')}catch{checks.push('scope blocked')}try{await fetchDataSource(src);checks.push('source exposed')}catch{checks.push('source blocked')}setResult(checks.join(' | '));})();},[app]);return <main><h1>Isolation check</h1><p>{result}</p></main>}`)));
-  artifacts.set('leafletMap', await store.build(pkg(`import React,{useEffect,useRef,useState}from'react';
+  artifacts.set(
+    'isolated',
+    await store.build(
+      pkg(
+        `import React,{useEffect,useState}from'react';import{useFeature}from'@enbox/react';import{AppStore,fetchDataSource}from'./runtime';export default function App(){const app=useFeature(AppStore);const[result,setResult]=useState('checking');useEffect(()=>{void(async()=>{const checks:string[]=[];const mod:string=['https://enbox.id','private','other'].join('/');const path:string=['sec','ret'].join('');const src:string=['un','declared'].join('');try{app.collection(mod,path);checks.push('scope exposed')}catch{checks.push('scope blocked')}try{await fetchDataSource(src);checks.push('source exposed')}catch{checks.push('source blocked')}setResult(checks.join(' | '));})();},[app]);return <main><h1>Isolation check</h1><p>{result}</p></main>}`,
+      ),
+    ),
+  );
+  artifacts.set(
+    'leafletMap',
+    await store.build(
+      pkg(`import React,{useEffect,useRef,useState}from'react';
     import L from 'leaflet';
     import 'leaflet/dist/leaflet.css';
     import { MapPin } from 'lucide-react';
@@ -271,7 +347,9 @@ test.beforeAll(async () => {
         return () => { cancelled = true; };
       }, [records.length]);
       return <main style={{ padding: 16 }}><h1>Trip Map <MapPin size={16} /></h1><p role="status">{status}</p>{error ? <p role="alert">{error}</p> : null}<div ref={mapEl} data-testid="trip-map" style={{ width: '100%', height: 360 }} /></main>;
-    }`)));
+    }`),
+    ),
+  );
   const eventsBundle = findModule('events')!.bundle;
   const eventsUri = eventsBundle.definition.module;
   const eventsArtifact = await store.build({
@@ -281,7 +359,14 @@ test.beforeAll(async () => {
       name: 'Calendar Stress Test',
       description: 'Validates batched child queries and pagination',
       runtimeVersion: 1,
-      bindings: [{ module: eventsUri, fingerprint: createHash('sha256').update(moduleFingerprintSource(eventsBundle)).digest('hex'), paths: ['event', 'state', 'event/response', 'event/exception'], permissions: ['read'] }],
+      bindings: [
+        {
+          module: eventsUri,
+          fingerprint: createHash('sha256').update(moduleFingerprintSource(eventsBundle)).digest('hex'),
+          paths: ['event', 'state', 'event/response', 'event/exception'],
+          permissions: ['read'],
+        },
+      ],
       dataSources: [],
     },
     modules: [{ ...eventsBundle, paths: protocolPaths(eventsBundle) }],
@@ -322,27 +407,75 @@ test.beforeAll(async () => {
     [`${eventsUri}#event`]: Array.from({ length: 76 }, (_, i) => ({
       id: `ev-${i}`,
       contextId: `ev-${i}`,
-      data: { title: `Event ${i}`, startsAt: '2026-11-24T10:00:00Z', endsAt: '2026-11-24T11:00:00Z', timeZone: 'UTC', state: 'confirmed' },
+      data: {
+        title: `Event ${i}`,
+        startsAt: '2026-11-24T10:00:00Z',
+        endsAt: '2026-11-24T11:00:00Z',
+        timeZone: 'UTC',
+        state: 'confirmed',
+      },
       dataCid: `cid-ev-${i}`,
       createdAt: '2026-11-24T00:00:00Z',
       updatedAt: '2026-11-24T00:00:00Z',
     })),
     [`${eventsUri}#state`]: [],
     [`${eventsUri}#event/response`]: [
-      { id: 'r1', contextId: 'ev-0/r1', parentContextId: 'ev-0', data: { response: 'accepted', respondedAt: '2026-11-24T08:00:00Z' }, dataCid: 'c1', createdAt: '2026-11-24T08:00:00Z', updatedAt: '2026-11-24T08:00:00Z' },
-      { id: 'r2', contextId: 'ev-70/r2', parentContextId: 'ev-70', data: { response: 'tentative', respondedAt: '2026-11-24T08:00:00Z' }, dataCid: 'c2', createdAt: '2026-11-24T08:00:00Z', updatedAt: '2026-11-24T08:00:00Z' },
-      { id: 'r3', contextId: 'ev-75/r3', parentContextId: 'ev-75', data: { response: 'declined', respondedAt: '2026-11-24T08:00:00Z' }, dataCid: 'c3', createdAt: '2026-11-24T08:00:00Z', updatedAt: '2026-11-24T08:00:00Z' },
+      {
+        id: 'r1',
+        contextId: 'ev-0/r1',
+        parentContextId: 'ev-0',
+        data: { response: 'accepted', respondedAt: '2026-11-24T08:00:00Z' },
+        dataCid: 'c1',
+        createdAt: '2026-11-24T08:00:00Z',
+        updatedAt: '2026-11-24T08:00:00Z',
+      },
+      {
+        id: 'r2',
+        contextId: 'ev-70/r2',
+        parentContextId: 'ev-70',
+        data: { response: 'tentative', respondedAt: '2026-11-24T08:00:00Z' },
+        dataCid: 'c2',
+        createdAt: '2026-11-24T08:00:00Z',
+        updatedAt: '2026-11-24T08:00:00Z',
+      },
+      {
+        id: 'r3',
+        contextId: 'ev-75/r3',
+        parentContextId: 'ev-75',
+        data: { response: 'declined', respondedAt: '2026-11-24T08:00:00Z' },
+        dataCid: 'c3',
+        createdAt: '2026-11-24T08:00:00Z',
+        updatedAt: '2026-11-24T08:00:00Z',
+      },
     ],
     [`${eventsUri}#event/exception`]: [
-      { id: 'x1', contextId: 'ev-55/x1', parentContextId: 'ev-55', data: { cancelled: true }, dataCid: 'cx1', createdAt: '2026-11-24T08:00:00Z', updatedAt: '2026-11-24T08:00:00Z' },
-      { id: 'x2', contextId: 'ev-75/x2', parentContextId: 'ev-75', data: { cancelled: true }, dataCid: 'cx2', createdAt: '2026-11-24T08:00:00Z', updatedAt: '2026-11-24T08:00:00Z' },
+      {
+        id: 'x1',
+        contextId: 'ev-55/x1',
+        parentContextId: 'ev-55',
+        data: { cancelled: true },
+        dataCid: 'cx1',
+        createdAt: '2026-11-24T08:00:00Z',
+        updatedAt: '2026-11-24T08:00:00Z',
+      },
+      {
+        id: 'x2',
+        contextId: 'ev-75/x2',
+        parentContextId: 'ev-75',
+        data: { cancelled: true },
+        dataCid: 'cx2',
+        createdAt: '2026-11-24T08:00:00Z',
+        updatedAt: '2026-11-24T08:00:00Z',
+      },
     ],
   };
   artifacts.set('events75', {
     ...eventsArtifact,
-    files: eventsArtifact.files.map(file => file.path === 'fixtures.json'
-      ? { ...file, data: Buffer.from(JSON.stringify(largeFixtures)).toString('base64') }
-      : file),
+    files: eventsArtifact.files.map(file =>
+      file.path === 'fixtures.json'
+        ? { ...file, data: Buffer.from(JSON.stringify(largeFixtures)).toString('base64') }
+        : file,
+    ),
   });
   const filesBundle = findModule('files')!.bundle;
   const filesUri = filesBundle.definition.module;
@@ -355,7 +488,12 @@ test.beforeAll(async () => {
       runtimeVersion: 1,
       bindings: [
         stocksBinding,
-        { module: filesUri, fingerprint: createHash('sha256').update(moduleFingerprintSource(filesBundle)).digest('hex'), paths: ['file', 'file/content'], permissions: ['read'] },
+        {
+          module: filesUri,
+          fingerprint: createHash('sha256').update(moduleFingerprintSource(filesBundle)).digest('hex'),
+          paths: ['file', 'file/content'],
+          permissions: ['read'],
+        },
       ],
       dataSources: [],
     },
@@ -384,16 +522,34 @@ test.beforeAll(async () => {
     },
   };
   const modernBuilt = await store.build(modernPkg);
-  const modernFixturesRaw = JSON.parse(Buffer.from(modernBuilt.files.find(f => f.path === 'fixtures.json')!.data, 'base64').toString('utf8'));
+  const modernFixturesRaw = JSON.parse(
+    Buffer.from(modernBuilt.files.find(f => f.path === 'fixtures.json')!.data, 'base64').toString('utf8'),
+  );
   modernFixturesRaw[`${filesUri}#file`] = [
-    { id: 'file-png-1', contextId: 'file-png-1', data: { name: 'photo.png', mediaType: 'image/png', size: 68 }, dataCid: 'cid-png', createdAt: '2026-06-10T10:00:00Z', updatedAt: '2026-06-10T10:00:00Z' },
-    { id: 'file-svg-1', contextId: 'file-svg-1', data: { name: 'vector.svg', mediaType: 'image/svg+xml', size: 120 }, dataCid: 'cid-svg', createdAt: '2026-06-10T10:00:00Z', updatedAt: '2026-06-10T10:00:00Z' },
+    {
+      id: 'file-png-1',
+      contextId: 'file-png-1',
+      data: { name: 'photo.png', mediaType: 'image/png', size: 68 },
+      dataCid: 'cid-png',
+      createdAt: '2026-06-10T10:00:00Z',
+      updatedAt: '2026-06-10T10:00:00Z',
+    },
+    {
+      id: 'file-svg-1',
+      contextId: 'file-svg-1',
+      data: { name: 'vector.svg', mediaType: 'image/svg+xml', size: 120 },
+      dataCid: 'cid-svg',
+      createdAt: '2026-06-10T10:00:00Z',
+      updatedAt: '2026-06-10T10:00:00Z',
+    },
   ];
   artifacts.set('modern', {
     ...modernBuilt,
-    files: modernBuilt.files.map(file => file.path === 'fixtures.json'
-      ? { ...file, data: Buffer.from(JSON.stringify(modernFixturesRaw)).toString('base64') }
-      : file),
+    files: modernBuilt.files.map(file =>
+      file.path === 'fixtures.json'
+        ? { ...file, data: Buffer.from(JSON.stringify(modernFixturesRaw)).toString('base64') }
+        : file,
+    ),
   });
   server = createServer((req, res) => {
     requests.push(req.url ?? '');
@@ -407,16 +563,37 @@ test.beforeAll(async () => {
     const artifact = artifacts.get(key);
     const path = parts.join('/') || 'index.html';
     const file = artifact?.files.find(file => file.path === path);
-    if (!file || !artifact) { res.writeHead(404); res.end(); return; }
-    const headerFile = Buffer.from(artifact.files.find(file => file.path === '_headers')!.data, 'base64').toString('utf8');
-    for (const line of headerFile.split('\n').slice(1)) { const colon = line.indexOf(':'); if (colon > 0) res.setHeader(line.slice(0, colon).trim(), line.slice(colon + 1).trim()); }
-    res.setHeader('Content-Type', path.endsWith('.js') ? 'application/javascript' : path.endsWith('.css') ? 'text/css' : path.endsWith('.json') ? 'application/json' : 'text/html');
+    if (!file || !artifact) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    const headerFile = Buffer.from(artifact.files.find(file => file.path === '_headers')!.data, 'base64').toString(
+      'utf8',
+    );
+    for (const line of headerFile.split('\n').slice(1)) {
+      const colon = line.indexOf(':');
+      if (colon > 0) res.setHeader(line.slice(0, colon).trim(), line.slice(colon + 1).trim());
+    }
+    res.setHeader(
+      'Content-Type',
+      path.endsWith('.js')
+        ? 'application/javascript'
+        : path.endsWith('.css')
+          ? 'text/css'
+          : path.endsWith('.json')
+            ? 'application/json'
+            : 'text/html',
+    );
     res.end(Buffer.from(file.data, 'base64'));
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
-test.afterAll(async () => { if (server) await new Promise<void>(resolve => server.close(() => resolve())); if (dir) await rm(dir, { recursive: true, force: true }); });
+test.afterAll(async () => {
+  if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+  if (dir) await rm(dir, { recursive: true, force: true });
+});
 
 test.beforeEach(async ({ context }) => {
   // Isolate local microapp wallet-popup tests from external DID DHT gateway publication requests.
@@ -426,7 +603,8 @@ test.beforeEach(async ({ context }) => {
 });
 
 test('the built React app renders and responds to input under the production CSP', async ({ page }) => {
-  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${base}/watchlist/?demo=1`);
   const app = page.locator('#app');
   await expect(app.getByRole('heading', { name: 'My watchlist' })).toBeVisible();
@@ -444,7 +622,7 @@ test('a public app waits for its own wallet before displaying live records', asy
   await expect(page.locator('#runtime-welcome')).toBeVisible();
   await expect(page.locator('#runtime-dock')).toBeHidden();
   await expect(page.locator('#runtime-status')).toContainText('Connect your wallet');
-  await expect(page.getByRole('button', {name:'Connect wallet', exact:true})).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Connect wallet', exact: true })).toBeVisible();
   await expect(page.locator('#app')).toBeHidden();
   await expect(page.locator('#runtime-refresh')).toBeHidden();
 });
@@ -457,7 +635,10 @@ test('the browser wallet popup receives the app origin without the collection UR
   const walletUrl = walletOrigin + '/dweb-connect';
   // Exercise the SDK's real user-click/window.open. Capture Chromium's outgoing
   // navigation and stop it before loading an external wallet in this local suite.
-  const navigation = context.waitForEvent('request', request => request.url() === walletUrl && request.isNavigationRequest());
+  const navigation = context.waitForEvent(
+    'request',
+    request => request.url() === walletUrl && request.isNavigationRequest(),
+  );
   await context.route(walletUrl, route => route.abort());
   await page.goto(`${base}/watchlist/?collection=private-collection`);
   await expect(page.locator('#runtime-status')).toContainText('Connect your wallet');
@@ -466,12 +647,21 @@ test('the browser wallet popup receives the app origin without the collection UR
   expect(await (await navigation).headerValue('referer')).toBe(new URL(base).origin + '/');
 });
 
-test('one wallet popup requests edits only on the editable module and installs the shared dependency once', async ({page, context}) => {
+test('one wallet popup requests edits only on the editable module and installs the shared dependency once', async ({
+  page,
+  context,
+}) => {
   const walletOrigin = 'https://wallet.enbox.id';
-  await context.addInitScript(wallet => localStorage.setItem('enbox:connect:lastChoice', JSON.stringify({ method: 'browser', walletUrl: wallet })), walletOrigin);
+  await context.addInitScript(
+    wallet =>
+      localStorage.setItem('enbox:connect:lastChoice', JSON.stringify({ method: 'browser', walletUrl: wallet })),
+    walletOrigin,
+  );
   // Receive the artifact's actual signed request with the wallet SDK, without
   // connecting to an external wallet or approving a grant in this test.
-  const { outputFiles } = await build({ stdin:{contents:`
+  const { outputFiles } = await build({
+    stdin: {
+      contents: `
     import {WalletPostMessageTransport} from '@enbox/browser';
     const transport = await WalletPostMessageTransport.create();
     const {permissionRequests} = await transport.awaitRequest();
@@ -480,93 +670,119 @@ test('one wallet popup requests edits only on the editable module and installs t
       recordMethods: request.permissionScopes.filter(scope => scope.interface === 'Records').map(scope => scope.method),
       scopes: request.permissionScopes.length
     })));
-  `,resolveDir:process.cwd()}, bundle:true, platform:'browser', format:'esm', target:'es2022', write:false });
-  await context.route(walletOrigin+'/dweb-connect', route => route.fulfill({contentType:'text/html',body:'<body><script type="module" src="/test-receive.js"></script></body>'}));
-  await context.route(walletOrigin+'/test-receive.js', route => route.fulfill({contentType:'text/javascript',body:outputFiles[0].text}));
-  await page.goto(base+'/pair/');
+  `,
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    platform: 'browser',
+    format: 'esm',
+    target: 'es2022',
+    write: false,
+  });
+  await context.route(walletOrigin + '/dweb-connect', route =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<body><script type="module" src="/test-receive.js"></script></body>',
+    }),
+  );
+  await context.route(walletOrigin + '/test-receive.js', route =>
+    route.fulfill({ contentType: 'text/javascript', body: outputFiles[0].text }),
+  );
+  await page.goto(base + '/pair/');
   await expect(page.locator('#runtime-status')).toContainText('Connect your wallet');
-  await page.getByRole('button',{name:'Connect wallet',exact:true}).click();
+  await page.getByRole('button', { name: 'Connect wallet', exact: true }).click();
   const opened = page.waitForEvent('popup');
-  await page.getByRole('button',{name:'Open wallet window',exact:true}).click();
+  await page.getByRole('button', { name: 'Open wallet window', exact: true }).click();
   const wallet = await opened;
   await expect(wallet.locator('body')).toContainText('recordMethods');
   const permissions = JSON.parse(await wallet.locator('body').innerText());
-  expect(permissions.map((p:{module:string})=>p.module)).toEqual(['belongings','devices','warranties'].map(id=>findModule(id)!.bundle.definition.module));
+  expect(permissions.map((p: { module: string }) => p.module)).toEqual(
+    ['belongings', 'devices', 'warranties'].map(id => findModule(id)!.bundle.definition.module),
+  );
   expect(permissions[0].scopes).toBe(0);
-  expect(permissions.slice(1).map((p:{recordMethods:string[]})=>p.recordMethods.sort())).toEqual([['Delete','Read','Write'],['Read']]);
+  expect(permissions.slice(1).map((p: { recordMethods: string[] }) => p.recordMethods.sort())).toEqual([
+    ['Delete', 'Read', 'Write'],
+    ['Read'],
+  ]);
 });
 
 test('nested sample rows follow the selected parent in the standalone app', async ({ page }) => {
   await page.goto(`${base}/nested/?demo=1`);
   const app = page.locator('#app');
-  await app.getByRole('button', {name:'DEMO2'}).click();
+  await app.getByRole('button', { name: 'DEMO2' }).click();
   await expect(app.locator('li')).toHaveText(['DEMO2 note']);
-  await app.getByRole('button', {name:'DEMO1'}).click();
+  await app.getByRole('button', { name: 'DEMO1' }).click();
   await expect(app.locator('li')).toHaveText(['DEMO1 note']);
 });
 
-test('a preview can create a parent and child, edit and delete the child, and reject invalid changes', async ({page}) => {
+test('a preview can create a parent and child, edit and delete the child, and reject invalid changes', async ({
+  page,
+}) => {
   await page.goto(`${base}/nested/?demo=1`);
   const app = page.locator('#app');
-  await app.getByRole('button', {name:'Start research'}).click();
+  await app.getByRole('button', { name: 'Start research' }).click();
   await expect(app.locator('li')).toHaveText('TEST note');
-  await expect(app.getByText('Review filings', {exact:true})).toBeVisible();
-  await app.getByRole('button', {name:'Mark reviewed'}).click();
-  await expect(app.getByText('Filings reviewed', {exact:true})).toBeVisible();
-  await app.getByRole('button', {name:'Attach note to note'}).click();
+  await expect(app.getByText('Review filings', { exact: true })).toBeVisible();
+  await app.getByRole('button', { name: 'Mark reviewed' }).click();
+  await expect(app.getByText('Filings reviewed', { exact: true })).toBeVisible();
+  await app.getByRole('button', { name: 'Attach note to note' }).click();
   await expect(app.getByRole('status')).toContainText('The parent record is unavailable.');
-  await app.getByRole('button', {name:'Edit position'}).click();
+  await app.getByRole('button', { name: 'Edit position' }).click();
   await expect(app.getByRole('status')).toContainText('This record cannot be edited.');
-  await app.getByRole('button', {name:'DEMO1'}).click();
-  await app.getByRole('button', {name:'TEST', exact:true}).click();
-  await expect(app.getByText('Filings reviewed', {exact:true})).toBeVisible();
+  await app.getByRole('button', { name: 'DEMO1' }).click();
+  await app.getByRole('button', { name: 'TEST', exact: true }).click();
+  await expect(app.getByText('Filings reviewed', { exact: true })).toBeVisible();
   await expect(app.locator('li')).toHaveCount(1);
-  await app.getByRole('button', {name:'Delete note'}).click();
+  await app.getByRole('button', { name: 'Delete note' }).click();
   await expect(app.locator('li')).toHaveCount(0);
 });
 
-test('an app can attach a new child to a nested record from a selected read-only parent module', async ({page}) => {
+test('an app can attach a new child to a nested record from a selected read-only parent module', async ({ page }) => {
   await page.goto(`${base}/notebook/?demo=1`);
   const app = page.locator('#app');
   // Notebook Realtime's "page" alias points to the real Notebook "notebook/page".
-  await expect(app.getByText('1 sessions', {exact:true})).toBeVisible();
-  await app.getByRole('button', {name:'Start session'}).click();
+  await expect(app.getByText('1 sessions', { exact: true })).toBeVisible();
+  await app.getByRole('button', { name: 'Start session' }).click();
   await expect(app.getByRole('status')).toHaveText('Session added');
-  await expect(app.getByText('2 sessions', {exact:true})).toBeVisible();
-  await expect(app.getByText('Reading circle', {exact:true})).toBeVisible();
+  await expect(app.getByText('2 sessions', { exact: true })).toBeVisible();
+  await expect(app.getByText('Reading circle', { exact: true })).toBeVisible();
 });
 
-test('child collections load across two distinct parent contexts, including an external module', async ({page}) => {
-  await page.goto(base+'/notebook/?demo=1');
+test('child collections load across two distinct parent contexts, including an external module', async ({ page }) => {
+  await page.goto(base + '/notebook/?demo=1');
   const app = page.locator('#app');
-  await expect(app.getByText('1 sessions', {exact:true})).toBeVisible();
-  await app.getByRole('button', {name:'First two notebooks'}).click();
+  await expect(app.getByText('1 sessions', { exact: true })).toBeVisible();
+  await app.getByRole('button', { name: 'First two notebooks' }).click();
   await expect(app.locator('li')).toHaveCount(2);
-  await app.getByRole('button', {name:'Start session'}).click();
+  await app.getByRole('button', { name: 'Start session' }).click();
   await expect(app.getByRole('status')).toHaveText('Session added');
   await expect(app.locator('li')).toHaveCount(3);
-  await app.getByRole('button', {name:'No notebooks'}).click();
-  await expect(app.getByText('0 sessions', {exact:true})).toBeVisible();
-  await app.getByRole('button', {name:'First two notebooks'}).click();
+  await app.getByRole('button', { name: 'No notebooks' }).click();
+  await expect(app.getByText('0 sessions', { exact: true })).toBeVisible();
+  await app.getByRole('button', { name: 'First two notebooks' }).click();
   await expect(app.locator('li')).toHaveCount(3);
 });
 
-test('clearing the parent selection clears child rows and stays empty until parents are selected again', async ({page}) => {
-  await page.goto(base+'/notebook/?demo=1');
+test('clearing the parent selection clears child rows and stays empty until parents are selected again', async ({
+  page,
+}) => {
+  await page.goto(base + '/notebook/?demo=1');
   const app = page.locator('#app');
-  await expect(app.getByText('1 sessions', {exact:true})).toBeVisible();
-  await app.getByRole('button', {name:'First two notebooks'}).click();
+  await expect(app.getByText('1 sessions', { exact: true })).toBeVisible();
+  await app.getByRole('button', { name: 'First two notebooks' }).click();
   await expect(app.locator('li')).toHaveCount(2);
-  await app.getByRole('button', {name:'No notebooks'}).click();
-  await expect(app.getByText('0 sessions', {exact:true})).toBeVisible();
-  await app.getByRole('button', {name:'Check view'}).click();
+  await app.getByRole('button', { name: 'No notebooks' }).click();
+  await expect(app.getByText('0 sessions', { exact: true })).toBeVisible();
+  await app.getByRole('button', { name: 'Check view' }).click();
   await expect(app.getByRole('status')).toHaveText('View checked');
   await expect(app.locator('li')).toHaveCount(0);
-  await app.getByRole('button', {name:'First two notebooks'}).click();
+  await app.getByRole('button', { name: 'First two notebooks' }).click();
   await expect(app.locator('li')).toHaveCount(2);
 });
 
-test('generated code cannot access undeclared Enbox modules/sources while HTTPS assets load under the production CSP', async ({ page }) => {
+test('generated code cannot access undeclared Enbox modules/sources while HTTPS assets load under the production CSP', async ({
+  page,
+}) => {
   await page.addInitScript(() => localStorage.setItem('wallet-secret', 'never-pass-to-generated-code'));
   await page.goto(`${base}/isolated/?demo=1`);
   const app = page.locator('#app');
@@ -574,12 +790,34 @@ test('generated code cannot access undeclared Enbox modules/sources while HTTPS 
   expect(requests.some(path => path.includes('never-pass-to-generated-code'))).toBe(false);
 });
 
-test('the app host permits HTTPS images and wallet icons while blocking insecure http images over CSP', async ({ page }) => {
-  await page.route('https://wallet.enbox.id/favicon.svg', route => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="green"/></svg>' }));
-  await page.route('https://a.basemaps.cartocdn.com/**', route => route.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64') }));
+test('the app host permits HTTPS images and wallet icons while blocking insecure http images over CSP', async ({
+  page,
+}) => {
+  await page.route('https://wallet.enbox.id/favicon.svg', route =>
+    route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="green"/></svg>',
+    }),
+  );
+  await page.route('https://a.basemaps.cartocdn.com/**', route =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+        'base64',
+      ),
+    }),
+  );
   await page.goto(`${base}/watchlist/?demo=1`);
   const loaded = await page.evaluate(async () => {
-    const load = (src: string) => new Promise<boolean>(resolve => { const img = new Image(); img.onload = () => resolve(true); img.onerror = () => resolve(false); img.src = src; document.body.append(img); });
+    const load = (src: string) =>
+      new Promise<boolean>(resolve => {
+        const img = new Image();
+        img.onload = () => resolve(true);
+        img.onerror = () => resolve(false);
+        img.src = src;
+        document.body.append(img);
+      });
     return {
       wallet: await load('https://wallet.enbox.id/favicon.svg'),
       tiles: await load('https://a.basemaps.cartocdn.com/rastertiles/voyager/10/280/425.png'),
@@ -589,21 +827,36 @@ test('the app host permits HTTPS images and wallet icons while blocking insecure
   expect(loaded).toEqual({ wallet: true, tiles: true, insecure: false });
 });
 
-test('published micro-dapp renders an interactive Leaflet map with direct Photon fetch, CARTO tiles, and localStorage caching', async ({ page }) => {
+test('published micro-dapp renders an interactive Leaflet map with direct Photon fetch, CARTO tiles, and localStorage caching', async ({
+  page,
+}) => {
   const errors: string[] = [];
   page.on('pageerror', err => errors.push(err.message));
-  const tilePng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
-  await page.route('https://photon.komoot.io/**', route => route.fulfill({
-    contentType: 'application/json',
-    body: JSON.stringify({
-      type: 'FeatureCollection',
-      features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: [-81.5812, 28.4177] }, properties: { name: 'Magic Kingdom' } }],
+  const tilePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  await page.route('https://photon.komoot.io/**', route =>
+    route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [-81.5812, 28.4177] },
+            properties: { name: 'Magic Kingdom' },
+          },
+        ],
+      }),
     }),
-  }));
-  await page.route('https://server.arcgisonline.com/**', route => route.fulfill({
-    contentType: 'image/png',
-    body: tilePng,
-  }));
+  );
+  await page.route('https://server.arcgisonline.com/**', route =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: tilePng,
+    }),
+  );
 
   await page.goto(`${base}/leafletMap/?demo=1`);
   const app = page.locator('#app');
@@ -614,22 +867,31 @@ test('published micro-dapp renders an interactive Leaflet map with direct Photon
   expect(box?.height ?? 0).toBeGreaterThanOrEqual(300);
   await expect(app.locator('.leaflet-container')).toHaveCount(1);
   await expect(app.locator('.leaflet-marker-icon.stop-pin')).toHaveCount(1);
-  await expect.poll(async () => page.evaluate(() =>
-    [...document.querySelectorAll<HTMLImageElement>('img.leaflet-tile')].some(img => img.complete && img.naturalWidth > 0),
-  )).toBe(true);
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll<HTMLImageElement>('img.leaflet-tile')].some(
+          img => img.complete && img.naturalWidth > 0,
+        ),
+      ),
+    )
+    .toBe(true);
   const cached = await page.evaluate(() => localStorage.getItem('leaflet-map-test:geocode:Magic Kingdom Orlando'));
   expect(cached).toBe(JSON.stringify({ lat: 28.4177, lng: -81.5812 }));
   expect(errors).toEqual([]);
 });
 
-test('the Enbox worker controls the first wallet page, handles DRLs and caches only the static app', async ({ page, context }) => {
+test('the Enbox worker controls the first wallet page, handles DRLs and caches only the static app', async ({
+  page,
+  context,
+}) => {
   await page.addInitScript(() => {
     if (window !== window.top) return;
     sessionStorage.setItem('document-starts', String(Number(sessionStorage.getItem('document-starts')) + 1));
     const beforeControl: string[] = [];
     Object.defineProperty(window, '__earlyDbOpens', { value: beforeControl });
     const nativeOpen = IDBFactory.prototype.open;
-    IDBFactory.prototype.open = function(...args: Parameters<IDBFactory['open']>) {
+    IDBFactory.prototype.open = function (...args: Parameters<IDBFactory['open']>) {
       if (!navigator.serviceWorker.controller) beforeControl.push(args[0]);
       return nativeOpen.apply(this, args);
     };
@@ -641,9 +903,13 @@ test('the Enbox worker controls the first wallet page, handles DRLs and caches o
   const firstVisit = await page.evaluate(async () => {
     const registration = await navigator.serviceWorker.getRegistration(location.href);
     const drl = await fetch('https://dweb/did:unsupported:probe');
-    return { active: registration?.active?.scriptURL, controller: navigator.serviceWorker.controller?.scriptURL,
-      starts: sessionStorage.getItem('document-starts'), earlyDbOpens: (window as any).__earlyDbOpens,
-      drlResult: (await drl.json()).didResolutionMetadata.error };
+    return {
+      active: registration?.active?.scriptURL,
+      controller: navigator.serviceWorker.controller?.scriptURL,
+      starts: sessionStorage.getItem('document-starts'),
+      earlyDbOpens: (window as any).__earlyDbOpens,
+      drlResult: (await drl.json()).didResolutionMetadata.error,
+    };
   });
   expect(firstVisit.active).toBe(origin + 'sw.js');
   expect(firstVisit.controller).toBe(firstVisit.active);
@@ -653,20 +919,38 @@ test('the Enbox worker controls the first wallet page, handles DRLs and caches o
 
   const entries = await page.evaluate(async () => {
     const response = await fetch('./private-record-probe', { headers: { Authorization: 'Bearer synthetic' } });
-    if ((await response.json()).record !== 'private-service-worker-test') throw new Error('The authenticated request did not reach the server.');
+    if ((await response.json()).record !== 'private-service-worker-test')
+      throw new Error('The authenticated request did not reach the server.');
     const urls: string[] = [];
     for (const name of await caches.keys()) {
       for (const req of await (await caches.open(name)).keys()) urls.push(req.url);
     }
     return urls.sort();
   });
-  expect(entries).toEqual(['', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'icon-192.png', 'icon.svg'].map(file => origin + file).sort());
+  expect(entries).toEqual(
+    [
+      '',
+      'host.js',
+      'app.js',
+      'validator.js',
+      'manifest.json',
+      'modules.json',
+      'fixtures.json',
+      'styles.css',
+      'icon-192.png',
+      'icon.svg',
+    ]
+      .map(file => origin + file)
+      .sort(),
+  );
   await context.setOffline(true);
   await page.goto(origin + '?demo=1', { waitUntil: 'domcontentloaded' });
   await expect(page.locator('#app').getByText('DEMO1', { exact: true })).toBeVisible();
 });
 
-test('micro-app forms support native pickers, form button submit, blank optional fields and live hook sync', async ({ page }) => {
+test('micro-app forms support native pickers, form button submit, blank optional fields and live hook sync', async ({
+  page,
+}) => {
   await page.goto(`${base}/form/?demo=1`);
   const app = page.locator('#app');
   await expect(app.getByRole('combobox', { name: 'Status' })).toHaveValue('in-progress');
@@ -680,7 +964,9 @@ test('micro-app forms support native pickers, form button submit, blank optional
   await expect(app.getByText(/Total tasks: 4/)).toBeVisible();
 });
 
-test('native dapp shell fills 100% of the viewport without a top header bar and syncs theme toggles via corner dock', async ({ page }) => {
+test('native dapp shell fills 100% of the viewport without a top header bar and syncs theme toggles via corner dock', async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 1200, height: 800 });
   await page.goto(`${base}/form/?demo=1`);
   await expect(page.locator('#app')).toHaveAttribute('aria-busy', 'false');
@@ -718,13 +1004,19 @@ test('native dapp shell fills 100% of the viewport without a top header bar and 
   await expect(page.locator('html')).toHaveAttribute('data-theme', expectedTheme);
 });
 
-test('an app using useWallet owns its full-viewport splash screen, requires a trusted click, and connects cleanly', async ({ page, context }) => {
+test('an app using useWallet owns its full-viewport splash screen, requires a trusted click, and connects cleanly', async ({
+  page,
+  context,
+}) => {
   const walletOrigin = 'https://wallet.enbox.id';
   await context.addInitScript(wallet => {
     localStorage.setItem('enbox:connect:lastChoice', JSON.stringify({ method: 'browser', walletUrl: wallet }));
   }, walletOrigin);
   const walletUrl = walletOrigin + '/dweb-connect';
-  const navigation = context.waitForEvent('request', request => request.url() === walletUrl && request.isNavigationRequest());
+  const navigation = context.waitForEvent(
+    'request',
+    request => request.url() === walletUrl && request.isNavigationRequest(),
+  );
   await context.route(walletUrl, route => route.abort());
 
   await page.setViewportSize({ width: 1200, height: 800 });
@@ -747,7 +1039,9 @@ test('an app using useWallet owns its full-viewport splash screen, requires a tr
   expect(await (await navigation).headerValue('referer')).toBe(new URL(base).origin + '/');
 });
 
-test('programmatic wallet.connect without a user click is blocked, while ?demo=1 skips custom splash', async ({ page }) => {
+test('programmatic wallet.connect without a user click is blocked, while ?demo=1 skips custom splash', async ({
+  page,
+}) => {
   await page.goto(`${base}/autoconnect/`);
   const autoconnectApp = page.locator('#app');
   await expect(autoconnectApp.getByRole('heading', { name: 'Autoconnect Guard' })).toBeVisible();
@@ -762,7 +1056,9 @@ test('programmatic wallet.connect without a user click is blocked, while ?demo=1
   await expect(page.locator('#runtime-welcome')).toBeHidden();
 });
 
-test('modals and nested interactive controls support stopPropagation, target === currentTarget, autoFocus, Escape, and real DOM events', async ({ page }) => {
+test('modals and nested interactive controls support stopPropagation, target === currentTarget, autoFocus, Escape, and real DOM events', async ({
+  page,
+}) => {
   await page.goto(`${base}/drawer/?demo=1`);
   const app = page.locator('#app');
 
@@ -809,7 +1105,9 @@ test('batched app.children handles 75+ events and rapid refreshes cleanly', asyn
   await expect(app.getByRole('status')).toHaveText('refreshed');
 });
 
-test('ModuleStore pagination (loadMore), Recharts SVG rendering, and safe files/v1 raster-only inline media work under production CSP', async ({ page }) => {
+test('ModuleStore pagination (loadMore), Recharts SVG rendering, and safe files/v1 raster-only inline media work under production CSP', async ({
+  page,
+}) => {
   const errors: string[] = [];
   page.on('pageerror', err => errors.push(err.message));
   await page.goto(`${base}/modern/?demo=1`);
@@ -825,7 +1123,9 @@ test('ModuleStore pagination (loadMore), Recharts SVG rendering, and safe files/
   expect(errors).toEqual([]);
 });
 
-test('sample data mode (?demo=1) opens without wallet prompt, supports in-memory writes, and resets after reload', async ({ page }) => {
+test('sample data mode (?demo=1) opens without wallet prompt, supports in-memory writes, and resets after reload', async ({
+  page,
+}) => {
   await page.goto(`${base}/form/?demo=1`);
   const app = page.locator('#app');
   await expect(page.locator('#runtime-welcome')).toBeHidden();
@@ -842,7 +1142,9 @@ test('sample data mode (?demo=1) opens without wallet prompt, supports in-memory
   await expect(app.getByText('Keynote rehearsal')).toBeVisible();
   const demoWrites = await page.evaluate(() => document.documentElement.dataset.briandDemoWrites);
   expect(demoWrites).toBe('1');
-  const demoWriteLog = await page.evaluate(() => JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]'));
+  const demoWriteLog = await page.evaluate(() =>
+    JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]'),
+  );
   expect(demoWriteLog).toHaveLength(1);
   expect(demoWriteLog[0]).toMatchObject({ operation: 'create', path: 'task' });
   expect(demoWriteLog[0].data.title).toBe('Keynote rehearsal');

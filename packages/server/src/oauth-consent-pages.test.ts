@@ -38,7 +38,14 @@ test('renderOAuthAuthorizeHtml renders calm single-focus open stage with collaps
   assert.doesNotMatch(html, /\bon(?:click|change|submit|load|error)=/i);
   assert.doesNotMatch(html, /innerHTML/i);
   assert.doesNotMatch(html, /Secure OAuth sign-in/i);
-  for (const scope of ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'apps:manage', 'offline_access']) {
+  for (const scope of [
+    'memory:read',
+    'memory:propose',
+    'module:read',
+    'module:prepare',
+    'apps:manage',
+    'offline_access',
+  ]) {
     assert.match(html, new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`));
   }
   for (const scope of ['apps:publish', 'conversation:sync', 'session:read']) {

@@ -13,13 +13,27 @@ import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { appModuleParentOptions } from '@briand/shared/personal-apps';
 
 const date = '2026-11-15T00:00:00Z';
-const appModules = ['stock-watchlists', 'tasks', 'bookmarks', 'contacts', 'pantry', 'recipes', 'warranties', 'belongings'].map(id => {
+const appModules = [
+  'stock-watchlists',
+  'tasks',
+  'bookmarks',
+  'contacts',
+  'pantry',
+  'recipes',
+  'warranties',
+  'belongings',
+].map(id => {
   const bundle = PROTOCOL_CATALOG.find(entry => entry.id === id)!;
   return { ...bundle, protocol: bundle.definition.module, paths: protocolPaths(bundle) };
 });
 const [watchlist, tasks] = appModules;
 const STOCKS_PROTOCOL_URI = watchlist.protocol;
-const artifactFile = (path: string, text: string) => ({ path, data: Buffer.from(text).toString('base64'), size: Buffer.byteLength(text), sha256: 'test' });
+const artifactFile = (path: string, text: string) => ({
+  path,
+  data: Buffer.from(text).toString('base64'),
+  size: Buffer.byteLength(text),
+  sha256: 'test',
+});
 const fallbackPreviewJpeg = Buffer.from(
   '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
   'base64',
@@ -62,155 +76,361 @@ test.beforeAll(async ({ browser }) => {
 async function mockWorkspace(page: Page, options: { connected?: boolean; granted?: string[] } = {}) {
   await mockBrowserData(page, options);
   const granted = new Set(options.granted ?? [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol)]);
-  const lastWrites: Record<string, string> = { [watchlist.id]: date, [tasks.id]: new Date(Date.now() - 3 * 3600_000).toISOString() };
-  const state = (module: typeof watchlist) => ({...module, authorized: granted.has(module.protocol), installed: granted.has(module.protocol) ? true : null,
-    ...(granted.has(module.protocol) && lastWrites[module.id] ? { lastWrite: lastWrites[module.id] } : {})});
+  const lastWrites: Record<string, string> = {
+    [watchlist.id]: date,
+    [tasks.id]: new Date(Date.now() - 3 * 3600_000).toISOString(),
+  };
+  const state = (module: typeof watchlist) => ({
+    ...module,
+    authorized: granted.has(module.protocol),
+    installed: granted.has(module.protocol) ? true : null,
+    ...(granted.has(module.protocol) && lastWrites[module.id] ? { lastWrite: lastWrites[module.id] } : {}),
+  });
   const stockRecord = { id: 'watchlist-1', data: { name: 'EXAMPLE' }, updatedAt: date };
   if (options.granted) {
-    await page.route('**/src/workers-client.ts*', route => route.fulfill({contentType:'application/javascript', body:
-      "export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};"
-    }));
+    await page.route('**/src/workers-client.ts*', route =>
+      route.fulfill({
+        contentType: 'application/javascript',
+        body: "export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};",
+      }),
+    );
   }
-  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [], trace: [], feedback: [], app: [], appVersion: [], review: [], receipt: [] };
+  const records: Record<string, any[]> = {
+    conversation: [],
+    message: [],
+    memory: [],
+    run: [],
+    trace: [],
+    feedback: [],
+    app: [],
+    appVersion: [],
+    review: [],
+    receipt: [],
+  };
   const jobs: any[] = [];
   const policies: any[] = [];
   const reviews: any[] = [];
   const requests: Array<{ path: string; method: string; body: any }> = [];
   const versionId = `v-${'a'.repeat(40)}`;
-  const app = { schemaVersion: 1, appId: 'app-preview-ui', name: 'My watchlist', description: 'A personal dashboard.', status: 'preview', currentVersion: versionId, createdAt: date, updatedAt: date, manifest: { schemaVersion: 1, appId: 'app-preview-ui', name: 'My watchlist', description: 'A personal dashboard.', runtimeVersion: 1, bindings: [{ module: STOCKS_PROTOCOL_URI, fingerprint: 'example', paths: ['watchlist', 'watchlist/stock'], permissions: ['read'] }], dataSources: [] } };
-  const artifact: { appId: string; versionId: string; digest: string; files: ReturnType<typeof artifactFile>[]; previews?: Array<{ id: string; caption: string; width: number; height: number; viewport?: 'desktop' | 'mobile'; mimeType: 'image/jpeg'; data: string }> } = {
+  const app = {
+    schemaVersion: 1,
+    appId: 'app-preview-ui',
+    name: 'My watchlist',
+    description: 'A personal dashboard.',
+    status: 'preview',
+    currentVersion: versionId,
+    createdAt: date,
+    updatedAt: date,
+    manifest: {
+      schemaVersion: 1,
+      appId: 'app-preview-ui',
+      name: 'My watchlist',
+      description: 'A personal dashboard.',
+      runtimeVersion: 1,
+      bindings: [
+        {
+          module: STOCKS_PROTOCOL_URI,
+          fingerprint: 'example',
+          paths: ['watchlist', 'watchlist/stock'],
+          permissions: ['read'],
+        },
+      ],
+      dataSources: [],
+    },
+  };
+  const artifact: {
+    appId: string;
+    versionId: string;
+    digest: string;
+    files: ReturnType<typeof artifactFile>[];
+    previews?: Array<{
+      id: string;
+      caption: string;
+      width: number;
+      height: number;
+      viewport?: 'desktop' | 'mobile';
+      mimeType: 'image/jpeg';
+      data: string;
+    }>;
+  } = {
     appId: app.appId,
     versionId,
     digest: 'test',
     files: [artifactFile('manifest.json', JSON.stringify(app.manifest))],
     previews: [
-      { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: desktopPreviewJpeg },
-      { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: mobilePreviewJpeg },
+      {
+        id: 'desktop-overview',
+        caption: 'Desktop · Overview (sample data)',
+        width: 1280,
+        height: 800,
+        viewport: 'desktop',
+        mimeType: 'image/jpeg',
+        data: desktopPreviewJpeg,
+      },
+      {
+        id: 'mobile-overview',
+        caption: 'Mobile · Overview (sample data)',
+        width: 390,
+        height: 844,
+        viewport: 'mobile',
+        mimeType: 'image/jpeg',
+        data: mobilePreviewJpeg,
+      },
     ],
   };
-  await page.route(url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'), async route => {
-    const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method(), body = request.postDataJSON();
-    requests.push({ path, method, body });
-    const json = (value: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
-    if (path === '/api/status') return json({ authenticated: true, principal: 'did:jwk:browser-delegate', ownerDid: 'did:jwk:user', expiresAt: '2099-01-01T00:00:00Z', inferenceReady: true, model: 'test' });
-    if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [], backgroundSync: true });
-    if (path === '/api/fleet/proposals') return json({ proposals: [] });
-    if (path === '/api/background/session') return json({ ready: true, modules: [...granted] });
-    if (path === '/api/background/access') return json({ ready: granted.has(url.searchParams.get('module') || '') });
-    if (path === '/api/background/policies') {
-      if (method === 'POST') { policies.splice(0, policies.length, { ...body, schemaVersion: 1, moduleFingerprint: 'test', updatedAt: date }); return json({ policy: policies[0] }); }
-      return json({ policies });
-    }
-    if (path === '/api/background/records') return json({ records: [stockRecord] });
-    if (path === '/api/background/receipts') return json({ receipts: [] });
-    if (path === '/api/background/reviews' && method === 'POST') {
-      const decided = body.decisions.map((decision: any) => Object.assign(reviews.find(item => item.reviewId === decision.reviewId), { status: decision.verdict === 'approved' ? 'committed' : 'dismissed' }));
-      return json({ reviews: decided });
-    }
-    if (path === '/api/background/reviews') return json({ reviews });
-    if (path.startsWith('/api/background/reviews/') && method === 'POST') { const review = reviews.find(item => path.endsWith(item.reviewId)); Object.assign(review,{status:'committed'}); return json({review}); }
-    if (path === '/api/background/apps') return json({ apps: [app], suggestions: [{ schemaVersion: 1, suggestionId: 'idea-1', name: 'Watchlist dashboard', description: 'Create a table from my saved watchlist.', modules: [STOCKS_PROTOCOL_URI], recordCount: 1, status: 'available', createdAt: date }] });
-    if (path.endsWith('/versions')) return json({ versions: [{ schemaVersion: 1, appId: app.appId, versionId, manifest: app.manifest, createdAt: date, artifactDigest: 'test' }] });
-    if (path.endsWith('/artifact')) return json(artifact);
-    if (path.endsWith('/refresh-schedule')) return json({ schedule: null });
-    if (path === '/api/background/jobs' && method === 'GET') return json({ jobs, inferenceReady: true });
-    if (path === '/api/background/jobs' && method === 'POST') {
-      const job: any = { id: `job-${jobs.length + 1}`, kind: body.kind, appContext: body.input.context, status: 'queued', title: body.kind === 'assistant.turn' ? 'Continue conversation' : 'Build your app', stage: 'queued', attempts: 0, maxAttempts: 3, createdAt: date, updatedAt: date, nextAttemptAt: date };
-      jobs.unshift(job);
-      if (body.kind === 'assistant.turn') setTimeout(() => {
-        const conversation = { id: 'conversation-cloud', logicalId: body.input.conversationKey, title: body.input.text.slice(0, 40), createdAt: date, updatedAt: date };
-        const userMessage = { id: 'message-user', logicalId: `${job.id}-user`, conversationId: conversation.id, role: 'user', content: body.input.text, createdAt: date };
-        const assistantMessage = { id: 'message-assistant', logicalId: `${job.id}-assistant`, conversationId: conversation.id, role: 'assistant', content: 'Saved after you left.', createdAt: date };
-        records.conversation.push(conversation); records.message.push(userMessage, assistantMessage);
-        Object.assign(job, { status: 'succeeded', stage: 'completed', result: { conversation, userMessage, assistantMessage } });
-      }, 700);
-      return json({ job }, 202);
-    }
-    if (path.startsWith('/api/background/jobs/')) {
-      const [, id, action] = path.match(/^\/api\/background\/jobs\/([^/]+)(?:\/(authorize|cancel|retry|answer))?$/) || [];
-      const job = jobs.find(job => job.id === id);
-      if (!job) return json({ error: 'Request unavailable.' }, 404);
-      if (action && method === 'POST') job.status = action === 'cancel' ? 'cancelled' : action === 'authorize' ? 'succeeded' : 'queued';
-      return json({ job });
-    }
-    if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-    if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-    if (path === '/api/feedback' && method === 'POST') {
-      return json({ submissionId: 'fb-srv-1', feedbackId: body?.feedbackId || 'fb-1', createdAt: date, bytes: 1024 }, 201);
-    }
-    const messages = path.match(/^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/);
-    if (messages) return json({ [messages[2]]: records[messages[2] === 'messages' ? 'message' : 'run'].filter(record => record.conversationId === messages[1]) });
-    const list = path.match(/^\/__dwn-test\/records\/([^/]+)$/);
-    if (list && method === 'POST') {
-      const target = (records[list[1]] ??= []);
-      const entry = { id: `${list[1]}-${target.length + 1}`, ...(body?.data ?? {}) };
-      target.push(entry);
-      return json({ record: entry }, 201);
-    }
-    if (list) return json({ records: records[list[1]] ?? [] });
-    if (path === '/__dwn-test/protocols') return json({ protocols: appModules.map(module => ({
-      ...state(module), paths: module.paths.map(path => path.path),
-      ...(module.id === 'warranties' ? { parentOptions: [[PROTOCOL_CATALOG.find(entry => entry.id === 'belongings')!.definition.module]] } : {}),
-    })) });
-    if (path.startsWith('/__dwn-test/protocols/')) {
-      const key = decodeURIComponent(path.slice('/__dwn-test/protocols/'.length)).replace(/\/records$/, '');
-      const module = appModules.find(module => module.id === key || module.protocol === key);
-      return module ? json({protocol:state(module), records:module.id === watchlist.id ? [stockRecord] : []}) : json({error:'Unknown module'},404);
-    }
-    if (path === '/__dwn-test/wallet/connect') {
-      for (const uri of body.modules ?? []) granted.add(uri);
-      return json({ok:true});
-    }
-    if (path.startsWith('/__dwn-test/wallet/') || path === '/__dwn-test/sync') return json({ ok: true, remaining: 0 });
-    return json({ error: `Unmocked ${path}` }, 404);
-  });
+  await page.route(
+    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    async route => {
+      const request = route.request(),
+        url = new URL(request.url()),
+        path = url.pathname,
+        method = request.method(),
+        body = request.postDataJSON();
+      requests.push({ path, method, body });
+      const json = (value: unknown, status = 200) =>
+        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
+      if (path === '/api/status')
+        return json({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+          model: 'test',
+        });
+      if (path === '/api/connectors')
+        return json({ connectors: [], serverProposals: [], preparedDrafts: [], backgroundSync: true });
+      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/api/background/session') return json({ ready: true, modules: [...granted] });
+      if (path === '/api/background/access') return json({ ready: granted.has(url.searchParams.get('module') || '') });
+      if (path === '/api/background/policies') {
+        if (method === 'POST') {
+          policies.splice(0, policies.length, {
+            ...body,
+            schemaVersion: 1,
+            moduleFingerprint: 'test',
+            updatedAt: date,
+          });
+          return json({ policy: policies[0] });
+        }
+        return json({ policies });
+      }
+      if (path === '/api/background/records') return json({ records: [stockRecord] });
+      if (path === '/api/background/receipts') return json({ receipts: [] });
+      if (path === '/api/background/reviews' && method === 'POST') {
+        const decided = body.decisions.map((decision: any) =>
+          Object.assign(
+            reviews.find(item => item.reviewId === decision.reviewId),
+            { status: decision.verdict === 'approved' ? 'committed' : 'dismissed' },
+          ),
+        );
+        return json({ reviews: decided });
+      }
+      if (path === '/api/background/reviews') return json({ reviews });
+      if (path.startsWith('/api/background/reviews/') && method === 'POST') {
+        const review = reviews.find(item => path.endsWith(item.reviewId));
+        Object.assign(review, { status: 'committed' });
+        return json({ review });
+      }
+      if (path === '/api/background/apps')
+        return json({
+          apps: [app],
+          suggestions: [
+            {
+              schemaVersion: 1,
+              suggestionId: 'idea-1',
+              name: 'Watchlist dashboard',
+              description: 'Create a table from my saved watchlist.',
+              modules: [STOCKS_PROTOCOL_URI],
+              recordCount: 1,
+              status: 'available',
+              createdAt: date,
+            },
+          ],
+        });
+      if (path.endsWith('/versions'))
+        return json({
+          versions: [
+            {
+              schemaVersion: 1,
+              appId: app.appId,
+              versionId,
+              manifest: app.manifest,
+              createdAt: date,
+              artifactDigest: 'test',
+            },
+          ],
+        });
+      if (path.endsWith('/artifact')) return json(artifact);
+      if (path.endsWith('/refresh-schedule')) return json({ schedule: null });
+      if (path === '/api/background/jobs' && method === 'GET') return json({ jobs, inferenceReady: true });
+      if (path === '/api/background/jobs' && method === 'POST') {
+        const job: any = {
+          id: `job-${jobs.length + 1}`,
+          kind: body.kind,
+          appContext: body.input.context,
+          status: 'queued',
+          title: body.kind === 'assistant.turn' ? 'Continue conversation' : 'Build your app',
+          stage: 'queued',
+          attempts: 0,
+          maxAttempts: 3,
+          createdAt: date,
+          updatedAt: date,
+          nextAttemptAt: date,
+        };
+        jobs.unshift(job);
+        if (body.kind === 'assistant.turn')
+          setTimeout(() => {
+            const conversation = {
+              id: 'conversation-cloud',
+              logicalId: body.input.conversationKey,
+              title: body.input.text.slice(0, 40),
+              createdAt: date,
+              updatedAt: date,
+            };
+            const userMessage = {
+              id: 'message-user',
+              logicalId: `${job.id}-user`,
+              conversationId: conversation.id,
+              role: 'user',
+              content: body.input.text,
+              createdAt: date,
+            };
+            const assistantMessage = {
+              id: 'message-assistant',
+              logicalId: `${job.id}-assistant`,
+              conversationId: conversation.id,
+              role: 'assistant',
+              content: 'Saved after you left.',
+              createdAt: date,
+            };
+            records.conversation.push(conversation);
+            records.message.push(userMessage, assistantMessage);
+            Object.assign(job, {
+              status: 'succeeded',
+              stage: 'completed',
+              result: { conversation, userMessage, assistantMessage },
+            });
+          }, 700);
+        return json({ job }, 202);
+      }
+      if (path.startsWith('/api/background/jobs/')) {
+        const [, id, action] =
+          path.match(/^\/api\/background\/jobs\/([^/]+)(?:\/(authorize|cancel|retry|answer))?$/) || [];
+        const job = jobs.find(job => job.id === id);
+        if (!job) return json({ error: 'Request unavailable.' }, 404);
+        if (action && method === 'POST')
+          job.status = action === 'cancel' ? 'cancelled' : action === 'authorize' ? 'succeeded' : 'queued';
+        return json({ job });
+      }
+      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
+      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
+      if (path === '/api/feedback' && method === 'POST') {
+        return json(
+          { submissionId: 'fb-srv-1', feedbackId: body?.feedbackId || 'fb-1', createdAt: date, bytes: 1024 },
+          201,
+        );
+      }
+      const messages = path.match(/^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/);
+      if (messages)
+        return json({
+          [messages[2]]: records[messages[2] === 'messages' ? 'message' : 'run'].filter(
+            record => record.conversationId === messages[1],
+          ),
+        });
+      const list = path.match(/^\/__dwn-test\/records\/([^/]+)$/);
+      if (list && method === 'POST') {
+        const target = (records[list[1]] ??= []);
+        const entry = { id: `${list[1]}-${target.length + 1}`, ...(body?.data ?? {}) };
+        target.push(entry);
+        return json({ record: entry }, 201);
+      }
+      if (list) return json({ records: records[list[1]] ?? [] });
+      if (path === '/__dwn-test/protocols')
+        return json({
+          protocols: appModules.map(module => ({
+            ...state(module),
+            paths: module.paths.map(path => path.path),
+            ...(module.id === 'warranties'
+              ? { parentOptions: [[PROTOCOL_CATALOG.find(entry => entry.id === 'belongings')!.definition.module]] }
+              : {}),
+          })),
+        });
+      if (path.startsWith('/__dwn-test/protocols/')) {
+        const key = decodeURIComponent(path.slice('/__dwn-test/protocols/'.length)).replace(/\/records$/, '');
+        const module = appModules.find(module => module.id === key || module.protocol === key);
+        return module
+          ? json({ protocol: state(module), records: module.id === watchlist.id ? [stockRecord] : [] })
+          : json({ error: 'Unknown module' }, 404);
+      }
+      if (path === '/__dwn-test/wallet/connect') {
+        for (const uri of body.modules ?? []) granted.add(uri);
+        return json({ ok: true });
+      }
+      if (path.startsWith('/__dwn-test/wallet/') || path === '/__dwn-test/sync')
+        return json({ ok: true, remaining: 0 });
+      return json({ error: `Unmocked ${path}` }, 404);
+    },
+  );
   return { requests, records, jobs, reviews, app, versionId, artifact };
 }
-async function navigation(page: Page) { await page.locator('.app-shell').waitFor({ state: 'visible' }); const button = page.getByRole('button', { name: 'Open navigation' }); if (await button.isVisible()) await button.click(); }
-const creator = (page: Page) => page.getByRole('dialog', {name:'Create a personal app'});
+async function navigation(page: Page) {
+  await page.locator('.app-shell').waitFor({ state: 'visible' });
+  const button = page.getByRole('button', { name: 'Open navigation' });
+  if (await button.isVisible()) await button.click();
+}
+const creator = (page: Page) => page.getByRole('dialog', { name: 'Create a personal app' });
 const appRequirements = 'What should this app do? (optional)';
 const nextStep = async (form: ReturnType<Page['getByRole']>) => {
   await form.getByRole('button', { name: 'Continue', exact: true }).click();
 };
 
-test('data, apps and background activity replace worker setup and preserve module saving controls', async ({ page }, testInfo) => {
+test('data, apps and background activity replace worker setup and preserve module saving controls', async ({
+  page,
+}, testInfo) => {
   const mock = await mockWorkspace(page);
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   await expect(page.getByText('Think together', { exact: true })).toHaveCount(0);
-  await navigation(page); await page.getByRole('button', { name: 'Data', exact: true }).click();
+  await navigation(page);
+  await page.getByRole('button', { name: 'Data', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Your data', exact: true })).toBeVisible();
   await page.getByRole('button', { name: /Stock Watchlist/ }).click();
   await expect(page.getByText('EXAMPLE', { exact: true })).toBeVisible();
   await page.getByLabel('Capture policy').selectOption('automatic');
   await expect(page.getByRole('status')).toContainText('Routine saves are automatic');
-  expect(mock.requests.some(request => request.path === '/api/background/policies' && request.body?.mode === 'automatic')).toBe(true);
-  await navigation(page); await page.getByRole('button', { name: 'Apps', exact: true }).click();
+  expect(
+    mock.requests.some(request => request.path === '/api/background/policies' && request.body?.mode === 'automatic'),
+  ).toBe(true);
+  await navigation(page);
+  await page.getByRole('button', { name: 'Apps', exact: true }).click();
   await page.getByText('Suggested apps (1)', { exact: true }).click();
   await page.getByRole('button', { name: 'Build this' }).click();
-  await expect(creator(page).getByRole('checkbox', {name: watchlist.label, exact: true})).toBeChecked();
+  await expect(creator(page).getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
   expect(mock.jobs).toHaveLength(0);
   await nextStep(creator(page));
   await expect(creator(page).getByLabel(appRequirements)).toBeEmpty();
   await nextStep(creator(page));
-  await creator(page).getByRole('button', {name:'Build app', exact:true}).click();
-  await expect(page.getByRole('article', {name: 'App build'})).toContainText('Building your app');
+  await creator(page).getByRole('button', { name: 'Build app', exact: true }).click();
+  await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
   const suggestedBuild = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
-  expect(suggestedBuild).toMatchObject({suggestionId:'idea-1',modules:[STOCKS_PROTOCOL_URI],request:''});
+  expect(suggestedBuild).toMatchObject({ suggestionId: 'idea-1', modules: [STOCKS_PROTOCOL_URI], request: '' });
   expect(suggestedBuild).not.toHaveProperty('writeModules');
-  await expect(page.getByRole('heading', {name:'Your apps',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Your apps', exact: true })).toBeVisible();
   expect(mock.requests.some(request => request.path === '/api/fleet/workers' && request.method === 'POST')).toBe(false);
   await page.screenshot({ path: `/tmp/briand-activity-${testInfo.project.name}.png`, fullPage: true });
 });
 
-test('a collection builds from two modules with a user requirement and an explicit read-only limit', async ({page}) => {
+test('a collection builds from two modules with a user requirement and an explicit read-only limit', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   await page.goto('/?view=data');
-  await page.getByRole('button', {name: /Stock Watchlist/}).click();
-  await page.getByRole('button', {name: 'Create an app'}).click();
+  await page.getByRole('button', { name: /Stock Watchlist/ }).click();
+  await page.getByRole('button', { name: 'Create an app' }).click();
   const form = creator(page);
-  await expect(form.getByRole('checkbox', {name:watchlist.label, exact:true})).toBeChecked();
-  await form.getByRole('checkbox', {name:tasks.label, exact:true}).check();
+  await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
+  await form.getByRole('checkbox', { name: tasks.label, exact: true }).check();
   await nextStep(form);
   await expect(form.getByLabel(appRequirements)).toBeEmpty();
   const prompt = 'Help me decide which company to research next using my watchlist and open tasks.';
@@ -218,55 +438,68 @@ test('a collection builds from two modules with a user requirement and an explic
   await nextStep(form);
   await form.getByRole('radio', { name: /Read only/ }).check();
   expect(mock.jobs).toHaveLength(0);
-  await form.getByRole('button', {name:'Build app', exact:true}).click();
-  const build = page.getByRole('article', {name:'App build'});
+  await form.getByRole('button', { name: 'Build app', exact: true }).click();
+  const build = page.getByRole('article', { name: 'App build' });
   await expect(build).toContainText('Building your app');
   const submitted = mock.requests.find(request => request.body?.kind === 'apps.build')!;
-  expect(submitted.body.input).toMatchObject({request:prompt, writeModules:[], publish:false, context:{module:STOCKS_PROTOCOL_URI}});
-  expect(submitted.body.input.modules.sort()).toEqual([STOCKS_PROTOCOL_URI,tasks.protocol].sort());
+  expect(submitted.body.input).toMatchObject({
+    request: prompt,
+    writeModules: [],
+    publish: false,
+    context: { module: STOCKS_PROTOCOL_URI },
+  });
+  expect(submitted.body.input.modules.sort()).toEqual([STOCKS_PROTOCOL_URI, tasks.protocol].sort());
   await page.reload();
   await expect(build).toContainText('Building your app');
-  await expect(page.getByRole('heading',{name:'Your data', exact:true})).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Your data', exact: true })).toBeVisible();
   expect(mock.requests.filter(request => request.body?.kind === 'apps.build')).toHaveLength(1);
 });
 
-test('a child collection offers to add its parent before requesting wallet access', async ({page}) => {
+test('a child collection offers to add its parent before requesting wallet access', async ({ page }) => {
   const mock = await mockWorkspace(page, { granted: [] });
   await page.goto('/?view=apps');
-  await page.getByRole('button', {name:'Create app', exact:true}).click();
+  await page.getByRole('button', { name: 'Create app', exact: true }).click();
   const form = creator(page);
-  await form.getByRole('checkbox', {name:'Warranties', exact:true}).check();
-  await expect(form.getByRole('button', {name:'Continue', exact:true})).toBeDisabled();
-  await expect(form.getByRole('checkbox', {name:'Belongings', exact:true})).not.toBeChecked();
-  expect(mock.requests.some(request => request.path === '/__dwn-test/wallet/connect' && request.body.modules.length)).toBe(false);
-  await form.getByRole('button', {name:'Add Belongings', exact:true}).click();
-  await expect(form.getByRole('checkbox', {name:'Belongings', exact:true})).toBeChecked();
+  await form.getByRole('checkbox', { name: 'Warranties', exact: true }).check();
+  await expect(form.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+  await expect(form.getByRole('checkbox', { name: 'Belongings', exact: true })).not.toBeChecked();
+  expect(
+    mock.requests.some(request => request.path === '/__dwn-test/wallet/connect' && request.body.modules.length),
+  ).toBe(false);
+  await form.getByRole('button', { name: 'Add Belongings', exact: true }).click();
+  await expect(form.getByRole('checkbox', { name: 'Belongings', exact: true })).toBeChecked();
   await nextStep(form);
   await nextStep(form);
-  await form.getByRole('button', {name:'Build app', exact:true}).click();
-  await expect(page.getByRole('article', {name:'App build'})).toBeVisible();
-  const expected = appModules.filter(module => ['warranties','belongings'].includes(module.id)).map(module => module.protocol).sort();
+  await form.getByRole('button', { name: 'Build app', exact: true }).click();
+  await expect(page.getByRole('article', { name: 'App build' })).toBeVisible();
+  const expected = appModules
+    .filter(module => ['warranties', 'belongings'].includes(module.id))
+    .map(module => module.protocol)
+    .sort();
   expect(mock.requests.find(request => request.body?.kind === 'apps.build')?.body.input.modules).toEqual(expected);
 });
 
-test('a fresh wallet can select the whole directory and grants only app storage when building', async ({page}, testInfo) => {
-  const mock = await mockWorkspace(page, { connected:false, granted:[] });
+test('a fresh wallet can select the whole directory and grants only app storage when building', async ({
+  page,
+}, testInfo) => {
+  const mock = await mockWorkspace(page, { connected: false, granted: [] });
   const choices = PROTOCOL_CATALOG.filter(bundle => !isPlatformModule(bundle.definition.module)).flatMap(bundle => {
     const parents = appModuleParentOptions(bundle, PROTOCOL_CATALOG);
     return parents.length ? [{ label: bundle.label, protocol: bundle.definition.module, parentOptions: parents }] : [];
   });
   await page.route('**/__dwn-test/protocols', route => route.fulfill({ json: { protocols: choices } }));
   await page.goto('/?view=apps');
-  await page.getByRole('button', {name:'Connect wallet', exact:true}).click();
-  const open = page.getByRole('button', {name:'Create app', exact:true});
+  await page.getByRole('button', { name: 'Connect wallet', exact: true }).click();
+  const open = page.getByRole('button', { name: 'Create app', exact: true });
   await open.click();
   const form = creator(page);
-  const next = form.getByRole('button', {name:'Continue', exact:true});
-  const option = (label: string) => form.getByRole('checkbox', {name:label,exact:true});
-  const moduleApprovals = () => mock.requests.filter(request => request.path === '/__dwn-test/wallet/connect' && request.body.modules.length);
+  const next = form.getByRole('button', { name: 'Continue', exact: true });
+  const option = (label: string) => form.getByRole('checkbox', { name: label, exact: true });
+  const moduleApprovals = () =>
+    mock.requests.filter(request => request.path === '/__dwn-test/wallet/connect' && request.body.modules.length);
   await expect(next).toBeDisabled();
-  for (const module of appModules.slice(0,6)) await option(module.label).check();
-  await form.getByRole('button', {name:'Selected (6)'}).click();
+  for (const module of appModules.slice(0, 6)) await option(module.label).check();
+  await form.getByRole('button', { name: 'Selected (6)' }).click();
   await expect(option('Learning Plans')).toHaveCount(0);
   await expect(option(appModules[5].label)).toBeChecked();
   await page.keyboard.press('Escape');
@@ -277,64 +510,68 @@ test('a fresh wallet can select the whole directory and grants only app storage 
   await open.click();
   await expect(next).toBeDisabled();
   await option(watchlist.label).check();
-  const search = form.getByRole('searchbox', {name:'Search modules'});
+  const search = form.getByRole('searchbox', { name: 'Search modules' });
   await search.fill('Task');
   await expect(option('Bookmarks')).toHaveCount(0);
-  await form.getByRole('button', {name:'Select matches'}).click();
+  await form.getByRole('button', { name: 'Select matches' }).click();
   await search.fill('');
   await expect(option(tasks.label)).toBeChecked();
   await expect(option(watchlist.label)).toBeChecked();
-  await form.getByRole('button', {name:'Select all'}).click();
-  await expect(form.getByRole('button', {name:`Selected (${choices.length})`})).toBeVisible();
+  await form.getByRole('button', { name: 'Select all' }).click();
+  await expect(form.getByRole('button', { name: `Selected (${choices.length})` })).toBeVisible();
   await expect(option('Goals')).toBeChecked();
-  await page.screenshot({path:`/tmp/briand-app-creator-${testInfo.project.name}.png`, fullPage:true});
+  await page.screenshot({ path: `/tmp/briand-app-creator-${testInfo.project.name}.png`, fullPage: true });
   await nextStep(form);
   await expect(form.getByLabel(appRequirements)).toBeEmpty();
   await nextStep(form);
-  await form.getByRole('button', {name:'Build app', exact:true}).click();
-  await expect(page.getByRole('article',{name:'App build'})).toContainText('Building your app');
+  await form.getByRole('button', { name: 'Build app', exact: true }).click();
+  await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
   const grants = moduleApprovals();
   expect(grants).toHaveLength(1);
   expect(grants[0].body.modules).toEqual([APPS_PROTOCOL_URI]);
   expect(grants[0].body.access).toBe('write');
   const submitted = mock.requests.filter(request => request.body?.kind === 'apps.build');
   expect(submitted).toHaveLength(1);
-  expect(submitted[0].body.input).toMatchObject({request:'',publish:false});
+  expect(submitted[0].body.input).toMatchObject({ request: '', publish: false });
   expect(submitted[0].body.input).not.toHaveProperty('writeModules');
   expect([...submitted[0].body.input.modules].sort()).toEqual(choices.map(module => module.protocol).sort());
 });
 
-test('a retry reuses the same build intent until the user changes its description', async ({page}) => {
+test('a retry reuses the same build intent until the user changes its description', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  const attempts: Array<{requestId:string; input:{request:string; modules:string[]}}> = [];
+  const attempts: Array<{ requestId: string; input: { request: string; modules: string[] } }> = [];
   await page.route('**/api/background/jobs', async route => {
     if (route.request().method() === 'POST') {
       const body = route.request().postDataJSON();
       if (body.kind === 'apps.build') {
         attempts.push(body);
-        if (attempts.length <= 2) return route.fulfill({status:503, json:{error:'Build request interrupted.'}});
+        if (attempts.length <= 2) return route.fulfill({ status: 503, json: { error: 'Build request interrupted.' } });
       }
     }
     await route.fallback();
   });
   await page.goto('/?view=data&module=' + encodeURIComponent(watchlist.protocol));
-  await page.getByRole('button', {name:'Create an app'}).click();
+  await page.getByRole('button', { name: 'Create an app' }).click();
   const form = creator(page);
   await nextStep(form);
   await form.getByLabel(appRequirements).fill('Show my tickers.');
   await nextStep(form);
-  const submit = form.getByRole('button',{name:'Build app',exact:true});
+  const submit = form.getByRole('button', { name: 'Build app', exact: true });
   await submit.click();
-  await expect(page.getByText('Build request interrupted.', {exact:true})).toBeVisible();
+  await expect(page.getByText('Build request interrupted.', { exact: true })).toBeVisible();
   await submit.click();
   await expect.poll(() => attempts.length).toBe(2);
   await expect(submit).toBeEnabled();
-  await form.getByRole('button', {name:'Back', exact:true}).click();
+  await form.getByRole('button', { name: 'Back', exact: true }).click();
   await form.getByLabel(appRequirements).fill('Group tickers by exchange.');
   await nextStep(form);
   await submit.click();
-  await expect(page.getByRole('article',{name:'App build'})).toContainText('Building your app');
-  expect(attempts.map(attempt => attempt.input.request)).toEqual(['Show my tickers.', 'Show my tickers.', 'Group tickers by exchange.']);
+  await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
+  expect(attempts.map(attempt => attempt.input.request)).toEqual([
+    'Show my tickers.',
+    'Show my tickers.',
+    'Group tickers by exchange.',
+  ]);
   expect(attempts[0].requestId).toBeTruthy();
   expect(attempts[1].requestId).toBe(attempts[0].requestId);
   expect(attempts[2].requestId).not.toBe(attempts[1].requestId);
@@ -353,14 +590,25 @@ test('an already-authorized connection stays ready after reload without another 
   expect(mock.requests.filter(request => request.path === '/__dwn-test/wallet/connect')).toHaveLength(0);
 });
 
-test('the initial wallet connection automatically supplies worker access without a second approval dialog', async ({ page }) => {
+test('the initial wallet connection automatically supplies worker access without a second approval dialog', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page, { connected: false });
-  await page.route('**/src/workers-client.ts*', route => route.fulfill({ contentType: 'application/javascript', body: `
+  await page.route('**/src/workers-client.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `
 export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};
-` }));
-  let ready = false, transfers = 0;
+`,
+    }),
+  );
+  let ready = false,
+    transfers = 0;
   await page.route('**/api/background/session*', route => {
-    if (route.request().method() === 'POST') { transfers++; ready = true; }
+    if (route.request().method() === 'POST') {
+      transfers++;
+      ready = true;
+    }
     return route.fulfill({ json: { ready, modules: ready ? [APPS_PROTOCOL_URI] : [] } });
   });
   await page.goto('/');
@@ -373,7 +621,7 @@ export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machi
   await expect(page.getByRole('button', { name: /Enable background work/ })).toHaveCount(0);
 });
 
-test('a linked request shows only the verified requester and scope, then resumes that job', async ({page}) => {
+test('a linked request shows only the verified requester and scope, then resumes that job', async ({ page }) => {
   const mock = await mockWorkspace(page);
   let granted = false;
   await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: granted } }));
@@ -381,14 +629,24 @@ test('a linked request shows only the verified requester and scope, then resumes
     if (route.request().method() === 'POST') granted = true;
     return route.fulfill({ json: { ready: true, modules: granted ? [STOCKS_PROTOCOL_URI] : [] } });
   });
-  await page.route('**/src/workers-client.ts*', route => route.fulfill({ contentType: 'application/javascript', body: `
+  await page.route('**/src/workers-client.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `
 export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};
-` }));
-  const job = { id: 'job-claude', kind: 'records.read', title: 'Read saved records', status: 'queued', createdAt: date,
+`,
+    }),
+  );
+  const job = {
+    id: 'job-claude',
+    kind: 'records.read',
+    title: 'Read saved records',
+    status: 'queued',
+    createdAt: date,
     origin: { channel: 'mcp', actorId: 'actor-claude' },
     result: { permissionRequest: { modules: [STOCKS_PROTOCOL_URI], access: 'read', connectorName: 'Claude' } },
   };
-  mock.jobs.push(job, {...job, id:'job-other', title:'Unrelated request', status:'waiting_permission'});
+  mock.jobs.push(job, { ...job, id: 'job-other', title: 'Unrelated request', status: 'waiting_permission' });
   await page.goto('/?view=activity&job=job-claude&module=ignored&connectorName=Untrusted');
   await expect(page.getByText('Working on your request…')).toBeVisible();
   expect(mock.requests.some(request => request.path.endsWith('/authorize'))).toBe(false);
@@ -397,30 +655,42 @@ export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machi
   await expect(page.getByText('Claude needs wallet permission to read Stock Watchlists.')).toBeVisible();
   await expect(page.getByText('Unrelated request')).toHaveCount(0);
   await expect(page.getByRole('heading', { name: /Stock Watchlist/ })).toBeVisible();
-  await page.getByRole('button', {name:'Allow access'}).click();
-  await expect(page.getByRole('heading', {name:'Request complete'})).toBeVisible();
+  await page.getByRole('button', { name: 'Allow access' }).click();
+  await expect(page.getByRole('heading', { name: 'Request complete' })).toBeVisible();
   const wallet = mock.requests.filter(request => request.path === '/__dwn-test/wallet/connect');
-  expect(wallet.map(request => request.body)).toEqual([{modules:[STOCKS_PROTOCOL_URI],access:'read'}]);
-  expect(mock.requests.filter(request => request.path.endsWith('/authorize')).map(request => [request.path,request.body]))
-    .toEqual([['/api/background/jobs/job-claude/authorize',{modules:[STOCKS_PROTOCOL_URI],access:'read'}]]);
+  expect(wallet.map(request => request.body)).toEqual([{ modules: [STOCKS_PROTOCOL_URI], access: 'read' }]);
+  expect(
+    mock.requests.filter(request => request.path.endsWith('/authorize')).map(request => [request.path, request.body]),
+  ).toEqual([['/api/background/jobs/job-claude/authorize', { modules: [STOCKS_PROTOCOL_URI], access: 'read' }]]);
   await page.reload();
-  await expect(page.getByRole('heading', {name:'Request complete'})).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Request complete' })).toBeVisible();
   expect(mock.jobs[1].status).toBe('waiting_permission');
 });
 
-test('declining a linked write request cancels only that request without opening a wallet', async ({page}) => {
+test('declining a linked write request cancels only that request without opening a wallet', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  mock.jobs.push({id:'job-decline',kind:'capture.records',title:'Save records',status:'waiting_permission',createdAt:date,
-    origin:{channel:'mcp',actorId:'actor-cursor'},result:{permissionRequest:{modules:[STOCKS_PROTOCOL_URI],access:'write',connectorName:'Cursor'}}});
+  mock.jobs.push({
+    id: 'job-decline',
+    kind: 'capture.records',
+    title: 'Save records',
+    status: 'waiting_permission',
+    createdAt: date,
+    origin: { channel: 'mcp', actorId: 'actor-cursor' },
+    result: { permissionRequest: { modules: [STOCKS_PROTOCOL_URI], access: 'write', connectorName: 'Cursor' } },
+  });
   await page.goto('/?view=activity&job=job-decline');
   await expect(page.getByText('Cursor needs wallet permission to read and save Stock Watchlists.')).toBeVisible();
-  await page.getByRole('button',{name:'Cancel',exact:true}).click();
-  await expect(page.getByRole('heading',{name:'Request cancelled'})).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Request cancelled' })).toBeVisible();
   expect(mock.requests.some(request => request.path === '/api/background/jobs/job-decline/cancel')).toBe(true);
-  expect(mock.requests.some(request => request.path.endsWith('/authorize') || request.path === '/__dwn-test/wallet/connect')).toBe(false);
+  expect(
+    mock.requests.some(request => request.path.endsWith('/authorize') || request.path === '/__dwn-test/wallet/connect'),
+  ).toBe(false);
 });
 
-test('inline wallet access requests show Briand explanation first, open wallet only on click, and pause recoverably if closed', async ({page}) => {
+test('inline wallet access requests show Briand explanation first, open wallet only on click, and pause recoverably if closed', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   const convId = 'conv-inline-access';
   const job = {
@@ -432,23 +702,34 @@ test('inline wallet access requests show Briand explanation first, open wallet o
     origin: { channel: 'site', actorId: 'actor-site' },
     progress: {
       conversation: { id: convId, title: 'Check my watchlist', createdAt: date, updatedAt: date },
-      userMessage: { id: 'msg-user-1', logicalId: 'job-native-user', conversationId: convId, role: 'user', content: 'Show my saved stocks.', createdAt: date },
+      userMessage: {
+        id: 'msg-user-1',
+        logicalId: 'job-native-user',
+        conversationId: convId,
+        role: 'user',
+        content: 'Show my saved stocks.',
+        createdAt: date,
+      },
       draftText: 'I need access to your **Stock Watchlists** collection to read the symbols you saved.',
     },
     result: { permissionRequest: { modules: [STOCKS_PROTOCOL_URI], access: 'write' } },
   };
   mock.jobs.push(job);
-  await page.route('**/api/background/jobs', route => route.fulfill({status:route.request().method() === 'POST' ? 202 : 200,
-    json:route.request().method() === 'POST' ? {job} : {jobs:mock.jobs}}));
-  await page.route('**/api/background/access?*', route => route.fulfill({json:{ready:false}}));
+  await page.route('**/api/background/jobs', route =>
+    route.fulfill({
+      status: route.request().method() === 'POST' ? 202 : 200,
+      json: route.request().method() === 'POST' ? { job } : { jobs: mock.jobs },
+    }),
+  );
+  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: false } }));
   let walletRequests = 0;
   await page.route('**/__dwn-test/wallet/connect', route => {
     walletRequests++;
-    return route.fulfill({status:403,json:{error:'[@enbox/browser] Connect cancelled.'}});
+    return route.fulfill({ status: 403, json: { error: '[@enbox/browser] Connect cancelled.' } });
   });
   await page.goto('/');
-  await page.getByRole('textbox',{name:'Message Briand'}).fill('Show my saved stocks.');
-  await page.getByRole('button',{name:'Send message',exact:true}).click();
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Show my saved stocks.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
   // Briand displays its inline explanation and the inline Allow access prompt without auto-opening the wallet.
   await expect(page.getByText('I need access to your')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Allow access', exact: true })).toBeVisible();
@@ -461,7 +742,7 @@ test('inline wallet access requests show Briand explanation first, open wallet o
   expect(mock.requests.some(request => request.path === '/api/background/jobs/job-native/cancel')).toBe(false);
   expect(mock.requests.some(request => request.path.endsWith('/authorize'))).toBe(false);
   await page.reload();
-  await expect(page.getByRole('textbox',{name:'Message Briand'})).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   expect(walletRequests).toBe(1);
   // Opening the paused request shows recoverable Allow access + explicit Cancel without auto-opening the wallet.
   await page.goto('/?view=activity&job=job-native');
@@ -472,7 +753,9 @@ test('inline wallet access requests show Briand explanation first, open wallet o
   expect(walletRequests).toBe(1);
 });
 
-test('inline review displays research findings above proposed records and opens the wallet only on Save, never on Dismiss', async ({page}) => {
+test('inline review displays research findings above proposed records and opens the wallet only on Save, never on Dismiss', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   const convId = 'conv-inline-review';
   const job = {
@@ -484,8 +767,16 @@ test('inline review displays research findings above proposed records and opens 
     origin: { channel: 'site', actorId: 'actor-site' },
     progress: {
       conversation: { id: convId, title: 'AI & Identity conferences', createdAt: date, updatedAt: date },
-      userMessage: { id: 'msg-ev-user', logicalId: 'job-events-review-user', conversationId: convId, role: 'user', content: 'Find AI and Identity conferences and save them.', createdAt: date },
-      draftText: 'Here is a great self-sovereign identity conference:\n\n- **Internet Identity Workshop 42** in Mountain View, CA',
+      userMessage: {
+        id: 'msg-ev-user',
+        logicalId: 'job-events-review-user',
+        conversationId: convId,
+        role: 'user',
+        content: 'Find AI and Identity conferences and save them.',
+        createdAt: date,
+      },
+      draftText:
+        'Here is a great self-sovereign identity conference:\n\n- **Internet Identity Workshop 42** in Mountain View, CA',
     },
     result: { reviewId: 'rev-iiw', reviewIds: ['rev-iiw'], requiredAccess: { [STOCKS_PROTOCOL_URI]: 'write' } },
   };
@@ -505,13 +796,20 @@ test('inline review displays research findings above proposed records and opens 
       path: 'watchlist',
       data: { name: 'AI & Identity' },
       confidence: 0.99,
-      evidence: { source: 'site', sourceId: 'msg-ev-user', conversationId: convId, excerpt: 'Find AI and Identity conferences' },
+      evidence: {
+        source: 'site',
+        sourceId: 'msg-ev-user',
+        conversationId: convId,
+        excerpt: 'Find AI and Identity conferences',
+      },
     },
   });
-  await page.route('**/api/background/jobs', route => route.fulfill({
-    status: route.request().method() === 'POST' ? 202 : 200,
-    json: route.request().method() === 'POST' ? { job } : { jobs: mock.jobs },
-  }));
+  await page.route('**/api/background/jobs', route =>
+    route.fulfill({
+      status: route.request().method() === 'POST' ? 202 : 200,
+      json: route.request().method() === 'POST' ? { job } : { jobs: mock.jobs },
+    }),
+  );
   await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: false } }));
   let walletRequests = 0;
   await page.route('**/__dwn-test/wallet/connect', route => {
@@ -528,7 +826,9 @@ test('inline review displays research findings above proposed records and opens 
   expect(walletRequests).toBe(0);
   // Dismissing proposed records never opens the wallet.
   await page.getByRole('button', { name: 'Dismiss', exact: true }).click();
-  await expect.poll(() => mock.requests.some(request => request.path === '/api/background/reviews' && request.method === 'POST')).toBe(true);
+  await expect
+    .poll(() => mock.requests.some(request => request.path === '/api/background/reviews' && request.method === 'POST'))
+    .toBe(true);
   expect(walletRequests).toBe(0);
 });
 
@@ -537,7 +837,9 @@ test('a reload detaches the observer without cancelling accepted chat work', asy
   await page.goto('/');
   await page.getByRole('textbox', { name: 'Message Briand' }).fill('Continue while I am away');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
-  await expect.poll(() => mock.requests.some(request => request.path === '/api/background/jobs' && request.method === 'POST')).toBe(true);
+  await expect
+    .poll(() => mock.requests.some(request => request.path === '/api/background/jobs' && request.method === 'POST'))
+    .toBe(true);
   await page.reload();
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   await navigation(page);
@@ -546,151 +848,223 @@ test('a reload detaches the observer without cancelling accepted chat work', asy
   expect(mock.requests.some(request => request.path.endsWith('/cancel'))).toBe(false);
 });
 
-test('a confirmed save in chat opens its collection with the saved records already visible', async ({page}) => {
+test('a confirmed save in chat opens its collection with the saved records already visible', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  const conversation = {id:'conversation-1',title:'My watchlist',createdAt:date,updatedAt:date};
+  const conversation = { id: 'conversation-1', title: 'My watchlist', createdAt: date, updatedAt: date };
   mock.records.conversation.push(conversation);
-  mock.records.message.push({id:'message-1',role:'assistant',content:'Saved EXAMPLE to your watchlist.',conversationId:conversation.id,
-    savedModules:[STOCKS_PROTOCOL_URI],createdAt:date});
+  mock.records.message.push({
+    id: 'message-1',
+    role: 'assistant',
+    content: 'Saved EXAMPLE to your watchlist.',
+    conversationId: conversation.id,
+    savedModules: [STOCKS_PROTOCOL_URI],
+    createdAt: date,
+  });
   await page.goto('/');
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   await navigation(page);
-  await page.getByRole('button',{name:'My watchlist',exact:true}).click();
-  await page.getByRole('button',{name:'View saved records'}).click();
-  await expect(page.getByRole('heading',{name:/Stock Watchlist/})).toBeVisible();
-  await expect(page.getByText('EXAMPLE',{exact:true})).toBeVisible();
+  await page.getByRole('button', { name: 'My watchlist', exact: true }).click();
+  await page.getByRole('button', { name: 'View saved records' }).click();
+  await expect(page.getByRole('heading', { name: /Stock Watchlist/ })).toBeVisible();
+  await expect(page.getByText('EXAMPLE', { exact: true })).toBeVisible();
   expect(mock.requests.some(request => request.path === '/__dwn-test/wallet/connect')).toBe(false);
   await page.reload();
-  await expect(page.getByText('EXAMPLE',{exact:true})).toBeVisible();
+  await expect(page.getByText('EXAMPLE', { exact: true })).toBeVisible();
 });
 
-test('a collection link stays on its records when the wallet becomes available after navigation', async ({page}) => {
+test('a collection link stays on its records when the wallet becomes available after navigation', async ({ page }) => {
   await mockWorkspace(page, { connected: false });
   await page.goto('/?view=data&module=' + encodeURIComponent(STOCKS_PROTOCOL_URI));
-  await page.getByRole('button', {name: 'Connect wallet', exact: true}).click();
-  await expect(page.getByRole('heading', {name: /Stock Watchlist/})).toBeVisible();
-  await expect(page.getByText('EXAMPLE', {exact: true})).toBeVisible();
+  await page.getByRole('button', { name: 'Connect wallet', exact: true }).click();
+  await expect(page.getByRole('heading', { name: /Stock Watchlist/ })).toBeVisible();
+  await expect(page.getByText('EXAMPLE', { exact: true })).toBeVisible();
   expect(new URL(page.url()).searchParams.get('module')).toBe(STOCKS_PROTOCOL_URI);
 });
 
-test('a save to two modules preselects both, then builds, previews and publishes in the originating chat across reload', async ({ page }) => {
+test('a save to two modules preselects both, then builds, previews and publishes in the originating chat across reload', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
-  mock.records.conversation.push({ id:'thread-1', title:'Stocks', createdAt:date, updatedAt:date });
-  mock.records.message.push({ id:'saved-1', role:'assistant', content:'Watchlist and task saved.', conversationId:'thread-1', savedModules:[STOCKS_PROTOCOL_URI,tasks.protocol], createdAt:date });
+  mock.records.conversation.push({ id: 'thread-1', title: 'Stocks', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'saved-1',
+    role: 'assistant',
+    content: 'Watchlist and task saved.',
+    conversationId: 'thread-1',
+    savedModules: [STOCKS_PROTOCOL_URI, tasks.protocol],
+    createdAt: date,
+  });
   await page.goto('/?conversation=thread-1');
-  await page.getByRole('button', {name:'Create app', exact:true}).click();
+  await page.getByRole('button', { name: 'Create app', exact: true }).click();
   const form = creator(page);
-  await expect(form.getByRole('checkbox', {name:watchlist.label, exact:true})).toBeChecked();
-  await expect(form.getByRole('checkbox', {name:tasks.label, exact:true})).toBeChecked();
+  await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
+  await expect(form.getByRole('checkbox', { name: tasks.label, exact: true })).toBeChecked();
   await nextStep(form);
   await expect(form.getByLabel(appRequirements)).toBeEmpty();
   await nextStep(form);
-  await form.getByRole('button', {name:'Build app', exact:true}).click();
-  const build = page.getByRole('article',{name:'App build'});
+  await form.getByRole('button', { name: 'Build app', exact: true }).click();
+  const build = page.getByRole('article', { name: 'App build' });
   await expect(build).toContainText('Building your app');
   const input = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
-  expect(input).toMatchObject({request:'', publish:false});
+  expect(input).toMatchObject({ request: '', publish: false });
   expect(input).not.toHaveProperty('writeModules');
-  expect([...input.modules].sort()).toEqual([STOCKS_PROTOCOL_URI,tasks.protocol].sort());
+  expect([...input.modules].sort()).toEqual([STOCKS_PROTOCOL_URI, tasks.protocol].sort());
   expect(mock.jobs[0].appContext).toEqual({ conversationId: 'thread-1', messageId: 'saved-1' });
-  mock.jobs[0].status = 'succeeded'; mock.jobs[0].result = { app:mock.app,versionId:mock.versionId };
+  mock.jobs[0].status = 'succeeded';
+  mock.jobs[0].result = { app: mock.app, versionId: mock.versionId };
   await page.reload();
-  await build.getByRole('button',{name:'Preview app'}).click();
+  await build.getByRole('button', { name: 'Preview app' }).click();
   await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
   await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
   await expect(page.locator('iframe')).toHaveCount(0);
-  await page.getByRole('button', {name:'Close preview'}).click();
-  await build.getByRole('button',{name:'Publish app'}).click();
+  await page.getByRole('button', { name: 'Close preview' }).click();
+  await build.getByRole('button', { name: 'Publish app' }).click();
   await expect(build).toContainText('Publishing');
   await expect.poll(() => mock.jobs.some(job => job.kind === 'apps.publish')).toBe(true);
   const publication = mock.jobs.find(job => job.kind === 'apps.publish')!;
-  expect(publication.appContext).toEqual({buildJobId:'job-1'});
+  expect(publication.appContext).toEqual({ buildJobId: 'job-1' });
   const publicUrl = 'https://my-watchlist.example/';
-  publication.status = 'succeeded'; publication.result = {app:mock.app,publication:{url:publicUrl}};
+  publication.status = 'succeeded';
+  publication.result = { app: mock.app, publication: { url: publicUrl } };
   Object.assign(mock.app, { status: 'published', publishedVersion: mock.versionId, publishedUrl: publicUrl });
   mock.jobs[1].publicationJob = publication;
   await page.reload();
-  await expect(build.getByRole('link',{name:'Open app'})).toHaveAttribute('href',publicUrl);
-  await expect(page.getByText('Watchlist and task saved.',{exact:true})).toBeVisible();
+  await expect(build.getByRole('link', { name: 'Open app' })).toHaveAttribute('href', publicUrl);
+  await expect(page.getByText('Watchlist and task saved.', { exact: true })).toBeVisible();
   expect(mock.requests.filter(request => request.body?.kind === 'apps.build')).toHaveLength(1);
   expect(mock.requests.filter(request => request.body?.kind === 'apps.publish')).toHaveLength(1);
 });
 
-test('natural chat restores an older build by its message reference and follows its automatic publication', async ({ page }) => {
+test('natural chat restores an older build by its message reference and follows its automatic publication', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
-  mock.records.conversation.push({id:'chat-app',title:'An app for my list',createdAt:date,updatedAt:date});
-  mock.records.message.push({id:'builder-reply',conversationId:'chat-app',role:'assistant',content:'Your app is building.',appBuildJobIds:['job-earlier'],createdAt:date});
-  const build = {id:'job-earlier',kind:'apps.build',status:'succeeded',title:'Make an app',stage:'completed',createdAt:date,updatedAt:date,
-    result:{app:mock.app,versionId:mock.versionId,publicationRequested:true},
-    publicationJob:{id:'job-publish-earlier',kind:'apps.publish',status:'queued',result:undefined as unknown}};
+  mock.records.conversation.push({ id: 'chat-app', title: 'An app for my list', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'builder-reply',
+    conversationId: 'chat-app',
+    role: 'assistant',
+    content: 'Your app is building.',
+    appBuildJobIds: ['job-earlier'],
+    createdAt: date,
+  });
+  const build = {
+    id: 'job-earlier',
+    kind: 'apps.build',
+    status: 'succeeded',
+    title: 'Make an app',
+    stage: 'completed',
+    createdAt: date,
+    updatedAt: date,
+    result: { app: mock.app, versionId: mock.versionId, publicationRequested: true },
+    publicationJob: { id: 'job-publish-earlier', kind: 'apps.publish', status: 'queued', result: undefined as unknown },
+  };
   mock.jobs.push(build);
-  await page.route('**/api/background/jobs', route => route.fulfill({json:{jobs:[]}}));
+  await page.route('**/api/background/jobs', route => route.fulfill({ json: { jobs: [] } }));
   await page.goto('/?conversation=chat-app');
-  const card=page.getByRole('article',{name:'App build'});
+  const card = page.getByRole('article', { name: 'App build' });
   await expect(card).toContainText('Publishing');
-  await expect(card.getByRole('link',{name:'Open app'})).toHaveCount(0);
-  build.publicationJob.status='succeeded';
-  build.publicationJob.result={publication:{url:'https://earlier-app.example/'}};
-  Object.assign(mock.app, { status: 'published', publishedVersion: mock.versionId, publishedUrl: 'https://earlier-app.example/' });
-  await expect(card.getByRole('link',{name:'Open app'})).toHaveAttribute('href','https://earlier-app.example/');
-  expect(mock.requests.some(request=>request.path==='/api/background/jobs' && request.method==='POST')).toBe(false);
+  await expect(card.getByRole('link', { name: 'Open app' })).toHaveCount(0);
+  build.publicationJob.status = 'succeeded';
+  build.publicationJob.result = { publication: { url: 'https://earlier-app.example/' } };
+  Object.assign(mock.app, {
+    status: 'published',
+    publishedVersion: mock.versionId,
+    publishedUrl: 'https://earlier-app.example/',
+  });
+  await expect(card.getByRole('link', { name: 'Open app' })).toHaveAttribute('href', 'https://earlier-app.example/');
+  expect(mock.requests.some(request => request.path === '/api/background/jobs' && request.method === 'POST')).toBe(
+    false,
+  );
 });
 
-test('an app build question is answered in its collection without leaving Data', async ({page}) => {
-  const mock=await mockWorkspace(page);
-  const job={id:'job-question',kind:'apps.build',status:'waiting_review',title:'Build your app',stage:'waiting_review',createdAt:date,
-    appContext:{module:STOCKS_PROTOCOL_URI},result:{question:'Which summary should the app show?'}};
+test('an app build question is answered in its collection without leaving Data', async ({ page }) => {
+  const mock = await mockWorkspace(page);
+  const job = {
+    id: 'job-question',
+    kind: 'apps.build',
+    status: 'waiting_review',
+    title: 'Build your app',
+    stage: 'waiting_review',
+    createdAt: date,
+    appContext: { module: STOCKS_PROTOCOL_URI },
+    result: { question: 'Which summary should the app show?' },
+  };
   mock.jobs.push(job);
-  let answer:unknown;
-  await page.route('**/api/background/jobs/job-question/answer',route=>{answer=route.request().postDataJSON();job.status='queued';return route.fulfill({json:{job}});});
+  let answer: unknown;
+  await page.route('**/api/background/jobs/job-question/answer', route => {
+    answer = route.request().postDataJSON();
+    job.status = 'queued';
+    return route.fulfill({ json: { job } });
+  });
   await page.goto(`/?view=data&module=${encodeURIComponent(STOCKS_PROTOCOL_URI)}`);
-  const card=page.getByRole('article',{name:'App build'});
+  const card = page.getByRole('article', { name: 'App build' });
   await expect(card.getByText('One question before building')).toBeVisible();
   await card.getByLabel('Which summary should the app show?').fill('A list of saved symbols.');
-  await card.getByRole('button',{name:'Continue build'}).click();
+  await card.getByRole('button', { name: 'Continue build' }).click();
   await expect(card).toContainText('Building your app');
-  expect(answer).toEqual({answer:'A list of saved symbols.',approveSharing:false});
-  await expect(page.getByRole('heading',{name:'Your data',exact:true})).toBeVisible();
+  expect(answer).toEqual({ answer: 'A list of saved symbols.', approveSharing: false });
+  await expect(page.getByRole('heading', { name: 'Your data', exact: true })).toBeVisible();
 });
 
-test('sharing a field with an outside service is one clear choice, with no typing', async ({page}) => {
-  const mock=await mockWorkspace(page);
-  const job={id:'job-sharing',kind:'apps.build',status:'waiting_review',title:'Build your app',stage:'waiting_review',createdAt:date,
-    appContext:{module:STOCKS_PROTOCOL_URI},result:{question:'To work, this app would share reason from Stock Watchlists with research.example.com.',
-      sharingApprovals:['key-1'],sharing:[{field:'reason',collection:'Stock Watchlists',host:'research.example.com'}]}};
+test('sharing a field with an outside service is one clear choice, with no typing', async ({ page }) => {
+  const mock = await mockWorkspace(page);
+  const job = {
+    id: 'job-sharing',
+    kind: 'apps.build',
+    status: 'waiting_review',
+    title: 'Build your app',
+    stage: 'waiting_review',
+    createdAt: date,
+    appContext: { module: STOCKS_PROTOCOL_URI },
+    result: {
+      question: 'To work, this app would share reason from Stock Watchlists with research.example.com.',
+      sharingApprovals: ['key-1'],
+      sharing: [{ field: 'reason', collection: 'Stock Watchlists', host: 'research.example.com' }],
+    },
+  };
   mock.jobs.push(job);
-  let answer:unknown;
-  await page.route('**/api/background/jobs/job-sharing/answer',route=>{answer=route.request().postDataJSON();job.status='queued';return route.fulfill({json:{job}});});
+  let answer: unknown;
+  await page.route('**/api/background/jobs/job-sharing/answer', route => {
+    answer = route.request().postDataJSON();
+    job.status = 'queued';
+    return route.fulfill({ json: { job } });
+  });
   await page.goto(`/?view=data&module=${encodeURIComponent(STOCKS_PROTOCOL_URI)}`);
-  const decision=page.getByRole('region',{name:'Sharing decision'});
-  await expect(decision.getByRole('heading',{name:'Share with research.example.com?'})).toBeVisible();
+  const decision = page.getByRole('region', { name: 'Sharing decision' });
+  await expect(decision.getByRole('heading', { name: 'Share with research.example.com?' })).toBeVisible();
   await expect(decision.getByRole('listitem')).toHaveText('Reason from Stock Watchlistsresearch.example.com');
   await expect(decision.getByRole('checkbox')).toHaveCount(0);
-  await decision.getByRole('button',{name:'Allow'}).click();
-  await expect.poll(()=>answer).toEqual({answer:'Allow sharing.',approveSharing:true});
+  await decision.getByRole('button', { name: 'Allow' }).click();
+  await expect.poll(() => answer).toEqual({ answer: 'Allow sharing.', approveSharing: true });
 });
 
-test('a connector preview link opens the requested saved app version', async ({page}) => {
+test('a connector preview link opens the requested saved app version', async ({ page }) => {
   const mock = await mockWorkspace(page);
   await page.goto(`/?view=apps&app=${mock.app.appId}&version=${mock.versionId}`);
-  await expect(page.getByRole('dialog',{name:'My watchlist'})).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'My watchlist' })).toBeVisible();
   await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
   await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
   await expect(page.locator('iframe')).toHaveCount(0);
 });
 
 for (const access of ['existing', 'automatic', 'read-only']) {
-  test(`revising an app with ${access} access submits the selected permission ceiling`, async ({page}) => {
+  test(`revising an app with ${access} access submits the selected permission ceiling`, async ({ page }) => {
     const mock = await mockWorkspace(page);
-    mock.app.manifest.bindings.push({module:tasks.protocol, fingerprint:'example-tasks', paths:['task'], permissions:['read','write']});
+    mock.app.manifest.bindings.push({
+      module: tasks.protocol,
+      fingerprint: 'example-tasks',
+      paths: ['task'],
+      permissions: ['read', 'write'],
+    });
     await page.goto(`/?view=apps&app=${mock.app.appId}&version=${mock.versionId}`);
-    await page.getByRole('button', {name:'Edit app', exact:true}).click();
-    const form = page.getByRole('dialog', {name:'Request changes to My watchlist'});
+    await page.getByRole('button', { name: 'Edit app', exact: true }).click();
+    const form = page.getByRole('dialog', { name: 'Request changes to My watchlist' });
     await expect(form.getByRole('button', { name: 'Update app' })).toBeDisabled();
     await form.getByRole('button', { name: '+ Collections' }).click();
-    await expect(form.getByRole('checkbox', {name:watchlist.label,exact:true})).toBeChecked();
-    await expect(form.getByRole('checkbox', {name:tasks.label,exact:true})).toBeChecked();
-    await form.getByRole('checkbox', {name:'Bookmarks',exact:true}).check();
+    await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
+    await expect(form.getByRole('checkbox', { name: tasks.label, exact: true })).toBeChecked();
+    await form.getByRole('checkbox', { name: 'Bookmarks', exact: true }).check();
     await form.getByRole('button', { name: 'Done', exact: true }).click();
     await form.getByLabel('What should change or improve?').fill('Add a ticker filter and include Bookmarks.');
     await form.getByText('Advanced options', { exact: true }).click();
@@ -699,11 +1073,14 @@ for (const access of ['existing', 'automatic', 'read-only']) {
     if (access === 'automatic') await form.getByRole('radio', { name: /Choose based on app features/ }).check();
     if (access === 'read-only') await form.getByRole('radio', { name: /Read only/ }).check();
     await form.getByRole('button', { name: 'Update app', exact: true }).click();
-    await expect(page.getByRole('article',{name:'App build'})).toContainText('Building your app');
+    await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
     const submitted = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
     const modules = [watchlist.protocol, tasks.protocol, appModules[2].protocol].sort();
     expect(submitted).toMatchObject({
-      appId: mock.app.appId, modules, interactive: 'auto', publish: false,
+      appId: mock.app.appId,
+      modules,
+      interactive: 'auto',
+      publish: false,
       revisionAccess: access === 'existing' ? 'keep' : access,
     });
     if (access === 'existing') expect(submitted.writeModules).toBeUndefined();
@@ -712,17 +1089,18 @@ for (const access of ['existing', 'automatic', 'read-only']) {
 }
 
 test('an app preview renders demo screenshots and keeps optional actions tucked away', async ({ page }, testInfo) => {
-  const mock = await mockWorkspace(page); await page.goto('/?view=apps');
-  const previewButton = page.getByRole('button', {name:'Preview app'});
+  const mock = await mockWorkspace(page);
+  await page.goto('/?view=apps');
+  const previewButton = page.getByRole('button', { name: 'Preview app' });
   await expect(previewButton).toBeVisible();
-  await page.screenshot({path:`/tmp/briand-app-library-${testInfo.project.name}.png`,fullPage:true});
+  await page.screenshot({ path: `/tmp/briand-app-library-${testInfo.project.name}.png`, fullPage: true });
   await previewButton.click();
   await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
   await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
   await expect(page.locator('iframe')).toHaveCount(0);
-  await expect(page.getByRole('button', {name:'Export source'})).toBeHidden();
-  await page.getByText('App options', {exact:true}).click();
-  await expect(page.getByRole('button', {name:'Export source'})).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Export source' })).toBeHidden();
+  await page.getByText('App options', { exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Export source' })).toBeVisible();
   await expect(page.getByLabel('Background refresh')).toHaveCount(0);
   expect(mock.requests.some(request => request.path.endsWith('/refresh-schedule'))).toBe(false);
   await page.keyboard.press('Escape');
@@ -737,7 +1115,9 @@ test('an app version without captured screenshots shows a clear empty state with
   await expect(page.locator('iframe')).toHaveCount(0);
 });
 
-test('an app preview renders desktop and mobile demo screenshots with viewport framing and external service disclosure', async ({ page }) => {
+test('an app preview renders desktop and mobile demo screenshots with viewport framing and external service disclosure', async ({
+  page,
+}) => {
   const { app, artifact, versionId } = await mockWorkspace(page);
   (app.manifest as { dataSources: unknown[] }).dataSources = [
     {
@@ -750,9 +1130,33 @@ test('an app preview renders desktop and mobile demo screenshots with viewport f
   ];
   artifact.files = [artifactFile('manifest.json', JSON.stringify(app.manifest))];
   artifact.previews = [
-    { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: desktopPreviewJpeg },
-    { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: mobilePreviewJpeg },
-    { id: 'desktop-map-view', caption: 'Desktop · Map View (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: desktopPreviewJpeg },
+    {
+      id: 'desktop-overview',
+      caption: 'Desktop · Overview (sample data)',
+      width: 1280,
+      height: 800,
+      viewport: 'desktop',
+      mimeType: 'image/jpeg',
+      data: desktopPreviewJpeg,
+    },
+    {
+      id: 'mobile-overview',
+      caption: 'Mobile · Overview (sample data)',
+      width: 390,
+      height: 844,
+      viewport: 'mobile',
+      mimeType: 'image/jpeg',
+      data: mobilePreviewJpeg,
+    },
+    {
+      id: 'desktop-map-view',
+      caption: 'Desktop · Map View (sample data)',
+      width: 1280,
+      height: 800,
+      viewport: 'desktop',
+      mimeType: 'image/jpeg',
+      data: desktopPreviewJpeg,
+    },
   ];
 
   await page.goto(`/?view=apps&app=${app.appId}&version=${versionId}`);
@@ -764,7 +1168,9 @@ test('an app preview renders desktop and mobile demo screenshots with viewport f
   await expect(page.locator('.app-screenshot-stage')).toHaveClass(/is-desktop/);
   await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
   await expect(page.getByText('External services used by this app')).toBeVisible();
-  await expect(page.getByText('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}')).toBeVisible();
+  await expect(
+    page.getByText('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'),
+  ).toBeVisible();
   await expect(page.getByText('display interactive map tiles')).toBeVisible();
 
   await page.getByRole('button', { name: 'Next screenshot' }).click();
@@ -780,95 +1186,227 @@ test('an app preview renders desktop and mobile demo screenshots with viewport f
   await expect(page.getByText('3 / 3')).toBeVisible();
 });
 
-
-test('capture review makes routine saving an explicit per-module choice',async({page})=>{
-  const mock=await mockWorkspace(page);
-  mock.reviews.push({schemaVersion:1,reviewId:'first-module-review',jobId:'capture-job',reason:'Review these fields before saving.',status:'pending',createdAt:date,updatedAt:date,candidate:{id:'candidate-1',module:STOCKS_PROTOCOL_URI,path:'watchlist',data:{name:'EXAMPLE'},confidence:0.99,evidence:{source:'site',sourceId:'message-1',excerpt:'Watch EXAMPLE.'}}});
+test('capture review makes routine saving an explicit per-module choice', async ({ page }) => {
+  const mock = await mockWorkspace(page);
+  mock.reviews.push({
+    schemaVersion: 1,
+    reviewId: 'first-module-review',
+    jobId: 'capture-job',
+    reason: 'Review these fields before saving.',
+    status: 'pending',
+    createdAt: date,
+    updatedAt: date,
+    candidate: {
+      id: 'candidate-1',
+      module: STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      data: { name: 'EXAMPLE' },
+      confidence: 0.99,
+      evidence: { source: 'site', sourceId: 'message-1', excerpt: 'Watch EXAMPLE.' },
+    },
+  });
   await page.goto('/?view=activity');
-  const card=page.getByRole('article',{name:'Save this watchlist to Stock Watchlists'});
-  await expect(card.getByText('EXAMPLE',{exact:true})).toBeVisible();
-  const optIn=card.getByRole('checkbox',{name:/Auto-save routine Stock Watchlists next time/});
+  const card = page.getByRole('article', { name: 'Save this watchlist to Stock Watchlists' });
+  await expect(card.getByText('EXAMPLE', { exact: true })).toBeVisible();
+  const optIn = card.getByRole('checkbox', { name: /Auto-save routine Stock Watchlists next time/ });
   await expect(optIn).not.toBeChecked();
   await optIn.check();
-  await card.getByRole('button',{name:'Save',exact:true}).click();
+  await card.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(card).toHaveCount(0);
-  const policy=mock.requests.findIndex(request=>request.path==='/api/background/policies'&&request.method==='POST');
-  const verdict=mock.requests.findIndex(request=>request.path==='/api/background/reviews'&&request.method==='POST');
-  expect(policy).toBeGreaterThan(-1);expect(verdict).toBeGreaterThan(policy);
-  expect(mock.requests[policy].body).toMatchObject({module:STOCKS_PROTOCOL_URI,mode:'automatic'});
-  expect(mock.requests[verdict].body.decisions).toEqual([{reviewId:'first-module-review',verdict:'approved',data:{name:'EXAMPLE'}}]);
+  const policy = mock.requests.findIndex(
+    request => request.path === '/api/background/policies' && request.method === 'POST',
+  );
+  const verdict = mock.requests.findIndex(
+    request => request.path === '/api/background/reviews' && request.method === 'POST',
+  );
+  expect(policy).toBeGreaterThan(-1);
+  expect(verdict).toBeGreaterThan(policy);
+  expect(mock.requests[policy].body).toMatchObject({ module: STOCKS_PROTOCOL_URI, mode: 'automatic' });
+  expect(mock.requests[verdict].body.decisions).toEqual([
+    { reviewId: 'first-module-review', verdict: 'approved', data: { name: 'EXAMPLE' } },
+  ]);
 });
 
-test('the Inbox asks only what you can answer there, once each, and its badge counts only those', async ({page}, testInfo) => {
-  const mock=await mockWorkspace(page,{granted:[APPS_PROTOCOL_URI,...appModules.map(module=>module.protocol)]});
+test('the Inbox asks only what you can answer there, once each, and its badge counts only those', async ({
+  page,
+}, testInfo) => {
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol)],
+  });
   mock.jobs.push(
-    {id:'job-share',kind:'apps.build',status:'waiting_review',title:'Build your app',stage:'waiting_review',createdAt:date,updatedAt:date,
-      result:{question:'To work, this app would share symbol from Stock Watchlists with quotes.example.com.',sharingApprovals:['key-1'],sharing:[{field:'symbol',collection:'Stock Watchlists',host:'quotes.example.com'}]}},
-    {id:'job-lapsed',kind:'assistant.turn',status:'waiting_permission',title:'Continue conversation',stage:'waiting_permission',createdAt:date,updatedAt:date,
-      error:{code:'NO_DELEGATED_SESSION',message:'Renew your wallet access to continue this job.'}},
-    {id:'job-saving',kind:'assistant.turn',status:'waiting_review',title:'Continue conversation',stage:'waiting_review',createdAt:date,updatedAt:date,
-      error:{code:'CAPTURE_REVIEW_REQUIRED',message:'1 records are waiting for your review.'},result:{reviewId:'task-1',reviewIds:['task-1']}},
-    {id:'job-broken',kind:'assistant.turn',status:'failed',title:'Continue conversation',stage:'failed',createdAt:date,updatedAt:date,error:{code:'EXECUTION_FAILED',message:'The model was unavailable.'}},
+    {
+      id: 'job-share',
+      kind: 'apps.build',
+      status: 'waiting_review',
+      title: 'Build your app',
+      stage: 'waiting_review',
+      createdAt: date,
+      updatedAt: date,
+      result: {
+        question: 'To work, this app would share symbol from Stock Watchlists with quotes.example.com.',
+        sharingApprovals: ['key-1'],
+        sharing: [{ field: 'symbol', collection: 'Stock Watchlists', host: 'quotes.example.com' }],
+      },
+    },
+    {
+      id: 'job-lapsed',
+      kind: 'assistant.turn',
+      status: 'waiting_permission',
+      title: 'Continue conversation',
+      stage: 'waiting_permission',
+      createdAt: date,
+      updatedAt: date,
+      error: { code: 'NO_DELEGATED_SESSION', message: 'Renew your wallet access to continue this job.' },
+    },
+    {
+      id: 'job-saving',
+      kind: 'assistant.turn',
+      status: 'waiting_review',
+      title: 'Continue conversation',
+      stage: 'waiting_review',
+      createdAt: date,
+      updatedAt: date,
+      error: { code: 'CAPTURE_REVIEW_REQUIRED', message: '1 records are waiting for your review.' },
+      result: { reviewId: 'task-1', reviewIds: ['task-1'] },
+    },
+    {
+      id: 'job-broken',
+      kind: 'assistant.turn',
+      status: 'failed',
+      title: 'Continue conversation',
+      stage: 'failed',
+      createdAt: date,
+      updatedAt: date,
+      error: { code: 'EXECUTION_FAILED', message: 'The model was unavailable.' },
+    },
   );
-  mock.reviews.push({schemaVersion:1,reviewId:'task-1',jobId:'job-saving',reason:'Automatic saving is not enabled for this module version.',status:'pending',createdAt:date,updatedAt:date,
-    candidate:{id:'task-1',module:tasks.protocol,path:'task',data:{title:'Renew passport'},confidence:0.99,evidence:{source:'site',sourceId:'m1',excerpt:'Remind me to renew my passport.'}}});
+  mock.reviews.push({
+    schemaVersion: 1,
+    reviewId: 'task-1',
+    jobId: 'job-saving',
+    reason: 'Automatic saving is not enabled for this module version.',
+    status: 'pending',
+    createdAt: date,
+    updatedAt: date,
+    candidate: {
+      id: 'task-1',
+      module: tasks.protocol,
+      path: 'task',
+      data: { title: 'Renew passport' },
+      confidence: 0.99,
+      evidence: { source: 'site', sourceId: 'm1', excerpt: 'Remind me to renew my passport.' },
+    },
+  });
   await page.goto('/?view=activity');
   await navigation(page);
   // Three things wait on you; the failure shows in Recent activity but cannot be cleared, so it is not counted.
   await expect(page.getByTestId('sidebar-inbox-count')).toHaveText('3');
-  await page.getByRole('navigation',{name:'Workspace'}).getByRole('button',{name:/^Inbox/}).click();
-  const waiting=page.locator('.activity-grouping').filter({has:page.getByRole('heading',{name:'Waiting for you'})});
-  await expect(page.getByRole('article',{name:'Save this task to Tasks'})).toBeVisible();
+  await page
+    .getByRole('navigation', { name: 'Workspace' })
+    .getByRole('button', { name: /^Inbox/ })
+    .click();
+  const waiting = page
+    .locator('.activity-grouping')
+    .filter({ has: page.getByRole('heading', { name: 'Waiting for you' }) });
+  await expect(page.getByRole('article', { name: 'Save this task to Tasks' })).toBeVisible();
   // The save shows once, as its record; no second, inert card for the same request.
   await expect(waiting.getByText('1 records are waiting for your review.')).toHaveCount(0);
-  const share=waiting.getByRole('region',{name:'Sharing decision'});
-  await expect(share.getByRole('heading',{name:'Share with quotes.example.com?'})).toBeVisible();
-  await expect(waiting.getByRole('textbox',{name:'App builder answer'})).toHaveCount(0);
+  const share = waiting.getByRole('region', { name: 'Sharing decision' });
+  await expect(share.getByRole('heading', { name: 'Share with quotes.example.com?' })).toBeVisible();
+  await expect(waiting.getByRole('textbox', { name: 'App builder answer' })).toHaveCount(0);
   await expect(waiting.getByRole('checkbox')).toHaveCount(0);
-  const lapsed=waiting.getByRole('article',{name:'Renew access for Continue conversation'});
-  await expect(lapsed.getByRole('heading',{name:'Refresh Briand’s wallet access'})).toBeVisible();
-  await waiting.screenshot({path:'/tmp/briand-inbox-waiting-' + testInfo.project.name + '.png'});
-  await lapsed.getByRole('button',{name:'Refresh and continue'}).click();
-  await expect.poll(()=>mock.requests.some(request=>request.path==='/api/background/jobs/job-lapsed/retry'&&request.method==='POST')).toBe(true);
+  const lapsed = waiting.getByRole('article', { name: 'Renew access for Continue conversation' });
+  await expect(lapsed.getByRole('heading', { name: 'Refresh Briand’s wallet access' })).toBeVisible();
+  await waiting.screenshot({ path: '/tmp/briand-inbox-waiting-' + testInfo.project.name + '.png' });
+  await lapsed.getByRole('button', { name: 'Refresh and continue' }).click();
+  await expect
+    .poll(() =>
+      mock.requests.some(
+        request => request.path === '/api/background/jobs/job-lapsed/retry' && request.method === 'POST',
+      ),
+    )
+    .toBe(true);
   // The worker got the browser's approval again before the request resumed.
-  const order=mock.requests.map(request=>request.method+' '+request.path);
+  const order = mock.requests.map(request => request.method + ' ' + request.path);
   expect(order.lastIndexOf('POST /api/background/session')).toBeGreaterThan(-1);
-  expect(order.lastIndexOf('POST /api/background/session')).toBeLessThan(order.indexOf('POST /api/background/jobs/job-lapsed/retry'));
-  await share.getByRole('button',{name:'Allow'}).click();
-  await expect.poll(()=>mock.requests.find(request=>request.path==='/api/background/jobs/job-share/answer')?.body).toEqual({answer:'Allow sharing.',approveSharing:true});
+  expect(order.lastIndexOf('POST /api/background/session')).toBeLessThan(
+    order.indexOf('POST /api/background/jobs/job-lapsed/retry'),
+  );
+  await share.getByRole('button', { name: 'Allow' }).click();
+  await expect
+    .poll(() => mock.requests.find(request => request.path === '/api/background/jobs/job-share/answer')?.body)
+    .toEqual({ answer: 'Allow sharing.', approveSharing: true });
 });
 
-test('one request saves its records together, skipping the ones left unticked',async({page})=>{
-  const bills='https://enbox.id/modules/bills/v1';
-  const mock=await mockWorkspace(page,{granted:[APPS_PROTOCOL_URI,...appModules.map(module=>module.protocol),bills]});
-  const bill=(id:string,payee:string,amount:string)=>({schemaVersion:1,reviewId:id,jobId:'bills-job',reason:'Automatic saving is not enabled for this module version. This change contains sensitive data.',status:'pending',createdAt:date,updatedAt:date,
-    candidate:{id,module:bills,path:'bill',data:{payee,amount:{amount,currency:'USD'},state:'due',recurrence:{frequency:'monthly'}},confidence:0.99,evidence:{source:'site',sourceId:'m1',excerpt:'Track rent at $3,350 a month and electricity at $125 a month.'}}});
-  mock.reviews.push(bill('rent','Rent','3350'),bill('power','Electricity','125'),bill('extra','Parking','80'));
+test('one request saves its records together, skipping the ones left unticked', async ({ page }) => {
+  const bills = 'https://enbox.id/modules/bills/v1';
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol), bills],
+  });
+  const bill = (id: string, payee: string, amount: string) => ({
+    schemaVersion: 1,
+    reviewId: id,
+    jobId: 'bills-job',
+    reason: 'Automatic saving is not enabled for this module version. This change contains sensitive data.',
+    status: 'pending',
+    createdAt: date,
+    updatedAt: date,
+    candidate: {
+      id,
+      module: bills,
+      path: 'bill',
+      data: { payee, amount: { amount, currency: 'USD' }, state: 'due', recurrence: { frequency: 'monthly' } },
+      confidence: 0.99,
+      evidence: {
+        source: 'site',
+        sourceId: 'm1',
+        excerpt: 'Track rent at $3,350 a month and electricity at $125 a month.',
+      },
+    },
+  });
+  mock.reviews.push(bill('rent', 'Rent', '3350'), bill('power', 'Electricity', '125'), bill('extra', 'Parking', '80'));
   await page.goto('/?view=activity');
-  const card=page.getByRole('article',{name:'Save 3 bills to Bills'});
+  const card = page.getByRole('article', { name: 'Save 3 bills to Bills' });
   await expect(card.getByText('Bills can hold private details, so Briand checks first.')).toBeVisible();
-  await expect(card.getByText('$3,350.00',{exact:true})).toBeVisible();
-  await expect(card.getByText('Monthly',{exact:true}).first()).toBeVisible();
+  await expect(card.getByText('$3,350.00', { exact: true })).toBeVisible();
+  await expect(card.getByText('Monthly', { exact: true }).first()).toBeVisible();
   await expect(card.getByText(/recordId|contextId/)).toHaveCount(0);
-  await card.getByRole('checkbox',{name:'Include Parking'}).uncheck();
-  await card.getByRole('button',{name:'Save 2 selected'}).click();
+  await card.getByRole('checkbox', { name: 'Include Parking' }).uncheck();
+  await card.getByRole('button', { name: 'Save 2 selected' }).click();
   await expect(card).toHaveCount(0);
-  const decisions=mock.requests.filter(request=>request.path==='/api/background/reviews'&&request.method==='POST');
+  const decisions = mock.requests.filter(
+    request => request.path === '/api/background/reviews' && request.method === 'POST',
+  );
   expect(decisions).toHaveLength(1);
-  expect(decisions[0].body.decisions.map((decision:any)=>[decision.reviewId,decision.verdict])).toEqual([['rent','approved'],['power','approved'],['extra','dismissed']]);
+  expect(decisions[0].body.decisions.map((decision: any) => [decision.reviewId, decision.verdict])).toEqual([
+    ['rent', 'approved'],
+    ['power', 'approved'],
+    ['extra', 'dismissed'],
+  ]);
 });
 
 test('Data shows watchlists by name and loads each one’s stocks when it is opened', async ({ page }, testInfo) => {
   await mockWorkspace(page);
   const requests: Array<string | null> = [];
-  await page.route(url => url.pathname === '/__dwn-test/protocols/stock-watchlists/records', route => {
-    const url = new URL(route.request().url());
-    const parent = url.searchParams.get('parentContextId');
-    const records = url.searchParams.get('path') === 'watchlist'
-      ? ['Research', 'Energy'].map((name, i) => ({ id: 'list' + i, contextId: 'list' + i, data: { name } }))
-      : (requests.push(parent), [{ id: 'ticker', contextId: parent + '/ticker', data: { symbol: parent === 'list0' ? 'GOOG' : 'NEE', state: 'watching' } }]);
-    return route.fulfill({ json: { records } });
-  });
+  await page.route(
+    url => url.pathname === '/__dwn-test/protocols/stock-watchlists/records',
+    route => {
+      const url = new URL(route.request().url());
+      const parent = url.searchParams.get('parentContextId');
+      const records =
+        url.searchParams.get('path') === 'watchlist'
+          ? ['Research', 'Energy'].map((name, i) => ({ id: 'list' + i, contextId: 'list' + i, data: { name } }))
+          : (requests.push(parent),
+            [
+              {
+                id: 'ticker',
+                contextId: parent + '/ticker',
+                data: { symbol: parent === 'list0' ? 'GOOG' : 'NEE', state: 'watching' },
+              },
+            ]);
+      return route.fulfill({ json: { records } });
+    },
+  );
   await page.goto('/?view=data');
   await page.getByLabel('Search module directory').fill('Stock');
   await page.getByRole('button', { name: /Stock Watchlist/ }).click();
@@ -883,15 +1421,17 @@ test('Data shows watchlists by name and loads each one’s stocks when it is ope
   await expect(page.getByText('NEE', { exact: true })).toBeVisible();
   expect(requests).toEqual(['list0', 'list1']);
   await expect(page.locator('.record-tree').getByText(/list0|contextId|record ID/i)).toHaveCount(0);
-  await page.screenshot({path:'/tmp/briand-directory-' + testInfo.project.name + '.png', fullPage: true});
+  await page.screenshot({ path: '/tmp/briand-directory-' + testInfo.project.name + '.png', fullPage: true });
   if (testInfo.project.name === 'mobile') {
-    await page.getByRole('button', {name:'All modules'}).click();
+    await page.getByRole('button', { name: 'All modules' }).click();
     await expect(page.getByLabel('Search module directory')).toBeFocused();
     await expect(page.getByLabel('Search module directory')).toHaveValue('Stock');
   }
 });
 
-test('the module structure is folded away, then explains each record type, its fields and sharing in plain words', async ({ page }) => {
+test('the module structure is folded away, then explains each record type, its fields and sharing in plain words', async ({
+  page,
+}) => {
   await mockWorkspace(page);
   await page.goto('/?view=data&module=stock-watchlists');
   const structure = page.getByRole('region', { name: 'How Stock Watchlists is organised' });
@@ -915,44 +1455,74 @@ test('the module structure is folded away, then explains each record type, its f
 test('Data reads a composed collection from its selected parent module', async ({ page }) => {
   await mockWorkspace(page);
   const reads: string[] = [];
-  await page.route(url => url.pathname.endsWith('/records') && url.pathname.startsWith('/__dwn-test/protocols/'), route => {
-    const url = new URL(route.request().url());
-    const path = url.searchParams.get('path');
-    reads.push([url.pathname, path, url.searchParams.get('parentContextId')].join(' '));
-    const records = path === 'item' ? [{id:'b1',contextId:'b1',data:{name:'Espresso Machine'}}] : [{id:'w1',data:{provider:'Acme Care'}}];
-    return route.fulfill({ json:{ records } });
-  });
+  await page.route(
+    url => url.pathname.endsWith('/records') && url.pathname.startsWith('/__dwn-test/protocols/'),
+    route => {
+      const url = new URL(route.request().url());
+      const path = url.searchParams.get('path');
+      reads.push([url.pathname, path, url.searchParams.get('parentContextId')].join(' '));
+      const records =
+        path === 'item'
+          ? [{ id: 'b1', contextId: 'b1', data: { name: 'Espresso Machine' } }]
+          : [{ id: 'w1', data: { provider: 'Acme Care' } }];
+      return route.fulfill({ json: { records } });
+    },
+  );
   await page.goto('/?view=data&module=warranties');
   await expect(page.getByText('Warranties is organised by item in Belongings')).toBeVisible();
-  await expect(page.getByRole('button', {name: /^Espresso Machine/})).toHaveAttribute('aria-expanded', 'true');
-  await expect(page.getByText('Acme Care', {exact: true})).toBeVisible();
-  expect(reads).toEqual(['/__dwn-test/protocols/belongings/records item ', '/__dwn-test/protocols/warranties/records item/warranty b1']);
+  await expect(page.getByRole('button', { name: /^Espresso Machine/ })).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByText('Acme Care', { exact: true })).toBeVisible();
+  expect(reads).toEqual([
+    '/__dwn-test/protocols/belongings/records item ',
+    '/__dwn-test/protocols/warranties/records item/warranty b1',
+  ]);
 });
 
-test('primary navigation preserves the chat draft and shows decisions before completed jobs', async ({ page }, testInfo) => {
+test('primary navigation preserves the chat draft and shows decisions before completed jobs', async ({
+  page,
+}, testInfo) => {
   const mock = await mockWorkspace(page);
   mock.jobs.push(
-    {id:'old',kind:'assistant.turn',status:'succeeded',title:'Weekend plan',stage:'completed',createdAt:date},
-    {id:'pending',kind:'apps.build',status:'waiting_review',title:'Choose a calendar',stage:'waiting_review',createdAt:date,result:{question:'Which calendar should the app use?'}},
+    {
+      id: 'old',
+      kind: 'assistant.turn',
+      status: 'succeeded',
+      title: 'Weekend plan',
+      stage: 'completed',
+      createdAt: date,
+    },
+    {
+      id: 'pending',
+      kind: 'apps.build',
+      status: 'waiting_review',
+      title: 'Choose a calendar',
+      stage: 'waiting_review',
+      createdAt: date,
+      result: { question: 'Which calendar should the app use?' },
+    },
   );
   await page.goto('/');
-  const message = page.getByRole('textbox', {name:'Message Briand'});
+  const message = page.getByRole('textbox', { name: 'Message Briand' });
   await message.fill('Draft before opening Activity');
-  const nav = page.getByRole('navigation', {name:'Workspace'});
+  const nav = page.getByRole('navigation', { name: 'Workspace' });
   await expect(nav).toHaveCount(1);
-  await nav.getByRole('button', {name:/^Inbox/}).click();
-  await expect(nav.getByRole('button', {name:/^Inbox/})).toHaveAttribute('aria-current', 'page');
+  await nav.getByRole('button', { name: /^Inbox/ }).click();
+  await expect(nav.getByRole('button', { name: /^Inbox/ })).toHaveAttribute('aria-current', 'page');
   const headings = page.locator('main').getByRole('heading', { level: 2 });
   await expect(headings.first()).toHaveText('Waiting for you');
-  await expect(page.getByRole('region', {name:'App question'}).getByText('Which calendar should the app use?')).toBeVisible();
-  await expect(page.getByRole('button', {name:'Stop background work'})).toBeHidden();
-  await page.screenshot({path:'/tmp/briand-actions-' + testInfo.project.name + '.png',fullPage:true});
-  await nav.getByRole('button', {name:'Chat'}).click();
+  await expect(
+    page.getByRole('region', { name: 'App question' }).getByText('Which calendar should the app use?'),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop background work' })).toBeHidden();
+  await page.screenshot({ path: '/tmp/briand-actions-' + testInfo.project.name + '.png', fullPage: true });
+  await nav.getByRole('button', { name: 'Chat' }).click();
   await expect(message).toHaveValue('Draft before opening Activity');
   expect(mock.requests.some(request => request.body?.kind === 'assistant.turn')).toBe(false);
 });
 
-test('a live change stream replaces polling: pushed jobs and reviews apply directly, and nothing polls while it is up', async ({ page }) => {
+test('a live change stream replaces polling: pushed jobs and reviews apply directly, and nothing polls while it is up', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   // Playwright route mocks cannot hold a response open, so a real local server streams the events.
   const clients = new Set<ServerResponse>();
@@ -963,12 +1533,15 @@ test('a live change stream replaces polling: pushed jobs and reviews apply direc
     req.on('close', () => clients.delete(res));
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route => route.continue({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream` }));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream` }),
+  );
   try {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
     await expect.poll(() => clients.size).toBe(1);
-    const jobReads = () => mock.requests.filter(request => request.path === '/api/background/jobs' && request.method === 'GET').length;
+    const jobReads = () =>
+      mock.requests.filter(request => request.path === '/api/background/jobs' && request.method === 'GET').length;
     await page.waitForTimeout(500);
     const before = jobReads();
     for (const res of clients) res.write('event: change\ndata: {"topic":"jobs"}\n\n');
@@ -979,18 +1552,46 @@ test('a live change stream replaces polling: pushed jobs and reviews apply direc
     expect(jobReads()).toBe(before + 1);
 
     // A change that carries its data is applied directly: no read of /jobs or /reviews.
-    const reads = () => mock.requests.filter(request => ['/api/background/jobs', '/api/background/reviews'].includes(request.path) && request.method === 'GET').length;
+    const reads = () =>
+      mock.requests.filter(
+        request =>
+          ['/api/background/jobs', '/api/background/reviews'].includes(request.path) && request.method === 'GET',
+      ).length;
     await page.goto('/?view=activity');
     await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
     await expect.poll(() => clients.size).toBe(1);
     await page.waitForTimeout(500);
     const settled = reads();
-    const job = { id: 'job-pushed', kind: 'capture.records', status: 'running', stage: 'capturing', title: 'Organize conversation data', createdAt: '2026-11-19T09:00:00Z', updatedAt: '2026-11-19T09:00:01Z' };
+    const job = {
+      id: 'job-pushed',
+      kind: 'capture.records',
+      status: 'running',
+      stage: 'capturing',
+      title: 'Organize conversation data',
+      createdAt: '2026-11-19T09:00:00Z',
+      updatedAt: '2026-11-19T09:00:01Z',
+    };
     for (const res of clients) res.write(`event: change\ndata: ${JSON.stringify({ jobs: [job], topic: 'jobs' })}\n\n`);
     await expect(page.getByText('Organize conversation data')).toBeVisible();
-    const review = { id: 'r1', reviewId: 'pushed-review', jobId: 'job-pushed', status: 'pending', reason: 'Review these fields.', createdAt: '2026-11-19T09:00:02Z',
-      candidate: { id: 'c1', module: watchlist.protocol, path: 'watchlist', data: { name: 'Pushed list' }, confidence: 0.9, ambiguous: false, evidence: { source: 'site', sourceId: 's', excerpt: 'Make a list called Pushed list' } } };
-    for (const res of clients) res.write(`event: change\ndata: ${JSON.stringify({ reviews: [review], topic: 'reviews' })}\n\n`);
+    const review = {
+      id: 'r1',
+      reviewId: 'pushed-review',
+      jobId: 'job-pushed',
+      status: 'pending',
+      reason: 'Review these fields.',
+      createdAt: '2026-11-19T09:00:02Z',
+      candidate: {
+        id: 'c1',
+        module: watchlist.protocol,
+        path: 'watchlist',
+        data: { name: 'Pushed list' },
+        confidence: 0.9,
+        ambiguous: false,
+        evidence: { source: 'site', sourceId: 's', excerpt: 'Make a list called Pushed list' },
+      },
+    };
+    for (const res of clients)
+      res.write(`event: change\ndata: ${JSON.stringify({ reviews: [review], topic: 'reviews' })}\n\n`);
     await expect(page.getByText('Pushed list').first()).toBeVisible();
     expect(reads()).toBe(settled);
   } finally {
@@ -999,13 +1600,21 @@ test('a live change stream replaces polling: pushed jobs and reviews apply direc
   }
 });
 
-test('Data lists installed collections first, most recently written on top, each with an Installed badge', async ({ page }) => {
-  await mockWorkspace(page, { granted: [APPS_PROTOCOL_URI, watchlist.protocol, tasks.protocol, appModules[7].protocol] });
+test('Data lists installed collections first, most recently written on top, each with an Installed badge', async ({
+  page,
+}) => {
+  await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, watchlist.protocol, tasks.protocol, appModules[7].protocol],
+  });
   await page.goto('/?view=data');
   const wallet = page.getByRole('group', { name: 'In your Enbox Node' }).getByRole('button');
   await expect(wallet).toHaveCount(3);
   const installed = await wallet.allInnerTexts();
-  expect(installed.map(text => text.match(/Tasks|Stock Watchlists|Belongings/)?.[0])).toEqual(['Tasks', 'Stock Watchlists', 'Belongings']);
+  expect(installed.map(text => text.match(/Tasks|Stock Watchlists|Belongings/)?.[0])).toEqual([
+    'Tasks',
+    'Stock Watchlists',
+    'Belongings',
+  ]);
   expect(installed.every(text => text.includes('Installed'))).toBe(true);
   expect(installed[0]).toMatch(/Updated .+ ago/);
   expect(installed[2]).toContain('No records yet');
@@ -1014,10 +1623,18 @@ test('Data lists installed collections first, most recently written on top, each
   expect(available.some(text => text.includes('Installed'))).toBe(false);
 });
 
-test('replies render GitHub-style tables, and a click in the chat pane focuses the composer on desktop only', async ({ page }, testInfo) => {
+test('replies render GitHub-style tables, and a click in the chat pane focuses the composer on desktop only', async ({
+  page,
+}, testInfo) => {
   const mock = await mockWorkspace(page);
   mock.records.conversation.push({ id: 'budget', title: 'Budget', createdAt: date, updatedAt: date });
-  mock.records.message.push({ id: 'budget-reply', conversationId: 'budget', role: 'assistant', content: '| Expense | Monthly |\n|---|---|\n| Rent | $3,350 |', createdAt: date });
+  mock.records.message.push({
+    id: 'budget-reply',
+    conversationId: 'budget',
+    role: 'assistant',
+    content: '| Expense | Monthly |\n|---|---|\n| Rent | $3,350 |',
+    createdAt: date,
+  });
   await page.goto('/?conversation=budget');
   await expect(page.getByRole('cell', { name: '$3,350' })).toBeVisible();
   const composer = page.getByRole('textbox', { name: 'Message Briand' });
@@ -1037,10 +1654,16 @@ test('collections are grouped by category, and platform modules are never offere
   const chips = page.getByRole('group', { name: 'Filter by category' });
   await chips.getByRole('button', { name: 'Food and shopping' }).click();
   await expect(chips.getByRole('button', { name: 'Food and shopping' })).toHaveAttribute('aria-pressed', 'true');
-  expect((await available.getByRole('button').allInnerTexts()).map(text => text.match(/Pantry|Recipes|\w+/g)?.find(word => word.length > 1)).sort()).toEqual(['Pantry', 'Recipes']);
+  expect(
+    (await available.getByRole('button').allInnerTexts())
+      .map(text => text.match(/Pantry|Recipes|\w+/g)?.find(word => word.length > 1))
+      .sort(),
+  ).toEqual(['Pantry', 'Recipes']);
   await expect(page.getByRole('group', { name: 'In your Enbox Node' })).toHaveCount(0);
   await chips.getByRole('button', { name: 'All' }).click();
-  await expect(page.getByRole('group', { name: 'In your Enbox Node' }).getByRole('button', { name: /Stock Watchlists/ })).toBeVisible();
+  await expect(
+    page.getByRole('group', { name: 'In your Enbox Node' }).getByRole('button', { name: /Stock Watchlists/ }),
+  ).toBeVisible();
 
   await page.goto('/?view=apps');
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
@@ -1053,14 +1676,48 @@ test('collections are grouped by category, and platform modules are never offere
 });
 
 test('a turn that saves to two collections is approved as one request', async ({ page }) => {
-  const bills = 'https://enbox.id/modules/bills/v1', budgets = 'https://enbox.id/modules/budgets/v1';
-  const mock = await mockWorkspace(page, { granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol), bills, budgets] });
-  const review = (id: string, module: string, path: string, data: object) => ({ schemaVersion: 1, reviewId: id, jobId: 'turn', reason: 'This change contains sensitive data.', status: 'pending', createdAt: date, updatedAt: date,
-    candidate: { id, module, path, data, confidence: 0.99, evidence: { source: 'site', sourceId: 'm1', excerpt: 'Keep track of my expenses.' } } });
+  const bills = 'https://enbox.id/modules/bills/v1',
+    budgets = 'https://enbox.id/modules/budgets/v1';
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol), bills, budgets],
+  });
+  const review = (id: string, module: string, path: string, data: object) => ({
+    schemaVersion: 1,
+    reviewId: id,
+    jobId: 'turn',
+    reason: 'This change contains sensitive data.',
+    status: 'pending',
+    createdAt: date,
+    updatedAt: date,
+    candidate: {
+      id,
+      module,
+      path,
+      data,
+      confidence: 0.99,
+      evidence: { source: 'site', sourceId: 'm1', excerpt: 'Keep track of my expenses.' },
+    },
+  });
   mock.reviews.push(
-    review('rent', bills, 'bill', { payee: 'Rent', amount: { amount: '3350', currency: 'USD' }, state: 'due', recurrence: { frequency: 'monthly' } }),
-    review('power', bills, 'bill', { payee: 'Electricity', amount: { amount: '125', currency: 'USD' }, state: 'due', recurrence: { frequency: 'monthly' } }),
-    review('food', budgets, 'budget', { name: 'Food', repeats: 'monthly', currency: 'USD', limit: { amount: '1200', currency: 'USD' } }));
+    review('rent', bills, 'bill', {
+      payee: 'Rent',
+      amount: { amount: '3350', currency: 'USD' },
+      state: 'due',
+      recurrence: { frequency: 'monthly' },
+    }),
+    review('power', bills, 'bill', {
+      payee: 'Electricity',
+      amount: { amount: '125', currency: 'USD' },
+      state: 'due',
+      recurrence: { frequency: 'monthly' },
+    }),
+    review('food', budgets, 'budget', {
+      name: 'Food',
+      repeats: 'monthly',
+      currency: 'USD',
+      limit: { amount: '1200', currency: 'USD' },
+    }),
+  );
   await page.goto('/?view=activity');
   const card = page.getByRole('article', { name: 'Save 2 bills and a budget' });
   await expect(card.getByText('These collections can hold private details, so Briand checks first.')).toBeVisible();
@@ -1068,52 +1725,107 @@ test('a turn that saves to two collections is approved as one request', async ({
   await expect(card.getByText('$1,200.00', { exact: true })).toBeVisible();
   await card.locator('footer').getByRole('button', { name: 'Save all 3' }).click();
   await expect(card).toHaveCount(0);
-  const decisions = mock.requests.filter(request => request.path === '/api/background/reviews' && request.method === 'POST');
+  const decisions = mock.requests.filter(
+    request => request.path === '/api/background/reviews' && request.method === 'POST',
+  );
   expect(decisions).toHaveLength(1);
   expect(decisions[0].body.decisions.map((decision: any) => decision.reviewId)).toEqual(['rent', 'power', 'food']);
 });
 
-test('a secondary wallet approval explains itself and works in this browser and by phone', async ({ page }, testInfo) => {
+test('a secondary wallet approval explains itself and works in this browser and by phone', async ({
+  page,
+}, testInfo) => {
   await mockWorkspace(page);
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   const mobile = testInfo.project.name === 'mobile';
-  const open = (via: 'browser' | 'phone') => page.evaluate(async ({ via, mobile }) => {
-    const w = window as any;
-    localStorage.removeItem('enbox:connect:sessionChoices');
-    localStorage.setItem('enbox:connect:lastChoice', JSON.stringify({ method: via, walletUrl: 'https://enbox-wallet.pages.dev' }));
-    const { requestWalletApproval } = await import('/src/WalletApprovalDialog.tsx' as string);
-    const result = { connectedDid: 'did:dht:owner', delegatePortableDid: { uri: 'did:jwk:delegate' }, delegateGrants: [], sessionRevocations: [] };
-    w.outcome = requestWalletApproval({
-      appName: 'Briand', appIcon: '/favicon.svg', walletUrl: 'https://enbox-wallet.pages.dev', relayWalletPath: '/connect/app',
-      permissionRequests: [{ moduleDefinition: { module: 'https://enbox.id/modules/stock-watchlists/v1' }, permissionScopes: [{ interface: 'Records', method: 'Read' }, { interface: 'Records', method: 'Write' }] }],
-      delegatePortableDid: { uri: 'did:jwk:delegate' }, expectedProviderDid: 'did:dht:owner', renewing: false,
-      added: ['https://enbox.id/modules/stock-watchlists/v1'], reason: { said: 'I’d like for you to track these stocks for me: XYZ, GOOG, TGT, KDP, and NFLX' },
-    }, {
-      isMobile: () => mobile, storage: localStorage, discoverConnectServerUrl: async () => 'https://relay.example',
-      runPopup: (options: unknown) => { w.popupOptions = options; return new Promise(resolve => { w.finishPopup = () => resolve(result); }); },
-      runRelay: async (options: any) => {
-        w.relayOptions = options;
-        options.onWalletUriReady({ walletUri: 'https://enbox-wallet.pages.dev/connect/app#request_uri=test', requestUri: 'test', expiresIn: 600 });
-        await new Promise(resolve => { w.claim = resolve; });
-        options.onClaimed();
-        await new Promise(resolve => { w.handshake = resolve; });
-        options.onVerificationReady([
-          { id: 0, emoji: '🦊', label: 'Fox' },
-          { id: 1, emoji: '🚀', label: 'Rocket' },
-          { id: 2, emoji: '🎸', label: 'Guitar' },
-        ]);
-        await new Promise(resolve => { w.approve = resolve; });
-        return result;
+  const open = (via: 'browser' | 'phone') =>
+    page.evaluate(
+      async ({ via, mobile }) => {
+        const w = window as any;
+        localStorage.removeItem('enbox:connect:sessionChoices');
+        localStorage.setItem(
+          'enbox:connect:lastChoice',
+          JSON.stringify({ method: via, walletUrl: 'https://enbox-wallet.pages.dev' }),
+        );
+        const { requestWalletApproval } = await import('/src/WalletApprovalDialog.tsx' as string);
+        const result = {
+          connectedDid: 'did:dht:owner',
+          delegatePortableDid: { uri: 'did:jwk:delegate' },
+          delegateGrants: [],
+          sessionRevocations: [],
+        };
+        w.outcome = requestWalletApproval(
+          {
+            appName: 'Briand',
+            appIcon: '/favicon.svg',
+            walletUrl: 'https://enbox-wallet.pages.dev',
+            relayWalletPath: '/connect/app',
+            permissionRequests: [
+              {
+                moduleDefinition: { module: 'https://enbox.id/modules/stock-watchlists/v1' },
+                permissionScopes: [
+                  { interface: 'Records', method: 'Read' },
+                  { interface: 'Records', method: 'Write' },
+                ],
+              },
+            ],
+            delegatePortableDid: { uri: 'did:jwk:delegate' },
+            expectedProviderDid: 'did:dht:owner',
+            renewing: false,
+            added: ['https://enbox.id/modules/stock-watchlists/v1'],
+            reason: { said: 'I’d like for you to track these stocks for me: XYZ, GOOG, TGT, KDP, and NFLX' },
+          },
+          {
+            isMobile: () => mobile,
+            storage: localStorage,
+            discoverConnectServerUrl: async () => 'https://relay.example',
+            runPopup: (options: unknown) => {
+              w.popupOptions = options;
+              return new Promise(resolve => {
+                w.finishPopup = () => resolve(result);
+              });
+            },
+            runRelay: async (options: any) => {
+              w.relayOptions = options;
+              options.onWalletUriReady({
+                walletUri: 'https://enbox-wallet.pages.dev/connect/app#request_uri=test',
+                requestUri: 'test',
+                expiresIn: 600,
+              });
+              await new Promise(resolve => {
+                w.claim = resolve;
+              });
+              options.onClaimed();
+              await new Promise(resolve => {
+                w.handshake = resolve;
+              });
+              options.onVerificationReady([
+                { id: 0, emoji: '🦊', label: 'Fox' },
+                { id: 1, emoji: '🚀', label: 'Rocket' },
+                { id: 2, emoji: '🎸', label: 'Guitar' },
+              ]);
+              await new Promise(resolve => {
+                w.approve = resolve;
+              });
+              return result;
+            },
+          },
+        ).then(
+          (value: any) => ({ connected: value?.connectedDid }),
+          (error: Error) => ({ error: error.message }),
+        );
       },
-    }).then((value: any) => ({ connected: value?.connectedDid }), (error: Error) => ({ error: error.message }));
-  }, { via, mobile });
+      { via, mobile },
+    );
 
   // In this browser: what is asked and why, then the wallet window.
   await open('browser');
   const dialog = page.getByRole('dialog', { name: 'Let Briand use Stock Watchlists' });
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByText('Briand would like to read and save records in Stock Watchlists.', { exact: false })).toBeVisible();
+  await expect(
+    dialog.getByText('Briand would like to read and save records in Stock Watchlists.', { exact: false }),
+  ).toBeVisible();
   await expect(dialog.getByText(/You asked.*track these stocks for me/)).toBeVisible();
   await expect(dialog.getByLabel('Can read and save')).toHaveText('ReadSave');
   await expect(dialog.getByText('New', { exact: true })).toBeVisible();
@@ -1122,20 +1834,37 @@ test('a secondary wallet approval explains itself and works in this browser and 
   await page.screenshot({ path: `/tmp/briand-approval-${testInfo.project.name}.png` });
   await dialog.getByRole('button', { name: 'Open Enbox Wallet' }).click();
   await expect(dialog.getByText(/Finish in the Enbox Wallet (window|tab)/)).toBeVisible();
-  expect(await page.evaluate(() => { const o = (window as any).popupOptions; return [o.requestType, o.expectedProviderDid, o.delegatePortableDid.uri, o.walletUrl]; }))
-    .toEqual(['refresh', 'did:dht:owner', 'did:jwk:delegate', 'https://enbox-wallet.pages.dev']);
+  expect(
+    await page.evaluate(() => {
+      const o = (window as any).popupOptions;
+      return [o.requestType, o.expectedProviderDid, o.delegatePortableDid.uri, o.walletUrl];
+    }),
+  ).toEqual(['refresh', 'did:dht:owner', 'did:jwk:delegate', 'https://enbox-wallet.pages.dev']);
   await page.evaluate(() => (window as any).finishPopup());
   await expect(dialog.getByText('Done. Briand can now use Stock Watchlists.')).toBeVisible();
   expect(await page.evaluate(() => (window as any).outcome)).toEqual({ connected: 'did:dht:owner' });
   await expect(dialog).toBeHidden();
   expect(JSON.parse(await page.evaluate(() => localStorage.getItem('enbox:connect:sessionChoices') ?? '[]'))).toEqual([
-    { delegateDid: 'did:jwk:delegate', providerDid: 'did:dht:owner', method: 'browser', walletUrl: 'https://enbox-wallet.pages.dev' }]);
+    {
+      delegateDid: 'did:jwk:delegate',
+      providerDid: 'did:dht:owner',
+      method: 'browser',
+      walletUrl: 'https://enbox-wallet.pages.dev',
+    },
+  ]);
 
   // By phone: a QR code to scan, then 3 pre-approval SAS symbols to match in the wallet.
   await open('phone');
-  await expect(dialog.getByRole('tab', { name: mobile ? 'QR code' : 'Your phone' })).toHaveAttribute('aria-selected', 'true');
+  await expect(dialog.getByRole('tab', { name: mobile ? 'QR code' : 'Your phone' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
   await expect(dialog.locator('.stage-qr-code svg')).toBeVisible();
-  if (mobile) await expect(dialog.getByRole('link', { name: 'Continue in Enbox Wallet' })).toHaveAttribute('href', /request_uri=test/);
+  if (mobile)
+    await expect(dialog.getByRole('link', { name: 'Continue in Enbox Wallet' })).toHaveAttribute(
+      'href',
+      /request_uri=test/,
+    );
   else await expect(dialog.getByText('Scan with your phone’s camera')).toBeVisible();
   await page.waitForTimeout(400);
   await page.screenshot({ path: `/tmp/briand-approval-phone-${testInfo.project.name}.png` });
@@ -1148,7 +1877,9 @@ test('a secondary wallet approval explains itself and works in this browser and 
   await expect(dialog.getByRole('list', { name: 'Verification symbols' })).toContainText('Guitar');
   await page.evaluate(() => (window as any).approve());
   await expect(dialog.getByText('Done. Briand can now use Stock Watchlists.')).toBeVisible();
-  expect(await page.evaluate(() => (window as any).relayOptions.walletUri)).toBe('https://enbox-wallet.pages.dev/connect/app');
+  expect(await page.evaluate(() => (window as any).relayOptions.walletUri)).toBe(
+    'https://enbox-wallet.pages.dev/connect/app',
+  );
   await expect(dialog).toBeHidden();
 
   // "Not now" cancels the way the SDK's modal does, so the waiting job can be declined.
@@ -1159,7 +1890,18 @@ test('a secondary wallet approval explains itself and works in this browser and 
 
 test('a running app build says what it is doing in plain words', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  mock.jobs.push({ id: 'job-build-1', kind: 'apps.build', status: 'running', title: 'Build your app', stage: 'writing_app', attempts: 1, maxAttempts: 3, createdAt: date, updatedAt: date, nextAttemptAt: date });
+  mock.jobs.push({
+    id: 'job-build-1',
+    kind: 'apps.build',
+    status: 'running',
+    title: 'Build your app',
+    stage: 'writing_app',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+  });
   await page.goto('/?view=activity');
   await expect(page.locator('.background-job')).toContainText('Working · Writing the app');
   // The app's own card carries the same line.
@@ -1171,7 +1913,9 @@ test('a running app build says what it is doing in plain words', async ({ page }
   await expect(page.getByRole('article', { name: 'App build' }).getByRole('status')).toHaveText('Building your app…');
 });
 
-test('Your apps updates running build repair progress and failures live over jobs stream and supports cancelling', async ({ page }) => {
+test('Your apps updates running build repair progress and failures live over jobs stream and supports cancelling', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   const clients = new Set<ServerResponse>();
   const server = createServer((req, res) => {
@@ -1181,7 +1925,9 @@ test('Your apps updates running build repair progress and failures live over job
     req.on('close', () => clients.delete(res));
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route => route.continue({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream` }));
+  await page.route('**/api/background/stream', route =>
+    route.continue({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream` }),
+  );
   try {
     const baseJob = {
       id: 'job-live-build',
@@ -1209,11 +1955,17 @@ test('Your apps updates running build repair progress and failures live over job
       stage: 'build_failed',
       updatedAt: '2026-11-15T00:00:05Z',
       completedAt: '2026-11-15T00:00:05Z',
-      error: { code: 'APP_BUILD_INVALID', message: 'Briand wrote this app but could not get it working after several fixes.' },
+      error: {
+        code: 'APP_BUILD_INVALID',
+        message: 'Briand wrote this app but could not get it working after several fixes.',
+      },
     };
     mock.jobs[0] = failedJob;
-    for (const res of clients) res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [failedJob] })}\n\n`);
-    await expect(card.getByRole('status')).toHaveText('Briand wrote this app but could not get it working after several fixes.');
+    for (const res of clients)
+      res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [failedJob] })}\n\n`);
+    await expect(card.getByRole('status')).toHaveText(
+      'Briand wrote this app but could not get it working after several fixes.',
+    );
     await expect(card.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
 
     // Push a running build back onto the stream and verify Cancel works directly from AppBuildCard.
@@ -1224,11 +1976,16 @@ test('Your apps updates running build repair progress and failures live over job
       updatedAt: '2026-11-15T00:00:10Z',
     };
     mock.jobs[0] = restartedJob;
-    for (const res of clients) res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [restartedJob] })}\n\n`);
+    for (const res of clients)
+      res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [restartedJob] })}\n\n`);
     await expect(card.getByRole('status')).toHaveText('Writing the app…');
     await card.getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(card.getByRole('status')).toHaveText('Build cancelled');
-    expect(mock.requests.some(request => request.path === '/api/background/jobs/job-live-build/cancel' && request.method === 'POST')).toBe(true);
+    expect(
+      mock.requests.some(
+        request => request.path === '/api/background/jobs/job-live-build/cancel' && request.method === 'POST',
+      ),
+    ).toBe(true);
   } finally {
     for (const res of clients) res.end();
     server.close();
@@ -1238,25 +1995,68 @@ test('Your apps updates running build repair progress and failures live over job
 test('a save that fails says why and unlocks, and pressing Save again sends it again', async ({ page }) => {
   const mock = await mockWorkspace(page);
   const conversation = { id: 'c-retry', title: 'Plan my week', createdAt: date, updatedAt: date };
-  const asked = { id: 'm-ask', conversationId: conversation.id, role: 'user', content: 'Remind me to call the dentist and renew my passport.', createdAt: date };
-  mock.records.conversation.push(conversation); mock.records.message.push(asked);
-  const turn: any = { id: 'job-turn', kind: 'assistant.turn', status: 'waiting_review', stage: 'waiting_review', title: 'Continue conversation', attempts: 1, maxAttempts: 3,
-    createdAt: date, updatedAt: date, nextAttemptAt: date, progress: { conversation, userMessage: asked } };
+  const asked = {
+    id: 'm-ask',
+    conversationId: conversation.id,
+    role: 'user',
+    content: 'Remind me to call the dentist and renew my passport.',
+    createdAt: date,
+  };
+  mock.records.conversation.push(conversation);
+  mock.records.message.push(asked);
+  const turn: any = {
+    id: 'job-turn',
+    kind: 'assistant.turn',
+    status: 'waiting_review',
+    stage: 'waiting_review',
+    title: 'Continue conversation',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    progress: { conversation, userMessage: asked },
+  };
   mock.jobs.push(turn);
-  const task = (id: string, title: string) => ({ schemaVersion: 1, reviewId: id, jobId: turn.id, reason: 'Automatic saving is not enabled for this module version.', status: 'pending', createdAt: date, updatedAt: date,
-    candidate: { id, module: tasks.protocol, path: 'task', data: { title, state: 'todo' }, confidence: 0.99, evidence: { source: 'site', sourceId: asked.id, excerpt: asked.content } } });
+  const task = (id: string, title: string) => ({
+    schemaVersion: 1,
+    reviewId: id,
+    jobId: turn.id,
+    reason: 'Automatic saving is not enabled for this module version.',
+    status: 'pending',
+    createdAt: date,
+    updatedAt: date,
+    candidate: {
+      id,
+      module: tasks.protocol,
+      path: 'task',
+      data: { title, state: 'todo' },
+      confidence: 0.99,
+      evidence: { source: 'site', sourceId: asked.id, excerpt: asked.content },
+    },
+  });
   mock.reviews.push(task('dentist', 'Call the dentist'), task('passport', 'Renew my passport'));
   // The first save meets a worker that does not answer, then a connection that drops. The third goes through.
   const failures: Array<'timeout' | 'dropped'> = ['timeout', 'dropped'];
   let sent = 0;
-  await page.route(url => url.pathname === '/api/background/reviews', async route => {
-    if (route.request().method() !== 'POST') return route.fallback();
-    sent++;
-    const failure = failures.shift();
-    if (failure === 'timeout') return route.fulfill({ status: 504, json: { error: 'Briand’s worker for your account did not answer in time. Try again.', code: 'WORKER_TIMEOUT' } });
-    if (failure === 'dropped') return route.abort('connectionreset');
-    return route.fallback();
-  });
+  await page.route(
+    url => url.pathname === '/api/background/reviews',
+    async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      sent++;
+      const failure = failures.shift();
+      if (failure === 'timeout')
+        return route.fulfill({
+          status: 504,
+          json: {
+            error: 'Briand’s worker for your account did not answer in time. Try again.',
+            code: 'WORKER_TIMEOUT',
+          },
+        });
+      if (failure === 'dropped') return route.abort('connectionreset');
+      return route.fallback();
+    },
+  );
   await page.goto('/');
   await navigation(page);
   await page.getByRole('button', { name: 'Plan my week', exact: true }).click();
@@ -1264,17 +2064,23 @@ test('a save that fails says why and unlocks, and pressing Save again sends it a
   const save = card.getByRole('button', { name: 'Save all 2' });
 
   await save.click();
-  await expect(card.getByRole('alert')).toHaveText('Briand’s worker for your account did not answer in time. Try again.');
+  await expect(card.getByRole('alert')).toHaveText(
+    'Briand’s worker for your account did not answer in time. Try again.',
+  );
   await expect(save).toBeEnabled();
   await expect(card.getByRole('checkbox').first()).toBeEnabled();
   // The reason belongs to the request, not to this copy of the card: when the request runs again and the card is
   // shown anew (or the same request is opened in the Inbox), it still says what went wrong.
   await navigation(page);
   await page.locator('nav .nav-button:visible').filter({ hasText: 'Inbox' }).first().click();
-  await expect(page.getByRole('article', { name: 'Save 2 tasks to Tasks' }).getByRole('alert')).toHaveText('Briand’s worker for your account did not answer in time. Try again.');
+  await expect(page.getByRole('article', { name: 'Save 2 tasks to Tasks' }).getByRole('alert')).toHaveText(
+    'Briand’s worker for your account did not answer in time. Try again.',
+  );
   await navigation(page);
   await page.getByRole('button', { name: 'Plan my week', exact: true }).click();
-  await expect(card.getByRole('alert')).toHaveText('Briand’s worker for your account did not answer in time. Try again.');
+  await expect(card.getByRole('alert')).toHaveText(
+    'Briand’s worker for your account did not answer in time. Try again.',
+  );
 
   // Pressing again is a new attempt, and a dropped connection is described in plain words.
   await save.click();
@@ -1286,28 +2092,72 @@ test('a save that fails says why and unlocks, and pressing Save again sends it a
   await save.click();
   await expect(card).toHaveCount(0);
   expect(sent).toBe(3);
-  await expect(page.getByRole('article', { name: 'Briand is working' }).getByRole('status')).toHaveText('Saving to Enbox');
+  await expect(page.getByRole('article', { name: 'Briand is working' }).getByRole('status')).toHaveText(
+    'Saving to Enbox',
+  );
 });
 
-test('a save request locks while it is being saved, and the chat shows the turn at work and then its reply', async ({ page }) => {
+test('a save request locks while it is being saved, and the chat shows the turn at work and then its reply', async ({
+  page,
+}) => {
   // Tasks is not granted yet, so saving goes through a wallet approval first.
-  const mock = await mockWorkspace(page, { granted: [APPS_PROTOCOL_URI, ...appModules.filter(module => module !== tasks).map(module => module.protocol)] });
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.filter(module => module !== tasks).map(module => module.protocol)],
+  });
   const conversation = { id: 'c-tasks', title: 'Plan my week', createdAt: date, updatedAt: date };
-  const asked = { id: 'm-ask', conversationId: conversation.id, role: 'user', content: 'Remind me to call the dentist and renew my passport.', createdAt: date };
-  mock.records.conversation.push(conversation); mock.records.message.push(asked);
-  const turn: any = { id: 'job-turn', kind: 'assistant.turn', status: 'waiting_review', stage: 'waiting_review', title: 'Continue conversation', attempts: 1, maxAttempts: 3,
-    createdAt: date, updatedAt: date, nextAttemptAt: date, progress: { conversation, userMessage: asked } };
+  const asked = {
+    id: 'm-ask',
+    conversationId: conversation.id,
+    role: 'user',
+    content: 'Remind me to call the dentist and renew my passport.',
+    createdAt: date,
+  };
+  mock.records.conversation.push(conversation);
+  mock.records.message.push(asked);
+  const turn: any = {
+    id: 'job-turn',
+    kind: 'assistant.turn',
+    status: 'waiting_review',
+    stage: 'waiting_review',
+    title: 'Continue conversation',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    progress: { conversation, userMessage: asked },
+  };
   mock.jobs.push(turn);
-  const task = (id: string, title: string) => ({ schemaVersion: 1, reviewId: id, jobId: turn.id, reason: 'Automatic saving is not enabled for this module version.', status: 'pending', createdAt: date, updatedAt: date,
-    candidate: { id, module: tasks.protocol, path: 'task', data: { title, state: 'todo' }, confidence: 0.99, evidence: { source: 'site', sourceId: asked.id, excerpt: asked.content } } });
+  const task = (id: string, title: string) => ({
+    schemaVersion: 1,
+    reviewId: id,
+    jobId: turn.id,
+    reason: 'Automatic saving is not enabled for this module version.',
+    status: 'pending',
+    createdAt: date,
+    updatedAt: date,
+    candidate: {
+      id,
+      module: tasks.protocol,
+      path: 'task',
+      data: { title, state: 'todo' },
+      confidence: 0.99,
+      evidence: { source: 'site', sourceId: asked.id, excerpt: asked.content },
+    },
+  });
   mock.reviews.push(task('dentist', 'Call the dentist'), task('passport', 'Renew my passport'));
   // Hold the save open, as a real one is while each record is written to the wallet.
   let release!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
-  await page.route(url => url.pathname === '/api/background/reviews', async route => {
-    if (route.request().method() === 'POST') await held;
-    return route.fallback();
+  const held = new Promise<void>(resolve => {
+    release = resolve;
   });
+  await page.route(
+    url => url.pathname === '/api/background/reviews',
+    async route => {
+      if (route.request().method() === 'POST') await held;
+      return route.fallback();
+    },
+  );
   await page.goto('/');
   await navigation(page);
   await page.getByRole('button', { name: 'Plan my week', exact: true }).click();
@@ -1337,11 +2187,24 @@ test('a save request locks while it is being saved, and the chat shows the turn 
   await expect(card).toHaveCount(0);
   const working = page.getByRole('article', { name: 'Briand is working' });
   await expect(working.getByRole('status')).toHaveText('Saving to Enbox');
-  expect(mock.requests.filter(request => request.path === '/api/background/reviews' && request.method === 'POST')).toHaveLength(1);
+  expect(
+    mock.requests.filter(request => request.path === '/api/background/reviews' && request.method === 'POST'),
+  ).toHaveLength(1);
 
   // Finished: the reply shows from the job at once, before the wallet's copy of the chat has it.
-  const reply = { id: 'm-reply', logicalId: `${turn.id}-assistant`, conversationId: conversation.id, role: 'assistant', content: 'Saved **both tasks** to Tasks.', createdAt: date };
-  Object.assign(turn, { status: 'succeeded', stage: 'completed', result: { conversation, userMessage: asked, assistantMessage: reply } });
+  const reply = {
+    id: 'm-reply',
+    logicalId: `${turn.id}-assistant`,
+    conversationId: conversation.id,
+    role: 'assistant',
+    content: 'Saved **both tasks** to Tasks.',
+    createdAt: date,
+  };
+  Object.assign(turn, {
+    status: 'succeeded',
+    stage: 'completed',
+    result: { conversation, userMessage: asked, assistantMessage: reply },
+  });
   await page.reload();
   await navigation(page);
   await page.getByRole('button', { name: 'Plan my week', exact: true }).click();
@@ -1350,33 +2213,49 @@ test('a save request locks while it is being saved, and the chat shows the turn 
   expect(mock.records.message.map((message: any) => message.id)).toEqual(['m-ask']);
 });
 
-test('app builder A/B variant selector stays hidden by default, activates via ?ab=, and submits the chosen variant', async ({ page }) => {
+test('app builder A/B variant selector stays hidden by default, activates via ?ab=, and submits the chosen variant', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   const variants = [
-    { id: 'hydrogen-qwen4', label: 'Gemini 4 Hydrogen + Qwen4 Max', appPlanning: 'google/gemini-4-hydrogen', appCode: 'qwen/qwen4-max' },
-    { id: 'inkling-small', label: 'Inkling 2 Small (plan + code)', appPlanning: 'thinkingmachines/inkling-2-small', appCode: 'thinkingmachines/inkling-2-small' },
+    {
+      id: 'hydrogen-qwen4',
+      label: 'Gemini 4 Hydrogen + Qwen4 Max',
+      appPlanning: 'google/gemini-4-hydrogen',
+      appCode: 'qwen/qwen4-max',
+    },
+    {
+      id: 'inkling-small',
+      label: 'Inkling 2 Small (plan + code)',
+      appPlanning: 'thinkingmachines/inkling-2-small',
+      appCode: 'thinkingmachines/inkling-2-small',
+    },
   ];
-  await page.route(url => url.pathname === '/api/status', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      authenticated: true,
-      principal: 'did:jwk:browser-delegate',
-      ownerDid: 'did:jwk:user',
-      expiresAt: '2099-01-01T00:00:00Z',
-      inferenceReady: true,
-      model: 'deepseek/deepseek-v4.1-flash-1017',
-      models: {
-        chat: 'deepseek/deepseek-v4.1-flash-1017',
-        catalog: 'deepseek/deepseek-v4.1-flash-1017',
-        appPlanning: 'google/gemini-4-hydrogen',
-        appCode: 'qwen/qwen4-max',
-        specialist: 'thinkingmachines/inkling-2-small',
-        webSearch: 'deepseek/deepseek-v4.1-flash-1017',
-      },
-      appModelVariants: variants,
-    }),
-  }));
+  await page.route(
+    url => url.pathname === '/api/status',
+    route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+          model: 'deepseek/deepseek-v4.1-flash-1017',
+          models: {
+            chat: 'deepseek/deepseek-v4.1-flash-1017',
+            catalog: 'deepseek/deepseek-v4.1-flash-1017',
+            appPlanning: 'google/gemini-4-hydrogen',
+            appCode: 'qwen/qwen4-max',
+            specialist: 'thinkingmachines/inkling-2-small',
+            webSearch: 'deepseek/deepseek-v4.1-flash-1017',
+          },
+          appModelVariants: variants,
+        }),
+      }),
+  );
 
   await page.goto('/?view=settings');
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
@@ -1397,21 +2276,33 @@ test('app builder A/B variant selector stays hidden by default, activates via ?a
   await expect(creatorSelect).toHaveValue('inkling-small');
   await form.getByRole('button', { name: 'Build app', exact: true }).click();
   await expect(form).toHaveCount(0);
-  await expect.poll(() => mock.requests.find(request => request.body?.kind === 'apps.build')?.body.input.modelVariant).toBe('inkling-small');
+  await expect
+    .poll(() => mock.requests.find(request => request.body?.kind === 'apps.build')?.body.input.modelVariant)
+    .toBe('inkling-small');
 
   await page.goto('/?ab=off&view=settings');
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   await expect(page.getByLabel('App builder A/B variant')).toHaveCount(0);
 });
 
-test('in-conversation feedback dialog sends traces to backend + saves local DWN receipt and ResponseDetails renders rich traces', async ({ page }) => {
+test('in-conversation feedback dialog sends traces to backend + saves local DWN receipt and ResponseDetails renders rich traces', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   const convId = 'conv-fb-1';
   const buildJobId = 'job-app-fb-1';
   mock.records.conversation.push({ id: convId, title: 'Calendar Event Feedback', createdAt: date, updatedAt: date });
   mock.records.message.push(
     { id: 'msg-u1', conversationId: convId, role: 'user', content: 'Build a calendar app', createdAt: date },
-    { id: 'msg-a1', conversationId: convId, role: 'assistant', content: 'I built your calendar app.', runId: 'turn-fb-1', appBuildJobIds: [buildJobId], createdAt: date },
+    {
+      id: 'msg-a1',
+      conversationId: convId,
+      role: 'assistant',
+      content: 'I built your calendar app.',
+      runId: 'turn-fb-1',
+      appBuildJobIds: [buildJobId],
+      createdAt: date,
+    },
   );
   mock.records.trace.push(
     {
@@ -1455,13 +2346,35 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
       status: 'completed',
       model: 'thinkingmachines/inkling-2-small',
       durationMs: 4200,
-      planningAttempts: [{ attempt: 1, startedAt: date, durationMs: 1200, model: 'thinkingmachines/inkling-2-small', outcome: 'planned' }],
-      codeAttempts: [{ attempt: 1, kind: 'initial', startedAt: date, durationMs: 2800, model: 'thinkingmachines/inkling-2-small', buildCheck: { ok: true } }],
+      planningAttempts: [
+        {
+          attempt: 1,
+          startedAt: date,
+          durationMs: 1200,
+          model: 'thinkingmachines/inkling-2-small',
+          outcome: 'planned',
+        },
+      ],
+      codeAttempts: [
+        {
+          attempt: 1,
+          kind: 'initial',
+          startedAt: date,
+          durationMs: 2800,
+          model: 'thinkingmachines/inkling-2-small',
+          buildCheck: { ok: true },
+        },
+      ],
       createdAt: date,
     },
   );
   mock.records.app.push({ id: 'app-rec-1', ...mock.app, buildJobId });
-  mock.records.appVersion.push({ id: 'ver-rec-1', appId: mock.app.appId, versionId: mock.versionId, source: { tsx: 'export default function App(){return null}', css: 'main{}' } });
+  mock.records.appVersion.push({
+    id: 'ver-rec-1',
+    appId: mock.app.appId,
+    versionId: mock.versionId,
+    source: { tsx: 'export default function App(){return null}', css: 'main{}' },
+  });
 
   await page.goto('/?conversation=' + encodeURIComponent(convId));
   await expect(page.getByText('I built your calendar app.')).toBeVisible();
@@ -1501,7 +2414,9 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   await expect(page.getByRole('button', { name: 'Thumbs down', exact: true })).toHaveAttribute('aria-pressed', 'true');
 });
 
-test('3-step AppCreator wizard walks through collections, dapp features & live data, and access summary cleanly', async ({ page }, testInfo) => {
+test('3-step AppCreator wizard walks through collections, dapp features & live data, and access summary cleanly', async ({
+  page,
+}, testInfo) => {
   const mock = await mockWorkspace(page);
   await page.goto('/?view=apps');
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
@@ -1556,11 +2471,15 @@ test('3-step AppCreator wizard walks through collections, dapp features & live d
   expect(submitted.publish).toBe(true);
   expect(submitted.modules).toEqual([tasks.protocol]);
   expect(submitted.request).toContain('Include summary KPIs and interactive charts.');
-  expect(submitted.request).toContain('External live data to include: https://quotes.example.com/daily, ECB currency exchange rates');
+  expect(submitted.request).toContain(
+    'External live data to include: https://quotes.example.com/daily, ECB currency exchange rates',
+  );
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test('AppCreator prioritizes wallet collections, explains why Continue is disabled, and keeps parent fix visible in sticky footer', async ({ page }) => {
+test('AppCreator prioritizes wallet collections, explains why Continue is disabled, and keeps parent fix visible in sticky footer', async ({
+  page,
+}) => {
   await mockWorkspace(page, { granted: [APPS_PROTOCOL_URI, watchlist.protocol] });
   await page.goto('/?view=apps');
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
@@ -1577,7 +2496,9 @@ test('AppCreator prioritizes wallet collections, explains why Continue is disabl
   await expect(watchlistCard.getByText('In wallet', { exact: true })).toBeVisible();
   const firstSectionLabel = await form.locator('.module-option-group').first().getAttribute('aria-label');
   expect(firstSectionLabel).toBe('Money');
-  await expect(form.getByRole('group', { name: 'Filter by category' }).getByRole('button', { name: /In wallet/ })).toBeVisible();
+  await expect(
+    form.getByRole('group', { name: 'Filter by category' }).getByRole('button', { name: /In wallet/ }),
+  ).toBeVisible();
 
   // Selecting a child collection keeps the required parent callout pinned in the sticky footer viewport.
   await form.getByRole('checkbox', { name: 'Warranties', exact: true }).check();
@@ -1675,7 +2596,9 @@ test('AppBuildCard presents structured post-analysis questions one at a time cle
   expect((answers[0] as any).answer).toContain('Additional notes: Keep compact on mobile.');
 });
 
-test('launched apps can be edited directly from Your apps library with added modules and access upgrade', async ({ page }) => {
+test('launched apps can be edited directly from Your apps library with added modules and access upgrade', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   const launchedApp = mock.app as any;
   launchedApp.status = 'published';
@@ -1708,18 +2631,23 @@ test('launched apps can be edited directly from Your apps library with added mod
 
   const submitted = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
   expect(submitted).toMatchObject({
-    appId: mock.app.appId, modules: [STOCKS_PROTOCOL_URI, tasks.protocol].sort(),
+    appId: mock.app.appId,
+    modules: [STOCKS_PROTOCOL_URI, tasks.protocol].sort(),
     request: 'Fix focus loss on modal inputs and integrate tasks.',
-    revisionAccess: 'allow-added', interactive: 'auto', publish: false,
+    revisionAccess: 'allow-added',
+    interactive: 'auto',
+    publish: false,
   });
   expect(submitted.writeModules).toBeUndefined();
 });
 
-test('screenshot-only app preview works under strict production CSP with zero iframes or violations', async ({ page }) => {
+test('screenshot-only app preview works under strict production CSP with zero iframes or violations', async ({
+  page,
+}) => {
   await mockWorkspace(page);
   await page.addInitScript(() => {
     (window as any).__cspViolations = [];
-    window.addEventListener('securitypolicyviolation', (e) => {
+    window.addEventListener('securitypolicyviolation', e => {
       (window as any).__cspViolations.push({
         blockedURI: e.blockedURI,
         violatedDirective: e.violatedDirective,
@@ -1727,15 +2655,19 @@ test('screenshot-only app preview works under strict production CSP with zero if
       });
     });
   });
-  await page.route(url => url.pathname === '/', async (route) => {
-    const response = await route.fetch();
-    const headers = {
-      ...response.headers(),
-      'x-frame-options': 'DENY',
-      'content-security-policy': "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: ws:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-    };
-    await route.fulfill({ response, headers });
-  });
+  await page.route(
+    url => url.pathname === '/',
+    async route => {
+      const response = await route.fetch();
+      const headers = {
+        ...response.headers(),
+        'x-frame-options': 'DENY',
+        'content-security-policy':
+          "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: ws:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+      };
+      await route.fulfill({ response, headers });
+    },
+  );
   let requestedPreviewIframe = false;
   page.on('request', req => {
     if (new URL(req.url()).pathname.includes('microapp-preview')) requestedPreviewIframe = true;
@@ -1749,7 +2681,8 @@ test('screenshot-only app preview works under strict production CSP with zero if
       text.includes('[vite]') ||
       text.includes('ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS') ||
       text.includes('status of 404')
-    ) return;
+    )
+      return;
     errors.push(`console: ${text}`);
   });
   await page.goto('/?view=apps');
@@ -1761,15 +2694,22 @@ test('screenshot-only app preview works under strict production CSP with zero if
   expect(errors).toEqual([]);
 });
 
-test('failed chat turns and failed background jobs offer Report issue with failure metadata, traces, and notes', async ({ page }) => {
+test('failed chat turns and failed background jobs offer Report issue with failure metadata, traces, and notes', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page);
   const convId = 'conv-fail-report-1';
   const failedTurnJobId = 'job-turn-fail-1';
   const standaloneJobId = 'job-standalone-fail-1';
   mock.records.conversation.push({ id: convId, title: 'Orlando Trip Itinerary', createdAt: date, updatedAt: date });
-  mock.records.message.push(
-    { id: 'msg-u-fail', logicalId: `${failedTurnJobId}-user`, conversationId: convId, role: 'user', content: 'Save these itinerary items for Orlando.', createdAt: date },
-  );
+  mock.records.message.push({
+    id: 'msg-u-fail',
+    logicalId: `${failedTurnJobId}-user`,
+    conversationId: convId,
+    role: 'user',
+    content: 'Save these itinerary items for Orlando.',
+    createdAt: date,
+  });
   mock.records.trace.push(
     {
       id: 'trace-fail-turn-1',
@@ -1781,7 +2721,11 @@ test('failed chat turns and failed background jobs offer Report issue with failu
       status: 'failed',
       model: 'deepseek/deepseek-v4.1-flash-1017',
       durationMs: 12000,
-      error: { code: 'EXECUTION_FAILED', message: 'DWN rate limit or transient failure', at: 'server/background-chat.ts:440' },
+      error: {
+        code: 'EXECUTION_FAILED',
+        message: 'DWN rate limit or transient failure',
+        at: 'server/background-chat.ts:440',
+      },
       rounds: [],
       createdAt: date,
     },
@@ -1811,7 +2755,10 @@ test('failed chat turns and failed background jobs offer Report issue with failu
       updatedAt: '2026-11-25T15:01:00Z',
       nextAttemptAt: '2026-11-25T15:01:00Z',
       completedAt: '2026-11-25T15:01:00Z',
-      error: { code: 'EXECUTION_FAILED', message: 'The background operation could not finish. It will retry when possible.' },
+      error: {
+        code: 'EXECUTION_FAILED',
+        message: 'The background operation could not finish. It will retry when possible.',
+      },
       progress: {
         conversation: { id: convId, title: 'Orlando Trip Itinerary' },
         userMessage: { id: 'msg-u-fail' },
@@ -1848,7 +2795,9 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   await expect(dialog.getByRole('button', { name: 'Something went wrong' })).toHaveAttribute('aria-pressed', 'true');
   await expect(dialog.getByText('1 traces · 1 jobs')).toBeVisible();
 
-  await dialog.getByLabel('What happened or what did you expect?').fill('Spun while saving itinerary items, failed twice.');
+  await dialog
+    .getByLabel('What happened or what did you expect?')
+    .fill('Spun while saving itinerary items, failed twice.');
   await dialog.getByRole('button', { name: 'Send to Briand' }).click();
   await expect(page.getByRole('dialog', { name: 'Feedback sent' })).toBeVisible();
   await page.getByRole('button', { name: 'Done', exact: true }).click();
@@ -1884,7 +2833,9 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   expect(feedbackPosts[1]!.body.traces.map((t: { traceId: string }) => t.traceId)).toContain(standaloneJobId);
 });
 
-test('Data tab shows installed and workspace-accessible collections in your Enbox Node with one-click access unlock', async ({ page }) => {
+test('Data tab shows installed and workspace-accessible collections in your Enbox Node with one-click access unlock', async ({
+  page,
+}) => {
   const contacts = appModules.find(module => module.id === 'contacts')!;
   const bookmarks = appModules.find(module => module.id === 'bookmarks')!;
   const belongings = appModules.find(module => module.id === 'belongings')!;
@@ -1911,16 +2862,18 @@ test('Data tab shows installed and workspace-accessible collections in your Enbo
     }
     return route.fulfill({ json: { ok: true } });
   });
-  await page.route('**/__dwn-test/protocols', route => route.fulfill({
-    json: {
-      protocols: [watchlist, tasks, bookmarks, contacts, belongings].map(module => ({
-        ...module,
-        authorized: unlocked.has(module.protocol),
-        installed: nodeInstalled.has(module.protocol),
-        ...(unlocked.has(module.protocol) && module.id === watchlist.id ? { lastWrite: date } : {}),
-      })),
-    },
-  }));
+  await page.route('**/__dwn-test/protocols', route =>
+    route.fulfill({
+      json: {
+        protocols: [watchlist, tasks, bookmarks, contacts, belongings].map(module => ({
+          ...module,
+          authorized: unlocked.has(module.protocol),
+          installed: nodeInstalled.has(module.protocol),
+          ...(unlocked.has(module.protocol) && module.id === watchlist.id ? { lastWrite: date } : {}),
+        })),
+      },
+    }),
+  );
 
   await page.goto('/?view=data');
   const inNodeGroup = page.getByRole('group', { name: 'In your Enbox Node' });
@@ -1963,21 +2916,32 @@ function decodeQrPng(pngPath: string): string {
   return out.trim();
 }
 
-async function captureThemeScreenshots(page: Page, name: string, projectName: string, target?: ReturnType<Page['locator']>) {
+async function captureThemeScreenshots(
+  page: Page,
+  name: string,
+  projectName: string,
+  target?: ReturnType<Page['locator']>,
+) {
   const dir = process.env.BRIAND_CAPTURE_SCREENSHOTS;
   if (!dir) return;
   mkdirSync(dir, { recursive: true });
   for (const theme of ['light', 'dark'] as const) {
-    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+    await page.evaluate(t => {
+      document.documentElement.dataset.theme = t;
+    }, theme);
     await page.waitForTimeout(120);
     const outPath = join(dir, `${name}-${projectName}-${theme}.png`);
     if (target) await target.screenshot({ path: outPath });
     else await page.screenshot({ path: outPath });
   }
-  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = 'light';
+  });
 }
 
-test('upgraded inline save receipt coalesces reads, masks sensitive rows, supports legacy fallback, and runs truthful tracked Undo', async ({ page }, testInfo) => {
+test('upgraded inline save receipt coalesces reads, masks sensitive rows, supports legacy fallback, and runs truthful tracked Undo', async ({
+  page,
+}, testInfo) => {
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI, BILLS_PROTOCOL_URI],
   });
@@ -2029,10 +2993,17 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     },
   ];
   let receiptsFetches = 0;
-  await page.route(url => url.pathname === '/api/background/receipts', route => {
-    receiptsFetches += 1;
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: receiptsList }) });
-  });
+  await page.route(
+    url => url.pathname === '/api/background/receipts',
+    route => {
+      receiptsFetches += 1;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ receipts: receiptsList }),
+      });
+    },
+  );
 
   const undoSubmissions: Array<{ operationId: string; idempotencyKey?: string }> = [];
   const authCalls: Array<{ modules?: string[]; access?: unknown }> = [];
@@ -2041,29 +3012,36 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     authCalls.push({ modules: body?.modules, access: body?.access });
     return route.fulfill({ json: { ok: true } });
   });
-  await page.route(url => url.pathname === '/api/background/jobs' && url.search === '', async route => {
-    if (route.request().method() === 'POST') {
-      const body = route.request().postDataJSON();
-      if (body?.kind === 'capture.undo') {
-        undoSubmissions.push({ operationId: body.input?.operationId, idempotencyKey: body.idempotencyKey });
-        const undoJob = {
-          id: `job-undo-${undoSubmissions.length}`,
-          kind: 'capture.undo',
-          status: 'running',
-          title: 'Undo saved record',
-          stage: 'undoing',
-          attempts: 1,
-          maxAttempts: 3,
-          createdAt: date,
-          updatedAt: date,
-          nextAttemptAt: date,
-        };
-        mock.jobs.unshift(undoJob);
-        return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job: undoJob }) });
+  await page.route(
+    url => url.pathname === '/api/background/jobs' && url.search === '',
+    async route => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body?.kind === 'capture.undo') {
+          undoSubmissions.push({ operationId: body.input?.operationId, idempotencyKey: body.idempotencyKey });
+          const undoJob = {
+            id: `job-undo-${undoSubmissions.length}`,
+            kind: 'capture.undo',
+            status: 'running',
+            title: 'Undo saved record',
+            stage: 'undoing',
+            attempts: 1,
+            maxAttempts: 3,
+            createdAt: date,
+            updatedAt: date,
+            nextAttemptAt: date,
+          };
+          mock.jobs.unshift(undoJob);
+          return route.fulfill({
+            status: 202,
+            contentType: 'application/json',
+            body: JSON.stringify({ job: undoJob }),
+          });
+        }
       }
-    }
-    return route.fallback();
-  });
+      return route.fallback();
+    },
+  );
 
   mock.records.conversation.push({ id: 'conv-receipts', title: 'Demo day schedule', createdAt: date, updatedAt: date });
   mock.records.message.push(
@@ -2199,57 +3177,71 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
   }
 });
 
-test('instant editable app ideas open AppCreator prefilled once and suppress delete-only or covered saves', async ({ page }) => {
+test('instant editable app ideas open AppCreator prefilled once and suppress delete-only or covered saves', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
   });
-  await page.route(url => url.pathname === '/api/background/apps', route =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps: [], suggestions: [] }) }),
-  );
-  await page.route(url => url.pathname === '/api/background/receipts', route =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        receipts: [
-          {
-            schemaVersion: 1,
-            operationId: 'op-ev-idea-1',
-            jobId: 'turn-ev-1',
-            module: EVENTS_PROTOCOL_URI,
-            path: 'event',
-            recordId: 'rec-ev-1',
-            operation: 'create',
-            after: { title: 'Private Secret Keynote', startsAt: '2026-12-17T10:00:00Z', location: 'Hall A' },
-            createdAt: date,
-          },
-        ],
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ apps: [], suggestions: [] }),
       }),
-    }),
+  );
+  await page.route(
+    url => url.pathname === '/api/background/receipts',
+    route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          receipts: [
+            {
+              schemaVersion: 1,
+              operationId: 'op-ev-idea-1',
+              jobId: 'turn-ev-1',
+              module: EVENTS_PROTOCOL_URI,
+              path: 'event',
+              recordId: 'rec-ev-1',
+              operation: 'create',
+              after: { title: 'Private Secret Keynote', startsAt: '2026-12-17T10:00:00Z', location: 'Hall A' },
+              createdAt: date,
+            },
+          ],
+        }),
+      }),
   );
   await page.route('**/__dwn-test/protocols', route =>
     route.fulfill({
       json: {
         protocols: [
           ...appModules.map(m => ({ ...m, authorized: true, installed: true, paths: m.paths.map(p => p.path) })),
-          { ...EVENTS_BUNDLE, protocol: EVENTS_PROTOCOL_URI, authorized: true, installed: true, paths: protocolPaths(EVENTS_BUNDLE).map(p => p.path) },
+          {
+            ...EVENTS_BUNDLE,
+            protocol: EVENTS_PROTOCOL_URI,
+            authorized: true,
+            installed: true,
+            paths: protocolPaths(EVENTS_BUNDLE).map(p => p.path),
+          },
         ],
       },
     }),
   );
 
   mock.records.conversation.push({ id: 'conv-ideas', title: 'Conference week', createdAt: date, updatedAt: date });
-  mock.records.message.push(
-    {
-      id: 'msg-ideas-save',
-      conversationId: 'conv-ideas',
-      role: 'assistant',
-      content: 'Saved your keynote.',
-      savedModules: [EVENTS_PROTOCOL_URI],
-      savedReceipts: [{ operationId: 'op-ev-idea-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
-      createdAt: date,
-    },
-  );
+  mock.records.message.push({
+    id: 'msg-ideas-save',
+    conversationId: 'conv-ideas',
+    role: 'assistant',
+    content: 'Saved your keynote.',
+    savedModules: [EVENTS_PROTOCOL_URI],
+    savedReceipts: [{ operationId: 'op-ev-idea-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
+    createdAt: date,
+  });
 
   await page.goto('/?conversation=conv-ideas');
   const card = page.locator('.inline-save-receipt-card');
@@ -2302,7 +3294,9 @@ test('instant editable app ideas open AppCreator prefilled once and suppress del
   await expect(page.getByRole('button', { name: 'Create app', exact: true })).toHaveCount(0);
 });
 
-test('truthful build progress, workflow_unverified held publication, and sample preview thumbnail stay consistent across Chat, Apps, and Inbox', async ({ page }, testInfo) => {
+test('truthful build progress, workflow_unverified held publication, and sample preview thumbnail stay consistent across Chat, Apps, and Inbox', async ({
+  page,
+}, testInfo) => {
   const mock = await mockWorkspace(page);
   const heldVerification = {
     status: 'workflow_unverified' as const,
@@ -2314,7 +3308,9 @@ test('truthful build progress, workflow_unverified held publication, and sample 
     requestedCheckIds: ['create-event'],
     executedCheckIds: ['create-event'],
     passedCheckIds: [],
-    failedChecks: [{ id: 'create-event', kind: 'target_not_found' as const, summary: 'Could not find "Add event" button.' }],
+    failedChecks: [
+      { id: 'create-event', kind: 'target_not_found' as const, summary: 'Could not find "Add event" button.' },
+    ],
     timedOut: false,
   };
 
@@ -2363,8 +3359,14 @@ test('truthful build progress, workflow_unverified held publication, and sample 
     status: 'preview',
     verification: heldVerification,
   };
-  await page.route(url => url.pathname === '/api/background/apps', route =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps: [heldApp], suggestions: [] }) }),
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ apps: [heldApp], suggestions: [] }),
+      }),
   );
   Object.assign(repairingJob, {
     status: 'succeeded',
@@ -2428,7 +3430,9 @@ test('truthful build progress, workflow_unverified held publication, and sample 
   });
 });
 
-test('Share app QR dialog defaults to sample data (?demo=1), switches to own wallet, decodes identically, and enforces draft/unpublished guards', async ({ page }, testInfo) => {
+test('Share app QR dialog defaults to sample data (?demo=1), switches to own wallet, decodes identically, and enforces draft/unpublished guards', async ({
+  page,
+}, testInfo) => {
   const mock = await mockWorkspace(page);
   const publishedUrl = 'https://events-demo.on.briand.app';
   const liveApp: any = {
@@ -2441,15 +3445,25 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
     publishedUrl,
   };
   let appsState: any[] = [liveApp];
-  await page.route(url => url.pathname === '/api/background/apps', route =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps: appsState, suggestions: [] }) }),
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ apps: appsState, suggestions: [] }),
+      }),
   );
 
   // Force clipboard writeText failure to verify manual copy fallback
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
-      value: { writeText: async () => { throw new Error('Clipboard denied'); } },
+      value: {
+        writeText: async () => {
+          throw new Error('Clipboard denied');
+        },
+      },
     });
   });
 
@@ -2517,12 +3531,16 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
     await expect(qrSurface).toHaveAttribute('data-share-url', 'https://events-demo.on.briand.app/');
 
     // Verify dark-mode QR is also independently decodable on solid light surface!
-    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'dark';
+    });
     await page.waitForTimeout(100);
     const walletQrPng = join(qrTmp, 'wallet-dark.png');
     await qrSurface.screenshot({ path: walletQrPng });
     expect(decodeQrPng(walletQrPng)).toBe('https://events-demo.on.briand.app/');
-    await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'light';
+    });
   } finally {
     rmSync(qrTmp, { recursive: true, force: true });
   }
@@ -2553,7 +3571,9 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
   await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
 });
 
-test('Undo preserves partial 202/503 admissions, awaits delayed update receipts for write access, surfaces waits/cancellations, and survives 50-job eviction', async ({ page }) => {
+test('Undo preserves partial 202/503 admissions, awaits delayed update receipts for write access, surfaces waits/cancellations, and survives 50-job eviction', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol)],
   });
@@ -2571,7 +3591,9 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
 
   // Delayed update receipt on initial load: clicking Undo must refresh/wait and request 'write' (NEVER 'delete').
   let releaseInitialReceipts!: () => void;
-  const initialReceiptsHeld = new Promise<void>(resolve => { releaseInitialReceipts = resolve; });
+  const initialReceiptsHeld = new Promise<void>(resolve => {
+    releaseInitialReceipts = resolve;
+  });
   let receiptsCall = 0;
   const receiptsPayload = [
     {
@@ -2599,11 +3621,18 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
       createdAt: date,
     },
   ];
-  await page.route(url => url.pathname === '/api/background/receipts', async route => {
-    receiptsCall += 1;
-    if (receiptsCall === 1) await initialReceiptsHeld;
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: receiptsPayload }) });
-  });
+  await page.route(
+    url => url.pathname === '/api/background/receipts',
+    async route => {
+      receiptsCall += 1;
+      if (receiptsCall === 1) await initialReceiptsHeld;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ receipts: receiptsPayload }),
+      });
+    },
+  );
 
   const walletConnects: any[] = [];
   await page.route('**/__dwn-test/wallet/connect', route => {
@@ -2615,44 +3644,58 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
   let failSecondUndoOnce = true;
   const undoReqs: Array<{ op: string; key?: string }> = [];
   const jobsById = new Map<string, any>();
-  await page.route(url => url.pathname === '/api/background/jobs' && url.search === '', async route => {
-    if (route.request().method() === 'POST') {
-      const body = route.request().postDataJSON();
-      if (body?.kind === 'capture.undo') {
-        const op = body.input?.operationId as string;
-        undoReqs.push({ op, key: body.requestId });
-        if (op === 'op-upd-2' && failSecondUndoOnce) {
-          failSecondUndoOnce = false;
-          return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Temporary 503' }) });
+  await page.route(
+    url => url.pathname === '/api/background/jobs' && url.search === '',
+    async route => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body?.kind === 'capture.undo') {
+          const op = body.input?.operationId as string;
+          undoReqs.push({ op, key: body.requestId });
+          if (op === 'op-upd-2' && failSecondUndoOnce) {
+            failSecondUndoOnce = false;
+            return route.fulfill({
+              status: 503,
+              contentType: 'application/json',
+              body: JSON.stringify({ error: 'Temporary 503' }),
+            });
+          }
+          const job = {
+            id: `job-undo-${undoReqs.length}`,
+            kind: 'capture.undo',
+            status: 'running',
+            title: 'Undo saved record',
+            stage: 'undoing',
+            attempts: 1,
+            maxAttempts: 3,
+            createdAt: date,
+            updatedAt: date,
+            nextAttemptAt: date,
+          };
+          jobsById.set(job.id, job);
+          mock.jobs.unshift(job);
+          return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job }) });
         }
-        const job = {
-          id: `job-undo-${undoReqs.length}`,
-          kind: 'capture.undo',
-          status: 'running',
-          title: 'Undo saved record',
-          stage: 'undoing',
-          attempts: 1,
-          maxAttempts: 3,
-          createdAt: date,
-          updatedAt: date,
-          nextAttemptAt: date,
-        };
-        jobsById.set(job.id, job);
-        mock.jobs.unshift(job);
-        return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job }) });
       }
-    }
-    if (route.request().method() === 'GET') {
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jobs: mock.jobs.slice(0, 50) }) });
-    }
-    return route.fallback();
-  });
-  await page.route(url => /^\/api\/background\/jobs\/job-undo-\d+$/.test(url.pathname), route => {
-    const id = new URL(route.request().url()).pathname.split('/').pop()!;
-    const job = jobsById.get(id);
-    if (!job) return route.fulfill({ status: 404, json: { error: 'Not found' } });
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ job }) });
-  });
+      if (route.request().method() === 'GET') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ jobs: mock.jobs.slice(0, 50) }),
+        });
+      }
+      return route.fallback();
+    },
+  );
+  await page.route(
+    url => /^\/api\/background\/jobs\/job-undo-\d+$/.test(url.pathname),
+    route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop()!;
+      const job = jobsById.get(id);
+      if (!job) return route.fulfill({ status: 404, json: { error: 'Not found' } });
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ job }) });
+    },
+  );
 
   mock.records.conversation.push({ id: 'conv-undo-edge', title: 'Update schedule', createdAt: date, updatedAt: date });
   mock.records.message.push({
@@ -2717,7 +3760,8 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
       error: { code: 'UNDO_RECORD_CHANGED', message: 'Updated Checklist changed elsewhere.' },
       updatedAt: '2026-11-15T00:03:00Z',
     });
-    for (const res of clients) res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [job1, job3] })}\n\n`);
+    for (const res of clients)
+      res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [job1, job3] })}\n\n`);
     await expect(card.getByRole('alert')).toContainText('Updated Checklist changed elsewhere.');
 
     // Push 55 unrelated jobs so /api/background/jobs (capped at 50) no longer includes job1 or job3!
@@ -2746,7 +3790,10 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
     // Clicking retry submits BOTH cancelled (job1) and failed (job3) with deterministic :retry:1 keys (no timestamp)!
     await card.getByRole('button', { name: 'Retry remaining undo' }).click();
     await expect.poll(() => undoReqs.length).toBe(5);
-    const retryKeys = undoReqs.slice(3).map(r => r.key).sort();
+    const retryKeys = undoReqs
+      .slice(3)
+      .map(r => r.key)
+      .sort();
     expect(retryKeys).toEqual(['undo:op-upd-1:retry:1', 'undo:op-upd-2:retry:1']);
   } finally {
     for (const res of clients) res.end();
@@ -2754,7 +3801,9 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
   }
 });
 
-test('overlapping SSE receipt invalidation queues one trailing refresh, and deleted apps revalidate on return and close open Share dialogs', async ({ page }) => {
+test('overlapping SSE receipt invalidation queues one trailing refresh, and deleted apps revalidate on return and close open Share dialogs', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
   });
@@ -2772,18 +3821,27 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
 
   // Part A: Delay initial receipts read; emit SSE change mid-flight -> stale first response MUST trigger ONE trailing refresh!
   let releaseFirstReceiptRead!: () => void;
-  const firstReceiptHeld = new Promise<void>(resolve => { releaseFirstReceiptRead = resolve; });
+  const firstReceiptHeld = new Promise<void>(resolve => {
+    releaseFirstReceiptRead = resolve;
+  });
   let receiptsCalls = 0;
   let receiptsData: any[] = [];
-  await page.route(url => url.pathname === '/api/background/receipts', async route => {
-    receiptsCalls += 1;
-    const callNo = receiptsCalls;
-    if (callNo === 1) {
-      await firstReceiptHeld;
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: [] }) });
-    }
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: receiptsData }) });
-  });
+  await page.route(
+    url => url.pathname === '/api/background/receipts',
+    async route => {
+      receiptsCalls += 1;
+      const callNo = receiptsCalls;
+      if (callNo === 1) {
+        await firstReceiptHeld;
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: [] }) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ receipts: receiptsData }),
+      });
+    },
+  );
 
   // Part B: Published app in chat; leave chat -> delete app -> return to chat -> Share hidden; also test live SSE close while open!
   const publishedUrl = 'https://live-recheck.on.briand.app';
@@ -2798,10 +3856,17 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
   };
   let appsState: any[] = [liveApp];
   let appsCalls = 0;
-  await page.route(url => url.pathname === '/api/background/apps', route => {
-    appsCalls += 1;
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps: appsState, suggestions: [] }) });
-  });
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    route => {
+      appsCalls += 1;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ apps: appsState, suggestions: [] }),
+      });
+    },
+  );
 
   mock.jobs.push({
     id: 'job-recheck-build',
@@ -2844,17 +3909,19 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
     await expect.poll(() => clients.size).toBe(1);
 
     // Emit SSE 'receipts' invalidation WHILE the first /receipts read is still in flight!
-    receiptsData = [{
-      schemaVersion: 1,
-      operationId: 'op-trail-1',
-      jobId: 'turn-trail',
-      module: EVENTS_PROTOCOL_URI,
-      path: 'event',
-      recordId: 'rec-trail-1',
-      operation: 'create',
-      after: { title: 'Trailing Refresh Event', startsAt: '2026-12-18T14:00:00Z', location: 'Room 204' },
-      createdAt: date,
-    }];
+    receiptsData = [
+      {
+        schemaVersion: 1,
+        operationId: 'op-trail-1',
+        jobId: 'turn-trail',
+        module: EVENTS_PROTOCOL_URI,
+        path: 'event',
+        recordId: 'rec-trail-1',
+        operation: 'create',
+        after: { title: 'Trailing Refresh Event', startsAt: '2026-12-18T14:00:00Z', location: 'Room 204' },
+        createdAt: date,
+      },
+    ];
     for (const res of clients) res.write('event: change\ndata: {"topic":"receipts"}\n\n');
     await page.waitForTimeout(60);
     releaseFirstReceiptRead();
@@ -2895,7 +3962,9 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
   }
 });
 
-test('unknown custom collections stay label-only even with event/task paths, and local dismissals & delete messages never mis-surface app ideas', async ({ page }) => {
+test('unknown custom collections stay label-only even with event/task paths, and local dismissals & delete messages never mis-surface app ideas', async ({
+  page,
+}) => {
   const CUSTOM_URI = 'https://custom.example/modules/secret-journal/v1';
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI, CUSTOM_URI],
@@ -2912,48 +3981,50 @@ test('unknown custom collections stay label-only even with event/task paths, and
     route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
   );
 
-  await page.route(url => url.pathname === '/api/background/receipts', route =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        receipts: [
-          {
-            schemaVersion: 1,
-            operationId: 'op-custom-ev',
-            jobId: 'turn-c',
-            module: CUSTOM_URI,
-            path: 'event',
-            recordId: 'rec-c1',
-            operation: 'create',
-            after: { title: 'SECRET-CUSTOM-EVENT', startsAt: '2026-12-17T10:00:00Z', location: 'PRIVATE-CLINIC' },
-            createdAt: date,
-          },
-          {
-            schemaVersion: 1,
-            operationId: 'op-custom-task',
-            jobId: 'turn-c',
-            module: CUSTOM_URI,
-            path: 'task',
-            recordId: 'rec-c2',
-            operation: 'create',
-            after: { title: 'SECRET-CUSTOM-TASK', dueOn: '2026-12-20' },
-            createdAt: date,
-          },
-          {
-            schemaVersion: 1,
-            operationId: 'op-ev-real',
-            jobId: 'turn-e',
-            module: EVENTS_PROTOCOL_URI,
-            path: 'event',
-            recordId: 'rec-e1',
-            operation: 'create',
-            after: { title: 'Public Meetup', startsAt: '2026-12-19T17:00:00Z', location: 'Civic Hall' },
-            createdAt: date,
-          },
-        ],
+  await page.route(
+    url => url.pathname === '/api/background/receipts',
+    route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          receipts: [
+            {
+              schemaVersion: 1,
+              operationId: 'op-custom-ev',
+              jobId: 'turn-c',
+              module: CUSTOM_URI,
+              path: 'event',
+              recordId: 'rec-c1',
+              operation: 'create',
+              after: { title: 'SECRET-CUSTOM-EVENT', startsAt: '2026-12-17T10:00:00Z', location: 'PRIVATE-CLINIC' },
+              createdAt: date,
+            },
+            {
+              schemaVersion: 1,
+              operationId: 'op-custom-task',
+              jobId: 'turn-c',
+              module: CUSTOM_URI,
+              path: 'task',
+              recordId: 'rec-c2',
+              operation: 'create',
+              after: { title: 'SECRET-CUSTOM-TASK', dueOn: '2026-12-20' },
+              createdAt: date,
+            },
+            {
+              schemaVersion: 1,
+              operationId: 'op-ev-real',
+              jobId: 'turn-e',
+              module: EVENTS_PROTOCOL_URI,
+              path: 'event',
+              recordId: 'rec-e1',
+              operation: 'create',
+              after: { title: 'Public Meetup', startsAt: '2026-12-19T17:00:00Z', location: 'Civic Hall' },
+              createdAt: date,
+            },
+          ],
+        }),
       }),
-    }),
   );
 
   // Server suggestion for Events + local dismissal stored in browser local state
@@ -2968,8 +4039,9 @@ test('unknown custom collections stay label-only even with event/task paths, and
     createdAt: date,
   };
   let appsPayload = { apps: [] as any[], suggestions: [eventsSuggestion], accessRequired: false };
-  await page.route(url => url.pathname === '/api/background/apps', route =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(appsPayload) }),
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(appsPayload) }),
   );
 
   mock.records.conversation.push({ id: 'conv-mask-ideas', title: 'Custom + Events', createdAt: date, updatedAt: date });
@@ -3044,7 +4116,9 @@ test('unknown custom collections stay label-only even with event/task paths, and
   }
 });
 
-test('evicted running Undo shows Retry immediately without SSE, Share rejects 503 and unpublished Open app, post-gap receipts refresh, and appContext running builds suppress duplicate ideas', async ({ page }) => {
+test('evicted running Undo shows Retry immediately without SSE, Share rejects 503 and unpublished Open app, post-gap receipts refresh, and appContext running builds suppress duplicate ideas', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
   });
@@ -3064,41 +4138,50 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
   let undoStatus: 'running' | 'failed' = 'running';
   let holdExactLookup = true;
   let releaseExactLookup!: () => void;
-  const exactLookupGate = new Promise<void>(resolve => { releaseExactLookup = resolve; });
+  const exactLookupGate = new Promise<void>(resolve => {
+    releaseExactLookup = resolve;
+  });
   let undoJobId = 'job-undo-evict-h';
   let recentJobs: any[] = [];
 
-  await page.route(url => url.pathname === '/api/background/jobs', route => {
-    if (route.request().method() === 'POST') {
-      const undoJob = {
-        id: undoJobId,
-        kind: 'workspace.undo',
-        status: 'running',
-        stage: 'running',
-        title: 'Undo saved item',
-        attempts: 1,
-        maxAttempts: 3,
-        createdAt: '2026-12-16T00:01:00Z',
-        updatedAt: '2026-12-16T00:01:00Z',
-        nextAttemptAt: '2026-12-16T00:01:00Z',
-      };
-      // Evict undoJob immediately behind 55 newer jobs on the next list read
-      recentJobs = Array.from({ length: 55 }, (_, i) => ({
-        id: `job-newer-${i}`,
-        kind: 'assistant.turn',
-        status: 'succeeded',
-        stage: 'completed',
-        title: `Newer ${i}`,
-        attempts: 1,
-        maxAttempts: 3,
-        createdAt: '2026-12-16T00:02:00Z',
-        updatedAt: '2026-12-16T00:02:00Z',
-        nextAttemptAt: '2026-12-16T00:02:00Z',
-      }));
-      return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job: undoJob }) });
-    }
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jobs: recentJobs }) });
-  });
+  await page.route(
+    url => url.pathname === '/api/background/jobs',
+    route => {
+      if (route.request().method() === 'POST') {
+        const undoJob = {
+          id: undoJobId,
+          kind: 'workspace.undo',
+          status: 'running',
+          stage: 'running',
+          title: 'Undo saved item',
+          attempts: 1,
+          maxAttempts: 3,
+          createdAt: '2026-12-16T00:01:00Z',
+          updatedAt: '2026-12-16T00:01:00Z',
+          nextAttemptAt: '2026-12-16T00:01:00Z',
+        };
+        // Evict undoJob immediately behind 55 newer jobs on the next list read
+        recentJobs = Array.from({ length: 55 }, (_, i) => ({
+          id: `job-newer-${i}`,
+          kind: 'assistant.turn',
+          status: 'succeeded',
+          stage: 'completed',
+          title: `Newer ${i}`,
+          attempts: 1,
+          maxAttempts: 3,
+          createdAt: '2026-12-16T00:02:00Z',
+          updatedAt: '2026-12-16T00:02:00Z',
+          nextAttemptAt: '2026-12-16T00:02:00Z',
+        }));
+        return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job: undoJob }) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ jobs: recentJobs }),
+      });
+    },
+  );
   await page.route(`**/api/background/jobs/${undoJobId}`, async route => {
     if (holdExactLookup) {
       holdExactLookup = false;
@@ -3119,7 +4202,9 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
           createdAt: '2026-12-16T00:01:00Z',
           updatedAt: '2026-12-16T00:05:00Z',
           nextAttemptAt: '2026-12-16T00:01:00Z',
-          ...(undoStatus === 'failed' ? { error: { code: 'UNDO_FAILED', message: 'DWN temporarily rejected undo.' } } : {}),
+          ...(undoStatus === 'failed'
+            ? { error: { code: 'UNDO_FAILED', message: 'DWN temporarily rejected undo.' } }
+            : {}),
         },
       }),
     });
@@ -3129,7 +4214,9 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
   let receiptsCalls = 0;
   let holdFirstReceipts = true;
   let releaseFirstReceipts!: () => void;
-  const firstReceiptsGate = new Promise<void>(resolve => { releaseFirstReceipts = resolve; });
+  const firstReceiptsGate = new Promise<void>(resolve => {
+    releaseFirstReceipts = resolve;
+  });
   let receiptsPayload: any[] = [
     {
       id: 'rec-h-1',
@@ -3143,16 +4230,23 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
       createdAt: date,
     },
   ];
-  await page.route(url => url.pathname === '/api/background/receipts', async route => {
-    receiptsCalls += 1;
-    const callNum = receiptsCalls;
-    if (callNum === 1 && holdFirstReceipts) {
-      holdFirstReceipts = false;
-      await firstReceiptsGate;
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: [] }) });
-    }
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: receiptsPayload }) });
-  });
+  await page.route(
+    url => url.pathname === '/api/background/receipts',
+    async route => {
+      receiptsCalls += 1;
+      const callNum = receiptsCalls;
+      if (callNum === 1 && holdFirstReceipts) {
+        holdFirstReceipts = false;
+        await firstReceiptsGate;
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: [] }) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ receipts: receiptsPayload }),
+      });
+    },
+  );
 
   const livePublishedApp = {
     ...mock.app,
@@ -3164,18 +4258,29 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     publishedUrl: 'https://recheck-share.on.briand.app',
   };
   let appsRouteMode: 'published' | '503' | 'unpublished' | 'deleted' = 'published';
-  await page.route(url => url.pathname === '/api/background/apps', route => {
-    if (appsRouteMode === '503') {
-      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Apps backend temporarily unavailable' }) });
-    }
-    const apps =
-      appsRouteMode === 'published'
-        ? [livePublishedApp]
-        : appsRouteMode === 'unpublished'
-          ? [{ ...livePublishedApp, status: 'preview', publishedVersion: undefined, publishedUrl: undefined }]
-          : [];
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps, suggestions: [], accessRequired: false }) });
-  });
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    route => {
+      if (appsRouteMode === '503') {
+        return route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Apps backend temporarily unavailable' }),
+        });
+      }
+      const apps =
+        appsRouteMode === 'published'
+          ? [livePublishedApp]
+          : appsRouteMode === 'unpublished'
+            ? [{ ...livePublishedApp, status: 'preview', publishedVersion: undefined, publishedUrl: undefined }]
+            : [];
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ apps, suggestions: [], accessRequired: false }),
+      });
+    },
+  );
 
   const publishedJob = {
     id: 'job-build-recheck-share',
@@ -3188,7 +4293,12 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     createdAt: date,
     updatedAt: date,
     nextAttemptAt: date,
-    result: { app: livePublishedApp, versionId: 'v-recheck-1', publicationRequested: true, publicationState: 'published' },
+    result: {
+      app: livePublishedApp,
+      versionId: 'v-recheck-1',
+      publicationRequested: true,
+      publicationState: 'published',
+    },
     publicationJob: {
       id: 'job-pub-recheck-share',
       kind: 'apps.publish',
@@ -3201,7 +4311,10 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
       updatedAt: date,
       nextAttemptAt: date,
       appContext: { buildJobId: 'job-build-recheck-share' },
-      result: { app: livePublishedApp, publication: { url: 'https://recheck-share.on.briand.app', deploymentId: 'dep-1', publishedAt: date } },
+      result: {
+        app: livePublishedApp,
+        publication: { url: 'https://recheck-share.on.briand.app', deploymentId: 'dep-1', publishedAt: date },
+      },
     },
   };
   const activeContextBuild = {
@@ -3312,7 +4425,9 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
   }
 });
 
-test('Apps page trailing 503 during Share refuses stale QR while preserving library list, and deleted chat draft hides Edit, Publish, and thumbnail across dialog close and reload', async ({ page }) => {
+test('Apps page trailing 503 during Share refuses stale QR while preserving library list, and deleted chat draft hides Edit, Publish, and thumbnail across dialog close and reload', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
   });
@@ -3351,27 +4466,36 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
   let holdAtFetch = -1;
   let fail503AtFetch = -1;
   let releaseHeldAppsRead!: () => void;
-  const heldAppsGate = new Promise<void>(resolve => { releaseHeldAppsRead = resolve; });
+  const heldAppsGate = new Promise<void>(resolve => {
+    releaseHeldAppsRead = resolve;
+  });
   let draftDeleted = false;
 
-  await page.route(url => url.pathname === '/api/background/apps', async route => {
-    appsFetchCount += 1;
-    const n = appsFetchCount;
-    if (n === holdAtFetch) {
-      holdAtFetch = -1;
-      await heldAppsGate;
-    }
-    if (n === fail503AtFetch) {
-      fail503AtFetch = -1;
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    async route => {
+      appsFetchCount += 1;
+      const n = appsFetchCount;
+      if (n === holdAtFetch) {
+        holdAtFetch = -1;
+        await heldAppsGate;
+      }
+      if (n === fail503AtFetch) {
+        fail503AtFetch = -1;
+        return route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Apps backend temporarily unavailable' }),
+        });
+      }
+      const apps = draftDeleted ? [livePublished] : [livePublished, liveDraft];
       return route.fulfill({
-        status: 503,
+        status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ error: 'Apps backend temporarily unavailable' }),
+        body: JSON.stringify({ apps, suggestions: [], accessRequired: false }),
       });
-    }
-    const apps = draftDeleted ? [livePublished] : [livePublished, liveDraft];
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ apps, suggestions: [], accessRequired: false }) });
-  });
+    },
+  );
 
   const draftBuildJob = {
     id: 'job-draft-del-1',
@@ -3387,7 +4511,12 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
     result: { app: liveDraft, versionId: 'v-draft-1', publicationRequested: false, publicationState: 'not_requested' },
   };
   mock.jobs.push(draftBuildJob);
-  mock.records.conversation.push({ id: 'conv-draft-del', title: 'Draft delete test', createdAt: date, updatedAt: date });
+  mock.records.conversation.push({
+    id: 'conv-draft-del',
+    title: 'Draft delete test',
+    createdAt: date,
+    updatedAt: date,
+  });
   mock.records.message.push({
     id: 'msg-draft-del',
     conversationId: 'conv-draft-del',
@@ -3444,7 +4573,9 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
     await expect(draftCard.getByRole('status').first()).toContainText('App deleted');
 
     await page.reload();
-    const draftCardReloaded = page.getByRole('article', { name: 'App build' }).filter({ hasText: 'Chat Draft Delete App' });
+    const draftCardReloaded = page
+      .getByRole('article', { name: 'App build' })
+      .filter({ hasText: 'Chat Draft Delete App' });
     await expect(draftCardReloaded.getByRole('status').first()).toContainText('App deleted');
     await expect(draftCardReloaded.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
     await expect(draftCardReloaded.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
@@ -3454,7 +4585,9 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
   }
 });
 
-test('Finding #11: module proposal editor guards revision conflicts without overwriting another tab and supports enum options', async ({ page }) => {
+test('Finding #11: module proposal editor guards revision conflicts without overwriting another tab and supports enum options', async ({
+  page,
+}) => {
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol)],
   });
@@ -3505,7 +4638,14 @@ test('Finding #11: module proposal editor guards revision conflicts without over
     proposalHash,
     contractHash,
     whyExistingFallShort: 'Bookmarks only keep URLs.',
-    alternatives: [{ module: 'https://enbox.id/modules/bookmarks/v1', label: 'Bookmarks', whyInsufficient: 'Links only.', lostInformation: ['seeing'] }],
+    alternatives: [
+      {
+        module: 'https://enbox.id/modules/bookmarks/v1',
+        label: 'Bookmarks',
+        whyInsufficient: 'Links only.',
+        lostInformation: ['seeing'],
+      },
+    ],
     types: [
       {
         name: 'target',
@@ -3555,7 +4695,14 @@ test('Finding #11: module proposal editor guards revision conflicts without over
         proposal: summary,
         revision: summary.revision,
         draft: makeDraft(summary.title),
-        bundle: { id: 'custom_tele', label: summary.title, description: summary.purpose, source: 'imported', definition: { module: moduleUri, published: false, types: {}, structure: {} }, schemas: {} },
+        bundle: {
+          id: 'custom_tele',
+          label: summary.title,
+          description: summary.purpose,
+          source: 'imported',
+          definition: { module: moduleUri, published: false, types: {}, structure: {} },
+          schemas: {},
+        },
         proposalHash: summary.proposalHash,
         contractHash: summary.contractHash,
       }),
@@ -3586,7 +4733,11 @@ test('Finding #11: module proposal editor guards revision conflicts without over
     // 2. Another tab updates the job to rev 2 via SSE while editor stays mounted!
     currentRev = 2;
     const rev2Job = makeJob(rev2Summary);
-    mock.jobs.splice(mock.jobs.findIndex(j => j.id === 'job-finding11-1'), 1, rev2Job);
+    mock.jobs.splice(
+      mock.jobs.findIndex(j => j.id === 'job-finding11-1'),
+      1,
+      rev2Job,
+    );
     for (const res of clients) {
       res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', detail: { jobs: [rev2Job] } })}\n\n`);
     }

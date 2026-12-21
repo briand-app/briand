@@ -121,7 +121,9 @@ export async function collectWorkspaceSnapshot(page: Page): Promise<{
       const baseText = (visibleRoot.innerText || visibleRoot.textContent || '').replace(/\s+/g, ' ').trim();
       if (baseText) textParts.push(baseText);
 
-      for (const el of Array.from(visibleRoot.querySelectorAll<HTMLElement>('[aria-label], [title], input, textarea, select'))) {
+      for (const el of Array.from(
+        visibleRoot.querySelectorAll<HTMLElement>('[aria-label], [title], input, textarea, select'),
+      )) {
         if (el.closest('#runtime-dock') || el.closest('[hidden]')) continue;
         const style = getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
@@ -151,7 +153,11 @@ export async function collectWorkspaceSnapshot(page: Page): Promise<{
         }
       }
 
-      for (const ctrl of Array.from(visibleRoot.querySelectorAll<HTMLElement>('[aria-selected], [aria-pressed], [aria-checked], [aria-expanded], dialog[open], [role="dialog"], form'))) {
+      for (const ctrl of Array.from(
+        visibleRoot.querySelectorAll<HTMLElement>(
+          '[aria-selected], [aria-pressed], [aria-checked], [aria-expanded], dialog[open], [role="dialog"], form',
+        ),
+      )) {
         if (ctrl.closest('#runtime-dock') || ctrl.closest('[hidden]')) continue;
         const style = getComputedStyle(ctrl);
         if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
@@ -160,13 +166,18 @@ export async function collectWorkspaceSnapshot(page: Page): Promise<{
 
         const tag = ctrl.tagName.toLowerCase();
         const role = ctrl.getAttribute('role') || tag;
-        const label = (ctrl.getAttribute('aria-label') || ctrl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+        const label = (ctrl.getAttribute('aria-label') || ctrl.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 32);
         const flags = [
           ctrl.getAttribute('aria-selected'),
           ctrl.getAttribute('aria-pressed'),
           ctrl.getAttribute('aria-checked'),
           ctrl.getAttribute('aria-expanded'),
-        ].filter(Boolean).join(',');
+        ]
+          .filter(Boolean)
+          .join(',');
         stateParts.push(`${role}:${label}:${flags}`);
       }
 
@@ -204,9 +215,16 @@ export async function collectWorkspaceSnapshot(page: Page): Promise<{
     try {
       const parsed = JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]');
       if (Array.isArray(parsed)) {
-        demoWriteLog = parsed.filter(
-          (item): item is DemoWriteLogEntry =>
-            Boolean(item && typeof item === 'object' && (item.operation === 'create' || item.operation === 'update' || item.operation === 'delete') && typeof item.module === 'string' && typeof item.path === 'string' && item.data && typeof item.data === 'object'),
+        demoWriteLog = parsed.filter((item): item is DemoWriteLogEntry =>
+          Boolean(
+            item &&
+              typeof item === 'object' &&
+              (item.operation === 'create' || item.operation === 'update' || item.operation === 'delete') &&
+              typeof item.module === 'string' &&
+              typeof item.path === 'string' &&
+              item.data &&
+              typeof item.data === 'object',
+          ),
         );
       }
     } catch {
@@ -253,193 +271,214 @@ async function markMatchingTarget(
   token: string,
   role?: AppRuntimeClickRole | AppRuntimeElementRole,
 ): Promise<ResolvedTarget> {
-  return page.evaluate(({ mode: resolveMode, needle, markerToken, requestedRole, attr }) => {
-    for (const prev of Array.from(document.querySelectorAll(`[${attr}]`))) {
-      prev.removeAttribute(attr);
-    }
-
-    const app = document.getElementById('app');
-    if (!app || app.hidden) return { found: false, available: [] };
-
-    const needleNorm = needle.toLowerCase().replace(/\s+/g, ' ').trim();
-    const needleWords = needleNorm.split(/[^a-z0-9]+/).filter(w => w.length >= 2);
-
-    let selector: string;
-    if (resolveMode === 'click') {
-      selector = 'button, [role="tab"], [role="button"], [role="menuitem"], a, summary, input[type="submit"], input[type="button"], [role="switch"], [role="checkbox"], input[type="checkbox"], input[type="radio"]';
-    } else if (resolveMode === 'fill') {
-      selector = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]), textarea, select';
-    } else if (resolveMode === 'select') {
-      selector = 'select, [role="combobox"]';
-    } else if (resolveMode === 'toggle') {
-      selector = 'input[type="checkbox"], input[type="radio"], [role="switch"], [role="checkbox"], button[aria-pressed], button';
-    } else {
-      selector = 'button, [role="tab"], [role="button"], [role="dialog"], dialog[open], form, h1, h2, h3, h4, [role="heading"], section, article, a, label';
-    }
-
-    const candidates: HTMLElement[] = [];
-    for (const el of Array.from(app.querySelectorAll<HTMLElement>(selector))) {
-      if (el.closest('#runtime-dock') || el.closest('[hidden]')) continue;
-      const style = getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 4 || rect.height < 4) continue;
-      if ((el as HTMLButtonElement).disabled && resolveMode !== 'element') continue;
-      if (el.getAttribute('aria-disabled') === 'true' && resolveMode !== 'element') continue;
-      candidates.push(el);
-    }
-
-    const hasOpenModalOrForm = Boolean(app.querySelector('[role="dialog"], dialog[open], form'));
-    const allLabels = Array.from(app.querySelectorAll<HTMLLabelElement>('label[for]'));
-    const available: string[] = [];
-    const seenAvailable = new Set<string>();
-    let best: { el: HTMLElement; score: number; label: string } | undefined;
-
-    for (const el of candidates) {
-      const parts: string[] = [];
-      const ariaLabel = el.getAttribute('aria-label');
-      if (ariaLabel) parts.push(ariaLabel);
-      const labelledBy = el.getAttribute('aria-labelledby');
-      if (labelledBy) {
-        for (const id of labelledBy.split(/\s+/)) {
-          const ref = document.getElementById(id);
-          if (ref?.textContent) parts.push(ref.textContent);
-        }
+  return page.evaluate(
+    ({ mode: resolveMode, needle, markerToken, requestedRole, attr }) => {
+      for (const prev of Array.from(document.querySelectorAll(`[${attr}]`))) {
+        prev.removeAttribute(attr);
       }
-      if (el.id) {
-        for (const lbl of allLabels) {
-          if (lbl.htmlFor === el.id && lbl.textContent) parts.push(lbl.textContent);
-        }
-      }
-      const wrappingLabel = el.closest('label');
-      if (wrappingLabel) {
-        const clone = wrappingLabel.cloneNode(true) as HTMLElement;
-        for (const child of Array.from(clone.querySelectorAll('input, textarea, select, button'))) {
-          child.remove();
-        }
-        if (clone.textContent) parts.push(clone.textContent);
-      }
-      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-        if (el.placeholder) parts.push(el.placeholder);
-        if (el.name) parts.push(el.name);
-        if (el instanceof HTMLInputElement && (el.type === 'submit' || el.type === 'button') && el.value) {
-          parts.push(el.value);
-        }
-      } else if (el instanceof HTMLSelectElement) {
-        if (el.name) parts.push(el.name);
+
+      const app = document.getElementById('app');
+      if (!app || app.hidden) return { found: false, available: [] };
+
+      const needleNorm = needle.toLowerCase().replace(/\s+/g, ' ').trim();
+      const needleWords = needleNorm.split(/[^a-z0-9]+/).filter(w => w.length >= 2);
+
+      let selector: string;
+      if (resolveMode === 'click') {
+        selector =
+          'button, [role="tab"], [role="button"], [role="menuitem"], a, summary, input[type="submit"], input[type="button"], [role="switch"], [role="checkbox"], input[type="checkbox"], input[type="radio"]';
+      } else if (resolveMode === 'fill') {
+        selector =
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]), textarea, select';
+      } else if (resolveMode === 'select') {
+        selector = 'select, [role="combobox"]';
+      } else if (resolveMode === 'toggle') {
+        selector =
+          'input[type="checkbox"], input[type="radio"], [role="switch"], [role="checkbox"], button[aria-pressed], button';
       } else {
-        const text = el.innerText || el.textContent || '';
-        if (text) parts.push(text);
-      }
-      const title = el.getAttribute('title');
-      if (title) parts.push(title);
-
-      const cleanParts = parts.map(p => p.replace(/\s+/g, ' ').trim()).filter(Boolean);
-      const primaryLabel = (cleanParts[0] || '').slice(0, 48);
-      if (primaryLabel && !seenAvailable.has(primaryLabel.toLowerCase()) && available.length < 10) {
-        seenAvailable.add(primaryLabel.toLowerCase());
-        available.push(primaryLabel);
+        selector =
+          'button, [role="tab"], [role="button"], [role="dialog"], dialog[open], form, h1, h2, h3, h4, [role="heading"], section, article, a, label';
       }
 
-      const segments = cleanParts.map(s => s.toLowerCase());
-      if (!segments.length) continue;
+      const candidates: HTMLElement[] = [];
+      for (const el of Array.from(app.querySelectorAll<HTMLElement>(selector))) {
+        if (el.closest('#runtime-dock') || el.closest('[hidden]')) continue;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 4 || rect.height < 4) continue;
+        if ((el as HTMLButtonElement).disabled && resolveMode !== 'element') continue;
+        if (el.getAttribute('aria-disabled') === 'true' && resolveMode !== 'element') continue;
+        candidates.push(el);
+      }
 
-      let matchScore = 0;
-      for (const seg of segments) {
-        if (seg === needleNorm) {
-          matchScore = Math.max(matchScore, 100);
-        } else if (seg.startsWith(needleNorm) || needleNorm.startsWith(seg)) {
-          matchScore = Math.max(matchScore, 80);
-        } else if (seg.includes(needleNorm)) {
-          matchScore = Math.max(matchScore, 70);
-        } else if (needleNorm.length >= 4 && needleNorm.includes(seg) && seg.length >= 3) {
-          matchScore = Math.max(matchScore, 55);
-        } else if (needleWords.length > 0) {
-          const segWords = seg.split(/[^a-z0-9]+/).filter(w => w.length >= 2);
-          let overlap = 0;
-          for (const w of needleWords) {
-            if (segWords.some(sw => sw === w || sw.startsWith(w) || w.startsWith(sw))) overlap += 1;
+      const hasOpenModalOrForm = Boolean(app.querySelector('[role="dialog"], dialog[open], form'));
+      const allLabels = Array.from(app.querySelectorAll<HTMLLabelElement>('label[for]'));
+      const available: string[] = [];
+      const seenAvailable = new Set<string>();
+      let best: { el: HTMLElement; score: number; label: string } | undefined;
+
+      for (const el of candidates) {
+        const parts: string[] = [];
+        const ariaLabel = el.getAttribute('aria-label');
+        if (ariaLabel) parts.push(ariaLabel);
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          for (const id of labelledBy.split(/\s+/)) {
+            const ref = document.getElementById(id);
+            if (ref?.textContent) parts.push(ref.textContent);
           }
-          if (overlap === needleWords.length) {
-            matchScore = Math.max(matchScore, 65);
-          } else if (overlap > 0 && overlap / needleWords.length >= 0.5 && needleWords.length >= 2) {
-            matchScore = Math.max(matchScore, 40);
+        }
+        if (el.id) {
+          for (const lbl of allLabels) {
+            if (lbl.htmlFor === el.id && lbl.textContent) parts.push(lbl.textContent);
           }
+        }
+        const wrappingLabel = el.closest('label');
+        if (wrappingLabel) {
+          const clone = wrappingLabel.cloneNode(true) as HTMLElement;
+          for (const child of Array.from(clone.querySelectorAll('input, textarea, select, button'))) {
+            child.remove();
+          }
+          if (clone.textContent) parts.push(clone.textContent);
+        }
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          if (el.placeholder) parts.push(el.placeholder);
+          if (el.name) parts.push(el.name);
+          if (el instanceof HTMLInputElement && (el.type === 'submit' || el.type === 'button') && el.value) {
+            parts.push(el.value);
+          }
+        } else if (el instanceof HTMLSelectElement) {
+          if (el.name) parts.push(el.name);
+        } else {
+          const text = el.innerText || el.textContent || '';
+          if (text) parts.push(text);
+        }
+        const title = el.getAttribute('title');
+        if (title) parts.push(title);
+
+        const cleanParts = parts.map(p => p.replace(/\s+/g, ' ').trim()).filter(Boolean);
+        const primaryLabel = (cleanParts[0] || '').slice(0, 48);
+        if (primaryLabel && !seenAvailable.has(primaryLabel.toLowerCase()) && available.length < 10) {
+          seenAvailable.add(primaryLabel.toLowerCase());
+          available.push(primaryLabel);
+        }
+
+        const segments = cleanParts.map(s => s.toLowerCase());
+        if (!segments.length) continue;
+
+        let matchScore = 0;
+        for (const seg of segments) {
+          if (seg === needleNorm) {
+            matchScore = Math.max(matchScore, 100);
+          } else if (seg.startsWith(needleNorm) || needleNorm.startsWith(seg)) {
+            matchScore = Math.max(matchScore, 80);
+          } else if (seg.includes(needleNorm)) {
+            matchScore = Math.max(matchScore, 70);
+          } else if (needleNorm.length >= 4 && needleNorm.includes(seg) && seg.length >= 3) {
+            matchScore = Math.max(matchScore, 55);
+          } else if (needleWords.length > 0) {
+            const segWords = seg.split(/[^a-z0-9]+/).filter(w => w.length >= 2);
+            let overlap = 0;
+            for (const w of needleWords) {
+              if (segWords.some(sw => sw === w || sw.startsWith(w) || w.startsWith(sw))) overlap += 1;
+            }
+            if (overlap === needleWords.length) {
+              matchScore = Math.max(matchScore, 65);
+            } else if (overlap > 0 && overlap / needleWords.length >= 0.5 && needleWords.length >= 2) {
+              matchScore = Math.max(matchScore, 40);
+            }
+          }
+        }
+
+        if (matchScore === 0) continue;
+
+        let bonus = 0;
+        if (requestedRole && requestedRole !== 'any') {
+          const explicit = el.getAttribute('role')?.toLowerCase();
+          const tag = el.tagName.toLowerCase();
+          let matchesRole = explicit === requestedRole;
+          if (!matchesRole) {
+            if (requestedRole === 'button') {
+              matchesRole =
+                tag === 'button' || (tag === 'input' && ['submit', 'button'].includes((el as HTMLInputElement).type));
+            } else if (requestedRole === 'tab') {
+              matchesRole =
+                tag === 'button' &&
+                (el.hasAttribute('aria-selected') ||
+                  el.hasAttribute('aria-pressed') ||
+                  Boolean(el.closest('nav, header, [role="tablist"]')));
+            } else if (requestedRole === 'link') {
+              matchesRole = tag === 'a';
+            } else if (requestedRole === 'checkbox') {
+              matchesRole = tag === 'input' && (el as HTMLInputElement).type === 'checkbox';
+            } else if (requestedRole === 'radio') {
+              matchesRole = tag === 'input' && (el as HTMLInputElement).type === 'radio';
+            } else if (requestedRole === 'dialog') {
+              matchesRole = tag === 'dialog';
+            } else if (requestedRole === 'form') {
+              matchesRole = tag === 'form';
+            } else if (requestedRole === 'heading') {
+              matchesRole = /^h[1-6]$/.test(tag);
+            }
+          }
+          bonus += matchesRole ? 18 : -6;
+        }
+        const inFormOrDialog = Boolean(el.closest('[role="dialog"], dialog[open], form'));
+        if (hasOpenModalOrForm && inFormOrDialog) {
+          bonus += 12;
+        }
+        const isSubmitBtn =
+          (el.tagName === 'BUTTON' &&
+            ((el as HTMLButtonElement).type === 'submit' ||
+              (el.getAttribute('type') === null && Boolean(el.closest('form'))))) ||
+          (el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'submit');
+        if (resolveMode === 'click' && isSubmitBtn && inFormOrDialog) {
+          bonus += 8;
+        }
+
+        const total = matchScore + bonus;
+        if (!best || total > best.score) {
+          best = { el, score: total, label: cleanParts[0] || needle };
         }
       }
 
-      if (matchScore === 0) continue;
-
-      let bonus = 0;
-      if (requestedRole && requestedRole !== 'any') {
-        const explicit = el.getAttribute('role')?.toLowerCase();
-        const tag = el.tagName.toLowerCase();
-        let matchesRole = explicit === requestedRole;
-        if (!matchesRole) {
-          if (requestedRole === 'button') {
-            matchesRole = tag === 'button' || (tag === 'input' && ['submit', 'button'].includes((el as HTMLInputElement).type));
-          } else if (requestedRole === 'tab') {
-            matchesRole = tag === 'button' && (el.hasAttribute('aria-selected') || el.hasAttribute('aria-pressed') || Boolean(el.closest('nav, header, [role="tablist"]')));
-          } else if (requestedRole === 'link') {
-            matchesRole = tag === 'a';
-          } else if (requestedRole === 'checkbox') {
-            matchesRole = tag === 'input' && (el as HTMLInputElement).type === 'checkbox';
-          } else if (requestedRole === 'radio') {
-            matchesRole = tag === 'input' && (el as HTMLInputElement).type === 'radio';
-          } else if (requestedRole === 'dialog') {
-            matchesRole = tag === 'dialog';
-          } else if (requestedRole === 'form') {
-            matchesRole = tag === 'form';
-          } else if (requestedRole === 'heading') {
-            matchesRole = /^h[1-6]$/.test(tag);
-          }
-        }
-        bonus += matchesRole ? 18 : -6;
-      }
-      const inFormOrDialog = Boolean(el.closest('[role="dialog"], dialog[open], form'));
-      if (hasOpenModalOrForm && inFormOrDialog) {
-        bonus += 12;
-      }
-      const isSubmitBtn =
-        (el.tagName === 'BUTTON' && ((el as HTMLButtonElement).type === 'submit' || (el.getAttribute('type') === null && Boolean(el.closest('form'))))) ||
-        (el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'submit');
-      if (resolveMode === 'click' && isSubmitBtn && inFormOrDialog) {
-        bonus += 8;
+      if (!best || best.score < 38) {
+        return { found: false, available };
       }
 
-      const total = matchScore + bonus;
-      if (!best || total > best.score) {
-        best = { el, score: total, label: cleanParts[0] || needle };
-      }
-    }
+      best.el.setAttribute(attr, markerToken);
+      const tagName = best.el.tagName.toLowerCase();
+      const inputType = best.el instanceof HTMLInputElement ? best.el.type.toLowerCase() : undefined;
+      const isSubmit =
+        (tagName === 'button' &&
+          ((best.el as HTMLButtonElement).type === 'submit' ||
+            (best.el.getAttribute('type') === null && Boolean(best.el.closest('form'))))) ||
+        (tagName === 'input' && inputType === 'submit');
 
-    if (!best || best.score < 38) {
-      return { found: false, available };
-    }
-
-    best.el.setAttribute(attr, markerToken);
-    const tagName = best.el.tagName.toLowerCase();
-    const inputType = best.el instanceof HTMLInputElement ? best.el.type.toLowerCase() : undefined;
-    const isSubmit =
-      (tagName === 'button' && ((best.el as HTMLButtonElement).type === 'submit' || (best.el.getAttribute('type') === null && Boolean(best.el.closest('form'))))) ||
-      (tagName === 'input' && inputType === 'submit');
-
-    return {
-      found: true,
-      tagName,
-      ...(inputType ? { inputType } : {}),
-      isSubmit,
-      matchedLabel: best.label.slice(0, 60),
-      available,
-    };
-  }, { mode, needle: target, markerToken: token, requestedRole: role, attr: TARGET_ATTR });
+      return {
+        found: true,
+        tagName,
+        ...(inputType ? { inputType } : {}),
+        isSubmit,
+        matchedLabel: best.label.slice(0, 60),
+        available,
+      };
+    },
+    { mode, needle: target, markerToken: token, requestedRole: role, attr: TARGET_ATTR },
+  );
 }
 
 async function clearTargetMarker(page: Page, token: string): Promise<void> {
-  await page.evaluate(({ attr, markerToken }) => {
-    const el = document.querySelector(`[${attr}="${markerToken}"]`);
-    el?.removeAttribute(attr);
-  }, { attr: TARGET_ATTR, markerToken: token }).catch(() => {});
+  await page
+    .evaluate(
+      ({ attr, markerToken }) => {
+        const el = document.querySelector(`[${attr}="${markerToken}"]`);
+        el?.removeAttribute(attr);
+      },
+      { attr: TARGET_ATTR, markerToken: token },
+    )
+    .catch(() => {});
 }
 
 function normalizeInputValue(rawValue: string, inputType?: string): string {
@@ -458,20 +497,34 @@ function normalizeInputValue(rawValue: string, inputType?: string): string {
   return rawValue;
 }
 
-async function selectMatchingOption(page: Page, token: string, value: string): Promise<{ ok: boolean; available: string[] }> {
-  const match = await page.evaluate(({ attr, markerToken, desired }) => {
-    const el = document.querySelector(`[${attr}="${markerToken}"]`);
-    if (!(el instanceof HTMLSelectElement)) return { ok: false, available: [] as string[] };
-    const needle = desired.toLowerCase().replace(/\s+/g, ' ').trim();
-    const options = Array.from(el.options).filter(opt => !opt.disabled);
-    const available = options.map(opt => (opt.textContent || opt.value).trim()).filter(Boolean).slice(0, 10);
-    const exact =
-      options.find(opt => opt.value.toLowerCase().replace(/\s+/g, ' ').trim() === needle) ??
-      options.find(opt => (opt.textContent || '').toLowerCase().replace(/\s+/g, ' ').trim() === needle) ??
-      options.find(opt => (opt.textContent || '').toLowerCase().replace(/\s+/g, ' ').trim().includes(needle) || opt.value.toLowerCase().replace(/\s+/g, ' ').trim().includes(needle));
-    if (!exact) return { ok: false, available };
-    return { ok: true, optionValue: exact.value, available };
-  }, { attr: TARGET_ATTR, markerToken: token, desired: value });
+async function selectMatchingOption(
+  page: Page,
+  token: string,
+  value: string,
+): Promise<{ ok: boolean; available: string[] }> {
+  const match = await page.evaluate(
+    ({ attr, markerToken, desired }) => {
+      const el = document.querySelector(`[${attr}="${markerToken}"]`);
+      if (!(el instanceof HTMLSelectElement)) return { ok: false, available: [] as string[] };
+      const needle = desired.toLowerCase().replace(/\s+/g, ' ').trim();
+      const options = Array.from(el.options).filter(opt => !opt.disabled);
+      const available = options
+        .map(opt => (opt.textContent || opt.value).trim())
+        .filter(Boolean)
+        .slice(0, 10);
+      const exact =
+        options.find(opt => opt.value.toLowerCase().replace(/\s+/g, ' ').trim() === needle) ??
+        options.find(opt => (opt.textContent || '').toLowerCase().replace(/\s+/g, ' ').trim() === needle) ??
+        options.find(
+          opt =>
+            (opt.textContent || '').toLowerCase().replace(/\s+/g, ' ').trim().includes(needle) ||
+            opt.value.toLowerCase().replace(/\s+/g, ' ').trim().includes(needle),
+        );
+      if (!exact) return { ok: false, available };
+      return { ok: true, optionValue: exact.value, available };
+    },
+    { attr: TARGET_ATTR, markerToken: token, desired: value },
+  );
 
   if (!match.ok || match.optionValue === undefined) {
     return { ok: false, available: match.available };
@@ -534,19 +587,14 @@ function leafKeyMatchesTarget(key: string, target: string): boolean {
 const DATE_ONLY_PATTERN = /^(\d{4}-\d{2}-\d{2})$/;
 const ISO_DATETIME_WITH_TZ_PATTERN =
   /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i;
-const LOCAL_DATETIME_PATTERN =
-  /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
+const LOCAL_DATETIME_PATTERN = /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
 
 function parseTimestampMatch(leafTrim: string, needleTrim: string): boolean | undefined {
   // 1. Date-only intent (e.g. <input type="date"> "2026-12-20"): may match a date-only string
   //    or an ISO timestamp on that exact calendar date.
   const dateOnly = DATE_ONLY_PATTERN.exec(needleTrim)?.[1];
   if (dateOnly) {
-    return (
-      leafTrim === dateOnly ||
-      leafTrim.startsWith(`${dateOnly}T`) ||
-      leafTrim.startsWith(`${dateOnly} `)
-    );
+    return leafTrim === dateOnly || leafTrim.startsWith(`${dateOnly}T`) || leafTrim.startsWith(`${dateOnly} `);
   }
 
   // 2. Explicit timezone offset intent (e.g. "2026-12-20T09:00:00Z" or "2026-12-20T04:00:00-05:00"):
@@ -623,11 +671,20 @@ function writePayloadMatchesValue(data: Record<string, unknown>, rawNeedle: stri
       .filter(Boolean);
     if (parts.length < 2) return false;
     return parts.every(part =>
-      arr.some(item => (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') && leafValueMatchesExact(item, part)),
+      arr.some(
+        item =>
+          (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') &&
+          leafValueMatchesExact(item, part),
+      ),
     );
   };
 
-  const findMatchingArrays = (value: unknown, key = '', depth = 0, out: Array<{ key: string; items: unknown[] }> = []): Array<{ key: string; items: unknown[] }> => {
+  const findMatchingArrays = (
+    value: unknown,
+    key = '',
+    depth = 0,
+    out: Array<{ key: string; items: unknown[] }> = [],
+  ): Array<{ key: string; items: unknown[] }> => {
     if (depth > 5 || out.length >= 40) return out;
     if (Array.isArray(value)) {
       out.push({ key, items: value });
@@ -673,7 +730,10 @@ function demoWriteMatchesCheck(
 
   const fillSteps = check.steps
     .map((step, index) => ({ step, index }))
-    .filter((item): item is { step: Extract<AppRuntimeCheckStep, { action: 'fill' }>; index: number } => item.step.action === 'fill')
+    .filter(
+      (item): item is { step: Extract<AppRuntimeCheckStep, { action: 'fill' }>; index: number } =>
+        item.step.action === 'fill',
+    )
     .map(({ step, index }) => ({
       target: step.target,
       rawValue: step.value.replace(/\s+/g, ' ').trim(),
@@ -724,7 +784,13 @@ async function installFormInvalidTracker(page: Page): Promise<void> {
         'invalid',
         event => {
           const target = event.target;
-          if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement)) {
+          if (
+            !(
+              target instanceof HTMLInputElement ||
+              target instanceof HTMLTextAreaElement ||
+              target instanceof HTMLSelectElement
+            )
+          ) {
             return;
           }
           if (target.closest('#runtime-dock')) return;
@@ -744,9 +810,11 @@ async function installFormInvalidTracker(page: Page): Promise<void> {
 }
 
 async function clearCapturedInvalidEvents(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    (window as unknown as { __briandInvalidEvents?: string[] }).__briandInvalidEvents = [];
-  }).catch(() => {});
+  await page
+    .evaluate(() => {
+      (window as unknown as { __briandInvalidEvents?: string[] }).__briandInvalidEvents = [];
+    })
+    .catch(() => {});
 }
 
 interface StepOutcome {
@@ -755,7 +823,20 @@ interface StepOutcome {
 }
 
 const MONTH_SHORT = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'] as const;
-const MONTH_LONG = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'] as const;
+const MONTH_LONG = [
+  'january',
+  'february',
+  'march',
+  'april',
+  'may',
+  'june',
+  'july',
+  'august',
+  'september',
+  'october',
+  'november',
+  'december',
+] as const;
 
 function textMatchesFormattedIsoDate(renderedLower: string, rawNeedle: string): boolean {
   const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/.exec(rawNeedle.trim());
@@ -790,7 +871,9 @@ function summarizePlaywrightInteractionError(error: unknown): string {
     .filter(Boolean);
   const first = lines[0] ?? 'Interaction failed';
   const cause = lines.find(line =>
-    /intercepts pointer events|element is not enabled|element is not visible|element is outside of the viewport|element is not stable|did not receive pointer events/i.test(line),
+    /intercepts pointer events|element is not enabled|element is not visible|element is outside of the viewport|element is not stable|did not receive pointer events/i.test(
+      line,
+    ),
   );
   if (cause && cause !== first) {
     return `${first} (${cause.replace(/^-\s*/, '')})`.slice(0, 420);
@@ -799,26 +882,32 @@ function summarizePlaywrightInteractionError(error: unknown): string {
 }
 
 async function describeObscuringElement(page: Page, token: string): Promise<string | undefined> {
-  return page.evaluate(({ attr, markerToken }) => {
-    const target = document.querySelector<HTMLElement>(`[${attr}="${markerToken}"]`);
-    if (!target) return undefined;
-    const rect = target.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) return 'target element has zero size';
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
-      return `target center (${Math.round(cx)}, ${Math.round(cy)}) is outside viewport ${window.innerWidth}x${window.innerHeight}`;
-    }
-    const hit = document.elementFromPoint(cx, cy);
-    if (!hit || hit === target || target.contains(hit)) return undefined;
-    const tag = hit.tagName.toLowerCase();
-    const id = hit.id ? `#${hit.id}` : '';
-    const cls = typeof hit.className === 'string' && hit.className.trim()
-      ? `.${hit.className.trim().split(/\s+/).slice(0, 2).join('.')}`
-      : '';
-    const text = (hit.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
-    return `center point blocked by <${tag}${id}${cls}>${text ? ` ("${text}")` : ''}`;
-  }, { attr: TARGET_ATTR, markerToken: token }).catch(() => undefined);
+  return page
+    .evaluate(
+      ({ attr, markerToken }) => {
+        const target = document.querySelector<HTMLElement>(`[${attr}="${markerToken}"]`);
+        if (!target) return undefined;
+        const rect = target.getBoundingClientRect();
+        if (rect.width < 1 || rect.height < 1) return 'target element has zero size';
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
+          return `target center (${Math.round(cx)}, ${Math.round(cy)}) is outside viewport ${window.innerWidth}x${window.innerHeight}`;
+        }
+        const hit = document.elementFromPoint(cx, cy);
+        if (!hit || hit === target || target.contains(hit)) return undefined;
+        const tag = hit.tagName.toLowerCase();
+        const id = hit.id ? `#${hit.id}` : '';
+        const cls =
+          typeof hit.className === 'string' && hit.className.trim()
+            ? `.${hit.className.trim().split(/\s+/).slice(0, 2).join('.')}`
+            : '';
+        const text = (hit.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+        return `center point blocked by <${tag}${id}${cls}>${text ? ` ("${text}")` : ''}`;
+      },
+      { attr: TARGET_ATTR, markerToken: token },
+    )
+    .catch(() => undefined);
 }
 
 async function runSingleStep(page: Page, step: AppRuntimeCheckStep, stepIndex: number): Promise<StepOutcome> {
@@ -891,9 +980,7 @@ async function runSingleStep(page: Page, step: AppRuntimeCheckStep, stepIndex: n
   } catch (error) {
     const summary = summarizePlaywrightInteractionError(error);
     const obscured = await describeObscuringElement(page, token);
-    const detailMsg = obscured && !summary.includes('intercepts pointer events')
-      ? `${summary}; ${obscured}`
-      : summary;
+    const detailMsg = obscured && !summary.includes('intercepts pointer events') ? `${summary}; ${obscured}` : summary;
     return {
       failure: {
         kind: 'assertion_failed',
@@ -920,7 +1007,11 @@ async function evaluateExpectation(
     for (let attempt = 0; attempt < 6; attempt++) {
       const snap = await collectWorkspaceSnapshot(page);
       const renderedLower = snap.text.toLowerCase();
-      if (renderedLower.includes(needle) || (context.writeConfirmed && textMatchesFormattedIsoDate(renderedLower, exp.text))) return undefined;
+      if (
+        renderedLower.includes(needle) ||
+        (context.writeConfirmed && textMatchesFormattedIsoDate(renderedLower, exp.text))
+      )
+        return undefined;
       if (snap.visibleAlerts.length > 0 && attempt >= 2) {
         return {
           kind: 'validation_error',
@@ -1027,7 +1118,8 @@ async function evaluateExpectation(
     if (snap.fingerprint === context.beforeFingerprint) {
       return {
         kind: 'assertion_failed',
-        detail: 'Expected the interaction to visibly update the UI (view, filter, state, or rendered records), but the rendered DOM did not change.',
+        detail:
+          'Expected the interaction to visibly update the UI (view, filter, state, or rendered records), but the rendered DOM did not change.',
       };
     }
     return undefined;
@@ -1052,7 +1144,11 @@ async function evaluateExpectation(
     const runtimeErr = await page.evaluate(() => {
       const dot = document.getElementById('runtime-dot');
       if (dot?.dataset.state !== 'error') return undefined;
-      return (document.getElementById('runtime-status')?.textContent || document.getElementById('runtime-dock-status')?.textContent || 'Runtime error').trim();
+      return (
+        document.getElementById('runtime-status')?.textContent ||
+        document.getElementById('runtime-dock-status')?.textContent ||
+        'Runtime error'
+      ).trim();
     });
     if (runtimeErr) {
       return {

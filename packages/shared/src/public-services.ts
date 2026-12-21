@@ -22,7 +22,8 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     format: 'tile',
     browserCors: true,
     shape: '256x256 JPEG tiles (note {z}/{y}/{x} order; variants: World_Topo_Map, World_Street_Map, World_Imagery)',
-    notes: 'Attribution: Tiles © Esri. Works without an API key or Referer header (even in privacy-hardened browsers). IMPORTANT: Esri uses {z}/{y}/{x} (row before column), NOT {z}/{x}/{y}. For dark mode, keep crisp street labels by applying a CSS filter to .leaflet-tile-pane only.',
+    notes:
+      'Attribution: Tiles © Esri. Works without an API key or Referer header (even in privacy-hardened browsers). IMPORTANT: Esri uses {z}/{y}/{x} (row before column), NOT {z}/{x}/{y}. For dark mode, keep crisp street labels by applying a CSS filter to .leaflet-tile-pane only.',
   },
   {
     id: 'osm-hot-tiles',
@@ -34,7 +35,8 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     format: 'tile',
     browserCors: true,
     shape: '256x256 PNG tiles (standard {z}/{x}/{y} order, subdomains a/b/c)',
-    notes: 'Attribution: © OpenStreetMap contributors, Tiles style by Humanitarian OpenStreetMap Team. Works without an API key or Referer header (unlike tile.openstreetmap.org, which blocks requests when browsers omit Referer).',
+    notes:
+      'Attribution: © OpenStreetMap contributors, Tiles style by Humanitarian OpenStreetMap Team. Works without an API key or Referer header (unlike tile.openstreetmap.org, which blocks requests when browsers omit Referer).',
   },
   {
     id: 'arcgis-geocode',
@@ -42,11 +44,13 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     name: 'ArcGIS World Geocoder (Transient Display)',
     purpose: 'Convert venue names, intersections, and street addresses into map coordinates for live display',
     url: 'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine={query}&f=json&maxLocations=1&forStorage=false',
-    probeUrl: 'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami+Beach+Convention+Center&f=json&maxLocations=1&forStorage=false',
+    probeUrl:
+      'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami+Beach+Convention+Center&f=json&maxLocations=1&forStorage=false',
     format: 'json',
     browserCors: true,
     shape: '{candidates:[{address,location:{x:lon,y:lat},score}]}',
-    notes: 'High accuracy on real-world venue names, intersections, and street addresses; use candidates[0] when score >= 70 with [location.y, location.x] for Leaflet. IMPORTANT: forStorage=false means keep results strictly in in-memory React state—NEVER persist to localStorage or DWN records. Track attempted strings in a useRef Set so failures never auto-retry in a loop.',
+    notes:
+      'High accuracy on real-world venue names, intersections, and street addresses; use candidates[0] when score >= 70 with [location.y, location.x] for Leaflet. IMPORTANT: forStorage=false means keep results strictly in in-memory React state—NEVER persist to localStorage or DWN records. Track attempted strings in a useRef Set so failures never auto-retry in a loop.',
   },
   {
     id: 'photon-geocode',
@@ -57,8 +61,10 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     probeUrl: 'https://photon.komoot.io/api/?q=Magic+Kingdom+Orlando&limit=2',
     format: 'json',
     browserCors: true,
-    shape: '{features:[{geometry:{coordinates:[lng,lat]},properties:{name,city,state,country,street,osm_key,osm_value}}]}',
-    notes: 'OpenStreetMap (ODbL) geocoder; results may be cached in localStorage. Coordinates are [lng, lat] — flip to [lat, lng] for Leaflet. Strip parentheticals/narrative prefixes, use progressive comma-segment fallback when a full "Venue, Street, City" misses, pace batches (at most 2 concurrent, >=300ms delay), and guard with a useRef Set of attempted strings so failed locations NEVER auto-retry in a loop.',
+    shape:
+      '{features:[{geometry:{coordinates:[lng,lat]},properties:{name,city,state,country,street,osm_key,osm_value}}]}',
+    notes:
+      'OpenStreetMap (ODbL) geocoder; results may be cached in localStorage. Coordinates are [lng, lat] — flip to [lat, lng] for Leaflet. Strip parentheticals/narrative prefixes, use progressive comma-segment fallback when a full "Venue, Street, City" misses, pace batches (at most 2 concurrent, >=300ms delay), and guard with a useRef Set of attempted strings so failed locations NEVER auto-retry in a loop.',
   },
   {
     id: 'open-meteo-geocode',
@@ -78,10 +84,12 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     name: 'Open-Meteo Weather Forecast',
     purpose: 'Fetch current weather conditions and daily forecasts',
     url: 'https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto',
-    probeUrl: 'https://api.open-meteo.com/v1/forecast?latitude=28.5383&longitude=-81.3792&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto',
+    probeUrl:
+      'https://api.open-meteo.com/v1/forecast?latitude=28.5383&longitude=-81.3792&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto',
     format: 'json',
     browserCors: true,
-    shape: '{current:{temperature_2m,weather_code},daily:{time:[],temperature_2m_max:[],temperature_2m_min:[],weather_code:[]},timezone}',
+    shape:
+      '{current:{temperature_2m,weather_code},daily:{time:[],temperature_2m_max:[],temperature_2m_min:[],weather_code:[]},timezone}',
     notes: 'WMO weather codes: 0 clear, 1-3 cloudy, 45-48 fog, 51-67 rain, 71-77 snow, 80-82 showers, 95-99 storm.',
   },
   {
@@ -90,7 +98,8 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     name: 'OSRM Public Routing',
     purpose: 'Calculate travel routes, distances, and drive/walk times between stops',
     url: 'https://router.project-osrm.org/route/v1/{profile}/{lon1},{lat1};{lon2},{lat2}?overview=simplified&geometries=geojson',
-    probeUrl: 'https://router.project-osrm.org/route/v1/driving/-81.5812,28.4177;-81.5158,28.3702?overview=simplified&geometries=geojson',
+    probeUrl:
+      'https://router.project-osrm.org/route/v1/driving/-81.5812,28.4177;-81.5158,28.3702?overview=simplified&geometries=geojson',
     format: 'json',
     browserCors: true,
     shape: '{code:"Ok",routes:[{distance,duration,geometry:{coordinates:[[lng,lat],...]}}]}',
@@ -138,7 +147,8 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     name: 'Open Library Search',
     purpose: 'Search book metadata, authors, publication years, and cover art',
     url: 'https://openlibrary.org/search.json?q={query}&limit=5&fields=title,author_name,first_publish_year,cover_i,key',
-    probeUrl: 'https://openlibrary.org/search.json?q=dune&limit=2&fields=title,author_name,first_publish_year,cover_i,key',
+    probeUrl:
+      'https://openlibrary.org/search.json?q=dune&limit=2&fields=title,author_name,first_publish_year,cover_i,key',
     format: 'json',
     browserCors: true,
     shape: '{docs:[{title,author_name,first_publish_year,cover_i,key}]}',
@@ -174,7 +184,10 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     name: 'Sunrise-Sunset Solar Times',
     purpose: 'Calculate sunrise, sunset, and daylight hours for coordinates',
     url: 'https://api.sunrise-sunset.org/json?lat={lat}&lng={lng}&formatted=0',
-    probeUrl: 'https://api.sunrise-sunset.org/json?lat=28.5383&longitude=-81.3792&formatted=0'.replace('longitude=', 'lng='),
+    probeUrl: 'https://api.sunrise-sunset.org/json?lat=28.5383&longitude=-81.3792&formatted=0'.replace(
+      'longitude=',
+      'lng=',
+    ),
     format: 'json',
     browserCors: true,
     shape: '{results:{sunrise,sunset,solar_noon,day_length}}',
@@ -217,7 +230,8 @@ export function describeServicePurpose(urlOrHost: string, explicitPurpose?: stri
 
 export function publicServicesPromptReference(): string {
   const lines = PUBLIC_KEYLESS_SERVICES.map(
-    entry => `- ${entry.id} (${entry.category}, ${entry.format}): ${entry.url}\n  Purpose: ${entry.purpose} | Shape: ${entry.shape} | Notes: ${entry.notes}`,
+    entry =>
+      `- ${entry.id} (${entry.category}, ${entry.format}): ${entry.url}\n  Purpose: ${entry.purpose} | Shape: ${entry.shape} | Notes: ${entry.notes}`,
   );
   return [
     'Curated free keyless HTTPS services (verified browser CORS, zero API key; call directly with fetch() or load tiles in Leaflet — NEVER use CARTO basemaps.cartocdn.com, Stadia, Mapbox, MapTiler, Thunderforest, Google Maps, or Wikimedia tiles, which require API keys or block requests; avoid Nominatim due to strict 1 req/s shared rate limits):',

@@ -58,9 +58,18 @@ function armIdleTimer(slot: WorkerSlot): void {
 function destroySlot(slot: WorkerSlot, err?: Error): void {
   if (slot.destroyed) return;
   slot.destroyed = true;
-  if (slot.bootTimer) { clearTimeout(slot.bootTimer); slot.bootTimer = undefined; }
-  if (slot.taskTimer) { clearTimeout(slot.taskTimer); slot.taskTimer = undefined; }
-  if (slot.idleTimer) { clearTimeout(slot.idleTimer); slot.idleTimer = undefined; }
+  if (slot.bootTimer) {
+    clearTimeout(slot.bootTimer);
+    slot.bootTimer = undefined;
+  }
+  if (slot.taskTimer) {
+    clearTimeout(slot.taskTimer);
+    slot.taskTimer = undefined;
+  }
+  if (slot.idleTimer) {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = undefined;
+  }
   slots.delete(slot);
 
   const wasReady = slot.ready;
@@ -84,14 +93,20 @@ function destroySlot(slot: WorkerSlot, err?: Error): void {
 
 function assignTask(slot: WorkerSlot, task: ValidationTask): void {
   clearTaskScaleTimer(task);
-  if (slot.idleTimer) { clearTimeout(slot.idleTimer); slot.idleTimer = undefined; }
+  if (slot.idleTimer) {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = undefined;
+  }
   slot.busy = true;
   slot.task = task;
   slot.worker.ref();
   slot.taskTimer = setTimeout(() => {
     destroySlot(
       slot,
-      Object.assign(new Error('This schema exceeded the validation time limit. Simplify its patterns or constraints.'), { status: 400 }),
+      Object.assign(
+        new Error('This schema exceeded the validation time limit. Simplify its patterns or constraints.'),
+        { status: 400 },
+      ),
     );
   }, VALIDATE_TIMEOUT_MS);
   slot.worker.postMessage({
@@ -125,7 +140,10 @@ function spawnWorker(): void {
   worker.on('message', (msg: any) => {
     if (slot.destroyed) return;
     if (msg?.type === 'ready') {
-      if (slot.bootTimer) { clearTimeout(slot.bootTimer); slot.bootTimer = undefined; }
+      if (slot.bootTimer) {
+        clearTimeout(slot.bootTimer);
+        slot.bootTimer = undefined;
+      }
       slot.ready = true;
       dispatch();
       if (!slot.busy && !slot.destroyed) {
@@ -137,7 +155,10 @@ function spawnWorker(): void {
     if (msg?.type === 'result') {
       const task = slot.task;
       if (!task || msg.id !== task.id) return;
-      if (slot.taskTimer) { clearTimeout(slot.taskTimer); slot.taskTimer = undefined; }
+      if (slot.taskTimer) {
+        clearTimeout(slot.taskTimer);
+        slot.taskTimer = undefined;
+      }
       slot.task = undefined;
       slot.busy = false;
       dispatch();
@@ -154,7 +175,10 @@ function spawnWorker(): void {
   });
 
   worker.on('error', () => {
-    destroySlot(slot, Object.assign(new Error('This schema exceeded the validation resource limits.'), { status: 400 }));
+    destroySlot(
+      slot,
+      Object.assign(new Error('This schema exceeded the validation resource limits.'), { status: 400 }),
+    );
   });
 
   worker.on('exit', () => {

@@ -224,11 +224,7 @@ export function buildIdentityKey(type: DraftType, data: Record<string, unknown>)
   return parts.length ? parts.join('\u001f') : undefined;
 }
 
-function normalizeScalarField(
-  field: DraftField,
-  raw: unknown,
-  issues: IngestionRowIssue[],
-): unknown {
+function normalizeScalarField(field: DraftField, raw: unknown, issues: IngestionRowIssue[]): unknown {
   switch (field.kind) {
     case 'id':
     case 'text': {
@@ -238,10 +234,18 @@ function normalizeScalarField(
       }
       const trimmed = raw.trim();
       if (field.minLength !== undefined && trimmed.length < field.minLength) {
-        issues.push({ code: 'OUT_OF_BOUNDS', field: field.name, message: `${field.name} is shorter than minimum length ${field.minLength}.` });
+        issues.push({
+          code: 'OUT_OF_BOUNDS',
+          field: field.name,
+          message: `${field.name} is shorter than minimum length ${field.minLength}.`,
+        });
       }
       if (field.maxLength !== undefined && trimmed.length > field.maxLength) {
-        issues.push({ code: 'OUT_OF_BOUNDS', field: field.name, message: `${field.name} exceeds maximum length ${field.maxLength}.` });
+        issues.push({
+          code: 'OUT_OF_BOUNDS',
+          field: field.name,
+          message: `${field.name} exceeds maximum length ${field.maxLength}.`,
+        });
       }
       if (!trimmed && field.required) {
         issues.push({ code: 'MISSING_REQUIRED_FIELD', field: field.name, message: `${field.name} cannot be blank.` });
@@ -269,23 +273,43 @@ function normalizeScalarField(
     case 'integer':
     case 'number': {
       if (typeof raw !== 'number' || !Number.isFinite(raw)) {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be a finite number.` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be a finite number.`,
+        });
         return undefined;
       }
       if (field.kind === 'integer' && !Number.isInteger(raw)) {
         issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be an integer.` });
       }
       if (field.minimum !== undefined && raw < field.minimum) {
-        issues.push({ code: 'OUT_OF_BOUNDS', field: field.name, message: `${field.name} (${raw}) is below minimum ${field.minimum}.` });
+        issues.push({
+          code: 'OUT_OF_BOUNDS',
+          field: field.name,
+          message: `${field.name} (${raw}) is below minimum ${field.minimum}.`,
+        });
       }
       if (field.maximum !== undefined && raw > field.maximum) {
-        issues.push({ code: 'OUT_OF_BOUNDS', field: field.name, message: `${field.name} (${raw}) exceeds maximum ${field.maximum}.` });
+        issues.push({
+          code: 'OUT_OF_BOUNDS',
+          field: field.name,
+          message: `${field.name} (${raw}) exceeds maximum ${field.maximum}.`,
+        });
       }
       if (field.exclusiveMinimum !== undefined && raw <= field.exclusiveMinimum) {
-        issues.push({ code: 'OUT_OF_BOUNDS', field: field.name, message: `${field.name} (${raw}) must be greater than ${field.exclusiveMinimum}.` });
+        issues.push({
+          code: 'OUT_OF_BOUNDS',
+          field: field.name,
+          message: `${field.name} (${raw}) must be greater than ${field.exclusiveMinimum}.`,
+        });
       }
       if (field.exclusiveMaximum !== undefined && raw >= field.exclusiveMaximum) {
-        issues.push({ code: 'OUT_OF_BOUNDS', field: field.name, message: `${field.name} (${raw}) must be less than ${field.exclusiveMaximum}.` });
+        issues.push({
+          code: 'OUT_OF_BOUNDS',
+          field: field.name,
+          message: `${field.name} (${raw}) must be less than ${field.exclusiveMaximum}.`,
+        });
       }
       return raw;
     }
@@ -298,138 +322,285 @@ function normalizeScalarField(
     }
     case 'date': {
       if (typeof raw !== 'string') {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be an ISO date string (YYYY-MM-DD).` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be an ISO date string (YYYY-MM-DD).`,
+        });
         return undefined;
       }
       const trimmed = raw.trim();
       if (!isValidCalendarDate(trimmed)) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: field.name, message: `${field.name} must be a valid YYYY-MM-DD date.` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: field.name,
+          message: `${field.name} must be a valid YYYY-MM-DD date.`,
+        });
       }
       return trimmed;
     }
     case 'date-time': {
       if (typeof raw !== 'string') {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be an ISO date-time string with offset.` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be an ISO date-time string with offset.`,
+        });
         return undefined;
       }
       const trimmed = raw.trim();
       if (!DATETIME_OFFSET_RE.test(trimmed) || Number.isNaN(Date.parse(trimmed))) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: field.name, message: `${field.name} must be a valid ISO date-time with timezone offset.` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: field.name,
+          message: `${field.name} must be a valid ISO date-time with timezone offset.`,
+        });
       }
       return trimmed;
     }
     case 'https-url': {
       if (typeof raw !== 'string') {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be an https:// URL.` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be an https:// URL.`,
+        });
         return undefined;
       }
       const trimmed = raw.trim();
       if (!isValidHttpsUrl(trimmed)) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: field.name, message: `${field.name} must be a valid https:// URL.` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: field.name,
+          message: `${field.name} must be a valid https:// URL.`,
+        });
       }
       return trimmed;
     }
     case 'sha256': {
       if (typeof raw !== 'string') {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be a 64-character hex SHA-256 digest.` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be a 64-character hex SHA-256 digest.`,
+        });
         return undefined;
       }
       const trimmed = raw.trim().toLowerCase();
       if (!SHA256_RE.test(trimmed)) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: field.name, message: `${field.name} must be a 64-character hex SHA-256 digest.` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: field.name,
+          message: `${field.name} must be a 64-character hex SHA-256 digest.`,
+        });
       }
       return trimmed;
     }
     case 'string-array':
     case 'id-array': {
       if (!Array.isArray(raw)) {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be an array of strings.` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be an array of strings.`,
+        });
         return undefined;
       }
       const cleaned: string[] = [];
       for (const item of raw) {
         if (typeof item !== 'string' || !item.trim()) {
-          issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} entries must be non-empty strings.` });
+          issues.push({
+            code: 'INVALID_FIELD_TYPE',
+            field: field.name,
+            message: `${field.name} entries must be non-empty strings.`,
+          });
           continue;
         }
         cleaned.push(item.trim());
       }
       if (field.minItems !== undefined && cleaned.length < field.minItems) {
-        issues.push({ code: 'OUT_OF_BOUNDS', field: field.name, message: `${field.name} requires at least ${field.minItems} items.` });
+        issues.push({
+          code: 'OUT_OF_BOUNDS',
+          field: field.name,
+          message: `${field.name} requires at least ${field.minItems} items.`,
+        });
       }
       if (field.maxItems !== undefined && cleaned.length > field.maxItems) {
-        issues.push({ code: 'OUT_OF_BOUNDS', field: field.name, message: `${field.name} accepts at most ${field.maxItems} items.` });
+        issues.push({
+          code: 'OUT_OF_BOUNDS',
+          field: field.name,
+          message: `${field.name} accepts at most ${field.maxItems} items.`,
+        });
       }
       return cleaned;
     }
     case 'money': {
       if (!isRecord(raw)) {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be a money object ({ amount, currency }).` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be a money object ({ amount, currency }).`,
+        });
         return undefined;
       }
       const extraKeys = Object.keys(raw).filter(k => k !== 'amount' && k !== 'currency');
       if (extraKeys.length) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: field.name, message: `${field.name} contains unsupported keys (${extraKeys.join(', ')}).` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: field.name,
+          message: `${field.name} contains unsupported keys (${extraKeys.join(', ')}).`,
+        });
       }
       const amount = typeof raw.amount === 'number' ? raw.amount : Number.NaN;
       if (!Number.isFinite(amount)) {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: `${field.name}.amount`, message: `${field.name}.amount must be a finite number.` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: `${field.name}.amount`,
+          message: `${field.name}.amount must be a finite number.`,
+        });
       } else {
-        if (field.minimum !== undefined && amount < field.minimum) issues.push({ code: 'OUT_OF_BOUNDS', field: `${field.name}.amount`, message: `${field.name}.amount is below minimum ${field.minimum}.` });
-        if (field.maximum !== undefined && amount > field.maximum) issues.push({ code: 'OUT_OF_BOUNDS', field: `${field.name}.amount`, message: `${field.name}.amount exceeds maximum ${field.maximum}.` });
-        if (field.exclusiveMinimum !== undefined && amount <= field.exclusiveMinimum) issues.push({ code: 'OUT_OF_BOUNDS', field: `${field.name}.amount`, message: `${field.name}.amount must exceed ${field.exclusiveMinimum}.` });
-        if (field.exclusiveMaximum !== undefined && amount >= field.exclusiveMaximum) issues.push({ code: 'OUT_OF_BOUNDS', field: `${field.name}.amount`, message: `${field.name}.amount must be less than ${field.exclusiveMaximum}.` });
+        if (field.minimum !== undefined && amount < field.minimum)
+          issues.push({
+            code: 'OUT_OF_BOUNDS',
+            field: `${field.name}.amount`,
+            message: `${field.name}.amount is below minimum ${field.minimum}.`,
+          });
+        if (field.maximum !== undefined && amount > field.maximum)
+          issues.push({
+            code: 'OUT_OF_BOUNDS',
+            field: `${field.name}.amount`,
+            message: `${field.name}.amount exceeds maximum ${field.maximum}.`,
+          });
+        if (field.exclusiveMinimum !== undefined && amount <= field.exclusiveMinimum)
+          issues.push({
+            code: 'OUT_OF_BOUNDS',
+            field: `${field.name}.amount`,
+            message: `${field.name}.amount must exceed ${field.exclusiveMinimum}.`,
+          });
+        if (field.exclusiveMaximum !== undefined && amount >= field.exclusiveMaximum)
+          issues.push({
+            code: 'OUT_OF_BOUNDS',
+            field: `${field.name}.amount`,
+            message: `${field.name}.amount must be less than ${field.exclusiveMaximum}.`,
+          });
       }
       const currency = typeof raw.currency === 'string' ? raw.currency.trim().toUpperCase() : '';
       if (!/^[A-Z]{3}$/.test(currency)) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: `${field.name}.currency`, message: `${field.name}.currency must be a 3-letter ISO currency code (e.g. USD).` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: `${field.name}.currency`,
+          message: `${field.name}.currency must be a 3-letter ISO currency code (e.g. USD).`,
+        });
       }
       return { amount, currency };
     }
     case 'quantity': {
       if (!isRecord(raw)) {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be a quantity object ({ value, unit }).` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be a quantity object ({ value, unit }).`,
+        });
         return undefined;
       }
       const extraKeys = Object.keys(raw).filter(k => k !== 'value' && k !== 'unit');
       if (extraKeys.length) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: field.name, message: `${field.name} contains unsupported keys (${extraKeys.join(', ')}).` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: field.name,
+          message: `${field.name} contains unsupported keys (${extraKeys.join(', ')}).`,
+        });
       }
       const value = typeof raw.value === 'number' ? raw.value : Number.NaN;
       if (!Number.isFinite(value)) {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: `${field.name}.value`, message: `${field.name}.value must be a finite number.` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: `${field.name}.value`,
+          message: `${field.name}.value must be a finite number.`,
+        });
       } else {
-        if (field.minimum !== undefined && value < field.minimum) issues.push({ code: 'OUT_OF_BOUNDS', field: `${field.name}.value`, message: `${field.name}.value is below minimum ${field.minimum}.` });
-        if (field.maximum !== undefined && value > field.maximum) issues.push({ code: 'OUT_OF_BOUNDS', field: `${field.name}.value`, message: `${field.name}.value exceeds maximum ${field.maximum}.` });
-        if (field.exclusiveMinimum !== undefined && value <= field.exclusiveMinimum) issues.push({ code: 'OUT_OF_BOUNDS', field: `${field.name}.value`, message: `${field.name}.value must exceed ${field.exclusiveMinimum}.` });
-        if (field.exclusiveMaximum !== undefined && value >= field.exclusiveMaximum) issues.push({ code: 'OUT_OF_BOUNDS', field: `${field.name}.value`, message: `${field.name}.value must be less than ${field.exclusiveMaximum}.` });
+        if (field.minimum !== undefined && value < field.minimum)
+          issues.push({
+            code: 'OUT_OF_BOUNDS',
+            field: `${field.name}.value`,
+            message: `${field.name}.value is below minimum ${field.minimum}.`,
+          });
+        if (field.maximum !== undefined && value > field.maximum)
+          issues.push({
+            code: 'OUT_OF_BOUNDS',
+            field: `${field.name}.value`,
+            message: `${field.name}.value exceeds maximum ${field.maximum}.`,
+          });
+        if (field.exclusiveMinimum !== undefined && value <= field.exclusiveMinimum)
+          issues.push({
+            code: 'OUT_OF_BOUNDS',
+            field: `${field.name}.value`,
+            message: `${field.name}.value must exceed ${field.exclusiveMinimum}.`,
+          });
+        if (field.exclusiveMaximum !== undefined && value >= field.exclusiveMaximum)
+          issues.push({
+            code: 'OUT_OF_BOUNDS',
+            field: `${field.name}.value`,
+            message: `${field.name}.value must be less than ${field.exclusiveMaximum}.`,
+          });
       }
       const unit = typeof raw.unit === 'string' ? raw.unit.trim() : '';
       if (!unit || unit.length > 32) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: `${field.name}.unit`, message: `${field.name}.unit must be a non-empty string (at most 32 chars).` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: `${field.name}.unit`,
+          message: `${field.name}.unit must be a non-empty string (at most 32 chars).`,
+        });
       }
       return { value, unit };
     }
     case 'record-ref': {
       if (!isRecord(raw)) {
-        issues.push({ code: 'INVALID_FIELD_TYPE', field: field.name, message: `${field.name} must be a record reference ({ recordId, moduleUri, modulePath }).` });
+        issues.push({
+          code: 'INVALID_FIELD_TYPE',
+          field: field.name,
+          message: `${field.name} must be a record reference ({ recordId, moduleUri, modulePath }).`,
+        });
         return undefined;
       }
       const allowedRefKeys = new Set(['recordId', 'moduleUri', 'modulePath', 'contextId']);
       const extraKeys = Object.keys(raw).filter(k => !allowedRefKeys.has(k));
       if (extraKeys.length) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: field.name, message: `${field.name} contains unsupported keys (${extraKeys.join(', ')}).` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: field.name,
+          message: `${field.name} contains unsupported keys (${extraKeys.join(', ')}).`,
+        });
       }
       const recordId = typeof raw.recordId === 'string' ? raw.recordId.trim() : '';
       const moduleUri = typeof raw.moduleUri === 'string' ? raw.moduleUri.trim() : '';
       const modulePath = typeof raw.modulePath === 'string' ? raw.modulePath.trim() : '';
       const contextId = typeof raw.contextId === 'string' && raw.contextId.trim() ? raw.contextId.trim() : undefined;
-      if (!recordId || /\s/.test(recordId)) issues.push({ code: 'INVALID_FIELD_FORMAT', field: `${field.name}.recordId`, message: `${field.name}.recordId must be a non-empty identifier without whitespace.` });
-      if (!moduleUri || !isValidHttpsUrl(moduleUri)) issues.push({ code: 'INVALID_FIELD_FORMAT', field: `${field.name}.moduleUri`, message: `${field.name}.moduleUri must be a valid https:// module URI.` });
+      if (!recordId || /\s/.test(recordId))
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: `${field.name}.recordId`,
+          message: `${field.name}.recordId must be a non-empty identifier without whitespace.`,
+        });
+      if (!moduleUri || !isValidHttpsUrl(moduleUri))
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: `${field.name}.moduleUri`,
+          message: `${field.name}.moduleUri must be a valid https:// module URI.`,
+        });
       if (field.targetModule && moduleUri !== field.targetModule) {
-        issues.push({ code: 'INVALID_FIELD_FORMAT', field: `${field.name}.moduleUri`, message: `${field.name}.moduleUri must match target module ${field.targetModule}.` });
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: `${field.name}.moduleUri`,
+          message: `${field.name}.moduleUri must match target module ${field.targetModule}.`,
+        });
       }
-      if (!modulePath || /\s/.test(modulePath)) issues.push({ code: 'INVALID_FIELD_FORMAT', field: `${field.name}.modulePath`, message: `${field.name}.modulePath must be a non-empty record path.` });
+      if (!modulePath || /\s/.test(modulePath))
+        issues.push({
+          code: 'INVALID_FIELD_FORMAT',
+          field: `${field.name}.modulePath`,
+          message: `${field.name}.modulePath must be a non-empty record path.`,
+        });
       return { recordId, moduleUri, modulePath, ...(contextId ? { contextId } : {}) };
     }
   }
@@ -479,7 +650,9 @@ function checkConditionalRules(
       const whenMissing = rule.whenAllMissing ?? [];
       const conditionApplies = whenMissing.length === 0 || whenMissing.every(f => normalized[f] === undefined);
       if (!conditionApplies) continue;
-      const hasAny = rule.fields.some(f => normalized[f] !== undefined && normalized[f] !== null && normalized[f] !== '');
+      const hasAny = rule.fields.some(
+        f => normalized[f] !== undefined && normalized[f] !== null && normalized[f] !== '',
+      );
       if (!hasAny) {
         issues.push({
           code: 'CONDITIONAL_RULE_FAILED',
@@ -499,7 +672,8 @@ export function adaptProviderSourceObject(
   raw: Record<string, unknown>,
   nowIso: string,
 ): { adapted: Record<string, unknown>; isSuggestion: boolean } {
-  const rawKind = typeof raw.kind === 'string' ? raw.kind.trim() : typeof raw.sourceKind === 'string' ? raw.sourceKind.trim() : '';
+  const rawKind =
+    typeof raw.kind === 'string' ? raw.kind.trim() : typeof raw.sourceKind === 'string' ? raw.sourceKind.trim() : '';
   const isSuggestion = rawKind === 'suggestion' || rawKind === 'model_generated';
   const kind = PROVENANCE_KINDS.has(rawKind) ? rawKind : isSuggestion ? 'derived' : 'import';
   const uri = typeof raw.uri === 'string' ? raw.uri.trim() : typeof raw.url === 'string' ? raw.url.trim() : '';
@@ -586,7 +760,11 @@ function normalizeProvenance(
   } else {
     out.uri = candidate.uri.trim();
   }
-  if (typeof candidate.observedAt !== 'string' || !DATETIME_OFFSET_RE.test(candidate.observedAt.trim()) || Number.isNaN(Date.parse(candidate.observedAt.trim()))) {
+  if (
+    typeof candidate.observedAt !== 'string' ||
+    !DATETIME_OFFSET_RE.test(candidate.observedAt.trim()) ||
+    Number.isNaN(Date.parse(candidate.observedAt.trim()))
+  ) {
     issues.push({
       code: 'INVALID_FIELD_FORMAT',
       field: 'source.observedAt',
@@ -596,7 +774,8 @@ function normalizeProvenance(
     out.observedAt = candidate.observedAt.trim();
   }
 
-  const complete = typeof out.kind === 'string' && typeof out.observedAt === 'string' && (!requiresUri || typeof out.uri === 'string');
+  const complete =
+    typeof out.kind === 'string' && typeof out.observedAt === 'string' && (!requiresUri || typeof out.uri === 'string');
   return {
     value: Object.keys(out).length ? out : undefined,
     sourceBacked: complete && !isSuggestion,
@@ -618,7 +797,11 @@ function comparableSnapshot(row: Record<string, unknown>, ignoreObservedAt = fal
   return out;
 }
 
-function computeFieldDiffs(before: Record<string, unknown>, after: Record<string, unknown>, ignoreObservedAt = false): FieldDiff[] {
+function computeFieldDiffs(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  ignoreObservedAt = false,
+): FieldDiff[] {
   const a = comparableSnapshot(before, ignoreObservedAt);
   const b = comparableSnapshot(after, ignoreObservedAt);
   const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
@@ -648,7 +831,10 @@ function matchesSourceScope(url: unknown, scope: readonly string[]): boolean {
  */
 export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput): PreparedModuleIngestionBatch {
   const { draft, incomingByType } = input;
-  const maxChunkSize = Math.max(1, Math.min(MAX_INGESTION_CHUNK_SIZE, Math.floor(input.maxChunkSize ?? MAX_INGESTION_CHUNK_SIZE)));
+  const maxChunkSize = Math.max(
+    1,
+    Math.min(MAX_INGESTION_CHUNK_SIZE, Math.floor(input.maxChunkSize ?? MAX_INGESTION_CHUNK_SIZE)),
+  );
   const ownerLocalFields = new Set([...DEFAULT_OWNER_LOCAL_FIELDS, ...(input.ownerLocalFields ?? [])]);
   const nowIso = input.nowIso ?? new Date().toISOString();
   const snapshotId = input.snapshotId ?? `snap_${nowIso.replace(/[^0-9]/g, '').slice(0, 14)}`;
@@ -674,7 +860,7 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
         const val = entry.data[field.name];
         if (typeof val === 'string' && val.trim()) {
           let valMap = fieldIndex.get(field.name);
-          if (!valMap) fieldIndex.set(field.name, valMap = new Map());
+          if (!valMap) fieldIndex.set(field.name, (valMap = new Map()));
           valMap.set(val.trim(), entry.data);
         }
       }
@@ -691,12 +877,12 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
   const markFailedRow = (type: DraftType, row: Record<string, unknown> | undefined) => {
     if (!row) return;
     let fieldMap = failedValueIndex.get(type.name);
-    if (!fieldMap) failedValueIndex.set(type.name, fieldMap = new Map());
+    if (!fieldMap) failedValueIndex.set(type.name, (fieldMap = new Map()));
     for (const idField of type.identity) {
       const val = row[idField];
       if (typeof val === 'string' && val.trim()) {
         let set = fieldMap.get(idField);
-        if (!set) fieldMap.set(idField, set = new Set());
+        if (!set) fieldMap.set(idField, (set = new Set()));
         set.add(val.trim());
       }
     }
@@ -707,10 +893,10 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
     const externalFailed = toSet(input.failedKeysByType?.[type.name]);
     if (!externalFailed.size) continue;
     let fieldMap = failedValueIndex.get(type.name);
-    if (!fieldMap) failedValueIndex.set(type.name, fieldMap = new Map());
+    if (!fieldMap) failedValueIndex.set(type.name, (fieldMap = new Map()));
     for (const idField of type.identity) {
       let set = fieldMap.get(idField);
-      if (!set) fieldMap.set(idField, set = new Set());
+      if (!set) fieldMap.set(idField, (set = new Set()));
       for (const key of externalFailed) {
         set.add(key);
         const match = key.split('\u001f').find(part => part.startsWith(`${idField}=`));
@@ -767,7 +953,11 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
         const val = raw[field.name];
         if (val === undefined || val === null) {
           if (requiredNames.has(field.name)) {
-            issues.push({ code: 'MISSING_REQUIRED_FIELD', field: field.name, message: `Missing required field "${field.name}".` });
+            issues.push({
+              code: 'MISSING_REQUIRED_FIELD',
+              field: field.name,
+              message: `Missing required field "${field.name}".`,
+            });
           }
           continue;
         }
@@ -834,7 +1024,9 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
     const skipDuplicateIndices = new Set<number>();
     for (const [idKey, group] of byIdentity.entries()) {
       if (group.length <= 1) continue;
-      const canonicalSnapshots = group.map(item => canonicalJson(comparableSnapshot(item.normalized ?? {}, ignoreObservedAt)));
+      const canonicalSnapshots = group.map(item =>
+        canonicalJson(comparableSnapshot(item.normalized ?? {}, ignoreObservedAt)),
+      );
       const allEqual = canonicalSnapshots.every(snap => snap === canonicalSnapshots[0]);
       if (allEqual) {
         for (let i = 1; i < group.length; i++) {
@@ -855,7 +1047,7 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
     // Phase 3: Cross-layer referential integrity, order-independent same-type self-references,
     // cascading failure blocks, and existing-row diffing.
     let acceptedFieldMap = acceptedValueIndex.get(typeName);
-    if (!acceptedFieldMap) acceptedValueIndex.set(typeName, acceptedFieldMap = new Map());
+    if (!acceptedFieldMap) acceptedValueIndex.set(typeName, (acceptedFieldMap = new Map()));
     const declaredFieldNames = new Set(type.fields.map(f => f.name));
     const selfRefFields = type.fields.filter(f => f.references && f.references.type === typeName);
 
@@ -894,7 +1086,9 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
           status: 'rejected',
           sourceBacked: item.sourceBacked,
           normalized: item.normalized,
-          issues: [{ code: 'BLOCKED_BY_FAILED_DEPENDENCY', message: 'Row was dismissed or failed in an earlier step.' }],
+          issues: [
+            { code: 'BLOCKED_BY_FAILED_DEPENDENCY', message: 'Row was dismissed or failed in an earlier step.' },
+          ],
         });
         counts.rejected += 1;
         continue;
@@ -1007,7 +1201,7 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
             const val = item.normalized?.[field.name];
             if (typeof val === 'string' && val.trim()) {
               let set = liveSelfValues.get(field.name);
-              if (!set) liveSelfValues.set(field.name, set = new Set());
+              if (!set) liveSelfValues.set(field.name, (set = new Set()));
               set.add(val.trim());
             }
           }
@@ -1020,7 +1214,10 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
             if (val === undefined) continue;
             const targetField = field.references!.field;
             const values = Array.isArray(val) ? val.map(String) : [String(val)];
-            const selfIdVal = typeof item.normalized![targetField] === 'string' ? String(item.normalized![targetField]).trim() : undefined;
+            const selfIdVal =
+              typeof item.normalized![targetField] === 'string'
+                ? String(item.normalized![targetField]).trim()
+                : undefined;
             for (const refVal of values) {
               if (selfIdVal && refVal === selfIdVal) {
                 selfIssues.push({
@@ -1089,7 +1286,7 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
             const val = liveRow[field.name];
             if (typeof val === 'string' && val.trim()) {
               let valMap = acceptedFieldMap.get(field.name);
-              if (!valMap) acceptedFieldMap.set(field.name, valMap = new Map());
+              if (!valMap) acceptedFieldMap.set(field.name, (valMap = new Map()));
               valMap.set(val.trim(), liveRow);
             }
           }
@@ -1113,7 +1310,7 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
         const val = item.normalized[field.name];
         if (typeof val === 'string' && val.trim()) {
           let valMap = acceptedFieldMap.get(field.name);
-          if (!valMap) acceptedFieldMap.set(field.name, valMap = new Map());
+          if (!valMap) acceptedFieldMap.set(field.name, (valMap = new Map()));
           valMap.set(val.trim(), item.normalized);
         }
       }
@@ -1138,7 +1335,11 @@ export function prepareModuleIngestionBatch(input: PrepareModuleIngestionInput):
       // Preserve declared owner-local fields from existing stored record so provider refresh never erases them.
       const merged: Record<string, unknown> = { ...item.normalized };
       for (const localKey of ownerLocalFields) {
-        if (declaredFieldNames.has(localKey) && existing.data[localKey] !== undefined && item.raw[localKey] === undefined) {
+        if (
+          declaredFieldNames.has(localKey) &&
+          existing.data[localKey] !== undefined &&
+          item.raw[localKey] === undefined
+        ) {
           merged[localKey] = existing.data[localKey];
         }
       }
@@ -1425,7 +1626,12 @@ function asNum(value: unknown): number | undefined {
 
 function sourceMeta(row: Record<string, unknown>): { sourceUrl?: string; sourceObservedAt?: string; stale?: boolean } {
   if (!isRecord(row.source)) return {};
-  const uri = typeof row.source.uri === 'string' ? row.source.uri : typeof row.source.url === 'string' ? row.source.url : undefined;
+  const uri =
+    typeof row.source.uri === 'string'
+      ? row.source.uri
+      : typeof row.source.url === 'string'
+        ? row.source.url
+        : undefined;
   return {
     ...(uri ? { sourceUrl: uri } : {}),
     ...(typeof row.source.observedAt === 'string' ? { sourceObservedAt: row.source.observedAt } : {}),
@@ -1472,9 +1678,7 @@ export function compareModelCatalog(
     const arts = artifactsByRelease.get(releaseId) ?? [];
     const requestedArt = filter.selectedArtifactByRelease?.[releaseId];
     const selectedId =
-      requestedArt && arts.some(a => asStr(a.artifactId) === requestedArt)
-        ? requestedArt
-        : asStr(arts[0]?.artifactId);
+      requestedArt && arts.some(a => asStr(a.artifactId) === requestedArt) ? requestedArt : asStr(arts[0]?.artifactId);
     if (selectedId) selectedArtifactByRelease.set(releaseId, selectedId);
 
     const meta = sourceMeta(rel);
@@ -1483,7 +1687,9 @@ export function compareModelCatalog(
       name: asStr(rel.name) ?? releaseId,
       publisher: asStr(rel.publisher),
       license: asStr(rel.license),
-      parametersB: asNum(rel.parametersB) ?? (asNum(rel.parameters) !== undefined ? Number((asNum(rel.parameters)! / 1e9).toFixed(3)) : undefined),
+      parametersB:
+        asNum(rel.parametersB) ??
+        (asNum(rel.parameters) !== undefined ? Number((asNum(rel.parameters)! / 1e9).toFixed(3)) : undefined),
       contextTokens: asNum(rel.contextTokens),
       artifacts: arts.map(a => {
         const artifactId = asStr(a.artifactId)!;
@@ -1492,7 +1698,8 @@ export function compareModelCatalog(
           artifactId,
           format: asStr(a.format),
           quantization: asStr(a.quantization) ?? asStr(a.precision),
-          sizeGiB: asNum(a.sizeGiB) ?? (sizeBytes !== undefined ? Number((sizeBytes / 1024 ** 3).toFixed(2)) : undefined),
+          sizeGiB:
+            asNum(a.sizeGiB) ?? (sizeBytes !== undefined ? Number((sizeBytes / 1024 ** 3).toFixed(2)) : undefined),
           selected: artifactId === selectedId,
         };
       }),
@@ -1680,7 +1887,9 @@ export function compareModelCatalog(
       memoryStatus = 'qualifying';
     }
 
-    const artParts = [asStr(artifact.format), asStr(artifact.quantization) ?? asStr(artifact.precision)].filter(Boolean);
+    const artParts = [asStr(artifact.format), asStr(artifact.quantization) ?? asStr(artifact.precision)].filter(
+      Boolean,
+    );
     const meta = sourceMeta(rt);
     const runId = asStr(rt.runId);
     const row: RuntimeComparisonRow = {
@@ -1767,7 +1976,9 @@ export function compareModelCatalog(
       ...snap,
       entries: snap.entries.sort((a, b) => a.rank - b.rank || a.releaseName.localeCompare(b.releaseName)),
     }))
-    .sort((a, b) => b.asOf.localeCompare(a.asOf) || a.board.localeCompare(b.board) || a.category.localeCompare(b.category));
+    .sort(
+      (a, b) => b.asOf.localeCompare(a.asOf) || a.board.localeCompare(b.board) || a.category.localeCompare(b.category),
+    );
 
   return {
     releases,

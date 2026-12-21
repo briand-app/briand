@@ -90,7 +90,11 @@ test('the Gateway stores only an enclave-sealed envelope when a wallet approves 
     publish: false,
     testDwnUrls: [TEST_DWN_URL],
   });
-  const auth = new InferenceAuth({ managementVerifier: async () => true, audience: ['http://127.0.0.1:5173'], secure: false });
+  const auth = new InferenceAuth({
+    managementVerifier: async () => true,
+    audience: ['http://127.0.0.1:5173'],
+    secure: false,
+  });
   const oauthIssuer = new OAuthIssuer({
     masterKey: TEST_MASTER_KEY,
     didResolver: harness.agent.did,
@@ -207,7 +211,6 @@ test('the Gateway stores only an enclave-sealed envelope when a wallet approves 
       .prepare(`SELECT encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
       .all(authzJson.transaction_id) as Array<{ encrypted_payload: string | null }>;
     assert.equal(txRows[0]?.encrypted_payload, null, 'Completed wallet transaction must purge encrypted_payload');
-
   } finally {
     await app.locals.mcpRegistry?.close();
     await app.locals.coordinator?.close();

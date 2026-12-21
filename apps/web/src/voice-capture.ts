@@ -9,13 +9,7 @@ const MIN_DURATION_MS = 250;
 const SILENCE_PEAK_THRESHOLD = 0.0025;
 
 export type VoiceCaptureErrorCode =
-  | 'unsupported'
-  | 'permission-denied'
-  | 'no-device'
-  | 'device-busy'
-  | 'empty-audio'
-  | 'too-large'
-  | 'capture-failed';
+  'unsupported' | 'permission-denied' | 'no-device' | 'device-busy' | 'empty-audio' | 'too-large' | 'capture-failed';
 
 export class VoiceCaptureError extends Error {
   constructor(
@@ -60,10 +54,7 @@ export interface StartVoiceCaptureOptions {
 export function isVoiceCaptureSupported(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
   if (window.isSecureContext === false) return false;
-  return (
-    typeof navigator.mediaDevices?.getUserMedia === 'function' &&
-    typeof MediaRecorder !== 'undefined'
-  );
+  return typeof navigator.mediaDevices?.getUserMedia === 'function' && typeof MediaRecorder !== 'undefined';
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -135,12 +126,7 @@ export function chooseRecorderMimeType(): string | undefined {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
     return undefined;
   }
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-  ];
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
   return candidates.find(type => {
     try {
       return MediaRecorder.isTypeSupported(type);
@@ -213,10 +199,7 @@ async function resampleTo16kMono(audioBuffer: AudioBuffer): Promise<Float32Array
 
 export function getAudioContextConstructor(): typeof AudioContext | undefined {
   if (typeof window === 'undefined') return undefined;
-  return (
-    window.AudioContext ??
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-  );
+  return window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
 }
 
 export async function normalizeAudioBlob(
@@ -302,9 +285,7 @@ export function mapGetUserMediaError(error: unknown): VoiceCaptureError {
   return new VoiceCaptureError('capture-failed', 'Could not start microphone recording. Please try again.');
 }
 
-export async function startVoiceCapture(
-  options: StartVoiceCaptureOptions = {},
-): Promise<VoiceCaptureSession> {
+export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}): Promise<VoiceCaptureSession> {
   if (!isVoiceCaptureSupported()) {
     throw new VoiceCaptureError('unsupported', 'Voice dictation is not supported in this browser.');
   }

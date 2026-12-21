@@ -12,13 +12,7 @@
 
 export const SPIFFE_TRUST_DOMAIN = 'enbox.id';
 
-export type StandardCapabilityId =
-  | 'inference'
-  | 'search'
-  | 'media'
-  | 'sandbox-parser'
-  | 'validator'
-  | 'aggregator';
+export type StandardCapabilityId = 'inference' | 'search' | 'media' | 'sandbox-parser' | 'validator' | 'aggregator';
 
 export type CustomCapabilityId = `custom:${string}`;
 export type CapabilityId = StandardCapabilityId | CustomCapabilityId;
@@ -93,7 +87,13 @@ export interface StandardCapabilitySpec {
   /** Capability identifier used in protocol schemas and SVIDs. */
   capabilityId: StandardCapabilityId;
   /** Canonical slug for the capability. */
-  slug: 'inference' | 'web-search' | 'media-analysis' | 'document-parser' | 'schema-validator' | 'structured-aggregator';
+  slug:
+    | 'inference'
+    | 'web-search'
+    | 'media-analysis'
+    | 'document-parser'
+    | 'schema-validator'
+    | 'structured-aggregator';
   /** Human-readable display name. */
   displayName:
     | 'Reasoning & Synthesis'
@@ -135,7 +135,8 @@ export const STANDARD_CAPABILITIES: Record<StandardCapabilityId, StandardCapabil
     capabilityId: 'search',
     slug: 'web-search',
     displayName: 'Web Search',
-    summary: 'Guarded public web search with citation extraction; requires outbound slip inspection when run carries private-dwn taint.',
+    summary:
+      'Guarded public web search with citation extraction; requires outbound slip inspection when run carries private-dwn taint.',
     executionMode: 'provider-api',
     externalNetwork: true,
     meteredBudget: true,
@@ -183,7 +184,8 @@ export const STANDARD_CAPABILITIES: Record<StandardCapabilityId, StandardCapabil
     capabilityId: 'aggregator',
     slug: 'structured-aggregator',
     displayName: 'Structured Aggregator',
-    summary: 'Deterministic local numeric/table aggregator (sums, counts, group-bys) over DWN records before LLM formatting.',
+    summary:
+      'Deterministic local numeric/table aggregator (sums, counts, group-bys) over DWN records before LLM formatting.',
     executionMode: 'in-process-deterministic',
     externalNetwork: false,
     meteredBudget: false,
@@ -312,11 +314,7 @@ export interface WorkloadAttestationResult {
 }
 
 export function assertValidConnectorClientId(clientId: string): string {
-  if (
-    typeof clientId !== 'string' ||
-    !CONNECTOR_CLIENT_ID_PATTERN.test(clientId) ||
-    clientId.includes('..')
-  ) {
+  if (typeof clientId !== 'string' || !CONNECTOR_CLIENT_ID_PATTERN.test(clientId) || clientId.includes('..')) {
     throw new Error('Invalid connector clientId for SPIFFE ID; expected 1-64 lowercase [a-z0-9._-] characters.');
   }
   return clientId;
@@ -324,7 +322,8 @@ export function assertValidConnectorClientId(clientId: string): string {
 
 export function buildWorkerSpiffeId(ownerHash: string, slotIndex: number, workerDid: string): string {
   if (!/^[a-f0-9]{16,64}$/.test(ownerHash)) throw new Error('Invalid owner hash for SPIFFE ID.');
-  if (!Number.isInteger(slotIndex) || slotIndex < 1 || slotIndex > 100) throw new Error('Invalid slot index for SPIFFE ID.');
+  if (!Number.isInteger(slotIndex) || slotIndex < 1 || slotIndex > 100)
+    throw new Error('Invalid slot index for SPIFFE ID.');
   if (!workerDid.startsWith('did:')) throw new Error('Invalid worker DID for SPIFFE ID.');
   return `spiffe://${SPIFFE_TRUST_DOMAIN}/owner/${ownerHash}/lot/${slotIndex}/worker/${encodeURIComponent(workerDid)}`;
 }
@@ -418,11 +417,7 @@ export async function generateEd25519KeyPair(): Promise<{
   privateKeyJwk: JsonWebKey;
   publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
 }> {
-  const pair = (await crypto.subtle.generateKey(
-    { name: 'Ed25519' },
-    true,
-    ['sign', 'verify'],
-  )) as CryptoKeyPair;
+  const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
   const [privateKeyJwk, exportedPublic] = await Promise.all([
     crypto.subtle.exportKey('jwk', pair.privateKey),
     crypto.subtle.exportKey('jwk', pair.publicKey),
@@ -501,11 +496,9 @@ export async function sealWorkerIdentityForMachine(
   machinePublicKeyJwk: JsonWebKey,
 ): Promise<SealedWorkerVaultEnvelope> {
   const machinePubKey = await getCachedMachineEcdhPublicKey(machinePublicKeyJwk);
-  const ephemeralPair = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveKey'],
-  ) as CryptoKeyPair;
+  const ephemeralPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+    'deriveKey',
+  ])) as CryptoKeyPair;
   const aesKey = await crypto.subtle.deriveKey(
     { name: 'ECDH', public: machinePubKey },
     ephemeralPair.privateKey,
@@ -540,13 +533,7 @@ export async function unsealWorkerIdentityInMachine(
   if (!envelope || envelope.version !== 1 || typeof envelope.workerDid !== 'string') {
     throw new Error('Invalid SealedWorkerVaultEnvelope version or workerDid.');
   }
-  const epk = await crypto.subtle.importKey(
-    'jwk',
-    envelope.epk,
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    [],
-  );
+  const epk = await crypto.subtle.importKey('jwk', envelope.epk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
   const aesKey = await crypto.subtle.deriveKey(
     { name: 'ECDH', public: epk },
     machinePrivateKey,
@@ -582,9 +569,7 @@ export interface SealedMachineDelegatedSessionEnvelope {
 }
 
 function buildDelegatedSessionAad(ownerDid: string, contextId: string, grantGeneration: number): Uint8Array {
-  return new TextEncoder().encode(
-    `enbox-delegated-dwn-session-v1\0${ownerDid}\0${contextId}\0${grantGeneration}`,
-  );
+  return new TextEncoder().encode(`enbox-delegated-dwn-session-v1\0${ownerDid}\0${contextId}\0${grantGeneration}`);
 }
 
 export async function sealDelegatedSessionForMachine<TPayload = Record<string, unknown>>(params: {
@@ -597,11 +582,9 @@ export async function sealDelegatedSessionForMachine<TPayload = Record<string, u
   sealedAt?: string;
 }): Promise<SealedMachineDelegatedSessionEnvelope> {
   const machinePubKey = await getCachedMachineEcdhPublicKey(params.machinePublicKeyJwk);
-  const ephemeralPair = (await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveKey'],
-  )) as CryptoKeyPair;
+  const ephemeralPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+    'deriveKey',
+  ])) as CryptoKeyPair;
   const aesKey = await crypto.subtle.deriveKey(
     { name: 'ECDH', public: machinePubKey },
     ephemeralPair.privateKey,
@@ -613,11 +596,7 @@ export async function sealDelegatedSessionForMachine<TPayload = Record<string, u
   const aad = buildDelegatedSessionAad(params.ownerDid, params.contextId, params.grantGeneration);
   const plaintext = new TextEncoder().encode(JSON.stringify(params.sessionPayload));
   const encrypted = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv, additionalData: aad as BufferSource },
-      aesKey,
-      plaintext,
-    ),
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad as BufferSource }, aesKey, plaintext),
   );
   const epk = await crypto.subtle.exportKey('jwk', ephemeralPair.publicKey);
   return {
@@ -642,7 +621,12 @@ export async function unsealDelegatedSessionInMachine<TPayload = Record<string, 
     expectedGrantGeneration?: number;
   },
 ): Promise<TPayload> {
-  if (!envelope || envelope.version !== 1 || typeof envelope.ownerDid !== 'string' || typeof envelope.contextId !== 'string') {
+  if (
+    !envelope ||
+    envelope.version !== 1 ||
+    typeof envelope.ownerDid !== 'string' ||
+    typeof envelope.contextId !== 'string'
+  ) {
     throw new Error('Invalid SealedMachineDelegatedSessionEnvelope.');
   }
   if (expectations?.expectedOwnerDid && envelope.ownerDid !== expectations.expectedOwnerDid) {
@@ -657,13 +641,7 @@ export async function unsealDelegatedSessionInMachine<TPayload = Record<string, 
   ) {
     throw new Error('Delegated session envelope grantGeneration mismatch.');
   }
-  const epk = await crypto.subtle.importKey(
-    'jwk',
-    envelope.epk,
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    [],
-  );
+  const epk = await crypto.subtle.importKey('jwk', envelope.epk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
   const aesKey = await crypto.subtle.deriveKey(
     { name: 'ECDH', public: epk },
     machinePrivateKey,
@@ -705,9 +683,7 @@ export function canonicalProposalSignBytes(input: {
   );
 }
 
-export function extractEd25519PublicKeyFromDidJwk(
-  did: string,
-): { kty: 'OKP'; crv: 'Ed25519'; x: string } | null {
+export function extractEd25519PublicKeyFromDidJwk(did: string): { kty: 'OKP'; crv: 'Ed25519'; x: string } | null {
   try {
     if (typeof did !== 'string' || !did.startsWith('did:jwk:')) return null;
     const encoded = did.slice('did:jwk:'.length).split('#')[0];
@@ -744,13 +720,7 @@ export async function signWorkerProposal(
   const privKey =
     privateKeyOrJwk instanceof CryptoKey
       ? privateKeyOrJwk
-      : await crypto.subtle.importKey(
-          'jwk',
-          privateKeyOrJwk,
-          { name: 'Ed25519' },
-          false,
-          ['sign'],
-        );
+      : await crypto.subtle.importKey('jwk', privateKeyOrJwk, { name: 'Ed25519' }, false, ['sign']);
   const sig = new Uint8Array(
     await crypto.subtle.sign('Ed25519', privKey, canonicalProposalSignBytes(input) as BufferSource),
   );

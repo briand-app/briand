@@ -52,14 +52,24 @@ export function createParent(path: RecordPath, value: unknown): string | undefin
   return value;
 }
 
-export function previewRows(fixtures: PreviewFixtures, module: string, path: RecordPath, parent?: unknown, parents?: unknown[]) {
+export function previewRows(
+  fixtures: PreviewFixtures,
+  module: string,
+  path: RecordPath,
+  parent?: unknown,
+  parents?: unknown[],
+) {
   if (parents !== undefined) {
     if (parent !== undefined || !Array.isArray(parents)) throw new Error('Choose a parent record for this item.');
     if (!path.parentPath) throw new Error('This record does not have a parent.');
     if (parents.length === 0) return { records: [] };
     const allowed = new Set<string>(parents.map(item => createParent(path, item)!));
     const rows = fixtures[`${module}#${path.path}`] ?? [];
-    return { records: rows.filter(row => row.parentContextId !== undefined && allowed.has(row.parentContextId)).map(row => structuredClone(row)) };
+    return {
+      records: rows
+        .filter(row => row.parentContextId !== undefined && allowed.has(row.parentContextId))
+        .map(row => structuredClone(row)),
+    };
   }
   if (path.parentPath && parent === undefined) return { records: [] };
   const parentContextId = createParent(path, parent);
@@ -84,7 +94,7 @@ export function writePreviewRecord(
   path: RecordPath,
   args: PreviewWrite,
 ) {
-  const rows = fixtures[`${args.module}#${path.path}`] ??= [];
+  const rows = (fixtures[`${args.module}#${path.path}`] ??= []);
   const now = new Date().toISOString();
   if (method === 'records.update') {
     if (path.immutable) throw new Error('This record cannot be edited.');
@@ -95,18 +105,30 @@ export function writePreviewRecord(
       throw new Error('This record changed. Refresh before editing it.');
     }
     const nextData = args.schema
-      ? prepareForwardCompatiblePatch(row.data, args.data, args.schema, args.schemas, { mode: 'replace', nowIso: now }).toWrite
+      ? prepareForwardCompatiblePatch(row.data, args.data, args.schema, args.schemas, { mode: 'replace', nowIso: now })
+          .toWrite
       : structuredClone(args.data);
     rows[index] = { ...row, data: structuredClone(nextData), dataCid: randomRecordCid(), updatedAt: now };
     return { saved: true, recordId: row.id, contextId: row.contextId, demo: true };
   }
   const parentContextId = createParent(path, args.parentContextId);
-  if (path.parentPath && !fixtures[`${path.parentModule ?? args.module}#${path.parentPath}`]?.some(row => row.contextId === parentContextId)) {
+  if (
+    path.parentPath &&
+    !fixtures[`${path.parentModule ?? args.module}#${path.parentPath}`]?.some(row => row.contextId === parentContextId)
+  ) {
     throw new Error('The parent record is unavailable.');
   }
   const recordId = randomRecordCid();
   const contextId = parentContextId ? `${parentContextId}/${recordId}` : recordId;
-  rows.push({ id: recordId, data: structuredClone(args.data), dataCid: randomRecordCid(), contextId, parentContextId, createdAt: now, updatedAt: now });
+  rows.push({
+    id: recordId,
+    data: structuredClone(args.data),
+    dataCid: randomRecordCid(),
+    contextId,
+    parentContextId,
+    createdAt: now,
+    updatedAt: now,
+  });
   return { saved: true, recordId, contextId, demo: true };
 }
 
@@ -126,7 +148,10 @@ export function deletePreviewRecord(
     const prefix = `${removed.contextId}/`;
     for (const [otherKey, otherRows] of Object.entries(fixtures)) {
       fixtures[otherKey] = otherRows.filter(
-        row => row.contextId !== removed.contextId && !row.contextId?.startsWith(prefix) && !row.parentContextId?.startsWith(removed.contextId!),
+        row =>
+          row.contextId !== removed.contextId &&
+          !row.contextId?.startsWith(prefix) &&
+          !row.parentContextId?.startsWith(removed.contextId!),
       );
     }
   }

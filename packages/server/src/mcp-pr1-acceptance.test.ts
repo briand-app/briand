@@ -5,10 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import {
-  EnboxUserAgent,
-  executeConnectApproval,
-} from '@enbox/agent';
+import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import {
   ConnectProvider,
@@ -46,33 +43,59 @@ async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> |
   if (data === undefined || data === null) return undefined;
   if (data instanceof Uint8Array) return DataStream.fromBytes(data);
   if (data instanceof ArrayBuffer) return DataStream.fromBytes(new Uint8Array(data));
-  if (typeof Blob !== 'undefined' && data instanceof Blob) return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
+  if (typeof Blob !== 'undefined' && data instanceof Blob)
+    return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
   if (typeof data === 'string') return DataStream.fromBytes(new TextEncoder().encode(data));
   return DataStream.fromBytes(await DataStream.toBytes(data as ReadableStream<Uint8Array>));
 }
 
 function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
   return {
-    get transportProtocols() { return ['http:', 'https:']; },
+    get transportProtocols() {
+      return ['http:', 'https:'];
+    },
     async sendDwnRequest(request: DwnRpcRequest): Promise<DwnRpcResponse> {
-      const msg = request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-        ? (() => { const s = (request.message as { toJSON: () => unknown }).toJSON(); return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage; })()
-        : structuredClone(request.message) as GenericMessage;
+      const msg =
+        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
+          ? (() => {
+              const s = (request.message as { toJSON: () => unknown }).toJSON();
+              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
+            })()
+          : (structuredClone(request.message) as GenericMessage);
       const dataStream = await toDataStream(request.data);
-      return (await harness.dwn.processMessage(request.targetDid, msg, dataStream ? { dataStream } : undefined)) as DwnRpcResponse;
+      return (await harness.dwn.processMessage(
+        request.targetDid,
+        msg,
+        dataStream ? { dataStream } : undefined,
+      )) as DwnRpcResponse;
     },
     async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
-      const msg = request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-        ? (() => { const s = (request.message as { toJSON: () => unknown }).toJSON(); return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage; })()
-        : structuredClone(request.message) as GenericMessage;
+      const msg =
+        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
+          ? (() => {
+              const s = (request.message as { toJSON: () => unknown }).toJSON();
+              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
+            })()
+          : (structuredClone(request.message) as GenericMessage);
       const dataStream = await toDataStream(request.data);
-      return harness.dwn.applyReplicatedMessage(request.targetDid, msg, { ...(dataStream ? { dataStream } : {}), ...(request.ancestryOnly ? { ancestryOnly: true } : {}) });
+      return harness.dwn.applyReplicatedMessage(request.targetDid, msg, {
+        ...(dataStream ? { dataStream } : {}),
+        ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
+      });
     },
     async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
       return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
     },
     async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
-      return { maxFileSize: 10 * 1024 * 1024, registrationRequirements: [], server: 'in-process', sdkVersion: '0.5.1', url: dwnUrl, version: '0.5.1', webSocketSupport: false };
+      return {
+        maxFileSize: 10 * 1024 * 1024,
+        registrationRequirements: [],
+        server: 'in-process',
+        sdkVersion: '0.5.1',
+        url: dwnUrl,
+        version: '0.5.1',
+        webSocketSupport: false,
+      };
     },
     async close(): Promise<void> {},
   };
@@ -191,7 +214,11 @@ test('PR1: wallet_transactions SQLite migration preserves wallet_transport_index
       issuerUrl: 'http://127.0.0.1:8080',
     });
     assert.equal(store.getTransactionStatus('wtx_legacy').status, 'awaiting_wallet');
-    store.db.prepare(`UPDATE wallet_transactions SET status = 'wallet_verified_pending_consent' WHERE transaction_id = 'wtx_legacy'`).run();
+    store.db
+      .prepare(
+        `UPDATE wallet_transactions SET status = 'wallet_verified_pending_consent' WHERE transaction_id = 'wtx_legacy'`,
+      )
+      .run();
     assert.equal(store.getTransactionStatus('wtx_legacy').status, 'wallet_verified_pending_consent');
     const fkIssues = store.db.prepare('PRAGMA foreign_key_check').all();
     assert.equal(fkIssues.length, 0, 'child wallet_transport_indexes FK remains intact after migration');
@@ -234,12 +261,23 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
   const makeServer = (issuer: OAuthIssuer) => {
     const app = createApp({
       origin: 'http://127.0.0.1:5173',
-      auth: new InferenceAuth({ managementVerifier: async () => true, audience: ['http://127.0.0.1:5173'], secure: false }),
+      auth: new InferenceAuth({
+        managementVerifier: async () => true,
+        audience: ['http://127.0.0.1:5173'],
+        secure: false,
+      }),
       oauthIssuer: issuer,
       inference: {
         model: 'fixture',
-        generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-        run: async () => { throw new Error('unused'); },
+        generate: async () => ({
+          content: '{}',
+          reasoningDetails: [],
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          finishReason: 'stop',
+        }),
+        run: async () => {
+          throw new Error('unused');
+        },
       },
     });
     return app;
@@ -284,11 +322,26 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     );
     assert.equal(initialHtmlRes.status, 200);
     const initialHtml = await initialHtmlRes.text();
-    for (const scope of ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'apps:manage', 'offline_access']) {
-      assert.match(initialHtml, new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`), `${scope} is checked by default`);
+    for (const scope of [
+      'memory:read',
+      'memory:propose',
+      'module:read',
+      'module:prepare',
+      'apps:manage',
+      'offline_access',
+    ]) {
+      assert.match(
+        initialHtml,
+        new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`),
+        `${scope} is checked by default`,
+      );
     }
     for (const scope of ['apps:publish', 'conversation:sync', 'session:read']) {
-      assert.doesNotMatch(initialHtml, new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`), `${scope} stays opt-in`);
+      assert.doesNotMatch(
+        initialHtml,
+        new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`),
+        `${scope} stays opt-in`,
+      );
     }
 
     // Seed an active Alice connection with memory:read + module:read and custom memory kinds ['fact','preference']
@@ -315,7 +368,9 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     await approveWalletTransaction(upg1.wallet_uri, h, alice.did);
 
     // Unauthenticated status poll stays generic
-    const anonStatus1 = (await (await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/status`)).json()) as Record<string, unknown>;
+    const anonStatus1 = (await (
+      await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/status`)
+    ).json()) as Record<string, unknown>;
     assert.equal(anonStatus1.is_upgrade, undefined);
     assert.equal(anonStatus1.existing_scopes, undefined);
     assert.equal(anonStatus1.prefill_scopes, undefined);
@@ -323,9 +378,11 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
 
     // Mismatched browser (Bob) status poll stays generic AND caches Alice's verification once
     const beforeResolve = resolveCalls;
-    const bobStatus1 = (await (await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/status`, {
-      headers: { Authorization: `Bearer ${bobToken}` },
-    })).json()) as Record<string, unknown>;
+    const bobStatus1 = (await (
+      await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/status`, {
+        headers: { Authorization: `Bearer ${bobToken}` },
+      })
+    ).json()) as Record<string, unknown>;
     assert.equal(bobStatus1.status, 'wallet_verified_pending_consent');
     assert.equal(bobStatus1.is_upgrade, undefined);
     assert.equal(bobStatus1.existing_scopes, undefined);
@@ -333,11 +390,24 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     assert.ok(afterFirstVerifyResolves > beforeResolve, 'first verification resolves owner DID once');
 
     // Repeated polling by Bob & Alice must NOT repeat DID resolution
-    await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/status`, { headers: { Authorization: `Bearer ${bobToken}` } });
-    const aliceStatus = (await (await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/status`, {
-      headers: { Authorization: `Bearer ${aliceToken}` },
-    })).json()) as { is_upgrade: boolean; existing_scopes: string[]; prefill_scopes: string[]; existing_memory_scopes: string[] };
-    assert.equal(resolveCalls, afterFirstVerifyResolves, 'repeated polls reuse cached verified owner without re-resolving DID');
+    await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/status`, {
+      headers: { Authorization: `Bearer ${bobToken}` },
+    });
+    const aliceStatus = (await (
+      await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/status`, {
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      })
+    ).json()) as {
+      is_upgrade: boolean;
+      existing_scopes: string[];
+      prefill_scopes: string[];
+      existing_memory_scopes: string[];
+    };
+    assert.equal(
+      resolveCalls,
+      afterFirstVerifyResolves,
+      'repeated polls reuse cached verified owner without re-resolving DID',
+    );
     assert.equal(aliceStatus.is_upgrade, true);
     assert.deepEqual(aliceStatus.existing_scopes, ['memory:read', 'module:read']);
     assert.deepEqual(aliceStatus.existing_memory_scopes, ['fact', 'preference']);
@@ -362,13 +432,23 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     assert.equal(verifyBody.status, 'wallet_verified_pending_consent');
     assert.equal(verifyBody.requires_consent_confirmation, true);
     assert.equal(verifyBody.code, undefined);
-    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)?.grantGeneration, initialGeneration);
+    assert.equal(
+      oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)?.grantGeneration,
+      initialGeneration,
+    );
 
     // Mismatched browser cookie is rejected
     const wrongCookieRes = await fetch(`${baseUrl}/oauth/authorize/${upg1.transaction_id}/confirm`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', Cookie: 'briand_oauth_confirm=wrong-nonce-value-00000000' },
-      body: JSON.stringify({ confirm_token: verifyBody.confirm_token, approved_scopes: ['memory:read', 'memory:propose'] }),
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Cookie: 'briand_oauth_confirm=wrong-nonce-value-00000000',
+      },
+      body: JSON.stringify({
+        confirm_token: verifyBody.confirm_token,
+        approved_scopes: ['memory:read', 'memory:propose'],
+      }),
     });
     assert.equal(wrongCookieRes.status, 403);
 
@@ -423,16 +503,27 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       body: JSON.stringify({ confirm_token: v2Body.confirm_token }),
     });
     assert.equal(declineRes.status, 200);
-    assert.deepEqual(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)?.grantedScopes?.sort(), ['memory:propose', 'memory:read']);
+    assert.deepEqual(
+      oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)?.grantedScopes?.sort(),
+      ['memory:propose', 'memory:read'],
+    );
 
     // 4. HTML POST /verify renders Step 2 confirmation page with allowed + new · requested tags and NO auto-submit script
     const upg3 = await startUpgrade('apps:publish');
     await approveWalletTransaction(upg3.wallet_uri, h, alice.did);
-    const genBeforeHtml = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration;
+    const genBeforeHtml = oauthIssuer.connectController.getConnectorByClient(
+      alice.did.uri,
+      client.clientId,
+    )!.grantGeneration;
     const htmlVerifyRes = await fetch(`${baseUrl}/oauth/authorize/${upg3.transaction_id}/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html' },
-      body: new URLSearchParams({ consent_submitted: '1', consent_edited: '0', consent_mode: 'initial', approved_scopes: 'module:read' }).toString(),
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_edited: '0',
+        consent_mode: 'initial',
+        approved_scopes: 'module:read',
+      }).toString(),
     });
     assert.equal(htmlVerifyRes.status, 200);
     const htmlCookie = (htmlVerifyRes.headers.get('set-cookie') || '').split(';')[0];
@@ -440,7 +531,10 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     assert.match(htmlBody, /<span class="opt-tag">allowed<\/span>/);
     assert.match(htmlBody, /<span class="opt-tag">new · requested<\/span>/);
     assert.doesNotMatch(htmlBody, /<script/);
-    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, genBeforeHtml);
+    assert.equal(
+      oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration,
+      genBeforeHtml,
+    );
     assert.doesNotMatch(htmlBody, /value="module:read"\s+checked/, 'unedited Step 1 default does not leak into Step 2');
     const tokenMatch = /name="confirm_token" value="([^"]+)"/.exec(htmlBody);
     assert.ok(tokenMatch?.[1]);
@@ -452,7 +546,10 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     const expiredRes = await fetch(`${baseUrl}/oauth/authorize/${upg3.transaction_id}/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', Cookie: htmlCookie },
-      body: JSON.stringify({ confirm_token: tokenMatch[1], approved_scopes: ['memory:read', 'apps:manage', 'apps:publish'] }),
+      body: JSON.stringify({
+        confirm_token: tokenMatch[1],
+        approved_scopes: ['memory:read', 'apps:manage', 'apps:publish'],
+      }),
     });
     assert.equal(expiredRes.status, 410);
     const expiredRow = oauthIssuer.walletTransactions.db
@@ -460,7 +557,10 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       .get(upg3.transaction_id) as { status: string; encrypted_payload: unknown };
     assert.equal(expiredRow.status, 'expired');
     assert.equal(expiredRow.encrypted_payload, null);
-    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, genBeforeHtml);
+    assert.equal(
+      oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration,
+      genBeforeHtml,
+    );
 
     // 6. Finding #1: Empty HTML form, offline-only HTML form, and memory scope with zero memory kinds all fail 400
     // leaving grant generation and pending confirmation intact; module:read with zero memory kinds succeeds (Option A).
@@ -473,16 +573,26 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     });
     const v4Cookie = (v4.headers.get('set-cookie') || '').split(';')[0];
     const v4Body = (await v4.json()) as { confirm_token: string };
-    const beforeInvalidGen = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration;
+    const beforeInvalidGen = oauthIssuer.connectController.getConnectorByClient(
+      alice.did.uri,
+      client.clientId,
+    )!.grantGeneration;
 
     const emptyFormRes = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html', Cookie: v4Cookie },
-      body: new URLSearchParams({ consent_submitted: '1', confirm_token: v4Body.confirm_token, decision: 'continue' }).toString(),
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        confirm_token: v4Body.confirm_token,
+        decision: 'continue',
+      }).toString(),
       redirect: 'manual',
     });
     assert.equal(emptyFormRes.status, 400);
-    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, beforeInvalidGen);
+    assert.equal(
+      oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration,
+      beforeInvalidGen,
+    );
 
     const offlineOnlyRes = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/confirm`, {
       method: 'POST',
@@ -496,7 +606,10 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       redirect: 'manual',
     });
     assert.equal(offlineOnlyRes.status, 400);
-    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, beforeInvalidGen);
+    assert.equal(
+      oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration,
+      beforeInvalidGen,
+    );
 
     const memNoKindsRes = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/confirm`, {
       method: 'POST',
@@ -510,7 +623,10 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       redirect: 'manual',
     });
     assert.equal(memNoKindsRes.status, 400);
-    assert.equal(oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration, beforeInvalidGen);
+    assert.equal(
+      oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!.grantGeneration,
+      beforeInvalidGen,
+    );
 
     // Corrected resubmission: module:read with zero memory kinds succeeds (Option A)!
     const nonMemOkRes = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/confirm`, {
@@ -560,7 +676,11 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     });
     const scopeOnlyBody = (await scopeOnlyRes.json()) as { prefill_scopes: string[]; existing_memory_scopes: string[] };
     assert.deepEqual(scopeOnlyBody.prefill_scopes.sort(), ['memory:propose', 'module:read', 'session:read']);
-    assert.deepEqual(scopeOnlyBody.existing_memory_scopes, ['fact', 'preference'], 'scope-only edit must not expand memory kinds');
+    assert.deepEqual(
+      scopeOnlyBody.existing_memory_scopes,
+      ['fact', 'preference'],
+      'scope-only edit must not expand memory kinds',
+    );
 
     // Memory-only edit on a fresh upgrade leaves existing + requested scopes untouched
     const upg6 = await startUpgrade('apps:manage');
@@ -609,7 +729,9 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     const emptyTxMatch = /action="\/oauth\/authorize\/([^/]+)\/verify"/.exec(emptyMemHtml);
     assert.ok(emptyTxMatch?.[1]);
     const emptyTxId = emptyTxMatch[1];
-    const emptyStatusJson = (await (await fetch(`${baseUrl}/oauth/authorize/${emptyTxId}/status`)).json()) as { transaction_id: string };
+    const emptyStatusJson = (await (await fetch(`${baseUrl}/oauth/authorize/${emptyTxId}/status`)).json()) as {
+      transaction_id: string;
+    };
     assert.equal(emptyStatusJson.transaction_id, emptyTxId);
     const emptyWalletRes = await fetch(
       `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('module:read')}&format=json`,
@@ -700,7 +822,11 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     const afterMemOk = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
     assert.deepEqual(afterMemOk.grantedScopes?.sort(), ['memory:read', 'module:read']);
     assert.deepEqual(afterMemOk.allowedMemoryScopes, ['fact']);
-    assert.deepEqual(memOnlyBody.existing_memory_scopes, ['fact', 'preference'], 'memory-only edit applies delta over saved kinds');
+    assert.deepEqual(
+      memOnlyBody.existing_memory_scopes,
+      ['fact', 'preference'],
+      'memory-only edit applies delta over saved kinds',
+    );
   } finally {
     http.closeAllConnections();
     await new Promise<void>(r => http.close(() => r()));
@@ -719,7 +845,9 @@ test('PR1: stable MCP job identity across scope upgrades for new, legacy lineage
   const secret = 'pr1-job-identity-secret-minimum-32-bytes!';
   const owner = 'did:jwk:pr1-job-owner';
   const actorId = 'spiffe://briand.app/connector/test-conn';
-  const payloadInput = { memory: { content: 'Prefers dark mode in editor.', category: 'preference', kind: 'preference' } };
+  const payloadInput = {
+    memory: { content: 'Prefers dark mode in editor.', category: 'preference', kind: 'preference' },
+  };
 
   const computeKeyedHash = (key: Buffer, origin: Record<string, unknown>) =>
     createHmac('sha256', key)
@@ -744,33 +872,41 @@ test('PR1: stable MCP job identity across scope upgrades for new, legacy lineage
       title: 'Propose memory',
       input: payloadInput,
       idempotencyKey: 'k-new',
-      origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 1, grantedScopes: ['memory:propose', 'module:read'] },
+      origin: {
+        channel: 'mcp',
+        actorId,
+        grantGeneration: 2,
+        lineageGeneration: 1,
+        grantedScopes: ['memory:propose', 'module:read'],
+      },
     });
     assert.equal(newRetry.id, newJob.id);
 
     // Replacement connection (different lineageGeneration) conflicts on same key
     assert.throws(
-      () => ledger.enqueue({
-        ownerDid: owner,
-        kind: 'memory.propose',
-        title: 'Propose memory',
-        input: payloadInput,
-        idempotencyKey: 'k-new',
-        origin: { channel: 'mcp', actorId, grantGeneration: 3, lineageGeneration: 3 },
-      }),
+      () =>
+        ledger.enqueue({
+          ownerDid: owner,
+          kind: 'memory.propose',
+          title: 'Propose memory',
+          input: payloadInput,
+          idempotencyKey: 'k-new',
+          origin: { channel: 'mcp', actorId, grantGeneration: 3, lineageGeneration: 3 },
+        }),
       /different work/,
     );
 
     // Changed input with same key conflicts
     assert.throws(
-      () => ledger.enqueue({
-        ownerDid: owner,
-        kind: 'memory.propose',
-        title: 'Propose memory',
-        input: { memory: { content: 'Different content.' } },
-        idempotencyKey: 'k-new',
-        origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 1 },
-      }),
+      () =>
+        ledger.enqueue({
+          ownerDid: owner,
+          kind: 'memory.propose',
+          title: 'Propose memory',
+          input: { memory: { content: 'Different content.' } },
+          idempotencyKey: 'k-new',
+          origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 1 },
+        }),
       /different work/,
     );
 
@@ -797,14 +933,15 @@ test('PR1: stable MCP job identity across scope upgrades for new, legacy lineage
 
     // Rewrite stored request_hash values directly in SQLite to simulate rows persisted before this deployment
     const rawDb = new DatabaseSync(dbPath);
-    rawDb.prepare('UPDATE background_jobs SET request_hash = ? WHERE id = ?').run(
-      computeKeyedHash(derivedKey, { channel: 'mcp', actorId, grantGeneration: 1, lineageGeneration: 1 }),
-      legacyRow.id,
-    );
-    rawDb.prepare('UPDATE background_jobs SET request_hash = ? WHERE id = ?').run(
-      computeKeyedHash(derivedKey, { channel: 'mcp', actorId, grantGeneration: 1 }),
-      preLineageRow.id,
-    );
+    rawDb
+      .prepare('UPDATE background_jobs SET request_hash = ? WHERE id = ?')
+      .run(
+        computeKeyedHash(derivedKey, { channel: 'mcp', actorId, grantGeneration: 1, lineageGeneration: 1 }),
+        legacyRow.id,
+      );
+    rawDb
+      .prepare('UPDATE background_jobs SET request_hash = ? WHERE id = ?')
+      .run(computeKeyedHash(derivedKey, { channel: 'mcp', actorId, grantGeneration: 1 }), preLineageRow.id);
     rawDb.close();
 
     // Reopen ledger (simulating deployment restart) and retry both across grantGeneration upgrade 1 -> 2
@@ -831,14 +968,15 @@ test('PR1: stable MCP job identity across scope upgrades for new, legacy lineage
 
     // Pre-lineage row must NOT match a replacement connection (lineage 2 != 1)
     assert.throws(
-      () => ledger.enqueue({
-        ownerDid: owner,
-        kind: 'memory.propose',
-        title: 'Pre-lineage row',
-        input: payloadInput,
-        idempotencyKey: 'k-pre-lineage',
-        origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 2 },
-      }),
+      () =>
+        ledger.enqueue({
+          ownerDid: owner,
+          kind: 'memory.propose',
+          title: 'Pre-lineage row',
+          input: payloadInput,
+          idempotencyKey: 'k-pre-lineage',
+          origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 2 },
+        }),
       /different work/,
     );
     ledger.close();
@@ -868,8 +1006,15 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
     oauthIssuer: issuer,
     inference: {
       model: 'fixture',
-      generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-      run: async () => { throw new Error('unused'); },
+      generate: async () => ({
+        content: '{}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      }),
+      run: async () => {
+        throw new Error('unused');
+      },
     },
   });
   const http = app.listen(0, '127.0.0.1');
@@ -885,13 +1030,22 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'memory:propose'],
     });
-    const tok = await issuer.mintConnectorAccessToken({ entry, resource: `${baseUrl}/mcp`, scope: 'memory:read memory:propose' });
+    const tok = await issuer.mintConnectorAccessToken({
+      entry,
+      resource: `${baseUrl}/mcp`,
+      scope: 'memory:read memory:propose',
+    });
 
     // Key-only rejected across MCP JSON-RPC, compat dispatch, and REST/OpenAPI
     const rpcRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'memory_propose', arguments: { idempotencyKey: 'k-only' } } }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'memory_propose', arguments: { idempotencyKey: 'k-only' } },
+      }),
     });
     const rpcBody = (await rpcRes.json()) as { result: { isError: boolean; structuredContent: { error: string } } };
     assert.equal(rpcBody.result.isError, true);
@@ -926,15 +1080,29 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
       kind: 'fact',
       category: 'fact',
     }));
-    const first20 = (await mcp.callTool('memory_propose', { idempotencyKey: maxKey, items: items20 })) as { stagedCount: number };
+    const first20 = (await mcp.callTool('memory_propose', { idempotencyKey: maxKey, items: items20 })) as {
+      stagedCount: number;
+    };
     assert.equal(first20.stagedCount, 20);
-    const retry20 = (await mcp.callTool('memory_propose', { idempotencyKey: maxKey, items: items20 })) as { stagedCount: number };
+    const retry20 = (await mcp.callTool('memory_propose', { idempotencyKey: maxKey, items: items20 })) as {
+      stagedCount: number;
+    };
     assert.equal(retry20.stagedCount, 20);
     assert.equal(store.memories.length, 20);
 
     // Explicit per-item keys deduplicate across changed batch keys, order, and batch boundaries
-    const itemA = { idempotencyKey: 'hook:item-a', content: 'Prefers concise status updates.', kind: 'preference', category: 'preference' };
-    const itemB = { idempotencyKey: 'hook:item-b', content: 'Production domain is briand.app.', kind: 'fact', category: 'fact' };
+    const itemA = {
+      idempotencyKey: 'hook:item-a',
+      content: 'Prefers concise status updates.',
+      kind: 'preference',
+      category: 'preference',
+    };
+    const itemB = {
+      idempotencyKey: 'hook:item-b',
+      content: 'Production domain is briand.app.',
+      kind: 'fact',
+      category: 'fact',
+    };
     await mcp.callTool('memory_propose', { idempotencyKey: 'batch-1', items: [itemA, itemB] });
     assert.equal(store.memories.length, 22);
     await mcp.callTool('memory_propose', { idempotencyKey: 'batch-2', items: [itemB] });
@@ -943,11 +1111,21 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
 
     // Reusing an item key with changed content conflicts
     await assert.rejects(
-      () => mcp.callTool('memory_propose', {
-        idempotencyKey: 'batch-4',
-        items: [{ idempotencyKey: 'hook:item-a', content: 'Completely different preference.', kind: 'preference', category: 'preference' }],
-      }),
-      (err: unknown) => (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
+      () =>
+        mcp.callTool('memory_propose', {
+          idempotencyKey: 'batch-4',
+          items: [
+            {
+              idempotencyKey: 'hook:item-a',
+              content: 'Completely different preference.',
+              kind: 'preference',
+              category: 'preference',
+            },
+          ],
+        }),
+      (err: unknown) =>
+        (err as { status?: number; code?: string }).status === 409 &&
+        (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
     );
 
     // Finding #6: mixed implicit/explicit intra-batch key collision fails atomically with zero writes
@@ -958,14 +1136,22 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
       store: cleanStore,
     });
     await assert.rejects(
-      () => cleanMcp.callTool('memory_propose', {
-        idempotencyKey: 'batchA',
-        items: [
-          { content: 'First implicit item content.', kind: 'fact', category: 'fact' },
-          { idempotencyKey: 'batchA:0', content: 'Second conflicting explicit item.', kind: 'fact', category: 'fact' },
-        ],
-      }),
-      (err: unknown) => (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
+      () =>
+        cleanMcp.callTool('memory_propose', {
+          idempotencyKey: 'batchA',
+          items: [
+            { content: 'First implicit item content.', kind: 'fact', category: 'fact' },
+            {
+              idempotencyKey: 'batchA:0',
+              content: 'Second conflicting explicit item.',
+              kind: 'fact',
+              category: 'fact',
+            },
+          ],
+        }),
+      (err: unknown) =>
+        (err as { status?: number; code?: string }).status === 409 &&
+        (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
     );
     assert.equal(cleanStore.memories.length, 0, 'mixed batchA:0 collision must stage zero memories');
 
@@ -973,14 +1159,22 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
     const longBatchKey = 'x'.repeat(240);
     const overflowHashKey = `mi:${createHash('sha256').update(`${longBatchKey}\0${0}`).digest('hex')}`;
     await assert.rejects(
-      () => cleanMcp.callTool('memory_propose', {
-        idempotencyKey: longBatchKey,
-        items: [
-          { content: 'Implicit overflow item zero.', kind: 'fact', category: 'fact' },
-          { idempotencyKey: overflowHashKey, content: 'Conflicting explicit overflow item.', kind: 'fact', category: 'fact' },
-        ],
-      }),
-      (err: unknown) => (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
+      () =>
+        cleanMcp.callTool('memory_propose', {
+          idempotencyKey: longBatchKey,
+          items: [
+            { content: 'Implicit overflow item zero.', kind: 'fact', category: 'fact' },
+            {
+              idempotencyKey: overflowHashKey,
+              content: 'Conflicting explicit overflow item.',
+              kind: 'fact',
+              category: 'fact',
+            },
+          ],
+        }),
+      (err: unknown) =>
+        (err as { status?: number; code?: string }).status === 409 &&
+        (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
     );
     assert.equal(cleanStore.memories.length, 0, 'overflow mi:<sha256> collision must stage zero memories');
   } finally {

@@ -1,18 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import {
-  decideModuleFit,
-  findModuleOverlaps,
-  type ModuleOverlapDraft,
-} from '@briand/shared/module-decision';
+import { decideModuleFit, findModuleOverlaps, type ModuleOverlapDraft } from '@briand/shared/module-decision';
 import { moduleDirectory } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 
 const openWeightBundle: ProtocolBundle = {
   id: 'custom_open_weight',
   label: 'Open-weight models',
-  description: 'Compare LLM and multimodal AI releases, features, open weights, quantization, benchmarks, hardware requirements and leaderboard snapshots.',
+  description:
+    'Compare LLM and multimodal AI releases, features, open weights, quantization, benchmarks, hardware requirements and leaderboard snapshots.',
   source: 'imported',
   ...JSON.parse(readFileSync(new URL('../../modules/examples/open-weight-models.json', import.meta.url), 'utf8')),
 };
@@ -79,7 +76,8 @@ test('decideModuleFit reuses previously imported private catalog, routes URLs to
 test('decideModuleFit proposes exactly once for a real schema gap and blocks proposals from temporary questions, zero results, and passive channels', () => {
   // 1. Original open-weight model tracking request with no prior import proposes a new private collection.
   const proposed = decideModuleFit({
-    query: 'Create a private catalog to track open-weight AI models, quantized artifacts, benchmark scores, and GPU memory runs over time',
+    query:
+      'Create a private catalog to track open-weight AI models, quantized artifacts, benchmark scores, and GPU memory runs over time',
     persistence: 'track',
     explicitNewCollection: true,
     unitOfRecord: 'publisher checkpoint at an immutable revision',
@@ -182,7 +180,11 @@ test('findModuleOverlaps detects renamed private imports and pending drafts by p
     dir,
     [pendingDraft],
   );
-  assert.ok(modelOverlap.some(match => match.source === 'imported' && match.strong && match.module === openWeightBundle.definition.module));
+  assert.ok(
+    modelOverlap.some(
+      match => match.source === 'imported' && match.strong && match.module === openWeightBundle.definition.module,
+    ),
+  );
 
   // Pending draft overlap surfaces before issuing a second proposal ID.
   const draftOverlap = findModuleOverlaps(
@@ -250,7 +252,13 @@ test('Finding #9: explicit no-save negation returns answer_only, literal catalog
       module: 'https://briand.app/modules/private/mlocalparks000000000001/v1',
       published: false,
       metadata: { title: 'Local parks', description: 'Track neighborhood parks, acreage, and walking trails.' },
-      types: { park: { schema: 'https://briand.app/modules/private/mlocalparks000000000001/v1/schemas/park', dataFormats: ['application/json'], encryptionRequired: true } },
+      types: {
+        park: {
+          schema: 'https://briand.app/modules/private/mlocalparks000000000001/v1/schemas/park',
+          dataFormats: ['application/json'],
+          encryptionRequired: true,
+        },
+      },
       structure: { park: {} },
     },
     schemas: {
@@ -292,5 +300,9 @@ test('Finding #9: explicit no-save negation returns answer_only, literal catalog
   const espressoDecision = decideModuleFit({
     query: 'Create a private espresso dial-in tracker with measurements, grind size, dose, yield, and ratings.',
   });
-  assert.equal(espressoDecision.outcome, 'propose', `expected propose for general structured collection, got ${espressoDecision.outcome}: ${espressoDecision.reason}`);
+  assert.equal(
+    espressoDecision.outcome,
+    'propose',
+    `expected propose for general structured collection, got ${espressoDecision.outcome}: ${espressoDecision.reason}`,
+  );
 });

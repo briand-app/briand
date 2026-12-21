@@ -5,7 +5,8 @@ import { withBrowserLock } from './browser-lock';
 import { DEFAULT_WALLET_URL } from './wallet-config';
 
 const rawMintEnv =
-  typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_MINT_URL;
+  typeof import.meta !== 'undefined' &&
+  (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_MINT_URL;
 
 export const DEFAULT_MINT_URL = (rawMintEnv || 'https://mint.enbox.id').trim().replace(/\/+$/, '');
 export const MAX_EXCHANGE_INPUTS = 32;
@@ -128,8 +129,12 @@ export function createMemoryStorage(): StorageLike {
   const map = new Map<string, string>();
   return {
     getItem: key => map.get(key) ?? null,
-    setItem: (key, value) => { map.set(key, value); },
-    removeItem: key => { map.delete(key); },
+    setItem: (key, value) => {
+      map.set(key, value);
+    },
+    removeItem: key => {
+      map.delete(key);
+    },
   };
 }
 
@@ -550,7 +555,11 @@ function readTokenList(key: string, storage: StorageLike): BlindToken[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(
       (item): item is BlindToken =>
-        !!item && typeof item === 'object' && typeof item.kid === 'string' && typeof item.msg === 'string' && typeof item.sig === 'string',
+        !!item &&
+        typeof item === 'object' &&
+        typeof item.kid === 'string' &&
+        typeof item.msg === 'string' &&
+        typeof item.sig === 'string',
     );
   } catch {
     return [];
@@ -588,7 +597,11 @@ export function countMintTokenCredits(tokens: readonly BlindToken[], config?: Mi
   return total;
 }
 
-export function getSavedMintChangeCredits(ownerDid: string, config?: MintConfigDocument, storage?: StorageLike): number {
+export function getSavedMintChangeCredits(
+  ownerDid: string,
+  config?: MintConfigDocument,
+  storage?: StorageLike,
+): number {
   return countMintTokenCredits(getSavedMintChange(ownerDid, storage), config);
 }
 
@@ -677,7 +690,11 @@ function readOnboardingStorageSplit(storage: StorageLike): OnboardingStorageSpli
       parsed.tokens.length === 0 ||
       !parsed.tokens.every(
         (t): t is BlindToken =>
-          !!t && typeof t === 'object' && typeof t.kid === 'string' && typeof t.msg === 'string' && typeof t.sig === 'string',
+          !!t &&
+          typeof t === 'object' &&
+          typeof t.kid === 'string' &&
+          typeof t.msg === 'string' &&
+          typeof t.sig === 'string',
       )
     ) {
       return null;
@@ -725,7 +742,10 @@ function tokenCreditValue(token: BlindToken, config: MintConfigDocument): number
   return config.mintDenominations.find(d => d.unit === parsed.unit)?.credits ?? 0;
 }
 
-function selectBatchTokens(allTokens: readonly BlindToken[], config: MintConfigDocument): { selected: BlindToken[]; rest: BlindToken[]; credits: number } {
+function selectBatchTokens(
+  allTokens: readonly BlindToken[],
+  config: MintConfigDocument,
+): { selected: BlindToken[]; rest: BlindToken[]; credits: number } {
   if (allTokens.length <= MAX_EXCHANGE_INPUTS) {
     return {
       selected: [...allTokens],
@@ -789,7 +809,10 @@ export function isTokenAlreadySpentError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = (err as { code?: unknown }).code;
   const status = (err as { status?: unknown }).status;
-  return code === 'TOKEN_ALREADY_SPENT' || (status === 409 && /already been redeemed/i.test(String((err as { message?: unknown }).message ?? '')));
+  return (
+    code === 'TOKEN_ALREADY_SPENT' ||
+    (status === 409 && /already been redeemed/i.test(String((err as { message?: unknown }).message ?? '')))
+  );
 }
 
 interface PendingBriandBatchMeta {
@@ -840,7 +863,12 @@ function hasRecordedExpiredPendingToken(
     const raw = storage.getItem(`${PENDING_BRIAND_META_PREFIX}${ownerDid}`);
     if (!raw) return false;
     const parsed = JSON.parse(raw) as Partial<PendingBriandBatchMeta> | null;
-    if (!parsed || parsed.batchId !== batchId || !parsed.redeemBeforeByKid || typeof parsed.redeemBeforeByKid !== 'object') {
+    if (
+      !parsed ||
+      parsed.batchId !== batchId ||
+      !parsed.redeemBeforeByKid ||
+      typeof parsed.redeemBeforeByKid !== 'object'
+    ) {
       return false;
     }
     return tokens.some(token => {
@@ -858,14 +886,20 @@ export function isUnknownKeyError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = (err as { code?: unknown }).code;
   const status = (err as { status?: unknown }).status;
-  return code === 'UNKNOWN_KEY_ID' || (status === 400 && /unknown.*key|signing key/i.test(String((err as { message?: unknown }).message ?? '')));
+  return (
+    code === 'UNKNOWN_KEY_ID' ||
+    (status === 400 && /unknown.*key|signing key/i.test(String((err as { message?: unknown }).message ?? '')))
+  );
 }
 
 export function isTokenExpiredError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = (err as { code?: unknown }).code;
   const status = (err as { status?: unknown }).status;
-  return code === 'TOKEN_EXPIRED' || (status === 400 && /token.*expired|expired.*token/i.test(String((err as { message?: unknown }).message ?? '')));
+  return (
+    code === 'TOKEN_EXPIRED' ||
+    (status === 400 && /token.*expired|expired.*token/i.test(String((err as { message?: unknown }).message ?? '')))
+  );
 }
 
 export class PendingCreditsAmbiguousError extends Error {
@@ -1081,7 +1115,8 @@ export async function redeemInviteForBriand(params: {
       }
       if (
         isTokenExpiredError(err) ||
-        (isUnknownKeyError(err) && hasRecordedExpiredPendingToken(params.ownerDid, exchanged.tokens, pendingBatchId, storage, Date.now()))
+        (isUnknownKeyError(err) &&
+          hasRecordedExpiredPendingToken(params.ownerDid, exchanged.tokens, pendingBatchId, storage, Date.now()))
       ) {
         throw new PendingCreditsExpiredError(undefined, pendingBatchId);
       }
@@ -1098,11 +1133,7 @@ export interface StarterPackPlan {
   briand: BriandAllocationPlan;
 }
 
-export function planStarterPack(
-  totalCredits: number,
-  blindNodes = 2,
-  config?: MintConfigDocument,
-): StarterPackPlan {
+export function planStarterPack(totalCredits: number, blindNodes = 2, config?: MintConfigDocument): StarterPackPlan {
   const normalizedCredits = Math.max(0, Math.floor(totalCredits));
   const nodes = Number.isInteger(blindNodes) && blindNodes > 0 ? blindNodes : 0;
   const vmCredits = tariffCreditsOrDefault(config, 'vm-seat-30d', 4);
@@ -1118,10 +1149,7 @@ export function planStarterPack(
         Math.max(1, Math.floor((normalizedCredits - vmCredits) / (nodes * 4))),
       );
     } else {
-      storageBlocksPerNode = Math.min(
-        STARTER_STORAGE_BLOCKS_MAX,
-        Math.floor(normalizedCredits / nodes),
-      );
+      storageBlocksPerNode = Math.min(STARTER_STORAGE_BLOCKS_MAX, Math.floor(normalizedCredits / nodes));
     }
   }
 
@@ -1140,16 +1168,10 @@ export function planStarterPack(
 }
 
 function isProductionEnv(): boolean {
-  return Boolean(
-    typeof import.meta !== 'undefined'
-      && (import.meta as { env?: { PROD?: boolean } }).env?.PROD,
-  );
+  return Boolean(typeof import.meta !== 'undefined' && (import.meta as { env?: { PROD?: boolean } }).env?.PROD);
 }
 
-export function isAllowedWalletOrigin(
-  origin: string,
-  extraAllowed: readonly string[] = [],
-): boolean {
+export function isAllowedWalletOrigin(origin: string, extraAllowed: readonly string[] = []): boolean {
   if (!origin) return false;
   let parsed: URL;
   try {
@@ -1158,11 +1180,7 @@ export function isAllowedWalletOrigin(
     return false;
   }
   const normalized = parsed.origin;
-  const defaults = [
-    DEFAULT_WALLET_URL,
-    'https://wallet.enbox.id',
-    'https://orange-enbox-wallet.pages.dev',
-  ];
+  const defaults = [DEFAULT_WALLET_URL, 'https://wallet.enbox.id', 'https://orange-enbox-wallet.pages.dev'];
   for (const allowed of [...defaults, ...extraAllowed]) {
     if (!allowed) continue;
     try {
@@ -1198,7 +1216,10 @@ export function migrateOnboardingTokensToOwner(ownerDid: string, storage?: Stora
   const split = readOnboardingStorageSplit(resolved);
 
   // Never transfer an unresolved onboarding attempt bound to a different wallet.
-  if ((handoff?.boundOwnerDid && handoff.boundOwnerDid !== ownerDid) || (split?.boundOwnerDid && split.boundOwnerDid !== ownerDid)) {
+  if (
+    (handoff?.boundOwnerDid && handoff.boundOwnerDid !== ownerDid) ||
+    (split?.boundOwnerDid && split.boundOwnerDid !== ownerDid)
+  ) {
     return 0;
   }
 
@@ -1206,9 +1227,15 @@ export function migrateOnboardingTokensToOwner(ownerDid: string, storage?: Stora
   if (!handoff && split?.openerClaimed) {
     resolved.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
   } else if (handoff && !handoff.boundOwnerDid) {
-    resolved.setItem(ONBOARDING_HANDOFF_KEY, JSON.stringify({ ...handoff, boundOwnerDid: ownerDid } satisfies OnboardingStorageHandoff));
+    resolved.setItem(
+      ONBOARDING_HANDOFF_KEY,
+      JSON.stringify({ ...handoff, boundOwnerDid: ownerDid } satisfies OnboardingStorageHandoff),
+    );
     if (split && !split.boundOwnerDid) {
-      resolved.setItem(ONBOARDING_STORAGE_SPLIT_KEY, JSON.stringify({ ...split, boundOwnerDid: ownerDid } satisfies OnboardingStorageSplit));
+      resolved.setItem(
+        ONBOARDING_STORAGE_SPLIT_KEY,
+        JSON.stringify({ ...split, boundOwnerDid: ownerDid } satisfies OnboardingStorageSplit),
+      );
     }
   }
 
@@ -1350,7 +1377,9 @@ export async function claimInviteAndSplitForWallet(params: {
       const existingSplit = readOnboardingStorageSplit(storage);
       const existingHandoff = readOnboardingStorageHandoff(storage);
       if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
-        throw new Error('A previous wallet’s cloud storage credit handoff is waiting to be reconciled. Sign back into that wallet to finish recovery first.');
+        throw new Error(
+          'A previous wallet’s cloud storage credit handoff is waiting to be reconciled. Sign back into that wallet to finish recovery first.',
+        );
       }
       if (existingSplit && existingSplit.mintUrl === mintUrl && existingSplit.blindNodes === blindNodes) {
         const remaining = getOnboardingMintTokens(storage);
@@ -1377,7 +1406,9 @@ export async function claimInviteAndSplitForWallet(params: {
       const totalCredits = countMintTokenCredits(pool, config);
       const plan = planStarterPack(totalCredits, blindNodes, config);
       if (plan.storageBlocksPerNode <= 0 || plan.storageCredits <= 0) {
-        throw new Error(`This invite (${totalCredits} credits) is below the ${blindNodes}-credit minimum for cloud Enbox Nodes.`);
+        throw new Error(
+          `This invite (${totalCredits} credits) is below the ${blindNodes}-credit minimum for cloud Enbox Nodes.`,
+        );
       }
 
       const { selected, remaining } = await splitMintTokensForAmount({
@@ -1417,20 +1448,14 @@ export async function claimInviteAndSplitForWallet(params: {
 export interface StarterStorageMessageListenerOptions {
   getInviteCode: () => string | null;
   getInviteCredits: () => number | null;
-  onInviteClaimed?: (result: {
-    remainingCredits: number;
-    blocksPerEndpoint: number;
-    storageMbPerNode: number;
-  }) => void;
+  onInviteClaimed?: (result: { remainingCredits: number; blocksPerEndpoint: number; storageMbPerNode: number }) => void;
   mintUrl?: string;
   storage?: StorageLike;
   fetchFn?: typeof fetch;
   allowedOrigins?: readonly string[];
 }
 
-export function createStarterStorageMessageListener(
-  options: StarterStorageMessageListenerOptions,
-): () => void {
+export function createStarterStorageMessageListener(options: StarterStorageMessageListenerOptions): () => void {
   if (typeof window === 'undefined') {
     return () => {};
   }
@@ -1607,10 +1632,10 @@ export async function prepareOnboardingStorageHandoff(params: {
     }),
   });
   if (!response.ok) {
-    const detail = await response.json().catch(() => null) as { error?: string } | null;
+    const detail = (await response.json().catch(() => null)) as { error?: string } | null;
     throw new Error(detail?.error || `Failed to prepare wallet starter credit handoff (${response.status}).`);
   }
-  const created = await response.json() as { handoffId: string; reclaimSecret: string; expiresAt: string };
+  const created = (await response.json()) as { handoffId: string; reclaimSecret: string; expiresAt: string };
   const record: OnboardingStorageHandoff = {
     handoffId: created.handoffId,
     reclaimSecret: created.reclaimSecret,
@@ -1660,7 +1685,14 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params?: {
   // a bound split/handoff can only be reconciled by its bound owner (never anonymously or by another DID).
   const boundOwner = handoff?.boundOwnerDid ?? split?.boundOwnerDid;
   if (boundOwner && (!ownerDid || boundOwner !== ownerDid)) {
-    return { found: false, reclaimed: false, claimed: false, unresolved: true, ownerMismatch: true, restoredCredits: 0 };
+    return {
+      found: false,
+      reclaimed: false,
+      claimed: false,
+      unresolved: true,
+      ownerMismatch: true,
+      restoredCredits: 0,
+    };
   }
 
   if (!handoff) {
@@ -1674,10 +1706,16 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params?: {
   const bindUnresolvedOwner = () => {
     if (!ownerDid) return;
     if (!handoff.boundOwnerDid) {
-      storage.setItem(ONBOARDING_HANDOFF_KEY, JSON.stringify({ ...handoff, boundOwnerDid: ownerDid } satisfies OnboardingStorageHandoff));
+      storage.setItem(
+        ONBOARDING_HANDOFF_KEY,
+        JSON.stringify({ ...handoff, boundOwnerDid: ownerDid } satisfies OnboardingStorageHandoff),
+      );
     }
     if (split && !split.boundOwnerDid) {
-      storage.setItem(ONBOARDING_STORAGE_SPLIT_KEY, JSON.stringify({ ...split, boundOwnerDid: ownerDid } satisfies OnboardingStorageSplit));
+      storage.setItem(
+        ONBOARDING_STORAGE_SPLIT_KEY,
+        JSON.stringify({ ...split, boundOwnerDid: ownerDid } satisfies OnboardingStorageSplit),
+      );
     }
   };
 
@@ -1698,10 +1736,10 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params?: {
       bindUnresolvedOwner();
       return { found: false, reclaimed: false, claimed, unresolved: true, restoredCredits: 0 };
     }
-    const result = await response.json() as { found?: boolean; reclaimed?: boolean; claimed?: boolean };
+    const result = (await response.json()) as { found?: boolean; reclaimed?: boolean; claimed?: boolean };
     reclaimed = Boolean(result.reclaimed);
     claimed = claimed || Boolean(result.claimed);
-    found = result.found !== undefined ? Boolean(result.found) : (reclaimed || claimed);
+    found = result.found !== undefined ? Boolean(result.found) : reclaimed || claimed;
   } catch {
     // Network failure cannot settle whether the wallet claimed the handoff; preserve both keys.
     bindUnresolvedOwner();

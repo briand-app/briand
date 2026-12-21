@@ -9,10 +9,7 @@ import {
   type MintConfigDocument,
 } from './blind-token-verifier.js';
 
-async function makeSignedToken(
-  unit: string,
-  options: { aud?: string; epoch?: string; redeemBefore?: string } = {},
-) {
+async function makeSignedToken(unit: string, options: { aud?: string; epoch?: string; redeemBefore?: string } = {}) {
   const aud = options.aud ?? BRIAND_AUDIENCE;
   const epoch = options.epoch ?? '2026-Q4';
   const kid = `${aud}:${unit}:${epoch}`;
@@ -124,7 +121,7 @@ describe('BriandBlindTokenVerifier', () => {
 
     const verifier = new BriandBlindTokenVerifier({
       mintUrl: 'https://mint.example.test',
-      fetch: async (url) => {
+      fetch: async url => {
         assert.equal(String(url), 'https://mint.example.test/.well-known/mint-config.json');
         fetches += 1;
         const doc: MintConfigDocument = {

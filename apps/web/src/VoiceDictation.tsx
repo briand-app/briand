@@ -5,7 +5,6 @@ import {
   MAX_VOICE_DURATION_MS,
   startVoiceCapture,
   VoiceCaptureError,
-  type CapturedVoiceAudio,
   type VoiceCaptureSession,
 } from './voice-capture';
 import { LiveSpeechTranscriber, type StreamTranscribeFn } from './voice-pcm-stream';
@@ -34,13 +33,7 @@ function formatClock(ms: number): string {
 }
 
 /** ChatGPT-style scrolling vertical bar/dot live waveform rendered on canvas. */
-function VoiceWaveform({
-  levelRef,
-  active,
-}: {
-  levelRef: React.MutableRefObject<number>;
-  active: boolean;
-}) {
+function VoiceWaveform({ levelRef, active }: { levelRef: React.MutableRefObject<number>; active: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -354,13 +347,7 @@ export function useVoiceDictation({
   };
 }
 
-export function VoiceDictationButton({
-  disabled,
-  onStart,
-}: {
-  disabled: boolean;
-  onStart: () => void;
-}) {
+export function VoiceDictationButton({ disabled, onStart }: { disabled: boolean; onStart: () => void }) {
   return (
     <button
       type="button"
@@ -399,9 +386,7 @@ export function VoiceDictationBar({
             <span className="voice-rec-dot" aria-hidden="true" />
             <VoiceWaveform levelRef={levelRef} active={true} />
             {liveStreaming && <span className="voice-live-hint">Pause to send</span>}
-            <span className={`voice-timer${nearLimit ? ' near-limit' : ''}`}>
-              {formatClock(elapsedMs)}
-            </span>
+            <span className={`voice-timer${nearLimit ? ' near-limit' : ''}`}>{formatClock(elapsedMs)}</span>
           </>
         ) : (
           <div className="voice-transcribing-label">
@@ -431,12 +416,7 @@ export function VoiceDictationBar({
             <Check size={18} />
           </button>
         ) : (
-          <button
-            type="button"
-            className="voice-action-confirm"
-            aria-label="Transcribing audio"
-            disabled
-          >
+          <button type="button" className="voice-action-confirm" aria-label="Transcribing audio" disabled>
             <LoaderCircle size={17} className="spin" />
           </button>
         )}
@@ -445,23 +425,12 @@ export function VoiceDictationBar({
   );
 }
 
-export function VoiceDictationNotice({
-  message,
-  onDismiss,
-}: {
-  message: string;
-  onDismiss: () => void;
-}) {
+export function VoiceDictationNotice({ message, onDismiss }: { message: string; onDismiss: () => void }) {
   if (!message) return null;
   return (
     <div className="voice-notice" role="alert">
       <span>{message}</span>
-      <button
-        type="button"
-        className="icon-button"
-        aria-label="Dismiss voice notice"
-        onClick={onDismiss}
-      >
+      <button type="button" className="icon-button" aria-label="Dismiss voice notice" onClick={onDismiss}>
         <X size={14} />
       </button>
     </div>

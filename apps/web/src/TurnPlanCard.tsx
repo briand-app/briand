@@ -9,21 +9,16 @@ import { errorText } from './ui';
 export function jobPlanPreview(job: BackgroundJob | undefined): TurnPlanPreview | undefined {
   if (!job || job.kind !== 'assistant.turn' || job.status !== 'waiting_review') return undefined;
   if (job.error?.code && job.error.code !== 'TURN_PLAN_PREVIEW') return undefined;
-  const fromResult = isRecord(job.result) && isRecord(job.result.planPreview)
-    ? (job.result.planPreview as unknown as TurnPlanPreview)
-    : undefined;
+  const fromResult =
+    isRecord(job.result) && isRecord(job.result.planPreview)
+      ? (job.result.planPreview as unknown as TurnPlanPreview)
+      : undefined;
   const plan = fromResult ?? job.progress?.plan;
   if (!plan || plan.status !== 'pending' || !Array.isArray(plan.steps) || !plan.steps.length) return undefined;
   return plan;
 }
 
-export default function TurnPlanCard({
-  job,
-  onChanged,
-}: {
-  job: BackgroundJob;
-  onChanged(): void;
-}) {
+export default function TurnPlanCard({ job, onChanged }: { job: BackgroundJob; onChanged(): void }) {
   const plan = jobPlanPreview(job);
   const [steps, setSteps] = useState<TurnPlanStep[]>(() => (plan?.steps ?? []).map(step => ({ ...step })));
   const [userNote, setUserNote] = useState('');
@@ -138,13 +133,27 @@ export default function TurnPlanCard({
           onChange={event => setUserNote(event.target.value)}
         />
       </label>
-      {error && <p className="background-error" role="alert">{error}</p>}
+      {error && (
+        <p className="background-error" role="alert">
+          {error}
+        </p>
+      )}
       <footer className="turn-plan-actions">
-        <button type="button" className="button primary small" disabled={busy !== null} onClick={() => void runAction('approve')}>
+        <button
+          type="button"
+          className="button primary small"
+          disabled={busy !== null}
+          onClick={() => void runAction('approve')}
+        >
           {busy === 'approve' ? <LoaderCircle size={13} className="spin" /> : <Check size={13} />}
           Run plan
         </button>
-        <button type="button" className="button secondary small" disabled={busy !== null} onClick={() => void runAction('skip')}>
+        <button
+          type="button"
+          className="button secondary small"
+          disabled={busy !== null}
+          onClick={() => void runAction('skip')}
+        >
           {busy === 'skip' ? <LoaderCircle size={13} className="spin" /> : null}
           Run as asked
         </button>

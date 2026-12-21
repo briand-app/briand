@@ -5,7 +5,6 @@ import type { ModulePermissionRequest } from '@enbox/auth';
 import type { DataEncodedRecordsWriteMessage } from '@enbox/dwn-sdk-js';
 import {
   sealDelegatedSessionForMachine,
-  unsealDelegatedSessionInMachine,
   type SealedMachineDelegatedSessionEnvelope,
 } from '@briand/shared/capability-contract';
 
@@ -111,13 +110,15 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   private readonly selectDelegateStmt: StatementSync;
   private readonly deleteDelegateStmt: StatementSync;
 
-  constructor(options: {
-    db?: DatabaseSync;
-    path?: string;
-    masterKey?: string;
-    production?: boolean;
-    enclaveBridge?: EnclaveDelegatedSessionBridge;
-  } = {}) {
+  constructor(
+    options: {
+      db?: DatabaseSync;
+      path?: string;
+      masterKey?: string;
+      production?: boolean;
+      enclaveBridge?: EnclaveDelegatedSessionBridge;
+    } = {},
+  ) {
     this.enclaveBridge = options.enclaveBridge;
     const rawKey = options.masterKey ?? process.env.ENBOX_OAUTH_MASTER_KEY;
     if (options.production && (!rawKey || Buffer.byteLength(rawKey, 'utf8') < 32)) {
@@ -126,10 +127,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     if (!options.production && rawKey && Buffer.byteLength(rawKey, 'utf8') < 32) {
       throw new Error('ENBOX_OAUTH_MASTER_KEY must be at least 32 bytes when specified.');
     }
-    this.masterKey = Buffer.from(
-      !options.production && !rawKey ? DEFAULT_DEV_MASTER_KEY : rawKey!,
-      'utf8',
-    );
+    this.masterKey = Buffer.from(!options.production && !rawKey ? DEFAULT_DEV_MASTER_KEY : rawKey!, 'utf8');
     if (options.db) {
       this.db = options.db;
       this.ownsDb = false;
@@ -181,16 +179,8 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     this.enclaveBridge = bridge;
   }
 
-  private deriveAesKey(
-    ownerDid: string,
-    entryId: string,
-    grantGeneration: number,
-    salt: Buffer,
-  ): Buffer {
-    const info = Buffer.from(
-      `enbox-wallet-oauth-sealer-v1\0${ownerDid}\0${entryId}\0${grantGeneration}`,
-      'utf8',
-    );
+  private deriveAesKey(ownerDid: string, entryId: string, grantGeneration: number, salt: Buffer): Buffer {
+    const info = Buffer.from(`enbox-wallet-oauth-sealer-v1\0${ownerDid}\0${entryId}\0${grantGeneration}`, 'utf8');
     return Buffer.from(hkdfSync('sha256', this.masterKey, salt, info, 32));
   }
 
@@ -204,10 +194,8 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
       delegatedGrant: payload.delegatedGrant ?? payload.delegateGrant ?? {},
     };
 
-    const delegatePortableDid =
-      payload.delegatePortableDid ?? payload.delegatedSession?.delegatePortableDid;
-    const delegateGrants =
-      payload.delegateGrants ?? payload.delegatedSession?.delegateGrants;
+    const delegatePortableDid = payload.delegatePortableDid ?? payload.delegatedSession?.delegatePortableDid;
+    const delegateGrants = payload.delegateGrants ?? payload.delegatedSession?.delegateGrants;
 
     if (this.enclaveBridge && delegatePortableDid && delegateGrants && delegateGrants.length > 0) {
       const targetMachine = await this.enclaveBridge.resolveOwnerEnclaveKey(payload.ownerDid);
@@ -217,8 +205,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
           providerDid: payload.providerDid ?? payload.delegatedSession?.providerDid,
           delegatePortableDid,
           delegateGrants,
-          sessionRevocations:
-            payload.sessionRevocations ?? payload.delegatedSession?.sessionRevocations ?? [],
+          sessionRevocations: payload.sessionRevocations ?? payload.delegatedSession?.sessionRevocations ?? [],
           dwnEndpoints: payload.dwnEndpoints ?? payload.delegatedSession?.dwnEndpoints ?? [],
           scopeProtocols:
             payload.scopeProtocols ?? payload.delegatedSession?.scopeProtocols ?? payload.allowedProtocols,
@@ -259,12 +246,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
 
     const salt = randomBytes(16);
     const iv = randomBytes(12);
-    const key = this.deriveAesKey(
-      normalized.ownerDid,
-      normalized.entryId,
-      normalized.grantGeneration,
-      salt,
-    );
+    const key = this.deriveAesKey(normalized.ownerDid, normalized.entryId, normalized.grantGeneration, salt);
     const cipher = createCipheriv('aes-256-gcm', key, iv);
     cipher.setAAD(this.buildAad(normalized.ownerDid, normalized.entryId, normalized.grantGeneration));
     const plaintext = Buffer.from(JSON.stringify(normalized), 'utf8');
@@ -286,9 +268,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   }
 
   hasDelegate(ownerDid: string, entryId: string, expectedGrantGeneration: number): boolean {
-    const row = this.selectGenerationStmt.get(ownerDid, entryId) as
-      | { grant_generation?: number }
-      | undefined;
+    const row = this.selectGenerationStmt.get(ownerDid, entryId) as { grant_generation?: number } | undefined;
     return !!row && Number(row.grant_generation) === expectedGrantGeneration;
   }
 
@@ -297,9 +277,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     entryId: string,
     expectedGrantGeneration: number,
   ): Promise<SealedDelegatePayload | undefined> {
-    const row = this.selectDelegateStmt.get(ownerDid, entryId) as
-      | Record<string, string | number>
-      | undefined;
+    const row = this.selectDelegateStmt.get(ownerDid, entryId) as Record<string, string | number> | undefined;
     if (!row) return undefined;
     const generation = Number(row.grant_generation);
     if (generation !== expectedGrantGeneration) return undefined;
@@ -328,9 +306,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   sealIssuerKey(payload: SealedIssuerSigningKeyPayload): Buffer {
     const salt = randomBytes(16);
     const iv = randomBytes(12);
-    const key = Buffer.from(
-      hkdfSync('sha256', this.masterKey, salt, 'enbox-oauth-issuer-ed25519-key:v1', 32),
-    );
+    const key = Buffer.from(hkdfSync('sha256', this.masterKey, salt, 'enbox-oauth-issuer-ed25519-key:v1', 32));
     const cipher = createCipheriv('aes-256-gcm', key, iv);
     cipher.setAAD(ISSUER_KEY_AAD);
     const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
@@ -348,9 +324,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     const iv = bytes.subarray(17, 29);
     const tag = bytes.subarray(29, 45);
     const ciphertext = bytes.subarray(45);
-    const key = Buffer.from(
-      hkdfSync('sha256', this.masterKey, salt, 'enbox-oauth-issuer-ed25519-key:v1', 32),
-    );
+    const key = Buffer.from(hkdfSync('sha256', this.masterKey, salt, 'enbox-oauth-issuer-ed25519-key:v1', 32));
     const decipher = createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAAD(ISSUER_KEY_AAD);
     decipher.setAuthTag(tag);

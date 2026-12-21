@@ -7,11 +7,7 @@ import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import type { EnclaveAttestationProvider } from '@briand/shared/enclave-attestation';
 import { FLEET_TIERS, type FleetTierId } from '@briand/shared/fleet-tiers';
-import {
-  sha256BodyHex,
-  signSplitPlaneAssertion,
-  type GatewayToMachineClaims,
-} from '@briand/shared/split-plane-auth';
+import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 import type {
   EnsureMachineInput,
   MachineProvisioner,
@@ -103,9 +99,7 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
-  setGatewayDefaults(defaults: {
-    gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  }): void {
+  setGatewayDefaults(defaults: { gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string } }): void {
     if (defaults.gatewayPublicKeyJwk) {
       this.defaultGatewayPublicKeyJwk = defaults.gatewayPublicKeyJwk;
     }

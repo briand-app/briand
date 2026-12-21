@@ -60,7 +60,11 @@ test('computeStatus reports disabled, recall-only, capture-enabled, expired, and
     // 3. Capture-enabled
     writeJson(join(dir, 'auth.json'), {
       ...baseAuth,
-      accessToken: makeJwt({ sub: 'did:example:u1', scope: 'memory:read memory:propose offline_access', exp: Math.floor(now / 1000) + 600 }),
+      accessToken: makeJwt({
+        sub: 'did:example:u1',
+        scope: 'memory:read memory:propose offline_access',
+        exp: Math.floor(now / 1000) + 600,
+      }),
       scope: 'memory:read memory:propose offline_access',
     });
     const s2 = computeStatus(dir, now);
@@ -71,7 +75,11 @@ test('computeStatus reports disabled, recall-only, capture-enabled, expired, and
     // 4. Expired
     writeJson(join(dir, 'auth.json'), {
       ...baseAuth,
-      accessToken: makeJwt({ sub: 'did:example:u1', scope: 'memory:read memory:propose', exp: Math.floor(now / 1000) - 60 }),
+      accessToken: makeJwt({
+        sub: 'did:example:u1',
+        scope: 'memory:read memory:propose',
+        exp: Math.floor(now / 1000) - 60,
+      }),
       scope: 'memory:read memory:propose',
     });
     const s3 = computeStatus(dir, now);
@@ -192,7 +200,12 @@ test('cross-process refresh lock serializes refresh, reuses result, bounds waite
       ...auth,
       refreshInFlight: { refreshDigest: 'abc', startedAt: now - 30_000, pid: 999999 },
     });
-    writeJson(join(dir, `refresh-${lockHash}.lock`), { pid: 999999, lockId: 'dead', startedAt: now - 30_000, expiresAt: now - 10_000 });
+    writeJson(join(dir, `refresh-${lockHash}.lock`), {
+      pid: 999999,
+      lockId: 'dead',
+      startedAt: now - 30_000,
+      expiresAt: now - 10_000,
+    });
     let neverCalled = false;
     const recoveredRes = await coordinateAccessTokenRefresh(authPath, auth, {
       stateDir: dir,
@@ -232,7 +245,10 @@ test('streaming transcript reader handles 600 KiB non-user line, large user text
       message: { role: 'assistant', content: 'A'.repeat(620 * 1024) },
     });
     const f1 = join(dir, 'large-nonuser.jsonl');
-    writeFileSync(f1, `${largeAsst}\n${JSON.stringify({ type: 'user', message: { role: 'user', content: 'I live in Seattle.' } })}\n`);
+    writeFileSync(
+      f1,
+      `${largeAsst}\n${JSON.stringify({ type: 'user', message: { role: 'user', content: 'I live in Seattle.' } })}\n`,
+    );
     const d1 = readTranscriptEntriesDelta(f1, 0);
     assert.equal(d1.messageCount, 1);
     assert.equal(d1.entries.at(-1)?.userText, 'I live in Seattle.');
@@ -256,9 +272,15 @@ test('streaming transcript reader handles 600 KiB non-user line, large user text
 
     // 3. 2 MiB transcript with final fact
     const f3 = join(dir, 'two-mb.jsonl');
-    const fillerLine = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'x'.repeat(10_000) } }) + '\n';
+    const fillerLine =
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'x'.repeat(10_000) } }) + '\n';
     const count = Math.ceil((2 * 1024 * 1024) / fillerLine.length);
-    writeFileSync(f3, fillerLine.repeat(count) + JSON.stringify({ type: 'user', message: { role: 'user', content: 'I prefer warm coffee.' } }) + '\n');
+    writeFileSync(
+      f3,
+      fillerLine.repeat(count) +
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'I prefer warm coffee.' } }) +
+        '\n',
+    );
     const d3 = readTranscriptEntriesDelta(f3, 0);
     assert.equal(d3.messageCount, 1);
     assert.equal(d3.entries.at(-1)?.userText, 'I prefer warm coffee.');
@@ -267,7 +289,8 @@ test('streaming transcript reader handles 600 KiB non-user line, large user text
     const f4 = join(dir, 'utf8-split.jsonl');
     const prefix = JSON.stringify({ type: 'user', message: { role: 'user', content: '' } });
     const padLen = 65_534 - prefix.indexOf('""') - 1;
-    const utf8Line = JSON.stringify({ type: 'user', message: { role: 'user', content: `${'a'.repeat(padLen)}東京 café` } }) + '\n';
+    const utf8Line =
+      JSON.stringify({ type: 'user', message: { role: 'user', content: `${'a'.repeat(padLen)}東京 café` } }) + '\n';
     writeFileSync(f4, utf8Line);
     const d4 = readTranscriptEntriesDelta(f4, 0);
     assert.equal(d4.messageCount, 1);
@@ -306,7 +329,10 @@ test('durable queue handles 199+2 inter-line pause, 201 single-line intra-line r
       grantGeneration: 1,
       scope: 'memory:read memory:propose offline_access',
     };
-    const connKey = createHash('sha256').update('https://api.briand.app/mcp\0q-client\0did:example:q1\0conn-q1').digest('hex').slice(0, 16);
+    const connKey = createHash('sha256')
+      .update('https://api.briand.app/mcp\0q-client\0did:example:q1\0conn-q1')
+      .digest('hex')
+      .slice(0, 16);
 
     // 1. 199 queued items + line with 2 new markers -> stops BEFORE the line, flush delivers all 201 exactly once
     const s1Dir = join(dir, 's1');
@@ -320,10 +346,14 @@ test('durable queue handles 199+2 inter-line pause, 201 single-line intra-line r
       kind: 'decision',
     }));
     const t1 = join(dir, 't1.jsonl');
-    const twoMarkerLine = JSON.stringify({
-      type: 'user',
-      message: { role: 'user', content: 'Decision: New rule alpha stays enabled.\nDecision: New rule beta stays enabled.' },
-    }) + '\n';
+    const twoMarkerLine =
+      JSON.stringify({
+        type: 'user',
+        message: {
+          role: 'user',
+          content: 'Decision: New rule alpha stays enabled.\nDecision: New rule beta stays enabled.',
+        },
+      }) + '\n';
     writeFileSync(t1, twoMarkerLine);
     writeJson(join(s1Dir, 'hook-sessions.json'), {
       [`${connKey}::sess-199`]: {
@@ -343,7 +373,14 @@ test('durable queue handles 199+2 inter-line pause, 201 single-line intra-line r
     await runHookFromPayload(
       'PreCompact',
       { session_id: 'sess-199', transcript_path: t1 },
-      { stateDir: s1Dir, auth, forceEnabled: true, callTool: async () => { throw new Error('offline'); } },
+      {
+        stateDir: s1Dir,
+        auth,
+        forceEnabled: true,
+        callTool: async () => {
+          throw new Error('offline');
+        },
+      },
     );
     const pausedState = JSON.parse(readFileSync(join(s1Dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-199`];
     assert.equal(pausedState.transcriptOffset, 0, 'offset stops BEFORE overflowing 2-marker line');
@@ -364,7 +401,14 @@ test('durable queue handles 199+2 inter-line pause, 201 single-line intra-line r
     await runHookFromPayload(
       'PreCompact',
       { session_id: 'sess-201', transcript_path: t2 },
-      { stateDir: s2Dir, auth, forceEnabled: true, callTool: async () => { throw new Error('offline'); } },
+      {
+        stateDir: s2Dir,
+        auth,
+        forceEnabled: true,
+        callTool: async () => {
+          throw new Error('offline');
+        },
+      },
     );
     const mid201 = JSON.parse(readFileSync(join(s2Dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-201`];
     assert.equal(mid201.transcriptOffset, 0);
@@ -393,7 +437,15 @@ test('durable queue handles 199+2 inter-line pause, 201 single-line intra-line r
     await runHookFromPayload(
       'PreCompact',
       { session_id: 'sess-merge', transcript_path: t3 },
-      { stateDir: s3Dir, auth, forceEnabled: true, now: () => 2500, callTool: async () => { throw new Error('offline'); } },
+      {
+        stateDir: s3Dir,
+        auth,
+        forceEnabled: true,
+        now: () => 2500,
+        callTool: async () => {
+          throw new Error('offline');
+        },
+      },
     );
     // Older prompt arrives late
     await runHookFromPayload(
@@ -405,7 +457,15 @@ test('durable queue handles 199+2 inter-line pause, 201 single-line intra-line r
     await runHookFromPayload(
       'Stop',
       { session_id: 'sess-merge', prompt: 'Plain chat line.' },
-      { stateDir: s3Dir, auth, forceEnabled: true, now: () => 2600, callTool: async () => { throw new Error('offline'); } },
+      {
+        stateDir: s3Dir,
+        auth,
+        forceEnabled: true,
+        now: () => 2600,
+        callTool: async () => {
+          throw new Error('offline');
+        },
+      },
     );
     const merged = JSON.parse(readFileSync(join(s3Dir, 'hook-sessions.json'), 'utf8'))[`${connKey}::sess-merge`];
     assert.equal(merged.lastPrompt, 'Newer prompt content');
@@ -488,10 +548,17 @@ test('Finding #2: real CLI hook waits on active sessions.lock and persists promp
       ownerDid: 'did:example:lk1',
       connectorEntryId: 'conn-lk1',
       grantGeneration: 1,
-      accessToken: makeJwt({ sub: 'did:example:lk1', scope: 'memory:read memory:propose offline_access', exp: Math.floor(Date.now() / 1000) + 3600 }),
+      accessToken: makeJwt({
+        sub: 'did:example:lk1',
+        scope: 'memory:read memory:propose offline_access',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      }),
       scope: 'memory:read memory:propose offline_access',
     };
-    const connKey = createHash('sha256').update(`${mcpUrl}\0lock-cli-client\0did:example:lk1\0conn-lk1`).digest('hex').slice(0, 16);
+    const connKey = createHash('sha256')
+      .update(`${mcpUrl}\0lock-cli-client\0did:example:lk1\0conn-lk1`)
+      .digest('hex')
+      .slice(0, 16);
     writeJson(join(dir, 'config.json'), { enabled: true });
     writeJson(join(dir, 'auth.json'), auth);
 
@@ -519,7 +586,12 @@ test('Finding #2: real CLI hook waits on active sessions.lock and persists promp
     assert.equal(sessions[`${connKey}::cli-lock-sess`]?.lastPrompt, 'Decision: Persist after lock release.');
 
     // 2. Hold sessions.lock past wait budget (2.5s) -> Stop fails open with lockTimedOut and does not deliver unpersisted state
-    writeJson(lockPath, { pid: process.pid, lockId: 'holder-long', startedAt: Date.now(), expiresAt: Date.now() + 10_000 });
+    writeJson(lockPath, {
+      pid: process.pid,
+      lockId: 'holder-long',
+      startedAt: Date.now(),
+      expiresAt: Date.now() + 10_000,
+    });
     let proposeCalled = false;
     const stopRes = await runHookFromPayload(
       'Stop',
@@ -603,18 +675,37 @@ test('Finding #4: poison-pill items are quarantined locally and via single-item 
       ownerDid: 'did:example:p1',
       connectorEntryId: 'conn-p1',
       grantGeneration: 1,
-      accessToken: makeJwt({ sub: 'did:example:p1', scope: 'memory:read memory:propose offline_access', exp: Math.floor(Date.now() / 1000) + 3600 }),
+      accessToken: makeJwt({
+        sub: 'did:example:p1',
+        scope: 'memory:read memory:propose offline_access',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      }),
       scope: 'memory:read memory:propose offline_access',
     };
-    const connKey = createHash('sha256').update('https://api.briand.app/mcp\0p-client\0did:example:p1\0conn-p1').digest('hex').slice(0, 16);
+    const connKey = createHash('sha256')
+      .update('https://api.briand.app/mcp\0p-client\0did:example:p1\0conn-p1')
+      .digest('hex')
+      .slice(0, 16);
     writeJson(join(dir, 'config.json'), { enabled: true });
     writeJson(join(dir, 'auth.json'), auth);
     writeJson(join(dir, 'hook-sessions.json'), {
       [`${connKey}::sess-poison`]: {
         pendingProposals: [
           { itemKey: 'hook:bad4', digest: 'd-bad4', content: 'tiny', category: 'fact', kind: 'fact' },
-          { itemKey: 'hook:srvbad', digest: 'd-srvbad', content: 'Decision: Server rejects this item permanently.', category: 'project', kind: 'decision' },
-          { itemKey: 'hook:good1', digest: 'd-good1', content: 'Decision: Keep valid decision flowing through.', category: 'project', kind: 'decision' },
+          {
+            itemKey: 'hook:srvbad',
+            digest: 'd-srvbad',
+            content: 'Decision: Server rejects this item permanently.',
+            category: 'project',
+            kind: 'decision',
+          },
+          {
+            itemKey: 'hook:good1',
+            digest: 'd-good1',
+            content: 'Decision: Keep valid decision flowing through.',
+            category: 'project',
+            kind: 'decision',
+          },
         ],
         capturedDigests: [],
         updatedAt: 100,
@@ -658,12 +749,25 @@ test('Finding #5: recall-only auth skips capture hooks and flush retains queued 
       ownerDid: 'did:example:ro1',
       connectorEntryId: 'conn-ro1',
       grantGeneration: 1,
-      accessToken: makeJwt({ sub: 'did:example:ro1', scope: 'memory:read offline_access', exp: Math.floor(Date.now() / 1000) + 3600 }),
+      accessToken: makeJwt({
+        sub: 'did:example:ro1',
+        scope: 'memory:read offline_access',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      }),
       scope: 'memory:read offline_access',
     };
-    const connKey = createHash('sha256').update('https://api.briand.app/mcp\0ro-client\0did:example:ro1\0conn-ro1').digest('hex').slice(0, 16);
+    const connKey = createHash('sha256')
+      .update('https://api.briand.app/mcp\0ro-client\0did:example:ro1\0conn-ro1')
+      .digest('hex')
+      .slice(0, 16);
     const prequeued = [
-      { itemKey: 'hook:keep1', digest: 'd-keep1', content: 'Decision: Retain queued proposal until scope restored.', category: 'project', kind: 'decision' },
+      {
+        itemKey: 'hook:keep1',
+        digest: 'd-keep1',
+        content: 'Decision: Retain queued proposal until scope restored.',
+        category: 'project',
+        kind: 'decision',
+      },
     ];
     writeJson(join(dir, 'config.json'), { enabled: true });
     writeJson(join(dir, 'auth.json'), auth);
@@ -672,7 +776,7 @@ test('Finding #5: recall-only auth skips capture hooks and flush retains queued 
     });
 
     const calledTools = [];
-    const callTool = async (name) => {
+    const callTool = async name => {
       calledTools.push(name);
       if (name === 'memory_recall') {
         return { memories: [{ id: 'm1', kind: 'fact', content: 'User prefers dark mode.' }] };
@@ -690,7 +794,10 @@ test('Finding #5: recall-only auth skips capture hooks and flush retains queued 
     assert.equal(afterPrompt.lastPrompt, undefined);
 
     const tFile = join(dir, 'ro.jsonl');
-    writeFileSync(tFile, JSON.stringify({ type: 'user', message: { role: 'user', content: 'Decision: Never send this.' } }) + '\n');
+    writeFileSync(
+      tFile,
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'Decision: Never send this.' } }) + '\n',
+    );
     for (const event of ['Stop', 'PreCompact', 'SessionEnd']) {
       const r = await runHookFromPayload(
         event,
@@ -710,8 +817,12 @@ test('Finding #5: recall-only auth skips capture hooks and flush retains queued 
     // CLI flush prints stderr and exits 1
     const cliOutcome = await new Promise(resolveOut => {
       let stderr = '';
-      const child = spawn(process.execPath, [binPath, 'flush', '--state-dir', dir], { stdio: ['ignore', 'pipe', 'pipe'] });
-      child.stderr.on('data', d => { stderr += d.toString(); });
+      const child = spawn(process.execPath, [binPath, 'flush', '--state-dir', dir], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      child.stderr.on('data', d => {
+        stderr += d.toString();
+      });
       child.on('close', code => resolveOut({ code, stderr }));
     });
     assert.equal(cliOutcome.code, 1);
@@ -730,7 +841,9 @@ test('Finding #7: HTTP 200 MCP isError RATE_LIMITED sets nextRetryAt, skips imme
 
   const httpServer = createServer((req, res) => {
     let body = '';
-    req.on('data', c => { body += c.toString(); });
+    req.on('data', c => {
+      body += c.toString();
+    });
     req.on('end', () => {
       httpCalls += 1;
       const parsed = JSON.parse(body);
@@ -779,16 +892,24 @@ test('Finding #7: HTTP 200 MCP isError RATE_LIMITED sets nextRetryAt, skips imme
       ownerDid: 'did:example:rl1',
       connectorEntryId: 'conn-rl1',
       grantGeneration: 1,
-      accessToken: makeJwt({ sub: 'did:example:rl1', scope: 'memory:read memory:propose offline_access', exp: Math.floor(nowMs / 1000) + 3600 }),
+      accessToken: makeJwt({
+        sub: 'did:example:rl1',
+        scope: 'memory:read memory:propose offline_access',
+        exp: Math.floor(nowMs / 1000) + 3600,
+      }),
       scope: 'memory:read memory:propose offline_access',
     };
     writeJson(join(dir, 'config.json'), { enabled: true });
     writeJson(join(dir, 'auth.json'), auth);
 
     const tFile = join(dir, 'sixty-one.jsonl');
-    const lines = Array.from({ length: 61 }, (_, i) =>
-      JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Rule number ${i + 1} stays active.` } }),
-    ).join('\n') + '\n';
+    const lines =
+      Array.from({ length: 61 }, (_, i) =>
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: `Decision: Rule number ${i + 1} stays active.` },
+        }),
+      ).join('\n') + '\n';
     writeFileSync(tFile, lines);
 
     const first = await runHookFromPayload(

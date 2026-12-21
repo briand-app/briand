@@ -20,10 +20,7 @@ export function stripDsmlMarkup(raw: string): string {
       /<[｜|]\s*DSML\s*[｜|]\s*(?:function_calls|calls)\b[^>]*>[\s\S]*?(?:<\/[｜|]\s*DSML\s*[｜|]\s*(?:function_calls|calls)\s*>|$)/gi,
       '',
     )
-    .replace(
-      /<[｜|]\s*DSML\s*[｜|]\s*invoke\b[^>]*>[\s\S]*?(?:<\/[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|$)/gi,
-      '',
-    )
+    .replace(/<[｜|]\s*DSML\s*[｜|]\s*invoke\b[^>]*>[\s\S]*?(?:<\/[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|$)/gi, '')
     .replace(/<\/?[｜|]\s*DSML\s*[｜|][^>]*>/gi, '')
     .trim();
 }
@@ -110,7 +107,11 @@ export function isIncompleteOrToolMarkupWorkerOutput(raw: string): boolean {
   if (!stripped) return true;
 
   // Raw JSON envelope that only contains toolCalls / thought without a finalAnswer or summary
-  if (stripped.startsWith('{') && /"(?:toolCalls|tool_calls)"\s*:/i.test(stripped) && !/"(?:finalAnswer|summary|report)"\s*:/i.test(stripped)) {
+  if (
+    stripped.startsWith('{') &&
+    /"(?:toolCalls|tool_calls)"\s*:/i.test(stripped) &&
+    !/"(?:finalAnswer|summary|report)"\s*:/i.test(stripped)
+  ) {
     return true;
   }
 
@@ -157,7 +158,10 @@ export function formatWorkerReportText(raw: string): {
   if (fencedFull) {
     candidate = fencedFull[1].trim();
   } else if (/^```(?:json)?\s*\{/i.test(trimmed)) {
-    candidate = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    candidate = trimmed
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
   }
 
   if (candidate.startsWith('{')) {
@@ -185,7 +189,11 @@ export function formatWorkerReportText(raw: string): {
         }
         if (typeof parsed.summary === 'string' && parsed.summary.trim()) {
           const title = typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : undefined;
-          return { ...(title ? { title } : {}), body: stripDsmlMarkup(parsed.summary.trim()), ...(thought ? { thought } : {}) };
+          return {
+            ...(title ? { title } : {}),
+            body: stripDsmlMarkup(parsed.summary.trim()),
+            ...(thought ? { thought } : {}),
+          };
         }
         if (
           thought &&
@@ -235,4 +243,3 @@ export function formatWorkerReportText(raw: string): {
 
   return { body: trimmed };
 }
-

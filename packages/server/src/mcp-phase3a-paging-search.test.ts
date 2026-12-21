@@ -8,7 +8,11 @@ import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { SESSION_PROTOCOL_URI, SessionProtocol } from '@briand/shared/session-protocol';
 import { SessionDocument, projectSessionMessages } from '@briand/shared/session-crdt';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import type { BackgroundDataOperation, BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
+import type {
+  BackgroundDataOperation,
+  BackgroundDataRecord,
+  BackgroundDataResult,
+} from '@briand/shared/background-data';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
@@ -19,14 +23,8 @@ import {
   queryModuleRecordsPageFromEnbox,
   querySessionsPageFromEnbox,
 } from './mcp/delegated-dwn-store.js';
-import {
-  InMemoryMcpStore,
-  MemoryMcpServer,
-  type McpModuleRecord,
-  type McpModuleRecordPageState,
-  type McpSessionRecord,
-} from './mcp/mcp-server.js';
-import { projectConversationForSearch, sessionConversationKey } from './mcp/session-reader.js';
+import { InMemoryMcpStore, MemoryMcpServer, type McpModuleRecordPageState } from './mcp/mcp-server.js';
+import { sessionConversationKey } from './mcp/session-reader.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
@@ -57,15 +55,40 @@ function makeEntry(overrides: Partial<import('@briand/shared/capability-contract
 
 /** Synthetic paged Enbox mock with configurable records, conversations, messages, and CRDT deltas. */
 function createSyntheticEnbox(fixture: {
-  moduleRecords?: Array<{ id: string; module: string; path: string; data: Record<string, unknown>; contextId?: string; parentId?: string; timestamp?: string }>;
+  moduleRecords?: Array<{
+    id: string;
+    module: string;
+    path: string;
+    data: Record<string, unknown>;
+    contextId?: string;
+    parentId?: string;
+    timestamp?: string;
+  }>;
   conversations?: Array<{ id: string; title: string; summary?: string; updatedAt?: string }>;
-  messages?: Array<{ id: string; logicalId?: string; conversationId: string; role: 'user' | 'assistant'; content: string; createdAt: string; replyTo?: string }>;
+  messages?: Array<{
+    id: string;
+    logicalId?: string;
+    conversationId: string;
+    role: 'user' | 'assistant';
+    content: string;
+    createdAt: string;
+    replyTo?: string;
+  }>;
   sessionAnchors?: Array<{ id: string; contextId: string; conversationId: string; conversationKey: string }>;
   sessionDeltas?: Array<{ id: string; parentId: string; contextId: string; bytes: Uint8Array; timestamp?: string }>;
   messageQueryStatus?: number;
   stallCursor?: boolean;
 }) {
-  const wrapJsonRec = (item: { id: string; module: string; path: string; data: unknown; contextId?: string; parentId?: string; timestamp?: string; tags?: Record<string, string> }) => ({
+  const wrapJsonRec = (item: {
+    id: string;
+    module: string;
+    path: string;
+    data: unknown;
+    contextId?: string;
+    parentId?: string;
+    timestamp?: string;
+    tags?: Record<string, string>;
+  }) => ({
     id: item.id,
     module: item.module,
     modulePath: item.path,
@@ -94,20 +117,29 @@ function createSyntheticEnbox(fixture: {
     delegateDid: undefined,
     dwn: {
       records: {
-        query: async (params: { filter: Record<string, unknown>; pagination?: { limit?: number; cursor?: { offset?: number } } }) => {
+        query: async (params: {
+          filter: Record<string, unknown>;
+          pagination?: { limit?: number; cursor?: { offset?: number } };
+        }) => {
           const mod = String(params.filter.module ?? '');
           const modPath = String(params.filter.modulePath ?? '');
           const limit = params.pagination?.limit ?? 100;
           const offset = Number(params.pagination?.cursor?.offset ?? 0);
 
           if (mod === ASSISTANT_PROTOCOL_URI && modPath === 'conversation') {
-            const list = (fixture.conversations ?? []).map(c => wrapJsonRec({
-              id: c.id,
-              module: ASSISTANT_PROTOCOL_URI,
-              path: 'conversation',
-              data: { title: c.title, summary: c.summary ?? '', updatedAt: c.updatedAt ?? '2026-12-18T00:00:00.000Z' },
-              timestamp: c.updatedAt,
-            }));
+            const list = (fixture.conversations ?? []).map(c =>
+              wrapJsonRec({
+                id: c.id,
+                module: ASSISTANT_PROTOCOL_URI,
+                path: 'conversation',
+                data: {
+                  title: c.title,
+                  summary: c.summary ?? '',
+                  updatedAt: c.updatedAt ?? '2026-12-18T00:00:00.000Z',
+                },
+                timestamp: c.updatedAt,
+              }),
+            );
             const slice = list.slice(offset, offset + limit);
             const hasMore = offset + slice.length < list.length;
             return {
@@ -121,13 +153,15 @@ function createSyntheticEnbox(fixture: {
             if (fixture.messageQueryStatus && fixture.messageQueryStatus >= 300) {
               return { status: { code: fixture.messageQueryStatus, detail: 'Simulated status' }, records: [] };
             }
-            const list = (fixture.messages ?? []).map(m => wrapJsonRec({
-              id: m.id,
-              module: ASSISTANT_PROTOCOL_URI,
-              path: 'message',
-              data: m,
-              timestamp: m.createdAt,
-            }));
+            const list = (fixture.messages ?? []).map(m =>
+              wrapJsonRec({
+                id: m.id,
+                module: ASSISTANT_PROTOCOL_URI,
+                path: 'message',
+                data: m,
+                timestamp: m.createdAt,
+              }),
+            );
             const slice = list.slice(offset, offset + limit);
             const hasMore = offset + slice.length < list.length;
             return {
@@ -137,10 +171,11 @@ function createSyntheticEnbox(fixture: {
             };
           }
 
-          const rows = (fixture.moduleRecords ?? []).filter(r =>
-            r.module === mod &&
-            (!modPath || r.path === modPath) &&
-            (!params.filter.contextId || r.contextId?.startsWith(`${String(params.filter.contextId)}/`)),
+          const rows = (fixture.moduleRecords ?? []).filter(
+            r =>
+              r.module === mod &&
+              (!modPath || r.path === modPath) &&
+              (!params.filter.contextId || r.contextId?.startsWith(`${String(params.filter.contextId)}/`)),
           );
           const slice = rows.slice(offset, offset + limit).map(r => wrapJsonRec(r));
           const hasMore = offset + slice.length < rows.length;
@@ -161,12 +196,18 @@ function createSyntheticEnbox(fixture: {
                 id: conv.id,
                 module: ASSISTANT_PROTOCOL_URI,
                 path: 'conversation',
-                data: { title: conv.title, summary: conv.summary ?? '', updatedAt: conv.updatedAt ?? '2026-12-18T00:00:00.000Z' },
+                data: {
+                  title: conv.title,
+                  summary: conv.summary ?? '',
+                  updatedAt: conv.updatedAt ?? '2026-12-18T00:00:00.000Z',
+                },
                 timestamp: conv.updatedAt,
               }),
             };
           }
-          const found = (fixture.moduleRecords ?? []).find(r => r.id === recordId && r.module === mod && (!modulePath || r.path === modulePath));
+          const found = (fixture.moduleRecords ?? []).find(
+            r => r.id === recordId && r.module === mod && (!modulePath || r.path === modulePath),
+          );
           if (!found) return { status: { code: 404, detail: 'Not Found' } };
           return { status: { code: 200, detail: 'OK' }, record: wrapJsonRec(found) };
         },
@@ -178,27 +219,35 @@ function createSyntheticEnbox(fixture: {
           if (proto === SessionProtocol && path === 'session') {
             const key = opts?.filter?.tags?.conversationKey;
             const anchors = (fixture.sessionAnchors ?? []).filter(a => !key || a.conversationKey === key);
-            return makeAsyncPage(anchors.map(a => ({
-              id: a.id,
-              module: SESSION_PROTOCOL_URI,
-              modulePath: 'session',
-              contextId: a.contextId,
-              tags: { conversationKey: a.conversationKey },
-              value: async () => ({ schemaVersion: 1, conversationId: a.conversationId, createdAt: '2026-12-18T00:00:00.000Z' }),
-            })));
+            return makeAsyncPage(
+              anchors.map(a => ({
+                id: a.id,
+                module: SESSION_PROTOCOL_URI,
+                modulePath: 'session',
+                contextId: a.contextId,
+                tags: { conversationKey: a.conversationKey },
+                value: async () => ({
+                  schemaVersion: 1,
+                  conversationId: a.conversationId,
+                  createdAt: '2026-12-18T00:00:00.000Z',
+                }),
+              })),
+            );
           }
           if (proto === SessionProtocol && path === 'session/delta') {
             const deltas = (fixture.sessionDeltas ?? []).filter(d => !opts?.within || d.contextId === opts.within);
-            return makeAsyncPage(deltas.map(d => ({
-              id: d.id,
-              module: SESSION_PROTOCOL_URI,
-              modulePath: 'session/delta',
-              parentId: d.parentId,
-              contextId: d.contextId,
-              timestamp: d.timestamp ?? '2026-12-18T00:00:00.000Z',
-              squash: false,
-              value: async () => d.bytes,
-            })));
+            return makeAsyncPage(
+              deltas.map(d => ({
+                id: d.id,
+                module: SESSION_PROTOCOL_URI,
+                modulePath: 'session/delta',
+                parentId: d.parentId,
+                contextId: d.contextId,
+                timestamp: d.timestamp ?? '2026-12-18T00:00:00.000Z',
+                squash: false,
+                value: async () => d.bytes,
+              })),
+            );
           }
           return makeAsyncPage([]);
         },
@@ -215,13 +264,14 @@ test('Plan 10: delegated source paging traverses 60 matches (25/25/10 & 50/10), 
     module: TASKS_URI,
     path: 'task',
     data: {
-      title: i < 60
-        ? `Alpha task ${i + 1}`
-        : i === 500
-          ? 'Special needle-501 milestone'
-          : i === 514
-            ? 'Direct lookup target 515'
-            : `Filler task ${i + 1}`,
+      title:
+        i < 60
+          ? `Alpha task ${i + 1}`
+          : i === 500
+            ? 'Special needle-501 milestone'
+            : i === 514
+              ? 'Direct lookup target 515'
+              : `Filler task ${i + 1}`,
       state: 'todo',
     },
     timestamp: `2026-12-18T00:00:${String(i % 60).padStart(2, '0')}.000Z`,
@@ -307,14 +357,15 @@ test('Plan 10: delegated source paging traverses 60 matches (25/25/10 & 50/10), 
   // 5. Non-advancing provider cursor rejected instead of looping
   const stalledEnbox = createSyntheticEnbox({ moduleRecords: records, stallCursor: true });
   await assert.rejects(
-    () => queryModuleRecordsPageFromEnbox(stalledEnbox, {
-      protocol: TASKS_URI,
-      path: 'task',
-      allowDataCatalog: false,
-      query: 'nonexistent',
-      limit: 25,
-      maxScanRows: 300,
-    }),
+    () =>
+      queryModuleRecordsPageFromEnbox(stalledEnbox, {
+        protocol: TASKS_URI,
+        path: 'task',
+        allowDataCatalog: false,
+        query: 'nonexistent',
+        limit: 25,
+        maxScanRows: 300,
+      }),
     (err: { code?: string }) => err.code === 'INVALID_CURSOR',
   );
 
@@ -352,37 +403,71 @@ test('Plan 10: delegated source paging traverses 60 matches (25/25/10 & 50/10), 
     (err: { status?: number }) => err.status === 400,
   );
 
-  const p1 = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, query: 'work' })) as { nextCursor: string };
+  const p1 = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, query: 'work' })) as {
+    nextCursor: string;
+  };
   assert.ok(p1.nextCursor.startsWith('rc_') && p1.nextCursor.length <= 64);
 
   // Changed query cannot reuse cursor
   await assert.rejects(
-    () => mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, query: 'different', cursor: p1.nextCursor }),
+    () =>
+      mcp.callTool('record_search', {
+        protocol: TASKS_URI,
+        path: 'task',
+        limit: 2,
+        query: 'different',
+        cursor: p1.nextCursor,
+      }),
     (err: { code?: string }) => err.code === 'INVALID_CURSOR',
   );
   // Changed parent cannot reuse cursor
   await assert.rejects(
-    () => mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, query: 'work', parentContextId: 'ctx-parent', cursor: p1.nextCursor }),
+    () =>
+      mcp.callTool('record_search', {
+        protocol: TASKS_URI,
+        path: 'task',
+        limit: 2,
+        query: 'work',
+        parentContextId: 'ctx-parent',
+        cursor: p1.nextCursor,
+      }),
     (err: { code?: string }) => err.code === 'INVALID_CURSOR',
   );
   // Changed registration / generation cannot reuse cursor
   activeEntry = makeEntry({ grantGeneration: 2 });
   await assert.rejects(
-    () => mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, query: 'work', cursor: p1.nextCursor }),
+    () =>
+      mcp.callTool('record_search', {
+        protocol: TASKS_URI,
+        path: 'task',
+        limit: 2,
+        query: 'work',
+        cursor: p1.nextCursor,
+      }),
     (err: { code?: string }) => err.code === 'INVALID_CURSOR',
   );
   // Restored generation + expired TTL cannot reuse cursor
   activeEntry = makeEntry({ grantGeneration: 1 });
   clockMs += 20 * 60_000;
   await assert.rejects(
-    () => mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, query: 'work', cursor: p1.nextCursor }),
+    () =>
+      mcp.callTool('record_search', {
+        protocol: TASKS_URI,
+        path: 'task',
+        limit: 2,
+        query: 'work',
+        cursor: p1.nextCursor,
+      }),
     (err: { code?: string }) => err.code === 'INVALID_CURSOR',
   );
 });
 
 test('Plan 10: background collection exceeding 10,000 rows pages past scan budget, exact ID lookup succeeds, and capture write refuses partial read', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'briand-p3a-10k-'));
-  const ledger = new BackgroundJobLedger({ path: join(dir, 'jobs.sqlite'), secret: 'p3a-10k-secret-key-at-least-32-bytes' });
+  const ledger = new BackgroundJobLedger({
+    path: join(dir, 'jobs.sqlite'),
+    secret: 'p3a-10k-secret-key-at-least-32-bytes',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 50 });
   const TOTAL = 10_250;
   const makeRow = (index: number): BackgroundDataRecord => ({
@@ -425,13 +510,22 @@ test('Plan 10: background collection exceeding 10,000 rows pages past scan budge
   const workspace = new BackgroundWorkspace(coordinator, {
     now: () => clockMs,
     connectorAccess: {
-      connectorModuleAccess: () => ({ name: 'Phase 3a Tool', read: true, write: true, grantedScopes: ['module:read', 'module:prepare'] }),
+      connectorModuleAccess: () => ({
+        name: 'Phase 3a Tool',
+        read: true,
+        write: true,
+        grantedScopes: ['module:read', 'module:prepare'],
+      }),
       approveConnectorModules: () => undefined,
     },
   });
 
   try {
-    const origin = { channel: 'mcp' as const, actorId: 'spiffe://enbox.id/owner/a/connector/client-3a', grantGeneration: 1 };
+    const origin = {
+      channel: 'mcp' as const,
+      actorId: 'spiffe://enbox.id/owner/a/connector/client-3a',
+      grantGeneration: 1,
+    };
 
     // 1. First bounded scan slice returns partial coverage + opaque cursor (and omits unproven totalRecordsAtPath)
     const first = (await workspace.readConnectorRecords(
@@ -497,22 +591,30 @@ test('Plan 09: delegated & background session_search find markers after char 600
     updatedAt: `2026-12-18T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
   }));
 
-  const nativeMessages: Array<{ id: string; logicalId?: string; conversationId: string; role: 'user' | 'assistant'; content: string; createdAt: string }> = [];
+  const nativeMessages: Array<{
+    id: string;
+    logicalId?: string;
+    conversationId: string;
+    role: 'user' | 'assistant';
+    content: string;
+    createdAt: string;
+  }> = [];
   for (let m = 1; m <= 15; m++) {
     nativeMessages.push({
       id: `c1-msg-${String(m).padStart(2, '0')}`,
       logicalId: `c1-msg-${String(m).padStart(2, '0')}`,
       conversationId: 'conv-001',
       role: m % 2 === 1 ? 'user' : 'assistant',
-      content: m === 2
-        ? longMessage
-        : m === 13
-          ? 'This is message 13 containing MARKER_MSG_13 for testing.'
-          : m === 14
-            ? 'Leaked key sk-ant-api03-1234567890abcdef1234567890abcdef1234567890abcdef should never appear.'
-            : m === 15
-              ? 'TOMBSTONED_MESSAGE_SECRET should stay hidden.'
-              : `Ordinary message ${m} in conv-001.`,
+      content:
+        m === 2
+          ? longMessage
+          : m === 13
+            ? 'This is message 13 containing MARKER_MSG_13 for testing.'
+            : m === 14
+              ? 'Leaked key sk-ant-api03-1234567890abcdef1234567890abcdef1234567890abcdef should never appear.'
+              : m === 15
+                ? 'TOMBSTONED_MESSAGE_SECRET should stay hidden.'
+                : `Ordinary message ${m} in conv-001.`,
       createdAt: '2026-12-18T01:00:00.000Z', // Deliberately equal timestamp to verify deterministic CRDT ordering!
     });
   }
@@ -541,7 +643,10 @@ test('Plan 09: delegated & background session_search find markers after char 600
   // - Injects a foreign reference to foreign-msg-99 (must be rejected by projectSessionMessages!)
   // - Links c1-msg-03 after c1-msg-01 (causal order despite equal timestamps)
   const crdtDoc = new SessionDocument('conv-001');
-  crdtDoc.seedLegacy({ id: 'conv-001', title: 'Thread 1' }, nativeMessages.filter(m => m.conversationId === 'conv-001'));
+  crdtDoc.seedLegacy(
+    { id: 'conv-001', title: 'Thread 1' },
+    nativeMessages.filter(m => m.conversationId === 'conv-001'),
+  );
   crdtDoc.rename('CRDT Renamed Thread');
   crdtDoc.removeMessage('c1-msg-15');
   crdtDoc.upsertMessage({
@@ -552,8 +657,16 @@ test('Plan 09: delegated & background session_search find markers after char 600
   });
   const crdtFrame = crdtDoc.exportFrame();
   const browserExpected = projectSessionMessages(crdtDoc.snapshot(), nativeMessages);
-  assert.equal(browserExpected.some(m => m.id === 'c1-msg-15'), false, 'browser projection omits tombstoned message');
-  assert.equal(browserExpected.some(m => m.id === 'foreign-msg-99'), false, 'browser projection omits foreign message');
+  assert.equal(
+    browserExpected.some(m => m.id === 'c1-msg-15'),
+    false,
+    'browser projection omits tombstoned message',
+  );
+  assert.equal(
+    browserExpected.some(m => m.id === 'foreign-msg-99'),
+    false,
+    'browser projection omits foreign message',
+  );
 
   const conv1Key = sessionConversationKey(OWNER_DID, 'conv-001');
   const enbox = createSyntheticEnbox({
@@ -576,9 +689,12 @@ test('Plan 09: delegated & background session_search find markers after char 600
   // Wrap delegated reader in MemoryMcpServer to test session_search end-to-end
   const delegatedStore = {
     listMemories: async () => [],
-    createMemory: async () => { throw new Error('pure read must not write'); },
+    createMemory: async () => {
+      throw new Error('pure read must not write');
+    },
     listPurgedDigests: async () => new Set<string>(),
-    querySessionsPage: (input?: Parameters<typeof querySessionsPageFromEnbox>[1]) => querySessionsPageFromEnbox(enbox, input),
+    querySessionsPage: (input?: Parameters<typeof querySessionsPageFromEnbox>[1]) =>
+      querySessionsPageFromEnbox(enbox, input),
   };
   const mcp = new MemoryMcpServer({
     ownerDid: OWNER_DID,
@@ -589,7 +705,13 @@ test('Plan 09: delegated & background session_search find markers after char 600
 
   // Marker after char 600
   const hit600 = (await mcp.callTool('session_search', { query: 'MARKER_AFTER_600' })) as {
-    sessions: Array<{ id: string; matchSnippet?: string; matchedMessageId?: string; citationUrl?: string; messageCount?: number }>;
+    sessions: Array<{
+      id: string;
+      matchSnippet?: string;
+      matchedMessageId?: string;
+      citationUrl?: string;
+      messageCount?: number;
+    }>;
   };
   assert.equal(hit600.sessions.length, 1);
   assert.equal(hit600.sessions[0].id, 'conv-001');
@@ -608,9 +730,14 @@ test('Plan 09: delegated & background session_search find markers after char 600
   assert.equal(hit13.sessions[0].citationUrl, 'https://briand.app/?conversation=conv-001&message=c1-msg-13');
 
   // Tombstoned & credential-leaked messages never match
-  const hitTombstone = (await mcp.callTool('session_search', { query: 'TOMBSTONED_MESSAGE_SECRET' })) as { sessions: unknown[] };
+  const hitTombstone = (await mcp.callTool('session_search', { query: 'TOMBSTONED_MESSAGE_SECRET' })) as {
+    sessions: unknown[];
+  };
   assert.equal(hitTombstone.sessions.length, 0);
-  const hitForeign = (await mcp.callTool('session_search', { conversationId: 'conv-001', messageId: 'foreign-msg-99' })) as { sessions: unknown[] };
+  const hitForeign = (await mcp.callTool('session_search', {
+    conversationId: 'conv-001',
+    messageId: 'foreign-msg-99',
+  })) as { sessions: unknown[] };
   assert.equal(hitForeign.sessions.length, 0);
 
   // Marker beyond conversation 200 (found across source pages!)
@@ -646,7 +773,9 @@ test('Plan 09: delegated & background session_search find markers after char 600
     connectorEntry: makeEntry(),
     store: {
       listMemories: async () => [],
-      createMemory: async () => { throw new Error('pure read'); },
+      createMemory: async () => {
+        throw new Error('pure read');
+      },
       querySessionsPage: input => querySessionsPageFromEnbox(metaEnbox, input),
     },
     siteOrigin: 'https://briand.app',
@@ -683,24 +812,52 @@ test('Plan 09: delegated & background session_search find markers after char 600
       if (op.operation === 'read-record' && op.path === 'conversation') {
         const c = conversations.find(item => item.id === op.recordId);
         return c
-          ? { record: { id: c.id, module: ASSISTANT_PROTOCOL_URI, path: 'conversation', data: c as unknown as Record<string, unknown>, dataCid: 'cid', createdAt: c.updatedAt, updatedAt: c.updatedAt } }
+          ? {
+              record: {
+                id: c.id,
+                module: ASSISTANT_PROTOCOL_URI,
+                path: 'conversation',
+                data: c as unknown as Record<string, unknown>,
+                dataCid: 'cid',
+                createdAt: c.updatedAt,
+                updatedAt: c.updatedAt,
+              },
+            }
           : {};
       }
       if (op.operation === 'query' && op.path === 'conversation') {
         const offset = Number((op.cursor as { offset?: number } | undefined)?.offset ?? 0);
         const limit = op.limit ?? 50;
         const slice = conversations.slice(offset, offset + limit).map(c => ({
-          id: c.id, module: ASSISTANT_PROTOCOL_URI, path: 'conversation', data: c as unknown as Record<string, unknown>, dataCid: 'cid', createdAt: c.updatedAt, updatedAt: c.updatedAt,
+          id: c.id,
+          module: ASSISTANT_PROTOCOL_URI,
+          path: 'conversation',
+          data: c as unknown as Record<string, unknown>,
+          dataCid: 'cid',
+          createdAt: c.updatedAt,
+          updatedAt: c.updatedAt,
         }));
-        return { records: slice, ...(offset + slice.length < conversations.length ? { cursor: { offset: offset + slice.length } } : {}) };
+        return {
+          records: slice,
+          ...(offset + slice.length < conversations.length ? { cursor: { offset: offset + slice.length } } : {}),
+        };
       }
       if (op.operation === 'query' && op.path === 'message') {
         const offset = Number((op.cursor as { offset?: number } | undefined)?.offset ?? 0);
         const limit = op.limit ?? 100;
         const slice = nativeMessages.slice(offset, offset + limit).map(m => ({
-          id: m.id, module: ASSISTANT_PROTOCOL_URI, path: 'message', data: m as unknown as Record<string, unknown>, dataCid: 'cid', createdAt: m.createdAt, updatedAt: m.createdAt,
+          id: m.id,
+          module: ASSISTANT_PROTOCOL_URI,
+          path: 'message',
+          data: m as unknown as Record<string, unknown>,
+          dataCid: 'cid',
+          createdAt: m.createdAt,
+          updatedAt: m.createdAt,
         }));
-        return { records: slice, ...(offset + slice.length < nativeMessages.length ? { cursor: { offset: offset + slice.length } } : {}) };
+        return {
+          records: slice,
+          ...(offset + slice.length < nativeMessages.length ? { cursor: { offset: offset + slice.length } } : {}),
+        };
       }
       return { records: [] };
     },
@@ -711,11 +868,17 @@ test('Plan 09: delegated & background session_search find markers after char 600
     store: bgStore,
     siteOrigin: 'https://briand.app',
   });
-  const bgHit600 = (await bgMcp.callTool('session_search', { query: 'MARKER_AFTER_600' })) as { sessions: Array<{ matchedMessageId?: string }> };
+  const bgHit600 = (await bgMcp.callTool('session_search', { query: 'MARKER_AFTER_600' })) as {
+    sessions: Array<{ matchedMessageId?: string }>;
+  };
   assert.equal(bgHit600.sessions[0]?.matchedMessageId, 'c1-msg-02');
-  const bgHit13 = (await bgMcp.callTool('session_search', { query: 'MARKER_MSG_13' })) as { sessions: Array<{ matchedMessageId?: string }> };
+  const bgHit13 = (await bgMcp.callTool('session_search', { query: 'MARKER_MSG_13' })) as {
+    sessions: Array<{ matchedMessageId?: string }>;
+  };
   assert.equal(bgHit13.sessions[0]?.matchedMessageId, 'c1-msg-13');
-  const bgHit205 = (await bgMcp.callTool('session_search', { query: 'MARKER_CONV_205' })) as { sessions: Array<{ id: string }> };
+  const bgHit205 = (await bgMcp.callTool('session_search', { query: 'MARKER_CONV_205' })) as {
+    sessions: Array<{ id: string }>;
+  };
   assert.equal(bgHit205.sessions[0]?.id, 'conv-205');
 
   // Verify purged message is filtered before counting
@@ -736,8 +899,12 @@ test('Plan 09: delegated & background session_search find markers after char 600
     ],
   });
   const purgedMcp = new MemoryMcpServer({ ownerDid: OWNER_DID, connectorEntry: makeEntry(), store: purgedStore });
-  const purgedSearch = (await purgedMcp.callTool('session_search', { query: 'MARKER_MSG_13' })) as { sessions: unknown[] };
+  const purgedSearch = (await purgedMcp.callTool('session_search', { query: 'MARKER_MSG_13' })) as {
+    sessions: unknown[];
+  };
   assert.equal(purgedSearch.sessions.length, 0);
-  const visibleSearch = (await purgedMcp.callTool('session_search', { query: 'Visible message' })) as { sessions: Array<{ messageCount: number }> };
+  const visibleSearch = (await purgedMcp.callTool('session_search', { query: 'Visible message' })) as {
+    sessions: Array<{ messageCount: number }>;
+  };
   assert.equal(visibleSearch.sessions[0].messageCount, 1, 'purged message excluded from messageCount');
 });

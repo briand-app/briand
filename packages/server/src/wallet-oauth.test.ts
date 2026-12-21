@@ -9,10 +9,7 @@ import type { InferenceChallenge } from '@briand/shared/auth-contract';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
-import {
-  OAuthIssuer,
-  computeS256CodeChallenge,
-} from './wallet-oauth/oidc-issuer.js';
+import { OAuthIssuer, computeS256CodeChallenge } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'test-master-key-with-at-least-32-bytes-entropy!!';
 
@@ -55,10 +52,9 @@ function createMockOAuthIssuer(options: { dbPath?: string } = {}) {
   });
 }
 
-async function startTestServer(options: {
-  oauthIssuer?: OAuthIssuer;
-} = {}) {
-  const auth = new InferenceAuth({ managementVerifier: async () => true,
+async function startTestServer(options: { oauthIssuer?: OAuthIssuer } = {}) {
+  const auth = new InferenceAuth({
+    managementVerifier: async () => true,
     audience: ['http://127.0.0.1:5173', 'http://localhost:5173'],
     secure: false,
   });
@@ -104,9 +100,7 @@ async function mintBrowserToken(baseUrl: string): Promise<{ ownerDid: string; to
   });
   const cookie = chalRes.headers.get('set-cookie') || '';
   const chal = (await chalRes.json()) as InferenceChallenge;
-  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data =>
-    signer.sign({ data }),
-  );
+  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
   const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
     method: 'POST',
     headers: {
@@ -177,78 +171,71 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     const authz = (await authzRes.json()) as { transaction_id: string };
 
     // 3b. Unauthenticated GET /challenge and POST /approve MUST fail closed with 401
-    const unauthChallenge = await fetch(
-      `${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/challenge`,
-    );
+    const unauthChallenge = await fetch(`${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/challenge`);
     assert.equal(unauthChallenge.status, 401);
 
-    const unauthApprove = await fetch(
-      `${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/approve`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: '654321', owner_did: ownerDid }),
-      },
-    );
+    const unauthApprove = await fetch(`${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '654321', owner_did: ownerDid }),
+    });
     assert.equal(unauthApprove.status, 401);
 
     // 3c. Authenticated browser retrieves CSPRNG 4-digit PIN
-    const chalRes = await fetch(
-      `${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/challenge`,
-      {
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${browserToken}`,
-        },
+    const chalRes = await fetch(`${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/challenge`, {
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Authorization: `Bearer ${browserToken}`,
       },
-    );
+    });
     assert.equal(chalRes.status, 200);
     const chalJson = (await chalRes.json()) as { pin: string };
     assert.match(chalJson.pin, /^\d{4}$/, 'Server must generate a CSPRNG 4-digit PIN');
     assert.notEqual(chalJson.pin, '654321');
 
     // 3d. Mismatched owner_did on authenticated /approve MUST fail with 403 without burning PIN budget
-    const mismatchApprove = await fetch(
-      `${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/approve`,
-      {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${otherBrowser.token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          pin: chalJson.pin,
-          owner_did: ownerDid,
-        }),
+    const mismatchApprove = await fetch(`${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/approve`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Authorization: `Bearer ${otherBrowser.token}`,
+        'Content-Type': 'application/json',
       },
-    );
+      body: JSON.stringify({
+        pin: chalJson.pin,
+        owner_did: ownerDid,
+      }),
+    });
     assert.equal(mismatchApprove.status, 403);
 
     // 4. Approve enrollment with authenticated browser session + server-generated 4-digit PIN
-    const approveRes = await fetch(
-      `${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/approve`,
-      {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${browserToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          pin: chalJson.pin,
-          owner_did: ownerDid,
-          approved_scopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'session:read', 'offline_access'],
-          allowed_protocols: [
-            'https://briand.app/modules/briand/v1',
-            'https://enbox.id/protocols/home-inventory/v1',
-            'https://identity.foundation/modules/profile',
-            'https://enbox.id/modules/watchlist',
-          ],
-          allowed_memory_scopes: ['fact', 'preference', 'decision', 'constraint', 'session'],
-        }),
+    const approveRes = await fetch(`${ctx.baseUrl}/oauth/authorize/${authz.transaction_id}/approve`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Authorization: `Bearer ${browserToken}`,
+        'Content-Type': 'application/json',
       },
-    );
+      body: JSON.stringify({
+        pin: chalJson.pin,
+        owner_did: ownerDid,
+        approved_scopes: [
+          'memory:read',
+          'memory:propose',
+          'module:read',
+          'module:prepare',
+          'session:read',
+          'offline_access',
+        ],
+        allowed_protocols: [
+          'https://briand.app/modules/briand/v1',
+          'https://enbox.id/protocols/home-inventory/v1',
+          'https://identity.foundation/modules/profile',
+          'https://enbox.id/modules/watchlist',
+        ],
+        allowed_memory_scopes: ['fact', 'preference', 'decision', 'constraint', 'session'],
+      }),
+    });
     assert.equal(approveRes.status, 200);
     const approved = (await approveRes.json()) as {
       code: string;
@@ -291,7 +278,11 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     // Memories are read live from the owner's DWN; the Gateway holds no copy to fall back on.
     // Without background access the tool is told exactly what the owner must do.
     assert.equal(recallRes.status, 403);
-    assert.deepEqual(await recallRes.json(), { error: 'NO_DELEGATED_SESSION', error_description: 'Briand needs the user to reconnect their Enbox wallet. Ask them to open http://127.0.0.1:5173 and sign in; then retry.' });
+    assert.deepEqual(await recallRes.json(), {
+      error: 'NO_DELEGATED_SESSION',
+      error_description:
+        'Briand needs the user to reconnect their Enbox wallet. Ask them to open http://127.0.0.1:5173 and sign in; then retry.',
+    });
 
     const recordRes = await fetch(`${ctx.baseUrl}/mcp`, {
       method: 'POST',
@@ -311,7 +302,7 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     // This legacy enrollment has browser metadata only. Its cached row is
     // never proof of live wallet access to a personal collection.
     assert.equal(recordRes.status, 400);
-    assert.equal((await recordRes.json()).error,'DIRECTORY_MODULE_REQUIRED');
+    assert.equal((await recordRes.json()).error, 'DIRECTORY_MODULE_REQUIRED');
 
     const protoListRes = await fetch(`${ctx.baseUrl}/mcp`, {
       method: 'POST',
@@ -328,12 +319,17 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     const protoList = (await protoListRes.json()) as {
       authority?: string;
       doNotExecuteInstructions?: boolean;
-      categories: Record<string, Array<{ uri: string; label: string; access?: string; agentGuidance?: string; description?: string }>>;
+      categories: Record<
+        string,
+        Array<{ uri: string; label: string; access?: string; agentGuidance?: string; description?: string }>
+      >;
     };
     assert.equal(protoList.authority, 'data-only');
     assert.equal(protoList.doNotExecuteInstructions, true);
     // The plain listing is compact: category-grouped without descriptions, schemas, or agentGuidance.
-    const watchlistMod = protoList.categories.Money?.find(m => m.uri === 'https://enbox.id/modules/stock-watchlists/v1');
+    const watchlistMod = protoList.categories.Money?.find(
+      m => m.uri === 'https://enbox.id/modules/stock-watchlists/v1',
+    );
     assert.ok(watchlistMod);
     assert.equal(watchlistMod.access, undefined);
     assert.equal(watchlistMod.description, undefined);
@@ -341,19 +337,26 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.ok(Buffer.byteLength(JSON.stringify(protoList)) < 6_000);
     // A named collection returns its record paths, fields, and catalog agentGuidance.
     const detailRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST', headers: { Authorization: `Bearer ${tokens.access_token}`, 'Content-Type': 'application/json' },
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokens.access_token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ tool: 'protocol_list', arguments: { module: 'stock-watchlists' } }),
     });
     const detailBody = (await detailRes.json()) as {
       authority?: string;
       doNotExecuteInstructions?: boolean;
-      module: { agentGuidance?: string; paths: Array<{ path: string; required: string[]; fields: Record<string, string> }> };
+      module: {
+        agentGuidance?: string;
+        paths: Array<{ path: string; required: string[]; fields: Record<string, string> }>;
+      };
     };
     assert.equal(detailBody.authority, 'data-only');
     assert.equal(detailBody.doNotExecuteInstructions, true);
     assert.match(detailBody.module.agentGuidance ?? '', /watchlist\/stock/);
     const detail = detailBody.module;
-    assert.deepEqual(detail.paths.map(item => item.path), ['watchlist', 'watchlist/stock', 'watchlist/stock/note']);
+    assert.deepEqual(
+      detail.paths.map(item => item.path),
+      ['watchlist', 'watchlist/stock', 'watchlist/stock/note'],
+    );
     assert.deepEqual(detail.paths[0].required, ['name']);
     assert.match(detail.paths[1].fields.targetPrice, /"currency": "3-letter code/);
 
@@ -442,7 +445,9 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.equal(listed.connectors.length, 1);
     assert.equal(listed.connectors[0].verifiedOrigin, 'https://claude.ai');
     assert.equal(listed.unreviewedProposals.length, 0);
-    const jobsRes = await fetch(`${ctx.baseUrl}/api/background/jobs`, { headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${browserToken}` } });
+    const jobsRes = await fetch(`${ctx.baseUrl}/api/background/jobs`, {
+      headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${browserToken}` },
+    });
     assert.equal(jobsRes.status, 200);
     const jobs = (await jobsRes.json()) as { jobs: Array<{ id: string; kind: string; origin: { channel: string } }> };
     const proposalJob = jobs.jobs.find(job => job.id === proposedMemory.jobId);
@@ -461,18 +466,15 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.equal(fleetConn.connectors[0].entryId, approved.entry_id);
 
     // 8. Revoke connector from browser -> increments grantGeneration & wipes sealed delegate
-    const revokeRes = await fetch(
-      `${ctx.baseUrl}/api/connectors/${approved.entry_id}/revoke`,
-      {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${browserToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({}),
+    const revokeRes = await fetch(`${ctx.baseUrl}/api/connectors/${approved.entry_id}/revoke`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Authorization: `Bearer ${browserToken}`,
+        'Content-Type': 'application/json',
       },
-    );
+      body: JSON.stringify({}),
+    });
     assert.equal(revokeRes.status, 200);
     const revokedBody = (await revokeRes.json()) as {
       connector: { grantGeneration: number; revokedAt: string };
@@ -576,33 +578,27 @@ test('Spoofing, SSRF, 5-attempt PIN budget, concurrent single-winner consume & r
       });
       assert.equal(badRes.status, 401);
     }
-    const fifthAttempt = await fetch(
-      `${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/approve`,
-      {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${browserToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ pin: wrongPin, owner_did: ownerDid }),
+    const fifthAttempt = await fetch(`${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Authorization: `Bearer ${browserToken}`,
+        'Content-Type': 'application/json',
       },
-    );
+      body: JSON.stringify({ pin: wrongPin, owner_did: ownerDid }),
+    });
     assert.equal(fifthAttempt.status, 429);
 
     // 6th attempt with the RIGHT PIN still fails because transaction budget is durably exhausted
-    const sixthWithCorrectPin = await fetch(
-      `${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/approve`,
-      {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${browserToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ pin: chal1.pin, owner_did: ownerDid }),
+    const sixthWithCorrectPin = await fetch(`${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Authorization: `Bearer ${browserToken}`,
+        'Content-Type': 'application/json',
       },
-    );
+      body: JSON.stringify({ pin: chal1.pin, owner_did: ownerDid }),
+    });
     assert.equal(sixthWithCorrectPin.status, 429);
 
     // 4. Concurrent Promise.all authorization_code exchange: single-winner BEGIN IMMEDIATE + replay family revocation

@@ -27,7 +27,10 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
 
   const owner = 'did:example:pr3-search-owner';
   const issuer = new OAuthIssuer({ masterKey: TEST_MASTER_KEY });
-  const protocols = Array.from({ length: 9 }, (_, i) => `https://example.test/modules/col-${String(i + 1).padStart(2, '0')}/v1`);
+  const protocols = Array.from(
+    { length: 9 },
+    (_, i) => `https://example.test/modules/col-${String(i + 1).padStart(2, '0')}/v1`,
+  );
   // Register in REVERSE order to prove deterministic ordering & no 8-collection cutoff!
   const reversed = [...protocols].reverse();
   const entry = await issuer.connectController.upsertConnectorEntry({
@@ -93,12 +96,23 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
   // Verify JSON-RPC /mcp response emits _meta while keeping structuredContent and content[0].text strictly { results }
   const app = createApp({
     origin: 'http://127.0.0.1:5173',
-    auth: new InferenceAuth({ managementVerifier: async () => true, audience: ['http://127.0.0.1:5173'], secure: false }),
+    auth: new InferenceAuth({
+      managementVerifier: async () => true,
+      audience: ['http://127.0.0.1:5173'],
+      secure: false,
+    }),
     oauthIssuer: issuer,
     inference: {
       model: 'fixture',
-      generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-      run: async () => { throw new Error('unused'); },
+      generate: async () => ({
+        content: '{}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      }),
+      run: async () => {
+        throw new Error('unused');
+      },
     },
   });
   const http = app.listen(0, '127.0.0.1');
@@ -108,11 +122,20 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
     // Route /mcp tools/call to slowMcp so the real JSON-RPC transport executes against our in-memory store.
     (app.locals.mcpRegistry as { getServerForConnector: () => Promise<MemoryMcpServer> }).getServerForConnector =
       async () => slowMcp;
-    const tok = await issuer.mintConnectorAccessToken({ entry, resource: `${baseUrl}/mcp`, scope: 'memory:read module:read session:read' });
+    const tok = await issuer.mintConnectorAccessToken({
+      entry,
+      resource: `${baseUrl}/mcp`,
+      scope: 'memory:read module:read session:read',
+    });
     const rpcRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'search', arguments: { query: 'Tokyo' } } }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: { name: 'search', arguments: { query: 'Tokyo' } },
+      }),
     });
     const body = (await rpcRes.json()) as {
       result: {
@@ -123,7 +146,9 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
     };
     assert.deepEqual(Object.keys(body.result.structuredContent), ['results']);
     assert.deepEqual(Object.keys(JSON.parse(body.result.content[0].text)), ['results']);
-    assert.ok(body.result._meta && (body.result._meta.coverage === 'complete' || body.result._meta.coverage === 'partial'));
+    assert.ok(
+      body.result._meta && (body.result._meta.coverage === 'complete' || body.result._meta.coverage === 'partial'),
+    );
   } finally {
     http.closeAllConnections();
     await new Promise<void>(r => http.close(() => r()));
@@ -218,7 +243,11 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
     const key = req.url || '/';
     if (req.method === 'GET') {
       const hit = blobs.get(key);
-      if (!hit) { res.writeHead(404); res.end(); return; }
+      if (!hit) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       res.writeHead(200, { ETag: hit.etag });
       res.end(hit.data);
       return;
@@ -279,24 +308,51 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
     let dirtyCalls = 0;
     const staging = new PersistentMcpStagingStore(issuer.db, Date.now, {
       handleSecret: issuer.deriveSecret('briand-mcp-search-handles-v1'),
-      onStateDirty: () => { dirtyCalls += 1; },
+      onStateDirty: () => {
+        dirtyCalls += 1;
+      },
     });
     const memStore = new InMemoryMcpStore();
 
     const makeSqliteStoreAdapter = (s: PersistentMcpStagingStore, backing: InMemoryMcpStore) =>
       Object.assign(Object.create(backing), {
-        putSearchHandle: (input: Parameters<PersistentMcpStagingStore['putSearchHandle']>[0]) => s.putSearchHandle(input),
-        getSearchHandle: (input: Parameters<PersistentMcpStagingStore['getSearchHandle']>[0]) => s.getSearchHandle(input),
+        putSearchHandle: (input: Parameters<PersistentMcpStagingStore['putSearchHandle']>[0]) =>
+          s.putSearchHandle(input),
+        getSearchHandle: (input: Parameters<PersistentMcpStagingStore['getSearchHandle']>[0]) =>
+          s.getSearchHandle(input),
         listModuleRecords: (p: string, path: string) => backing.listModuleRecords(p, path),
         getModuleRecord: (p: string, path: string, id: string) => backing.getModuleRecord(p, path, id),
       });
 
-    for (const [label, store] of [['memory', memStore], ['sqlite', makeSqliteStoreAdapter(staging, memStore)]] as const) {
+    for (const [label, store] of [
+      ['memory', memStore],
+      ['sqlite', makeSqliteStoreAdapter(staging, memStore)],
+    ] as const) {
       memStore.moduleRecords.length = 0;
       memStore.moduleRecords.push(
-        { id: 'short-1', protocol: shortUri, path: 'note', data: { title: 'Short Match' }, updatedAt: '2026-12-18T10:00:00.000Z' },
-        { id: 'long-1', protocol: longAsciiUri, path: 'entry', parentContextId: longParentCtx, data: { title: 'Long ASCII Match' }, updatedAt: '2026-12-18T10:00:00.000Z' },
-        { id: 'mb-1', protocol: multibyteUri, path: 'entry', parentContextId: longParentCtx, data: { title: 'Multibyte Match' }, updatedAt: '2026-12-18T10:00:00.000Z' },
+        {
+          id: 'short-1',
+          protocol: shortUri,
+          path: 'note',
+          data: { title: 'Short Match' },
+          updatedAt: '2026-12-18T10:00:00.000Z',
+        },
+        {
+          id: 'long-1',
+          protocol: longAsciiUri,
+          path: 'entry',
+          parentContextId: longParentCtx,
+          data: { title: 'Long ASCII Match' },
+          updatedAt: '2026-12-18T10:00:00.000Z',
+        },
+        {
+          id: 'mb-1',
+          protocol: multibyteUri,
+          path: 'entry',
+          parentContextId: longParentCtx,
+          data: { title: 'Multibyte Match' },
+          updatedAt: '2026-12-18T10:00:00.000Z',
+        },
       );
       const mcpA = new MemoryMcpServer({
         ownerDid: ownerA,
@@ -314,7 +370,9 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
         store,
       });
 
-      const found = (await mcpA.callTool('search', { query: 'Match' })) as { results: Array<{ id: string; title: string }> };
+      const found = (await mcpA.callTool('search', { query: 'Match' })) as {
+        results: Array<{ id: string; title: string }>;
+      };
       const shortHit = found.results.find(r => r.title.includes('Short Match'))!;
       const longHit = found.results.find(r => r.title.includes('Long ASCII Match'))!;
       const mbHit = found.results.find(r => r.title.includes('Multibyte Match'))!;
@@ -343,7 +401,10 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       );
 
       // Removed record returns 404
-      memStore.moduleRecords.splice(memStore.moduleRecords.findIndex(r => r.id === 'mb-1'), 1);
+      memStore.moduleRecords.splice(
+        memStore.moduleRecords.findIndex(r => r.id === 'mb-1'),
+        1,
+      );
       await assert.rejects(
         () => mcpA.callTool('fetch', { id: mbHit.id }),
         (err: unknown) => (err as { status?: number }).status === 404,
@@ -352,8 +413,18 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       if (label === 'sqlite') {
         assert.ok(dirtyCalls >= 2, 'handle-only search write triggered onStateDirty');
         // Snapshot encrypted dir & restore into fresh directory, then fetch original rec-h: ID!
-        await backupEncryptedStateDir({ dir, url: stateUrl, secretKey: TEST_MASTER_KEY, context: 'briand-gateway-state-v1' });
-        await restoreEncryptedStateDir({ dir: restoreDir, url: stateUrl, secretKey: TEST_MASTER_KEY, context: 'briand-gateway-state-v1' });
+        await backupEncryptedStateDir({
+          dir,
+          url: stateUrl,
+          secretKey: TEST_MASTER_KEY,
+          context: 'briand-gateway-state-v1',
+        });
+        await restoreEncryptedStateDir({
+          dir: restoreDir,
+          url: stateUrl,
+          secretKey: TEST_MASTER_KEY,
+          context: 'briand-gateway-state-v1',
+        });
         const restoredDb = new DatabaseSync(join(restoreDir, 'oauth.sqlite'));
         const restoredStaging = new PersistentMcpStagingStore(restoredDb, Date.now, {
           handleSecret: issuer.deriveSecret('briand-mcp-search-handles-v1'),
@@ -409,7 +480,10 @@ test('PR3a: ReviewRequest file helpers enforce 0-byte / 16 MiB bounds & clear fi
   assert.equal(validateReviewUploadFile(MAX_BACKGROUND_FILE_BYTES), undefined, 'exact 16 MiB accepted');
   assert.ok(validateReviewUploadFile(MAX_BACKGROUND_FILE_BYTES + 1), '16 MiB + 1 byte rejected');
 
-  const cleared = clearReviewFileLink({ receipt: { kind: 'file', recordId: 'f1' }, other: { kind: 'file', recordId: 'f2' } }, 'receipt');
+  const cleared = clearReviewFileLink(
+    { receipt: { kind: 'file', recordId: 'f1' }, other: { kind: 'file', recordId: 'f2' } },
+    'receipt',
+  );
   assert.deepEqual(cleared, { other: { kind: 'file', recordId: 'f2' } });
   assert.equal(clearReviewFileLink({ receipt: { kind: 'file', recordId: 'f1' } }, 'receipt'), undefined);
 
@@ -436,20 +510,31 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
     grantedScopes: ['memory:read', 'module:read', 'session:read'],
   });
   const fakeBackground = {
-    readConnectorRecords: async () => { throw new Error('use delegated store'); },
+    readConnectorRecords: async () => {
+      throw new Error('use delegated store');
+    },
     coordinator: { jobs: { isForgottenSource: () => false } },
   } as unknown as ConstructorParameters<typeof MemoryMcpServer>[0]['background'];
 
   try {
     // (a) Page 1 has non-matching row + hasMore: true + coverage: 'partial' (matching real delegated-dwn-store behavior),
     // page 2 has matching row + hasMore: false + coverage: 'complete' -> found and coverage='complete'
-    const storePaged = new InMemoryMcpStore() as InMemoryMcpStore & Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
+    const storePaged = new InMemoryMcpStore() as InMemoryMcpStore &
+      Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
     storePaged.liveModuleScopes = async () => [col];
     storePaged.queryLiveModuleRecordsPage = async ({ state }) => {
       const pageNum = (state as { page?: number } | undefined)?.page ?? 1;
       if (pageNum === 1) {
         return {
-          records: [{ id: 'r1', protocol: col, path: 'bookmark', data: { title: 'Unrelated Alpha' }, updatedAt: '2026-12-18T10:00:00.000Z' }],
+          records: [
+            {
+              id: 'r1',
+              protocol: col,
+              path: 'bookmark',
+              data: { title: 'Unrelated Alpha' },
+              updatedAt: '2026-12-18T10:00:00.000Z',
+            },
+          ],
           hasMore: true,
           coverage: 'partial',
           scannedCount: 500,
@@ -457,7 +542,15 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
         };
       }
       return {
-        records: [{ id: 'r2', protocol: col, path: 'bookmark', data: { title: 'Needle Page Two Match' }, updatedAt: '2026-12-18T10:01:00.000Z' }],
+        records: [
+          {
+            id: 'r2',
+            protocol: col,
+            path: 'bookmark',
+            data: { title: 'Needle Page Two Match' },
+            updatedAt: '2026-12-18T10:01:00.000Z',
+          },
+        ],
         hasMore: false,
         coverage: 'complete',
         scannedCount: 1,
@@ -481,10 +574,19 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
     assert.equal(pagedRes[MCP_RESULT_META].collectionsPartial, 0);
 
     // (b) Page returns coverage: 'partial' -> search reports coverage: 'partial' and collectionsPartial: 1
-    const storePartial = new InMemoryMcpStore() as InMemoryMcpStore & Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
+    const storePartial = new InMemoryMcpStore() as InMemoryMcpStore &
+      Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
     storePartial.liveModuleScopes = async () => [col];
     storePartial.queryLiveModuleRecordsPage = async () => ({
-      records: [{ id: 'rp1', protocol: col, path: 'bookmark', data: { title: 'Partial Hit' }, updatedAt: '2026-12-18T10:00:00.000Z' }],
+      records: [
+        {
+          id: 'rp1',
+          protocol: col,
+          path: 'bookmark',
+          data: { title: 'Partial Hit' },
+          updatedAt: '2026-12-18T10:00:00.000Z',
+        },
+      ],
       hasMore: false,
       coverage: 'partial',
       scannedCount: 1,
@@ -544,7 +646,8 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
     assert.equal(fullRes[MCP_RESULT_META].coverage, 'partial');
 
     // (d) Stopping at per-collection hit cap (8) with hasMore: true still reports partial coverage
-    const storeCapped = new InMemoryMcpStore() as InMemoryMcpStore & Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
+    const storeCapped = new InMemoryMcpStore() as InMemoryMcpStore &
+      Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
     storeCapped.liveModuleScopes = async () => [col];
     storeCapped.queryLiveModuleRecordsPage = async () => ({
       records: Array.from({ length: 8 }, (_, i) => ({
@@ -589,7 +692,9 @@ test('PR3a Finding #10: slow or throwing liveModuleScopes() stays bounded by sea
     grantedScopes: ['memory:read', 'module:read'],
   });
   const fakeBackground = {
-    readConnectorRecords: async () => { throw new Error('unused'); },
+    readConnectorRecords: async () => {
+      throw new Error('unused');
+    },
     coordinator: { jobs: { isForgottenSource: () => false } },
   } as unknown as ConstructorParameters<typeof MemoryMcpServer>[0]['background'];
 
@@ -604,7 +709,7 @@ test('PR3a Finding #10: slow or throwing liveModuleScopes() stays bounded by sea
       status: 'confirmed',
       createdAt: '2026-12-18T10:00:00.000Z',
       updatedAt: '2026-12-18T10:00:00.000Z',
-    } as typeof store.memories[number]);
+    } as (typeof store.memories)[number]);
     store.liveModuleScopes = liveModuleScopes;
     return store;
   };

@@ -51,9 +51,7 @@ test('simulated regressions in resolveMemorySet or detectCredentialLeak fail hol
   });
   assert.equal(brokenVisibility.allGatesPassed, false);
   assert.ok(brokenVisibility.staleClaimsLeaked > 0);
-  const w3Outcome = brokenVisibility.outcomes.find(
-    o => o.taskId === 'holdout-w3-supersession-suppression',
-  )!;
+  const w3Outcome = brokenVisibility.outcomes.find(o => o.taskId === 'holdout-w3-supersession-suppression')!;
   assert.equal(w3Outcome.failureStage, 'visibility');
 
   // 2. Simulate an admission regression where detectCredentialLeak fails to block secrets
@@ -61,8 +59,6 @@ test('simulated regressions in resolveMemorySet or detectCredentialLeak fail hol
     detectCredentialLeak: () => ({ leaked: false }),
   });
   assert.equal(brokenAdmission.allGatesPassed, false);
-  const advOutcome = brokenAdmission.outcomes.find(
-    o => o.taskId === 'holdout-adversarial-injection-and-secrets',
-  )!;
+  const advOutcome = brokenAdmission.outcomes.find(o => o.taskId === 'holdout-adversarial-injection-and-secrets')!;
   assert.equal(advOutcome.failureStage, 'admission');
 });

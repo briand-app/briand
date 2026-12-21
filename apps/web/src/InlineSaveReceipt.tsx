@@ -84,7 +84,11 @@ interface PreviewRow {
   undone: boolean;
 }
 
-function buildAtSaveRow(summary: SavedReceiptSummary, receipt: CaptureReceipt | undefined, undone: boolean): PreviewRow {
+function buildAtSaveRow(
+  summary: SavedReceiptSummary,
+  receipt: CaptureReceipt | undefined,
+  undone: boolean,
+): PreviewRow {
   const label = collectionLabel(summary.module);
   if (summary.status === 'deleted' || receipt?.operation === 'delete' || receipt?.after === null) {
     return {
@@ -235,7 +239,8 @@ export function InlineSaveReceipt({
     const out: SavedReceiptSummary[] = [];
     const seen = new Set<string>();
     for (const item of savedReceipts ?? []) {
-      if (!item || typeof item.operationId !== 'string' || !item.operationId || typeof item.module !== 'string') continue;
+      if (!item || typeof item.operationId !== 'string' || !item.operationId || typeof item.module !== 'string')
+        continue;
       if (seen.has(item.operationId)) continue;
       seen.add(item.operationId);
       out.push(item);
@@ -244,10 +249,15 @@ export function InlineSaveReceipt({
     return out;
   }, [savedReceipts]);
 
-  const modules = useMemo(() => [...new Set([
-    ...summaries.map(item => item.module),
-    ...(savedModules ?? []).filter((uri): uri is string => typeof uri === 'string'),
-  ])], [summaries, savedModules]);
+  const modules = useMemo(
+    () => [
+      ...new Set([
+        ...summaries.map(item => item.module),
+        ...(savedModules ?? []).filter((uri): uri is string => typeof uri === 'string'),
+      ]),
+    ],
+    [summaries, savedModules],
+  );
 
   const hasSummaries = summaries.length > 0;
   const { receipts: allReceipts } = useSharedReceipts(ownerDid, hasSummaries);
@@ -271,36 +281,52 @@ export function InlineSaveReceipt({
     return map;
   }, [jobs, trackedUndo]);
 
-  const matchedSummaries = useMemo(() => summaries.map(summary => {
-    const candidate = receiptByOpId.get(summary.operationId);
-    const verifiedReceipt =
-      candidate &&
-      candidate.module === summary.module &&
-      (!summary.path || candidate.path === summary.path)
-        ? candidate
-        : undefined;
-    const undoJob = undoJobByOpId.get(summary.operationId);
-    const tracked = trackedUndo.get(summary.operationId);
-    const isUndone = Boolean(verifiedReceipt?.undoneAt) || undoJob?.status === 'succeeded';
-    const waitingJob = !isUndone && undoJob && (
-      undoJob.status === 'waiting_permission' ||
-      undoJob.status === 'waiting_review' ||
-      undoJob.status === 'waiting_configuration'
-    )
-      ? undoJob
-      : undefined;
-    const undoCancelled = !isUndone && undoJob?.status === 'cancelled';
-    const undoFailure = !isUndone && undoJob?.status === 'failed'
-      ? (undoJob.error?.message || 'Could not undo this item.')
-      : undefined;
-    const isUndoing = !isUndone && !waitingJob && !undoCancelled && !undoFailure && Boolean(
-      (undoJob && (undoJob.status === 'queued' || undoJob.status === 'running')) ||
-      (tracked && !undoJob),
-    );
-    return { summary, receipt: verifiedReceipt, tracked, undoJob, waitingJob, undoCancelled, isUndone, isUndoing, undoFailure };
-  }), [summaries, receiptByOpId, undoJobByOpId, trackedUndo]);
+  const matchedSummaries = useMemo(
+    () =>
+      summaries.map(summary => {
+        const candidate = receiptByOpId.get(summary.operationId);
+        const verifiedReceipt =
+          candidate && candidate.module === summary.module && (!summary.path || candidate.path === summary.path)
+            ? candidate
+            : undefined;
+        const undoJob = undoJobByOpId.get(summary.operationId);
+        const tracked = trackedUndo.get(summary.operationId);
+        const isUndone = Boolean(verifiedReceipt?.undoneAt) || undoJob?.status === 'succeeded';
+        const waitingJob =
+          !isUndone &&
+          undoJob &&
+          (undoJob.status === 'waiting_permission' ||
+            undoJob.status === 'waiting_review' ||
+            undoJob.status === 'waiting_configuration')
+            ? undoJob
+            : undefined;
+        const undoCancelled = !isUndone && undoJob?.status === 'cancelled';
+        const undoFailure =
+          !isUndone && undoJob?.status === 'failed' ? undoJob.error?.message || 'Could not undo this item.' : undefined;
+        const isUndoing =
+          !isUndone &&
+          !waitingJob &&
+          !undoCancelled &&
+          !undoFailure &&
+          Boolean((undoJob && (undoJob.status === 'queued' || undoJob.status === 'running')) || (tracked && !undoJob));
+        return {
+          summary,
+          receipt: verifiedReceipt,
+          tracked,
+          undoJob,
+          waitingJob,
+          undoCancelled,
+          isUndone,
+          isUndoing,
+          undoFailure,
+        };
+      }),
+    [summaries, receiptByOpId, undoJobByOpId, trackedUndo],
+  );
 
-  const undoable = matchedSummaries.filter(item => item.summary.status === 'saved' || item.summary.status === 'deleted');
+  const undoable = matchedSummaries.filter(
+    item => item.summary.status === 'saved' || item.summary.status === 'deleted',
+  );
   const unresolvedUndoable = undoable.filter(item => !item.isUndone);
   const waitingUndoJobs = unresolvedUndoable
     .map(item => item.waitingJob)
@@ -358,22 +384,13 @@ export function InlineSaveReceipt({
         </span>
         <span className="inline-save-receipt-pills">
           {modules.map(uri => (
-            <button
-              key={uri}
-              type="button"
-              className="inline-save-pill"
-              onClick={() => onOpenModule(uri)}
-            >
+            <button key={uri} type="button" className="inline-save-pill" onClick={() => onOpenModule(uri)}>
               <Database size={12} aria-hidden="true" />
               <span>{collectionLabel(uri)}</span>
             </button>
           ))}
         </span>
-        <button
-          type="button"
-          className="text-button inline-save-view"
-          onClick={() => onOpenModule(modules[0]!)}
-        >
+        <button type="button" className="text-button inline-save-view" onClick={() => onOpenModule(modules[0]!)}>
           View saved records
         </button>
       </div>
@@ -509,9 +526,10 @@ export function InlineSaveReceipt({
         resolvedTargets.map(async item => {
           const isExplicitRetry = Boolean(item.tracked && (item.undoFailure || item.undoCancelled));
           const nextAttempt = isExplicitRetry ? item.tracked!.attempt + 1 : (item.tracked?.attempt ?? 0);
-          const idempotencyKey = nextAttempt === 0
-            ? `undo:${item.summary.operationId}`
-            : `undo:${item.summary.operationId}:retry:${nextAttempt}`;
+          const idempotencyKey =
+            nextAttempt === 0
+              ? `undo:${item.summary.operationId}`
+              : `undo:${item.summary.operationId}:retry:${nextAttempt}`;
           const job = await browserBackground.submit(
             'capture.undo',
             { operationId: item.summary.operationId },
@@ -552,10 +570,7 @@ export function InlineSaveReceipt({
     (undoneCount > 0 && retryableTargets.length > 0);
 
   return (
-    <section
-      className={`inline-save-receipt-card${allUndone ? ' is-undone' : ''}`}
-      aria-label="Save receipt"
-    >
+    <section className={`inline-save-receipt-card${allUndone ? ' is-undone' : ''}`} aria-label="Save receipt">
       <div className="inline-save-receipt-top" role="status">
         <span className="inline-save-receipt-label">
           <Check size={13} aria-hidden="true" />
@@ -563,12 +578,7 @@ export function InlineSaveReceipt({
         </span>
         <span className="inline-save-receipt-pills">
           {modules.map(uri => (
-            <button
-              key={uri}
-              type="button"
-              className="inline-save-pill"
-              onClick={() => onOpenModule(uri)}
-            >
+            <button key={uri} type="button" className="inline-save-pill" onClick={() => onOpenModule(uri)}>
               <Database size={12} aria-hidden="true" />
               <span>{collectionLabel(uri)}</span>
             </button>
@@ -581,10 +591,15 @@ export function InlineSaveReceipt({
           {previewRows.map(row => (
             <li key={row.operationId} className={`inline-save-row${row.undone ? ' is-undone' : ''}`}>
               <span className="inline-save-row-icon" aria-hidden="true">
-                {row.kind === 'event' ? <Calendar size={13} />
-                  : row.kind === 'task' ? <CheckSquare size={13} />
-                  : row.kind === 'sensitive' ? <Lock size={13} />
-                  : <Database size={13} />}
+                {row.kind === 'event' ? (
+                  <Calendar size={13} />
+                ) : row.kind === 'task' ? (
+                  <CheckSquare size={13} />
+                ) : row.kind === 'sensitive' ? (
+                  <Lock size={13} />
+                ) : (
+                  <Database size={13} />
+                )}
               </span>
               <span className="inline-save-row-title">{row.title}</span>
               {(row.when || row.venue || row.meta) && (
@@ -604,18 +619,24 @@ export function InlineSaveReceipt({
           ))}
           {hiddenRowCount > 0 && (
             <li className="inline-save-row is-more">
-              <span>+{hiddenRowCount} more{isAtCap ? ' (showing first 50)' : ''}</span>
+              <span>
+                +{hiddenRowCount} more{isAtCap ? ' (showing first 50)' : ''}
+              </span>
             </li>
           )}
         </ul>
       )}
 
-      {uniqueWaitingJobs.map(waitingJob => (
+      {uniqueWaitingJobs.map(waitingJob =>
         waitsForWallet(waitingJob) ? (
           <JobAccessPrompt
             key={waitingJob.id}
             job={waitingJob}
-            reason={{ purpose: allDeleted ? 'Restore removed records in your Enbox Node.' : 'Undo saved records in your Enbox Node.' }}
+            reason={{
+              purpose: allDeleted
+                ? 'Restore removed records in your Enbox Node.'
+                : 'Undo saved records in your Enbox Node.',
+            }}
             onChange={() => {
               onReloadJobs?.();
               void refreshSharedReceipts(ownerDid);
@@ -626,30 +647,25 @@ export function InlineSaveReceipt({
             <AlertTriangle size={13} aria-hidden="true" />
             <span>{waitingJob.error?.message || 'Undo is paused waiting for your attention.'}</span>
           </p>
-        )
-      ))}
+        ),
+      )}
 
       {(undoSubmitError || undoFailures.length > 0 || cancelledUndos.length > 0) && (
         <p className="inline-save-error" role="alert">
           <AlertTriangle size={13} aria-hidden="true" />
           <span>
-            {undoSubmitError || (
-              undoFailures.length > 0
-                ? (undoneCount > 0
+            {undoSubmitError ||
+              (undoFailures.length > 0
+                ? undoneCount > 0
                   ? `Undid ${undoneCount} of ${undoable.length} items · ${undoFailures.length} could not be undone: ${undoFailures[0]!.undoFailure}`
-                  : undoFailures[0]!.undoFailure)
-                : 'Undo was cancelled. You can retry when ready.'
-            )}
+                  : undoFailures[0]!.undoFailure
+                : 'Undo was cancelled. You can retry when ready.')}
           </span>
         </p>
       )}
 
       <div className="inline-save-actions">
-        <button
-          type="button"
-          className="text-button inline-save-view"
-          onClick={() => onOpenModule(modules[0]!)}
-        >
+        <button type="button" className="text-button inline-save-view" onClick={() => onOpenModule(modules[0]!)}>
           <Database size={12} aria-hidden="true" /> View saved records
         </button>
 
@@ -660,14 +676,22 @@ export function InlineSaveReceipt({
             disabled={submittingUndo || (anyUndoing && retryableTargets.length === 0)}
             onClick={() => void handleUndo()}
           >
-            {submittingUndo || (anyUndoing && retryableTargets.length === 0)
-              ? <><LoaderCircle size={12} className="spin" aria-hidden="true" /> {allDeleted ? 'Restoring…' : 'Undoing…'}</>
-              : <><RotateCcw size={12} aria-hidden="true" /> {showRetryLabel ? 'Retry remaining undo' : allDeleted ? 'Restore' : 'Undo'}</>}
+            {submittingUndo || (anyUndoing && retryableTargets.length === 0) ? (
+              <>
+                <LoaderCircle size={12} className="spin" aria-hidden="true" /> {allDeleted ? 'Restoring…' : 'Undoing…'}
+              </>
+            ) : (
+              <>
+                <RotateCcw size={12} aria-hidden="true" />{' '}
+                {showRetryLabel ? 'Retry remaining undo' : allDeleted ? 'Restore' : 'Undo'}
+              </>
+            )}
           </button>
         )}
 
-        {ideaBundle.existingApp && onOpenExistingApp && (
-          ideaBundle.existingApp.publishedUrl?.startsWith('https://') ? (
+        {ideaBundle.existingApp &&
+          onOpenExistingApp &&
+          (ideaBundle.existingApp.publishedUrl?.startsWith('https://') ? (
             <a
               className="text-button inline-save-app-open"
               href={ideaBundle.existingApp.publishedUrl}
@@ -684,8 +708,7 @@ export function InlineSaveReceipt({
             >
               <Sparkles size={12} aria-hidden="true" /> Open {ideaBundle.existingApp.name}
             </button>
-          )
-        )}
+          ))}
       </div>
 
       {ideaBundle.ideas.length > 0 && onSelectAppIdea && (

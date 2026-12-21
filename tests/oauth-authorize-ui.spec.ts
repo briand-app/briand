@@ -86,7 +86,14 @@ test.beforeAll(async () => {
           redirectUri: 'https://claude.ai/api/mcp/auth_callback',
           walletUri: `${walletOrigin}/connect/app?req=pw-test`,
           walletOrigin,
-          requestedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'apps:publish', 'offline_access'],
+          requestedScopes: [
+            'memory:read',
+            'memory:propose',
+            'module:read',
+            'module:prepare',
+            'apps:publish',
+            'offline_access',
+          ],
           cspNonce: nonce,
         }),
       );
@@ -95,7 +102,8 @@ test.beforeAll(async () => {
     if (url.pathname === '/oauth/upgrade') {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
-        'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        'Content-Security-Policy':
+          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
       });
       res.end(
         renderOAuthUpgradeConfirmHtml({
@@ -173,7 +181,9 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
 
   await page.goto(`${baseUrl}/oauth/authorize`);
 
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
   expect(overflow).toBeLessThanOrEqual(0);
 
   await expect(page.locator('#action-card')).toHaveAttribute('data-stage', 'open');
@@ -192,9 +202,9 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
   await expect(page.locator('#access-summary-list')).toContainText('nothing is changed');
   await expect(page.locator('#scopes-edited-input')).toHaveValue('1');
   await expect(page.locator('#memory-scopes-edited-input')).toHaveValue('0');
-  const readOnlyChecked = await page.locator('input[name="approved_scopes"]:checked').evaluateAll(els =>
-    els.map(el => (el as HTMLInputElement).value).sort(),
-  );
+  const readOnlyChecked = await page
+    .locator('input[name="approved_scopes"]:checked')
+    .evaluateAll(els => els.map(el => (el as HTMLInputElement).value).sort());
   expect(readOnlyChecked).toEqual(['memory:read', 'module:read', 'offline_access']);
 
   await page.locator('#advanced-permissions > summary').click();
@@ -235,9 +245,7 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
   expect(pageErrors).toEqual([]);
 });
 
-test('Same-browser dweb-connect popup approves with zero emojis, sends ack, and submits verify', async ({
-  page,
-}) => {
+test('Same-browser dweb-connect popup approves with zero emojis, sends ack, and submits verify', async ({ page }) => {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   page.on('console', msg => {
@@ -260,9 +268,7 @@ test('Same-browser dweb-connect popup approves with zero emojis, sends ack, and 
   expect(pageErrors).toEqual([]);
 });
 
-test('Closing the popup before approval returns cleanly to stage=open with retry hint', async ({
-  page,
-}) => {
+test('Closing the popup before approval returns cleanly to stage=open with retry hint', async ({ page }) => {
   // Replace popup server route temporarily via page.addInitScript isn't needed — intercept request to stay open
   await page.route('**/oauth/authorize/wtx_pw_1/popup-request', async route => {
     // Fulfill with a stalled request so user closes popup before responding
@@ -304,13 +310,17 @@ test('OAuth authorize screen renders cleanly in dark mode and upgrade confirmati
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto(`${baseUrl}/oauth/authorize`);
   await expect(page.locator('#action-card')).toHaveAttribute('data-stage', 'open');
-  const overflowDark = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  const overflowDark = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
   expect(overflowDark).toBeLessThanOrEqual(0);
 
   await page.goto(`${baseUrl}/oauth/upgrade`);
   await expect(page.getByText('What’s changing')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Continue to Claude' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Keep current access' })).toBeVisible();
-  const overflowUpg = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  const overflowUpg = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
   expect(overflowUpg).toBeLessThanOrEqual(0);
 });

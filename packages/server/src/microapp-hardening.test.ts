@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
-import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { AppBuildPackage, AppRuntimeCheck } from '@briand/shared/app-artifacts';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
@@ -66,10 +66,7 @@ test('Finding 1: floating Sample data preview dock never blocks bottom-right Sav
         { action: 'fill', target: 'Date', value: futureDate },
         { action: 'click', target: 'Save event', role: 'button' },
       ],
-      expect: [
-        { kind: 'text_visible', text: 'Roofline Summit' },
-        { kind: 'no_alert_error' },
-      ],
+      expect: [{ kind: 'text_visible', text: 'Roofline Summit' }, { kind: 'no_alert_error' }],
     };
 
     const basePkg = (extraOverlayJsx: string): AppBuildPackage => ({
@@ -79,7 +76,9 @@ test('Finding 1: floating Sample data preview dock never blocks bottom-right Sav
         name: 'Dock Test Agenda',
         description: 'Tests bottom-right drawer button clearance.',
         runtimeVersion: 1,
-        bindings: [{ module: EVENTS_URI, fingerprint: fp(EVENTS_BUNDLE), paths: ['event'], permissions: ['read', 'write'] }],
+        bindings: [
+          { module: EVENTS_URI, fingerprint: fp(EVENTS_BUNDLE), paths: ['event'], permissions: ['read', 'write'] },
+        ],
         dataSources: [],
       },
       modules: [{ ...EVENTS_BUNDLE, paths: protocolPaths(EVENTS_BUNDLE) }],
@@ -172,18 +171,27 @@ test('Finding 2: sample event fixtures are strictly upcoming and stale past date
         dataSources: [],
       },
       modules: [{ ...EVENTS_BUNDLE, paths: protocolPaths(EVENTS_BUNDLE) }],
-      source: { tsx: `import React from 'react'; export default function App() { return <main>Events</main>; }`, css: '' },
+      source: {
+        tsx: `import React from 'react'; export default function App() { return <main>Events</main>; }`,
+        css: '',
+      },
     });
     const fixturesFile = artifact.files.find(f => f.path === 'fixtures.json');
     assert.ok(fixturesFile);
-    const fixtureData = JSON.parse(Buffer.from(fixturesFile.data, 'base64').toString('utf8')) as Record<string, Array<{ data: Record<string, unknown> }>>;
+    const fixtureData = JSON.parse(Buffer.from(fixturesFile.data, 'base64').toString('utf8')) as Record<
+      string,
+      Array<{ data: Record<string, unknown> }>
+    >;
     const eventRows = fixtureData[`${EVENTS_URI}#event`] ?? [];
     assert.equal(eventRows.length, 3);
     const todayIso = new Date().toISOString().slice(0, 10);
     for (const row of eventRows) {
       const start = String(row.data.startsAt ?? row.data.startsOn ?? '');
       assert.ok(start.length >= 10, `sample event has start date: ${JSON.stringify(row.data)}`);
-      assert.ok(start.slice(0, 10) > todayIso, `sample event start ${start} must be strictly after today (${todayIso})`);
+      assert.ok(
+        start.slice(0, 10) > todayIso,
+        `sample event start ${start} must be strictly after today (${todayIso})`,
+      );
     }
 
     // Planner messages include currentDate and demoDateWindow
@@ -193,23 +201,26 @@ test('Finding 2: sample event fixtures are strictly upcoming and stale past date
       modules: [],
       currentDate: '2026-12-18',
     });
-    const lastPayload = JSON.parse(messages.at(-1)!.content) as { currentDate?: string; demoDateWindow?: { start: string; end: string } };
+    const lastPayload = JSON.parse(messages.at(-1)!.content) as {
+      currentDate?: string;
+      demoDateWindow?: { start: string; end: string };
+    };
     assert.equal(lastPayload.currentDate, '2026-12-18');
     assert.deepEqual(lastPayload.demoDateWindow, { start: '2026-12-20', end: '2027-01-01' });
 
     // Stale date guard rejects 2025-06-18 in an upcoming agenda check
     const staleIssues = validateVerificationCheckDates(
-      [{
-        id: 'create-event',
-        description: 'Add a new event from the agenda',
-        expectedOperation: 'create',
-        expectedModule: EVENTS_URI,
-        expectedPath: 'event',
-        steps: [
-          { action: 'fill', target: 'Date', value: '2025-06-18' },
-        ],
-        expect: [{ kind: 'no_alert_error' }],
-      }],
+      [
+        {
+          id: 'create-event',
+          description: 'Add a new event from the agenda',
+          expectedOperation: 'create',
+          expectedModule: EVENTS_URI,
+          expectedPath: 'event',
+          steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
+          expect: [{ kind: 'no_alert_error' }],
+        },
+      ],
       {
         todayIso: '2026-12-18',
         userText: 'Build an upcoming event agenda',
@@ -222,15 +233,17 @@ test('Finding 2: sample event fixtures are strictly upcoming and stale past date
 
     // Future date passes cleanly
     const futureIssues = validateVerificationCheckDates(
-      [{
-        id: 'create-event',
-        description: 'Add a new event from the agenda',
-        expectedOperation: 'create',
-        expectedModule: EVENTS_URI,
-        expectedPath: 'event',
-        steps: [{ action: 'fill', target: 'Date', value: '2026-12-23' }],
-        expect: [{ kind: 'no_alert_error' }],
-      }],
+      [
+        {
+          id: 'create-event',
+          description: 'Add a new event from the agenda',
+          expectedOperation: 'create',
+          expectedModule: EVENTS_URI,
+          expectedPath: 'event',
+          steps: [{ action: 'fill', target: 'Date', value: '2026-12-23' }],
+          expect: [{ kind: 'no_alert_error' }],
+        },
+      ],
       {
         todayIso: '2026-12-18',
         userText: 'Build an upcoming event agenda',
@@ -242,12 +255,14 @@ test('Finding 2: sample event fixtures are strictly upcoming and stale past date
 
     // Explicit historical user request for 2025 is NOT falsely rejected
     const explicitPastIssues = validateVerificationCheckDates(
-      [{
-        id: 'log-2025',
-        description: 'Add a 2025 archive entry',
-        steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
-        expect: [{ kind: 'no_alert_error' }],
-      }],
+      [
+        {
+          id: 'log-2025',
+          description: 'Add a 2025 archive entry',
+          steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
+          expect: [{ kind: 'no_alert_error' }],
+        },
+      ],
       {
         todayIso: '2026-12-18',
         userText: 'Import and review my 2025 travel log',
@@ -270,7 +285,11 @@ test('Finding 3: React static validator tracks collections passed through compon
       capturePreviews: false,
     });
 
-    const makePkg = (tsx: string, permissions: { events: Array<'read' | 'write' | 'delete'>; places: Array<'read' | 'write' | 'delete'> }, requiredWrites: AppBuildPackage['requiredWrites']): AppBuildPackage => ({
+    const makePkg = (
+      tsx: string,
+      permissions: { events: Array<'read' | 'write' | 'delete'>; places: Array<'read' | 'write' | 'delete'> },
+      requiredWrites: AppBuildPackage['requiredWrites'],
+    ): AppBuildPackage => ({
       manifest: {
         schemaVersion: 1,
         appId: 'app-harden-props',
@@ -336,14 +355,10 @@ test('Finding 3: React static validator tracks collections passed through compon
       }
     `;
     const built = await store.build(
-      makePkg(
-        goodTsx,
-        { events: ['read', 'write'], places: ['read', 'write'] },
-        [
-          { module: EVENTS_URI, path: 'event', operation: 'create' },
-          { module: PLACES_URI, path: 'place', operation: 'create' },
-        ],
-      ),
+      makePkg(goodTsx, { events: ['read', 'write'], places: ['read', 'write'] }, [
+        { module: EVENTS_URI, path: 'event', operation: 'create' },
+        { module: PLACES_URI, path: 'place', operation: 'create' },
+      ]),
     );
     assert.ok(built.versionId.startsWith('v-'));
 
@@ -403,7 +418,12 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
   // 4a. Direct capability check
   const eventPath = protocolPaths(EVENTS_BUNDLE).find(p => p.path === 'event')!;
   assert.deepEqual(appPathCapabilities(EVENTS_BUNDLE, eventPath, true, false).operations, ['read', 'create', 'update']);
-  assert.deepEqual(appPathCapabilities(EVENTS_BUNDLE, eventPath, true, true).operations, ['read', 'create', 'update', 'delete']);
+  assert.deepEqual(appPathCapabilities(EVENTS_BUNDLE, eventPath, true, true).operations, [
+    'read',
+    'create',
+    'update',
+    'delete',
+  ]);
 
   const f = await createBackgroundDwnHarness();
   const owner = f.owner.did.uri;
@@ -414,7 +434,10 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
     acquire: f.acquire,
     resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'jobs.sqlite'), secret: 'harden-f45-secret-min-32-bytes!!' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'jobs.sqlite'),
+    secret: 'harden-f45-secret-min-32-bytes!!',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const artifacts = new MicroAppArtifactStore({
     rootDir: join(f.dir, 'artifacts'),
@@ -441,14 +464,16 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
           description: 'Tracks upcoming events.',
           workflow: {
             outcome: 'View and add events',
-            interactions: [{
-              description: 'Add a new event',
-              uses: [
-                { module: EVENTS_URI, path: 'event', operation: 'read' },
-                { module: EVENTS_URI, path: 'event', operation: 'create' },
-                { module: EVENTS_URI, path: 'event', operation: 'update' },
-              ],
-            }],
+            interactions: [
+              {
+                description: 'Add a new event',
+                uses: [
+                  { module: EVENTS_URI, path: 'event', operation: 'read' },
+                  { module: EVENTS_URI, path: 'event', operation: 'create' },
+                  { module: EVENTS_URI, path: 'event', operation: 'update' },
+                ],
+              },
+            ],
           },
           dataSources: [],
         }),
@@ -463,7 +488,10 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
       if (failCode) {
         // Return broken TypeScript so source repairs exhaust on attempt 1
         return {
-          content: JSON.stringify({ tsx: 'export default function App() { return <main>{nonExistentSymbol}</main>; }', css: '' }),
+          content: JSON.stringify({
+            tsx: 'export default function App() { return <main>{nonExistentSymbol}</main>; }',
+            css: '',
+          }),
           model: 'c',
           finishReason: 'stop',
           reasoningDetails: [],
@@ -498,8 +526,13 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
-    appArtifact: async (_owner: string, req: any) => req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId),
+    executeBackgroundData: async (
+      _owner: string,
+      op: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: any) =>
+      req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId),
   } as unknown as CloudCoordinator;
 
   const workspace = new BackgroundWorkspace(coordinator, { inference });
@@ -537,7 +570,12 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
 
     // Finding 5c: a failed revision of an existing 'preview' app NEVER clobbers status back to 'building'!
     failCode = true;
-    const revJob = workspace.submit(owner, 'apps.build', { appId, modules: [EVENTS_URI], request: 'Add a broken revision' }, 'harden-rev-fail');
+    const revJob = workspace.submit(
+      owner,
+      'apps.build',
+      { appId, modules: [EVENTS_URI], request: 'Add a broken revision' },
+      'harden-rev-fail',
+    );
     await until(ledger, owner, revJob.id, 'failed');
     const appAfterFailedRev = (await workspace.apps(owner)).apps.find(a => a.appId === appId)!;
     assert.equal(appAfterFailedRev.status, 'preview', 'failed revision preserves working preview status');
@@ -560,7 +598,10 @@ test('Follow-up P1 #1: truncated planner responses do not exhaust semantic plann
     acquire: f.acquire,
     resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'p1-plan-jobs.sqlite'), secret: 'harden-p1-plan-secret-min-32-b!!' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'p1-plan-jobs.sqlite'),
+    secret: 'harden-p1-plan-secret-min-32-b!!',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const artifacts = new MicroAppArtifactStore({
     rootDir: join(f.dir, 'artifacts'),
@@ -569,34 +610,39 @@ test('Follow-up P1 #1: truncated planner responses do not exhaust semantic plann
   });
 
   const futureDate = new Date(Date.now() + 6 * 86_400_000).toISOString().slice(0, 10);
-  const makePlan = (eventDate: string) => JSON.stringify({
-    name: 'Venue Agenda',
-    description: 'Tracks upcoming venue events.',
-    workflow: {
-      outcome: 'Browse upcoming events and add new ones',
-      interactions: [{
-        description: 'Add a new upcoming event',
-        uses: [
-          { module: EVENTS_URI, path: 'event', operation: 'read' },
-          { module: EVENTS_URI, path: 'event', operation: 'create' },
+  const makePlan = (eventDate: string) =>
+    JSON.stringify({
+      name: 'Venue Agenda',
+      description: 'Tracks upcoming venue events.',
+      workflow: {
+        outcome: 'Browse upcoming events and add new ones',
+        interactions: [
+          {
+            description: 'Add a new upcoming event',
+            uses: [
+              { module: EVENTS_URI, path: 'event', operation: 'read' },
+              { module: EVENTS_URI, path: 'event', operation: 'create' },
+            ],
+          },
         ],
-      }],
-    },
-    verificationChecks: [{
-      id: 'create-event',
-      description: 'Add a new upcoming event',
-      expectedOperation: 'create',
-      expectedModule: EVENTS_URI,
-      expectedPath: 'event',
-      steps: [
-        { action: 'fill', target: 'Title', value: 'Jazz Night' },
-        { action: 'fill', target: 'Date', value: eventDate },
-        { action: 'click', target: 'Save event', role: 'button' },
+      },
+      verificationChecks: [
+        {
+          id: 'create-event',
+          description: 'Add a new upcoming event',
+          expectedOperation: 'create',
+          expectedModule: EVENTS_URI,
+          expectedPath: 'event',
+          steps: [
+            { action: 'fill', target: 'Title', value: 'Jazz Night' },
+            { action: 'fill', target: 'Date', value: eventDate },
+            { action: 'click', target: 'Save event', role: 'button' },
+          ],
+          expect: [{ kind: 'text_visible', text: 'Jazz Night' }, { kind: 'no_alert_error' }],
+        },
       ],
-      expect: [{ kind: 'text_visible', text: 'Jazz Night' }, { kind: 'no_alert_error' }],
-    }],
-    dataSources: [],
-  });
+      dataSources: [],
+    });
 
   const validCode = JSON.stringify({
     tsx: `
@@ -674,22 +720,37 @@ test('Follow-up P1 #1: truncated planner responses do not exhaust semantic plann
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
-    appArtifact: async (_owner: string, req: any) => req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId),
+    executeBackgroundData: async (
+      _owner: string,
+      op: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(op, options?.assertActive),
+    appArtifact: async (_owner: string, req: any) =>
+      req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId),
   } as unknown as CloudCoordinator;
 
   const workspace = new BackgroundWorkspace(coordinator, { inference });
   try {
     workspace.start();
     // Scenario A
-    const jobA = workspace.submit(owner, 'apps.build', { modules: [EVENTS_URI], request: 'Build an upcoming venue agenda' }, 'p1-plan-a');
+    const jobA = workspace.submit(
+      owner,
+      'apps.build',
+      { modules: [EVENTS_URI], request: 'Build an upcoming venue agenda' },
+      'p1-plan-a',
+    );
     await until(ledger, owner, jobA.id, 'succeeded');
     assert.equal(planCall, 4, 'two truncated plans + one stale date must get a 4th attempt and succeed');
 
     // Scenario B: 3 semantic planning failures exhaust planning, then Retry resets counter so call 4 (fail) + call 5 (pass) succeeds!
     mode = 'exhaust-then-retry';
     planCall = 0;
-    const jobB = workspace.submit(owner, 'apps.build', { modules: [EVENTS_URI], request: 'Build an upcoming venue agenda' }, 'p1-plan-b');
+    const jobB = workspace.submit(
+      owner,
+      'apps.build',
+      { modules: [EVENTS_URI], request: 'Build an upcoming venue agenda' },
+      'p1-plan-b',
+    );
     await until(ledger, owner, jobB.id, 'failed');
     assert.equal(planCall, 3, '3 semantic planning failures exhaust planning');
 
@@ -726,10 +787,7 @@ test('Follow-up P1 #2: #runtime-dock genuinely auto-tucks for real users on desk
         { action: 'fill', target: 'Date', value: futureDate },
         { action: 'click', target: 'Save event', role: 'button' },
       ],
-      expect: [
-        { kind: 'text_visible', text: 'Tucked Dock Summit' },
-        { kind: 'no_alert_error' },
-      ],
+      expect: [{ kind: 'text_visible', text: 'Tucked Dock Summit' }, { kind: 'no_alert_error' }],
     };
 
     // Drawer has NO z-index (so it is BELOW #runtime-dock's z-index:9 unless the dock truly dodges or tucks!),
@@ -741,7 +799,9 @@ test('Follow-up P1 #2: #runtime-dock genuinely auto-tucks for real users on desk
         name: 'Crowded Drawer App',
         description: 'Tests real-user dock auto-tuck on desktop and mobile.',
         runtimeVersion: 1,
-        bindings: [{ module: EVENTS_URI, fingerprint: fp(EVENTS_BUNDLE), paths: ['event'], permissions: ['read', 'write'] }],
+        bindings: [
+          { module: EVENTS_URI, fingerprint: fp(EVENTS_BUNDLE), paths: ['event'], permissions: ['read', 'write'] },
+        ],
         dataSources: [],
       },
       modules: [{ ...EVENTS_BUNDLE, paths: protocolPaths(EVENTS_BUNDLE) }],
@@ -815,12 +875,25 @@ test('Follow-up P1 #2: #runtime-dock genuinely auto-tucks for real users on desk
     const { chromium } = await import('playwright');
     const { createServer } = await import('node:http');
     const fileMap = new Map(built.files.map(f => [`/${f.path}`, Buffer.from(f.data, 'base64')]));
-    const mime = (p: string) => p.endsWith('.html') ? 'text/html; charset=utf-8' : p.endsWith('.js') ? 'text/javascript; charset=utf-8' : p.endsWith('.css') ? 'text/css; charset=utf-8' : p.endsWith('.json') ? 'application/json' : 'application/octet-stream';
+    const mime = (p: string) =>
+      p.endsWith('.html')
+        ? 'text/html; charset=utf-8'
+        : p.endsWith('.js')
+          ? 'text/javascript; charset=utf-8'
+          : p.endsWith('.css')
+            ? 'text/css; charset=utf-8'
+            : p.endsWith('.json')
+              ? 'application/json'
+              : 'application/octet-stream';
     const server = createServer((req, res) => {
       const path = (req.url ?? '/').split('?')[0];
       const key = path === '/' ? '/index.html' : path;
       const body = fileMap.get(key);
-      if (!body) { res.writeHead(404); res.end('Not found'); return; }
+      if (!body) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
       res.writeHead(200, { 'Content-Type': mime(key) });
       res.end(body);
     });
@@ -828,7 +901,10 @@ test('Follow-up P1 #2: #runtime-dock genuinely auto-tucks for real users on desk
     const port = (server.address() as { port: number }).port;
     const browser = await chromium.launch({ headless: true });
     try {
-      for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+      for (const viewport of [
+        { width: 1280, height: 800 },
+        { width: 390, height: 844 },
+      ]) {
         const context = await browser.newContext({ viewport });
         const page = await context.newPage();
         await page.goto(`http://127.0.0.1:${port}/?demo=1`, { waitUntil: 'networkidle' });
@@ -842,8 +918,16 @@ test('Follow-up P1 #2: #runtime-dock genuinely auto-tucks for real users on desk
             pointerEvents: toggle ? getComputedStyle(toggle).pointerEvents : '',
           };
         });
-        assert.equal(tuckedState.tucked, 'true', `dock must tuck when all edges are occupied (${viewport.width}x${viewport.height})`);
-        assert.equal(tuckedState.pointerEvents, 'none', `tucked dock toggle must have pointer-events: none (${viewport.width}x${viewport.height})`);
+        assert.equal(
+          tuckedState.tucked,
+          'true',
+          `dock must tuck when all edges are occupied (${viewport.width}x${viewport.height})`,
+        );
+        assert.equal(
+          tuckedState.pointerEvents,
+          'none',
+          `tucked dock toggle must have pointer-events: none (${viewport.width}x${viewport.height})`,
+        );
         await page.getByLabel('Title').fill(`Real Click ${viewport.width}`);
         await page.getByLabel('Date').fill(futureDate);
         await page.getByRole('button', { name: 'Save event' }).click({ timeout: 3000 });
@@ -857,8 +941,16 @@ test('Follow-up P1 #2: #runtime-dock genuinely auto-tucks for real users on desk
             pointerEvents: toggle ? getComputedStyle(toggle).pointerEvents : '',
           };
         });
-        assert.equal(restoredState.tucked, null, `dock must untuck once drawer closes (${viewport.width}x${viewport.height})`);
-        assert.equal(restoredState.pointerEvents, 'auto', `restored dock toggle must be clickable again (${viewport.width}x${viewport.height})`);
+        assert.equal(
+          restoredState.tucked,
+          null,
+          `dock must untuck once drawer closes (${viewport.width}x${viewport.height})`,
+        );
+        assert.equal(
+          restoredState.pointerEvents,
+          'auto',
+          `restored dock toggle must be clickable again (${viewport.width}x${viewport.height})`,
+        );
         await context.close();
       }
     } finally {
@@ -878,7 +970,11 @@ test('Follow-up P2 #3: React shorthand properties (return { eventsCol } and <For
       sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
       capturePreviews: false,
     });
-    const makePkg = (tsx: string, perms: Array<'read' | 'write' | 'delete'>, requiredWrites: AppBuildPackage['requiredWrites']): AppBuildPackage => ({
+    const makePkg = (
+      tsx: string,
+      perms: Array<'read' | 'write' | 'delete'>,
+      requiredWrites: AppBuildPackage['requiredWrites'],
+    ): AppBuildPackage => ({
       manifest: {
         schemaVersion: 1,
         appId: 'app-harden-shorthand',
@@ -926,10 +1022,16 @@ test('Follow-up P2 #3: React shorthand properties (return { eventsCol } and <For
         return <main><EventBtn eventsCol={eventsCol} /><PlaceBtn {...bag} /></main>;
       }
     `;
-    const built = await store.build(makePkg(shorthandOk, ['read', 'write'], [
-      { module: EVENTS_URI, path: 'event', operation: 'create' },
-      { module: PLACES_URI, path: 'place', operation: 'create' },
-    ]));
+    const built = await store.build(
+      makePkg(
+        shorthandOk,
+        ['read', 'write'],
+        [
+          { module: EVENTS_URI, path: 'event', operation: 'create' },
+          { module: PLACES_URI, path: 'place', operation: 'create' },
+        ],
+      ),
+    );
     assert.ok(built.versionId.startsWith('v-'));
 
     // Unauthorized delete via shorthand property must STILL be caught!
@@ -971,18 +1073,20 @@ test('Follow-up P2 #4: validateVerificationCheckDates allows past expense tracki
   // Past expense tracking without mentioning any year in the prompt MUST pass!
   assert.deepEqual(
     validateVerificationCheckDates(
-      [{
-        id: 'log-grocery-expense',
-        description: 'Record a grocery expense from last month',
-        expectedOperation: 'create',
-        expectedModule: TX_URI,
-        expectedPath: 'transaction',
-        steps: [
-          { action: 'fill', target: 'Merchant', value: 'Fresh Market' },
-          { action: 'fill', target: 'Date', value: '2025-11-12' },
-        ],
-        expect: [{ kind: 'text_visible', text: 'Fresh Market' }],
-      }],
+      [
+        {
+          id: 'log-grocery-expense',
+          description: 'Record a grocery expense from last month',
+          expectedOperation: 'create',
+          expectedModule: TX_URI,
+          expectedPath: 'transaction',
+          steps: [
+            { action: 'fill', target: 'Merchant', value: 'Fresh Market' },
+            { action: 'fill', target: 'Date', value: '2025-11-12' },
+          ],
+          expect: [{ kind: 'text_visible', text: 'Fresh Market' }],
+        },
+      ],
       {
         todayIso: '2026-12-18',
         userText: 'Build a personal expense tracker',
@@ -996,15 +1100,17 @@ test('Follow-up P2 #4: validateVerificationCheckDates allows past expense tracki
   // Mixed dashboard (events + transactions): past transaction check allowed, stale upcoming event check rejected!
   assert.deepEqual(
     validateVerificationCheckDates(
-      [{
-        id: 'add-transaction',
-        description: 'Add a lunch receipt',
-        expectedOperation: 'create',
-        expectedModule: TX_URI,
-        expectedPath: 'transaction',
-        steps: [{ action: 'fill', target: 'Date', value: '2025-10-05' }],
-        expect: [{ kind: 'text_visible', text: 'Lunch' }],
-      }],
+      [
+        {
+          id: 'add-transaction',
+          description: 'Add a lunch receipt',
+          expectedOperation: 'create',
+          expectedModule: TX_URI,
+          expectedPath: 'transaction',
+          steps: [{ action: 'fill', target: 'Date', value: '2025-10-05' }],
+          expect: [{ kind: 'text_visible', text: 'Lunch' }],
+        },
+      ],
       {
         todayIso: '2026-12-18',
         userText: 'Build a personal life dashboard',
@@ -1018,15 +1124,17 @@ test('Follow-up P2 #4: validateVerificationCheckDates allows past expense tracki
   // Historical concert archive on events/v1 MUST allow past dates!
   assert.deepEqual(
     validateVerificationCheckDates(
-      [{
-        id: 'log-concert',
-        description: 'Log a concert I attended',
-        expectedOperation: 'create',
-        expectedModule: EVENTS_URI,
-        expectedPath: 'event',
-        steps: [{ action: 'fill', target: 'Date', value: '2024-08-10' }],
-        expect: [{ kind: 'text_visible', text: 'Red Rocks' }],
-      }],
+      [
+        {
+          id: 'log-concert',
+          description: 'Log a concert I attended',
+          expectedOperation: 'create',
+          expectedModule: EVENTS_URI,
+          expectedPath: 'event',
+          steps: [{ action: 'fill', target: 'Date', value: '2024-08-10' }],
+          expect: [{ kind: 'text_visible', text: 'Red Rocks' }],
+        },
+      ],
       {
         todayIso: '2026-12-18',
         userText: 'Keep a history of past concerts I attended',
@@ -1039,15 +1147,17 @@ test('Follow-up P2 #4: validateVerificationCheckDates allows past expense tracki
 
   // Upcoming agenda with a stale 2025 date MUST still be rejected!
   const upcomingIssues = validateVerificationCheckDates(
-    [{
-      id: 'create-upcoming-event',
-      description: 'Add a venue event',
-      expectedOperation: 'create',
-      expectedModule: EVENTS_URI,
-      expectedPath: 'event',
-      steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
-      expect: [{ kind: 'text_visible', text: 'Jazz Night' }],
-    }],
+    [
+      {
+        id: 'create-upcoming-event',
+        description: 'Add a venue event',
+        expectedOperation: 'create',
+        expectedModule: EVENTS_URI,
+        expectedPath: 'event',
+        steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
+        expect: [{ kind: 'text_visible', text: 'Jazz Night' }],
+      },
+    ],
     {
       todayIso: '2026-12-18',
       userText: 'Build a venue agenda',
@@ -1069,7 +1179,10 @@ test('Follow-up P2 #5: exhausted infrastructure retries mark persisted app faile
     acquire: f.acquire,
     resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'p2-infra-jobs.sqlite'), secret: 'harden-p2-infra-secret-min-32-!!' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'p2-infra-jobs.sqlite'),
+    secret: 'harden-p2-infra-secret-min-32-!!',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const artifacts = new MicroAppArtifactStore({
     rootDir: join(f.dir, 'artifacts'),
@@ -1088,7 +1201,9 @@ test('Follow-up P2 #5: exhausted infrastructure retries mark persisted app faile
         description: 'Tracks events.',
         workflow: {
           outcome: 'View events',
-          interactions: [{ description: 'Browse events', uses: [{ module: EVENTS_URI, path: 'event', operation: 'read' }] }],
+          interactions: [
+            { description: 'Browse events', uses: [{ module: EVENTS_URI, path: 'event', operation: 'read' }] },
+          ],
         },
         dataSources: [],
       }),
@@ -1125,7 +1240,11 @@ test('Follow-up P2 #5: exhausted infrastructure retries mark persisted app faile
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, op: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(op, options?.assertActive),
+    executeBackgroundData: async (
+      _owner: string,
+      op: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(op, options?.assertActive),
     appArtifact: async (_owner: string, req: any) => {
       if (req.operation === 'build' && builderDown) {
         throw new MicroAppBuildError('Remote builder container restarting.', 'APP_BUILDER_UNAVAILABLE', 503);
@@ -1228,8 +1347,13 @@ test('Follow-up P2 #6: pinned fixtureDate keeps versionId and fixtures.json iden
 
     const artifact = await workerStore.build(pkg);
     assert.equal(sentBody?.fixtureDate, '2026-12-18', 'worker pins and forwards UTC fixtureDate to remote builder');
-    const fixturesRaw = Buffer.from(artifact.files.find(f => f.path === 'fixtures.json')!.data, 'base64').toString('utf8');
-    const fixturesParsed = JSON.parse(fixturesRaw) as Record<string, Array<{ createdAt: string; data: { startsAt?: string; startsOn?: string } }>>;
+    const fixturesRaw = Buffer.from(artifact.files.find(f => f.path === 'fixtures.json')!.data, 'base64').toString(
+      'utf8',
+    );
+    const fixturesParsed = JSON.parse(fixturesRaw) as Record<
+      string,
+      Array<{ createdAt: string; data: { startsAt?: string; startsOn?: string } }>
+    >;
     const rows = fixturesParsed[`${EVENTS_URI}#event`]!;
     assert.equal(rows[0]!.createdAt, '2026-12-18T10:00:00Z');
     assert.equal((rows[0]!.data.startsAt ?? rows[0]!.data.startsOn)?.slice(0, 10), '2026-12-20');

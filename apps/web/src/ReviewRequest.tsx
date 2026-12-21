@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { AlertCircle, ArrowLeft, ArrowRight, Check, ChevronDown, LoaderCircle, Paperclip, Pencil, Trash2, Upload, Wallet } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  LoaderCircle,
+  Paperclip,
+  Pencil,
+  Trash2,
+  Upload,
+  Wallet,
+} from 'lucide-react';
 import type { CaptureReview } from '@briand/shared/workspace-protocol';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
@@ -69,18 +81,22 @@ export function useReviews(owner: string | undefined, connected: boolean) {
   }, [connected, owner]);
   useEffect(() => {
     void refresh();
-    return connected && owner ? watchChanges(owner, 'reviews', detail => {
-      if (detail?.reviews) {
-        setState({
-          owner,
-          reviews: (detail.reviews as PendingReview[]).filter(review => review.status === 'pending' || review.status === 'approved'),
-          error: '',
-          loaded: true,
-        });
-      } else {
-        void refresh();
-      }
-    }) : undefined;
+    return connected && owner
+      ? watchChanges(owner, 'reviews', detail => {
+          if (detail?.reviews) {
+            setState({
+              owner,
+              reviews: (detail.reviews as PendingReview[]).filter(
+                review => review.status === 'pending' || review.status === 'approved',
+              ),
+              error: '',
+              loaded: true,
+            });
+          } else {
+            void refresh();
+          }
+        })
+      : undefined;
   }, [refresh, connected, owner, connection.phase]);
   const active = Boolean(connected && owner && state.owner === owner);
   return {
@@ -115,8 +131,16 @@ const accepted = new Map<string, { updatedAt: string; verdict: Verdict }>();
 const failed = new Map<string, string>();
 const watchers = new Set<() => void>();
 let revision = 0;
-function changed() { revision++; for (const watcher of watchers) watcher(); }
-const watch = (watcher: () => void) => { watchers.add(watcher); return () => { watchers.delete(watcher); }; };
+function changed() {
+  revision++;
+  for (const watcher of watchers) watcher();
+}
+const watch = (watcher: () => void) => {
+  watchers.add(watcher);
+  return () => {
+    watchers.delete(watcher);
+  };
+};
 /** Where a review stands for the person looking at it: still theirs to decide, or already decided. */
 function standing(review: PendingReview): 'pending' | Verdict {
   if (review.status !== 'pending') return review.status === 'dismissed' ? 'dismissed' : 'approved';
@@ -128,11 +152,26 @@ function standing(review: PendingReview): 'pending' | Verdict {
  * One save request: adapts between a crisp 1-step card (1–3 clean items in 1 collection)
  * and a stepped inline wizard (multiple collections or 4+ items) with a 1-click Save All fast-path.
  */
-export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews: PendingReview[]; onDecided(): void; inChat?: boolean }) {
+export function ReviewRequest({
+  reviews,
+  onDecided,
+  inChat = false,
+}: {
+  reviews: PendingReview[];
+  onDecided(): void;
+  inChat?: boolean;
+}) {
   const [modules, setModules] = useState<Record<string, ProtocolDetail>>({});
   const [drafts, setDrafts] = useState<Record<string, ReviewDraftState>>({});
   const [editingReviewId, setEditingReviewId] = useState<string | null>(null);
-  const [inlineEdit, setInlineEdit] = useState<{ reviewId: string; field: string; isTitle?: boolean; originalValue: unknown; wasVerified?: boolean; draftTitle?: string } | null>(null);
+  const [inlineEdit, setInlineEdit] = useState<{
+    reviewId: string;
+    field: string;
+    isTitle?: boolean;
+    originalValue: unknown;
+    wasVerified?: boolean;
+    draftTitle?: string;
+  } | null>(null);
   const [automaticByModule, setAutomaticByModule] = useState<Record<string, boolean>>({});
   const [step, setStep] = useState(0);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -146,7 +185,10 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const acting = flying.includes('approved') ? 'approved' : flying[0];
   const busy = !!acting || !!uploadingFileKey;
   const moduleUris = useMemo(() => [...new Set(reviews.map(review => review.candidate.module))], [reviews]);
-  const hasFileRequests = useMemo(() => reviews.some(review => Boolean(review.candidate.fileRequests?.length)), [reviews]);
+  const hasFileRequests = useMemo(
+    () => reviews.some(review => Boolean(review.candidate.fileRequests?.length)),
+    [reviews],
+  );
 
   useEffect(() => {
     if (!hasFileRequests) return;
@@ -165,14 +207,22 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
       .catch(() => {
         if (active) setWalletFiles([]);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [hasFileRequests]);
 
   useEffect(() => {
     let active = true;
-    void Promise.all(moduleUris.map(async uri => [uri, await browserProtocols.describe(uri).catch(() => undefined)] as const))
-      .then(entries => { if (active) setModules(Object.fromEntries(entries.filter((entry): entry is [string, ProtocolDetail] => !!entry[1]))); });
-    return () => { active = false; };
+    void Promise.all(
+      moduleUris.map(async uri => [uri, await browserProtocols.describe(uri).catch(() => undefined)] as const),
+    ).then(entries => {
+      if (active)
+        setModules(Object.fromEntries(entries.filter((entry): entry is [string, ProtocolDetail] => !!entry[1])));
+    });
+    return () => {
+      active = false;
+    };
   }, [moduleUris.join(' ')]);
 
   useEffect(() => {
@@ -186,23 +236,29 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   // New reviews join the request selected; edits to existing ones are kept.
   // Only the FIRST failing review opens its inline editor automatically (never a wall of forms).
   useEffect(() => {
-    setDrafts(previous => Object.fromEntries(reviews.map(review => [
-      review.reviewId,
-      previous[review.reviewId] ?? {
-        selected: true,
-        data: structuredClone(review.candidate.data),
-        recordId: review.candidate.recordId,
-        parentContextId: review.parentChoices?.length ? review.candidate.parentContextId : undefined,
-        ...(review.candidate.sourceAttachments?.length && !review.candidate.fileLinks?.length
-          ? { keepOriginalFiles: review.candidate.keepOriginalFiles ?? true }
-          : {}),
-        allFields: false,
-        showAllSummary: false,
-      },
-    ])));
+    setDrafts(previous =>
+      Object.fromEntries(
+        reviews.map(review => [
+          review.reviewId,
+          previous[review.reviewId] ?? {
+            selected: true,
+            data: structuredClone(review.candidate.data),
+            recordId: review.candidate.recordId,
+            parentContextId: review.parentChoices?.length ? review.candidate.parentContextId : undefined,
+            ...(review.candidate.sourceAttachments?.length && !review.candidate.fileLinks?.length
+              ? { keepOriginalFiles: review.candidate.keepOriginalFiles ?? true }
+              : {}),
+            allFields: false,
+            showAllSummary: false,
+          },
+        ]),
+      ),
+    );
     setEditingReviewId(current => {
       if (current && reviews.some(r => r.reviewId === current && standing(r) === 'pending')) return current;
-      const firstFailing = reviews.find(r => standing(r) === 'pending' && r.candidate.operation !== 'delete' && reviewHasSchemaIssue(r));
+      const firstFailing = reviews.find(
+        r => standing(r) === 'pending' && r.candidate.operation !== 'delete' && reviewHasSchemaIssue(r),
+      );
       return firstFailing?.reviewId ?? null;
     });
   }, [reviews]);
@@ -211,7 +267,10 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
     setDrafts(previous => ({ ...previous, [id]: { ...previous[id], ...change } }));
 
   const schemaFor = (review: PendingReview): JsonSchema =>
-    modules[review.candidate.module]?.paths.find(path => path.path === review.candidate.path)?.schema ?? { type: 'object', additionalProperties: true };
+    modules[review.candidate.module]?.paths.find(path => path.path === review.candidate.path)?.schema ?? {
+      type: 'object',
+      additionalProperties: true,
+    };
 
   const labelOf = (moduleUri: string) => {
     if (modules[moduleUri]?.label) return modules[moduleUri].label;
@@ -227,8 +286,15 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const first = reviews[0];
   const allDelete = reviews.every(review => review.candidate.operation === 'delete');
   const hasDelete = reviews.some(review => review.candidate.operation === 'delete');
-  const allUpdate = !hasDelete && reviews.every(review => review.candidate.operation === 'update' || Boolean(review.before));
-  const mixedOps = !allDelete && !allUpdate && reviews.some(review => review.candidate.operation === 'delete' || review.candidate.operation === 'update' || Boolean(review.before));
+  const allUpdate =
+    !hasDelete && reviews.every(review => review.candidate.operation === 'update' || Boolean(review.before));
+  const mixedOps =
+    !allDelete &&
+    !allUpdate &&
+    reviews.some(
+      review =>
+        review.candidate.operation === 'delete' || review.candidate.operation === 'update' || Boolean(review.before),
+    );
   const singleModule = groups.length === 1;
   const moduleLabel = labelOf(first.candidate.module);
   const kind = typeLabel(first.candidate.path).toLowerCase();
@@ -250,34 +316,37 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const undecided = reviews.filter(review => standing(review) === 'pending');
   const saving = !undecided.length;
   const chosen = undecided.filter(review => drafts[review.reviewId]?.selected !== false);
-  const needsChoice = chosen.some(review =>
-    (review.recordChoices?.length && !drafts[review.reviewId]?.recordId) ||
-    (review.parentChoices?.length && !drafts[review.reviewId]?.parentContextId) ||
-    Boolean(
-      review.candidate.fileRequests?.some(
-        req =>
-          !drafts[review.reviewId]?.fileLinks?.[req.field]?.recordId &&
-          !review.candidate.fileLinks?.some(existing => existing.field === req.field),
+  const needsChoice = chosen.some(
+    review =>
+      (review.recordChoices?.length && !drafts[review.reviewId]?.recordId) ||
+      (review.parentChoices?.length && !drafts[review.reviewId]?.parentContextId) ||
+      Boolean(
+        review.candidate.fileRequests?.some(
+          req =>
+            !drafts[review.reviewId]?.fileLinks?.[req.field]?.recordId &&
+            !review.candidate.fileLinks?.some(existing => existing.field === req.field),
+        ),
       ),
-    ),
   );
-  const hasClientIssues = chosen.some(review =>
-    review.candidate.operation !== 'delete' &&
-    draftClientIssues(drafts[review.reviewId]?.data ?? review.candidate.data, schemaFor(review)).length > 0,
+  const hasClientIssues = chosen.some(
+    review =>
+      review.candidate.operation !== 'delete' &&
+      draftClientIssues(drafts[review.reviewId]?.data ?? review.candidate.data, schemaFor(review)).length > 0,
   );
   const fastPathSaveAll = isWizard && !saving && !hasClientIssues && canOneClickSaveAll(undecided, drafts);
   const badges = reviewBadges(reviews, drafts);
 
-  const walletAccessCollections = [...new Set(
-    chosen.flatMap(r => {
-      const fromRequired = Object.keys(r.requiredAccess ?? {});
-      if (fromRequired.length) return fromRequired.map(labelOf);
-      return /wallet access/i.test(r.reason) ? [labelOf(r.candidate.module)] : [];
-    }),
-  )];
+  const walletAccessCollections = [
+    ...new Set(
+      chosen.flatMap(r => {
+        const fromRequired = Object.keys(r.requiredAccess ?? {});
+        if (fromRequired.length) return fromRequired.map(labelOf);
+        return /wallet access/i.test(r.reason) ? [labelOf(r.candidate.module)] : [];
+      }),
+    ),
+  ];
 
-  const canAutomateModule = (group: (typeof groups)[number]) =>
-    !group.hasDelete && !group.sensitive;
+  const canAutomateModule = (group: (typeof groups)[number]) => !group.hasDelete && !group.sensitive;
 
   async function decide(approve: boolean) {
     if (busy || !undecided.length) return;
@@ -302,8 +371,8 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         const hasLinkedAttachments = Boolean(review.candidate.fileLinks?.some(link => link.kind === 'attachment'));
         const wantsKeepOriginal = Boolean(
           review.candidate.sourceAttachments?.length &&
-          !review.candidate.fileLinks?.length &&
-          drafts[review.reviewId]?.keepOriginalFiles !== false,
+            !review.candidate.fileLinks?.length &&
+            drafts[review.reviewId]?.keepOriginalFiles !== false,
         );
         if (attached.some(item => item.kind === 'attachment') || hasLinkedAttachments || wantsKeepOriginal) {
           mergeAccess(ATTACHMENT_PROTOCOL_URI, 'read');
@@ -313,7 +382,10 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         }
       }
       const touched = Object.keys(accessMap);
-      if (touched.length) await withApprovalReason({ purpose: heading + '.' }, () => browserBackground.authorize(touched, true, accessMap));
+      if (touched.length)
+        await withApprovalReason({ purpose: heading + '.' }, () =>
+          browserBackground.authorize(touched, true, accessMap),
+        );
       if (approve) {
         for (const group of groups) {
           if (automaticByModule[group.module] && canAutomateModule(group) && touched.includes(group.module)) {
@@ -331,7 +403,9 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         const chosenFileLinks = Object.entries(draft?.fileLinks ?? {})
           .filter(([, item]) => Boolean(item?.recordId))
           .map(([field, item]) => ({ field, kind: item.kind, recordId: item.recordId }));
-        const hasKeepChoice = Boolean(review.candidate.sourceAttachments?.length && !review.candidate.fileLinks?.length);
+        const hasKeepChoice = Boolean(
+          review.candidate.sourceAttachments?.length && !review.candidate.fileLinks?.length,
+        );
         return review.candidate.operation === 'delete'
           ? { reviewId: review.reviewId, verdict: 'approved', ...(draft?.recordId ? { recordId: draft.recordId } : {}) }
           : {
@@ -344,8 +418,12 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               ...(hasKeepChoice ? { keepOriginalFiles: draft?.keepOriginalFiles !== false } : {}),
             };
       });
-      await backgroundApi('/reviews', { method: 'POST', body: JSON.stringify({ decisions, requestId: crypto.randomUUID() }) });
-      for (const review of deciding) accepted.set(review.reviewId, { updatedAt: review.updatedAt, verdict: inFlight.get(review.reviewId)! });
+      await backgroundApi('/reviews', {
+        method: 'POST',
+        body: JSON.stringify({ decisions, requestId: crypto.randomUUID() }),
+      });
+      for (const review of deciding)
+        accepted.set(review.reviewId, { updatedAt: review.updatedAt, verdict: inFlight.get(review.reviewId)! });
       onDecided();
     } catch (problem) {
       for (const review of deciding) failed.set(review.reviewId, errorText(problem));
@@ -382,9 +460,8 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
     setUploadingFileKey(key);
     setFileUploadError('');
     try {
-      await withApprovalReason(
-        { purpose: `Attach "${file.name}" to your Enbox record.` },
-        () => browserAttachments.ensureAccess(ownerDid),
+      await withApprovalReason({ purpose: `Attach "${file.name}" to your Enbox record.` }, () =>
+        browserAttachments.ensureAccess(ownerDid),
       );
       const uploadId = `rev_${crypto.randomUUID().replace(/-/g, '')}`;
       const saved = await browserAttachments.saveDraft(ownerDid, uploadId, file);
@@ -412,9 +489,12 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const excerpt = first.candidate.evidence?.excerpt;
   const activeProgressText = allDelete ? 'Deleting…' : allUpdate ? 'Updating…' : 'Saving…';
   const approveBusyLabel = activeProgressText;
-  const approveIdleLabel = chosen.length === reviews.length
-    ? (reviews.length === 1 ? verb : `${verb} all ${reviews.length}`)
-    : `${verb} ${chosen.length} selected`;
+  const approveIdleLabel =
+    chosen.length === reviews.length
+      ? reviews.length === 1
+        ? verb
+        : `${verb} all ${reviews.length}`
+      : `${verb} ${chosen.length} selected`;
 
   const renderRow = (review: PendingReview) => {
     const draft = drafts[review.reviewId];
@@ -444,9 +524,12 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
     const uncertainSet = new Set(uncertainList.map(item => item.field));
     const uncertainReasons = new Map(uncertainList.map(item => [item.field, item.reason]));
     const isEditing = editingReviewId === review.reviewId && !done && !isDeleteItem;
-    const activeInline = !done && !isDeleteItem && !isEditing && inlineEdit?.reviewId === review.reviewId ? inlineEdit : null;
-    const schemaProps = (typeof schema === 'object' && schema?.properties) ? schema.properties : {};
-    const schemaRequired = new Set(typeof schema === 'object' && Array.isArray(schema?.required) ? schema.required : []);
+    const activeInline =
+      !done && !isDeleteItem && !isEditing && inlineEdit?.reviewId === review.reviewId ? inlineEdit : null;
+    const schemaProps = typeof schema === 'object' && schema?.properties ? schema.properties : {};
+    const schemaRequired = new Set(
+      typeof schema === 'object' && Array.isArray(schema?.required) ? schema.required : [],
+    );
     const titleKey = recordTitleField(draft.data);
     const titleText = recordTitle(draft.data) ?? typeLabel(review.candidate.path);
     const markVerified = (field: string) => {
@@ -473,14 +556,20 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
       update(review.reviewId, { data: nextData, verifiedFields: nextVerified });
       setInlineEdit(null);
     };
-    const opBadge = mixedOps && isDeleteItem ? 'Delete'
-      : mixedOps && (review.candidate.operation === 'update' || Boolean(review.before)) ? 'Update'
-      : undefined;
+    const opBadge =
+      mixedOps && isDeleteItem
+        ? 'Delete'
+        : mixedOps && (review.candidate.operation === 'update' || Boolean(review.before))
+          ? 'Update'
+          : undefined;
     const autoLinkedFiles = (review.candidate.fileLinks ?? []).filter(link => link.name);
     const standaloneSources = !review.candidate.fileLinks?.length ? (review.candidate.sourceAttachments ?? []) : [];
 
     return (
-      <li key={review.reviewId} className={'review-item' + (draft.selected ? '' : ' is-skipped') + (isDeleteItem ? ' is-delete' : '')}>
+      <li
+        key={review.reviewId}
+        className={'review-item' + (draft.selected ? '' : ' is-skipped') + (isDeleteItem ? ' is-delete' : '')}
+      >
         {reviews.length > 1 && (
           <input
             type="checkbox"
@@ -501,8 +590,13 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 autoFocus
                 onChange={event => setInlineEdit(prev => (prev ? { ...prev, draftTitle: event.target.value } : null))}
                 onKeyDown={event => {
-                  if (event.key === 'Enter') { event.preventDefault(); commitInlineTitle(activeInline.draftTitle ?? ''); }
-                  else if (event.key === 'Escape') { event.preventDefault(); cancelInlineEdit(); }
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    commitInlineTitle(activeInline.draftTitle ?? '');
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault();
+                    cancelInlineEdit();
+                  }
                 }}
                 onBlur={() => commitInlineTitle(activeInline.draftTitle ?? '')}
               />
@@ -512,14 +606,16 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 className="review-title-button"
                 disabled={busy}
                 title="Click to edit title"
-                onClick={() => setInlineEdit({
-                  reviewId: review.reviewId,
-                  field: titleKey,
-                  isTitle: true,
-                  originalValue: draft.data[titleKey],
-                  wasVerified: verifiedSet.has(titleKey),
-                  draftTitle: String(draft.data[titleKey] ?? ''),
-                })}
+                onClick={() =>
+                  setInlineEdit({
+                    reviewId: review.reviewId,
+                    field: titleKey,
+                    isTitle: true,
+                    originalValue: draft.data[titleKey],
+                    wasVerified: verifiedSet.has(titleKey),
+                    draftTitle: String(draft.data[titleKey] ?? ''),
+                  })
+                }
               >
                 {titleText}
               </button>
@@ -533,60 +629,71 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 {diffs.map(diff => (
                   <span key={diff.key} className={`review-diff is-${diff.kind}`} title={diff.label}>
                     <em>{diff.label}:</em>{' '}
-                    {diff.kind === 'changed' && <><del>{diff.before}</del> → <ins>{diff.after}</ins></>}
+                    {diff.kind === 'changed' && (
+                      <>
+                        <del>{diff.before}</del> → <ins>{diff.after}</ins>
+                      </>
+                    )}
                     {diff.kind === 'added' && <ins>+ {diff.after}</ins>}
                     {diff.kind === 'removed' && <del>− {diff.before}</del>}
                   </span>
                 ))}
               </span>
-            ) : shownFacts.length > 0 && (
-              <span className="review-facts">
-                {shownFacts.map(fact => {
-                  const propSchema = schemaProps[fact.key];
-                  const canInline = !done && !isDeleteItem && !isEditing && isInlineEditableKind(propSchema, schema);
-                  const isActiveChip = Boolean(activeInline && !activeInline.isTitle && activeInline.field === fact.key);
-                  const cls = [
-                    canInline ? 'review-fact-chip' : '',
-                    uncertainSet.has(fact.key) ? 'is-uncertain' : '',
-                    isActiveChip ? 'is-active' : '',
-                  ].filter(Boolean).join(' ') || undefined;
-                  if (canInline) {
-                    return (
-                      <button
-                        key={fact.key}
-                        type="button"
-                        className={cls}
-                        disabled={busy}
-                        title={uncertainReasons.get(fact.key) ? `Click to edit · ${uncertainReasons.get(fact.key)}` : `Click to edit ${fact.label}`}
-                        onClick={() => {
-                          if (isActiveChip) {
-                            update(review.reviewId, { verifiedFields: markVerified(fact.key) });
-                            setInlineEdit(null);
-                          } else {
-                            setInlineEdit({
-                              reviewId: review.reviewId,
-                              field: fact.key,
-                              originalValue: draft.data[fact.key],
-                              wasVerified: verifiedSet.has(fact.key),
-                            });
-                          }
-                        }}
-                      >
-                        {fact.value}
-                      </button>
+            ) : (
+              shownFacts.length > 0 && (
+                <span className="review-facts">
+                  {shownFacts.map(fact => {
+                    const propSchema = schemaProps[fact.key];
+                    const canInline = !done && !isDeleteItem && !isEditing && isInlineEditableKind(propSchema, schema);
+                    const isActiveChip = Boolean(
+                      activeInline && !activeInline.isTitle && activeInline.field === fact.key,
                     );
-                  }
-                  return (
-                    <span
-                      key={fact.key}
-                      className={cls}
-                      title={uncertainReasons.get(fact.key) || fact.label}
-                    >
-                      {fact.value}
-                    </span>
-                  );
-                })}
-              </span>
+                    const cls =
+                      [
+                        canInline ? 'review-fact-chip' : '',
+                        uncertainSet.has(fact.key) ? 'is-uncertain' : '',
+                        isActiveChip ? 'is-active' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ') || undefined;
+                    if (canInline) {
+                      return (
+                        <button
+                          key={fact.key}
+                          type="button"
+                          className={cls}
+                          disabled={busy}
+                          title={
+                            uncertainReasons.get(fact.key)
+                              ? `Click to edit · ${uncertainReasons.get(fact.key)}`
+                              : `Click to edit ${fact.label}`
+                          }
+                          onClick={() => {
+                            if (isActiveChip) {
+                              update(review.reviewId, { verifiedFields: markVerified(fact.key) });
+                              setInlineEdit(null);
+                            } else {
+                              setInlineEdit({
+                                reviewId: review.reviewId,
+                                field: fact.key,
+                                originalValue: draft.data[fact.key],
+                                wasVerified: verifiedSet.has(fact.key),
+                              });
+                            }
+                          }}
+                        >
+                          {fact.value}
+                        </button>
+                      );
+                    }
+                    return (
+                      <span key={fact.key} className={cls} title={uncertainReasons.get(fact.key) || fact.label}>
+                        {fact.value}
+                      </span>
+                    );
+                  })}
+                </span>
+              )
             )}
             {!isEditing && diffs.length === 0 && hasMoreFields && (
               <button
@@ -637,11 +744,16 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 >
                   Done
                 </button>
-                <button type="button" className="text-button" onClick={cancelInlineEdit}>Cancel</button>
+                <button type="button" className="text-button" onClick={cancelInlineEdit}>
+                  Cancel
+                </button>
                 <button
                   type="button"
                   className="text-button"
-                  onClick={() => { setInlineEdit(null); setEditingReviewId(review.reviewId); }}
+                  onClick={() => {
+                    setInlineEdit(null);
+                    setEditingReviewId(review.reviewId);
+                  }}
                 >
                   All fields
                 </button>
@@ -673,7 +785,8 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 disabled={busy}
                 onChange={event => update(review.reviewId, { keepOriginalFiles: event.target.checked })}
               />
-              Also save original {standaloneSources.length === 1 ? 'file' : 'files'} ({standaloneSources.map(att => att.filename || 'attachment').join(', ')}) to Enbox Files
+              Also save original {standaloneSources.length === 1 ? 'file' : 'files'} (
+              {standaloneSources.map(att => att.filename || 'attachment').join(', ')}) to Enbox Files
             </label>
           )}
           {issues.length > 0 && !done && (
@@ -696,7 +809,9 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               >
                 <option value="">Choose an item</option>
                 {review.recordChoices.map(choice => (
-                  <option key={choice.recordId} value={choice.recordId}>{choice.label.split(' · ')[0]}</option>
+                  <option key={choice.recordId} value={choice.recordId}>
+                    {choice.label.split(' · ')[0]}
+                  </option>
                 ))}
               </select>
             </label>
@@ -711,7 +826,9 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               >
                 <option value="">Choose a parent record</option>
                 {review.parentChoices.map(choice => (
-                  <option key={choice.contextId} value={choice.contextId}>{choice.label.split(' · ')[0]}</option>
+                  <option key={choice.contextId} value={choice.contextId}>
+                    {choice.label.split(' · ')[0]}
+                  </option>
                 ))}
               </select>
             </label>
@@ -724,7 +841,9 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 const isUploading = uploadingFileKey === uploadKey;
                 return (
                   <div key={req.field} className="review-choice">
-                    <span><Paperclip size={13} aria-hidden="true" /> {req.label || `Attach ${req.field}`}</span>
+                    <span>
+                      <Paperclip size={13} aria-hidden="true" /> {req.label || `Attach ${req.field}`}
+                    </span>
                     {walletFiles.length > 0 && (
                       <select
                         aria-label={req.label || `Choose file for ${req.field}`}
@@ -746,14 +865,25 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                       >
                         <option value="">Choose from your Enbox Files…</option>
                         {walletFiles.map(fileItem => (
-                          <option key={fileItem.id} value={fileItem.id}>{fileItem.name}</option>
+                          <option key={fileItem.id} value={fileItem.id}>
+                            {fileItem.name}
+                          </option>
                         ))}
                       </select>
                     )}
-                    <div className="review-file-actions" style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center' }}>
+                    <div
+                      className="review-file-actions"
+                      style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center' }}
+                    >
                       <label className="button secondary small">
                         {isUploading ? <LoaderCircle className="spin" size={13} /> : <Upload size={13} />}
-                        <span>{chosenFile?.name ? `Attached: ${chosenFile.name}` : isUploading ? 'Uploading…' : 'Upload file'}</span>
+                        <span>
+                          {chosenFile?.name
+                            ? `Attached: ${chosenFile.name}`
+                            : isUploading
+                              ? 'Uploading…'
+                              : 'Upload file'}
+                        </span>
                         <input
                           type="file"
                           hidden
@@ -795,7 +925,11 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 onChange={data => update(review.reviewId, { data })}
               />
               {!draft.allFields && (
-                <button type="button" className="text-button" onClick={() => update(review.reviewId, { allFields: true })}>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => update(review.reviewId, { allFields: true })}
+                >
                   Add more details
                 </button>
               )}
@@ -803,7 +937,9 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
           )}
         </div>
         {done ? (
-          standing(review) === 'approved' ? <LoaderCircle className="spin" size={15} aria-label={approveBusyLabel} /> : null
+          standing(review) === 'approved' ? (
+            <LoaderCircle className="spin" size={15} aria-label={approveBusyLabel} />
+          ) : null
         ) : !isDeleteItem ? (
           <button
             type="button"
@@ -815,7 +951,13 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               setEditingReviewId(isEditing ? null : review.reviewId);
             }}
           >
-            {isEditing ? 'Done' : <><Pencil size={13} /> Edit</>}
+            {isEditing ? (
+              'Done'
+            ) : (
+              <>
+                <Pencil size={13} /> Edit
+              </>
+            )}
           </button>
         ) : null}
       </li>
@@ -840,9 +982,7 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const stepSelectedCount = visibleGroup
     ? visibleGroup.reviews.filter(r => standing(r) === 'pending' && drafts[r.reviewId]?.selected !== false).length
     : 0;
-  const stepPendingCount = visibleGroup
-    ? visibleGroup.reviews.filter(r => standing(r) === 'pending').length
-    : 0;
+  const stepPendingCount = visibleGroup ? visibleGroup.reviews.filter(r => standing(r) === 'pending').length : 0;
   const isLastStep = !isWizard || safeStep >= groups.length - 1;
   const nextGroup = isWizard && !isLastStep ? groups[safeStep + 1] : undefined;
   const primaryButtonClass = allDelete ? 'button destructive' : 'button primary';
@@ -855,15 +995,21 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
           <h3>{heading}</h3>
           <p role={busy || saving ? 'status' : undefined}>
             {busy
-              ? (acting === 'approved' ? activeProgressText : 'Dismissing…')
+              ? acting === 'approved'
+                ? activeProgressText
+                : 'Dismissing…'
               : saving
-                ? (reviews.some(review => standing(review) === 'approved') ? activeProgressText : 'Dismissing…')
+                ? reviews.some(review => standing(review) === 'approved')
+                  ? activeProgressText
+                  : 'Dismissing…'
                 : reviewSubtitle(reviews, singleModule ? moduleLabel : undefined)}
           </p>
           {!busy && !saving && badges.length > 0 && (
             <div className="review-badges">
               {badges.map(badge => (
-                <span key={badge.label} className={`review-badge is-${badge.tone}`}>{badge.label}</span>
+                <span key={badge.label} className={`review-badge is-${badge.tone}`}>
+                  {badge.label}
+                </span>
               ))}
             </div>
           )}
@@ -915,15 +1061,27 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
           )}
           {visibleGroup && stepPendingCount > 1 && (
             <div className="review-step-toolbar">
-              <span>{stepSelectedCount} of {stepPendingCount} selected</span>
+              <span>
+                {stepSelectedCount} of {stepPendingCount} selected
+              </span>
               <div className="review-step-toolbar-actions">
                 {stepSelectedCount < stepPendingCount && (
-                  <button type="button" className="text-button" disabled={busy} onClick={() => setGroupSelection(visibleGroup.reviews, true)}>
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={busy}
+                    onClick={() => setGroupSelection(visibleGroup.reviews, true)}
+                  >
                     Select all
                   </button>
                 )}
                 {stepSelectedCount > 0 && (
-                  <button type="button" className="text-button" disabled={busy} onClick={() => setGroupSelection(visibleGroup.reviews, false)}>
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={busy}
+                    onClick={() => setGroupSelection(visibleGroup.reviews, false)}
+                  >
                     Clear
                   </button>
                 )}
@@ -933,26 +1091,30 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         </div>
       )}
 
-      <ul className="review-items">
-        {visibleItems.map(renderRow)}
-      </ul>
+      <ul className="review-items">{visibleItems.map(renderRow)}</ul>
 
-      {isWizard && visibleGroup && (hiddenCount > 0 || (groupExpanded && visibleGroup.reviews.length > WIZARD_PAGE_SIZE)) && (
-        <div className="review-expand-row">
-          <button
-            type="button"
-            className="text-button"
-            onClick={() => setExpandedGroups(prev => ({ ...prev, [visibleGroup.module]: !groupExpanded }))}
-          >
-            <ChevronDown size={14} className={groupExpanded ? 'is-rotated' : undefined} />
-            {groupExpanded
-              ? `Show fewer ${labelOf(visibleGroup.module).toLowerCase()} items`
-              : `Show ${hiddenCount} more ${hiddenCount === 1 ? 'item' : 'items'}`}
-          </button>
-        </div>
+      {isWizard &&
+        visibleGroup &&
+        (hiddenCount > 0 || (groupExpanded && visibleGroup.reviews.length > WIZARD_PAGE_SIZE)) && (
+          <div className="review-expand-row">
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => setExpandedGroups(prev => ({ ...prev, [visibleGroup.module]: !groupExpanded }))}
+            >
+              <ChevronDown size={14} className={groupExpanded ? 'is-rotated' : undefined} />
+              {groupExpanded
+                ? `Show fewer ${labelOf(visibleGroup.module).toLowerCase()} items`
+                : `Show ${hiddenCount} more ${hiddenCount === 1 ? 'item' : 'items'}`}
+            </button>
+          </div>
+        )}
+
+      {error && (
+        <p className="background-error" role="alert">
+          {error}
+        </p>
       )}
-
-      {error && <p className="background-error" role="alert">{error}</p>}
 
       {!saving && (
         <footer className="review-request-actions">
@@ -963,7 +1125,9 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                   type="checkbox"
                   checked={Boolean(automaticByModule[visibleGroup.module])}
                   disabled={busy}
-                  onChange={event => setAutomaticByModule(prev => ({ ...prev, [visibleGroup.module]: event.target.checked }))}
+                  onChange={event =>
+                    setAutomaticByModule(prev => ({ ...prev, [visibleGroup.module]: event.target.checked }))
+                  }
                 />
                 Auto-save routine {labelOf(visibleGroup.module)} next time
               </label>
@@ -1003,21 +1167,26 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
                 title={hasClientIssues ? 'Fix the highlighted fields before saving.' : undefined}
                 onClick={() => void decide(true)}
               >
-                {acting === 'approved'
-                  ? <LoaderCircle className="spin" size={15} />
-                  : allDelete ? <Trash2 size={15} /> : <Check size={15} />}
+                {acting === 'approved' ? (
+                  <LoaderCircle className="spin" size={15} />
+                ) : allDelete ? (
+                  <Trash2 size={15} />
+                ) : (
+                  <Check size={15} />
+                )}
                 {acting === 'approved' ? approveBusyLabel : approveIdleLabel}
               </button>
             )}
-            <button
-              type="button"
-              className="button secondary"
-              disabled={busy}
-              onClick={() => void decide(false)}
-            >
-              {busy && acting !== 'approved'
-                ? <><LoaderCircle className="spin" size={15} /> Dismissing…</>
-                : reviews.length === 1 ? 'Dismiss' : 'Dismiss all'}
+            <button type="button" className="button secondary" disabled={busy} onClick={() => void decide(false)}>
+              {busy && acting !== 'approved' ? (
+                <>
+                  <LoaderCircle className="spin" size={15} /> Dismissing…
+                </>
+              ) : reviews.length === 1 ? (
+                'Dismiss'
+              ) : (
+                'Dismiss all'
+              )}
             </button>
           </div>
         </footer>

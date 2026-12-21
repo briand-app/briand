@@ -7,16 +7,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { assertValidConnectorClientId } from '@briand/shared/capability-contract';
 import type { MemoryRecord } from '@briand/shared/memory';
 import { PersistentMcpStagingStore } from '../src/mcp/delegated-dwn-store.js';
-import {
-  parseBoundedHookStdin,
-  runLifecycleHook,
-  type LifecycleHookEvent,
-} from '../src/mcp/hook-adapter.js';
-import {
-  MemoryMcpServer,
-  createDefaultLocalConnectorEntry,
-  type MemoryMcpDataStore,
-} from '../src/mcp/mcp-server.js';
+import { parseBoundedHookStdin, runLifecycleHook, type LifecycleHookEvent } from '../src/mcp/hook-adapter.js';
+import { MemoryMcpServer, createDefaultLocalConnectorEntry, type MemoryMcpDataStore } from '../src/mcp/mcp-server.js';
 import { openSecureSqliteDatabase } from '../src/wallet-oauth/wallet-transactions.js';
 
 export interface LocalConnectorPairingRecord {
@@ -28,9 +20,7 @@ export interface LocalConnectorPairingRecord {
 }
 
 export function hashPairingToken(token: string): string {
-  return createHash('sha256')
-    .update(`enbox:local-mcp-pairing:v1\0${token}`, 'utf8')
-    .digest('hex');
+  return createHash('sha256').update(`enbox:local-mcp-pairing:v1\0${token}`, 'utf8').digest('hex');
 }
 
 export async function pairLocalMcpClient(input: {
@@ -113,12 +103,7 @@ export function openLocalSqliteMcpStore(input: {
       return proposal.memory;
     },
     findStagedMemoryByIdempotency(actorSpiffeId, idempotencyKey, expected) {
-      return staging.findProposalByIdempotency(
-        input.ownerDid,
-        actorSpiffeId,
-        idempotencyKey,
-        expected,
-      )?.memory;
+      return staging.findProposalByIdempotency(input.ownerDid, actorSpiffeId, idempotencyKey, expected)?.memory;
     },
     checkIdempotencyBatch(batchInput) {
       return staging.checkIdempotencyKey({

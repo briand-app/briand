@@ -4,10 +4,7 @@ import { browserCanonical, browserHash } from './browser-protocols';
 export const WORKFLOW_TTL_MS = 30 * 60 * 1000;
 
 export type RecordWorkflowFailureKind =
-  | 'authorization-required'
-  | 'authorization-expired'
-  | 'temporary-failure'
-  | 'validation-error';
+  'authorization-required' | 'authorization-expired' | 'temporary-failure' | 'validation-error';
 
 export type RecordWorkflowStatus = 'awaiting-wallet' | 'temporary-failure' | 'ready-to-review';
 
@@ -28,24 +25,14 @@ export interface PendingRecordWorkflow {
 
 export interface WorkflowStorageClient {
   readWorkflowState<T>(expectedOwner?: string, key?: string): Promise<T | undefined>;
-  writeWorkflowState(
-    owner: string,
-    value: { expiresAt?: string; [key: string]: unknown },
-    key?: string,
-  ): Promise<void>;
+  writeWorkflowState(owner: string, value: { expiresAt?: string; [key: string]: unknown }, key?: string): Promise<void>;
   deleteWorkflowState(owner?: string, key?: string): Promise<void>;
 }
 
-export function classifyRecordWorkflowError(
-  error: unknown,
-  connectionState?: string,
-): RecordWorkflowFailureKind {
-  const status = typeof (error as { status?: unknown })?.status === 'number'
-    ? (error as { status: number }).status
-    : undefined;
-  const issues = Array.isArray((error as { issues?: unknown })?.issues)
-    ? ((error as { issues: unknown[] }).issues)
-    : [];
+export function classifyRecordWorkflowError(error: unknown, connectionState?: string): RecordWorkflowFailureKind {
+  const status =
+    typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : undefined;
+  const issues = Array.isArray((error as { issues?: unknown })?.issues) ? (error as { issues: unknown[] }).issues : [];
   const msg = error instanceof Error ? error.message : String(error || '');
 
   if (issues.length > 0 || status === 400 || status === 422) {
@@ -155,10 +142,7 @@ export async function loadPendingRecordWorkflow(
   return stored;
 }
 
-export async function clearPendingRecordWorkflow(
-  client: WorkflowStorageClient,
-  ownerDid?: string,
-): Promise<void> {
+export async function clearPendingRecordWorkflow(client: WorkflowStorageClient, ownerDid?: string): Promise<void> {
   await client.deleteWorkflowState(ownerDid);
 }
 
@@ -175,8 +159,6 @@ export function toResumedProtocolAction(workflow: PendingRecordWorkflow): Protoc
     protocolRole: workflow.draft.protocolRole,
     tags: workflow.draft.tags,
     dataFormat: workflow.draft.dataFormat,
-    title: workflow.protocolLabel
-      ? `Review ${workflow.protocolLabel} record`
-      : 'Review resumed record',
+    title: workflow.protocolLabel ? `Review ${workflow.protocolLabel} record` : 'Review resumed record',
   };
 }

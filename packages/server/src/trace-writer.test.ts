@@ -36,19 +36,21 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
       model: 'deepseek/deepseek-v4.1-flash-1017',
       usage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
       durationMs: 250,
-      rounds: [{
-        round: 0,
-        phase: 'final',
-        model: 'deepseek/deepseek-v4.1-flash-1017',
-        finishReason: 'stop',
-        durationMs: 250,
-        usage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
-        reasoningDetails: [{ type: 'reasoning.text', text: 'Thought carefully.' }],
-        assistantText: 'Done!',
-        toolCalls: [],
-        toolRuns: [],
-        subagents: [],
-      }],
+      rounds: [
+        {
+          round: 0,
+          phase: 'final',
+          model: 'deepseek/deepseek-v4.1-flash-1017',
+          finishReason: 'stop',
+          durationMs: 250,
+          usage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
+          reasoningDetails: [{ type: 'reasoning.text', text: 'Thought carefully.' }],
+          assistantText: 'Done!',
+          toolCalls: [],
+          toolRuns: [],
+          subagents: [],
+        },
+      ],
       createdAt: '2026-11-25T00:00:00Z',
     };
 
@@ -69,7 +71,8 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
     assert.equal(resLarge.chunked, true);
     assert.ok(resLarge.chunkCount >= 2, `Expected multiple chunks, got ${resLarge.chunkCount}`);
 
-    const rawRows = (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace', limit: 50 })).records ?? [];
+    const rawRows =
+      (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace', limit: 50 })).records ?? [];
     for (const row of rawRows) {
       assert.ok(
         Buffer.byteLength(JSON.stringify(row.data), 'utf8') <= MAX_SINGLE_TRACE_BYTES + 1024,
@@ -92,7 +95,8 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
     const shrunk: AssistantTurnTrace = { ...small, traceId: 'job-large-1', systemPrompt: 'compact-now' };
     const resShrunk = await writeTrace({ capture }, owner, shrunk);
     assert.equal(resShrunk.chunked, false);
-    const rawAfter = (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace', limit: 50 })).records ?? [];
+    const rawAfter =
+      (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace', limit: 50 })).records ?? [];
     const reassembledAfter = reassembleTraceChunks(rawAfter.map(r => ({ ...r.data, id: r.id })));
     const foundShrunk = reassembledAfter.find(t => t.traceId === 'job-large-1') as AssistantTurnTrace;
     assert.equal(foundShrunk.systemPrompt, 'compact-now');
@@ -100,13 +104,18 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
     // writeTraceBestEffort swallows errors cleanly.
     const failingCapture = {
       capture: {
-        upsertModule: async () => { throw new Error('Simulated DWN offline'); },
+        upsertModule: async () => {
+          throw new Error('Simulated DWN offline');
+        },
       },
     };
     const bestEffort = await writeTraceBestEffort(failingCapture, owner, small);
     assert.equal(bestEffort, undefined);
   } finally {
-    const ledger = new BackgroundJobLedger({ path: join(f.dir, 'unused.sqlite'), secret: 'unused-secret-at-least-32-bytes-long' });
+    const ledger = new BackgroundJobLedger({
+      path: join(f.dir, 'unused.sqlite'),
+      secret: 'unused-secret-at-least-32-bytes-long',
+    });
     const runner = new BackgroundJobRunner(ledger);
     await runner.close();
     ledger.close();

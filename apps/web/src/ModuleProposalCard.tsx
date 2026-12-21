@@ -48,7 +48,9 @@ const notifyProposalLocks = () => {
 };
 const subscribeProposalLocks = (listener: () => void) => {
   proposalLockListeners.add(listener);
-  return () => { proposalLockListeners.delete(listener); };
+  return () => {
+    proposalLockListeners.delete(listener);
+  };
 };
 
 function formatSampleValue(value: unknown): string {
@@ -88,9 +90,8 @@ export function ModuleProposalCard({
 }) {
   const proposal = jobModuleProposal(job);
   const lockKey = proposal ? `${job.id}:${proposal.proposalId}` : '';
-  const pendingAction = useSyncExternalStore(
-    subscribeProposalLocks,
-    () => (lockKey ? inFlightProposals.get(lockKey) : undefined),
+  const pendingAction = useSyncExternalStore(subscribeProposalLocks, () =>
+    lockKey ? inFlightProposals.get(lockKey) : undefined,
   );
 
   const [error, setError] = useState('');
@@ -100,8 +101,26 @@ export function ModuleProposalCard({
   const [editing, setEditing] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [draftEdit, setDraftEdit] = useState<ModuleDraft | null>(null);
-  const [editBase, setEditBase] = useState<{ proposalId: string; revision: number; proposalHash: string; contractHash: string } | null>(null);
-  const [newFieldByType, setNewFieldByType] = useState<Record<string, { name: string; kind: DraftFieldKind; unit: string; enumText: string; targetModule: string; description: string; required: boolean }>>({});
+  const [editBase, setEditBase] = useState<{
+    proposalId: string;
+    revision: number;
+    proposalHash: string;
+    contractHash: string;
+  } | null>(null);
+  const [newFieldByType, setNewFieldByType] = useState<
+    Record<
+      string,
+      {
+        name: string;
+        kind: DraftFieldKind;
+        unit: string;
+        enumText: string;
+        targetModule: string;
+        description: string;
+        required: boolean;
+      }
+    >
+  >({});
   const [choosingExisting, setChoosingExisting] = useState(false);
   const [selectedExistingUri, setSelectedExistingUri] = useState('');
 
@@ -160,7 +179,9 @@ export function ModuleProposalCard({
       detail.proposalHash !== expected.proposalHash ||
       detail.contractHash !== expected.contractHash
     ) {
-      throw new Error('This collection proposal changed while you were reviewing it. Refresh and review the latest version.');
+      throw new Error(
+        'This collection proposal changed while you were reviewing it. Refresh and review the latest version.',
+      );
     }
     return detail;
   };
@@ -183,112 +204,114 @@ export function ModuleProposalCard({
         editBase.contractHash !== proposal.contractHash),
   );
 
-  const handleApproveImport = () => void withLock('approve', async () => {
-    const owner = browserData.getSnapshot().did;
-    if (!owner) throw new Error('Connect your wallet first.');
-    retrySignInNow();
-    setUriConflict(false);
+  const handleApproveImport = () =>
+    void withLock('approve', async () => {
+      const owner = browserData.getSnapshot().did;
+      if (!owner) throw new Error('Connect your wallet first.');
+      retrySignInNow();
+      setUriConflict(false);
 
-    // 1. Reserve this exact pending revision on the server BEFORE touching the browser importer.
-    // Any stale tab fails here with 409 PROPOSAL_STALE without writing to the DWN.
-    setStatusNote('Reserving reviewed revision…');
-    await postDecision({
-      proposalId: proposal.proposalId,
-      revision: proposal.revision,
-      proposalHash: proposal.proposalHash,
-      contractHash: proposal.contractHash,
-      action: 'reserve_import',
-    });
-    if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+      // 1. Reserve this exact pending revision on the server BEFORE touching the browser importer.
+      // Any stale tab fails here with 409 PROPOSAL_STALE without writing to the DWN.
+      setStatusNote('Reserving reviewed revision…');
+      await postDecision({
+        proposalId: proposal.proposalId,
+        revision: proposal.revision,
+        proposalHash: proposal.proposalHash,
+        contractHash: proposal.contractHash,
+        action: 'reserve_import',
+      });
+      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
 
-    setStatusNote('Loading verified collection definition…');
-    const detail = await fetchVerifiedDetail({ ...proposal, status: 'importing' });
-    if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+      setStatusNote('Loading verified collection definition…');
+      const detail = await fetchVerifiedDetail({ ...proposal, status: 'importing' });
+      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
 
-    // 2. Inspect existing directory entry before repeating an import (handles reload / lost ack / URI conflict).
-    setStatusNote('Checking existing collection definitions…');
-    const moduleUri = detail.bundle.definition.module;
-    let confirmed = await browserProtocols.bundle(moduleUri).catch(() => undefined);
-    if (confirmed) {
-      const existingHash = await browserHash(moduleFingerprintSource(confirmed));
-      if (existingHash !== detail.contractHash) {
-        if (detail.proposal.upgradeMode === 'in_place_additive') {
-          setStatusNote('Upgrading existing collection schema in place…');
-          try {
-            await browserProtocols.import({ ...detail.bundle, allowAdditiveUpgrade: true });
-          } catch (importErr) {
-            const msg = errorText(importErr);
-            if (/different definition|already exists|409|conflict|breaking/i.test(msg)) setUriConflict(true);
-            throw importErr;
+      // 2. Inspect existing directory entry before repeating an import (handles reload / lost ack / URI conflict).
+      setStatusNote('Checking existing collection definitions…');
+      const moduleUri = detail.bundle.definition.module;
+      let confirmed = await browserProtocols.bundle(moduleUri).catch(() => undefined);
+      if (confirmed) {
+        const existingHash = await browserHash(moduleFingerprintSource(confirmed));
+        if (existingHash !== detail.contractHash) {
+          if (detail.proposal.upgradeMode === 'in_place_additive') {
+            setStatusNote('Upgrading existing collection schema in place…');
+            try {
+              await browserProtocols.import({ ...detail.bundle, allowAdditiveUpgrade: true });
+            } catch (importErr) {
+              const msg = errorText(importErr);
+              if (/different definition|already exists|409|conflict|breaking/i.test(msg)) setUriConflict(true);
+              throw importErr;
+            }
+            if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+            setStatusNote('Verifying upgraded contract…');
+            confirmed = await browserProtocols.bundle(moduleUri);
+          } else {
+            setUriConflict(true);
+            throw new Error(
+              'A different collection definition is already stored at this URI. Allocate the next version instead of overwriting it.',
+            );
           }
-          if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-          setStatusNote('Verifying upgraded contract…');
-          confirmed = await browserProtocols.bundle(moduleUri);
-        } else {
-          setUriConflict(true);
-          throw new Error(
-            'A different collection definition is already stored at this URI. Allocate the next version instead of overwriting it.',
-          );
         }
+      } else {
+        setStatusNote('Saving private collection definition to your Enbox Node…');
+        try {
+          await browserProtocols.import(detail.bundle);
+        } catch (importErr) {
+          const msg = errorText(importErr);
+          if (/different definition|already exists|409|conflict/i.test(msg)) setUriConflict(true);
+          throw importErr;
+        }
+        if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+        setStatusNote('Verifying saved contract…');
+        confirmed = await browserProtocols.bundle(moduleUri);
       }
-    } else {
-      setStatusNote('Saving private collection definition to your Enbox Node…');
-      try {
-        await browserProtocols.import(detail.bundle);
-      } catch (importErr) {
-        const msg = errorText(importErr);
-        if (/different definition|already exists|409|conflict/i.test(msg)) setUriConflict(true);
-        throw importErr;
+
+      const confirmedHash = await browserHash(moduleFingerprintSource(confirmed));
+      if (confirmedHash !== detail.contractHash) {
+        setUriConflict(true);
+        throw new Error('The saved collection definition did not match the reviewed proposal.');
       }
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-      setStatusNote('Verifying saved contract…');
-      confirmed = await browserProtocols.bundle(moduleUri);
-    }
 
-    const confirmedHash = await browserHash(moduleFingerprintSource(confirmed));
-    if (confirmedHash !== detail.contractHash) {
-      setUriConflict(true);
-      throw new Error('The saved collection definition did not match the reviewed proposal.');
-    }
-    if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+      setStatusNote('Recording approval…');
+      const nextJob = await postDecision({
+        proposalId: detail.proposal.proposalId,
+        revision: detail.revision,
+        proposalHash: detail.proposalHash,
+        contractHash: detail.contractHash,
+        action: 'approve_imported',
+        importedBundleHash: confirmedHash,
+      });
+      onCatalogChanged?.();
 
-    setStatusNote('Recording approval…');
-    const nextJob = await postDecision({
-      proposalId: detail.proposal.proposalId,
-      revision: detail.revision,
-      proposalHash: detail.proposalHash,
-      contractHash: detail.contractHash,
-      action: 'approve_imported',
-      importedBundleHash: confirmedHash,
+      // Immediately step into incremental wallet permission approval for this private collection.
+      // Declining keeps the job in waiting_permission without undoing the private definition import.
+      if (nextJob.status === 'waiting_permission' && jobPermission(nextJob)) {
+        if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+        setStatusNote('Waiting for Enbox Wallet approval…');
+        const reason = {
+          purpose: `Allow Briand to read and save records in your new private "${proposal.title}" collection.`,
+        };
+        await withApprovalReason(reason, () => approveJobAccess(nextJob, reason, { keepPendingOnDeny: true }));
+      }
+      onChange();
     });
-    onCatalogChanged?.();
 
-    // Immediately step into incremental wallet permission approval for this private collection.
-    // Declining keeps the job in waiting_permission without undoing the private definition import.
-    if (nextJob.status === 'waiting_permission' && jobPermission(nextJob)) {
-      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-      setStatusNote('Waiting for Enbox Wallet approval…');
-      const reason = {
-        purpose: `Allow Briand to read and save records in your new private "${proposal.title}" collection.`,
-      };
-      await withApprovalReason(reason, () => approveJobAccess(nextJob, reason, { keepPendingOnDeny: true }));
-    }
-    onChange();
-  });
-
-  const handleBumpVersion = () => void withLock('bump_version', async () => {
-    retrySignInNow();
-    setStatusNote('Allocating next private version…');
-    await postDecision({
-      proposalId: proposal.proposalId,
-      revision: proposal.revision,
-      proposalHash: proposal.proposalHash,
-      contractHash: proposal.contractHash,
-      action: 'bump_version',
+  const handleBumpVersion = () =>
+    void withLock('bump_version', async () => {
+      retrySignInNow();
+      setStatusNote('Allocating next private version…');
+      await postDecision({
+        proposalId: proposal.proposalId,
+        revision: proposal.revision,
+        proposalHash: proposal.proposalHash,
+        contractHash: proposal.contractHash,
+        action: 'bump_version',
+      });
+      setUriConflict(false);
+      onChange();
     });
-    setUriConflict(false);
-    onChange();
-  });
 
   const loadEditorFromLatest = async () => {
     setLoadingDetail(true);
@@ -359,18 +382,19 @@ export function ModuleProposalCard({
     });
   };
 
-  const handleCancel = () => void withLock('cancel', async () => {
-    retrySignInNow();
-    setStatusNote('Cancelling proposal…');
-    await postDecision({
-      proposalId: proposal.proposalId,
-      revision: proposal.revision,
-      proposalHash: proposal.proposalHash,
-      contractHash: proposal.contractHash,
-      action: 'cancel',
+  const handleCancel = () =>
+    void withLock('cancel', async () => {
+      retrySignInNow();
+      setStatusNote('Cancelling proposal…');
+      await postDecision({
+        proposalId: proposal.proposalId,
+        revision: proposal.revision,
+        proposalHash: proposal.proposalHash,
+        contractHash: proposal.contractHash,
+        action: 'cancel',
+      });
+      onChange();
     });
-    onChange();
-  });
 
   const updateDraftField = (typeName: string, fieldName: string, patch: Partial<DraftField>) => {
     setDraftEdit(current => {
@@ -381,9 +405,7 @@ export function ModuleProposalCard({
           type.name === typeName
             ? {
                 ...type,
-                fields: type.fields.map(field =>
-                  field.name === fieldName ? { ...field, ...patch } : field,
-                ),
+                fields: type.fields.map(field => (field.name === fieldName ? { ...field, ...patch } : field)),
               }
             : type,
         ),
@@ -423,8 +445,14 @@ export function ModuleProposalCard({
     });
   };
 
-  const parseEnumOptions = (raw: string): string[] =>
-    [...new Set(raw.split(',').map(v => v.trim()).filter(Boolean))];
+  const parseEnumOptions = (raw: string): string[] => [
+    ...new Set(
+      raw
+        .split(',')
+        .map(v => v.trim())
+        .filter(Boolean),
+    ),
+  ];
 
   const addDraftField = (typeName: string) => {
     const pending = newFieldByType[typeName];
@@ -450,7 +478,9 @@ export function ModuleProposalCard({
             description: pending?.description.trim() || `${cleanName} value`,
             required: Boolean(pending?.required),
             ...(kind !== 'record-ref' && pending?.unit.trim() ? { unit: pending.unit.trim() } : {}),
-            ...(kind === 'record-ref' && pending?.targetModule.trim() ? { targetModule: pending.targetModule.trim() } : {}),
+            ...(kind === 'record-ref' && pending?.targetModule.trim()
+              ? { targetModule: pending.targetModule.trim() }
+              : {}),
             ...(enumOptions ? { enum: enumOptions } : {}),
           };
           return { ...type, fields: [...type.fields, nextField] };
@@ -459,19 +489,26 @@ export function ModuleProposalCard({
     });
     setNewFieldByType(prev => ({
       ...prev,
-      [typeName]: { name: '', kind: 'text', unit: '', enumText: '', targetModule: '', description: '', required: false },
+      [typeName]: {
+        name: '',
+        kind: 'text',
+        unit: '',
+        enumText: '',
+        targetModule: '',
+        description: '',
+        required: false,
+      },
     }));
   };
 
   const diff = proposal.diffFromPrevious;
   const hasDiff = Boolean(
-    diff && (
-      diff.metadataChanged ||
-      diff.contractChanged ||
-      diff.addedTypes.length ||
-      diff.removedTypes.length ||
-      diff.changedTypes.length
-    ),
+    diff &&
+      (diff.metadataChanged ||
+        diff.contractChanged ||
+        diff.addedTypes.length ||
+        diff.removedTypes.length ||
+        diff.changedTypes.length),
   );
 
   return (
@@ -485,11 +522,13 @@ export function ModuleProposalCard({
         </div>
         <div className="module-proposal-heading">
           <div className="module-proposal-badges">
-            <span className="module-proposal-badge is-private"><Lock size={12} /> Private · owner-only</span>
-            {proposal.revision > 1 && (
-              <span className="module-proposal-badge">Revision {proposal.revision}</span>
-            )}
-            <span className="module-proposal-badge">{proposal.types.length} {proposal.types.length === 1 ? 'record type' : 'record types'}</span>
+            <span className="module-proposal-badge is-private">
+              <Lock size={12} /> Private · owner-only
+            </span>
+            {proposal.revision > 1 && <span className="module-proposal-badge">Revision {proposal.revision}</span>}
+            <span className="module-proposal-badge">
+              {proposal.types.length} {proposal.types.length === 1 ? 'record type' : 'record types'}
+            </span>
           </div>
           <h3>Create a private {proposal.title} collection?</h3>
           <p className="module-proposal-purpose">{proposal.purpose}</p>
@@ -517,7 +556,11 @@ export function ModuleProposalCard({
             <strong>New version allocated for breaking schema changes</strong>
           </div>
           {proposal.breakingReasons?.length ? (
-            <ul>{proposal.breakingReasons.map((reason, idx) => <li key={idx}>{reason}</li>)}</ul>
+            <ul>
+              {proposal.breakingReasons.map((reason, idx) => (
+                <li key={idx}>{reason}</li>
+              ))}
+            </ul>
           ) : null}
         </div>
       )}
@@ -531,8 +574,7 @@ export function ModuleProposalCard({
             {diff.removedTypes.length > 0 && <li>Removed types: {diff.removedTypes.join(', ')}</li>}
             {diff.changedTypes.map(item => (
               <li key={item.name}>
-                <code>{item.name}</code>:
-                {item.addedFields.length > 0 && ` +${item.addedFields.join(', ')}`}
+                <code>{item.name}</code>:{item.addedFields.length > 0 && ` +${item.addedFields.join(', ')}`}
                 {item.removedFields.length > 0 && ` -${item.removedFields.join(', ')}`}
                 {item.changedFields.length > 0 && ` updated ${item.changedFields.join(', ')}`}
                 {item.identityChanged && ' (identity updated)'}
@@ -555,7 +597,13 @@ export function ModuleProposalCard({
                 <div>
                   <strong>{item.label}</strong>{' '}
                   <span className="module-proposal-muted">
-                    ({item.source === 'draft' ? 'pending proposal' : item.source === 'imported' ? 'your private collection' : 'built-in'})
+                    (
+                    {item.source === 'draft'
+                      ? 'pending proposal'
+                      : item.source === 'imported'
+                        ? 'your private collection'
+                        : 'built-in'}
+                    )
                   </span>
                   {item.similarityReasons.length > 0 && (
                     <p className="module-proposal-muted">{item.similarityReasons.join(' · ')}</p>
@@ -630,7 +678,11 @@ export function ModuleProposalCard({
                     <dl className="module-proposal-rules">
                       <div>
                         <dt>Identity</dt>
-                        <dd>{type.identity.map(id => <code key={id}>{id}</code>)}</dd>
+                        <dd>
+                          {type.identity.map(id => (
+                            <code key={id}>{id}</code>
+                          ))}
+                        </dd>
                       </div>
                       <div>
                         <dt>Updates</dt>
@@ -655,7 +707,11 @@ export function ModuleProposalCard({
                             <tr key={col.name}>
                               <td>
                                 <code>{col.name}</code>
-                                {col.required && <span className="module-proposal-req" title="Required">*</span>}
+                                {col.required && (
+                                  <span className="module-proposal-req" title="Required">
+                                    *
+                                  </span>
+                                )}
                                 <div className="module-proposal-col-desc">{col.description}</div>
                               </td>
                               <td>{col.kind}</td>
@@ -683,9 +739,13 @@ export function ModuleProposalCard({
                         <small>Example rows (synthetic preview)</small>
                         {type.sampleRows.slice(0, 2).map((row, rowIdx) => (
                           <div className="module-proposal-sample-row" key={rowIdx}>
-                            {Object.entries(row).slice(0, 6).map(([key, val]) => (
-                              <span key={key}><b>{key}:</b> {formatSampleValue(val)}</span>
-                            ))}
+                            {Object.entries(row)
+                              .slice(0, 6)
+                              .map(([key, val]) => (
+                                <span key={key}>
+                                  <b>{key}:</b> {formatSampleValue(val)}
+                                </span>
+                              ))}
                           </div>
                         ))}
                       </div>
@@ -724,8 +784,11 @@ export function ModuleProposalCard({
           <div>
             <dt>Initial records</dt>
             <dd>
-              {proposal.stagedRowCount} staged {proposal.stagedRowCount === 1 ? 'record' : 'records'} will still ask for your explicit review before saving.
-              {proposal.stagedRowsWarning && <span className="module-proposal-muted"> {proposal.stagedRowsWarning}</span>}
+              {proposal.stagedRowCount} staged {proposal.stagedRowCount === 1 ? 'record' : 'records'} will still ask for
+              your explicit review before saving.
+              {proposal.stagedRowsWarning && (
+                <span className="module-proposal-muted"> {proposal.stagedRowsWarning}</span>
+              )}
             </dd>
           </div>
         )}
@@ -747,10 +810,16 @@ export function ModuleProposalCard({
                 <strong>Proposal updated to revision {proposal.revision} in another view</strong>
               </div>
               <p className="module-proposal-muted">
-                Your unsaved changes below are kept for comparison. Reload revision {proposal.revision} before saving so other changes are not overwritten.
+                Your unsaved changes below are kept for comparison. Reload revision {proposal.revision} before saving so
+                other changes are not overwritten.
               </p>
               <div className="module-proposal-actions" style={{ marginTop: 8 }}>
-                <button type="button" className="button secondary small" disabled={busy} onClick={() => void loadEditorFromLatest()}>
+                <button
+                  type="button"
+                  className="button secondary small"
+                  disabled={busy}
+                  onClick={() => void loadEditorFromLatest()}
+                >
                   Reload revision {proposal.revision}
                 </button>
               </div>
@@ -762,7 +831,7 @@ export function ModuleProposalCard({
               type="text"
               value={draftEdit.title}
               disabled={busy}
-              onChange={e => setDraftEdit(curr => curr ? { ...curr, title: e.target.value } : curr)}
+              onChange={e => setDraftEdit(curr => (curr ? { ...curr, title: e.target.value } : curr))}
             />
           </label>
           <label>
@@ -771,7 +840,7 @@ export function ModuleProposalCard({
               rows={2}
               value={draftEdit.purpose}
               disabled={busy}
-              onChange={e => setDraftEdit(curr => curr ? { ...curr, purpose: e.target.value } : curr)}
+              onChange={e => setDraftEdit(curr => (curr ? { ...curr, purpose: e.target.value } : curr))}
             />
           </label>
           <label>
@@ -780,12 +849,20 @@ export function ModuleProposalCard({
               type="text"
               value={draftEdit.notFor}
               disabled={busy}
-              onChange={e => setDraftEdit(curr => curr ? { ...curr, notFor: e.target.value } : curr)}
+              onChange={e => setDraftEdit(curr => (curr ? { ...curr, notFor: e.target.value } : curr))}
             />
           </label>
           {draftEdit.types.map(type => {
             const identitySet = new Set(type.identity);
-            const pendingNew = newFieldByType[type.name] ?? { name: '', kind: 'text' as DraftFieldKind, unit: '', enumText: '', targetModule: '', description: '', required: false };
+            const pendingNew = newFieldByType[type.name] ?? {
+              name: '',
+              kind: 'text' as DraftFieldKind,
+              unit: '',
+              enumText: '',
+              targetModule: '',
+              description: '',
+              required: false,
+            };
             const pendingEnumCount = pendingNew.kind === 'enum' ? parseEnumOptions(pendingNew.enumText).length : 0;
             return (
               <fieldset className="module-proposal-edit-type" key={type.name}>
@@ -802,7 +879,9 @@ export function ModuleProposalCard({
                           placeholder="Options (comma-separated)"
                           value={(field.enum ?? []).join(', ')}
                           disabled={busy}
-                          onChange={e => updateDraftField(type.name, field.name, { enum: parseEnumOptions(e.target.value) })}
+                          onChange={e =>
+                            updateDraftField(type.name, field.name, { enum: parseEnumOptions(e.target.value) })
+                          }
                         />
                       ) : field.kind === 'record-ref' ? (
                         <input
@@ -810,7 +889,11 @@ export function ModuleProposalCard({
                           placeholder="Target module URI (optional)"
                           value={field.targetModule ?? ''}
                           disabled={busy}
-                          onChange={e => updateDraftField(type.name, field.name, { targetModule: e.target.value.trim() || undefined })}
+                          onChange={e =>
+                            updateDraftField(type.name, field.name, {
+                              targetModule: e.target.value.trim() || undefined,
+                            })
+                          }
                         />
                       ) : (
                         <input
@@ -851,14 +934,25 @@ export function ModuleProposalCard({
                     placeholder="Add field name (camelCase)"
                     value={pendingNew.name}
                     disabled={busy}
-                    onChange={e => setNewFieldByType(prev => ({ ...prev, [type.name]: { ...pendingNew, name: e.target.value } }))}
+                    onChange={e =>
+                      setNewFieldByType(prev => ({ ...prev, [type.name]: { ...pendingNew, name: e.target.value } }))
+                    }
                   />
                   <select
                     value={pendingNew.kind}
                     disabled={busy}
-                    onChange={e => setNewFieldByType(prev => ({ ...prev, [type.name]: { ...pendingNew, kind: e.target.value as DraftFieldKind } }))}
+                    onChange={e =>
+                      setNewFieldByType(prev => ({
+                        ...prev,
+                        [type.name]: { ...pendingNew, kind: e.target.value as DraftFieldKind },
+                      }))
+                    }
                   >
-                    {EDITABLE_KINDS.map(kind => <option key={kind} value={kind}>{kind}</option>)}
+                    {EDITABLE_KINDS.map(kind => (
+                      <option key={kind} value={kind}>
+                        {kind}
+                      </option>
+                    ))}
                   </select>
                   {pendingNew.kind === 'enum' ? (
                     <input
@@ -866,7 +960,12 @@ export function ModuleProposalCard({
                       placeholder="Options (comma-separated, min 2)"
                       value={pendingNew.enumText}
                       disabled={busy}
-                      onChange={e => setNewFieldByType(prev => ({ ...prev, [type.name]: { ...pendingNew, enumText: e.target.value } }))}
+                      onChange={e =>
+                        setNewFieldByType(prev => ({
+                          ...prev,
+                          [type.name]: { ...pendingNew, enumText: e.target.value },
+                        }))
+                      }
                     />
                   ) : pendingNew.kind === 'record-ref' ? (
                     <input
@@ -874,7 +973,12 @@ export function ModuleProposalCard({
                       placeholder="Target module URI (optional)"
                       value={pendingNew.targetModule}
                       disabled={busy}
-                      onChange={e => setNewFieldByType(prev => ({ ...prev, [type.name]: { ...pendingNew, targetModule: e.target.value } }))}
+                      onChange={e =>
+                        setNewFieldByType(prev => ({
+                          ...prev,
+                          [type.name]: { ...pendingNew, targetModule: e.target.value },
+                        }))
+                      }
                     />
                   ) : (
                     <input
@@ -882,7 +986,9 @@ export function ModuleProposalCard({
                       placeholder="Unit"
                       value={pendingNew.unit}
                       disabled={busy}
-                      onChange={e => setNewFieldByType(prev => ({ ...prev, [type.name]: { ...pendingNew, unit: e.target.value } }))}
+                      onChange={e =>
+                        setNewFieldByType(prev => ({ ...prev, [type.name]: { ...pendingNew, unit: e.target.value } }))
+                      }
                     />
                   )}
                   <button
@@ -902,7 +1008,15 @@ export function ModuleProposalCard({
               {pendingAction === 'edit' ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}
               Save changes
             </button>
-            <button type="button" className="button secondary" disabled={busy} onClick={() => { setEditing(false); setEditBase(null); }}>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy}
+              onClick={() => {
+                setEditing(false);
+                setEditBase(null);
+              }}
+            >
               Discard edits
             </button>
           </div>
@@ -919,7 +1033,9 @@ export function ModuleProposalCard({
               onChange={e => setSelectedExistingUri(e.target.value)}
             >
               {existingOptions.map(opt => (
-                <option key={opt.uri} value={opt.uri}>{opt.label} — {opt.note}</option>
+                <option key={opt.uri} value={opt.uri}>
+                  {opt.label} — {opt.note}
+                </option>
               ))}
             </select>
           </label>
@@ -932,7 +1048,12 @@ export function ModuleProposalCard({
             >
               Use selected collection
             </button>
-            <button type="button" className="button secondary" disabled={busy} onClick={() => setChoosingExisting(false)}>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy}
+              onClick={() => setChoosingExisting(false)}
+            >
               Back
             </button>
           </div>
@@ -944,7 +1065,11 @@ export function ModuleProposalCard({
           <LoaderCircle size={14} className="spin" /> {statusNote}
         </p>
       )}
-      {error && <p className="background-error" role="alert">{error}</p>}
+      {error && (
+        <p className="background-error" role="alert">
+          {error}
+        </p>
+      )}
 
       {uriConflict && (
         <div className="module-proposal-overlap" role="alert">
@@ -953,7 +1078,8 @@ export function ModuleProposalCard({
             <strong>Existing definition conflict at this URI</strong>
           </div>
           <p className="module-proposal-muted">
-            Another definition is already stored at this address. Briand will not overwrite or remove it. Allocate the next version to save this collection cleanly alongside it.
+            Another definition is already stored at this address. Briand will not overwrite or remove it. Allocate the
+            next version to save this collection cleanly alongside it.
           </p>
           <div className="module-proposal-actions" style={{ marginTop: 8 }}>
             <button type="button" className="button primary small" disabled={busy} onClick={handleBumpVersion}>
@@ -966,22 +1092,12 @@ export function ModuleProposalCard({
 
       {!editing && !choosingExisting && (
         <div className="module-proposal-actions">
-          <button
-            type="button"
-            className="button primary"
-            disabled={busy}
-            onClick={handleApproveImport}
-          >
+          <button type="button" className="button primary" disabled={busy} onClick={handleApproveImport}>
             {pendingAction === 'approve' ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}
             {isImportingReserved ? 'Resume private creation' : 'Create privately'}
           </button>
           {!isImportingReserved && (
-            <button
-              type="button"
-              className="button secondary"
-              disabled={busy}
-              onClick={() => void handleOpenEdit()}
-            >
+            <button type="button" className="button secondary" disabled={busy} onClick={() => void handleOpenEdit()}>
               {loadingDetail ? <LoaderCircle size={14} className="spin" /> : <Edit3 size={14} />}
               Edit
             </button>
@@ -1000,12 +1116,7 @@ export function ModuleProposalCard({
             </button>
           )}
           {!isImportingReserved && (
-            <button
-              type="button"
-              className="button secondary"
-              disabled={busy}
-              onClick={handleCancel}
-            >
+            <button type="button" className="button secondary" disabled={busy} onClick={handleCancel}>
               <X size={14} /> Cancel
             </button>
           )}

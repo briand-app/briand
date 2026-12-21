@@ -13,7 +13,8 @@ export function safeCardUrl(u: unknown): string {
   try {
     const parsed = new URL(u);
     if (parsed.protocol === 'https:') return parsed.href;
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) return parsed.href;
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))
+      return parsed.href;
   } catch {
     return '';
   }

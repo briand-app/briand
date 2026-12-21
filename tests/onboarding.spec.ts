@@ -124,7 +124,11 @@ async function setupOnboardingFixture(
       const method = route.request().method();
       if (path === '/api/background/session' && options.onBackgroundSession) {
         await options.onBackgroundSession();
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ready: true, modules: [] }) });
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ready: true, modules: [] }),
+        });
       }
       if (path === '/api/background/jobs' && method === 'POST' && options.inferError) {
         return route.fulfill({
@@ -139,7 +143,9 @@ async function setupOnboardingFixture(
   return { records, profileSaves };
 }
 
-test('shows invite-first onboarding card with starter preview and avoids horizontal overflow on mobile and dark mode', async ({ page }) => {
+test('shows invite-first onboarding card with starter preview and avoids horizontal overflow on mobile and dark mode', async ({
+  page,
+}) => {
   await setupOnboardingFixture(page, { connected: false });
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto('/');
@@ -181,7 +187,9 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   await page.getByText('What happens when I click connect?').click();
   await expect(onboarding).toContainText('Choose how to connect:');
   await expect(onboarding).toContainText('Create wallet');
-  await expect(onboarding).toContainText('Briand’s private workspace and connected AI tools can read and update only collections you approve');
+  await expect(onboarding).toContainText(
+    'Briand’s private workspace and connected AI tools can read and update only collections you approve',
+  );
   await expect(onboarding).toContainText('Settings → Plan & Credits');
 
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -190,11 +198,17 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test('walks through live wallet opening and workspace setup progress before showing the connected banner', async ({ page }) => {
+test('walks through live wallet opening and workspace setup progress before showing the connected banner', async ({
+  page,
+}) => {
   let releaseWallet!: () => void;
-  const walletGate = new Promise<void>(resolve => { releaseWallet = resolve; });
+  const walletGate = new Promise<void>(resolve => {
+    releaseWallet = resolve;
+  });
   let releaseWorkspace!: () => void;
-  const workspaceGate = new Promise<void>(resolve => { releaseWorkspace = resolve; });
+  const workspaceGate = new Promise<void>(resolve => {
+    releaseWorkspace = resolve;
+  });
 
   await setupOnboardingFixture(page, {
     connected: false,
@@ -235,7 +249,9 @@ test('treats cancelled wallet approval calmly without an error alert', async ({ 
   await expect(page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true })).toBeEnabled();
 });
 
-test('shows friendly AI credits message on 402 and renders Plan & Credits, Workspace, and Enbox Node Storage in Settings', async ({ page }) => {
+test('shows friendly AI credits message on 402 and renders Plan & Credits, Workspace, and Enbox Node Storage in Settings', async ({
+  page,
+}) => {
   await setupOnboardingFixture(page, {
     connected: true,
     inferError: {
@@ -320,7 +336,9 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
   await page.goto('/');
   await page.getByRole('textbox', { name: 'Message Briand' }).fill('Hello Briand');
   await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.getByRole('alert')).toContainText('You’re out of Briand AI credits. Redeem an invite code in Settings → Plan & Credits');
+  await expect(page.getByRole('alert')).toContainText(
+    'You’re out of Briand AI credits. Redeem an invite code in Settings → Plan & Credits',
+  );
 
   await expect(page.locator('.skip-link')).toHaveAttribute('href', '#main-content');
   await page.goto('/?view=settings');
@@ -329,17 +347,24 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
   await expect(page.locator('.settings-section', { hasText: 'Plan & Credits' })).toContainText('Active');
   await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeVisible();
 
-  const workspaceSection = page.locator('.settings-section').filter({ has: page.getByRole('heading', { name: 'Briand Workspace' }) });
+  const workspaceSection = page
+    .locator('.settings-section')
+    .filter({ has: page.getByRole('heading', { name: 'Briand Workspace' }) });
   await expect(workspaceSection).toBeVisible();
   await expect(workspaceSection).toContainText('Awake');
   await expect(workspaceSection).toContainText('2 vCPU');
   await expect(workspaceSection).toContainText('1.50 hrs');
 
   await expect(page.getByRole('heading', { name: 'Enbox Node Storage' })).toBeVisible();
-  await expect(page.locator('.settings-section', { hasText: 'Enbox Node Storage' })).toContainText('cf-east.dwn.enbox.id');
+  await expect(page.locator('.settings-section', { hasText: 'Enbox Node Storage' })).toContainText(
+    'cf-east.dwn.enbox.id',
+  );
   await expect(page.locator('.settings-section', { hasText: 'Enbox Node Storage' })).toContainText('12 MiB');
   await expect(page.locator('.settings-section', { hasText: 'Enbox Node Storage' })).toContainText('50 MiB');
-  await expect(page.getByRole('link', { name: /Manage storage in Enbox Wallet/ })).toHaveAttribute('href', 'https://wallet.enbox.id/settings/credits');
+  await expect(page.getByRole('link', { name: /Manage storage in Enbox Wallet/ })).toHaveAttribute(
+    'href',
+    'https://wallet.enbox.id/settings/credits',
+  );
 
   await page.getByText('Model details').click();
   await expect(page.getByText('Default reply model:')).toBeVisible();
@@ -375,7 +400,9 @@ const TINY_PNG = Buffer.from(
   'base64',
 );
 
-test('opens the profile onboarding wizard for a newly-created placeholder profile, saves public and private fields, and never repeats after reload', async ({ page }) => {
+test('opens the profile onboarding wizard for a newly-created placeholder profile, saves public and private fields, and never repeats after reload', async ({
+  page,
+}) => {
   const fixture = await setupOnboardingFixture(page, {
     connected: true,
     profile: { exists: true, data: { displayName: 'Keen Lynx' } },
@@ -398,8 +425,12 @@ test('opens the profile onboarding wizard for a newly-created placeholder profil
   await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
 
   // Step 2: Photos
-  await wizard.getByLabel('Choose avatar image').setInputFiles({ name: 'avatar.png', mimeType: 'image/png', buffer: TINY_PNG });
-  await wizard.getByLabel('Choose hero banner image').setInputFiles({ name: 'hero.png', mimeType: 'image/png', buffer: TINY_PNG });
+  await wizard
+    .getByLabel('Choose avatar image')
+    .setInputFiles({ name: 'avatar.png', mimeType: 'image/png', buffer: TINY_PNG });
+  await wizard
+    .getByLabel('Choose hero banner image')
+    .setInputFiles({ name: 'hero.png', mimeType: 'image/png', buffer: TINY_PNG });
   await expect(wizard).toContainText('avatar.png');
   await expect(wizard).toContainText('hero.png');
   await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
@@ -424,7 +455,9 @@ test('opens the profile onboarding wizard for a newly-created placeholder profil
     website: 'https://liran.example.test',
   });
   expect(fixture.profileSaves[0].data).not.toHaveProperty('realName');
-  expect(fixture.records.memory.some(mem => mem.slotKey === 'profile:real_name' && mem.content === 'Real name: Liran Cohen')).toBe(true);
+  expect(
+    fixture.records.memory.some(mem => mem.slotKey === 'profile:real_name' && mem.content === 'Real name: Liran Cohen'),
+  ).toBe(true);
 
   const openNavIfMobile = async () => {
     await page.locator('.app-shell').waitFor({ state: 'visible' });
@@ -443,7 +476,9 @@ test('opens the profile onboarding wizard for a newly-created placeholder profil
   await expect(page.getByRole('button', { name: /Settings and identity/ })).toContainText('Liran');
 });
 
-test('skipping profile onboarding remembers dismissal and allows editing later from Settings without horizontal overflow', async ({ page }) => {
+test('skipping profile onboarding remembers dismissal and allows editing later from Settings without horizontal overflow', async ({
+  page,
+}) => {
   const fixture = await setupOnboardingFixture(page, {
     connected: false,
     profile: { exists: false },
@@ -486,7 +521,9 @@ test('skipping profile onboarding remembers dismissal and allows editing later f
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test('opens the profile onboarding wizard pre-filled with wallet placeholder name, avatar, and hero, and allows keeping them', async ({ page }) => {
+test('opens the profile onboarding wizard pre-filled with wallet placeholder name, avatar, and hero, and allows keeping them', async ({
+  page,
+}) => {
   const fixture = await setupOnboardingFixture(page, {
     connected: true,
     profile: {
@@ -522,7 +559,9 @@ test('opens the profile onboarding wizard pre-filled with wallet placeholder nam
   expect(fixture.profileSaves[0].data.displayName).toBe('Mystic Ember');
 });
 
-test('waits for initial profile sync currentness before opening the wizard pre-filled with the wallet profile', async ({ page }) => {
+test('waits for initial profile sync currentness before opening the wizard pre-filled with the wallet profile', async ({
+  page,
+}) => {
   await setupOnboardingFixture(page, {
     connected: false,
     profile: { exists: false },
@@ -655,11 +694,15 @@ test('updates Sidebar and Settings profile in real time on live wallet sync with
   await expect(accountButton.locator('img.account-avatar-img')).toBeVisible();
 });
 
-test('keeps invite draft separate from confirmed state, ignores out-of-order checks, and validates a deep link once', async ({ page }) => {
+test('keeps invite draft separate from confirmed state, ignores out-of-order checks, and validates a deep link once', async ({
+  page,
+}) => {
   await setupOnboardingFixture(page, { connected: false });
   const checkedCodes: string[] = [];
   let releaseFirstCheck!: () => void;
-  const firstCheckGate = new Promise<void>(resolve => { releaseFirstCheck = resolve; });
+  const firstCheckGate = new Promise<void>(resolve => {
+    releaseFirstCheck = resolve;
+  });
 
   await page.route('https://mint.enbox.id/v1/invites/info', async route => {
     const body = route.request().postDataJSON() as { inviteCode?: string };
@@ -706,7 +749,9 @@ test('keeps invite draft separate from confirmed state, ignores out-of-order che
   expect(checkedCodes).toEqual(['ENBOX-DEEP-104', 'ENBOX-SLOW-2CR', 'ENBOX-NEW-DRAFT']);
 });
 
-test('prioritizes pending Briand credit recovery in Settings, blocks competing invites, retains ambiguous 409s, and applies once without hitting Mint', async ({ page }) => {
+test('prioritizes pending Briand credit recovery in Settings, blocks competing invites, retains ambiguous 409s, and applies once without hitting Mint', async ({
+  page,
+}) => {
   let overviewCalls = 0;
   let redeemCalls = 0;
   let mintCalls = 0;
@@ -718,85 +763,126 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
     localStorage.setItem(
       'briand:pending-briand-tokens:v1:did:jwk:user',
       JSON.stringify([
-        { kid: 'briand:vm-seat-30d:2026-Q4', msg: 'pending-vm-msg', sig: 'pending-vm-sig', aud: 'briand', unit: 'vm-seat-30d' },
-        { kid: 'briand:llm-usd5:2026-Q4', msg: 'pending-llm-msg', sig: 'pending-llm-sig', aud: 'briand', unit: 'llm-usd5' },
+        {
+          kid: 'briand:vm-seat-30d:2026-Q4',
+          msg: 'pending-vm-msg',
+          sig: 'pending-vm-sig',
+          aud: 'briand',
+          unit: 'vm-seat-30d',
+        },
+        {
+          kid: 'briand:llm-usd5:2026-Q4',
+          msg: 'pending-llm-msg',
+          sig: 'pending-llm-sig',
+          aud: 'briand',
+          unit: 'llm-usd5',
+        },
       ]),
     );
   });
 
   await page.route('https://mint.enbox.id/**', async route => {
     mintCalls += 1;
-    return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Mint should not be called' }) });
+    return route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'Mint should not be called' }),
+    });
   });
 
   const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
-  await page.route(url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'), async route => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    const json = (data: unknown, status = 200) =>
-      route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+  await page.route(
+    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const json = (data: unknown, status = 200) =>
+        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
 
-    if (path === '/api/status') {
-      return json({
-        authenticated: true,
-        principal: 'did:jwk:browser-delegate',
-        ownerDid: 'did:jwk:user',
-        expiresAt: '2099-01-01T00:00:00Z',
-        inferenceReady: true,
-      });
-    }
-    if (path === '/api/account/overview') {
-      overviewCalls += 1;
-      return json({
-        accountId: 'did:jwk:user',
-        mintUrl: 'https://mint.enbox.id',
-        walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-        entitlements: {
-          accountId: 'did:jwk:user',
-          suspended: false,
-          vmSeatExpiresAt: llmRemainingMicros > 0 ? '2027-01-15T00:00:00.000Z' : null,
-          vmSeatActive: llmRemainingMicros > 0,
-          llmGrantedMicros: llmRemainingMicros,
-          llmSpentMicros: 0,
-          llmRemainingMicros,
-          entitlementsEnforced: true,
-          grants: [],
-        },
-        llmUsage: { totalSpentMicros: 0, periodSpentMicros: 0, periodInputTokens: 0, periodOutputTokens: 0, periodCalls: 0, from: '2026-11-01T00:00:00.000Z', to: '2026-12-16T00:00:00.000Z', byPurpose: [] },
-        workspace: { provisioned: false, provider: 'cloudflare', status: 'none', region: null, tier: null, vcpus: null, memoryMb: null, volumeGb: null, activeComputeSeconds: 0, activeHours: 0, activeStartedAt: null, updatedAt: null },
-        storage: { dwnNodes: [] },
-      });
-    }
-    if (path === '/api/entitlements/redeem' && request.method() === 'POST') {
-      redeemCalls += 1;
-      if (redeemMode === 'ambiguous409') {
-        return json({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }, 409);
+      if (path === '/api/status') {
+        return json({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+        });
       }
-      llmRemainingMicros = 5_000_000;
-      return json({
-        redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
-        status: {
+      if (path === '/api/account/overview') {
+        overviewCalls += 1;
+        return json({
           accountId: 'did:jwk:user',
-          suspended: false,
-          vmSeatExpiresAt: '2027-01-15T00:00:00.000Z',
-          vmSeatActive: true,
-          llmGrantedMicros: 5_000_000,
-          llmSpentMicros: 0,
-          llmRemainingMicros: 5_000_000,
-          entitlementsEnforced: true,
-          grants: [],
-        },
-      });
-    }
-    if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
-    if (path === '/api/fleet/proposals') return json({ proposals: [] });
-    if (path === '/__dwn-test/conversations') return json({ conversations: [] });
-    if (path === '/__dwn-test/memories') return json({ memories: [] });
-    if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-    if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-    if (path.startsWith('/__dwn-test/records/')) return json({ records: [] });
-    return json({ ok: true });
-  });
+          mintUrl: 'https://mint.enbox.id',
+          walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
+          entitlements: {
+            accountId: 'did:jwk:user',
+            suspended: false,
+            vmSeatExpiresAt: llmRemainingMicros > 0 ? '2027-01-15T00:00:00.000Z' : null,
+            vmSeatActive: llmRemainingMicros > 0,
+            llmGrantedMicros: llmRemainingMicros,
+            llmSpentMicros: 0,
+            llmRemainingMicros,
+            entitlementsEnforced: true,
+            grants: [],
+          },
+          llmUsage: {
+            totalSpentMicros: 0,
+            periodSpentMicros: 0,
+            periodInputTokens: 0,
+            periodOutputTokens: 0,
+            periodCalls: 0,
+            from: '2026-11-01T00:00:00.000Z',
+            to: '2026-12-16T00:00:00.000Z',
+            byPurpose: [],
+          },
+          workspace: {
+            provisioned: false,
+            provider: 'cloudflare',
+            status: 'none',
+            region: null,
+            tier: null,
+            vcpus: null,
+            memoryMb: null,
+            volumeGb: null,
+            activeComputeSeconds: 0,
+            activeHours: 0,
+            activeStartedAt: null,
+            updatedAt: null,
+          },
+          storage: { dwnNodes: [] },
+        });
+      }
+      if (path === '/api/entitlements/redeem' && request.method() === 'POST') {
+        redeemCalls += 1;
+        if (redeemMode === 'ambiguous409') {
+          return json({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }, 409);
+        }
+        llmRemainingMicros = 5_000_000;
+        return json({
+          redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
+          status: {
+            accountId: 'did:jwk:user',
+            suspended: false,
+            vmSeatExpiresAt: '2027-01-15T00:00:00.000Z',
+            vmSeatActive: true,
+            llmGrantedMicros: 5_000_000,
+            llmSpentMicros: 0,
+            llmRemainingMicros: 5_000_000,
+            entitlementsEnforced: true,
+            grants: [],
+          },
+        });
+      }
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/__dwn-test/conversations') return json({ conversations: [] });
+      if (path === '/__dwn-test/memories') return json({ memories: [] });
+      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
+      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      if (path.startsWith('/__dwn-test/records/')) return json({ records: [] });
+      return json({ ok: true });
+    },
+  );
   await mockBackgroundApi(page, records);
 
   await page.goto('/?view=settings');
@@ -812,14 +898,18 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
   await finishBtn.click();
   await expect(planSection.getByRole('alert')).toContainText('could not confirm');
   await expect(finishBtn).toBeVisible();
-  const stillPending = await page.evaluate(() => JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]').length);
+  const stillPending = await page.evaluate(
+    () => JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]').length,
+  );
   expect(stillPending).toBe(2);
 
   // Subsequent retry succeeds -> clears pending tokens, refreshes account balance, and never hits Mint
   redeemMode = 'ok';
   const overviewBefore = overviewCalls;
   await finishBtn.click();
-  await expect(planSection.getByText('Applied 30-day Workspace Pass and $5.00 AI credits to your Briand account.')).toBeVisible();
+  await expect(
+    planSection.getByText('Applied 30-day Workspace Pass and $5.00 AI credits to your Briand account.'),
+  ).toBeVisible();
   await expect(page.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
   await expect(planSection.getByText('$5.00', { exact: true })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeEnabled();
@@ -828,7 +918,9 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
   expect(overviewCalls).toBeGreaterThanOrEqual(overviewBefore);
 });
 
-test('recovers from temporary workspace setup failure, releases busy controls, and sends messages across reload without a second setup prompt', async ({ page }) => {
+test('recovers from temporary workspace setup failure, releases busy controls, and sends messages across reload without a second setup prompt', async ({
+  page,
+}) => {
   let failSession = true;
   let walletConnects = 0;
   const fixture = await setupOnboardingFixture(page, {
@@ -840,20 +932,23 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
   });
 
   // Override /api/background/session (including ?state=1) to fail until user clicks Retry connection
-  await page.route(url => url.pathname === '/api/background/session', async route => {
-    if (failSession) {
+  await page.route(
+    url => url.pathname === '/api/background/session',
+    async route => {
+      if (failSession) {
+        return route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Workspace temporarily unavailable', code: 'WORKSPACE_UNAVAILABLE' }),
+        });
+      }
       return route.fulfill({
-        status: 500,
+        status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ error: 'Workspace temporarily unavailable', code: 'WORKSPACE_UNAVAILABLE' }),
+        body: JSON.stringify({ ready: true, modules: [] }),
       });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ ready: true, modules: [] }),
-    });
-  });
+    },
+  );
 
   await page.goto('/');
   await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
@@ -869,7 +964,9 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
   // Send a first message and confirm completed assistant reply
   await page.getByRole('textbox', { name: 'Message Briand' }).fill('Remember my dentist appointment tomorrow');
   await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.getByRole('paragraph').filter({ hasText: 'Remember my dentist appointment tomorrow' })).toBeVisible();
+  await expect(
+    page.getByRole('paragraph').filter({ hasText: 'Remember my dentist appointment tomorrow' }),
+  ).toBeVisible();
   await expect(page.getByText('Start with your goal.')).toBeVisible();
   expect(fixture.records.conversation.length).toBeGreaterThanOrEqual(1);
 
@@ -879,7 +976,9 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
   await page.reload();
   await expect(page.getByRole('button', { name: 'Sign in with Enbox Wallet' })).toHaveCount(0);
   // Wait for the restored conversation to finish loading before typing into the composer.
-  await expect(page.getByRole('paragraph').filter({ hasText: 'Remember my dentist appointment tomorrow' })).toBeVisible();
+  await expect(
+    page.getByRole('paragraph').filter({ hasText: 'Remember my dentist appointment tomorrow' }),
+  ).toBeVisible();
   const restoredComposer = page.getByRole('textbox', { name: 'Message Briand' });
   await expect(restoredComposer).toBeVisible();
   await expect(restoredComposer).toBeEnabled();
@@ -893,7 +992,9 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
   expect(walletConnects).toBe(walletConnectsBeforeReload);
 });
 
-test('editing a prefilled invite and clicking Continue directly claims only the typed code before wallet launch, and empty-start Continue also prepares storage', async ({ page }) => {
+test('editing a prefilled invite and clicking Continue directly claims only the typed code before wallet launch, and empty-start Continue also prepares storage', async ({
+  page,
+}) => {
   const events: string[] = [];
   const claimedCodes: string[] = [];
   const previewCodes: string[] = [];
@@ -932,8 +1033,15 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
         issuer: 'https://mint.enbox.id',
         suite: 'RSABSSA-SHA384-PSS-Randomized',
         creditValueUsdCents: 25,
-        mintDenominations: [{ unit: 'c16', credits: 16 }, { unit: 'c4', credits: 4 }, { unit: 'c1', credits: 1 }],
-        tariffs: [{ aud: 'briand', unit: 'vm-seat-30d', credits: 4 }, { aud: 'briand', unit: 'llm-usd5', credits: 20 }],
+        mintDenominations: [
+          { unit: 'c16', credits: 16 },
+          { unit: 'c4', credits: 4 },
+          { unit: 'c1', credits: 1 },
+        ],
+        tariffs: [
+          { aud: 'briand', unit: 'vm-seat-30d', credits: 4 },
+          { aud: 'briand', unit: 'llm-usd5', credits: 20 },
+        ],
         currentEpoch: '2026-Q4',
         keys,
         issuedAt: '2026-12-01T00:00:00Z',
@@ -955,7 +1063,11 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
     claimedCodes.push(body.inviteCode);
     events.push(`redeem:${body.inviteCode}`);
     // Stop cleanly here after proving exact inviteCode reached /v1/invites/redeem before wallet launch
-    return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'INTERCEPTED_CLAIM_FOR_TEST' }) });
+    return route.fulfill({
+      status: 400,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'INTERCEPTED_CLAIM_FOR_TEST' }),
+    });
   });
   await page.route('**/__dwn-test/wallet/connect', async route => {
     events.push('wallet:connect');
@@ -1005,7 +1117,9 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
   expect(events.filter(e => e === 'wallet:connect')).toHaveLength(0);
 });
 
-test('gateway-only pending credit retry on reload makes zero Mint config calls and still confirms success', async ({ page }) => {
+test('gateway-only pending credit retry on reload makes zero Mint config calls and still confirms success', async ({
+  page,
+}) => {
   let mintCalls = 0;
   let redeemCalls = 0;
   await page.addInitScript(() => {
@@ -1017,7 +1131,11 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
   await setupOnboardingFixture(page, { connected: true });
   await page.route('https://mint.enbox.id/**', route => {
     mintCalls += 1;
-    return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Mint unreachable' }) });
+    return route.fulfill({
+      status: 503,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'Mint unreachable' }),
+    });
   });
   await page.route('**/api/entitlements/redeem', route => {
     redeemCalls += 1;
@@ -1025,8 +1143,20 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        redeemed: { addedVmDays: 30, addedLlmMicros: 0, vmSeatExpiresAt: '2027-01-16T23:59:59.000Z', llmGrantedMicros: 0 },
-        status: { vmSeatActive: true, vmSeatExpiresAt: '2027-01-16T23:59:59.000Z', llmRemainingMicros: 0, llmGrantedMicros: 0, llmUsedMicros: 0, enforced: true },
+        redeemed: {
+          addedVmDays: 30,
+          addedLlmMicros: 0,
+          vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
+          llmGrantedMicros: 0,
+        },
+        status: {
+          vmSeatActive: true,
+          vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
+          llmRemainingMicros: 0,
+          llmGrantedMicros: 0,
+          llmUsedMicros: 0,
+          enforced: true,
+        },
       }),
     });
   });
@@ -1037,7 +1167,9 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
   expect(mintCalls).toBe(0);
 });
 
-test('two-tab stale Mark as resolved never clears a newer same-size pending batch, and storage-only 2-credit Retry fires a second request without reload', async ({ browser }) => {
+test('two-tab stale Mark as resolved never clears a newer same-size pending batch, and storage-only 2-credit Retry fires a second request without reload', async ({
+  browser,
+}) => {
   const context = await browser.newContext();
   try {
     // --- Part 1 (Finding A): Two tabs open Settings for the same wallet ---
@@ -1056,66 +1188,93 @@ test('two-tab stale Mark as resolved never clears a newer same-size pending batc
 
     const setupSettingsTab = async (p: typeof tab1) => {
       await setupOnboardingFixture(p, { connected: true });
-      await p.route(url => url.pathname === '/api/account/overview', route =>
-        route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            accountId: 'did:jwk:user',
-            mintUrl: 'https://mint.enbox.id',
-            walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-            entitlements: {
-              accountId: 'did:jwk:user',
-              suspended: false,
-              vmSeatExpiresAt: null,
-              vmSeatActive: false,
-              llmGrantedMicros: 0,
-              llmSpentMicros: 0,
-              llmRemainingMicros: 0,
-              entitlementsEnforced: true,
-              grants: [],
-            },
-            llmUsage: { totalSpentMicros: 0, periodSpentMicros: 0, periodInputTokens: 0, periodOutputTokens: 0, periodCalls: 0, from: '2026-11-01T00:00:00.000Z', to: '2026-12-16T00:00:00.000Z', byPurpose: [] },
-            workspace: { provisioned: false, provider: 'cloudflare', status: 'none', region: null, tier: null, vcpus: null, memoryMb: null, volumeGb: null, activeComputeSeconds: 0, activeHours: 0, activeStartedAt: null, updatedAt: null },
-            storage: { dwnNodes: [] },
-          }),
-        }),
-      );
-      await p.route(url => url.pathname === '/api/entitlements/redeem', route => {
-        const body = route.request().postDataJSON() as { blindTokens?: Array<{ msg: string }> };
-        if (redeemBehavior === 'ambiguous409') {
-          return route.fulfill({
-            status: 409,
+      await p.route(
+        url => url.pathname === '/api/account/overview',
+        route =>
+          route.fulfill({
+            status: 200,
             contentType: 'application/json',
-            body: JSON.stringify({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }),
-          });
-        }
-        appliedBatches.push((body.blindTokens ?? []).map(t => t.msg));
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
-            status: {
+            body: JSON.stringify({
               accountId: 'did:jwk:user',
-              suspended: false,
-              vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
-              vmSeatActive: true,
-              llmGrantedMicros: 5_000_000,
-              llmSpentMicros: 0,
-              llmRemainingMicros: 5_000_000,
-              entitlementsEnforced: true,
-              grants: [],
-            },
+              mintUrl: 'https://mint.enbox.id',
+              walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
+              entitlements: {
+                accountId: 'did:jwk:user',
+                suspended: false,
+                vmSeatExpiresAt: null,
+                vmSeatActive: false,
+                llmGrantedMicros: 0,
+                llmSpentMicros: 0,
+                llmRemainingMicros: 0,
+                entitlementsEnforced: true,
+                grants: [],
+              },
+              llmUsage: {
+                totalSpentMicros: 0,
+                periodSpentMicros: 0,
+                periodInputTokens: 0,
+                periodOutputTokens: 0,
+                periodCalls: 0,
+                from: '2026-11-01T00:00:00.000Z',
+                to: '2026-12-16T00:00:00.000Z',
+                byPurpose: [],
+              },
+              workspace: {
+                provisioned: false,
+                provider: 'cloudflare',
+                status: 'none',
+                region: null,
+                tier: null,
+                vcpus: null,
+                memoryMb: null,
+                volumeGb: null,
+                activeComputeSeconds: 0,
+                activeHours: 0,
+                activeStartedAt: null,
+                updatedAt: null,
+              },
+              storage: { dwnNodes: [] },
+            }),
           }),
-        });
-      });
+      );
+      await p.route(
+        url => url.pathname === '/api/entitlements/redeem',
+        route => {
+          const body = route.request().postDataJSON() as { blindTokens?: Array<{ msg: string }> };
+          if (redeemBehavior === 'ambiguous409') {
+            return route.fulfill({
+              status: 409,
+              contentType: 'application/json',
+              body: JSON.stringify({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }),
+            });
+          }
+          appliedBatches.push((body.blindTokens ?? []).map(t => t.msg));
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
+              status: {
+                accountId: 'did:jwk:user',
+                suspended: false,
+                vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
+                vmSeatActive: true,
+                llmGrantedMicros: 5_000_000,
+                llmSpentMicros: 0,
+                llmRemainingMicros: 5_000_000,
+                entitlementsEnforced: true,
+                grants: [],
+              },
+            }),
+          });
+        },
+      );
     };
 
     await setupSettingsTab(tab1);
     await setupSettingsTab(tab2);
     await tab1.goto('/?view=settings');
-    await tab1.evaluate((tokens) => {
+    await tab1.evaluate(tokens => {
       localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
     }, batchA);
     await tab1.reload();
@@ -1130,7 +1289,7 @@ test('two-tab stale Mark as resolved never clears a newer same-size pending batc
     // Tab 1 resolves batch A and replaces storage with a NEW same-size batch B (e.g. after 503 on a 24-credit invite)
     await tab1.getByRole('button', { name: 'Mark as resolved' }).click();
     await expect(tab1.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
-    await tab1.evaluate((tokens) => {
+    await tab1.evaluate(tokens => {
       localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
     }, batchB);
 
@@ -1138,8 +1297,11 @@ test('two-tab stale Mark as resolved never clears a newer same-size pending batc
     // and keep batch B intact with 2 tokens ready to apply!
     await expect(tab2.getByRole('button', { name: 'Mark as resolved' })).toHaveCount(0);
     await expect(tab2.getByRole('button', { name: 'Finish applying' })).toBeVisible();
-    const storedAfterSync = await tab2.evaluate(() =>
-      JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]') as Array<{ msg: string }>,
+    const storedAfterSync = await tab2.evaluate(
+      () =>
+        JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]') as Array<{
+          msg: string;
+        }>,
     );
     expect(storedAfterSync.map(t => t.msg)).toEqual(['batch-b-1', 'batch-b-2']);
 

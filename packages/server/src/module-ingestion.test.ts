@@ -100,11 +100,14 @@ test('Finding #7: canonical pilot fixture passes closed source contract 10/10 Aj
     incomingByType: { release: manyReleases },
     snapshotId: 'snap-120',
   });
-  assert.deepEqual(fullBatch.chunks.map(c => ({ id: c.chunkId, idx: c.chunkIndex, len: c.rows.length })), [
-    { id: 'snap-120:release:0', idx: 0, len: 50 },
-    { id: 'snap-120:release:1', idx: 1, len: 50 },
-    { id: 'snap-120:release:2', idx: 2, len: 20 },
-  ]);
+  assert.deepEqual(
+    fullBatch.chunks.map(c => ({ id: c.chunkId, idx: c.chunkIndex, len: c.rows.length })),
+    [
+      { id: 'snap-120:release:0', idx: 0, len: 50 },
+      { id: 'snap-120:release:1', idx: 1, len: 50 },
+      { id: 'snap-120:release:2', idx: 2, len: 20 },
+    ],
+  );
 
   const completedChunk0 = new Set(manyReleases.slice(0, 50).map(r => `releaseId=${r.releaseId}`));
   const retryAfterChunk0 = prepareModuleIngestionBatch({
@@ -116,10 +119,13 @@ test('Finding #7: canonical pilot fixture passes closed source contract 10/10 Aj
   assert.equal(retryAfterChunk0.counts.new, 70);
   assert.equal(retryAfterChunk0.counts.unchanged, 50);
   // Chunk 0 is NOT renumbered/reused for rows 51..100 — chunk 1 and chunk 2 keep their exact IDs & indices!
-  assert.deepEqual(retryAfterChunk0.chunks.map(c => ({ id: c.chunkId, idx: c.chunkIndex, len: c.rows.length })), [
-    { id: 'snap-120:release:1', idx: 1, len: 50 },
-    { id: 'snap-120:release:2', idx: 2, len: 20 },
-  ]);
+  assert.deepEqual(
+    retryAfterChunk0.chunks.map(c => ({ id: c.chunkId, idx: c.chunkIndex, len: c.rows.length })),
+    [
+      { id: 'snap-120:release:1', idx: 1, len: 50 },
+      { id: 'snap-120:release:2', idx: 2, len: 20 },
+    ],
+  );
   assert.ok(retryAfterChunk0.chunks.every(c => c.rows.length <= MAX_INGESTION_CHUNK_SIZE));
 });
 
@@ -130,7 +136,10 @@ test('prepareModuleIngestionBatch enforces normalization, referential integrity,
     ...baseDraft,
     types: baseDraft.types.map(t =>
       t.name === 'release'
-        ? { ...t, fields: [...t.fields, { name: 'notes', kind: 'text' as const, maxLength: 500, description: 'Owner notes' }] }
+        ? {
+            ...t,
+            fields: [...t.fields, { name: 'notes', kind: 'text' as const, maxLength: 500, description: 'Owner notes' }],
+          }
         : t,
     ),
   };
@@ -265,7 +274,11 @@ test('prepareModuleIngestionBatch enforces normalization, referential integrity,
           batchSize: 1,
           peakDeviceMemoryGiB: 6.2,
           decodeTokensPerSecond: 42,
-          source: { kind: 'measurement', uri: 'https://example.org/models/pine-8b', observedAt: '2026-10-15T12:00:00Z' },
+          source: {
+            kind: 'measurement',
+            uri: 'https://example.org/models/pine-8b',
+            observedAt: '2026-10-15T12:00:00Z',
+          },
         },
         // Dependent runtime referencing failed artifact -> BLOCKED_BY_FAILED_DEPENDENCY!
         {
@@ -280,7 +293,11 @@ test('prepareModuleIngestionBatch enforces normalization, referential integrity,
           batchSize: 1,
           peakDeviceMemoryGiB: 9.8,
           decodeTokensPerSecond: 25,
-          source: { kind: 'measurement', uri: 'https://example.org/models/pine-8b', observedAt: '2026-10-15T12:00:00Z' },
+          source: {
+            kind: 'measurement',
+            uri: 'https://example.org/models/pine-8b',
+            observedAt: '2026-10-15T12:00:00Z',
+          },
         },
         // Missing all quantities -> fails require_any_of!
         {
@@ -350,7 +367,9 @@ test('prepareModuleIngestionBatch enforces normalization, referential integrity,
   assert.deepEqual(batch.rollbackOrder, [...batch.layerOrder].reverse());
 
   assert.equal(batch.deduplicatedCount, 1);
-  const rel0Row = batch.rowsByType.release.find(r => r.normalized?.releaseId === openWeightFixture.release[0].releaseId)!;
+  const rel0Row = batch.rowsByType.release.find(
+    r => r.normalized?.releaseId === openWeightFixture.release[0].releaseId,
+  )!;
   assert.equal(rel0Row.status, 'unchanged');
   assert.equal(rel0Row.normalized?.notes, 'Great local coding assistant on MacBook');
 
@@ -367,7 +386,9 @@ test('prepareModuleIngestionBatch enforces normalization, referential integrity,
   assert.equal(conflicts.length, 2);
   assert.ok(conflicts.every(c => c.status === 'rejected' && c.issues.some(i => i.code === 'CONFLICTING_DUPLICATE_ID')));
 
-  const correctedArt = batch.rowsByType.artifact.find(r => r.normalized?.artifactId === openWeightFixture.artifact[0].artifactId)!;
+  const correctedArt = batch.rowsByType.artifact.find(
+    r => r.normalized?.artifactId === openWeightFixture.artifact[0].artifactId,
+  )!;
   assert.equal(correctedArt.status, 'changed');
   assert.equal(correctedArt.conflictCheckRequired, true);
   assert.ok(correctedArt.fieldDiffs?.some(d => d.field === 'sizeBytes' && d.after === 3_150_000_000));
@@ -380,10 +401,22 @@ test('prepareModuleIngestionBatch enforces normalization, referential integrity,
   assert.equal(blockedRuntime.status, 'unlinked');
   assert.ok(blockedRuntime.issues.some(i => i.code === 'BLOCKED_BY_FAILED_DEPENDENCY'));
   assert.equal(batch.rowsByType.runtime.find(r => r.normalized?.runId === 'rt-pine-q4-m3')!.status, 'new');
-  assert.ok(batch.rowsByType.runtime.find(r => r.normalized?.runId === 'rt-empty-quantities')!.issues.some(i => i.code === 'CONDITIONAL_RULE_FAILED'));
+  assert.ok(
+    batch.rowsByType.runtime
+      .find(r => r.normalized?.runId === 'rt-empty-quantities')!
+      .issues.some(i => i.code === 'CONDITIONAL_RULE_FAILED'),
+  );
 
-  assert.ok(batch.rowsByType.benchmark.find(r => r.normalized?.resultId === 'bench-invalid-pct')!.issues.some(i => i.code === 'CONDITIONAL_RULE_FAILED'));
-  assert.ok(batch.rowsByType.benchmark.find(r => r.normalized?.resultId === 'bench-cross-release')!.issues.some(i => i.code === 'CROSS_PARENT_MISMATCH'));
+  assert.ok(
+    batch.rowsByType.benchmark
+      .find(r => r.normalized?.resultId === 'bench-invalid-pct')!
+      .issues.some(i => i.code === 'CONDITIONAL_RULE_FAILED'),
+  );
+  assert.ok(
+    batch.rowsByType.benchmark
+      .find(r => r.normalized?.resultId === 'bench-cross-release')!
+      .issues.some(i => i.code === 'CROSS_PARENT_MISMATCH'),
+  );
   assert.ok(batch.rowsByType.ranking[0].issues.some(i => i.code === 'RANK_EXCEEDS_COHORT'));
 
   // Stale-source notice preserves existing private record cleanly without injecting undeclared keys into closed source!
@@ -402,10 +435,22 @@ test('compareModelCatalog preserves closed source.uri citations and handles mult
     rankings: openWeightFixture.ranking,
   });
   assert.equal(pilotView.releases.length, openWeightFixture.release.length);
-  assert.ok(pilotView.releases.every(r => r.sourceUrl?.startsWith('https://')), 'preserves source.uri citations on releases');
-  assert.ok(pilotView.benchmarkProtocols.every(p => p.entries.every(e => e.sourceUrl?.startsWith('https://'))), 'preserves source.uri citations on benchmarks');
-  assert.ok(pilotView.runtimes.qualifying.every(r => r.sourceUrl?.startsWith('https://')), 'preserves source.uri citations on runtimes');
-  assert.ok(pilotView.rankingSnapshots.every(s => s.entries.every(e => e.sourceUrl?.startsWith('https://'))), 'preserves source.uri citations on rankings');
+  assert.ok(
+    pilotView.releases.every(r => r.sourceUrl?.startsWith('https://')),
+    'preserves source.uri citations on releases',
+  );
+  assert.ok(
+    pilotView.benchmarkProtocols.every(p => p.entries.every(e => e.sourceUrl?.startsWith('https://'))),
+    'preserves source.uri citations on benchmarks',
+  );
+  assert.ok(
+    pilotView.runtimes.qualifying.every(r => r.sourceUrl?.startsWith('https://')),
+    'preserves source.uri citations on runtimes',
+  );
+  assert.ok(
+    pilotView.rankingSnapshots.every(s => s.entries.every(e => e.sourceUrl?.startsWith('https://'))),
+    'preserves source.uri citations on rankings',
+  );
 });
 
 test('Finding #8: host RAM never satisfies device memory filter, selected artifact filters benchmarks & separates release-only rows, and evaluator distinguishes protocol groups independently of reportKind', () => {
@@ -558,7 +603,11 @@ test('Finding #8: host RAM never satisfies device memory filter, selected artifa
   assert.equal(qualGpu.deviceCount, 1);
   assert.equal(qualGpu.contextTokens, 8192);
   assert.equal(qualGpu.batchSize, 4);
-  assert.ok(view6GiBAll.runtimes.overBudget.some(r => r.runId === 'rt-gpu-12gib' && r.deviceCount === 2 && r.contextTokens === 16384 && r.batchSize === 8));
+  assert.ok(
+    view6GiBAll.runtimes.overBudget.some(
+      r => r.runId === 'rt-gpu-12gib' && r.deviceCount === 2 && r.contextTokens === 16384 && r.batchSize === 8,
+    ),
+  );
 
   // Budget change (6 GiB -> 16 GiB) updates qualifying vs overBudget cleanly without mutating inputs.
   const view16GiB = compareModelCatalog(allRecords, { maxDeviceMemoryGiB: 16 });
@@ -577,10 +626,16 @@ test('Finding #8: host RAM never satisfies device memory filter, selected artifa
 
   // Requirement 2: Selecting Orchid Q8 excludes Q4 benchmark AND separates release-only benchmark!
   const allArtifactBenchIds = viewSelectedQ8.benchmarkProtocols.flatMap(p => p.entries.map(e => e.resultId));
-  assert.ok(!allArtifactBenchIds.includes('bench-q4-eval-a'), 'Q4 benchmark must be excluded when Q8 artifact is selected');
+  assert.ok(
+    !allArtifactBenchIds.includes('bench-q4-eval-a'),
+    'Q4 benchmark must be excluded when Q8 artifact is selected',
+  );
   assert.ok(allArtifactBenchIds.includes('bench-q8-eval-a'));
   assert.ok(allArtifactBenchIds.includes('bench-q8-eval-b'));
-  assert.ok(!allArtifactBenchIds.includes('bench-release-only'), 'release-only benchmark must be kept separate from artifact-scoped entries');
+  assert.ok(
+    !allArtifactBenchIds.includes('bench-release-only'),
+    'release-only benchmark must be kept separate from artifact-scoped entries',
+  );
 
   // Requirement 3: Two different evaluators both with reportKind: 'independent' produce TWO distinct protocol groups!
   const alphaGroup = viewSelectedQ8.benchmarkProtocols.find(p => p.evaluator === 'EvalHarness-Alpha');
@@ -596,7 +651,10 @@ test('Finding #8: host RAM never satisfies device memory filter, selected artifa
 
   // Dated rankings remain separate by snapshot date.
   assert.equal(viewSelectedQ8.rankingSnapshots.length, 2);
-  assert.deepEqual(viewSelectedQ8.rankingSnapshots.map(s => s.asOf), ['2026-11-01', '2026-10-01']);
+  assert.deepEqual(
+    viewSelectedQ8.rankingSnapshots.map(s => s.asOf),
+    ['2026-11-01', '2026-10-01'],
+  );
 
   // Recheck #8: artifactFormat filter excludes benchmarks tied to non-matching formats (e.g. GGUF excluded when selecting safetensors).
   const orchidSafetensors = {
@@ -624,5 +682,9 @@ test('Finding #8: host RAM never satisfies device memory filter, selected artifa
     { artifactFormat: 'safetensors' },
   );
   const safetensorsBenchIds = viewSafetensors.benchmarkProtocols.flatMap(p => p.entries.map(e => e.resultId));
-  assert.deepEqual(safetensorsBenchIds, ['bench-safetensors-only'], 'GGUF benchmarks must be excluded when filtering for safetensors');
+  assert.deepEqual(
+    safetensorsBenchIds,
+    ['bench-safetensors-only'],
+    'GGUF benchmarks must be excluded when filtering for safetensors',
+  );
 });

@@ -1,10 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  computePurgePreview,
-  PURGE_PLAN_ALGORITHM,
-  purgeTargetDigest,
-} from '@briand/shared/purge-plan';
+import { computePurgePreview, PURGE_PLAN_ALGORITHM, purgeTargetDigest } from '@briand/shared/purge-plan';
 import { FleetLedger } from './fleet-ledger.js';
 import { legacyProposal, seedLegacyWorker } from './test-support/legacy-workers.js';
 import { CloudCoordinator } from './cloud-coordinator.js';
@@ -155,14 +151,16 @@ test('CloudCoordinator.purgeForgetSetFromWorkers scrubs matching legacy proposal
       workerDid: 'did:dht:worker-alpha-01',
       name: 'Worker Alpha',
       role: 'Research Worker',
-      proposals: [legacyProposal({
-        proposalId: 'prop-alpha',
-        workerDid: 'did:dht:worker-alpha-01',
-        slotIndex: 1,
-        title: 'Remodel plan',
-        summary: 'Remodel budget is $5,000.',
-        sourceRecordIds: ['claim-c1'],
-      })],
+      proposals: [
+        legacyProposal({
+          proposalId: 'prop-alpha',
+          workerDid: 'did:dht:worker-alpha-01',
+          slotIndex: 1,
+          title: 'Remodel plan',
+          summary: 'Remodel budget is $5,000.',
+          sourceRecordIds: ['claim-c1'],
+        }),
+      ],
     });
     seedLegacyWorker(coordinator, fleetLedger, {
       accountId,
@@ -170,14 +168,16 @@ test('CloudCoordinator.purgeForgetSetFromWorkers scrubs matching legacy proposal
       workerDid: 'did:dht:worker-beta-02',
       name: 'Worker Beta',
       role: 'Comparison Worker',
-      proposals: [legacyProposal({
-        proposalId: 'prop-beta',
-        workerDid: 'did:dht:worker-beta-02',
-        slotIndex: 2,
-        title: 'Remodel plan',
-        summary: 'Remodel budget is $8,000.',
-        sourceRecordIds: ['claim-c2'],
-      })],
+      proposals: [
+        legacyProposal({
+          proposalId: 'prop-beta',
+          workerDid: 'did:dht:worker-beta-02',
+          slotIndex: 2,
+          title: 'Remodel plan',
+          summary: 'Remodel budget is $8,000.',
+          sourceRecordIds: ['claim-c2'],
+        }),
+      ],
     });
 
     const purged = coordinator.purgeForgetSetFromWorkers(accountId, {

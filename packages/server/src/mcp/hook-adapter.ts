@@ -24,12 +24,7 @@ import {
 import { StringDecoder } from 'node:string_decoder';
 import type { MemoryMcpServer } from './mcp-server.js';
 
-export type LifecycleHookEvent =
-  | 'SessionStart'
-  | 'UserPromptSubmit'
-  | 'Stop'
-  | 'PreCompact'
-  | 'SessionEnd';
+export type LifecycleHookEvent = 'SessionStart' | 'UserPromptSubmit' | 'Stop' | 'PreCompact' | 'SessionEnd';
 
 export { MEMORY_CONTEXT_OPEN_TAG, MEMORY_CONTEXT_CLOSE_TAG };
 const MAX_HOOK_STDIN_BYTES = 65_536;
@@ -96,20 +91,26 @@ export function computeMemoryContextDigest(text: string): string {
   return createHash('sha256').update(`enbox:mcp-hook-context:v1\0${text.trim()}`).digest('hex');
 }
 
-export function computeScopedRecallCacheKey(
-  scope: RecallCacheScope,
-  queryDigest: string,
-): string | undefined {
+export function computeScopedRecallCacheKey(scope: RecallCacheScope, queryDigest: string): string | undefined {
   const owner = scope.ownerDid.trim();
   const entry = scope.connectorEntryId.trim();
   const workspace = scope.workspacePath.trim();
   const digest = queryDigest.trim();
-  if (!owner || !entry || !Number.isInteger(scope.grantGeneration) || scope.grantGeneration < 0 || !workspace || !digest) {
+  if (
+    !owner ||
+    !entry ||
+    !Number.isInteger(scope.grantGeneration) ||
+    scope.grantGeneration < 0 ||
+    !workspace ||
+    !digest
+  ) {
     return undefined;
   }
   const normalizedWorkspace = resolve(workspace);
   return createHash('sha256')
-    .update(`briand:hook-recall-cache:v1\0${owner}\0${entry}\0${scope.grantGeneration}\0${normalizedWorkspace}\0${digest}`)
+    .update(
+      `briand:hook-recall-cache:v1\0${owner}\0${entry}\0${scope.grantGeneration}\0${normalizedWorkspace}\0${digest}`,
+    )
     .digest('hex');
 }
 
@@ -120,7 +121,9 @@ export class InMemoryHookStateStore implements HookStateBackend {
 
   getSession(sessionId: string): HookSessionState | undefined {
     const existing = this.sessions.get(sessionId);
-    return existing ? { ...existing, capturedDigests: existing.capturedDigests ? [...existing.capturedDigests] : undefined } : undefined;
+    return existing
+      ? { ...existing, capturedDigests: existing.capturedDigests ? [...existing.capturedDigests] : undefined }
+      : undefined;
   }
 
   setSession(sessionId: string, state: HookSessionState): void {
@@ -202,7 +205,9 @@ export class FileHookStateStore implements HookStateBackend {
       ...state,
       capturedDigests: state.capturedDigests ? state.capturedDigests.slice(-MAX_CAPTURED_DIGESTS) : undefined,
     };
-    const entries = Object.entries(all).sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0)).slice(0, 200);
+    const entries = Object.entries(all)
+      .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      .slice(0, 200);
     this.writeSecureJson(this.statePath, Object.fromEntries(entries));
   }
 
@@ -375,16 +380,8 @@ export function parseBoundedHookStdin(raw: string, maxBytes = MAX_HOOK_STDIN_BYT
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const rawEvent = String(parsed.hook_event_name ?? parsed.event ?? '').trim();
-    const validEvents: LifecycleHookEvent[] = [
-      'SessionStart',
-      'UserPromptSubmit',
-      'Stop',
-      'PreCompact',
-      'SessionEnd',
-    ];
-    const event = validEvents.includes(rawEvent as LifecycleHookEvent)
-      ? (rawEvent as LifecycleHookEvent)
-      : undefined;
+    const validEvents: LifecycleHookEvent[] = ['SessionStart', 'UserPromptSubmit', 'Stop', 'PreCompact', 'SessionEnd'];
+    const event = validEvents.includes(rawEvent as LifecycleHookEvent) ? (rawEvent as LifecycleHookEvent) : undefined;
     const sessionId =
       typeof parsed.session_id === 'string' && parsed.session_id.trim()
         ? parsed.session_id.trim().slice(0, 160)
@@ -397,10 +394,7 @@ export function parseBoundedHookStdin(raw: string, maxBytes = MAX_HOOK_STDIN_BYT
         : typeof parsed.eventId === 'string' && parsed.eventId.trim()
           ? parsed.eventId.trim().slice(0, 120)
           : undefined;
-    const cwd =
-      typeof parsed.cwd === 'string' && parsed.cwd.trim()
-        ? parsed.cwd.trim().slice(0, 1024)
-        : undefined;
+    const cwd = typeof parsed.cwd === 'string' && parsed.cwd.trim() ? parsed.cwd.trim().slice(0, 1024) : undefined;
     const prompt =
       typeof parsed.prompt === 'string'
         ? parsed.prompt.slice(0, 32_000)
@@ -482,7 +476,11 @@ function buildHookProfileLine(profile: HookRecallContextExtras['profile']): stri
   if (!profile || !profile.exists) return undefined;
   const clean = (val: unknown, max: number): string | undefined => {
     if (typeof val !== 'string') return undefined;
-    const flat = val.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+    const flat = val
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+      .replace(/[<>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!flat) return undefined;
     return flat.length <= max ? flat : `${flat.slice(0, max - 1).trimEnd()}…`;
   };
@@ -513,8 +511,16 @@ function buildHookCollectionsLine(collections: HookRecallContextExtras['authoriz
   const items: string[] = [];
   for (const col of collections) {
     if (!col || typeof col.label !== 'string' || typeof col.uri !== 'string') continue;
-    const label = col.label.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
-    const uri = col.uri.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+    const label = col.label
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+      .replace(/[<>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const uri = col.uri
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+      .replace(/[<>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!label || !uri) continue;
     items.push(`${label} (${uri})`);
     if (items.length >= 12) break;
@@ -557,11 +563,7 @@ export function formatInjectedMemoryContext(
 
   const inner = [openTag, ...bodyLines, closeTag].join('\n');
   const digest = computeMemoryContextDigest(inner);
-  const block = [
-    `${MEMORY_CONTEXT_OPEN_TAG} digest="${digest}" -->`,
-    inner,
-    MEMORY_CONTEXT_CLOSE_TAG,
-  ].join('\n');
+  const block = [`${MEMORY_CONTEXT_OPEN_TAG} digest="${digest}" -->`, inner, MEMORY_CONTEXT_CLOSE_TAG].join('\n');
   return { block, digest };
 }
 
@@ -710,15 +712,11 @@ export async function runLifecycleHook(
       const coreMemories = Array.isArray(recalled.coreContext)
         ? (recalled.coreContext as Array<{ id: string; content: string; kind?: string }>)
         : [];
-      const memories =
-        rawMemories.length > 0
-          ? rawMemories
-          : input.event === 'SessionStart'
-            ? coreMemories
-            : [];
-      const profile = recalled.profile && typeof recalled.profile === 'object' && !Array.isArray(recalled.profile)
-        ? (recalled.profile as HookRecallContextExtras['profile'])
-        : undefined;
+      const memories = rawMemories.length > 0 ? rawMemories : input.event === 'SessionStart' ? coreMemories : [];
+      const profile =
+        recalled.profile && typeof recalled.profile === 'object' && !Array.isArray(recalled.profile)
+          ? (recalled.profile as HookRecallContextExtras['profile'])
+          : undefined;
       const authorizedCollections = Array.isArray(recalled.authorizedCollections)
         ? (recalled.authorizedCollections as Array<{ uri: string; label: string }>)
         : [];

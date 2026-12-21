@@ -9,7 +9,7 @@ test('mapWithConcurrency preserves output ordering and enforces concurrency limi
   const inputs = Array.from({ length: 20 }, (_, i) => i);
   let active = 0;
   let peak = 0;
-  const outputs = await mapWithConcurrency(inputs, 4, async (value) => {
+  const outputs = await mapWithConcurrency(inputs, 4, async value => {
     active++;
     peak = Math.max(peak, active);
     try {
@@ -22,7 +22,10 @@ test('mapWithConcurrency preserves output ordering and enforces concurrency limi
   });
 
   assert.ok(peak <= 4 && peak >= 2, `expected bounded peak <= 4, got ${peak}`);
-  assert.deepEqual(outputs, inputs.map(i => i * 2));
+  assert.deepEqual(
+    outputs,
+    inputs.map(i => i * 2),
+  );
 });
 
 test('paceBrowserRpcClient caps concurrent in-flight requests and avoids double-wrapping', async () => {

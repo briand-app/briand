@@ -1,15 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
-import {
-  generateEd25519KeyPair,
-  signWorkerProposal,
-  toBase64Url,
-  unsealWorkerIdentityInMachine,
-  type SealedWorkerVaultEnvelope,
-} from '@briand/shared/capability-contract';
+import { generateEd25519KeyPair, signWorkerProposal, toBase64Url } from '@briand/shared/capability-contract';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { protocolPaths } from '@briand/shared/record-schema';
-import { FLEET_TIERS } from '@briand/shared/fleet-tiers';
 import { mockBrowserData } from './browser-data-mock';
 
 const ts = '2026-11-11T12:00:00.000Z';
@@ -42,10 +35,7 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals, saves & d
       clientId: 'cimd-claude.ai-11223344',
       displayName: 'Claude',
       verifiedOrigin: 'https://claude.ai',
-      allowedProtocols: [
-        ASSISTANT_PROTOCOL_URI,
-        'https://enbox.id/protocols/home-inventory/v1',
-      ],
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI, 'https://enbox.id/protocols/home-inventory/v1'],
       allowedMemoryScopes: ['decision', 'preference', 'fact'],
       allowedCapabilities: ['inference', 'validator'],
       fidesPolicy: { allowWithPrivateDwnTaint: true, taintAdded: ['untrusted-external'] },
@@ -194,8 +184,24 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals, saves & d
         });
       }
       if (path === '/__dwn-test/protocols/home-inventory' && method === 'GET') {
-        return json({ protocol: { id: 'home-inventory', authorized: inventoryApprovals > 1, writable: inventoryApprovals > 1, installed: inventoryApprovals > 1 ? true : null,
-          paths: [{ path: 'item', supported: true, schema: { type: 'object', properties: { name: { type: 'string' }, room: { type: 'string' }, valueUsd: { type: 'number' } } } }] } });
+        return json({
+          protocol: {
+            id: 'home-inventory',
+            authorized: inventoryApprovals > 1,
+            writable: inventoryApprovals > 1,
+            installed: inventoryApprovals > 1 ? true : null,
+            paths: [
+              {
+                path: 'item',
+                supported: true,
+                schema: {
+                  type: 'object',
+                  properties: { name: { type: 'string' }, room: { type: 'string' }, valueUsd: { type: 'number' } },
+                },
+              },
+            ],
+          },
+        });
       }
       if (path === '/__dwn-test/protocols/home-inventory/authorize' && method === 'POST') {
         inventoryApprovals++;
@@ -311,9 +317,7 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals, saves & d
   await expect(confirmCard).toHaveCount(0);
 
   expect(records.memory).toHaveLength(1);
-  expect(records.memory[0].content).toBe(
-    'Adopt per-user Fly Machines with bubblewrap isolation for worker execution.',
-  );
+  expect(records.memory[0].content).toBe('Adopt per-user Fly Machines with bubblewrap isolation for worker execution.');
   expect(records.memory[0].status).toBe('confirmed');
   expect(records.memory[0].originClass).toBe('agent');
   expect(proposalVerdicts).toEqual([
@@ -326,9 +330,7 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals, saves & d
 
   // 2. Dismiss second server-staged MCP proposal -> never writes to browser DWN
   const dismissCard = panel.getByTestId('suggestion-card-mem-staged-dismiss-2');
-  await expect(dismissCard).toContainText(
-    'Store plaintext worker private keys in shared gateway memory.',
-  );
+  await expect(dismissCard).toContainText('Store plaintext worker private keys in shared gateway memory.');
   await dismissCard.getByRole('button', { name: 'Dismiss' }).click();
   await expect(dismissCard).toHaveCount(0);
 
@@ -406,7 +408,14 @@ test('Unified InboxPanel aggregates worker proposals, connector suggestions, mod
 }) => {
   await mockBrowserData(page, { connected: true, bitemporal: true });
   const tasks = PROTOCOL_CATALOG.find(bundle => bundle.id === 'tasks')!;
-  const taskModule = { ...tasks, protocol: tasks.definition.module, authorized: true, writable: true, installed: true, paths: protocolPaths(tasks) };
+  const taskModule = {
+    ...tasks,
+    protocol: tasks.definition.module,
+    authorized: true,
+    writable: true,
+    installed: true,
+    paths: protocolPaths(tasks),
+  };
 
   // Mint a real self-certifying did:jwk worker identity so BrowserWorkersClient verifies Ed25519 signatures end-to-end
   const workerKeys = await generateEd25519KeyPair();
@@ -688,10 +697,15 @@ test('Unified InboxPanel aggregates worker proposals, connector suggestions, mod
 
   // Sidebar live Inbox badge reflects all 5 pending items (3 worker + 1 connector + 1 module draft)
   await expect(page.getByTestId('sidebar-inbox-count')).toHaveText('5');
-  await page.locator('.sidebar').getByRole('button', { name: /^Inbox/ }).click();
+  await page
+    .locator('.sidebar')
+    .getByRole('button', { name: /^Inbox/ })
+    .click();
 
   // Remote items open the connected-tools section automatically.
-  await expect(page.locator('details.legacy-review', { hasText: 'From connected tools and earlier sessions' })).toHaveAttribute('open', '');
+  await expect(
+    page.locator('details.legacy-review', { hasText: 'From connected tools and earlier sessions' }),
+  ).toHaveAttribute('open', '');
   const inbox = page.getByRole('region', { name: 'Review Inbox' });
   await expect(inbox).toBeVisible();
   await expect(inbox.getByRole('tab', { name: 'All (5)' })).toBeVisible();
@@ -744,7 +758,9 @@ test('Unified InboxPanel aggregates worker proposals, connector suggestions, mod
 
   // Dismissing the forged proposal (never written to the vault) empties the queue, so its section goes away
   await forgedCard.getByRole('button', { name: 'Done / Dismiss' }).click();
-  await expect(page.locator('details.legacy-review', { hasText: 'From connected tools and earlier sessions' })).toHaveCount(0);
+  await expect(
+    page.locator('details.legacy-review', { hasText: 'From connected tools and earlier sessions' }),
+  ).toHaveCount(0);
   expect(workerProposals.find(p => p.proposalId === 'wp-forged-0')?.status).toBe('rejected');
   expect(records.memory.some(m => m.content === forgedWorkerData.content)).toBe(false);
 });

@@ -3,13 +3,17 @@
  * delegated DWN record scans, session search, and MCP search projections.
  */
 export function tokenizeSearchQuery(query: string): string[] {
-  const trimmed = String(query ?? '').trim().toLowerCase();
+  const trimmed = String(query ?? '')
+    .trim()
+    .toLowerCase();
   if (!trimmed || trimmed === '*' || trimmed === 'all') return [];
   return [...new Set(trimmed.split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
 }
 
 export function matchesSearchQuery(query: string, haystacks: readonly string[]): boolean {
-  const q = String(query ?? '').trim().toLowerCase();
+  const q = String(query ?? '')
+    .trim()
+    .toLowerCase();
   if (!q || q === '*' || q === 'all') return true;
   const combined = haystacks.join(' ').toLowerCase();
   if (combined.includes(q)) return true;
@@ -19,7 +23,9 @@ export function matchesSearchQuery(query: string, haystacks: readonly string[]):
 }
 
 export function findSearchMatchOffset(query: string, text: string): number {
-  const q = String(query ?? '').trim().toLowerCase();
+  const q = String(query ?? '')
+    .trim()
+    .toLowerCase();
   if (!q || q === '*' || q === 'all') return -1;
   const lower = String(text ?? '').toLowerCase();
   const exactIdx = lower.indexOf(q);

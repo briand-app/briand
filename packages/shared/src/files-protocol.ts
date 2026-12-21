@@ -4,12 +4,7 @@ import { isRecord, type ProtocolBundle } from './record-schema.js';
 export const FILES_PROTOCOL_URI = 'https://enbox.id/modules/files/v1';
 
 /** Only safe raster image MIME types may render inline in `<img>` elements; SVG, HTML, PDF, and all other files must download only. */
-export const SAFE_INLINE_IMAGE_MIMES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/gif',
-]);
+export const SAFE_INLINE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 export function isSafeInlineImageMime(mediaType?: string): boolean {
   if (!mediaType) return false;
@@ -32,7 +27,8 @@ export interface PortableFileRef {
   sha256: string;
 }
 
-const FILE_LINK_FIELD_RE = /^(?:sources|files|file|attachments?|documents?|receiptFile|documentFile|geometryFile|photos?|images?|scans?|evidence|manuals?)$/i;
+const FILE_LINK_FIELD_RE =
+  /^(?:sources|files|file|attachments?|documents?|receiptFile|documentFile|geometryFile|photos?|images?|scans?|evidence|manuals?)$/i;
 
 /**
  * Detect whether a module's JSON Schemas declare file/evidence `RecordReference` links
@@ -42,17 +38,29 @@ export function moduleUsesFileLinks(bundle: Pick<ProtocolBundle, 'schemas'>): bo
   const visit = (node: unknown, fieldName: string | undefined, depth: number): boolean => {
     if (depth > 14 || !node || typeof node !== 'object') return false;
     const obj = node as Record<string, unknown>;
-    if (typeof obj.description === 'string' && /files\/v1|file record|uploaded file|receipt image|document scan/i.test(obj.description)) {
+    if (
+      typeof obj.description === 'string' &&
+      /files\/v1|file record|uploaded file|receipt image|document scan/i.test(obj.description)
+    ) {
       return true;
     }
     if (isRecord(obj.properties) && Object.hasOwn(obj.properties, 'recordId')) {
       if (fieldName && FILE_LINK_FIELD_RE.test(fieldName)) return true;
       const modProp = obj.properties.moduleUri;
-      if (isRecord(modProp) && (modProp.const === FILES_PROTOCOL_URI || (Array.isArray(modProp.enum) && modProp.enum.includes(FILES_PROTOCOL_URI)))) {
+      if (
+        isRecord(modProp) &&
+        (modProp.const === FILES_PROTOCOL_URI ||
+          (Array.isArray(modProp.enum) && modProp.enum.includes(FILES_PROTOCOL_URI)))
+      ) {
         return true;
       }
     }
-    if (typeof obj.$ref === 'string' && /RecordReference/i.test(obj.$ref) && fieldName && FILE_LINK_FIELD_RE.test(fieldName)) {
+    if (
+      typeof obj.$ref === 'string' &&
+      /RecordReference/i.test(obj.$ref) &&
+      fieldName &&
+      FILE_LINK_FIELD_RE.test(fieldName)
+    ) {
       return true;
     }
     if (isRecord(obj.properties)) {
@@ -99,10 +107,7 @@ function isRecordReferenceNode(node: unknown, fieldName: string): boolean {
  * Checks whether `fieldName` on a target record JSON Schema is a schema-approved
  * `RecordReference` field eligible for linking an owner-approved Enbox File.
  */
-export function schemaAllowsFileReference(
-  schema: unknown,
-  fieldName: string,
-): { allowed: boolean; isArray: boolean } {
+export function schemaAllowsFileReference(schema: unknown, fieldName: string): { allowed: boolean; isArray: boolean } {
   if (!fieldName || !isRecord(schema) || !isRecord(schema.properties)) {
     return { allowed: false, isArray: false };
   }

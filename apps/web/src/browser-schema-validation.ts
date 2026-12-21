@@ -1,7 +1,15 @@
 import type { JsonSchema } from '@briand/shared/record-schema';
 
-export type SchemaResult = { valid: boolean; errors: { instancePath: string; keyword: string; params: Record<string, any>; message?: string }[] };
-export type SchemaValidator = (schema: JsonSchema, schemas: Record<string, JsonSchema>, value?: unknown, validateOnly?: boolean) => Promise<SchemaResult>;
+export type SchemaResult = {
+  valid: boolean;
+  errors: { instancePath: string; keyword: string; params: Record<string, any>; message?: string }[];
+};
+export type SchemaValidator = (
+  schema: JsonSchema,
+  schemas: Record<string, JsonSchema>,
+  value?: unknown,
+  validateOnly?: boolean,
+) => Promise<SchemaResult>;
 let running = 0;
 /** User schemas execute in a disposable Worker, never the browser UI thread. */
 export const validateBrowserSchema: SchemaValidator = async (schema, schemas, value, validateOnly = false) => {
@@ -22,7 +30,10 @@ export const validateBrowserSchema: SchemaValidator = async (schema, schemas, va
         if (result?.ready) {
           clearTimeout(bootTimer);
           execTimer = setTimeout(
-            () => reject(new Error('This schema exceeded the validation time limit. Simplify its patterns or constraints.')),
+            () =>
+              reject(
+                new Error('This schema exceeded the validation time limit. Simplify its patterns or constraints.'),
+              ),
             2000,
           );
           worker!.postMessage({ schema, schemas, value, validateOnly });
@@ -31,7 +42,13 @@ export const validateBrowserSchema: SchemaValidator = async (schema, schemas, va
         clearTimers();
         result.failure ? reject(new Error(result.failure)) : resolve(result);
       };
-      worker!.onerror = () => { clearTimers(); reject(new Error('Schema validation could not complete.')); };
+      worker!.onerror = () => {
+        clearTimers();
+        reject(new Error('Schema validation could not complete.'));
+      };
     });
-  } finally { worker?.terminate(); running--; }
+  } finally {
+    worker?.terminate();
+    running--;
+  }
 };

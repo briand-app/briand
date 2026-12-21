@@ -28,6 +28,8 @@
   "scripts": {
     "dev": "concurrently -k -n server,web \"bun run --filter @briand/server dev\" \"bun run --filter @briand/web dev\"",
     "check": "turbo run check && tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome format --write .",
     "build": "turbo run build",
     "build:web": "bun run --filter @briand/web build:pages",
     "start": "bun run --filter @briand/server start",
@@ -41,6 +43,7 @@
     "clean": "rm -rf apps/web/dist .turbo packages/*/.turbo apps/*/.turbo"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
     "@briand/microapp-runtime": "workspace:*",
     "@briand/modules": "workspace:*",
     "@briand/server": "workspace:*",

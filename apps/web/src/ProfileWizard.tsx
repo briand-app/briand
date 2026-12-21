@@ -30,15 +30,7 @@ import './background-workspace.css';
 
 type WizardStep = 1 | 2 | 3;
 
-type EditableField =
-  | 'displayName'
-  | 'realName'
-  | 'pronouns'
-  | 'tagline'
-  | 'bio'
-  | 'location'
-  | 'website'
-  | 'links';
+type EditableField = 'displayName' | 'realName' | 'pronouns' | 'tagline' | 'bio' | 'location' | 'website' | 'links';
 
 export type ProfileWizardProps = {
   ownerDid: string;
@@ -71,13 +63,7 @@ function validateSelectedImage(file: File, maxBytes: number, label: string): str
   return null;
 }
 
-export default function ProfileWizard({
-  ownerDid,
-  mode,
-  initialProfile,
-  onSaved,
-  onClose,
-}: ProfileWizardProps) {
+export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved, onClose }: ProfileWizardProps) {
   const hydrating = initialProfile === null;
   const [step, setStep] = useState<WizardStep>(1);
 
@@ -90,9 +76,7 @@ export default function ProfileWizard({
   const [bio, setBio] = useState(() => initialProfile?.data.bio ?? '');
   const [location, setLocation] = useState(() => initialProfile?.data.location ?? '');
   const [website, setWebsite] = useState(() => initialProfile?.data.website ?? '');
-  const [links, setLinks] = useState<ProfileLinkItem[]>(() =>
-    initialProfile?.links?.map(item => ({ ...item })) ?? [],
-  );
+  const [links, setLinks] = useState<ProfileLinkItem[]>(() => initialProfile?.links?.map(item => ({ ...item })) ?? []);
   const [removedLinkIds, setRemovedLinkIds] = useState<string[]>([]);
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
   const [heroFile, setHeroFile] = useState<File | null>(null);
@@ -371,15 +355,12 @@ export default function ProfileWizard({
                 <div className="profile-preview-name-row">
                   <strong>{displayName.trim() || 'Your display name'}</strong>
                   {pronouns.trim() && <span className="pill muted">{pronouns.trim()}</span>}
-                  {isOnboardingPlaceholder &&
-                    displayName.trim() === initialProfile?.data.displayName?.trim() && (
-                      <span className="pill warn">Wallet default</span>
-                    )}
+                  {isOnboardingPlaceholder && displayName.trim() === initialProfile?.data.displayName?.trim() && (
+                    <span className="pill warn">Wallet default</span>
+                  )}
                 </div>
                 <p>
-                  {hydrating
-                    ? 'Loading your wallet profile…'
-                    : tagline.trim() || 'Add a short tagline or headline'}
+                  {hydrating ? 'Loading your wallet profile…' : tagline.trim() || 'Add a short tagline or headline'}
                 </p>
               </div>
             </div>
@@ -528,12 +509,7 @@ export default function ProfileWizard({
                       <Upload size={13} /> {avatarPreviewUrl ? 'Change photo' : 'Upload photo'}
                     </button>
                     {avatarFile && (
-                      <button
-                        type="button"
-                        className="text-button"
-                        disabled={busy}
-                        onClick={() => setAvatarFile(null)}
-                      >
+                      <button type="button" className="text-button" disabled={busy} onClick={() => setAvatarFile(null)}>
                         Undo
                       </button>
                     )}
@@ -590,12 +566,7 @@ export default function ProfileWizard({
                       <Upload size={13} /> {heroPreviewUrl ? 'Change banner' : 'Upload banner'}
                     </button>
                     {heroFile && (
-                      <button
-                        type="button"
-                        className="text-button"
-                        disabled={busy}
-                        onClick={() => setHeroFile(null)}
-                      >
+                      <button type="button" className="text-button" disabled={busy} onClick={() => setHeroFile(null)}>
                         Undo
                       </button>
                     )}
@@ -677,16 +648,10 @@ export default function ProfileWizard({
               <section className="wizard-section" aria-label="Profile links">
                 <div className="wizard-section-head">
                   <strong>
-                    <Link2 size={14} aria-hidden="true" /> Links{' '}
-                    <span className="wizard-optional">(optional)</span>
+                    <Link2 size={14} aria-hidden="true" /> Links <span className="wizard-optional">(optional)</span>
                   </strong>
                   {links.length < 8 && (
-                    <button
-                      type="button"
-                      className="text-button"
-                      disabled={busy}
-                      onClick={addLinkRow}
-                    >
+                    <button type="button" className="text-button" disabled={busy} onClick={addLinkRow}>
                       <Plus size={13} /> Add link
                     </button>
                   )}
@@ -737,16 +702,15 @@ export default function ProfileWizard({
                 <div>
                   <Globe size={14} aria-hidden="true" />
                   <span>
-                    <strong>Public on your Enbox Node:</strong> display name, pronouns, tagline, bio,
-                    location, website, photos, and links.
+                    <strong>Public on your Enbox Node:</strong> display name, pronouns, tagline, bio, location, website,
+                    photos, and links.
                   </span>
                 </div>
                 {realName.trim() && (
                   <div>
                     <Lock size={14} aria-hidden="true" />
                     <span>
-                      <strong>Private in Briand Memory:</strong> real name “{realName.trim()}” (never
-                      published).
+                      <strong>Private in Briand Memory:</strong> real name “{realName.trim()}” (never published).
                     </span>
                   </div>
                 )}
@@ -763,12 +727,7 @@ export default function ProfileWizard({
           )}
           <div className="app-creator-footer">
             {mode === 'onboarding' ? (
-              <button
-                type="button"
-                className="text-button"
-                disabled={busy}
-                onClick={() => void skipOnboarding()}
-              >
+              <button type="button" className="text-button" disabled={busy} onClick={() => void skipOnboarding()}>
                 Skip for now
               </button>
             ) : (
@@ -789,19 +748,11 @@ export default function ProfileWizard({
                 </button>
               )}
               {step < 3 ? (
-                <button
-                  type="submit"
-                  className="button primary"
-                  disabled={busy || (step === 1 && !canAdvance)}
-                >
+                <button type="submit" className="button primary" disabled={busy || (step === 1 && !canAdvance)}>
                   Continue <ArrowRight size={14} />
                 </button>
               ) : (
-                <button
-                  type="submit"
-                  className="button primary"
-                  disabled={busy || !canAdvance}
-                >
+                <button type="submit" className="button primary" disabled={busy || !canAdvance}>
                   {busy ? (
                     <>
                       <LoaderCircle size={14} className="spin" /> Saving profile…

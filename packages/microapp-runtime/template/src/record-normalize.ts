@@ -254,13 +254,7 @@ export function normalizeValue(
       if (raw === '' && !isRequired) continue;
 
       // Drop completely blank optional sub-objects (e.g. an untouched form section `{ value: '', unit: '' }`).
-      if (
-        !isRequired &&
-        raw &&
-        typeof raw === 'object' &&
-        !Array.isArray(raw) &&
-        isBlankFormValue(raw)
-      ) {
+      if (!isRequired && raw && typeof raw === 'object' && !Array.isArray(raw) && isBlankFormValue(raw)) {
         const childShape = collectObjectShape(childSchema, rootSchema, schemas);
         if (Object.keys(childShape.properties).length > 0 || childShape.required.size > 0 || !childSchema) {
           continue;
@@ -359,7 +353,13 @@ function splitKnownAndUnknown(
     if (!childSchema) {
       unknown[key] = entry;
     } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-      const nested = splitKnownAndUnknown(entry as Record<string, unknown>, childSchema, rootSchema, schemas, depth + 1);
+      const nested = splitKnownAndUnknown(
+        entry as Record<string, unknown>,
+        childSchema,
+        rootSchema,
+        schemas,
+        depth + 1,
+      );
       known[key] = nested.known;
       if (Object.keys(nested.unknown).length > 0) unknown[key] = nested.unknown;
     } else {
@@ -492,13 +492,16 @@ export async function validateBriandRefs(
     if (raw === undefined || raw === null) continue;
     const values = ref.array
       ? (Array.isArray(raw) ? raw : []).filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      : (typeof raw === 'string' && raw.trim().length > 0 ? [raw] : []);
+      : typeof raw === 'string' && raw.trim().length > 0
+        ? [raw]
+        : [];
     if (!values.length) continue;
 
     // Prevent trivial self-reference to the exact record being written when targetType === currentPath.
-    const selfId = currentPath && ref.targetType === currentPath && typeof data[ref.targetField] === 'string'
-      ? String(data[ref.targetField])
-      : undefined;
+    const selfId =
+      currentPath && ref.targetType === currentPath && typeof data[ref.targetField] === 'string'
+        ? String(data[ref.targetField])
+        : undefined;
 
     const cacheKey = `${ref.targetType}.${ref.targetField}`;
     let existing = cache.get(cacheKey);

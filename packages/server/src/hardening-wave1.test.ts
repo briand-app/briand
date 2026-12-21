@@ -41,14 +41,16 @@ async function establishAuthCookie(baseUrl: string, origin: string): Promise<{ c
   assert.equal(chRes.status, 200);
   const challenge = await chRes.json();
   const association = await syntheticAccountGrant(did);
-  const proof = await syntheticAccountProof(challenge, did, association, async (data) => sign(null, data, keys.privateKey));
+  const proof = await syntheticAccountProof(challenge, did, association, async data =>
+    sign(null, data, keys.privateKey),
+  );
   const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
     method: 'POST',
     headers: { Origin: origin, 'Content-Type': 'application/json' },
     body: JSON.stringify(proof),
   });
   assert.equal(sessRes.status, 200);
-  const setCookie = sessRes.headers.getSetCookie().find((v) => v.startsWith('enbox_inference_v2=')) ?? '';
+  const setCookie = sessRes.headers.getSetCookie().find(v => v.startsWith('enbox_inference_v2=')) ?? '';
   const cookie = setCookie.split(';')[0] ?? '';
   assert.ok(cookie);
   return { cookie, ownerDid: association.ownerDid };
@@ -77,15 +79,19 @@ test('injected adminRouter enforces CORS isolation and case-sensitive routing in
     entitlementLedger,
     inference: {
       model: 'fixture',
-      run: async () => { throw new Error('unused'); },
-      generate: async () => { throw new Error('unused'); },
+      run: async () => {
+        throw new Error('unused');
+      },
+      generate: async () => {
+        throw new Error('unused');
+      },
     },
     adminRouter: stubAdminRouter,
     adminOrigins: ['https://admin.example.test'],
   });
 
   const server = createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   try {
@@ -110,7 +116,7 @@ test('injected adminRouter enforces CORS isolation and case-sensitive routing in
     assert.equal(upperRes.status, 404);
     assert.equal(upperRes.headers.get('access-control-allow-origin'), null);
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>(resolve => server.close(() => resolve()));
     await coordinator.close();
     fleetLedger.close();
     usageLedger.close();
@@ -122,7 +128,9 @@ test('EntitlementError propagates intact across SafetyClassifier, GuardedInferen
   // 1. SafetyClassifier rethrows EntitlementError untouched
   const classifier = new SafetyClassifier({
     apiKey: 'k',
-    fetch: async () => { throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED'); },
+    fetch: async () => {
+      throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED');
+    },
   });
   await assert.rejects(
     () => classifier.check({ stage: 'input', content: 'hello' }),
@@ -132,11 +140,22 @@ test('EntitlementError propagates intact across SafetyClassifier, GuardedInferen
   // 2. GuardedInferenceProvider rethrows EntitlementError from both run() and generate()
   const rawProvider: InferenceProvider = {
     model: 'fixture',
-    run: async () => { throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED'); },
-    generate: async () => { throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED'); },
+    run: async () => {
+      throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED');
+    },
+    generate: async () => {
+      throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED');
+    },
   };
   const guarded = new GuardedInferenceProvider(rawProvider, {
-    check: async () => ({ allowed: true, categories: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: 'g', version: 'v', durationMs: 1 }),
+    check: async () => ({
+      allowed: true,
+      categories: [],
+      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+      model: 'g',
+      version: 'v',
+      durationMs: 1,
+    }),
   });
   await assert.rejects(
     () => guarded.run({ messages: [{ role: 'user', content: 'hi' }] }),
@@ -156,7 +175,7 @@ test('EntitlementError propagates intact across SafetyClassifier, GuardedInferen
   });
   const submitted = workspace.submit('did:dht:alice', 'memory.propose', { test: true }, 'req-ent-1');
   coordinator.jobRunner.tick();
-  await new Promise((r) => setTimeout(r, 40));
+  await new Promise(r => setTimeout(r, 40));
   const failedJob = coordinator.jobs.get('did:dht:alice', submitted.id);
   assert.equal(failedJob.status, 'failed');
   assert.equal(failedJob.error?.code, 'LLM_CREDITS_REQUIRED');
@@ -213,16 +232,24 @@ test('EntitlementError propagates intact across SafetyClassifier, GuardedInferen
     usageLedger,
     coordinator,
     oauthIssuer: issuer,
-    attachmentAnalyzer: { analyze: async () => { throw new Error('must not analyze'); } },
+    attachmentAnalyzer: {
+      analyze: async () => {
+        throw new Error('must not analyze');
+      },
+    },
     inference: {
       model: 'fixture',
-      run: async () => { throw new Error('unused'); },
-      generate: async () => { throw new Error('must not generate'); },
+      run: async () => {
+        throw new Error('unused');
+      },
+      generate: async () => {
+        throw new Error('must not generate');
+      },
     },
   });
   simpleAuth.configureManagementVerifier(async () => true);
   const srv2 = createServer(simpleApp);
-  await new Promise<void>((resolve) => srv2.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>(resolve => srv2.listen(0, '127.0.0.1', resolve));
   const b2 = `http://127.0.0.1:${(srv2.address() as AddressInfo).port}`;
 
   try {
@@ -265,7 +292,7 @@ test('EntitlementError propagates intact across SafetyClassifier, GuardedInferen
     });
     assert.equal(overview.entitlements && 'notes' in overview.entitlements, false);
   } finally {
-    await new Promise<void>((resolve) => srv2.close(() => resolve()));
+    await new Promise<void>(resolve => srv2.close(() => resolve()));
     await coordinator.close();
     issuer.close();
     fleetLedger.close();
@@ -282,12 +309,14 @@ test('concurrent reserveLlm prevents overspend, dust balances still run, and rec
   entLedger.adminAdjustAccount(alice, { llmUsdCents: 3 });
 
   let releaseFirst!: () => void;
-  const firstHold = new Promise<void>((r) => { releaseFirst = r; });
+  const firstHold = new Promise<void>(r => {
+    releaseFirst = r;
+  });
 
   const meter = new UsageMeter({
     ledger: usageLedger,
     apiKey: 'master',
-    beforeDispatch: async (scope) => {
+    beforeDispatch: async scope => {
       if (!scope.accountId || scope.accountId.startsWith('system:')) return;
       const spent = usageLedger.accountSpentMicros(scope.accountId);
       const resv = entLedger.reserveLlm(scope.accountId, spent, 25_000);
@@ -295,14 +324,27 @@ test('concurrent reserveLlm prevents overspend, dust balances still run, and rec
     },
     fetch: async (input, init) => {
       if (String(input).includes('/generation')) {
-        return new Response(JSON.stringify({
-          data: { id: 'gen-cancelled-cost', total_cost: 0.0025, finish_reason: null, generation_time: 120, cancelled: true },
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 'gen-cancelled-cost',
+              total_cost: 0.0025,
+              finish_reason: null,
+              generation_time: 120,
+              cancelled: true,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
       }
       const stream = new ReadableStream({
         async start(controller) {
           await firstHold;
-          controller.enqueue(new TextEncoder().encode('data: {"id":"gen-1","usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.025}}\n\n'));
+          controller.enqueue(
+            new TextEncoder().encode(
+              'data: {"id":"gen-1","usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.025}}\n\n',
+            ),
+          );
           controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
           controller.close();
         },
@@ -314,18 +356,28 @@ test('concurrent reserveLlm prevents overspend, dust balances still run, and rec
   try {
     // Launch 2 overlapping dispatches: #1 reserves 25,000, #2 reserves remaining 5,000, #3 must fail with 402!
     const p1 = withUsageScope({ accountId: alice, operationId: 'op-1', purpose: 'answer' }, () =>
-      meter.fetch('https://openrouter.ai/api/v1/chat/completions', { method: 'POST', body: JSON.stringify({ stream: true }) }),
+      meter.fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        body: JSON.stringify({ stream: true }),
+      }),
     );
     const p2 = withUsageScope({ accountId: alice, operationId: 'op-2', purpose: 'answer' }, () =>
-      meter.fetch('https://openrouter.ai/api/v1/chat/completions', { method: 'POST', body: JSON.stringify({ stream: true }) }),
+      meter.fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        body: JSON.stringify({ stream: true }),
+      }),
     );
     const [r1, r2] = await Promise.all([p1, p2]);
     assert.equal(entLedger.reservedLlmMicros(alice), 30_000);
 
     await assert.rejects(
-      () => withUsageScope({ accountId: alice, operationId: 'op-3', purpose: 'answer' }, () =>
-        meter.fetch('https://openrouter.ai/api/v1/chat/completions', { method: 'POST', body: JSON.stringify({ stream: true }) }),
-      ),
+      () =>
+        withUsageScope({ accountId: alice, operationId: 'op-3', purpose: 'answer' }, () =>
+          meter.fetch('https://openrouter.ai/api/v1/chat/completions', {
+            method: 'POST',
+            body: JSON.stringify({ stream: true }),
+          }),
+        ),
       (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
     );
 
@@ -353,7 +405,7 @@ test('concurrent reserveLlm prevents overspend, dust balances still run, and rec
     });
     usageLedger.finish(cancelAttempt, { status: 'cancelled', generationId: 'gen-cancelled-cost' });
     await meter.reconcileOnce();
-    const settled = usageLedger.list(alice).entries.find((e) => e.id === cancelAttempt);
+    const settled = usageLedger.list(alice).entries.find(e => e.id === cancelAttempt);
     assert.equal(settled?.reconciliation, 'reconciled');
     assert.equal(settled?.reportedCostDecimal, '0.0025');
   } finally {
@@ -373,14 +425,32 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
 
   try {
     // 1. Poison schedule isolation
-    ledger.upsertSchedule({ ownerDid: 'did:dht:poison', id: 'poison-sched', kind: 'apps.refresh', title: 'Poison', input: {}, intervalMs: 60_000, enabled: true });
-    ledger.upsertSchedule({ ownerDid: 'did:dht:healthy', id: 'good-sched', kind: 'apps.refresh', title: 'Good', input: {}, intervalMs: 60_000, enabled: true });
+    ledger.upsertSchedule({
+      ownerDid: 'did:dht:poison',
+      id: 'poison-sched',
+      kind: 'apps.refresh',
+      title: 'Poison',
+      input: {},
+      intervalMs: 60_000,
+      enabled: true,
+    });
+    ledger.upsertSchedule({
+      ownerDid: 'did:dht:healthy',
+      id: 'good-sched',
+      kind: 'apps.refresh',
+      title: 'Good',
+      input: {},
+      intervalMs: 60_000,
+      enabled: true,
+    });
     rawDb.prepare(`UPDATE background_schedules SET payload = 'corrupt-ciphertext' WHERE id = 'poison-sched'`).run();
     now += 60_000;
     const enqueuedCount = ledger.enqueueDueSchedules();
     assert.equal(enqueuedCount, 1);
     assert.equal(ledger.list('did:dht:healthy').length, 1);
-    const poisonRow = rawDb.prepare(`SELECT enabled FROM background_schedules WHERE id = 'poison-sched'`).get() as { enabled: number };
+    const poisonRow = rawDb.prepare(`SELECT enabled FROM background_schedules WHERE id = 'poison-sched'`).get() as {
+      enabled: number;
+    };
     assert.equal(poisonRow.enabled, 0);
     // Complete healthy's scheduled job so part 2 claims bob's jobs cleanly
     const healthyLease = ledger.claim(5000)!;
@@ -388,17 +458,38 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
     ledger.complete(healthyLease, {});
 
     // 2. Poison outbox isolation
-    const bobRoot = ledger.enqueue({ ownerDid: 'did:dht:bob', kind: 'assistant.turn', title: 'root', input: { text: 'hi' }, idempotencyKey: 'bob-root' });
+    const bobRoot = ledger.enqueue({
+      ownerDid: 'did:dht:bob',
+      kind: 'assistant.turn',
+      title: 'root',
+      input: { text: 'hi' },
+      idempotencyKey: 'bob-root',
+    });
     const bobLease = ledger.claim(5000)!;
     assert.equal(bobLease.ownerDid, 'did:dht:bob');
     ledger.complete(bobLease, { ok: true });
-    rawDb.prepare(`INSERT INTO background_job_outbox(id, owner_did, parent_id, payload, created_at) VALUES('corrupt-outbox', 'did:dht:poison', ?, 'bad-payload', 1)`)
+    rawDb
+      .prepare(
+        `INSERT INTO background_job_outbox(id, owner_did, parent_id, payload, created_at) VALUES('corrupt-outbox', 'did:dht:poison', ?, 'bad-payload', 1)`,
+      )
       .run(bobRoot.id);
-    ledger.enqueue({ ownerDid: 'did:dht:bob', kind: 'assistant.turn', title: 'p2', input: { text: 'p2' }, idempotencyKey: 'bob-p2' });
+    ledger.enqueue({
+      ownerDid: 'did:dht:bob',
+      kind: 'assistant.turn',
+      title: 'p2',
+      input: { text: 'p2' },
+      idempotencyKey: 'bob-p2',
+    });
     const l2 = ledger.claim(5000)!;
     let cancelTargetId = '';
     for (let i = 0; i < 99; i++) {
-      const enqueued = ledger.enqueue({ ownerDid: 'did:dht:bob', kind: 'assistant.turn', title: `q-${i}`, input: {}, idempotencyKey: `q-${i}` });
+      const enqueued = ledger.enqueue({
+        ownerDid: 'did:dht:bob',
+        kind: 'assistant.turn',
+        title: `q-${i}`,
+        input: {},
+        idempotencyKey: `q-${i}`,
+      });
       if (i === 0) cancelTargetId = enqueued.id;
     }
     ledger.complete(l2, {}, [
@@ -408,18 +499,29 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
     ledger.cancel('did:dht:bob', cancelTargetId);
     const processed = ledger.enqueuePendingFollowups();
     assert.ok(processed >= 1);
-    const followupExists = ledger.list('did:dht:bob', { limit: 100 }).some((j) => j.title === 'Good followup');
+    const followupExists = ledger.list('did:dht:bob', { limit: 100 }).some(j => j.title === 'Good followup');
     assert.equal(followupExists, true);
     const corruptStillThere = rawDb.prepare(`SELECT 1 FROM background_job_outbox WHERE id = 'corrupt-outbox'`).get();
     assert.equal(corruptStillThere, undefined);
 
     // 3. Runner close() requeues interrupted job without consuming attempts
-    const job = ledger.enqueue({ ownerDid: 'did:dht:requeue', kind: 'memory.propose', title: 'Interrupted job', input: {}, idempotencyKey: 'req-1', maxAttempts: 1 });
+    const job = ledger.enqueue({
+      ownerDid: 'did:dht:requeue',
+      kind: 'memory.propose',
+      title: 'Interrupted job',
+      input: {},
+      idempotencyKey: 'req-1',
+      maxAttempts: 1,
+    });
     let startedResolve!: () => void;
-    const started = new Promise<void>((r) => { startedResolve = r; });
+    const started = new Promise<void>(r => {
+      startedResolve = r;
+    });
     runner.register('memory.propose', async (_input, ctx) => {
       startedResolve();
-      await new Promise<void>((_, reject) => ctx.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+      await new Promise<void>((_, reject) =>
+        ctx.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
+      );
       return { result: {} };
     });
     runner.tick();
@@ -443,14 +545,36 @@ test('CloudCoordinator failed wake still retries wake on next request and drops 
   let failWake = true;
   let wakeAttempts = 0;
   const mockProvisioner: MachineProvisioner = {
-    ensureMachine: async () => ({ machineId: 'm-1', volumeId: 'v-1', region: 'iad', state: 'suspended', vcpus: 1, memoryMb: 256, volumeGb: 1 }),
+    ensureMachine: async () => ({
+      machineId: 'm-1',
+      volumeId: 'v-1',
+      region: 'iad',
+      state: 'suspended',
+      vcpus: 1,
+      memoryMb: 256,
+      volumeGb: 1,
+    }),
     wakeMachine: async () => {
       wakeAttempts++;
       if (failWake) throw new Error('Fly API timeout');
-      return { machineId: 'm-1', state: 'awake', wokeAt: new Date().toISOString(), wakeLatencyMs: 5, internalUrl: 'http://127.0.0.1:9999' };
+      return {
+        machineId: 'm-1',
+        state: 'awake',
+        wokeAt: new Date().toISOString(),
+        wakeLatencyMs: 5,
+        internalUrl: 'http://127.0.0.1:9999',
+      };
     },
     suspendMachine: async () => ({ machineId: 'm-1', state: 'suspended', suspendedAt: new Date().toISOString() }),
-    getMachineStatus: async () => ({ machineId: 'm-1', volumeId: 'v-1', region: 'iad', state: 'suspended', vcpus: 1, memoryMb: 256, volumeGb: 1 }),
+    getMachineStatus: async () => ({
+      machineId: 'm-1',
+      volumeId: 'v-1',
+      region: 'iad',
+      state: 'suspended',
+      vcpus: 1,
+      memoryMb: 256,
+      volumeGb: 1,
+    }),
   };
 
   let calls = 0;
@@ -461,9 +585,15 @@ test('CloudCoordinator failed wake still retries wake on next request and drops 
       calls++;
       const parsed = JSON.parse(String(init?.body ?? '{}')) as { contextId?: string };
       if (parsed.contextId === 'stale-409') {
-        return new Response(JSON.stringify({ code: 'CONFLICT', error: 'stale context' }), { status: 409, headers: { 'content-type': 'application/json' } });
+        return new Response(JSON.stringify({ code: 'CONFLICT', error: 'stale context' }), {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        });
       }
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
     },
   });
 
@@ -473,7 +603,10 @@ test('CloudCoordinator failed wake still retries wake on next request and drops 
     assert.equal(wakeAttempts, 1);
 
     // Queue a 409-returning op and a healthy op before waking
-    const keyPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits', 'deriveKey'])) as CryptoKeyPair;
+    const keyPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+      'deriveBits',
+      'deriveKey',
+    ])) as CryptoKeyPair;
     const pubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
     const sealed1 = await sealDelegatedSessionForMachine({
       ownerDid: owner,

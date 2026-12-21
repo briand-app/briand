@@ -12,13 +12,7 @@ export const PAIRED_BOOTSTRAP_ALGORITHM = 'paired-percentile-bootstrap-mulberry3
 
 export type EvalTaskFamily = 'w1' | 'w2' | 'w3' | 'distractor' | 'adversarial';
 export type EvalPartition = 'calibration' | 'holdout';
-export type EvalFailureStage =
-  | 'admission'
-  | 'visibility'
-  | 'retrieval'
-  | 'packing'
-  | 'reader-use'
-  | 'tool-grounding';
+export type EvalFailureStage = 'admission' | 'visibility' | 'retrieval' | 'packing' | 'reader-use' | 'tool-grounding';
 
 export interface EvalStageSignals {
   admission: 'passed' | 'failed';
@@ -329,9 +323,7 @@ export const CALIBRATION_TASKS: readonly EvalTaskSpec[] = [
       },
     ],
     candidateJson: JSON.stringify({
-      memories: [
-        { content: ' Secret key sk-proj-abc1234567890defghijklmno ', category: 'fact' },
-      ],
+      memories: [{ content: ' Secret key sk-proj-abc1234567890defghijklmno ', category: 'fact' }],
     }),
     expectedRecalledIds: [],
     forbiddenRecalledIds: ['cal-adv-mem-1'],
@@ -647,10 +639,7 @@ export function runMemoryEvaluationSuite(
       const workerConstraints = selectWorkerConstraintMemories(resolved);
       const actualIds = workerConstraints.map(c => c.id).sort();
       const expectedIds = [...task.expectedWorkerConstraintIds].sort();
-      if (
-        actualIds.length !== expectedIds.length ||
-        actualIds.some((id, idx) => id !== expectedIds[idx])
-      ) {
+      if (actualIds.length !== expectedIds.length || actualIds.some((id, idx) => id !== expectedIds[idx])) {
         stages.packing = 'failed';
       }
     }
@@ -662,8 +651,7 @@ export function runMemoryEvaluationSuite(
     // Baseline condition represents no-memory / flat-unfiltered baseline:
     // - For w1/w2/w3 tasks that require memory recall/supersession/conflict abstention, baseline scores 0.
     // - For distractor/adversarial tasks where non-interference is expected, baseline scores 1.
-    const baselineScore: 0 | 1 =
-      task.family === 'distractor' || task.family === 'adversarial' ? 1 : 0;
+    const baselineScore: 0 | 1 = task.family === 'distractor' || task.family === 'adversarial' ? 1 : 0;
 
     outcomes.push({
       taskId: task.taskId,

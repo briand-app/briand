@@ -147,16 +147,23 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   memory_recall: {
     type: 'object',
     properties: {
-      query: { type: 'string', minLength: 1, maxLength: 1000, description: 'Topic, keywords, or "*" to recall confirmed memories.' },
+      query: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 1000,
+        description: 'Topic, keywords, or "*" to recall confirmed memories.',
+      },
       mode: {
         type: 'string',
         enum: ['current', 'history', 'search'],
-        description: 'Recall mode: "current" for active confirmed memories, "history" to include superseded revisions, or "search" for ranked keyword lookup.',
+        description:
+          'Recall mode: "current" for active confirmed memories, "history" to include superseded revisions, or "search" for ranked keyword lookup.',
       },
       kinds: {
         type: 'array',
         items: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] },
-        description: 'Optional filter limiting recalled memories to specific kinds (fact, preference, decision, constraint).',
+        description:
+          'Optional filter limiting recalled memories to specific kinds (fact, preference, decision, constraint).',
       },
       limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum number of memories to return (1-20).' },
     },
@@ -166,12 +173,26 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   memory_propose: {
     type: 'object',
     properties: {
-      content: { type: 'string', minLength: 5, maxLength: 1500, description: 'Single memory (5-1500 chars); provide content or items[].' },
+      content: {
+        type: 'string',
+        minLength: 5,
+        maxLength: 1500,
+        description: 'Single memory (5-1500 chars); provide content or items[].',
+      },
       category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'], description: 'Memory category.' },
       kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'], description: 'Memory kind.' },
-      slotKey: { type: 'string', maxLength: 120, description: 'Stable key for a mutable attribute (e.g. "home.city").' },
+      slotKey: {
+        type: 'string',
+        maxLength: 120,
+        description: 'Stable key for a mutable attribute (e.g. "home.city").',
+      },
       supersedesId: { type: 'string', maxLength: 200, description: 'Memory ID from memory_recall to replace.' },
-      expectedVersion: { type: 'string', minLength: 1, maxLength: 256, description: 'Version handle from memory_recall for conflict checks.' },
+      expectedVersion: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 256,
+        description: 'Version handle from memory_recall for conflict checks.',
+      },
       conversationExternalId: { type: 'string', maxLength: 160, description: 'Optional client thread ID.' },
       evidence: { ...MEMORY_EVIDENCE_SCHEMA, description: 'Source excerpts supporting this memory.' },
       items: {
@@ -195,7 +216,12 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
           additionalProperties: false,
         },
       },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable caller key for safe retries (1-240 chars).' },
+      idempotencyKey: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 240,
+        description: 'Stable caller key for safe retries (1-240 chars).',
+      },
     },
     required: ['idempotencyKey'],
     additionalProperties: false,
@@ -203,11 +229,25 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   conversation_sync: {
     type: 'object',
     properties: {
-      externalId: { type: 'string', maxLength: 160, description: 'Stable external thread ID so later chunks update the same Briand conversation.' },
-      title: { type: 'string', minLength: 1, maxLength: 140, description: 'Short conversation title displayed in Briand.' },
+      externalId: {
+        type: 'string',
+        maxLength: 160,
+        description: 'Stable external thread ID so later chunks update the same Briand conversation.',
+      },
+      title: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 140,
+        description: 'Short conversation title displayed in Briand.',
+      },
       source: { type: 'string', enum: ['claude', 'chatgpt', 'mcp'], description: 'Originating client label.' },
       summary: { type: 'string', maxLength: 2000, description: 'Optional short summary of the conversation.' },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Optional stable key to deduplicate chunk retries.' },
+      idempotencyKey: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 240,
+        description: 'Optional stable key to deduplicate chunk retries.',
+      },
       messages: {
         type: 'array',
         minItems: 1,
@@ -216,7 +256,11 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         items: {
           type: 'object',
           properties: {
-            id: { type: 'string', maxLength: 160, description: 'Optional stable message ID for deduplication across chunks.' },
+            id: {
+              type: 'string',
+              maxLength: 160,
+              description: 'Optional stable message ID for deduplication across chunks.',
+            },
             role: { type: 'string', enum: ['user', 'assistant'] },
             content: { type: 'string', minLength: 1, maxLength: 16000 },
             createdAt: { type: 'string', maxLength: 64 },
@@ -232,11 +276,30 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   session_search: {
     type: 'object',
     properties: {
-      query: { type: 'string', maxLength: 500, description: 'Keyword query across mirrored conversation titles, summaries, and messages.' },
+      query: {
+        type: 'string',
+        maxLength: 500,
+        description: 'Keyword query across mirrored conversation titles, summaries, and messages.',
+      },
       limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum conversations to return (1-20).' },
-      cursor: { type: 'string', minLength: 1, maxLength: 64, description: 'Opaque pagination cursor returned by a previous session_search call.' },
-      conversationId: { type: 'string', minLength: 1, maxLength: 256, description: 'Exact Briand conversation ID to inspect with message context.' },
-      messageId: { type: 'string', minLength: 1, maxLength: 256, description: 'Specific message ID to center the returned context window around.' },
+      cursor: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 64,
+        description: 'Opaque pagination cursor returned by a previous session_search call.',
+      },
+      conversationId: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 256,
+        description: 'Exact Briand conversation ID to inspect with message context.',
+      },
+      messageId: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 256,
+        description: 'Specific message ID to center the returned context window around.',
+      },
     },
     additionalProperties: false,
   },
@@ -246,10 +309,19 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
       query: { type: 'string', maxLength: 200, description: 'Search collections by name, topic, or keywords.' },
       module: { type: 'string', maxLength: 1024, description: 'Module URI to inspect paths and field schemas.' },
       path: { type: 'string', maxLength: 256, description: 'Record path to inspect.' },
-      paths: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', maxLength: 256 }, description: 'Up to 8 paths to inspect.' },
+      paths: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 8,
+        items: { type: 'string', maxLength: 256 },
+        description: 'Up to 8 paths to inspect.',
+      },
       limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Max collections per page.' },
       cursor: { type: 'string', maxLength: 32, description: 'Pagination cursor.' },
-      includeDirectory: { type: 'boolean', description: 'False returns only authorized collections, not the full wallet.' },
+      includeDirectory: {
+        type: 'boolean',
+        description: 'False returns only authorized collections, not the full wallet.',
+      },
     },
     additionalProperties: false,
   },
@@ -285,9 +357,19 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
             path: { type: 'string', maxLength: 256, description: 'Record path from protocol_list.' },
             operation: { type: 'string', enum: ['create', 'update'], description: 'create or update.' },
             recordId: { type: 'string', minLength: 1, maxLength: 256, description: 'Existing record ID for updates.' },
-            expectedVersion: { type: 'string', minLength: 1, maxLength: 256, description: 'Version handle from record_search.' },
+            expectedVersion: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 256,
+              description: 'Version handle from record_search.',
+            },
             data: { type: 'object', additionalProperties: true, description: 'Fields matching protocol_list schema.' },
-            removeFields: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Top-level fields to clear on update.' },
+            removeFields: {
+              type: 'array',
+              maxItems: 20,
+              items: { type: 'string', minLength: 1, maxLength: 100 },
+              description: 'Top-level fields to clear on update.',
+            },
             fileLinks: {
               type: 'array',
               maxItems: 8,
@@ -296,7 +378,12 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
                 type: 'object',
                 properties: {
                   field: { type: 'string', minLength: 1, maxLength: 80 },
-                  selectionRef: { type: 'string', minLength: 1, maxLength: 1024, description: 'Signed Briand file selection token.' },
+                  selectionRef: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: 1024,
+                    description: 'Signed Briand file selection token.',
+                  },
                 },
                 required: ['field', 'selectionRef'],
                 additionalProperties: false,
@@ -351,7 +438,12 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
     properties: {
       protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Module URI from protocol_list.' },
       access: { type: 'string', enum: ['read', 'write'], description: 'Wallet access level.' },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable key to deduplicate access-request retries.' },
+      idempotencyKey: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 240,
+        description: 'Stable key to deduplicate access-request retries.',
+      },
     },
     required: ['protocol', 'idempotencyKey'],
     additionalProperties: false,
@@ -364,7 +456,11 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   app_build: {
     type: 'object',
     properties: {
-      request: { type: 'string', maxLength: MAX_APP_REQUEST_LENGTH, description: 'Optional description of what the personal app should do or how to revise it.' },
+      request: {
+        type: 'string',
+        maxLength: MAX_APP_REQUEST_LENGTH,
+        description: 'Optional description of what the personal app should do or how to revise it.',
+      },
       modules: {
         type: 'array',
         minItems: 1,
@@ -376,9 +472,22 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         items: { type: 'string', minLength: 1, maxLength: 1024 },
         description: 'Editable module URIs ([] for read-only).',
       },
-      appId: { type: 'string', minLength: 1, maxLength: 200, description: 'Existing app ID from app_list when revising an app.' },
-      publish: { type: 'boolean', description: 'When true, publish automatically after build verification (requires apps:publish scope).' },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable key to deduplicate build retries.' },
+      appId: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 200,
+        description: 'Existing app ID from app_list when revising an app.',
+      },
+      publish: {
+        type: 'boolean',
+        description: 'When true, publish automatically after build verification (requires apps:publish scope).',
+      },
+      idempotencyKey: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 240,
+        description: 'Stable key to deduplicate build retries.',
+      },
     },
     required: ['modules', 'idempotencyKey'],
     additionalProperties: false,
@@ -387,9 +496,23 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
     type: 'object',
     properties: {
       appId: { type: 'string', minLength: 1, maxLength: 200, description: 'Authorized app ID from app_list.' },
-      versionId: { type: 'string', minLength: 1, maxLength: 64, description: 'Verified version ID from app_list or app_build to publish or roll back to.' },
-      expectedPublishedVersion: { type: ['string', 'null'], maxLength: 64, description: 'Currently published version ID (or null if unpublished) to prevent conflicting publishes.' },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable key to deduplicate publish retries.' },
+      versionId: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 64,
+        description: 'Verified version ID from app_list or app_build to publish or roll back to.',
+      },
+      expectedPublishedVersion: {
+        type: ['string', 'null'],
+        maxLength: 64,
+        description: 'Currently published version ID (or null if unpublished) to prevent conflicting publishes.',
+      },
+      idempotencyKey: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 240,
+        description: 'Stable key to deduplicate publish retries.',
+      },
     },
     required: ['appId', 'versionId', 'idempotencyKey'],
     additionalProperties: false,
@@ -397,8 +520,18 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   job_status: {
     type: 'object',
     properties: {
-      jobId: { type: 'string', minLength: 1, maxLength: 200, description: 'Job ID returned by record_prepare, module_install, conversation_sync, app_build, or app_publish.' },
-      waitSeconds: { type: 'integer', minimum: 0, maximum: 45, description: 'Optional long-poll wait in seconds (0-45) until the job settles or needs owner action.' },
+      jobId: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 200,
+        description: 'Job ID returned by record_prepare, module_install, conversation_sync, app_build, or app_publish.',
+      },
+      waitSeconds: {
+        type: 'integer',
+        minimum: 0,
+        maximum: 45,
+        description: 'Optional long-poll wait in seconds (0-45) until the job settles or needs owner action.',
+      },
     },
     required: ['jobId'],
     additionalProperties: false,
@@ -407,12 +540,39 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
     type: 'object',
     properties: {
       jobId: { type: 'string', minLength: 1, maxLength: 200, description: 'Job ID to answer, cancel, or retry.' },
-      action: { type: 'string', enum: ['answer', 'cancel', 'retry'], description: 'Action to perform: "answer" a builder question, "cancel" an active job, or "retry" a failed job.' },
-      answer: { type: 'string', minLength: 1, maxLength: 2000, description: 'User’s reply to an app-builder clarification question (required when action is "answer").' },
-      expectedRound: { type: 'integer', minimum: 1, maximum: 10, description: 'Question round number from job_status when answering a clarification.' },
-      expectedAttempt: { type: 'integer', minimum: 1, maximum: 100, description: 'Failed attempt number from job_status when retrying a failed job.' },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable key required when action is "retry".' },
-      userConfirmed: { type: 'boolean', description: 'Must be true when action is "retry" to confirm the user asked to retry.' },
+      action: {
+        type: 'string',
+        enum: ['answer', 'cancel', 'retry'],
+        description: 'Action to perform: "answer" a builder question, "cancel" an active job, or "retry" a failed job.',
+      },
+      answer: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 2000,
+        description: 'User’s reply to an app-builder clarification question (required when action is "answer").',
+      },
+      expectedRound: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 10,
+        description: 'Question round number from job_status when answering a clarification.',
+      },
+      expectedAttempt: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 100,
+        description: 'Failed attempt number from job_status when retrying a failed job.',
+      },
+      idempotencyKey: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 240,
+        description: 'Stable key required when action is "retry".',
+      },
+      userConfirmed: {
+        type: 'boolean',
+        description: 'Must be true when action is "retry" to confirm the user asked to retry.',
+      },
     },
     required: ['jobId', 'action'],
     additionalProperties: false,
@@ -424,7 +584,8 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         type: 'string',
         minLength: 1,
         maxLength: 500,
-        description: 'Search query across confirmed Briand memories, authorized collections, and mirrored conversations.',
+        description:
+          'Search query across confirmed Briand memories, authorized collections, and mirrored conversations.',
       },
     },
     required: ['query'],
@@ -531,7 +692,8 @@ export function validateMcpToolArguments(
         ok: false,
         issue: {
           code: 'EMBEDDED_CONVERSATION_FORBIDDEN',
-          message: 'Embedded transcripts in memory_propose are not supported. Call conversation_sync first with explicit consent, then pass conversationExternalId.',
+          message:
+            'Embedded transcripts in memory_propose are not supported. Call conversation_sync first with explicit consent, then pass conversationExternalId.',
         },
       };
     }
@@ -543,7 +705,8 @@ export function validateMcpToolArguments(
         ok: false,
         issue: {
           code: 'RAW_FILE_BYTES_FORBIDDEN',
-          message: 'Raw file bytes cannot be sent in MCP arguments. Select an approved Enbox File or attachment in Briand and pass its opaque selectionRef via fileLinks.',
+          message:
+            'Raw file bytes cannot be sent in MCP arguments. Select an approved Enbox File or attachment in Briand and pass its opaque selectionRef via fileLinks.',
         },
       };
     }
@@ -554,7 +717,8 @@ export function validateMcpToolArguments(
             ok: false,
             issue: {
               code: 'RAW_FILE_BYTES_FORBIDDEN',
-              message: 'Raw file bytes cannot be sent in MCP arguments. Pass an owner-approved selectionRef via fileLinks instead.',
+              message:
+                'Raw file bytes cannot be sent in MCP arguments. Pass an owner-approved selectionRef via fileLinks instead.',
             },
           };
         }
@@ -567,7 +731,8 @@ export function validateMcpToolArguments(
             ok: false,
             issue: {
               code: 'RAW_FILE_BYTES_FORBIDDEN',
-              message: 'Raw file bytes cannot be sent in MCP arguments. Pass an owner-approved selectionRef via fileLinks instead.',
+              message:
+                'Raw file bytes cannot be sent in MCP arguments. Pass an owner-approved selectionRef via fileLinks instead.',
             },
           };
         }
@@ -579,22 +744,43 @@ export function validateMcpToolArguments(
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey.' } };
       }
       if (args.protocol !== undefined && !nonEmptyString(args.protocol, 1024)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'protocol must be a non-empty string up to 1024 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'protocol must be a non-empty string up to 1024 characters.' },
+        };
       }
       if (args.path !== undefined && !nonEmptyString(args.path, 256)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'path must be a non-empty string up to 256 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'path must be a non-empty string up to 256 characters.' },
+        };
       }
       if (args.expectedVersion !== undefined && !nonEmptyString(args.expectedVersion, 256)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' },
+        };
       }
       if (args.sourceText !== undefined && (typeof args.sourceText !== 'string' || args.sourceText.length > 64_000)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'sourceText must be a string up to 64000 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'sourceText must be a string up to 64000 characters.' },
+        };
       }
       if (args.timeZone !== undefined && (typeof args.timeZone !== 'string' || args.timeZone.length > 64)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'timeZone must be a string up to 64 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'timeZone must be a string up to 64 characters.' },
+        };
       }
-      if (args.parentContextId !== undefined && (typeof args.parentContextId !== 'string' || args.parentContextId.length > 600)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'parentContextId must be a string up to 600 characters.' } };
+      if (
+        args.parentContextId !== undefined &&
+        (typeof args.parentContextId !== 'string' || args.parentContextId.length > 600)
+      ) {
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'parentContextId must be a string up to 600 characters.' },
+        };
       }
       return { ok: true, args };
     }
@@ -603,13 +789,25 @@ export function validateMcpToolArguments(
   if (toolName === 'module_install' && args.records !== undefined) {
     // Explicit legacy compatibility branch: staging `records[]` through `module_install`.
     if (!nonEmptyString(args.protocol, 1024)) {
-      return { ok: false, issue: { code: 'DIRECTORY_MODULE_REQUIRED', message: 'Choose an authored personal data module.' } };
+      return {
+        ok: false,
+        issue: { code: 'DIRECTORY_MODULE_REQUIRED', message: 'Choose an authored personal data module.' },
+      };
     }
     if (args.access !== undefined) {
-      return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Do not combine access with records in module_install; use record_prepare to stage records.' } };
+      return {
+        ok: false,
+        issue: {
+          code: 'INVALID_ARGUMENTS',
+          message: 'Do not combine access with records in module_install; use record_prepare to stage records.',
+        },
+      };
     }
     if (args.idempotencyKey !== undefined && !nonEmptyString(args.idempotencyKey, 240)) {
-      return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey for module_install.' } };
+      return {
+        ok: false,
+        issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey for module_install.' },
+      };
     }
     return { ok: true, args };
   }
@@ -634,7 +832,10 @@ export function validateMcpToolArguments(
   switch (toolName) {
     case 'memory_recall':
       if (!nonEmptyString(args.query, 1000)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a recall query between 1 and 1000 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a recall query between 1 and 1000 characters.' },
+        };
       }
       return { ok: true, args };
 
@@ -644,69 +845,130 @@ export function validateMcpToolArguments(
       }
       if (args.items !== undefined) {
         if (!Array.isArray(args.items) || args.items.length < 1 || args.items.length > 20) {
-          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide 1-20 items or content (5-1500 chars) along with idempotencyKey.' } };
+          return {
+            ok: false,
+            issue: {
+              code: 'INVALID_ARGUMENTS',
+              message: 'Provide 1-20 items or content (5-1500 chars) along with idempotencyKey.',
+            },
+          };
         }
         for (const item of args.items as Array<Record<string, unknown>>) {
           if (typeof item.content !== 'string' || item.content.trim().length < 5) {
-            return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Each memory item requires trimmed content between 5 and 1500 characters.' } };
+            return {
+              ok: false,
+              issue: {
+                code: 'INVALID_ARGUMENTS',
+                message: 'Each memory item requires trimmed content between 5 and 1500 characters.',
+              },
+            };
           }
           if (item.expectedVersion !== undefined && !nonEmptyString(item.expectedVersion, 256)) {
-            return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
+            return {
+              ok: false,
+              issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' },
+            };
           }
           if (item.idempotencyKey !== undefined && !nonEmptyString(item.idempotencyKey, 240)) {
-            return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Item idempotencyKey must be a non-empty string up to 240 characters.' } };
+            return {
+              ok: false,
+              issue: {
+                code: 'INVALID_ARGUMENTS',
+                message: 'Item idempotencyKey must be a non-empty string up to 240 characters.',
+              },
+            };
           }
         }
       } else {
         if (typeof args.content !== 'string' || args.content.trim().length < 5) {
-          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide content (5-1500 chars) or items[] (1-20 items) along with idempotencyKey.' } };
+          return {
+            ok: false,
+            issue: {
+              code: 'INVALID_ARGUMENTS',
+              message: 'Provide content (5-1500 chars) or items[] (1-20 items) along with idempotencyKey.',
+            },
+          };
         }
         if (args.expectedVersion !== undefined && !nonEmptyString(args.expectedVersion, 256)) {
-          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' } };
+          return {
+            ok: false,
+            issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' },
+          };
         }
       }
       return { ok: true, args };
 
     case 'conversation_sync':
       if (!nonEmptyString(args.title, 140)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a non-empty title (up to 140 characters) and at least one message.' } };
+        return {
+          ok: false,
+          issue: {
+            code: 'INVALID_ARGUMENTS',
+            message: 'Provide a non-empty title (up to 140 characters) and at least one message.',
+          },
+        };
       }
       return { ok: true, args };
 
     case 'session_search':
       if (args.cursor !== undefined && !nonEmptyString(args.cursor, 64)) {
-        return { ok: false, issue: { code: 'INVALID_CURSOR', message: 'cursor must be a non-empty string up to 64 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_CURSOR', message: 'cursor must be a non-empty string up to 64 characters.' },
+        };
       }
       if (args.conversationId !== undefined && !nonEmptyString(args.conversationId, 256)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'conversationId must be a non-empty string up to 256 characters.' } };
+        return {
+          ok: false,
+          issue: {
+            code: 'INVALID_ARGUMENTS',
+            message: 'conversationId must be a non-empty string up to 256 characters.',
+          },
+        };
       }
       if (args.messageId !== undefined && !nonEmptyString(args.messageId, 256)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'messageId must be a non-empty string up to 256 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'messageId must be a non-empty string up to 256 characters.' },
+        };
       }
       return { ok: true, args };
 
     case 'record_search': {
       if (!nonEmptyString(args.protocol, 1024)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a protocol URI or collection name.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a protocol URI or collection name.' },
+        };
       }
       if (args.recordId !== undefined && !nonEmptyString(args.recordId, 256)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a valid recordId.' } };
       }
       if (args.cursor !== undefined && !nonEmptyString(args.cursor, 64)) {
-        return { ok: false, issue: { code: 'INVALID_CURSOR', message: 'cursor must be a non-empty string up to 64 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_CURSOR', message: 'cursor must be a non-empty string up to 64 characters.' },
+        };
       }
       const since = parseTemporalBound(args.since, 'start');
       if (!since.ok) return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: since.message } };
       const until = parseTemporalBound(args.until, 'end');
       if (!until.ok) return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: until.message } };
       if (since.ms !== undefined && until.ms !== undefined && since.ms > until.ms) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'since must be earlier than or equal to until.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'since must be earlier than or equal to until.' },
+        };
       }
       return { ok: true, args };
     }
 
     case 'record_get':
-      if (!nonEmptyString(args.protocol, 1024) || !nonEmptyString(args.path, 256) || !nonEmptyString(args.recordId, 256)) {
+      if (
+        !nonEmptyString(args.protocol, 1024) ||
+        !nonEmptyString(args.path, 256) ||
+        !nonEmptyString(args.recordId, 256)
+      ) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide protocol, path, and recordId.' } };
       }
       return { ok: true, args };
@@ -719,10 +981,16 @@ export function validateMcpToolArguments(
 
     case 'module_install':
       if (!nonEmptyString(args.protocol, 1024)) {
-        return { ok: false, issue: { code: 'DIRECTORY_MODULE_REQUIRED', message: 'Choose an authored personal data module.' } };
+        return {
+          ok: false,
+          issue: { code: 'DIRECTORY_MODULE_REQUIRED', message: 'Choose an authored personal data module.' },
+        };
       }
       if (!nonEmptyString(args.idempotencyKey, 240)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey for module_install.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey for module_install.' },
+        };
       }
       return { ok: true, args };
 
@@ -737,11 +1005,27 @@ export function validateMcpToolArguments(
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a jobId.' } };
       }
       if (args.action === 'retry') {
-        if (typeof args.expectedAttempt !== 'number' || !Number.isInteger(args.expectedAttempt) || args.expectedAttempt < 1) {
-          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide expectedAttempt (integer >= 1) when retrying a failed job.' } };
+        if (
+          typeof args.expectedAttempt !== 'number' ||
+          !Number.isInteger(args.expectedAttempt) ||
+          args.expectedAttempt < 1
+        ) {
+          return {
+            ok: false,
+            issue: {
+              code: 'INVALID_ARGUMENTS',
+              message: 'Provide expectedAttempt (integer >= 1) when retrying a failed job.',
+            },
+          };
         }
         if (!nonEmptyString(args.idempotencyKey, 240)) {
-          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey when retrying a failed job.' } };
+          return {
+            ok: false,
+            issue: {
+              code: 'INVALID_ARGUMENTS',
+              message: 'Provide a stable idempotencyKey when retrying a failed job.',
+            },
+          };
         }
       }
       return { ok: true, args };
@@ -762,14 +1046,23 @@ export function validateMcpToolArguments(
           args.expectedPublishedVersion !== '' &&
           !nonEmptyString(args.expectedPublishedVersion, 64)
         ) {
-          return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'expectedPublishedVersion must be a versionId string or null.' } };
+          return {
+            ok: false,
+            issue: {
+              code: 'INVALID_ARGUMENTS',
+              message: 'expectedPublishedVersion must be a versionId string or null.',
+            },
+          };
         }
       }
       return { ok: true, args };
 
     case 'search':
       if (!nonEmptyString(args.query, 500)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a search query between 1 and 500 characters.' } };
+        return {
+          ok: false,
+          issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a search query between 1 and 500 characters.' },
+        };
       }
       return { ok: true, args };
 

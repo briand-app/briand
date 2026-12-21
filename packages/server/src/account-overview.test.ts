@@ -68,14 +68,19 @@ describe('account overview & Any-DWN storage inspection', () => {
             registration: { did: ownerDid, suspended: false },
             quota: { enforceStorageLeaseQuota: true, maxStorageBytes: 100 * 1024 * 1024, maxMessages: null },
             usage: { storageBytes: 24 * 1024 * 1024, messageCount: 256 },
-            leases: { activeBytes: 100 * 1024 * 1024, leases: [{ bytes: 100 * 1024 * 1024, expiresAt: '2027-11-24T00:00:00.000Z' }] },
+            leases: {
+              activeBytes: 100 * 1024 * 1024,
+              leases: [{ bytes: 100 * 1024 * 1024, expiresAt: '2027-11-24T00:00:00.000Z' }],
+            },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
       }
 
       if (url === 'https://cf-east.dwn.enbox.id/info') {
-        return new Response(JSON.stringify({ server: 'cf-dwn', registrationRequirements: ['blind-token'] }), { status: 200 });
+        return new Response(JSON.stringify({ server: 'cf-dwn', registrationRequirements: ['blind-token'] }), {
+          status: 200,
+        });
       }
 
       if (url === 'https://custom-node.example/info') {
@@ -141,7 +146,10 @@ describe('account overview & Any-DWN storage inspection', () => {
       assert.equal(blockedNode.provider, 'external');
       assert.equal(blockedNode.reachable, false);
       assert.match(blockedNode.note ?? '', /Private or local/i);
-      assert.equal(sentHeaders.some(r => r.url.includes('internal-ssrf.example')), false);
+      assert.equal(
+        sentHeaders.some(r => r.url.includes('internal-ssrf.example')),
+        false,
+      );
     } finally {
       await coordinator.close();
       fleetLedger.close();
@@ -210,7 +218,9 @@ describe('account overview & Any-DWN storage inspection', () => {
       };
 
       const challenge = await (await req('/api/auth/challenge', {})).json();
-      const proof = await syntheticAccountProof(challenge, delegateDid, association, async data => sign(null, data, keys.privateKey));
+      const proof = await syntheticAccountProof(challenge, delegateDid, association, async data =>
+        sign(null, data, keys.privateKey),
+      );
       assert.equal((await req('/api/auth/session', proof)).status, 200);
 
       const ovRes = await req('/api/account/overview?accountId=did:dht:attacker');

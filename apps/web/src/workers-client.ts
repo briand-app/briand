@@ -16,10 +16,7 @@ import {
   type FleetWorkflowRecord,
   type WorkerStatus,
 } from '@briand/shared/worker-fleet-protocol';
-import {
-  type FleetTierId,
-  type FleetTierSpec,
-} from '@briand/shared/fleet-tiers';
+import { type FleetTierId, type FleetTierSpec } from '@briand/shared/fleet-tiers';
 import {
   buildWorkerSpiffeId,
   extractEd25519PublicKeyFromDidJwk,
@@ -271,23 +268,25 @@ export class BrowserWorkersClient {
     this.enclaveVerifier = new DefaultEnclaveAttestationVerifier();
     this.enclavePinRegistry = options.enclavePinRegistry ?? new EnclaveKeyPinRegistry();
     this.requireEnclaveAttestation = options.requireEnclaveAttestation === true;
-    this.request = options.apiCall ?? (async <T>(path: string, init?: RequestInit): Promise<T> => {
-      const snap = this.browserData.getSnapshot();
-      let enbox: any;
-      if (snap.phase === 'connected' && snap.did && this.browserData.localAccess) {
-        enbox = await this.browserData.localAccess(snap.did);
-        await ensureGatewaySession(enbox, { requireManagement: true });
-      } else throw new Error('Connect your wallet before using workspace controls.');
-      try {
-        return await api<T>(path, init);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401 && enbox) {
+    this.request =
+      options.apiCall ??
+      (async <T>(path: string, init?: RequestInit): Promise<T> => {
+        const snap = this.browserData.getSnapshot();
+        let enbox: any;
+        if (snap.phase === 'connected' && snap.did && this.browserData.localAccess) {
+          enbox = await this.browserData.localAccess(snap.did);
           await ensureGatewaySession(enbox, { requireManagement: true });
-          return api<T>(path, init);
+        } else throw new Error('Connect your wallet before using workspace controls.');
+        try {
+          return await api<T>(path, init);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401 && enbox) {
+            await ensureGatewaySession(enbox, { requireManagement: true });
+            return api<T>(path, init);
+          }
+          throw err;
         }
-        throw err;
-      }
-    });
+      });
   }
 
   async verifyAndPinMachineEnclave(machine?: WorkerMachineView): Promise<JsonWebKey | undefined> {
@@ -326,7 +325,7 @@ export class BrowserWorkersClient {
         snap.phase === 'connected' &&
         snap.did &&
         this.browserData.localAccess &&
-        await this.isFleetEscrowAuthorized(snap.did)
+        (await this.isFleetEscrowAuthorized(snap.did))
       ) {
         if (this.hydratedOwnerDid && this.hydratedOwnerDid !== snap.did) {
           this.localEscrow.clear();
@@ -417,7 +416,8 @@ export class BrowserWorkersClient {
     });
     const overview = normalizeOverview(res.overview);
     const machine: WorkerMachineView = res.machine ?? overview.machine;
-    const enclaveKey = machine?.enclavePublicKeyJwk ?? overview.machine?.enclavePublicKeyJwk ?? res?.enclavePublicKeyJwk;
+    const enclaveKey =
+      machine?.enclavePublicKeyJwk ?? overview.machine?.enclavePublicKeyJwk ?? res?.enclavePublicKeyJwk;
     if (enclaveKey) {
       await this.verifyAndPinMachineEnclave({
         ...(overview.machine ?? {}),
@@ -432,7 +432,11 @@ export class BrowserWorkersClient {
     };
   }
 
-  async wakeMachine(): Promise<{ machine: WorkerMachineView; overview: FleetOverviewResponse; enclavePublicKeyJwk?: JsonWebKey }> {
+  async wakeMachine(): Promise<{
+    machine: WorkerMachineView;
+    overview: FleetOverviewResponse;
+    enclavePublicKeyJwk?: JsonWebKey;
+  }> {
     return this.setMachinePower('wake');
   }
 
@@ -466,11 +470,17 @@ export class BrowserWorkersClient {
       throw new Error('Refusing to commit worker proposal: missing or invalid pinned Ed25519 signature');
     }
     const pubKeys = Array.isArray((pinnedEscrow.portableIdentity as Record<string, unknown> | undefined)?.publicKeys)
-      ? ((pinnedEscrow.portableIdentity as { publicKeys: Array<Record<string, unknown>> }).publicKeys)
+      ? (pinnedEscrow.portableIdentity as { publicKeys: Array<Record<string, unknown>> }).publicKeys
       : [];
     const firstPub = pubKeys[0];
     let expectedPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string } | null;
-    if (firstPub && firstPub.kty === 'OKP' && firstPub.crv === 'Ed25519' && typeof firstPub.x === 'string' && firstPub.x.length > 0) {
+    if (
+      firstPub &&
+      firstPub.kty === 'OKP' &&
+      firstPub.crv === 'Ed25519' &&
+      typeof firstPub.x === 'string' &&
+      firstPub.x.length > 0
+    ) {
       expectedPublicKeyJwk = { kty: 'OKP', crv: 'Ed25519', x: firstPub.x };
     } else {
       const foundPub = pubKeys.find(
@@ -521,8 +531,7 @@ export class BrowserWorkersClient {
     const targetProtocol = proposal.targetProtocol || ASSISTANT_PROTOCOL_URI;
     const targetPath = proposal.targetPath || 'memory';
     const isMemoryTarget =
-      (targetProtocol === ASSISTANT_PROTOCOL_URI || targetProtocol === DATA_PROTOCOL_URI) &&
-      targetPath === 'memory';
+      (targetProtocol === ASSISTANT_PROTOCOL_URI || targetProtocol === DATA_PROTOCOL_URI) && targetPath === 'memory';
 
     if (isMemoryTarget) {
       const nowIso = new Date().toISOString();
@@ -579,13 +588,9 @@ export class BrowserWorkersClient {
         : Array.isArray(directory?.protocols)
           ? directory.protocols
           : [];
-      const match = protocolsList.find(
-        p => p.id === targetProtocol || p.protocol === targetProtocol,
-      );
+      const match = protocolsList.find(p => p.id === targetProtocol || p.protocol === targetProtocol);
       if (!match || match.authorized === false) {
-        throw new Error(
-          `Target protocol "${targetProtocol}" is not installed or authorized in browser protocols.`,
-        );
+        throw new Error(`Target protocol "${targetProtocol}" is not installed or authorized in browser protocols.`);
       }
       const rawKey = `worker-proposal-${proposal.proposalId}`.replace(/[^a-zA-Z0-9_-]/g, '-');
       const idempotencyKey = (rawKey.length >= 16 ? rawKey : `${rawKey}-0000000000000000`).slice(0, 64);
@@ -669,11 +674,7 @@ export class BrowserWorkersClient {
 
   async listPendingProposals(): Promise<{ proposals: PendingFleetProposalItem[] }> {
     const res = await this.request<any>('/fleet/proposals');
-    const rawList = Array.isArray(res)
-      ? res
-      : Array.isArray(res?.proposals)
-        ? res.proposals
-        : [];
+    const rawList = Array.isArray(res) ? res : Array.isArray(res?.proposals) ? res.proposals : [];
     const proposals: PendingFleetProposalItem[] = rawList.map((item: any) => ({
       ...normalizeProposal(item),
       ...(typeof item?.workerName === 'string' ? { workerName: item.workerName } : {}),
@@ -682,10 +683,7 @@ export class BrowserWorkersClient {
     return { proposals };
   }
 
-  async purgeWorkerReferences(input: {
-    recordIds: string[];
-    conversationIds?: string[];
-  }): Promise<{
+  async purgeWorkerReferences(input: { recordIds: string[]; conversationIds?: string[] }): Promise<{
     scrubbedSlots?: number;
     scrubbedProposals: number;
     scrubbedMemories: number;

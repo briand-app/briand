@@ -7,7 +7,13 @@ import {
   SENSITIVE_CATALOG_MODULE_IDS,
 } from './briand-catalog-meta.js';
 import { PROTOCOL_CATALOG } from './protocol-catalog.js';
-import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle, type ProtocolDefinition } from './record-schema.js';
+import {
+  canonicalJson,
+  isRecord,
+  protocolPaths,
+  type ProtocolBundle,
+  type ProtocolDefinition,
+} from './record-schema.js';
 import { appPathParent } from './personal-apps.js';
 import { isReservedModule } from './reserved-modules.js';
 
@@ -27,11 +33,17 @@ export function sanitizeModuleMetadata(raw: unknown): ModuleMetadata | undefined
   if (!isRecord(raw)) return undefined;
   const out: ModuleMetadata = {};
   if (typeof raw.title === 'string') {
-    const cleaned = clampCodePoints(raw.title.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(), MAX_TITLE_CP);
+    const cleaned = clampCodePoints(
+      raw.title.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(),
+      MAX_TITLE_CP,
+    );
     if (cleaned) out.title = cleaned;
   }
   if (typeof raw.description === 'string') {
-    const cleaned = clampCodePoints(raw.description.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(), MAX_DESCRIPTION_CP);
+    const cleaned = clampCodePoints(
+      raw.description.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(),
+      MAX_DESCRIPTION_CP,
+    );
     if (cleaned) out.description = cleaned;
   }
   if (typeof raw.agentGuidance === 'string') {
@@ -51,7 +63,12 @@ export function moduleTitle(bundleOrDef: ProtocolBundle | ProtocolDefinition): s
   const title = sanitizeModuleMetadata(def.metadata)?.title;
   if (title) return title;
   if ('label' in bundleOrDef && typeof bundleOrDef.label === 'string' && bundleOrDef.label.trim()) {
-    return clampCodePoints(bundleOrDef.label.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(), MAX_TITLE_CP) || def.module;
+    return (
+      clampCodePoints(
+        bundleOrDef.label.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(),
+        MAX_TITLE_CP,
+      ) || def.module
+    );
   }
   return def.module;
 }
@@ -62,13 +79,19 @@ export function moduleDescription(bundleOrDef: ProtocolBundle | ProtocolDefiniti
   const description = sanitizeModuleMetadata(def.metadata)?.description;
   if (description) return description;
   if ('description' in bundleOrDef && typeof bundleOrDef.description === 'string' && bundleOrDef.description.trim()) {
-    return clampCodePoints(bundleOrDef.description.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(), MAX_DESCRIPTION_CP);
+    return clampCodePoints(
+      bundleOrDef.description.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim(),
+      MAX_DESCRIPTION_CP,
+    );
   }
   return '';
 }
 
 /** Sanitized, length-bounded AI agent guidance from definition.metadata.agentGuidance (untrusted data). */
-export function moduleAgentGuidance(bundleOrDef: ProtocolBundle | ProtocolDefinition, maxCodePoints = MAX_AGENT_GUIDANCE_CP): string | undefined {
+export function moduleAgentGuidance(
+  bundleOrDef: ProtocolBundle | ProtocolDefinition,
+  maxCodePoints = MAX_AGENT_GUIDANCE_CP,
+): string | undefined {
   const guidance = sanitizeModuleMetadata(definitionOf(bundleOrDef).metadata)?.agentGuidance;
   if (!guidance) return undefined;
   return maxCodePoints < MAX_AGENT_GUIDANCE_CP ? clampCodePoints(guidance, maxCodePoints) : guidance;
@@ -81,9 +104,7 @@ export function stripModuleAgentGuidance<T extends { metadata?: unknown }>(defin
   }
   const { agentGuidance: _agentGuidance, ...restMetadata } = definition.metadata;
   const { metadata: _metadata, ...restDefinition } = definition;
-  return (Object.keys(restMetadata).length > 0
-    ? { ...restDefinition, metadata: restMetadata }
-    : restDefinition) as T;
+  return (Object.keys(restMetadata).length > 0 ? { ...restDefinition, metadata: restMetadata } : restDefinition) as T;
 }
 
 export interface ModuleCaptureHints {
@@ -103,13 +124,44 @@ export function validateCaptureHints(value: unknown): ModuleCaptureHints | undef
   if (value === undefined) return undefined;
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Capture hints must be an object.');
   const hints = value as Record<string, unknown>;
-  if (Object.keys(hints).some(key => !['keywords', 'identityFields', 'sensitive', 'sensitiveFields', 'appViews'].includes(key))) throw new Error('Unsupported capture hint fields.');
-  for (const key of ['keywords', 'sensitiveFields', 'appViews']) if (hints[key] !== undefined && (!Array.isArray(hints[key]) || hints[key].length > 60 || hints[key].some(value => typeof value !== 'string' || !value || value.length > 100))) throw new Error(`Invalid ${key} capture hints.`);
-  if (hints.sensitive !== undefined && typeof hints.sensitive !== 'boolean') throw new Error('The sensitive hint must be a boolean.');
-  if (hints.appViews && (hints.appViews as string[]).some(view => !['table', 'board', 'timeline', 'chart', 'cards'].includes(view))) throw new Error('Unsupported app view hint.');
+  if (
+    Object.keys(hints).some(
+      key => !['keywords', 'identityFields', 'sensitive', 'sensitiveFields', 'appViews'].includes(key),
+    )
+  )
+    throw new Error('Unsupported capture hint fields.');
+  for (const key of ['keywords', 'sensitiveFields', 'appViews'])
+    if (
+      hints[key] !== undefined &&
+      (!Array.isArray(hints[key]) ||
+        hints[key].length > 60 ||
+        hints[key].some(value => typeof value !== 'string' || !value || value.length > 100))
+    )
+      throw new Error(`Invalid ${key} capture hints.`);
+  if (hints.sensitive !== undefined && typeof hints.sensitive !== 'boolean')
+    throw new Error('The sensitive hint must be a boolean.');
+  if (
+    hints.appViews &&
+    (hints.appViews as string[]).some(view => !['table', 'board', 'timeline', 'chart', 'cards'].includes(view))
+  )
+    throw new Error('Unsupported app view hint.');
   if (hints.identityFields !== undefined) {
-    if (!hints.identityFields || typeof hints.identityFields !== 'object' || Array.isArray(hints.identityFields) || Object.keys(hints.identityFields).length > 64) throw new Error('Identity fields must map record paths to field names.');
-    for (const [path, fields] of Object.entries(hints.identityFields)) if (path.length > 256 || !Array.isArray(fields) || !fields.length || fields.length > 8 || fields.some(field => typeof field !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,79}$/.test(field))) throw new Error('Invalid identity field hints.');
+    if (
+      !hints.identityFields ||
+      typeof hints.identityFields !== 'object' ||
+      Array.isArray(hints.identityFields) ||
+      Object.keys(hints.identityFields).length > 64
+    )
+      throw new Error('Identity fields must map record paths to field names.');
+    for (const [path, fields] of Object.entries(hints.identityFields))
+      if (
+        path.length > 256 ||
+        !Array.isArray(fields) ||
+        !fields.length ||
+        fields.length > 8 ||
+        fields.some(field => typeof field !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,79}$/.test(field))
+      )
+        throw new Error('Invalid identity field hints.');
   }
   return structuredClone(hints) as ModuleCaptureHints;
 }
@@ -117,16 +169,31 @@ export function validateCaptureHints(value: unknown): ModuleCaptureHints | undef
 const catalogByUri = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle]));
 
 /** Directory categories in display order; a user's own imported modules come last. */
-export const MODULE_CATEGORIES = ['Money', 'Home', 'Health', 'Food and shopping', 'Plans and tasks', 'Notes and media',
-  'Work and learning', 'Travel', 'People and identity', 'Imported'] as const;
+export const MODULE_CATEGORIES = [
+  'Money',
+  'Home',
+  'Health',
+  'Food and shopping',
+  'Plans and tasks',
+  'Notes and media',
+  'Work and learning',
+  'Travel',
+  'People and identity',
+  'Imported',
+] as const;
 export const moduleCategory = (module: string): string => BRIAND_MODULE_CATEGORIES[module] ?? 'Imported';
 /** Platform modules serve wallets, social and editing apps. They stay resolvable as
  * dependencies but are never offered as a personal collection. */
 export const isPlatformModule = (module: string) => moduleCategory(module) === 'Platform';
-export const categoryOrder = (category: string) => { const index = MODULE_CATEGORIES.indexOf(category as typeof MODULE_CATEGORIES[number]); return index < 0 ? MODULE_CATEGORIES.length : index; };
+export const categoryOrder = (category: string) => {
+  const index = MODULE_CATEGORIES.indexOf(category as (typeof MODULE_CATEGORIES)[number]);
+  return index < 0 ? MODULE_CATEGORIES.length : index;
+};
 
 /** Briand-owned search keywords for a module (catalog vocabulary or imported capture keywords). */
-export function moduleKeywords(bundleOrUri: Pick<ProtocolBundle, 'id' | 'source' | 'capture'> | string): readonly string[] {
+export function moduleKeywords(
+  bundleOrUri: Pick<ProtocolBundle, 'id' | 'source' | 'capture'> | string,
+): readonly string[] {
   if (typeof bundleOrUri === 'string') {
     const catalog = catalogByUri.get(bundleOrUri);
     return catalog ? (BRIAND_MODULE_KEYWORDS[catalog.id] ?? []) : [];
@@ -140,15 +207,16 @@ export function moduleKeywords(bundleOrUri: Pick<ProtocolBundle, 'id' | 'source'
 /** Derive eligible encrypted JSON capture paths directly from the DWN definition.
  * Platform modules and dedicated-workflow modules expose no generic JSON targets. */
 export function captureDescriptors(bundle: Pick<ProtocolBundle, 'definition' | 'schemas' | 'workflow' | 'source'>) {
-  if (isPlatformModule(bundle.definition.module) || bundle.workflow || BRIAND_MODULE_WORKFLOWS[bundle.definition.module]) {
+  if (
+    isPlatformModule(bundle.definition.module) ||
+    bundle.workflow ||
+    BRIAND_MODULE_WORKFLOWS[bundle.definition.module]
+  ) {
     return [];
   }
-  return protocolPaths(bundle).filter(path =>
-    path.supported &&
-    path.encrypted &&
-    !path.role &&
-    path.schema &&
-    path.dataFormats.includes('application/json'),
+  return protocolPaths(bundle).filter(
+    path =>
+      path.supported && path.encrypted && !path.role && path.schema && path.dataFormats.includes('application/json'),
   );
 }
 
@@ -156,47 +224,55 @@ export function captureDescriptors(bundle: Pick<ProtocolBundle, 'definition' | '
  * destination, even when creating that container needs its dedicated app. */
 export function captureReadablePaths(bundle: ProtocolBundle) {
   const targets = captureDescriptors(bundle).map(path => path.path);
-  return protocolPaths(bundle).filter(path =>
-    path.supported &&
-    path.encrypted &&
-    !path.role &&
-    path.schema &&
-    path.dataFormats.includes('application/json') &&
-    targets.some(target => target === path.path || target.startsWith(path.path + '/')),
+  return protocolPaths(bundle).filter(
+    path =>
+      path.supported &&
+      path.encrypted &&
+      !path.role &&
+      path.schema &&
+      path.dataFormats.includes('application/json') &&
+      targets.some(target => target === path.path || target.startsWith(path.path + '/')),
   );
 }
 
 export { SENSITIVE_CATALOG_MODULE_IDS };
 
-const SENSITIVE_URI_PATTERN = /passport|licen[cs]e|identity.document|government.id|medical|health|bank|payment|tax|insurance/i;
+const SENSITIVE_URI_PATTERN =
+  /passport|licen[cs]e|identity.document|government.id|medical|health|bank|payment|tax|insurance/i;
 
 export function moduleDirectory(imported: readonly ProtocolBundle[] = []): DirectoryModule[] {
   const merged = new Map(catalogByUri);
   for (const bundle of imported) {
-    if (bundle.source === 'imported' && !isReservedModule(bundle.definition.module) && !merged.has(bundle.definition.module)) {
+    if (
+      bundle.source === 'imported' &&
+      !isReservedModule(bundle.definition.module) &&
+      !merged.has(bundle.definition.module)
+    ) {
       merged.set(bundle.definition.module, bundle);
     }
   }
-  return [...merged.values()].filter(bundle => !isReservedModule(bundle.definition.module)).map(bundle => {
-    const extraSensitive = bundle.source !== 'imported' ? EXTRA_SENSITIVE_FIELDS[bundle.id] : undefined;
-    const mergedSensitiveFields = extraSensitive?.length
-      ? [...new Set([...(bundle.capture?.sensitiveFields ?? []), ...extraSensitive])]
-      : bundle.capture?.sensitiveFields;
-    const keywords = moduleKeywords(bundle);
-    return {
-      bundle,
-      capture: {
-        ...bundle.capture,
-        ...(keywords.length ? { keywords } : {}),
-        ...(mergedSensitiveFields ? { sensitiveFields: mergedSensitiveFields } : {}),
-        sensitive:
-          (bundle.source === 'imported'
-            ? bundle.capture?.sensitive === true
-            : SENSITIVE_CATALOG_MODULE_IDS.has(bundle.id)) ||
-          SENSITIVE_URI_PATTERN.test(bundle.id + ' ' + bundle.definition.module),
-      },
-    };
-  });
+  return [...merged.values()]
+    .filter(bundle => !isReservedModule(bundle.definition.module))
+    .map(bundle => {
+      const extraSensitive = bundle.source !== 'imported' ? EXTRA_SENSITIVE_FIELDS[bundle.id] : undefined;
+      const mergedSensitiveFields = extraSensitive?.length
+        ? [...new Set([...(bundle.capture?.sensitiveFields ?? []), ...extraSensitive])]
+        : bundle.capture?.sensitiveFields;
+      const keywords = moduleKeywords(bundle);
+      return {
+        bundle,
+        capture: {
+          ...bundle.capture,
+          ...(keywords.length ? { keywords } : {}),
+          ...(mergedSensitiveFields ? { sensitiveFields: mergedSensitiveFields } : {}),
+          sensitive:
+            (bundle.source === 'imported'
+              ? bundle.capture?.sensitive === true
+              : SENSITIVE_CATALOG_MODULE_IDS.has(bundle.id)) ||
+            SENSITIVE_URI_PATTERN.test(bundle.id + ' ' + bundle.definition.module),
+        },
+      };
+    });
 }
 
 export function findModule(id: string, imported: readonly ProtocolBundle[] = []): DirectoryModule | undefined {
@@ -210,23 +286,88 @@ export function moduleFingerprintSource(bundle: Pick<ProtocolBundle, 'definition
   return canonicalJson({ directoryVersion: 3, definition: policyDefinition, schemas: bundle.schemas });
 }
 
-const IGNORED_WORDS = new Set(['the', 'and', 'for', 'with', 'my', 'our', 'your', 'this', 'that', 'these', 'those', 'keep', 'track', 'save', 'add',
-  'record', 'records', 'list', 'please', 'month', 'monthly', 'per', 'about', 'from', 'into', 'some', 'all', 'want', 'need', 'like']);
+const IGNORED_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'my',
+  'our',
+  'your',
+  'this',
+  'that',
+  'these',
+  'those',
+  'keep',
+  'track',
+  'save',
+  'add',
+  'record',
+  'records',
+  'list',
+  'please',
+  'month',
+  'monthly',
+  'per',
+  'about',
+  'from',
+  'into',
+  'some',
+  'all',
+  'want',
+  'need',
+  'like',
+]);
 // Generic conversational words inside multi-word keyword phrases ("today I", "took my dose", "serial number",
 // "i had for lunch") must not fire as standalone strong keyword hits for unrelated requests.
 const PHRASE_NOISE_WORDS = new Set([
-  'today', 'yesterday', 'tomorrow', 'took', 'take', 'had', 'went', 'got', 'number', 'code',
-  'new', 'old', 'good', 'bad', 'time', 'day', 'week', 'year', 'entry', 'item', 'thing',
-  'visit', 'plan', 'change', 'state', 'status', 'update', 'check', 'log', 'due', 'window',
+  'today',
+  'yesterday',
+  'tomorrow',
+  'took',
+  'take',
+  'had',
+  'went',
+  'got',
+  'number',
+  'code',
+  'new',
+  'old',
+  'good',
+  'bad',
+  'time',
+  'day',
+  'week',
+  'year',
+  'entry',
+  'item',
+  'thing',
+  'visit',
+  'plan',
+  'change',
+  'state',
+  'status',
+  'update',
+  'check',
+  'log',
+  'due',
+  'window',
 ]);
 
 /** Data and the app picker share the same user-facing terms. */
-export function matchesModuleSearch(item: { protocol: string; label: string; description?: string }, term: string): boolean {
+export function matchesModuleSearch(
+  item: { protocol: string; label: string; description?: string },
+  term: string,
+): boolean {
   const query = term.trim().toLowerCase();
   if (!query) return true;
-  return [item.label, item.description, moduleCategory(item.protocol), item.protocol,
-    ...moduleKeywords(item.protocol)]
-    .some(value => value?.toLowerCase().includes(query));
+  return [
+    item.label,
+    item.description,
+    moduleCategory(item.protocol),
+    item.protocol,
+    ...moduleKeywords(item.protocol),
+  ].some(value => value?.toLowerCase().includes(query));
 }
 
 // Fold common English plurals, but never turn pay into pa or pass into pas.
@@ -236,8 +377,12 @@ function singular(word: string): string {
   if (/(?:ss|sh|ch|x|z)es$/.test(word)) return word.slice(0, -2);
   return /[^su]s$/.test(word) ? word.slice(0, -1) : word;
 }
-const searchWords = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u)
-  .filter(word => (word.length > 2 || word === 'ai' || word === 'tv') && !IGNORED_WORDS.has(word)).map(singular);
+const searchWords = (text: string) =>
+  text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(word => (word.length > 2 || word === 'ai' || word === 'tv') && !IGNORED_WORDS.has(word))
+    .map(singular);
 
 /** Prefer exact labels, then title words and authored keywords, then context.
  * Prefix completion is for a single search fragment, never for each word of a sentence. */
@@ -245,44 +390,56 @@ export function rankModules(query: string, directory: readonly DirectoryModule[]
   const terms = [...new Set(searchWords(query))];
   if (!terms.length) return [];
   const fragment = terms.length === 1 && terms[0].length >= 4;
-  const phrase = (text: string) => ' ' + text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
+  const phrase = (text: string) =>
+    ' ' +
+    text
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim() +
+    ' ';
   const input = phrase(query);
-  const hits = (words: string[]) => terms.reduce((score, term) => {
-    if (words.includes(term)) return score + 1;
-    return fragment && words.some(word => word.startsWith(term)) ? score + 0.5 : score;
-  }, 0);
-  return directory.map(item => {
-    const title = moduleTitle(item.bundle);
-    const keywords = [...new Set([...(item.capture.keywords ?? []), ...moduleKeywords(item.bundle)])];
-    const singleKeywords = keywords.filter(key => !key.includes(' '));
-    const multiKeywords = keywords.filter(key => key.includes(' '));
-    const singleKeywordWords = searchWords(singleKeywords.join(' '));
-    // Non-noise tokens from multi-word phrases contribute modestly, while full phrase matches
-    // score strongly — preventing "today I" or "took my dose" from hijacking unrelated prompts.
-    const multiSpecificWords = searchWords(multiKeywords.join(' ')).filter(word => !PHRASE_NOISE_WORDS.has(word));
-    const paths = captureDescriptors(item.bundle).map(p => p.path).join(' ');
-    const context = [moduleDescription(item.bundle), paths].join(' ');
-    const phraseMatches = multiKeywords.filter(key => {
-      const stripped = key.replace(/^(?:my|i)\s+/i, '').trim();
-      if (input.includes(phrase(key))) return true;
-      return stripped.includes(' ') && input.includes(phrase(stripped));
-    }).length;
-    const strong = 3 * hits(searchWords(title))
-      + 2 * hits(singleKeywordWords)
-      + 3 * phraseMatches
-      + hits(multiSpecificWords);
-    const weak = hits(searchWords(context));
-    // A single word in descriptive prose is poor evidence for a long request.
-    const score = !strong && terms.length >= 5 && weak < 2 ? 0 : strong + weak;
-    const exact = title.toLowerCase() === query.trim().toLowerCase();
-    return { item, title, score, exact };
-  }).filter(entry => entry.exact || entry.score > 0)
+  const hits = (words: string[]) =>
+    terms.reduce((score, term) => {
+      if (words.includes(term)) return score + 1;
+      return fragment && words.some(word => word.startsWith(term)) ? score + 0.5 : score;
+    }, 0);
+  return directory
+    .map(item => {
+      const title = moduleTitle(item.bundle);
+      const keywords = [...new Set([...(item.capture.keywords ?? []), ...moduleKeywords(item.bundle)])];
+      const singleKeywords = keywords.filter(key => !key.includes(' '));
+      const multiKeywords = keywords.filter(key => key.includes(' '));
+      const singleKeywordWords = searchWords(singleKeywords.join(' '));
+      // Non-noise tokens from multi-word phrases contribute modestly, while full phrase matches
+      // score strongly — preventing "today I" or "took my dose" from hijacking unrelated prompts.
+      const multiSpecificWords = searchWords(multiKeywords.join(' ')).filter(word => !PHRASE_NOISE_WORDS.has(word));
+      const paths = captureDescriptors(item.bundle)
+        .map(p => p.path)
+        .join(' ');
+      const context = [moduleDescription(item.bundle), paths].join(' ');
+      const phraseMatches = multiKeywords.filter(key => {
+        const stripped = key.replace(/^(?:my|i)\s+/i, '').trim();
+        if (input.includes(phrase(key))) return true;
+        return stripped.includes(' ') && input.includes(phrase(stripped));
+      }).length;
+      const strong =
+        3 * hits(searchWords(title)) + 2 * hits(singleKeywordWords) + 3 * phraseMatches + hits(multiSpecificWords);
+      const weak = hits(searchWords(context));
+      // A single word in descriptive prose is poor evidence for a long request.
+      const score = !strong && terms.length >= 5 && weak < 2 ? 0 : strong + weak;
+      const exact = title.toLowerCase() === query.trim().toLowerCase();
+      return { item, title, score, exact };
+    })
+    .filter(entry => entry.exact || entry.score > 0)
     .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || a.title.localeCompare(b.title))
     .map(entry => entry.item);
 }
 
 /** What a model needs to tell neighbouring modules apart, derived directly from DWN definition.metadata.agentGuidance. */
-export function moduleBoundaries(module: string, imported?: readonly ProtocolBundle[]): { category?: string; notFor?: string; distinguish?: string } {
+export function moduleBoundaries(
+  module: string,
+  imported?: readonly ProtocolBundle[],
+): { category?: string; notFor?: string; distinguish?: string } {
   const bundle = catalogByUri.get(module) ?? imported?.find(item => item.definition.module === module);
   const category = BRIAND_MODULE_CATEGORIES[module];
   if (!bundle) return category ? { category } : {};
@@ -290,7 +447,13 @@ export function moduleBoundaries(module: string, imported?: readonly ProtocolBun
   if (!guidance) return category ? { category } : {};
   const splitIdx = guidance.search(/\bOut of scope:\s*/i);
   const distinguish = (splitIdx >= 0 ? guidance.slice(0, splitIdx) : guidance).trim();
-  const notFor = splitIdx >= 0 ? guidance.slice(splitIdx).replace(/^Out of scope:\s*/i, '').trim() : '';
+  const notFor =
+    splitIdx >= 0
+      ? guidance
+          .slice(splitIdx)
+          .replace(/^Out of scope:\s*/i, '')
+          .trim()
+      : '';
   return {
     ...(category ? { category } : {}),
     ...(notFor ? { notFor: notFor.slice(0, 300) } : {}),
@@ -304,8 +467,14 @@ export function hasSensitiveFields(data: unknown, hints: ModuleCaptureHints): bo
   const visit = (value: unknown, depth: number): boolean => {
     if (depth > 24) return true;
     if (!value || typeof value !== 'object') return false;
-    return Object.entries(value).some(([field, child]) =>
-      sensitive.has(field.toLowerCase()) || /password|secret|privatekey|recoveryphrase|ssn|socialsecurity|passportnumber|licensenumber|accountnumber|routingnumber|cardnumber|diagnosis/i.test(field.replace(/[_-]/g, '')) || visit(child, depth + 1));
+    return Object.entries(value).some(
+      ([field, child]) =>
+        sensitive.has(field.toLowerCase()) ||
+        /password|secret|privatekey|recoveryphrase|ssn|socialsecurity|passportnumber|licensenumber|accountnumber|routingnumber|cardnumber|diagnosis/i.test(
+          field.replace(/[_-]/g, ''),
+        ) ||
+        visit(child, depth + 1),
+    );
   };
   return visit(data, 0);
 }
@@ -330,7 +499,10 @@ export interface ModuleParentSetup {
 /** Describe parent collections or containers a module's paths depend on before first use. */
 export function moduleParentSetup(
   bundle: Pick<ProtocolBundle, 'definition' | 'schemas' | 'workflow' | 'source' | 'label'>,
-  directory: readonly Pick<ProtocolBundle, 'definition' | 'schemas' | 'workflow' | 'source' | 'label'>[] = PROTOCOL_CATALOG,
+  directory: readonly Pick<
+    ProtocolBundle,
+    'definition' | 'schemas' | 'workflow' | 'source' | 'label'
+  >[] = PROTOCOL_CATALOG,
 ): ModuleParentSetup {
   const byUri = new Map<string, Pick<ProtocolBundle, 'definition' | 'schemas' | 'workflow' | 'source' | 'label'>>(
     directory.map(item => [item.definition.module, item]),
@@ -347,7 +519,9 @@ export function moduleParentSetup(
     const parentBundle = byUri.get(parent.module);
     const parentLabel = parentBundle ? moduleTitle(parentBundle as ProtocolBundle) : parent.module;
     const crossModule = parent.module !== bundle.definition.module;
-    const parentCapture = parentBundle ? captureDescriptors(parentBundle).find(entry => entry.path === parent.path) : undefined;
+    const parentCapture = parentBundle
+      ? captureDescriptors(parentBundle).find(entry => entry.path === parent.path)
+      : undefined;
     const canCreateParentFromChat = Boolean(parentCapture);
     const requiresDedicatedSetup = !canCreateParentFromChat && (isPlatformModule(parent.module) || !parentCapture);
     const parentTypeName = parent.path.split('/').at(-1) ?? parent.path;
@@ -418,7 +592,9 @@ export function builtInChatCollectionEntries(): readonly BuiltInChatCollectionEn
       category: moduleCategory(item.bundle.definition.module),
       dedicatedEditorOnly: captureDescriptors(item.bundle).length === 0,
     }))
-    .sort((a, b) => order(a.category) - order(b.category) || a.label.localeCompare(b.label) || a.uri.localeCompare(b.uri));
+    .sort(
+      (a, b) => order(a.category) - order(b.category) || a.label.localeCompare(b.label) || a.uri.localeCompare(b.uri),
+    );
   cachedBuiltInChatEntries = entries;
   return entries;
 }
@@ -440,7 +616,9 @@ export function builtInChatCollectionsIndex(): string {
     'Built-in collections (canonical URIs; call module_directory with the exact module URI for authoritative schemas and parent rules; entries marked [dedicated editor] are browse-only from chat):',
   ];
   for (const [category, items] of byCategory) {
-    const formatted = items.map(item => `${item.label} (${item.uri})${item.dedicatedEditorOnly ? ' [dedicated editor]' : ''}`).join(', ');
+    const formatted = items
+      .map(item => `${item.label} (${item.uri})${item.dedicatedEditorOnly ? ' [dedicated editor]' : ''}`)
+      .join(', ');
     lines.push(`- ${category}: ${formatted}`);
   }
   cachedBuiltInChatIndexText = lines.join('\n');

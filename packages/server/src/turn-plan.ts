@@ -5,8 +5,10 @@ import { parseGeneratedJson } from './capture-service.js';
 
 export const TURN_PLAN_WAIT_CODE = 'TURN_PLAN_PREVIEW';
 
-const EXPLICIT_PLAN_RE = /\b(?:make|draft|show|create|outline)\s+(?:me\s+)?a\s+plan\b|\bplan\s+out\s+and\b|\bstep[- ]by[- ]step\s+plan\b/i;
-const APP_BUILD_RE = /\b(?:build|create|make|generate|update|revise)\b[^.!?\n]{0,80}\b(?:app|dashboard|planner|tracker|calendar\s+app|interactive\s+\w+|tool|widget)\b/i;
+const EXPLICIT_PLAN_RE =
+  /\b(?:make|draft|show|create|outline)\s+(?:me\s+)?a\s+plan\b|\bplan\s+out\s+and\b|\bstep[- ]by[- ]step\s+plan\b/i;
+const APP_BUILD_RE =
+  /\b(?:build|create|make|generate|update|revise)\b[^.!?\n]{0,80}\b(?:app|dashboard|planner|tracker|calendar\s+app|interactive\s+\w+|tool|widget)\b/i;
 const LOOKUP_OR_SAVE_RE = /\b(?:find|search|look\s+up|research|gather|collect|save|add|import|extract|track|record)\b/i;
 const RESEARCH_RE = /\b(?:find|search|look\s+up|research|gather|collect|scrape|compare)\b/i;
 const SAVE_VERB_RE = /\b(?:save|add|track|record|organize|store|put|import|capture|log)\b/i;
@@ -110,9 +112,10 @@ export async function draftTurnPlan(
     });
     const parsed = parseGeneratedJson(response.content);
     if (!isRecord(parsed) || !Array.isArray(parsed.steps)) return fallback;
-    const summary = typeof parsed.summary === 'string' && parsed.summary.trim()
-      ? parsed.summary.trim().slice(0, 200)
-      : fallback.summary;
+    const summary =
+      typeof parsed.summary === 'string' && parsed.summary.trim()
+        ? parsed.summary.trim().slice(0, 200)
+        : fallback.summary;
     const seen = new Set<string>();
     const steps: TurnPlanStep[] = [];
     for (let idx = 0; idx < parsed.steps.length && steps.length < 5; idx++) {
@@ -120,7 +123,10 @@ export async function draftTurnPlan(
       if (!isRecord(raw) || typeof raw.title !== 'string') continue;
       const title = raw.title.trim().slice(0, 160);
       if (!title) continue;
-      const rawId = typeof raw.id === 'string' && /^[a-z0-9][a-z0-9_-]{0,40}$/i.test(raw.id.trim()) ? raw.id.trim() : `step-${idx + 1}`;
+      const rawId =
+        typeof raw.id === 'string' && /^[a-z0-9][a-z0-9_-]{0,40}$/i.test(raw.id.trim())
+          ? raw.id.trim()
+          : `step-${idx + 1}`;
       const id = seen.has(rawId) ? `step-${idx + 1}` : rawId;
       seen.add(id);
       const detail = typeof raw.detail === 'string' && raw.detail.trim() ? raw.detail.trim().slice(0, 240) : undefined;

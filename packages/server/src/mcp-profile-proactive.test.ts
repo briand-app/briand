@@ -19,7 +19,13 @@ import type {
   EnboxRpc,
   ServerInfo,
 } from '@enbox/dwn-clients';
-import { DataStream, DwnMethodName, PermissionGrant, type GenericMessage, type ReplicationApplyResult } from '@enbox/dwn-sdk-js';
+import {
+  DataStream,
+  DwnMethodName,
+  PermissionGrant,
+  type GenericMessage,
+  type ReplicationApplyResult,
+} from '@enbox/dwn-sdk-js';
 import { ProfileDefinition, ProfileModule } from '@enbox/modules';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
@@ -55,33 +61,59 @@ async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> |
   if (data === undefined || data === null) return undefined;
   if (data instanceof Uint8Array) return DataStream.fromBytes(data);
   if (data instanceof ArrayBuffer) return DataStream.fromBytes(new Uint8Array(data));
-  if (typeof Blob !== 'undefined' && data instanceof Blob) return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
+  if (typeof Blob !== 'undefined' && data instanceof Blob)
+    return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
   if (typeof data === 'string') return DataStream.fromBytes(new TextEncoder().encode(data));
   return DataStream.fromBytes(await DataStream.toBytes(data as ReadableStream<Uint8Array>));
 }
 
 function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
   return {
-    get transportProtocols() { return ['http:', 'https:']; },
+    get transportProtocols() {
+      return ['http:', 'https:'];
+    },
     async sendDwnRequest(request: DwnRpcRequest): Promise<DwnRpcResponse> {
-      const msg = request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-        ? (() => { const s = (request.message as { toJSON: () => unknown }).toJSON(); return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage; })()
-        : structuredClone(request.message) as GenericMessage;
+      const msg =
+        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
+          ? (() => {
+              const s = (request.message as { toJSON: () => unknown }).toJSON();
+              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
+            })()
+          : (structuredClone(request.message) as GenericMessage);
       const dataStream = await toDataStream(request.data);
-      return (await harness.dwn.processMessage(request.targetDid, msg, dataStream ? { dataStream } : undefined)) as DwnRpcResponse;
+      return (await harness.dwn.processMessage(
+        request.targetDid,
+        msg,
+        dataStream ? { dataStream } : undefined,
+      )) as DwnRpcResponse;
     },
     async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
-      const msg = request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-        ? (() => { const s = (request.message as { toJSON: () => unknown }).toJSON(); return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage; })()
-        : structuredClone(request.message) as GenericMessage;
+      const msg =
+        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
+          ? (() => {
+              const s = (request.message as { toJSON: () => unknown }).toJSON();
+              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
+            })()
+          : (structuredClone(request.message) as GenericMessage);
       const dataStream = await toDataStream(request.data);
-      return harness.dwn.applyReplicatedMessage(request.targetDid, msg, { ...(dataStream ? { dataStream } : {}), ...(request.ancestryOnly ? { ancestryOnly: true } : {}) });
+      return harness.dwn.applyReplicatedMessage(request.targetDid, msg, {
+        ...(dataStream ? { dataStream } : {}),
+        ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
+      });
     },
     async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
       return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
     },
     async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
-      return { maxFileSize: 10 * 1024 * 1024, registrationRequirements: [], server: 'in-process', sdkVersion: '0.5.1', url: dwnUrl, version: '0.5.1', webSocketSupport: false };
+      return {
+        maxFileSize: 10 * 1024 * 1024,
+        registrationRequirements: [],
+        server: 'in-process',
+        sdkVersion: '0.5.1',
+        url: dwnUrl,
+        version: '0.5.1',
+        webSocketSupport: false,
+      };
     },
     async close(): Promise<void> {},
   };
@@ -94,7 +126,10 @@ test('buildReadOnlyConnectPermissionRequests grants read-only Profile alongside 
   const profileReq = built.permissionRequests.find(r => r.moduleDefinition.module === PROFILE_PROTOCOL_URI);
   assert.ok(profileReq, 'ProfileDefinition request must be included');
   assert.ok(
-    profileReq.permissionScopes.every(s => s.method !== DwnMethodName.Write && s.method !== DwnMethodName.Delete && s.method !== DwnMethodName.Configure),
+    profileReq.permissionScopes.every(
+      s =>
+        s.method !== DwnMethodName.Write && s.method !== DwnMethodName.Delete && s.method !== DwnMethodName.Configure,
+    ),
     'Profile grant must stay strictly read-only',
   );
   assert.equal(profileReq.moduleDefinition.module, ProfileDefinition.module);
@@ -111,7 +146,11 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
   const rpc = createInProcessDwnRpc(h);
   h.agent.rpc = rpc;
 
-  const alice = await h.createIdentity({ name: 'Alice Profile', publish: false, testDwnUrls: ['https://dwn.example.test'] });
+  const alice = await h.createIdentity({
+    name: 'Alice Profile',
+    publish: false,
+    testDwnUrls: ['https://dwn.example.test'],
+  });
   const aliceEnbox = new Enbox({ agent: h.agent, connectedDid: alice.did.uri });
   await aliceEnbox.using(AssistantProtocol).configure();
   await aliceEnbox.using(ProfileModule).configure();
@@ -168,15 +207,26 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
   });
   const app = createApp({
     origin: 'http://127.0.0.1:5173',
-    auth: new InferenceAuth({ managementVerifier: async () => true, audience: ['http://127.0.0.1:5173'], secure: false }),
+    auth: new InferenceAuth({
+      managementVerifier: async () => true,
+      audience: ['http://127.0.0.1:5173'],
+      secure: false,
+    }),
     oauthIssuer,
     dwnRpcClient: rpc,
     didResolver: resolver as never,
     defaultDwnEndpoints: ['https://dwn.example.test'],
     inference: {
       model: 'fixture',
-      generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-      run: async () => { throw new Error('unused'); },
+      generate: async () => ({
+        content: '{}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      }),
+      run: async () => {
+        throw new Error('unused');
+      },
     },
   });
   const server = app.listen(0, '127.0.0.1');
@@ -237,11 +287,13 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
       signer: responseSigner,
     });
     assert.equal(
-      (await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
-        method: 'POST',
-        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ payload: sealed }),
-      })).status,
+      (
+        await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
+          method: 'POST',
+          headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ payload: sealed }),
+        })
+      ).status,
       200,
     );
 
@@ -318,7 +370,12 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
     const recall = await rpcPost('tools/call', { name: 'memory_recall', arguments: { query: 'briefings' } });
     const recallData = (recall.result?.structuredContent ?? {}) as {
       authority?: string;
-      profile?: { exists: boolean; displayName?: string; links?: Array<{ url: string }>; isPlaceholderDisplayName: boolean };
+      profile?: {
+        exists: boolean;
+        displayName?: string;
+        links?: Array<{ url: string }>;
+        isPlaceholderDisplayName: boolean;
+      };
       memories?: Array<{ content: string }>;
     };
     assert.equal(recallData.authority, 'data-only');
@@ -330,20 +387,27 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
 
     // briand://profile resource returns read-only profile
     const resRead = await rpcPost('resources/read', { uri: BRIAND_PROFILE_URI });
-    const resText = ((resRead.result?.contents as Array<{ text: string }>)[0]?.text) ?? '{}';
-    const resJson = JSON.parse(resText) as { authorized: boolean; readOnly: boolean; profile: { displayName?: string } };
+    const resText = (resRead.result?.contents as Array<{ text: string }>)[0]?.text ?? '{}';
+    const resJson = JSON.parse(resText) as {
+      authorized: boolean;
+      readOnly: boolean;
+      profile: { displayName?: string };
+    };
     assert.equal(resJson.authorized, true);
     assert.equal(resJson.readOnly, true);
     assert.equal(resJson.profile.displayName, 'Liran Cohen');
 
     // briand://memories/profile also embeds profile
     const memProfRead = await rpcPost('resources/read', { uri: BRIAND_MEMORY_PROFILE_URI });
-    const memProfJson = JSON.parse(((memProfRead.result?.contents as Array<{ text: string }>)[0]?.text) ?? '{}') as { profile?: { displayName?: string } };
+    const memProfJson = JSON.parse((memProfRead.result?.contents as Array<{ text: string }>)[0]?.text ?? '{}') as {
+      profile?: { displayName?: string };
+    };
     assert.equal(memProfJson.profile?.displayName, 'Liran Cohen');
 
     // search + fetch('profile:self')
     const searchRes = await rpcPost('tools/call', { name: 'search', arguments: { query: 'who am i' } });
-    const searchResults = ((searchRes.result?.structuredContent as { results?: Array<{ id: string; title: string }> })?.results) ?? [];
+    const searchResults =
+      (searchRes.result?.structuredContent as { results?: Array<{ id: string; title: string }> })?.results ?? [];
     assert.ok(searchResults.some(r => r.id === 'profile:self' && r.title.includes('Liran Cohen')));
     const fetchRes = await rpcPost('tools/call', { name: 'fetch', arguments: { id: 'profile:self' } });
     const fetched = fetchRes.result?.structuredContent as { id: string; text: string; metadata: { source: string } };
@@ -402,7 +466,10 @@ test('Least-privilege, placeholder/injection filtering, fail-open initialize, au
   assert.equal(legacyResourceJson.authorized, false);
   assert.equal(legacyResourceJson.profile, null);
 
-  await assert.rejects(() => legacyMcp.callTool('fetch', { id: 'profile:self' }), (err: { code?: string }) => err.code === 'NOT_FOUND');
+  await assert.rejects(
+    () => legacyMcp.callTool('fetch', { id: 'profile:self' }),
+    (err: { code?: string }) => err.code === 'NOT_FOUND',
+  );
 
   // 2. Placeholder name ("Keen Lynx") & injection-like & secret-like displayName stay out of initialize.instructions
   const profileEntry = await createDefaultLocalConnectorEntry({
@@ -466,7 +533,10 @@ test('Least-privilege, placeholder/injection filtering, fail-open initialize, au
   assert.equal(recSearch.records[0]?.path, 'profile');
   assert.equal(recSearch.records[0]?.data.displayName, 'Sam Rivera');
 
-  const linkSearch = (await goodMcp.callTool('record_search', { protocol: PROFILE_PROTOCOL_URI, path: 'profile/link' })) as {
+  const linkSearch = (await goodMcp.callTool('record_search', {
+    protocol: PROFILE_PROTOCOL_URI,
+    path: 'profile/link',
+  })) as {
     readOnly: boolean;
     records: Array<{ data: { title: string; url: string } }>;
   };

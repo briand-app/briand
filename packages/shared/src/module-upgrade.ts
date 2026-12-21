@@ -80,13 +80,19 @@ function checkSchemaAdditive(
   if (typeof next.minimum === 'number' && (typeof prev.minimum !== 'number' || next.minimum > prev.minimum)) {
     reasons.push(`Tightened minimum at ${path}.`);
   }
-  if (typeof next.exclusiveMinimum === 'number' && (typeof prev.exclusiveMinimum !== 'number' || next.exclusiveMinimum > prev.exclusiveMinimum)) {
+  if (
+    typeof next.exclusiveMinimum === 'number' &&
+    (typeof prev.exclusiveMinimum !== 'number' || next.exclusiveMinimum > prev.exclusiveMinimum)
+  ) {
     reasons.push(`Tightened exclusiveMinimum at ${path}.`);
   }
   if (typeof next.maximum === 'number' && (typeof prev.maximum !== 'number' || next.maximum < prev.maximum)) {
     reasons.push(`Tightened maximum at ${path}.`);
   }
-  if (typeof next.exclusiveMaximum === 'number' && (typeof prev.exclusiveMaximum !== 'number' || next.exclusiveMaximum < prev.exclusiveMaximum)) {
+  if (
+    typeof next.exclusiveMaximum === 'number' &&
+    (typeof prev.exclusiveMaximum !== 'number' || next.exclusiveMaximum < prev.exclusiveMaximum)
+  ) {
     reasons.push(`Tightened exclusiveMaximum at ${path}.`);
   }
   if (typeof next.minLength === 'number' && (typeof prev.minLength !== 'number' || next.minLength > prev.minLength)) {
@@ -134,7 +140,13 @@ function checkSchemaAdditive(
         reasons.push(`Removed property "${propName}" at ${path}.`);
         continue;
       }
-      checkSchemaAdditive(prevProp as JsonSchema, nextProps[propName] as JsonSchema, `${path}.${propName}`, reasons, depth + 1);
+      checkSchemaAdditive(
+        prevProp as JsonSchema,
+        nextProps[propName] as JsonSchema,
+        `${path}.${propName}`,
+        reasons,
+        depth + 1,
+      );
     }
   }
 

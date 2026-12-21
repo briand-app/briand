@@ -12,7 +12,7 @@ import {
   rankModules,
   type DirectoryModule,
 } from './module-directory.js';
-import { appPathParent, reachableAppPaths } from './personal-apps.js';
+import { reachableAppPaths } from './personal-apps.js';
 import { isRecord, protocolPaths, type ProtocolBundle } from './record-schema.js';
 
 export type ModuleDecisionOutcome = 'reuse' | 'view' | 'clarify' | 'propose' | 'answer_only';
@@ -115,10 +115,53 @@ export interface ModuleDecisionResult {
 }
 
 const STOP_WORDS = new Set([
-  'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'these', 'those', 'your', 'our', 'my',
-  'about', 'over', 'time', 'each', 'one', 'all', 'want', 'need', 'keep', 'track', 'save', 'store',
-  'compare', 'create', 'make', 'build', 'collection', 'private', 'module', 'data', 'record', 'records',
-  'using', 'based', 'also', 'when', 'where', 'what', 'which', 'how', 'does', 'can', 'will', 'would',
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'into',
+  'that',
+  'this',
+  'these',
+  'those',
+  'your',
+  'our',
+  'my',
+  'about',
+  'over',
+  'time',
+  'each',
+  'one',
+  'all',
+  'want',
+  'need',
+  'keep',
+  'track',
+  'save',
+  'store',
+  'compare',
+  'create',
+  'make',
+  'build',
+  'collection',
+  'private',
+  'module',
+  'data',
+  'record',
+  'records',
+  'using',
+  'based',
+  'also',
+  'when',
+  'where',
+  'what',
+  'which',
+  'how',
+  'does',
+  'can',
+  'will',
+  'would',
 ]);
 
 const TEMPORARY_QUESTION_RE =
@@ -150,17 +193,68 @@ const STRUCTURED_GAP_SIGNAL_GLOBAL_RE =
   /\b(?:benchmark|benchmarks|quantiz\w*|checkpoint|open[- ]weight|leaderboard|vram|telescope|spectroscopy|assay)\b/gi;
 
 const GENERIC_PATH_NAMES = new Set([
-  'item', 'items', 'entry', 'entries', 'record', 'records', 'note', 'notes',
-  'log', 'logs', 'entity', 'object', 'row', 'data', 'resource', 'document',
+  'item',
+  'items',
+  'entry',
+  'entries',
+  'record',
+  'records',
+  'note',
+  'notes',
+  'log',
+  'logs',
+  'entity',
+  'object',
+  'row',
+  'data',
+  'resource',
+  'document',
 ]);
 
 const GENERIC_IDENTITY_OR_FIELD_NAMES = new Set([
-  'id', 'key', 'slug', 'uuid', 'uid', 'code', 'name', 'title', 'label',
-  'summary', 'description', 'notes', 'note', 'comment', 'comments', 'body',
-  'text', 'details', 'tags', 'tag', 'category', 'type', 'kind', 'status',
-  'state', 'date', 'time', 'timestamp', 'createdat', 'updatedat',
-  'observedat', 'recordedat', 'publishedat', 'url', 'uri', 'link', 'website',
-  'source', 'sources', 'metadata', 'value', 'active', 'archived',
+  'id',
+  'key',
+  'slug',
+  'uuid',
+  'uid',
+  'code',
+  'name',
+  'title',
+  'label',
+  'summary',
+  'description',
+  'notes',
+  'note',
+  'comment',
+  'comments',
+  'body',
+  'text',
+  'details',
+  'tags',
+  'tag',
+  'category',
+  'type',
+  'kind',
+  'status',
+  'state',
+  'date',
+  'time',
+  'timestamp',
+  'createdat',
+  'updatedat',
+  'observedat',
+  'recordedat',
+  'publishedat',
+  'url',
+  'uri',
+  'link',
+  'website',
+  'source',
+  'sources',
+  'metadata',
+  'value',
+  'active',
+  'archived',
 ]);
 
 function filterSpecific(values: Iterable<string>, generic: ReadonlySet<string>): Set<string> {
@@ -209,7 +303,24 @@ function schemaIdentityKeys(bundle: ProtocolBundle): Set<string> {
 
 function schemaUnits(bundle: ProtocolBundle): Set<string> {
   const units = new Set<string>();
-  const unitTokens = ['gib', 'mb', 'gb', 'bytes', 'tokens', 'percent', 'fraction', 'ms', 'seconds', 'usd', 'celsius', 'kg', 'km', 'mm', 'arcsec', 'mag'];
+  const unitTokens = [
+    'gib',
+    'mb',
+    'gb',
+    'bytes',
+    'tokens',
+    'percent',
+    'fraction',
+    'ms',
+    'seconds',
+    'usd',
+    'celsius',
+    'kg',
+    'km',
+    'mm',
+    'arcsec',
+    'mag',
+  ];
   for (const path of protocolPaths(bundle)) {
     const text = JSON.stringify(path.schema ?? {}).toLowerCase();
     for (const unit of unitTokens) {
@@ -219,7 +330,10 @@ function schemaUnits(bundle: ProtocolBundle): Set<string> {
   return units;
 }
 
-function representativeRowFit(bundle: ProtocolBundle, rows: NonNullable<ModuleDecisionIntent['representativeRows']>): { matched: number; total: number; unknownFields: string[] } {
+function representativeRowFit(
+  bundle: ProtocolBundle,
+  rows: NonNullable<ModuleDecisionIntent['representativeRows']>,
+): { matched: number; total: number; unknownFields: string[] } {
   const descriptors = captureDescriptors(bundle);
   let matched = 0;
   const unknownFields = new Set<string>();
@@ -231,7 +345,9 @@ function representativeRowFit(bundle: ProtocolBundle, rows: NonNullable<ModuleDe
     for (const desc of candidatePaths) {
       if (!isRecord(desc.schema) || !isRecord(desc.schema.properties)) continue;
       const props = new Set(Object.keys(desc.schema.properties));
-      const req = Array.isArray(desc.schema.required) ? desc.schema.required.filter((r): r is string => typeof r === 'string') : [];
+      const req = Array.isArray(desc.schema.required)
+        ? desc.schema.required.filter((r): r is string => typeof r === 'string')
+        : [];
       const extra = rowKeys.filter(key => !props.has(key));
       const missingReq = req.filter(key => !(key in row.data));
       if (extra.length < bestUnknown.length) bestUnknown = extra;
@@ -255,7 +371,13 @@ export function findModuleOverlaps(
     title?: string;
     purpose?: string;
     query?: string;
-    paths?: readonly { name: string; oneRecord?: string; identity?: readonly string[]; fields?: readonly string[]; units?: readonly string[] }[];
+    paths?: readonly {
+      name: string;
+      oneRecord?: string;
+      identity?: readonly string[];
+      fields?: readonly string[];
+      units?: readonly string[];
+    }[];
     requiredFields?: readonly string[];
     identityHints?: readonly string[];
     requiredUnits?: readonly string[];
@@ -264,28 +386,24 @@ export function findModuleOverlaps(
   existingDrafts: readonly ModuleOverlapDraft[] = [],
   excludeProposalId?: string,
 ): ModuleOverlapMatch[] {
-  const targetDomainTokens = normalizeTokens([
-    target.title ?? '',
-    target.purpose ?? '',
-    target.query ?? '',
-    ...(target.paths ?? []).map(p => `${p.name} ${p.oneRecord ?? ''}`),
-  ].join(' '));
+  const targetDomainTokens = normalizeTokens(
+    [
+      target.title ?? '',
+      target.purpose ?? '',
+      target.query ?? '',
+      ...(target.paths ?? []).map(p => `${p.name} ${p.oneRecord ?? ''}`),
+    ].join(' '),
+  );
   const targetPathNames = filterSpecific(
     (target.paths ?? []).map(p => p.name),
     GENERIC_PATH_NAMES,
   );
   const targetIdentity = filterSpecific(
-    [
-      ...(target.identityHints ?? []),
-      ...(target.paths ?? []).flatMap(p => p.identity ?? []),
-    ],
+    [...(target.identityHints ?? []), ...(target.paths ?? []).flatMap(p => p.identity ?? [])],
     GENERIC_IDENTITY_OR_FIELD_NAMES,
   );
   const targetFields = filterSpecific(
-    [
-      ...(target.requiredFields ?? []),
-      ...(target.paths ?? []).flatMap(p => p.fields ?? []),
-    ],
+    [...(target.requiredFields ?? []), ...(target.paths ?? []).flatMap(p => p.fields ?? [])],
     GENERIC_IDENTITY_OR_FIELD_NAMES,
   );
   const targetUnits = new Set([
@@ -299,12 +417,14 @@ export function findModuleOverlaps(
   for (const item of personal) {
     const { bundle } = item;
     const label = moduleTitle(bundle);
-    const domainTokens = normalizeTokens([
-      label,
-      moduleDescription(bundle),
-      ...(item.capture.keywords ?? []),
-      ...captureDescriptors(bundle).map(p => p.path),
-    ].join(' '));
+    const domainTokens = normalizeTokens(
+      [
+        label,
+        moduleDescription(bundle),
+        ...(item.capture.keywords ?? []),
+        ...captureDescriptors(bundle).map(p => p.path),
+      ].join(' '),
+    );
     const domainOverlap = jaccard(targetDomainTokens, domainTokens);
     const bundlePaths = filterSpecific(
       captureDescriptors(bundle).map(p => p.path),
@@ -337,11 +457,10 @@ export function findModuleOverlaps(
 
     const strong =
       exactTitle ||
-      (bundle.source === 'imported' && (
-        (pathOverlap >= 0.6 && (domainOverlap >= 0.15 || fieldOverlap >= 0.25 || idOverlap >= 0.4)) ||
-        (idOverlap >= 0.6 && (domainOverlap >= 0.15 || pathOverlap >= 0.3 || fieldOverlap >= 0.25)) ||
-        (domainOverlap >= 0.35 && fieldOverlap >= 0.3)
-      )) ||
+      (bundle.source === 'imported' &&
+        ((pathOverlap >= 0.6 && (domainOverlap >= 0.15 || fieldOverlap >= 0.25 || idOverlap >= 0.4)) ||
+          (idOverlap >= 0.6 && (domainOverlap >= 0.15 || pathOverlap >= 0.3 || fieldOverlap >= 0.25)) ||
+          (domainOverlap >= 0.35 && fieldOverlap >= 0.3))) ||
       (domainOverlap >= 0.45 && (pathOverlap >= 0.5 || idOverlap >= 0.5));
 
     if (reasons.length > 0 && score >= 0.24) {
@@ -359,11 +478,9 @@ export function findModuleOverlaps(
 
   for (const draft of existingDrafts) {
     if (excludeProposalId && draft.proposalId === excludeProposalId) continue;
-    const domainTokens = normalizeTokens([
-      draft.title,
-      draft.purpose,
-      ...draft.paths.map(p => `${p.name} ${p.oneRecord ?? ''}`),
-    ].join(' '));
+    const domainTokens = normalizeTokens(
+      [draft.title, draft.purpose, ...draft.paths.map(p => `${p.name} ${p.oneRecord ?? ''}`)].join(' '),
+    );
     const domainOverlap = jaccard(targetDomainTokens, domainTokens);
     const draftPaths = filterSpecific(
       draft.paths.map(p => p.name),
@@ -388,7 +505,8 @@ export function findModuleOverlaps(
     if (idOverlap >= 0.4) reasons.push('matching draft identity keys');
     if (fieldOverlap >= 0.35) reasons.push('overlapping draft fields');
 
-    const score = (exactTitle ? 0.6 : 0) + domainOverlap * 0.45 + pathOverlap * 0.35 + idOverlap * 0.35 + fieldOverlap * 0.25;
+    const score =
+      (exactTitle ? 0.6 : 0) + domainOverlap * 0.45 + pathOverlap * 0.35 + idOverlap * 0.35 + fieldOverlap * 0.25;
     const strong =
       exactTitle ||
       (pathOverlap >= 0.6 && (domainOverlap >= 0.15 || fieldOverlap >= 0.25 || idOverlap >= 0.4)) ||
@@ -407,7 +525,9 @@ export function findModuleOverlaps(
     }
   }
 
-  return matches.sort((a, b) => Number(b.strong) - Number(a.strong) || b.score - a.score || a.label.localeCompare(b.label));
+  return matches.sort(
+    (a, b) => Number(b.strong) - Number(a.strong) || b.score - a.score || a.label.localeCompare(b.label),
+  );
 }
 
 function buildSelectedFit(
@@ -461,7 +581,9 @@ function buildGapAlternatives(
     if (item && !candidates.includes(item)) candidates.push(item);
   };
   const addById = (id: string) => add(personal.find(item => item.bundle.id === id));
-  const includeGeneralFallbacks = Boolean(intent.repeatedObservations || intent.requireProvenance || STRUCTURED_GAP_SIGNAL_RE.test(intent.query));
+  const includeGeneralFallbacks = Boolean(
+    intent.repeatedObservations || intent.requireProvenance || STRUCTURED_GAP_SIGNAL_RE.test(intent.query),
+  );
   for (const item of ranked.slice(0, includeGeneralFallbacks ? 2 : 3)) add(item);
   if (includeGeneralFallbacks) {
     addById('bookmarks');
@@ -507,7 +629,10 @@ function buildGapAlternatives(
  *
  * Uses only the directory plus already-authorized private imports; never asks for write access.
  */
-export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDecisionContext = {}): ModuleDecisionResult {
+export function decideModuleFit(
+  intent: ModuleDecisionIntent,
+  context: ModuleDecisionContext = {},
+): ModuleDecisionResult {
   const directory = context.directory ?? moduleDirectory(context.imported ?? []);
   const personal = directory.filter(item => !isPlatformModule(item.bundle.definition.module));
   const allBundles = directory.map(item => item.bundle);
@@ -525,7 +650,12 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
         : 'A one-off lookup or comparison does not require saving records or wallet access.',
     };
   }
-  if (!intent.persistence && !intent.explicitNewCollection && TEMPORARY_QUESTION_RE.test(query) && !EXPLICIT_SAVE_OR_TRACK_RE.test(query)) {
+  if (
+    !intent.persistence &&
+    !intent.explicitNewCollection &&
+    TEMPORARY_QUESTION_RE.test(query) &&
+    !EXPLICIT_SAVE_OR_TRACK_RE.test(query)
+  ) {
     return {
       outcome: 'answer_only',
       reason: 'This looks like a general question rather than a request to save or track records.',
@@ -545,8 +675,11 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
   }
 
   // 3. Multi-collection view composition (e.g., itinerary over Trips, Events, Reservations).
-  const itineraryMentioned = /\bitinerary\b/i.test(query) && /\b(?:trip|flight|hotel|reservation|event|travel|schedule|view|dashboard|combine|all)\b/i.test(query);
-  const spendingViewMentioned = /\b(?:spending|expenditure)\b/i.test(query) && /\b(?:view|dashboard|combine|together|across)\b/i.test(query);
+  const itineraryMentioned =
+    /\bitinerary\b/i.test(query) &&
+    /\b(?:trip|flight|hotel|reservation|event|travel|schedule|view|dashboard|combine|all)\b/i.test(query);
+  const spendingViewMentioned =
+    /\b(?:spending|expenditure)\b/i.test(query) && /\b(?:view|dashboard|combine|together|across)\b/i.test(query);
   if (intent.persistence === 'view' || VIEW_COMPOSITION_RE.test(query) || itineraryMentioned || spendingViewMentioned) {
     const viewModules: DirectoryModule[] = [];
     const pick = (id: string) => {
@@ -592,9 +725,12 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
   const topImported = ranked[0]?.bundle.source === 'imported' ? ranked[0] : undefined;
   const strongImportedOverlap = overlaps.find(match => match.source === 'imported' && match.strong);
   if (topImported || strongImportedOverlap) {
-    const target = topImported ?? personal.find(item => item.bundle.definition.module === strongImportedOverlap?.module);
+    const target =
+      topImported ?? personal.find(item => item.bundle.definition.module === strongImportedOverlap?.module);
     if (target) {
-      const rowCheck = intent.representativeRows?.length ? representativeRowFit(target.bundle, intent.representativeRows) : undefined;
+      const rowCheck = intent.representativeRows?.length
+        ? representativeRowFit(target.bundle, intent.representativeRows)
+        : undefined;
       if (!rowCheck || rowCheck.matched > 0 || rowCheck.unknownFields.length === 0) {
         return {
           outcome: 'reuse',
@@ -608,10 +744,10 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
   // 4b. Simple URL / bookmark save -> reuse Bookmarks (unless structured repeated tracking is explicitly requested).
   const hasStructuredGap = Boolean(
     intent.repeatedObservations ||
-    (intent.requiredUnits && intent.requiredUnits.length > 0) ||
-    (intent.relationships && intent.relationships.length > 0) ||
-    (intent.requiredFields && intent.requiredFields.length >= 3) ||
-    STRUCTURED_GAP_SIGNAL_RE.test(query),
+      (intent.requiredUnits && intent.requiredUnits.length > 0) ||
+      (intent.relationships && intent.relationships.length > 0) ||
+      (intent.requiredFields && intent.requiredFields.length >= 3) ||
+      STRUCTURED_GAP_SIGNAL_RE.test(query),
   );
   if (URL_ONLY_BOOKMARK_RE.test(query) && !hasStructuredGap && !intent.explicitNewCollection) {
     const bookmarks = personal.find(item => item.bundle.id === 'bookmarks');
@@ -628,8 +764,12 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
   if (ranked.length > 0 && !intent.explicitNewCollection) {
     const top = ranked[0];
     const topUri = top.bundle.definition.module;
-    const isFallbackOnly = (top.bundle.id === 'bookmarks' || top.bundle.id === 'media-library' || top.bundle.id === 'measurements') && hasStructuredGap;
-    const rowCheck = intent.representativeRows?.length ? representativeRowFit(top.bundle, intent.representativeRows) : undefined;
+    const isFallbackOnly =
+      (top.bundle.id === 'bookmarks' || top.bundle.id === 'media-library' || top.bundle.id === 'measurements') &&
+      hasStructuredGap;
+    const rowCheck = intent.representativeRows?.length
+      ? representativeRowFit(top.bundle, intent.representativeRows)
+      : undefined;
     const rowsFit = !rowCheck || (rowCheck.matched === rowCheck.total && rowCheck.unknownFields.length === 0);
     const specificRequestedFields = filterSpecific(intent.requiredFields ?? [], GENERIC_IDENTITY_OR_FIELD_NAMES);
     const topFields = filterSpecific(schemaPropertyNames(top.bundle), GENERIC_IDENTITY_OR_FIELD_NAMES);
@@ -644,7 +784,9 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
       moduleDescription(top.bundle),
       ...(top.capture.keywords ?? []),
       JSON.stringify(top.bundle.schemas ?? {}),
-    ].join(' ').toLowerCase();
+    ]
+      .join(' ')
+      .toLowerCase();
     const gapConceptSupported = gapTerms.length === 0 || gapTerms.some(term => topCorpus.includes(term));
     // Check if the query mixes two distinct intents (e.g., dinner meal plan + grocery item, or bill + budget)
     const topMatches = ranked.slice(0, 3);
@@ -658,7 +800,10 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
         const topCat = moduleCategory(topUri);
         const secondCat = moduleCategory(second.bundle.definition.module);
         const queryLower = query.toLowerCase();
-        const secondTitleWords = moduleTitle(second.bundle).toLowerCase().split(/\s+/).filter(w => w.length > 3);
+        const secondTitleWords = moduleTitle(second.bundle)
+          .toLowerCase()
+          .split(/\s+/)
+          .filter(w => w.length > 3);
         const secondKeywords = moduleKeywords(second.bundle);
         const secondExplicitlyMentioned =
           secondTitleWords.some(word => queryLower.includes(word)) ||
@@ -707,16 +852,18 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
   // Never produce a module from a zero-result search alone without structured domain intent or explicit request.
   const hasRichStructure = Boolean(
     hasStructuredGap ||
-    (intent.facts && intent.facts.length >= 2) ||
-    intent.unitOfRecord ||
-    (intent.representativeRows && intent.representativeRows.length > 0),
+      (intent.facts && intent.facts.length >= 2) ||
+      intent.unitOfRecord ||
+      (intent.representativeRows && intent.representativeRows.length > 0),
   );
   if (!hasRichStructure && !intent.explicitNewCollection) {
     return {
       outcome: 'clarify',
-      reason: 'No built-in collection directly matches, and the request does not yet specify a structured schema to maintain.',
+      reason:
+        'No built-in collection directly matches, and the request does not yet specify a structured schema to maintain.',
       alternatives,
-      clarifyingQuestion: 'Would you like a one-off answer, a simple bookmark/note, or a private structured collection to track these items over time?',
+      clarifyingQuestion:
+        'Would you like a one-off answer, a simple bookmark/note, or a private structured collection to track these items over time?',
     };
   }
 
@@ -726,20 +873,25 @@ export function decideModuleFit(intent: ModuleDecisionIntent, context: ModuleDec
     intent.explicitNewCollection === true ||
     intent.persistence === 'create_collection' ||
     (intent.persistence === 'track' && hasRichStructure) ||
-    (EXPLICIT_SAVE_OR_TRACK_RE.test(query) && hasRichStructure && !/\b(?:keep this paper|save this link)\b/i.test(query));
+    (EXPLICIT_SAVE_OR_TRACK_RE.test(query) &&
+      hasRichStructure &&
+      !/\b(?:keep this paper|save this link)\b/i.test(query));
 
   if (!explicitPersistence) {
     return {
       outcome: 'clarify',
-      reason: 'Existing collections cannot preserve all structured comparison fields without loss, so confirm whether to save links or create a private collection.',
+      reason:
+        'Existing collections cannot preserve all structured comparison fields without loss, so confirm whether to save links or create a private collection.',
       alternatives,
-      clarifyingQuestion: 'Do you just want to bookmark the links, or should I design a private collection so you can track and compare structured measurements over time?',
+      clarifyingQuestion:
+        'Do you just want to bookmark the links, or should I design a private collection so you can track and compare structured measurements over time?',
     };
   }
 
   return {
     outcome: 'propose',
-    reason: 'No existing collection preserves the required record types, units, links, and provenance without losing meaning.',
+    reason:
+      'No existing collection preserves the required record types, units, links, and provenance without losing meaning.',
     alternatives,
     recommendedScope: intent.unitOfRecord
       ? `Create a private collection organized around ${intent.unitOfRecord} with bounded fields and source provenance.`

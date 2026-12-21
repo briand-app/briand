@@ -52,9 +52,7 @@ function normalizeIsoTimestamp(raw: unknown, fallbackMs: number): string {
   return new Date(fallbackMs).toISOString();
 }
 
-export async function upsertExternalConversationToDwn(
-  input: ExternalConversationInput,
-): Promise<{
+export async function upsertExternalConversationToDwn(input: ExternalConversationInput): Promise<{
   conversationId: string;
   created: boolean;
   addedMessages: number;
@@ -65,10 +63,7 @@ export async function upsertExternalConversationToDwn(
   const owner = snap.did;
 
   const validMessages = input.messages.filter(
-    m =>
-      (m.role === 'user' || m.role === 'assistant') &&
-      typeof m.content === 'string' &&
-      m.content.trim().length > 0,
+    m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim().length > 0,
   );
   if (validMessages.length === 0) return null;
 
@@ -79,9 +74,9 @@ export async function upsertExternalConversationToDwn(
       .catch(() => undefined)) ?? {};
 
   const formattedTitle = formatSourcePrefix(input.source, input.title);
-  const existingConvs = (await browserData
-    .list('conversation', owner)
-    .catch(() => [])) as unknown as Array<Conversation & { id: string }>;
+  const existingConvs = (await browserData.list('conversation', owner).catch(() => [])) as unknown as Array<
+    Conversation & { id: string }
+  >;
   let targetConv: (Conversation & { id: string }) | undefined;
 
   const mappedEntry = importMap[mapKey];
@@ -89,9 +84,7 @@ export async function upsertExternalConversationToDwn(
     targetConv = existingConvs.find(c => c.id === mappedEntry.conversationId);
   }
   if (!targetConv) {
-    targetConv = existingConvs.find(
-      c => c.title.trim().toLowerCase() === formattedTitle.toLowerCase(),
-    );
+    targetConv = existingConvs.find(c => c.title.trim().toLowerCase() === formattedTitle.toLowerCase());
   }
 
   const nowMs = Date.now();
@@ -118,16 +111,12 @@ export async function upsertExternalConversationToDwn(
     created = true;
   }
 
-  const allExistingMessages = (await browserData
-    .list('message', owner)
-    .catch(() => [])) as unknown as Message[];
+  const allExistingMessages = (await browserData.list('message', owner).catch(() => [])) as unknown as Message[];
   const convMessages = allExistingMessages
     .filter(m => m.conversationId === targetConv!.id)
     .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
 
-  const existingSignatures = new Set(
-    convMessages.map(m => `${m.role}\0${m.content.trim()}`),
-  );
+  const existingSignatures = new Set(convMessages.map(m => `${m.role}\0${m.content.trim()}`));
 
   let addedMessages = 0;
   const baseMs = Date.parse(convCreatedAt) || nowMs - validMessages.length * 1000;
@@ -155,12 +144,7 @@ export async function upsertExternalConversationToDwn(
   if (addedMessages > 0 || created) {
     if (!created && addedMessages > 0) {
       await browserData
-        .updateDurable<Conversation>(
-          'conversation',
-          targetConv.id,
-          { updatedAt: convUpdatedAt },
-          owner,
-        )
+        .updateDurable<Conversation>('conversation', targetConv.id, { updatedAt: convUpdatedAt }, owner)
         .catch(() => undefined);
     }
     try {
@@ -180,9 +164,7 @@ export async function upsertExternalConversationToDwn(
     messageCount: convMessages.length,
     updatedAt: convUpdatedAt,
   };
-  await browserData
-    .writeLocalState(owner, IMPORT_MAP_STATE_KEY, importMap)
-    .catch(() => undefined);
+  await browserData.writeLocalState(owner, IMPORT_MAP_STATE_KEY, importMap).catch(() => undefined);
 
   return {
     conversationId: targetConv.id,
@@ -238,11 +220,16 @@ export async function importExternalConversationsBatch(
 
 async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
-    throw new Error('This browser does not support DecompressionStream for .zip archives; please upload conversations.json directly.');
+    throw new Error(
+      'This browser does not support DecompressionStream for .zip archives; please upload conversations.json directly.',
+    );
   }
   const ds = new DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
-  void writer.write(new Uint8Array(compressed)).then(() => writer.close()).catch(() => {});
+  void writer
+    .write(new Uint8Array(compressed))
+    .then(() => writer.close())
+    .catch(() => {});
   const reader = ds.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -308,12 +295,7 @@ async function extractConversationsJsonFromZip(buffer: ArrayBuffer): Promise<str
     const lower = name.toLowerCase();
     if (!lower.endsWith('.json') || lower.includes('__macosx')) continue;
     const baseName = lower.split('/').pop() || lower;
-    const priority =
-      baseName === 'conversations.json'
-        ? 1
-        : baseName.includes('conversation')
-          ? 2
-          : 3;
+    const priority = baseName === 'conversations.json' ? 1 : baseName.includes('conversation') ? 2 : 3;
     candidates.push({
       name,
       compressionMethod,
@@ -345,7 +327,9 @@ async function extractConversationsJsonFromZip(buffer: ArrayBuffer): Promise<str
     const inflated = await inflateRawBytes(rawSlice);
     return decoder.decode(inflated);
   }
-  throw new Error(`Unsupported .zip compression method (${target.compressionMethod}). Please extract conversations.json and upload it directly.`);
+  throw new Error(
+    `Unsupported .zip compression method (${target.compressionMethod}). Please extract conversations.json and upload it directly.`,
+  );
 }
 
 function extractChatGptMessageText(messageObj: Record<string, unknown>): string {
@@ -408,9 +392,7 @@ function parseChatGptConversationItem(raw: Record<string, unknown>, idx: number)
   if (messages.length === 0) return null;
   const externalId = String(raw.id || raw.conversation_id || `chatgpt-${idx}`).trim();
   const title =
-    typeof raw.title === 'string' && raw.title.trim()
-      ? raw.title.trim()
-      : messages[0]!.content.slice(0, 72);
+    typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : messages[0]!.content.slice(0, 72);
   return {
     externalId,
     title,
@@ -431,11 +413,7 @@ function parseClaudeConversationItem(raw: Record<string, unknown>, idx: number):
     const msg = item as Record<string, unknown>;
     const sender = String(msg.sender || msg.role || '').toLowerCase();
     const role: 'user' | 'assistant' | undefined =
-      sender === 'human' || sender === 'user'
-        ? 'user'
-        : sender === 'assistant'
-          ? 'assistant'
-          : undefined;
+      sender === 'human' || sender === 'user' ? 'user' : sender === 'assistant' ? 'assistant' : undefined;
     if (!role) continue;
 
     let text = typeof msg.text === 'string' ? msg.text.trim() : '';
@@ -514,8 +492,10 @@ export function parseConversationsJsonText(jsonText: string): ExternalConversati
       for (const m of rec.messages) {
         if (!m || typeof m !== 'object') continue;
         const mr = m as Record<string, unknown>;
-        const role = mr.role === 'assistant' ? 'assistant' : mr.role === 'user' || mr.role === 'human' ? 'user' : undefined;
-        const content = typeof mr.content === 'string' ? mr.content.trim() : typeof mr.text === 'string' ? mr.text.trim() : '';
+        const role =
+          mr.role === 'assistant' ? 'assistant' : mr.role === 'user' || mr.role === 'human' ? 'user' : undefined;
+        const content =
+          typeof mr.content === 'string' ? mr.content.trim() : typeof mr.text === 'string' ? mr.text.trim() : '';
         if (role && content) {
           msgs.push({
             role,
@@ -545,8 +525,6 @@ export async function parseConversationArchiveFile(file: File): Promise<External
     file.name.toLowerCase().endsWith('.zip') ||
     file.type === 'application/zip' ||
     file.type === 'application/x-zip-compressed';
-  const jsonText = isZip
-    ? await extractConversationsJsonFromZip(await file.arrayBuffer())
-    : await file.text();
+  const jsonText = isZip ? await extractConversationsJsonFromZip(await file.arrayBuffer()) : await file.text();
   return parseConversationsJsonText(jsonText);
 }

@@ -56,7 +56,14 @@ test('MCP upfront context budget, scope/background tool filtering, and zero dupl
     assert.ok(tool.title, `${tool.name} has top-level title`);
     assert.equal('title' in tool.annotations, false, `${tool.name} does not duplicate annotations.title`);
   }
-  for (const cardTool of ['record_prepare', 'module_install', 'job_status', 'job_respond', 'app_build', 'app_publish']) {
+  for (const cardTool of [
+    'record_prepare',
+    'module_install',
+    'job_status',
+    'job_respond',
+    'app_build',
+    'app_publish',
+  ]) {
     const def = MEMORY_MCP_TOOLS.find(t => t.name === cardTool) as {
       _meta?: {
         ui?: { resourceUri?: string; visibility?: readonly string[] };
@@ -102,28 +109,59 @@ test('MCP upfront context budget, scope/background tool filtering, and zero dupl
   const hostWireBytes = Buffer.byteLength(
     JSON.stringify({ instructions: ENBOX_MCP_SERVER_INSTRUCTIONS, tools: MEMORY_MCP_TOOLS }),
   );
-  assert.ok(hostWireBytes < 30_000, `host-visible wire bytes with outputSchema (${hostWireBytes}) must stay under 30 KB`);
-  for (const schemaTool of ['record_prepare', 'module_install', 'job_status', 'job_respond', 'app_build', 'app_publish']) {
-    const def = MEMORY_MCP_TOOLS.find(t => t.name === schemaTool) as { outputSchema?: Record<string, unknown> } | undefined;
+  assert.ok(
+    hostWireBytes < 30_000,
+    `host-visible wire bytes with outputSchema (${hostWireBytes}) must stay under 30 KB`,
+  );
+  for (const schemaTool of [
+    'record_prepare',
+    'module_install',
+    'job_status',
+    'job_respond',
+    'app_build',
+    'app_publish',
+  ]) {
+    const def = MEMORY_MCP_TOOLS.find(t => t.name === schemaTool) as
+      | { outputSchema?: Record<string, unknown> }
+      | undefined;
     assert.ok(def?.outputSchema, `${schemaTool} advertises a compact outputSchema`);
   }
   const jobRespondDef = MEMORY_MCP_TOOLS.find(t => t.name === 'job_respond');
-  assert.equal(jobRespondDef?.annotations?.destructiveHint, true, 'job_respond marks destructiveHint because it can cancel');
+  assert.equal(
+    jobRespondDef?.annotations?.destructiveHint,
+    true,
+    'job_respond marks destructiveHint because it can cancel',
+  );
 
   // Permission discovery: tools/list advertises all canonical tools regardless of token scope,
   // with per-tool _meta.securitySchemes so clients can perform incremental authorization;
   // background-only tools remain hidden when background execution is unavailable.
   const memoryReadOnly = listVisibleMcpTools({ grantedScopes: ['memory:read'], background: true });
-  assert.equal(memoryReadOnly.length, MEMORY_MCP_TOOLS.length, 'all canonical tools remain discoverable under minimal memory:read token');
+  assert.equal(
+    memoryReadOnly.length,
+    MEMORY_MCP_TOOLS.length,
+    'all canonical tools remain discoverable under minimal memory:read token',
+  );
   for (const tool of memoryReadOnly) {
-    const schemes = (tool._meta as { securitySchemes?: Array<{ type: string; scopes: string[] }> } | undefined)?.securitySchemes;
-    assert.ok(Array.isArray(schemes) && schemes.length === 1 && schemes[0]!.type === 'oauth2', `${tool.name} advertises oauth2 securitySchemes`);
+    const schemes = (tool._meta as { securitySchemes?: Array<{ type: string; scopes: string[] }> } | undefined)
+      ?.securitySchemes;
+    assert.ok(
+      Array.isArray(schemes) && schemes.length === 1 && schemes[0]!.type === 'oauth2',
+      `${tool.name} advertises oauth2 securitySchemes`,
+    );
   }
   const appPublishTool = memoryReadOnly.find(t => t.name === 'app_publish');
-  assert.deepEqual((appPublishTool?._meta as { securitySchemes?: Array<{ scopes: string[] }> })?.securitySchemes?.[0]?.scopes, ['apps:manage', 'apps:publish']);
+  assert.deepEqual(
+    (appPublishTool?._meta as { securitySchemes?: Array<{ scopes: string[] }> })?.securitySchemes?.[0]?.scopes,
+    ['apps:manage', 'apps:publish'],
+  );
   for (const anyOfTool of ['protocol_list', 'job_status', 'job_respond', 'search', 'fetch']) {
     const found = memoryReadOnly.find(t => t.name === anyOfTool);
-    assert.deepEqual((found?._meta as { securitySchemes?: Array<{ scopes: string[] }> })?.securitySchemes?.[0]?.scopes, [], `${anyOfTool} uses empty scopes array for any-of requirement`);
+    assert.deepEqual(
+      (found?._meta as { securitySchemes?: Array<{ scopes: string[] }> })?.securitySchemes?.[0]?.scopes,
+      [],
+      `${anyOfTool} uses empty scopes array for any-of requirement`,
+    );
   }
   const noBackground = listVisibleMcpTools({ background: false }).map(t => t.name);
   assert.equal(noBackground.includes('app_build'), false);
@@ -236,7 +274,10 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
   const detailPath = (await mcp.callTool('protocol_list', { module: 'stock-watchlists', path: 'watchlist/stock' })) as {
     module: { agentGuidance?: string; paths: Array<{ path: string }> };
   };
-  assert.deepEqual(detailPath.module.paths.map(p => p.path), ['watchlist/stock']);
+  assert.deepEqual(
+    detailPath.module.paths.map(p => p.path),
+    ['watchlist/stock'],
+  );
   assert.ok((detailPath.module.agentGuidance?.length ?? 0) <= 1_000);
 
   // Multi-path module (>3 paths) omits tail shapes unless path is specified
@@ -255,7 +296,10 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
     memories: Array<{ id: string }>;
     moduleCapabilities?: { authorizedModules: string[]; saving?: string };
   };
-  assert.deepEqual(history.memories.map(m => m.id), ['mem-2']);
+  assert.deepEqual(
+    history.memories.map(m => m.id),
+    ['mem-2'],
+  );
   assert.equal(history.moduleCapabilities?.saving, undefined);
 
   // 5. session_search returns bounded summary + centered matchSnippet, never raw messages[]
@@ -276,24 +320,46 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
     hasMore: boolean;
     nextCursor?: string;
   };
-  assert.deepEqual(page1.records.map(r => r.id), ['task-1', 'task-2']);
+  assert.deepEqual(
+    page1.records.map(r => r.id),
+    ['task-1', 'task-2'],
+  );
   assert.equal(page1.matchedCount, 5);
   assert.equal(page1.hasMore, true);
-  assert.ok(page1.nextCursor && page1.nextCursor.startsWith('rc_') && page1.nextCursor.length <= 64, 'issues opaque cursor <= 64 chars');
+  assert.ok(
+    page1.nextCursor && page1.nextCursor.startsWith('rc_') && page1.nextCursor.length <= 64,
+    'issues opaque cursor <= 64 chars',
+  );
 
-  const page2 = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, cursor: page1.nextCursor })) as {
+  const page2 = (await mcp.callTool('record_search', {
+    protocol: TASKS_URI,
+    path: 'task',
+    limit: 2,
+    cursor: page1.nextCursor,
+  })) as {
     records: Array<{ id: string }>;
     hasMore: boolean;
     nextCursor?: string;
   };
-  assert.deepEqual(page2.records.map(r => r.id), ['task-3', 'task-4']);
+  assert.deepEqual(
+    page2.records.map(r => r.id),
+    ['task-3', 'task-4'],
+  );
   assert.equal(page2.hasMore, true);
 
   // Legacy numeric offset cursor remains accepted during migration
-  const page2Legacy = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, cursor: '2' })) as {
+  const page2Legacy = (await mcp.callTool('record_search', {
+    protocol: TASKS_URI,
+    path: 'task',
+    limit: 2,
+    cursor: '2',
+  })) as {
     records: Array<{ id: string }>;
   };
-  assert.deepEqual(page2Legacy.records.map(r => r.id), ['task-3', 'task-4']);
+  assert.deepEqual(
+    page2Legacy.records.map(r => r.id),
+    ['task-3', 'task-4'],
+  );
 
   const byId = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', recordId: 'task-3' })) as {
     record: { id: string; data: { title: string } };
@@ -315,7 +381,11 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
       { content: 'Decided to ship PostgreSQL for analytics.', kind: 'decision' },
       { content: 'Always format dates as ISO-8601.', kind: 'constraint' },
     ],
-  })) as { status: string; stagedCount: number; results: Array<{ memory: { evidence: Array<{ conversationId?: string }> } }> };
+  })) as {
+    status: string;
+    stagedCount: number;
+    results: Array<{ memory: { evidence: Array<{ conversationId?: string }> } }>;
+  };
   assert.equal(batch.status, 'batch-staged');
   assert.equal(batch.stagedCount, 2);
   assert.equal(batch.results[0].memory.evidence[0]?.conversationId, 'ext-chat-42');
@@ -330,12 +400,19 @@ test('MCP parity: record_prepare updates with removeFields, atomic parent creati
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'parity-jobs.sqlite'), secret: 'test-mcp-parity-ledger-secret-32-bytes' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'parity-jobs.sqlite'),
+    secret: 'test-mcp-parity-ledger-secret-32-bytes',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) => dwn.execute(req, options?.assertActive),
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(req, options?.assertActive),
   } as unknown as CloudCoordinator;
   const issuer = new OAuthIssuer({ masterKey: 'test-mcp-parity-key-at-least-32-bytes-long' });
   const grants = issuer.connectController;
@@ -361,16 +438,27 @@ test('MCP parity: record_prepare updates with removeFields, atomic parent creati
     await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'tasks')!);
     await f.approveModule(f.stockBundle);
     await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'events')!);
-    grants.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [TASKS_URI, STOCKS_URI, EVENTS_URI], 'write');
+    grants.approveConnectorModules(
+      owner,
+      entry.spiffeId,
+      entry.grantGeneration,
+      [TASKS_URI, STOCKS_URI, EVENTS_URI],
+      'write',
+    );
 
     // 1. Create a task, then update it via record_prepare(operation:'update', recordId, removeFields)
     const createJob = await mcp.callTool('record_prepare', {
       idempotencyKey: 'create-task-1',
       sourceText: 'Add a task to file taxes with notes about W-2 forms.',
-      items: [{ protocol: TASKS_URI, path: 'task', data: { title: 'File taxes', state: 'todo', notes: 'Gather W-2 forms' } }],
+      items: [
+        { protocol: TASKS_URI, path: 'task', data: { title: 'File taxes', state: 'todo', notes: 'Gather W-2 forms' } },
+      ],
     });
-    await until(() => ledger.get(owner, String(createJob.jobId)).status === 'succeeded', () => JSON.stringify(ledger.get(owner, String(createJob.jobId))));
-    const createdStatus = await mcp.callTool('job_status', { jobId: createJob.jobId }) as {
+    await until(
+      () => ledger.get(owner, String(createJob.jobId)).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, String(createJob.jobId))),
+    );
+    const createdStatus = (await mcp.callTool('job_status', { jobId: createJob.jobId })) as {
       saved: number;
       records: Array<{ recordId: string; status: string }>;
       job?: unknown;
@@ -381,44 +469,60 @@ test('MCP parity: record_prepare updates with removeFields, atomic parent creati
     assert.ok(taskId);
 
     // Unguarded edit (without expectedVersion) must require owner review (Plan 15).
-    const unguardedJob = await mcp.callTool('record_prepare', {
+    const unguardedJob = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'update-task-unguarded',
       sourceText: 'Mark my File taxes task as done.',
       items: [{ protocol: TASKS_URI, path: 'task', recordId: taskId, data: { state: 'done' } }],
-    }) as { jobId: string };
-    await until(() => ledger.get(owner, String(unguardedJob.jobId)).status === 'waiting_review', () => JSON.stringify(ledger.get(owner, String(unguardedJob.jobId))));
+    })) as { jobId: string };
+    await until(
+      () => ledger.get(owner, String(unguardedJob.jobId)).status === 'waiting_review',
+      () => JSON.stringify(ledger.get(owner, String(unguardedJob.jobId))),
+    );
     await mcp.callTool('job_respond', { jobId: unguardedJob.jobId, action: 'cancel' });
 
     // Guarded edit using expectedVersion from record_search succeeds directly with removeFields.
-    const fetchedTask = await mcp.callTool('record_search', { protocol: TASKS_URI, recordId: taskId }) as {
+    const fetchedTask = (await mcp.callTool('record_search', { protocol: TASKS_URI, recordId: taskId })) as {
       record: { id: string; expectedVersion?: string; data: { title: string; state: string; notes?: string } };
     };
     assert.ok(fetchedTask.record.expectedVersion?.startsWith('rv1_'), 'record_search returns opaque expectedVersion');
 
-    const updateJob = await mcp.callTool('record_prepare', {
+    const updateJob = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'update-task-1',
       sourceText: 'Mark my File taxes task as done and clear the notes.',
-      items: [{
-        protocol: TASKS_URI,
-        path: 'task',
-        recordId: taskId, // operation omitted — must infer 'update' from recordId
-        expectedVersion: fetchedTask.record.expectedVersion,
-        data: { state: 'done' },
-        removeFields: ['notes'],
-      }],
-    }) as { jobId: string; headline?: string };
+      items: [
+        {
+          protocol: TASKS_URI,
+          path: 'task',
+          recordId: taskId, // operation omitted — must infer 'update' from recordId
+          expectedVersion: fetchedTask.record.expectedVersion,
+          data: { state: 'done' },
+          removeFields: ['notes'],
+        },
+      ],
+    })) as { jobId: string; headline?: string };
     assert.equal(updateJob.headline, 'Update a task in Tasks');
     await assert.rejects(
       () =>
         mcp.callTool('record_prepare', {
           idempotencyKey: 'bad-create-with-record-id',
           sourceText: 'Mark task done.',
-          items: [{ protocol: TASKS_URI, path: 'task', operation: 'create', recordId: taskId, data: { title: 'x', state: 'done' } }],
+          items: [
+            {
+              protocol: TASKS_URI,
+              path: 'task',
+              operation: 'create',
+              recordId: taskId,
+              data: { title: 'x', state: 'done' },
+            },
+          ],
         }),
       /cannot combine operation "create" with recordId/,
     );
-    await until(() => ledger.get(owner, String(updateJob.jobId)).status === 'succeeded', () => JSON.stringify(ledger.get(owner, String(updateJob.jobId))));
-    const updatedTask = await mcp.callTool('record_search', { protocol: TASKS_URI, recordId: taskId }) as {
+    await until(
+      () => ledger.get(owner, String(updateJob.jobId)).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, String(updateJob.jobId))),
+    );
+    const updatedTask = (await mcp.callTool('record_search', { protocol: TASKS_URI, recordId: taskId })) as {
       record: { id: string; data: { title: string; state: string; notes?: string } };
     };
     assert.equal(updatedTask.record.data.title, 'File taxes', 'untouched field preserved');
@@ -430,17 +534,34 @@ test('MCP parity: record_prepare updates with removeFields, atomic parent creati
       idempotencyKey: 'atomic-watchlist-1',
       sourceText: 'Create an Energy watchlist and add XOM and CVX to it.',
       items: [
-        { protocol: STOCKS_URI, path: 'watchlist/stock', parent: { path: 'watchlist', data: { name: 'Energy' } }, data: { symbol: 'XOM', state: 'watching' } },
-        { protocol: STOCKS_URI, path: 'watchlist/stock', parent: { path: 'watchlist', data: { name: 'Energy' } }, data: { symbol: 'CVX', state: 'watching' } },
+        {
+          protocol: STOCKS_URI,
+          path: 'watchlist/stock',
+          parent: { path: 'watchlist', data: { name: 'Energy' } },
+          data: { symbol: 'XOM', state: 'watching' },
+        },
+        {
+          protocol: STOCKS_URI,
+          path: 'watchlist/stock',
+          parent: { path: 'watchlist', data: { name: 'Energy' } },
+          data: { symbol: 'CVX', state: 'watching' },
+        },
       ],
     });
-    await until(() => ledger.get(owner, String(atomicJob.jobId)).status === 'succeeded', () => JSON.stringify(ledger.get(owner, String(atomicJob.jobId))));
-    const watchlists = await mcp.callTool('record_search', { protocol: STOCKS_URI, path: 'watchlist' }) as {
+    await until(
+      () => ledger.get(owner, String(atomicJob.jobId)).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, String(atomicJob.jobId))),
+    );
+    const watchlists = (await mcp.callTool('record_search', { protocol: STOCKS_URI, path: 'watchlist' })) as {
       records: Array<{ contextId: string; data: { name: string } }>;
     };
     assert.equal(watchlists.records.length, 1, 'identical parent specs deduplicated into 1 watchlist');
     assert.equal(watchlists.records[0].data.name, 'Energy');
-    const stocks = await mcp.callTool('record_search', { protocol: STOCKS_URI, path: 'watchlist/stock', parentContextId: watchlists.records[0].contextId }) as {
+    const stocks = (await mcp.callTool('record_search', {
+      protocol: STOCKS_URI,
+      path: 'watchlist/stock',
+      parentContextId: watchlists.records[0].contextId,
+    })) as {
       records: Array<{ data: { symbol: string } }>;
     };
     assert.deepEqual(stocks.records.map(r => r.data.symbol).sort(), ['CVX', 'XOM']);
@@ -450,11 +571,13 @@ test('MCP parity: record_prepare updates with removeFields, atomic parent creati
       idempotencyKey: 'tz-event-1',
       timeZone: 'America/Los_Angeles',
       sourceText: 'Save dentist appointment on 2026-12-10 at 9am Pacific.',
-      items: [{
-        protocol: EVENTS_URI,
-        path: 'event',
-        data: { title: 'Dentist appointment', startsAt: '2026-12-10T09:00', endsAt: '2026-12-10T10:00' },
-      }],
+      items: [
+        {
+          protocol: EVENTS_URI,
+          path: 'event',
+          data: { title: 'Dentist appointment', startsAt: '2026-12-10T09:00', endsAt: '2026-12-10T10:00' },
+        },
+      ],
     });
     assert.match(String(eventJob.jobId), /^job-/);
     const queuedInput = ledger.input(owner, String(eventJob.jobId)) as {
@@ -501,12 +624,23 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
   });
   app.post('/api/auth/challenge', (req, res) => res.json(auth.challenge(req, res)));
   app.post('/api/auth/session', async (req, res, next) => {
-    try { res.json(await auth.establish(req, res, req.body)); } catch (err) { next(err); }
+    try {
+      res.json(await auth.establish(req, res, req.body));
+    } catch (err) {
+      next(err);
+    }
   });
   const registry = mountRemoteMcpAndOAuthRoutes(app, { auth, oauthIssuer });
-  app.use((err: { status?: number; message?: string; code?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    res.status(err.status ?? 500).json({ error: err.message ?? 'error', code: err.code });
-  });
+  app.use(
+    (
+      err: { status?: number; message?: string; code?: string },
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      res.status(err.status ?? 500).json({ error: err.message ?? 'error', code: err.code });
+    },
+  );
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -574,18 +708,27 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     const chooseGrant = (moduleUri: string, method: string) =>
       f.sessionPayload.delegateGrants.find(message => {
         const g = DwnPermissionGrant.parse(message);
-        return g.scope.interface === 'Records' && 'module' in g.scope && g.scope.module === moduleUri && g.scope.method === method;
+        return (
+          g.scope.interface === 'Records' &&
+          'module' in g.scope &&
+          g.scope.module === moduleUri &&
+          g.scope.method === method
+        );
       })!;
     const readGrant = chooseGrant(ASSISTANT_PROTOCOL_URI, 'Read');
     const mgmtGrant = chooseGrant(WORKSPACE_PROTOCOL_URI, 'Write');
 
     const issueBrowserToken = async (grant: unknown) => {
-      const challenge = await (await fetch(`${baseUrl}/api/auth/challenge`, {
-        method: 'POST',
-        headers: { Origin: origin, 'Content-Type': 'application/json' },
-        body: '{}',
-      })).json();
-      const proof = await syntheticAccountProof(challenge, delegateDid, { ownerDid: owner, grant }, data => signer.sign({ data }));
+      const challenge = await (
+        await fetch(`${baseUrl}/api/auth/challenge`, {
+          method: 'POST',
+          headers: { Origin: origin, 'Content-Type': 'application/json' },
+          body: '{}',
+        })
+      ).json();
+      const proof = await syntheticAccountProof(challenge, delegateDid, { ownerDid: owner, grant }, data =>
+        signer.sign({ data }),
+      );
       const sessionRes = await fetch(`${baseUrl}/api/auth/session`, {
         method: 'POST',
         headers: { Origin: origin, 'Content-Type': 'application/json' },
@@ -624,15 +767,27 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
       connector: { revokedAt?: string; moduleAccess?: Record<string, string>; allowedProtocols: string[] };
     };
     assert.equal(revokeModJson.connector.revokedAt, undefined, 'connector remains active');
-    assert.equal(revokeModJson.connector.moduleAccess?.[TASKS_URI], undefined, 'revoked module removed from moduleAccess');
-    assert.equal(revokeModJson.connector.allowedProtocols.includes(TASKS_URI), false, 'revoked module removed from allowedProtocols');
+    assert.equal(
+      revokeModJson.connector.moduleAccess?.[TASKS_URI],
+      undefined,
+      'revoked module removed from moduleAccess',
+    );
+    assert.equal(
+      revokeModJson.connector.allowedProtocols.includes(TASKS_URI),
+      false,
+      'revoked module removed from allowedProtocols',
+    );
     assert.equal(revokeModJson.connector.moduleAccess?.[STOCKS_URI], 'write', 'sibling module grant preserved');
 
     // 4. Platform optimizations: OAuth offline_access accepted without advertising, serverInfo icons, MCP Prompts, read-only Resources, and save-card-v2
     const asMeta = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as {
       scopes_supported?: string[];
     };
-    assert.equal(asMeta.scopes_supported?.includes('offline_access'), false, 'OAuth discovery omits offline_access from scopes_supported');
+    assert.equal(
+      asMeta.scopes_supported?.includes('offline_access'),
+      false,
+      'OAuth discovery omits offline_access from scopes_supported',
+    );
     const offlineCode = await oauthIssuer.issuePreSignedConnectorAuthCode({
       connectorToken: restrictedToken.accessToken,
       expectedBaseResource: `${baseUrl}/mcp`,
@@ -664,9 +819,13 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     const promptsList = await mcpPost('prompts/list', {}, restrictedToken.accessToken);
     const limitedPromptNames = ((promptsList.result?.prompts as Array<{ name: string }>) ?? []).map(p => p.name);
     assert.deepEqual(limitedPromptNames, ['recall-context'], 'prompts/list filters by grantedScopes');
-    const promptGet = await mcpPost('prompts/get', { name: 'recall-context', arguments: { topic: 'travel' } }, restrictedToken.accessToken);
+    const promptGet = await mcpPost(
+      'prompts/get',
+      { name: 'recall-context', arguments: { topic: 'travel' } },
+      restrictedToken.accessToken,
+    );
     assert.match(
-      ((promptGet.result?.messages as Array<{ content: { text: string } }>)?.[0]?.content?.text) ?? '',
+      (promptGet.result?.messages as Array<{ content: { text: string } }>)?.[0]?.content?.text ?? '',
       /memory_recall.*travel/,
     );
     const forbiddenPromptRes = await fetch(`${baseUrl}/mcp`, {
@@ -688,19 +847,33 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     assert.equal(resUris.includes('briand://apps'), false, 'hides apps resource without apps:manage scope');
 
     const cardRead = await mcpPost('resources/read', { uri: SAVE_CARD_URI });
-    const cardContent = (cardRead.result?.contents as Array<{ text: string; _meta?: { ui?: { csp?: { connectDomains: string[] } } } }>)?.[0];
+    const cardContent = (
+      cardRead.result?.contents as Array<{ text: string; _meta?: { ui?: { csp?: { connectDomains: string[] } } } }>
+    )?.[0];
     assert.ok(cardContent?.text.includes('answer-form'), 'save-card-v2 renders inline builder question form');
     assert.ok(cardContent?.text.includes('window.openai'), 'save-card-v2 includes ChatGPT window.openai bridge');
     assert.deepEqual(cardContent?._meta?.ui?.csp?.connectDomains, [], 'declares empty CSP connectDomains');
-    assert.doesNotThrow(() => new Function(extractSaveCardScript(cardContent!.text)), 'save-card-v2 emitted script compiles cleanly');
+    assert.doesNotThrow(
+      () => new Function(extractSaveCardScript(cardContent!.text)),
+      'save-card-v2 emitted script compiles cleanly',
+    );
 
     const legacyCardRead = await mcpPost('resources/read', { uri: 'ui://briand/save-card-v1.html' });
     const legacyCardHtml = (legacyCardRead.result?.contents as Array<{ text: string }>)?.[0]?.text ?? '';
     assert.ok(legacyCardHtml.includes('answer-form'), 'v1 URI remains a transparent alias');
-    assert.doesNotThrow(() => new Function(extractSaveCardScript(legacyCardHtml)), 'save-card-v1 emitted script compiles cleanly');
+    assert.doesNotThrow(
+      () => new Function(extractSaveCardScript(legacyCardHtml)),
+      'save-card-v1 emitted script compiles cleanly',
+    );
 
-    const collectionsRead = await mcpPost('resources/read', { uri: 'briand://collections' }, restrictedToken.accessToken);
-    const collectionsJson = JSON.parse(((collectionsRead.result?.contents as Array<{ text: string }>)?.[0]?.text) ?? '{}');
+    const collectionsRead = await mcpPost(
+      'resources/read',
+      { uri: 'briand://collections' },
+      restrictedToken.accessToken,
+    );
+    const collectionsJson = JSON.parse(
+      (collectionsRead.result?.contents as Array<{ text: string }>)?.[0]?.text ?? '{}',
+    );
     assert.equal(collectionsJson.authority, 'data-only');
     assert.ok(collectionsJson.categories && Object.keys(collectionsJson.categories).length > 0);
   } finally {
@@ -719,7 +892,13 @@ test('MCP self-review bug fixes: record_search(recordId) without path, inferred 
   });
   const store = new InMemoryMcpStore({
     moduleRecords: [
-      { id: 'task-42', protocol: TASKS_URI, path: 'task', data: { title: 'Ship v2', state: 'todo' }, updatedAt: '2026-03-01T00:00:00Z' },
+      {
+        id: 'task-42',
+        protocol: TASKS_URI,
+        path: 'task',
+        data: { title: 'Ship v2', state: 'todo' },
+        updatedAt: '2026-03-01T00:00:00Z',
+      },
     ],
   });
   const mcp = new MemoryMcpServer({ ownerDid, connectorEntry: entry, store, maxWritesPerMinute: 3 });
@@ -859,13 +1038,19 @@ test('protocol_list and search clarify unauthorized collections vs empty wallet,
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'grant-jobs.sqlite'), secret: 'test-grant-ledger-secret-32-bytes' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'grant-jobs.sqlite'),
+    secret: 'test-grant-ledger-secret-32-bytes',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
-      dwn.execute(req, options?.assertActive),
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(req, options?.assertActive),
   } as unknown as CloudCoordinator;
   const origin = 'http://127.0.0.1:5173';
   const auth = new InferenceAuth({ audience: origin, managementVerifier: async () => true });
@@ -880,12 +1065,23 @@ test('protocol_list and search clarify unauthorized collections vs empty wallet,
   });
   app.post('/api/auth/challenge', (req, res) => res.json(auth.challenge(req, res)));
   app.post('/api/auth/session', async (req, res, next) => {
-    try { res.json(await auth.establish(req, res, req.body)); } catch (err) { next(err); }
+    try {
+      res.json(await auth.establish(req, res, req.body));
+    } catch (err) {
+      next(err);
+    }
   });
   const registry = mountRemoteMcpAndOAuthRoutes(app, { auth, oauthIssuer, background: workspace });
-  app.use((err: { status?: number; message?: string; code?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    res.status(err.status ?? 500).json({ error: err.message ?? 'error', code: err.code });
-  });
+  app.use(
+    (
+      err: { status?: number; message?: string; code?: string },
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      res.status(err.status ?? 500).json({ error: err.message ?? 'error', code: err.code });
+    },
+  );
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -896,14 +1092,23 @@ test('protocol_list and search clarify unauthorized collections vs empty wallet,
     const signer = await (await enbox.agent.did.get({ didUri: delegateDid }))!.getSigner();
     const mgmtGrant = f.sessionPayload.delegateGrants.find(message => {
       const g = DwnPermissionGrant.parse(message);
-      return g.scope.interface === 'Records' && 'module' in g.scope && g.scope.module === WORKSPACE_PROTOCOL_URI && g.scope.method === 'Write';
+      return (
+        g.scope.interface === 'Records' &&
+        'module' in g.scope &&
+        g.scope.module === WORKSPACE_PROTOCOL_URI &&
+        g.scope.method === 'Write'
+      );
     })!;
-    const challenge = await (await fetch(`${baseUrl}/api/auth/challenge`, {
-      method: 'POST',
-      headers: { Origin: origin, 'Content-Type': 'application/json' },
-      body: '{}',
-    })).json();
-    const proof = await syntheticAccountProof(challenge, delegateDid, { ownerDid: owner, grant: mgmtGrant }, data => signer.sign({ data }));
+    const challenge = await (
+      await fetch(`${baseUrl}/api/auth/challenge`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+    ).json();
+    const proof = await syntheticAccountProof(challenge, delegateDid, { ownerDid: owner, grant: mgmtGrant }, data =>
+      signer.sign({ data }),
+    );
     const sessionRes = await fetch(`${baseUrl}/api/auth/session`, {
       method: 'POST',
       headers: { Origin: origin, 'Content-Type': 'application/json' },

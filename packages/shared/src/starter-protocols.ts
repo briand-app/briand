@@ -28,8 +28,7 @@ export const STARTER_MODULE_PACKS: readonly StarterModulePack[] = [
     slug: 'profile',
     label: 'Identity Profile',
     tagline: 'Your display name, bio, location, website, and social links.',
-    description:
-      'Your personal identity profile stored in your wallet.',
+    description: 'Your personal identity profile stored in your wallet.',
     moduleUri: ProfileDefinition.module,
     defaultPath: 'profile',
     definition: ProfileDefinition as unknown as ModuleDefinition,
@@ -99,8 +98,7 @@ export const STARTER_MODULE_PACKS: readonly StarterModulePack[] = [
     slug: 'preferences',
     label: 'Preferences & Locale',
     tagline: 'Your language, timezone, theme, and notification preferences.',
-    description:
-      'Your personal locale, timezone, theme, and notification settings.',
+    description: 'Your personal locale, timezone, theme, and notification settings.',
     moduleUri: PreferencesDefinition.module,
     defaultPath: 'locale',
     definition: PreferencesDefinition as unknown as ModuleDefinition,
@@ -184,7 +182,18 @@ export const STARTER_MODULE_PACKS: readonly StarterModulePack[] = [
       'Keep track of the stocks you own or watch so you and your research workers can follow market updates and briefings.',
     moduleUri: STOCKS_PROTOCOL_URI,
     defaultPath: 'holding',
-    keywords: ['stocks', 'stock', 'watchlist', 'holdings', 'holding', 'portfolio', 'ticker', 'tickers', 'equities', 'market'],
+    keywords: [
+      'stocks',
+      'stock',
+      'watchlist',
+      'holdings',
+      'holding',
+      'portfolio',
+      'ticker',
+      'tickers',
+      'equities',
+      'market',
+    ],
     definition: {
       module: STOCKS_PROTOCOL_URI,
       published: false,
@@ -215,7 +224,12 @@ export const STARTER_MODULE_PACKS: readonly StarterModulePack[] = [
         $schema: 'https://json-schema.org/draft/2020-12/schema',
         type: 'object',
         properties: {
-          symbol: { type: 'string', minLength: 1, maxLength: 16, description: 'Ticker symbol (e.g. GOOG, AAPL, TGT, XYZ, KDP).' },
+          symbol: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 16,
+            description: 'Ticker symbol (e.g. GOOG, AAPL, TGT, XYZ, KDP).',
+          },
           name: { type: 'string', maxLength: 160, description: 'Company or asset name.' },
           status: { type: 'string', enum: ['holding', 'watching', 'sold'], description: 'Position status.' },
           shares: { type: 'number', description: 'Optional number of shares held.' },
@@ -242,8 +256,7 @@ export const STARTER_MODULE_PACKS: readonly StarterModulePack[] = [
     slug: 'watchlist-briefings',
     label: 'Watchlist Market Briefings',
     tagline: 'Morning and post-close market recaps linked to your watchlist.',
-    description:
-      'Saves pre-market and post-close market briefings linked directly to the stocks in your watchlist.',
+    description: 'Saves pre-market and post-close market briefings linked directly to the stocks in your watchlist.',
     moduleUri: WATCHLIST_BRIEFINGS_PROTOCOL_URI,
     defaultPath: 'briefing',
     keywords: ['briefing', 'briefings', 'recap', 'pre-market', 'post-close', 'market brief'],
@@ -334,8 +347,7 @@ export const STARTER_MODULE_PACKS: readonly StarterModulePack[] = [
     slug: 'bookmarks',
     label: 'Bookmarks & Reading List',
     tagline: 'Save articles, papers, docs, and key takeaways.',
-    description:
-      'Encrypted reading queue for technical articles, documentation links, and distilled research notes.',
+    description: 'Encrypted reading queue for technical articles, documentation links, and distilled research notes.',
     moduleUri: 'https://enbox.id/modules/bookmarks',
     defaultPath: 'bookmark',
     keywords: ['bookmark', 'bookmarks', 'reading list', 'link', 'article'],

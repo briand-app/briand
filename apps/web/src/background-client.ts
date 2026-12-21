@@ -20,18 +20,25 @@ export async function backgroundApi<T>(path: string, options?: RequestInit): Pro
   // after 45 seconds and asks once more). The limit is for a connection that has silently gone: whatever is
   // waiting on the answer, a locked form included, is always released.
   const reading = !options?.method || options.method === 'GET';
-  const request = { ...options, timeoutMs: reading ? 150_000 : 240_000, headers: { ...Object.fromEntries(new Headers(options?.headers).entries()), 'X-Enbox-Owner': owner } };
+  const request = {
+    ...options,
+    timeoutMs: reading ? 150_000 : 240_000,
+    headers: { ...Object.fromEntries(new Headers(options?.headers).entries()), 'X-Enbox-Owner': owner },
+  };
   const route = path === '/session' && reading ? '/session?state=1' : path;
   const send = async () => {
-    try { return await api<T>(`/background${route}`, request); }
-    catch (error) {
+    try {
+      return await api<T>(`/background${route}`, request);
+    } catch (error) {
       // The browser's own words for a dropped connection ("Failed to fetch") say nothing to the person waiting.
-      if (error instanceof TypeError) throw new Error('Briand could not be reached. Check your connection and try again.', { cause: error });
+      if (error instanceof TypeError)
+        throw new Error('Briand could not be reached. Check your connection and try again.', { cause: error });
       throw error;
     }
   };
-  try { return await send(); }
-  catch (error) {
+  try {
+    return await send();
+  } catch (error) {
     if (error instanceof ApiError && error.status === 401) {
       await ensureGatewaySession(enbox, { requireManagement: true });
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
@@ -47,7 +54,9 @@ export async function openChangeStream(owner: string, signal: AbortSignal): Prom
   await ensureGatewaySession(enbox, { requireManagement: true });
   if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
   const response = await fetch(apiUrl('/background/stream'), {
-    credentials: apiCredentials(), cache: 'no-store', signal,
+    credentials: apiCredentials(),
+    cache: 'no-store',
+    signal,
     headers: { ...authHeaders(), 'X-Enbox-Owner': owner, Accept: 'text/event-stream' },
   });
   if (response.status === 401) clearInferenceSessionToken();
@@ -55,13 +64,13 @@ export async function openChangeStream(owner: string, signal: AbortSignal): Prom
 }
 
 export type BackgroundSetupStage =
-  | 'checking_session'
-  | 'approving_access'
-  | 'starting_workspace'
-  | 'verifying_workspace'
-  | 'securing_connection';
+  'checking_session' | 'approving_access' | 'starting_workspace' | 'verifying_workspace' | 'securing_connection';
 
-export function describeBackgroundStage(stage?: BackgroundSetupStage): { title: string; detail: string; short: string } {
+export function describeBackgroundStage(stage?: BackgroundSetupStage): {
+  title: string;
+  detail: string;
+  short: string;
+} {
   switch (stage) {
     case 'checking_session':
       return {
@@ -118,12 +127,23 @@ class BrowserBackgroundClient {
   private checkedAt = 0;
   private readonly listeners = new Set<() => void>();
   getSnapshot = () => this.snapshot;
-  subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
-  private publish(value: BackgroundConnection) { this.snapshot = value; for (const listener of this.listeners) listener(); }
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+  private publish(value: BackgroundConnection) {
+    this.snapshot = value;
+    for (const listener of this.listeners) listener();
+  }
   constructor() {
     browserData.subscribe(() => {
       const owner = browserData.getSnapshot().did;
-      if (owner !== this.snapshot.owner) { this.checkedAt = 0; this.publish({ owner, phase: 'idle', modules: [] }); }
+      if (owner !== this.snapshot.owner) {
+        this.checkedAt = 0;
+        this.publish({ owner, phase: 'idle', modules: [] });
+      }
     });
   }
   async refreshStatus(): Promise<BackgroundConnection> {
@@ -136,7 +156,7 @@ class BrowserBackgroundClient {
         this.checkedAt = Date.now();
         this.publish({ owner, phase: status.ready ? 'ready' : 'idle', modules: status.modules ?? [] });
       }
-      } catch (error) {
+    } catch (error) {
       if (browserData.getSnapshot().did === owner) {
         this.publish({
           owner,
@@ -153,7 +173,13 @@ class BrowserBackgroundClient {
   async ensureReady(modules: string[] = [], access: ModuleAccessRequest = 'write'): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) throw new Error('Connect your wallet first.');
-    if (!modules.length && this.snapshot.owner === owner && this.snapshot.phase === 'ready' && Date.now() - this.checkedAt < 60000) return;
+    if (
+      !modules.length &&
+      this.snapshot.owner === owner &&
+      this.snapshot.phase === 'ready' &&
+      Date.now() - this.checkedAt < 60000
+    )
+      return;
     return this.connect(modules, false, access);
   }
   /** Only newly needed modules can trigger the normal wallet permission dialog. */
@@ -161,7 +187,9 @@ class BrowserBackgroundClient {
     return verifyPermissions ? this.connect(modules, true, access) : this.ensureReady(modules, access);
   }
   /** Called after an explicit browser permission change to transfer that approval. */
-  sync(): Promise<void> { return this.connect([], true, 'write'); }
+  sync(): Promise<void> {
+    return this.connect([], true, 'write');
+  }
   private async connect(requested: string[], forceSync: boolean, access: ModuleAccessRequest): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) throw new Error('Connect your wallet first.');
@@ -187,35 +215,50 @@ class BrowserBackgroundClient {
           if (ready.moduleAuthoring) setServerModuleAuthoringMode(ready.moduleAuthoring);
           if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
           // Each check is a round trip to the worker; ask about every collection at once.
-          const missing = (await Promise.all([...new Set(requested)].map(async module => {
-            if (!ready.ready || !ready.modules.includes(module)) return module;
-            const query = new URLSearchParams({ module, access: requestedAccess(access, module) });
-            return (await backgroundApi<{ ready: boolean }>(`/access?${query}`)).ready ? undefined : module;
-          }))).filter((module): module is string => module !== undefined);
+          const missing = (
+            await Promise.all(
+              [...new Set(requested)].map(async module => {
+                if (!ready.ready || !ready.modules.includes(module)) return module;
+                const query = new URLSearchParams({ module, access: requestedAccess(access, module) });
+                return (await backgroundApi<{ ready: boolean }>(`/access?${query}`)).ready ? undefined : module;
+              }),
+            )
+          ).filter((module): module is string => module !== undefined);
           if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
           if (ready.ready && !missing.length && (!forceSync || requested.length > 0)) {
-            this.checkedAt = Date.now(); this.publish({ owner, phase: 'ready', modules: ready.modules }); return;
+            this.checkedAt = Date.now();
+            this.publish({ owner, phase: 'ready', modules: ready.modules });
+            return;
           }
           if (missing.length && !authorizedMissing) {
             setStage('approving_access');
-            const bundles = await Promise.all(missing.map(async module => internalWorkspaceBundle(module) ?? await browserProtocols.bundle(module)));
+            const bundles = await Promise.all(
+              missing.map(async module => internalWorkspaceBundle(module) ?? (await browserProtocols.bundle(module))),
+            );
             await browserData.connect(bundles, false, access);
             authorizedMissing = true;
           }
           if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
           setStage('starting_workspace');
           const status = await browserWorkers.getStatus();
-          const machine = status.machine?.enclavePublicKeyJwk ? status.machine : (await browserWorkers.wakeMachine()).machine;
+          const machine = status.machine?.enclavePublicKeyJwk
+            ? status.machine
+            : (await browserWorkers.wakeMachine()).machine;
           setStage('verifying_workspace');
           const key = await browserWorkers.verifyAndPinMachineEnclave(machine);
           if (!key || !machine?.machineId) throw new Error('Couldn’t verify your private workspace. Please retry.');
           setStage('securing_connection');
           const sealed = await browserData.sealWorkspaceSession(machine.machineId, key, Date.now());
           if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-          const connected = await backgroundApi<SessionStatus>('/session', { method: 'POST', body: JSON.stringify(sealed) });
+          const connected = await backgroundApi<SessionStatus>('/session', {
+            method: 'POST',
+            body: JSON.stringify(sealed),
+          });
           if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-          if (missing.some(module => !connected.modules?.includes(module))) throw new Error('Some requested permissions weren’t approved in your wallet.');
-          this.checkedAt = Date.now(); this.publish({ owner, phase: 'ready', modules: connected.modules ?? [] });
+          if (missing.some(module => !connected.modules?.includes(module)))
+            throw new Error('Some requested permissions weren’t approved in your wallet.');
+          this.checkedAt = Date.now();
+          this.publish({ owner, phase: 'ready', modules: connected.modules ?? [] });
           return;
         } catch (error) {
           if (attempt === 0 && isTransientWorkspaceConnectError(error) && browserData.getSnapshot().did === owner) {
@@ -241,34 +284,55 @@ class BrowserBackgroundClient {
       }
     })();
     this.pending = { owner, promise };
-    try { await promise; } finally { if (this.pending?.promise === promise) this.pending = undefined; }
+    try {
+      await promise;
+    } finally {
+      if (this.pending?.promise === promise) this.pending = undefined;
+    }
   }
   async disable(): Promise<void> {
     const owner = browserData.getSnapshot().did;
     await backgroundApi('/session', { method: 'DELETE' });
-    this.checkedAt = 0; this.publish({ owner, phase: 'idle', modules: [] });
+    this.checkedAt = 0;
+    this.publish({ owner, phase: 'idle', modules: [] });
   }
-  async submit(kind: BackgroundJobKind, input: unknown, requestId: string = crypto.randomUUID()): Promise<BackgroundJob> {
-    return (await backgroundApi<{ job: BackgroundJob }>('/jobs', { method: 'POST', body: JSON.stringify({ kind, input, requestId }) })).job;
+  async submit(
+    kind: BackgroundJobKind,
+    input: unknown,
+    requestId: string = crypto.randomUUID(),
+  ): Promise<BackgroundJob> {
+    return (
+      await backgroundApi<{ job: BackgroundJob }>('/jobs', {
+        method: 'POST',
+        body: JSON.stringify({ kind, input, requestId }),
+      })
+    ).job;
   }
-  async job(id: string): Promise<BackgroundJob> { return (await backgroundApi<{ job: BackgroundJob }>(`/jobs/${encodeURIComponent(id)}`)).job; }
-  async jobs(): Promise<BackgroundJob[]> { return (await backgroundApi<{ jobs: BackgroundJob[] }>('/jobs')).jobs; }
+  async job(id: string): Promise<BackgroundJob> {
+    return (await backgroundApi<{ job: BackgroundJob }>(`/jobs/${encodeURIComponent(id)}`)).job;
+  }
+  async jobs(): Promise<BackgroundJob[]> {
+    return (await backgroundApi<{ jobs: BackgroundJob[] }>('/jobs')).jobs;
+  }
 }
 export const browserBackground = new BrowserBackgroundClient();
-export async function steerJob(jobId: string, text: string): Promise<{ job: BackgroundJob; steering: JobSteeringNote }> {
-  return backgroundApi<{ job: BackgroundJob; steering: JobSteeringNote }>(
-    `/jobs/${encodeURIComponent(jobId)}/steer`,
-    { method: 'POST', body: JSON.stringify({ text }) },
-  );
+export async function steerJob(
+  jobId: string,
+  text: string,
+): Promise<{ job: BackgroundJob; steering: JobSteeringNote }> {
+  return backgroundApi<{ job: BackgroundJob; steering: JobSteeringNote }>(`/jobs/${encodeURIComponent(jobId)}/steer`, {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
 }
 export async function decideTurnPlan(
   jobId: string,
   decision: { action: 'approve' | 'skip'; steps?: TurnPlanStep[]; userNote?: string },
 ): Promise<{ job: BackgroundJob }> {
-  return backgroundApi<{ job: BackgroundJob }>(
-    `/jobs/${encodeURIComponent(jobId)}/plan`,
-    { method: 'POST', body: JSON.stringify(decision) },
-  );
+  return backgroundApi<{ job: BackgroundJob }>(`/jobs/${encodeURIComponent(jobId)}/plan`, {
+    method: 'POST',
+    body: JSON.stringify(decision),
+  });
 }
 export function useBackgroundConnection(): BackgroundConnection {
   return useSyncExternalStore(browserBackground.subscribe, browserBackground.getSnapshot);

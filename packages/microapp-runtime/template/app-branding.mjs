@@ -1,16 +1,7 @@
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 
-const FALLBACK_ACCENTS = [
-  '#2f4bf0',
-  '#1f6f54',
-  '#c2553a',
-  '#0f766e',
-  '#7c3aed',
-  '#b45309',
-  '#334155',
-  '#be185d',
-];
+const FALLBACK_ACCENTS = ['#2f4bf0', '#1f6f54', '#c2553a', '#0f766e', '#7c3aed', '#b45309', '#334155', '#be185d'];
 
 const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
 
@@ -42,23 +33,23 @@ const FONT_5X7 = {
   X: ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
   Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
   Z: ['11111', '00001', '00010', '00100', '01000', '10000', '11111'],
-  '0': ['01110', '10011', '10101', '10101', '11001', '10001', '01110'],
-  '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
-  '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
-  '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
-  '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
-  '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
-  '6': ['01110', '10000', '11110', '10001', '10001', '10001', '01110'],
-  '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
-  '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
-  '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
+  0: ['01110', '10011', '10101', '10101', '11001', '10001', '01110'],
+  1: ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
+  2: ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
+  3: ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
+  4: ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
+  5: ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
+  6: ['01110', '10000', '11110', '10001', '10001', '10001', '01110'],
+  7: ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
+  8: ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
+  9: ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
 };
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
     let c = i;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     table[i] = c >>> 0;
   }
   return table;
@@ -106,7 +97,10 @@ function hexToRgb(hex) {
 }
 
 function rgbToHex(r, g, b) {
-  const clamp = v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  const clamp = v =>
+    Math.max(0, Math.min(255, Math.round(v)))
+      .toString(16)
+      .padStart(2, '0');
   return `#${clamp(r)}${clamp(g)}${clamp(b)}`;
 }
 
@@ -125,7 +119,7 @@ function relativeLuminance(hex) {
 
 function contrastInk(bgHex) {
   // WCAG AA large-text (3:1) crossover against white is ~0.30 relative luminance.
-  return relativeLuminance(bgHex) > 0.30 ? '#111827' : '#ffffff';
+  return relativeLuminance(bgHex) > 0.3 ? '#111827' : '#ffffff';
 }
 
 function extractCssVar(cssText, names) {
@@ -176,7 +170,10 @@ function findMatchingBrace(text, openIndex) {
   for (let i = openIndex; i < text.length; i++) {
     const ch = text[i];
     if (quote) {
-      if (ch === '\\') { i++; continue; }
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
       if (ch === quote) quote = '';
       continue;
     }
@@ -196,7 +193,8 @@ function splitThemeCss(cssText) {
   const cleaned = stripCssComments(cssText);
   const darkRanges = [];
   const darkParts = [];
-  const darkMatcher = /@media[^{]*prefers-color-scheme\s*:\s*dark[^{]*\{|[^{};]*data-theme\s*=\s*(?:["']dark["']|dark\b)[^{};]*\{/gi;
+  const darkMatcher =
+    /@media[^{]*prefers-color-scheme\s*:\s*dark[^{]*\{|[^{};]*data-theme\s*=\s*(?:["']dark["']|dark\b)[^{};]*\{/gi;
   let match;
   while ((match = darkMatcher.exec(cleaned)) !== null) {
     const prelude = match[0];
@@ -223,7 +221,8 @@ function splitThemeCss(cssText) {
   return { lightCss, darkCss: darkParts.join('\n') };
 }
 
-const ROOT_SELECTOR = /^(?:(?::root|html|body)(?:\[[^\]]*\]|:not\([^)]*\))*|\[data-theme\s*=\s*(?:["'](?:dark|light)["']|(?:dark|light))\])$/i;
+const ROOT_SELECTOR =
+  /^(?:(?::root|html|body)(?:\[[^\]]*\]|:not\([^)]*\))*|\[data-theme\s*=\s*(?:["'](?:dark|light)["']|(?:dark|light))\])$/i;
 
 function extractRootCss(cssText) {
   const out = [];
@@ -239,7 +238,10 @@ function extractRootCss(cssText) {
     if (/^@(?:media|supports|layer)\b/i.test(header)) {
       out.push(extractRootCss(body));
     } else if (!header.startsWith('@')) {
-      const selectors = header.split(',').map(part => part.trim()).filter(Boolean);
+      const selectors = header
+        .split(',')
+        .map(part => part.trim())
+        .filter(Boolean);
       if (selectors.some(sel => ROOT_SELECTOR.test(sel))) {
         out.push(body);
       }
@@ -255,7 +257,9 @@ export function extractAppPalette(cssText, seed) {
   const darkRootCss = extractRootCss(darkCss);
   const pickVar = (primary, fallback, names) => extractCssVar(primary, names) ?? extractCssVar(fallback, names);
 
-  const hash = createHash('sha256').update(String(seed || 'personal-app')).digest();
+  const hash = createHash('sha256')
+    .update(String(seed || 'personal-app'))
+    .digest();
   const fallbackAccent = FALLBACK_ACCENTS[hash[0] % FALLBACK_ACCENTS.length];
   let accent = pickVar(lightRootCss, lightCss, ['accent', 'primary', 'brand', 'accent-primary']) ?? fallbackAccent;
   // Avoid near-white or near-black accents as icon backgrounds.
@@ -394,7 +398,8 @@ export function buildPngIcon({ size, initials, accent, accentDark, ink }) {
 }
 
 export function generateAppBranding({ manifest, css }) {
-  const name = typeof manifest?.name === 'string' && manifest.name.trim() ? manifest.name.trim().slice(0, 80) : 'Personal app';
+  const name =
+    typeof manifest?.name === 'string' && manifest.name.trim() ? manifest.name.trim().slice(0, 80) : 'Personal app';
   const initials = appInitials(name);
   const palette = extractAppPalette(css, manifest?.appId || name);
 
@@ -402,6 +407,12 @@ export function generateAppBranding({ manifest, css }) {
     name,
     palette,
     iconSvg: buildSvgIcon({ initials, accent: palette.accent, accentDark: palette.accentDark, ink: palette.ink }),
-    icon192Png: buildPngIcon({ size: 192, initials, accent: palette.accent, accentDark: palette.accentDark, ink: palette.ink }),
+    icon192Png: buildPngIcon({
+      size: 192,
+      initials,
+      accent: palette.accent,
+      accentDark: palette.accentDark,
+      ink: palette.ink,
+    }),
   };
 }

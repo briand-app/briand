@@ -29,10 +29,14 @@ export function isValidPortraitBox(value: unknown): value is PortraitBox {
   const candidate = value as Record<string, unknown>;
   const { ymin, xmin, ymax, xmax } = candidate;
   if (
-    typeof ymin !== 'number' || !Number.isFinite(ymin) ||
-    typeof xmin !== 'number' || !Number.isFinite(xmin) ||
-    typeof ymax !== 'number' || !Number.isFinite(ymax) ||
-    typeof xmax !== 'number' || !Number.isFinite(xmax)
+    typeof ymin !== 'number' ||
+    !Number.isFinite(ymin) ||
+    typeof xmin !== 'number' ||
+    !Number.isFinite(xmin) ||
+    typeof ymax !== 'number' ||
+    !Number.isFinite(ymax) ||
+    typeof xmax !== 'number' ||
+    !Number.isFinite(xmax)
   ) {
     return false;
   }
@@ -51,9 +55,8 @@ export function isValidPortraitBox(value: unknown): value is PortraitBox {
 export function portraitFilename(sourceFilename: string, documentType?: string): string {
   const safeSource = attachmentFilename(sourceFilename);
   const stem = safeSource.replace(/\.[^.]+$/, '') || 'identity-document';
-  const suffix = documentType && /^[a-z0-9-]+$/i.test(documentType)
-    ? `${documentType.toLowerCase()}-portrait`
-    : 'portrait';
+  const suffix =
+    documentType && /^[a-z0-9-]+$/i.test(documentType) ? `${documentType.toLowerCase()}-portrait` : 'portrait';
   const prefix = stem.toLowerCase().includes('portrait') ? stem : `${stem}-${suffix}`;
   return attachmentFilename(`${prefix.slice(0, 140)}.jpg`);
 }
@@ -70,9 +73,7 @@ export async function cropNormalizedPortrait(
   if (!isValidPortraitBox(box)) {
     throw new Error('Invalid normalized portrait bounding box.');
   }
-  const rotated = await sharp(imageBytes)
-    .rotate()
-    .toBuffer({ resolveWithObject: true });
+  const rotated = await sharp(imageBytes).rotate().toBuffer({ resolveWithObject: true });
   const imgW = rotated.info.width;
   const imgH = rotated.info.height;
   if (!imgW || !imgH || imgW < MIN_PIXEL_DIM || imgH < MIN_PIXEL_DIM) {
@@ -86,9 +87,10 @@ export async function cropNormalizedPortrait(
   const rawWidth = Math.max(1, rawRight - rawLeft);
   const rawHeight = Math.max(1, rawBottom - rawTop);
 
-  const padFraction = typeof options.padFraction === 'number' && Number.isFinite(options.padFraction)
-    ? Math.max(0, Math.min(0.2, options.padFraction))
-    : 0.05;
+  const padFraction =
+    typeof options.padFraction === 'number' && Number.isFinite(options.padFraction)
+      ? Math.max(0, Math.min(0.2, options.padFraction))
+      : 0.05;
   const padX = Math.round(rawWidth * padFraction);
   const padY = Math.round(rawHeight * padFraction);
 

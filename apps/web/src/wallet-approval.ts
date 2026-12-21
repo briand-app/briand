@@ -11,12 +11,23 @@ import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
  */
 
 /** Why Briand is asking, in the user's terms: what they said, or what the approval is for. */
-export interface ApprovalReason { said?: string; purpose?: string }
+export interface ApprovalReason {
+  said?: string;
+  purpose?: string;
+}
 
 /** What the next wallet request changes: newly requested collections, and whether it renews access. */
-export interface ApprovalScope { renewing: boolean; added: string[] }
+export interface ApprovalScope {
+  renewing: boolean;
+  added: string[];
+}
 
-export interface WalletSettings { appName: string; appIcon: string; walletUrl: string; relayWalletPath: string }
+export interface WalletSettings {
+  appName: string;
+  appIcon: string;
+  walletUrl: string;
+  relayWalletPath: string;
+}
 
 let reason: ApprovalReason | undefined;
 let scope: ApprovalScope | undefined;
@@ -26,11 +37,17 @@ let starterHandoffToken: string | undefined;
 export async function withApprovalReason<T>(next: ApprovalReason | undefined, work: () => Promise<T>): Promise<T> {
   const previous = reason;
   reason = next;
-  try { return await work(); } finally { reason = previous; }
+  try {
+    return await work();
+  } finally {
+    reason = previous;
+  }
 }
 
 /** Set by the wallet client right before it asks the wallet, since only it knows what is new. */
-export function describeNextApproval(next: ApprovalScope) { scope = next; }
+export function describeNextApproval(next: ApprovalScope) {
+  scope = next;
+}
 
 /** Sets the starter storage handoff token passed via `?st=` on phone/cross-device initial connect. */
 export function setStarterHandoffToken(token: string | undefined) {

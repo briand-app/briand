@@ -17,15 +17,27 @@ let activationListenersAttached = false;
 function ensureTrustedActivationListeners() {
   if (activationListenersAttached) return;
   activationListenersAttached = true;
-  document.addEventListener('click', event => {
-    if (event.isTrusted) lastTrustedActivation = Date.now();
-  }, true);
-  document.addEventListener('pointerdown', event => {
-    if (event.isTrusted) lastTrustedActivation = Date.now();
-  }, true);
-  document.addEventListener('keydown', event => {
-    if (event.isTrusted && (event.key === 'Enter' || event.key === ' ')) lastTrustedActivation = Date.now();
-  }, true);
+  document.addEventListener(
+    'click',
+    event => {
+      if (event.isTrusted) lastTrustedActivation = Date.now();
+    },
+    true,
+  );
+  document.addEventListener(
+    'pointerdown',
+    event => {
+      if (event.isTrusted) lastTrustedActivation = Date.now();
+    },
+    true,
+  );
+  document.addEventListener(
+    'keydown',
+    event => {
+      if (event.isTrusted && (event.key === 'Enter' || event.key === ' ')) lastTrustedActivation = Date.now();
+    },
+    true,
+  );
 }
 
 function requireTrustedActivation() {
@@ -254,7 +266,12 @@ function AppShell({ boot, container }: { boot: AppBootData; container: HTMLEleme
       for (const cand of candidates) {
         let score = 0;
         for (const r of rects) {
-          if (cand.left < r.right + 6 && cand.right > r.left - 6 && cand.top < r.bottom + 6 && cand.bottom > r.top - 6) {
+          if (
+            cand.left < r.right + 6 &&
+            cand.right > r.left - 6 &&
+            cand.top < r.bottom + 6 &&
+            cand.bottom > r.top - 6
+          ) {
             score += r.priority;
           }
         }
@@ -285,18 +302,22 @@ function AppShell({ boot, container }: { boot: AppBootData; container: HTMLEleme
     };
     const appRootEl = el('app');
     const onMutation = () => scheduleRepositionDock(true);
-    const observer = appRootEl && typeof MutationObserver !== 'undefined'
-      ? new MutationObserver(onMutation)
-      : undefined;
-    observer?.observe(appRootEl!, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'open', 'class', 'style', 'aria-hidden'] });
+    const observer =
+      appRootEl && typeof MutationObserver !== 'undefined' ? new MutationObserver(onMutation) : undefined;
+    observer?.observe(appRootEl!, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden', 'open', 'class', 'style', 'aria-hidden'],
+    });
     const dockEl = el('runtime-dock');
-    const dockObserver = dockEl && typeof MutationObserver !== 'undefined'
-      ? new MutationObserver(() => scheduleRepositionDock(false))
-      : undefined;
+    const dockObserver =
+      dockEl && typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => scheduleRepositionDock(false))
+        : undefined;
     dockObserver?.observe(dockEl!, { attributes: true, attributeFilter: ['hidden'] });
-    const resizeObserver = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => scheduleRepositionDock(false))
-      : undefined;
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => scheduleRepositionDock(false)) : undefined;
     if (appRootEl) resizeObserver?.observe(appRootEl);
     if (dockToggle) resizeObserver?.observe(dockToggle);
     const onSettleEvent = () => scheduleRepositionDock(false);
@@ -471,8 +492,7 @@ export function mountEnboxApp(
   activeRoot?.unmount();
   void activeApplication?.dispose().catch(() => {});
 
-  const application =
-    customApplication ?? (boot.demo ? createDemoApplication(boot) : createLiveApplication(boot));
+  const application = customApplication ?? (boot.demo ? createDemoApplication(boot) : createLiveApplication(boot));
   activeApplication = application;
 
   const root = createRoot(container);

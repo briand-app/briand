@@ -64,10 +64,7 @@ export interface PurgePreviewPlan {
 
 /** Computes a domain-separated SHA-256 hex digest for a purge target so suppression
  * tombstones never retain plaintext excerpts or raw record IDs. */
-export async function purgeTargetDigest(
-  targetType: PurgeTargetType,
-  targetId: string,
-): Promise<string> {
+export async function purgeTargetDigest(targetType: PurgeTargetType, targetId: string): Promise<string> {
   return sha256Hex(`enbox:purge-target:v1\0${targetType}\0${targetId}`);
 }
 
@@ -174,16 +171,14 @@ export function matchWorkerNodePurgeImpact<
 
   const workingState = node.context?.workingState ?? {};
   const lastRunId = typeof workingState.lastRunId === 'string' ? workingState.lastRunId : undefined;
-  const lastProposalId =
-    typeof workingState.lastProposalId === 'string' ? workingState.lastProposalId : undefined;
+  const lastProposalId = typeof workingState.lastProposalId === 'string' ? workingState.lastProposalId : undefined;
   const lastSourceRecordIds = Array.isArray(workingState.lastSourceRecordIds)
     ? (workingState.lastSourceRecordIds as unknown[]).map(String)
     : [];
 
   const contextScrubbed =
     (lastRunId !== undefined && affectedRunIds.has(lastRunId)) ||
-    (lastProposalId !== undefined &&
-      matchingProposals.some(p => (p.id || p.proposalId) === lastProposalId)) ||
+    (lastProposalId !== undefined && matchingProposals.some(p => (p.id || p.proposalId) === lastProposalId)) ||
     lastSourceRecordIds.some(id => targetRecords.has(id));
 
   return {
@@ -261,8 +256,7 @@ export function computePurgePreview(input: PurgePreviewInput): PurgePreviewPlan 
           (purgedMessageIds.has(mem.sourceMessageId) || allPurgedMemoryIds.has(mem.sourceMessageId))) ||
         mem.evidence.some(
           ev =>
-            (ev.recordId !== undefined &&
-              (allPurgedMemoryIds.has(ev.recordId) || purgedMessageIds.has(ev.recordId))) ||
+            (ev.recordId !== undefined && (allPurgedMemoryIds.has(ev.recordId) || purgedMessageIds.has(ev.recordId))) ||
             (ev.messageId !== undefined &&
               (purgedMessageIds.has(ev.messageId) || allPurgedMemoryIds.has(ev.messageId))) ||
             (ev.conversationId !== undefined && purgedConversationIds.has(ev.conversationId)),
@@ -275,11 +269,7 @@ export function computePurgePreview(input: PurgePreviewInput): PurgePreviewPlan 
     }
   }
 
-  const allPurgedRecordIds = new Set<string>([
-    ...allPurgedMemoryIds,
-    ...purgedMessageIds,
-    ...purgedConversationIds,
-  ]);
+  const allPurgedRecordIds = new Set<string>([...allPurgedMemoryIds, ...purgedMessageIds, ...purgedConversationIds]);
 
   const indexSourceIds = [...allPurgedRecordIds];
   let estimatedIndexPassages = 0;
@@ -294,20 +284,10 @@ export function computePurgePreview(input: PurgePreviewInput): PurgePreviewPlan 
 
   const workerNodeImpacts: WorkerNodePurgeImpact[] = [];
   for (const node of workerNodes) {
-    const {
-      affectedRunIds,
-      matchingProposals,
-      matchingMemories,
-      actionsCount,
-      contextScrubbed,
-    } = matchWorkerNodePurgeImpact(node, allPurgedRecordIds, purgedConversationIds);
+    const { affectedRunIds, matchingProposals, matchingMemories, actionsCount, contextScrubbed } =
+      matchWorkerNodePurgeImpact(node, allPurgedRecordIds, purgedConversationIds);
 
-    if (
-      matchingProposals.length > 0 ||
-      matchingMemories.length > 0 ||
-      actionsCount > 0 ||
-      contextScrubbed
-    ) {
+    if (matchingProposals.length > 0 || matchingMemories.length > 0 || actionsCount > 0 || contextScrubbed) {
       workerNodeImpacts.push({
         slotIndex: node.slotIndex,
         workerName: node.workerName,
@@ -323,16 +303,10 @@ export function computePurgePreview(input: PurgePreviewInput): PurgePreviewPlan 
 
   const parts: string[] = [];
   if (derivedMemoryIds.size > 0) {
-    parts.push(
-      `${derivedMemoryIds.size} derived ${derivedMemoryIds.size === 1 ? 'memory' : 'memories'}`,
-    );
+    parts.push(`${derivedMemoryIds.size} derived ${derivedMemoryIds.size === 1 ? 'memory' : 'memories'}`);
   }
   if (estimatedIndexPassages > 0) {
-    parts.push(
-      `${estimatedIndexPassages} local search ${
-        estimatedIndexPassages === 1 ? 'passage' : 'passages'
-      }`,
-    );
+    parts.push(`${estimatedIndexPassages} local search ${estimatedIndexPassages === 1 ? 'passage' : 'passages'}`);
   }
   for (const impact of workerNodeImpacts) {
     const totalNodeItems = impact.proposalsCount + impact.memoriesCount;

@@ -21,10 +21,7 @@ const SERVER_2026_SCENARIOS = [
   'prompts-list',
 ];
 
-const SERVER_2025_SCENARIOS = [
-  'server-initialize',
-  'ping',
-];
+const SERVER_2025_SCENARIOS = ['server-initialize', 'ping'];
 
 // `server-stateless` includes 4 diagnostic-fixture probes that require synthetic tools
 // (`test_missing_capability`, `test_logging_tool`, `test_streaming_elicitation`) which a production
@@ -140,10 +137,14 @@ async function main(): Promise<void> {
       const scenarioOut = join(outRoot, `2026-${scenario}`);
       const result = await runConformance([
         'server',
-        '--url', proxyMcpUrl,
-        '--spec-version', '2026-07-28',
-        '--scenario', scenario,
-        '-o', scenarioOut,
+        '--url',
+        proxyMcpUrl,
+        '--spec-version',
+        '2026-07-28',
+        '--scenario',
+        scenario,
+        '-o',
+        scenarioOut,
       ]);
 
       let effectiveOk = result.ok;
@@ -183,9 +184,12 @@ async function main(): Promise<void> {
     for (const scenario of SERVER_2025_SCENARIOS) {
       const result = await runConformance([
         'server',
-        '--url', proxyMcpUrl,
-        '--spec-version', '2025-11-25',
-        '--scenario', scenario,
+        '--url',
+        proxyMcpUrl,
+        '--spec-version',
+        '2025-11-25',
+        '--scenario',
+        scenario,
       ]);
       const icon = result.ok ? 'PASS' : 'FAIL';
       console.log(`[2025-11-25 ${scenario}] ${icon}`);
@@ -198,9 +202,12 @@ async function main(): Promise<void> {
 
     const authResult = await runConformance([
       'authorization',
-      '--url', appBaseUrl,
-      '--spec-version', '2026-07-28',
-      '--scenario', 'authorization-server-metadata-endpoint',
+      '--url',
+      appBaseUrl,
+      '--spec-version',
+      '2026-07-28',
+      '--scenario',
+      'authorization-server-metadata-endpoint',
     ]);
     console.log(`[2026-07-28 authorization-server-metadata-endpoint] ${authResult.ok ? 'PASS' : 'FAIL'}`);
     if (!authResult.ok || process.env.VERBOSE_CONFORMANCE === '1') {

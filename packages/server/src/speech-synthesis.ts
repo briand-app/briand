@@ -41,10 +41,7 @@ export interface SpeechSynthesisProvider {
   readonly model: string;
   readonly defaultVoice: string;
   readonly voices: readonly SpeechVoiceOption[];
-  synthesize(
-    input: SpeechSynthesisInput,
-    options: { signal: AbortSignal },
-  ): Promise<SpeechSynthesisResult>;
+  synthesize(input: SpeechSynthesisInput, options: { signal: AbortSignal }): Promise<SpeechSynthesisResult>;
 }
 
 const VOXTRAL_VOICES: readonly SpeechVoiceOption[] = [
@@ -150,9 +147,7 @@ export function validateSpeechSynthesisInput(
   if (typeof input.text !== 'string') {
     throw new SpeechSynthesisError('invalid-input');
   }
-  const cleaned = input.text
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-    .trim();
+  const cleaned = input.text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
   const redacted = redactProtectedSecrets(cleaned, options.expandedSecrets ?? []).trim();
   if (!redacted.length || redacted.length > MAX_TTS_CHARS) {
     throw new SpeechSynthesisError('invalid-input');

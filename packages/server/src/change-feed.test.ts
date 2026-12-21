@@ -12,20 +12,40 @@ function fakeResponse(options: { buffered?: number } = {}) {
     writableEnded: false,
     writableLength: options.buffered ?? 0,
     status: 0,
-    writeHead(status: number) { res.status = status; return res; },
-    write(frame: string) { frames.push(frame); return true; },
-    end() { if (!res.writableEnded) { res.writableEnded = true; emitter.emit('close'); } return res; },
-    on(event: string, listener: () => void) { emitter.on(event, listener); return res; },
+    writeHead(status: number) {
+      res.status = status;
+      return res;
+    },
+    write(frame: string) {
+      frames.push(frame);
+      return true;
+    },
+    end() {
+      if (!res.writableEnded) {
+        res.writableEnded = true;
+        emitter.emit('close');
+      }
+      return res;
+    },
+    on(event: string, listener: () => void) {
+      emitter.on(event, listener);
+      return res;
+    },
   };
   return { res, frames, typed: res as unknown as Response };
 }
-const changes = (frames: string[]) => frames.filter(frame => frame.startsWith('event: change')).map(frame => JSON.parse(frame.split('data: ')[1]).topic);
+const changes = (frames: string[]) =>
+  frames.filter(frame => frame.startsWith('event: change')).map(frame => JSON.parse(frame.split('data: ')[1]).topic);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test('a burst of writes reaches the owner as one change per topic, and no other owner hears it', async () => {
   const feed = new ChangeFeed();
-  const alice = fakeResponse(), bob = fakeResponse();
-  assert.equal(feed.open('did:alice', alice.typed, async () => true), true);
+  const alice = fakeResponse(),
+    bob = fakeResponse();
+  assert.equal(
+    feed.open('did:alice', alice.typed, async () => true),
+    true,
+  );
   feed.open('did:bob', bob.typed, async () => true);
   assert.equal(alice.res.status, 200);
   assert.match(alice.frames[0], /^event: ready\n/);
@@ -61,7 +81,10 @@ test('closing the feed ends every stream and refuses new ones, so shutdown can d
   feed.open('did:alice', tab.typed, async () => true);
   feed.close();
   assert.equal(tab.res.writableEnded, true);
-  assert.equal(feed.open('did:alice', fakeResponse().typed, async () => true), false);
+  assert.equal(
+    feed.open('did:alice', fakeResponse().typed, async () => true),
+    false,
+  );
 });
 
 test('a stream ends once the session or wallet permission behind it is gone', async t => {
@@ -77,7 +100,10 @@ test('a stream ends once the session or wallet permission behind it is gone', as
   t.mock.timers.tick(25_000 * 12);
   await tick();
   assert.equal(tab.res.writableEnded, true);
-  assert.ok(tab.frames.some(frame => frame === ': ping\n\n'), 'heartbeats keep proxies from closing an idle stream');
+  assert.ok(
+    tab.frames.some(frame => frame === ': ping\n\n'),
+    'heartbeats keep proxies from closing an idle stream',
+  );
   feed.close();
 });
 
@@ -92,11 +118,14 @@ test('owner change listeners can be removed', () => {
 });
 
 test('a change carries the changed jobs and the waiting reviews, so tabs need not ask', async () => {
-  const jobs: Record<string, { id: string; status: string }> = { a: { id: 'a', status: 'running' }, b: { id: 'b', status: 'queued' } };
+  const jobs: Record<string, { id: string; status: string }> = {
+    a: { id: 'a', status: 'running' },
+    b: { id: 'b', status: 'queued' },
+  };
   let pending: unknown[] | undefined;
   const feed = new ChangeFeed({
-    jobs: (_owner, ids) => ids.length ? { jobs: ids.map(id => jobs[id]) } : undefined,
-    reviews: () => pending ? { reviews: pending } : undefined,
+    jobs: (_owner, ids) => (ids.length ? { jobs: ids.map(id => jobs[id]) } : undefined),
+    reviews: () => (pending ? { reviews: pending } : undefined),
   });
   const tab = fakeResponse();
   feed.open('did:alice', tab.typed, async () => true);
@@ -106,11 +135,23 @@ test('a change carries the changed jobs and the waiting reviews, so tabs need no
   feed.notify('did:alice', 'jobs', 'a');
   feed.notify('did:alice', 'reviews');
   await tick();
-  const events = tab.frames.filter(frame => frame.startsWith('event: change')).map(frame => JSON.parse(frame.split('data: ')[1]));
-  assert.deepEqual(events, [
-    { jobs: [{ id: 'a', status: 'succeeded' }, { id: 'b', status: 'queued' }], topic: 'jobs' },
-    { topic: 'reviews' },
-  ], 'one event per burst with the latest state, and a bare signal when the data is not in memory');
+  const events = tab.frames
+    .filter(frame => frame.startsWith('event: change'))
+    .map(frame => JSON.parse(frame.split('data: ')[1]));
+  assert.deepEqual(
+    events,
+    [
+      {
+        jobs: [
+          { id: 'a', status: 'succeeded' },
+          { id: 'b', status: 'queued' },
+        ],
+        topic: 'jobs',
+      },
+      { topic: 'reviews' },
+    ],
+    'one event per burst with the latest state, and a bare signal when the data is not in memory',
+  );
   // Data too large for one event goes out as a signal; the tab reads the endpoint.
   pending = [{ text: 'x'.repeat(60_000) }];
   feed.notify('did:alice', 'reviews');

@@ -44,11 +44,7 @@ describe('EntitlementLedger', () => {
       );
 
       // Redeem vm-seat-30d + llm-usd1 + llm-usd5
-      const firstBatch = [
-        tok('vm-seat-30d', 'n-seat-1'),
-        tok('llm-usd1', 'n-llm-1'),
-        tok('llm-usd5', 'n-llm-5'),
-      ];
+      const firstBatch = [tok('vm-seat-30d', 'n-seat-1'), tok('llm-usd1', 'n-llm-1'), tok('llm-usd5', 'n-llm-5')];
       const r1 = ledger.redeemVerifiedTokens(did, firstBatch);
       assert.equal(r1.addedVmDays, 30);
       assert.equal(r1.addedLlmMicros, 6_000_000);

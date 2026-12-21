@@ -173,7 +173,8 @@ function normalizeCacheKey(query: string): string {
 const STREET_NUMBER_PATTERN = /\b\d{1,6}[A-Za-z]?\s+[A-Za-z0-9]/;
 const ROAD_OR_INTERSECTION_PATTERN =
   /(?:&|\b(?:st|street|ave|avenue|blvd|boulevard|dr|drive|rd|road|way|pl|place|plaza|pkwy|parkway|ln|lane|ct|court|ter|terrace|hwy|highway|cir|circle|sq|square)\b\.?)/i;
-const REGION_POSTAL_TAIL_PATTERN = /^(?:[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?|\d{5}(?:-\d{4})?|[A-Z]{2,3}\s+[A-Z0-9]{3,10}|USA|United States|UK|United Kingdom|Canada|France|Germany|Italy|Spain|Japan|Australia)$/i;
+const REGION_POSTAL_TAIL_PATTERN =
+  /^(?:[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?|\d{5}(?:-\d{4})?|[A-Z]{2,3}\s+[A-Z0-9]{3,10}|USA|United States|UK|United Kingdom|Canada|France|Germany|Italy|Spain|Japan|Australia)$/i;
 
 /**
  * Generates ordered, progressively simplified geocoding queries for a public venue or address.
@@ -201,11 +202,15 @@ export function buildGeocodeQueries(raw: string): string[] {
 
   // Extract trailing venue after narrative dash prefix (e.g. "Dinner — Wine Bar George, Orlando, FL").
   const dashSplit = noParens.split(/\s+[—–-]\s+/);
-  const effective = dashSplit.length >= 2 && dashSplit.slice(1).join(', ').length >= 4
-    ? cleanText(dashSplit.slice(1).join(', '))
-    : noParens;
+  const effective =
+    dashSplit.length >= 2 && dashSplit.slice(1).join(', ').length >= 4
+      ? cleanText(dashSplit.slice(1).join(', '))
+      : noParens;
 
-  const parts = effective.split(',').map(p => cleanText(p)).filter(Boolean);
+  const parts = effective
+    .split(',')
+    .map(p => cleanText(p))
+    .filter(Boolean);
   if (parts.length >= 3) {
     const last = parts[parts.length - 1]!;
     const hasRegionTail = REGION_POSTAL_TAIL_PATTERN.test(last);
@@ -281,7 +286,9 @@ function roundCoord(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
 
-function parsePhotonFeature(feature: unknown): Omit<GeocodePlaceResult, 'query' | 'matched' | 'matchedQuery'> | undefined {
+function parsePhotonFeature(
+  feature: unknown,
+): Omit<GeocodePlaceResult, 'query' | 'matched' | 'matchedQuery'> | undefined {
   if (!isRecord(feature)) return undefined;
   const geometry = isRecord(feature.geometry) ? feature.geometry : undefined;
   const coords = Array.isArray(geometry?.coordinates) ? geometry.coordinates : undefined;
@@ -334,7 +341,7 @@ function parsePhotonFeature(feature: unknown): Omit<GeocodePlaceResult, 'query' 
   ].filter((part): part is string => Boolean(part));
   const formatted = formattedParts.length
     ? formattedParts.join(', ').slice(0, 2048)
-    : ([placeName, country].filter(Boolean).join(', ').slice(0, 2048) || undefined);
+    : [placeName, country].filter(Boolean).join(', ').slice(0, 2048) || undefined;
 
   const address: PlaceAddress = {
     ...(formatted ? { formatted } : {}),

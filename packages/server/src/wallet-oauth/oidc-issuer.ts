@@ -196,9 +196,7 @@ export class OAuthIssuer {
     const derivedMasterKeyBytes =
       defaultSealer.getMasterKeyBytes?.() ??
       Buffer.from(
-        options.masterKey ??
-          process.env.ENBOX_OAUTH_MASTER_KEY ??
-          'enbox-dev-only-oauth-master-key-32-bytes-minimum!!',
+        options.masterKey ?? process.env.ENBOX_OAUTH_MASTER_KEY ?? 'enbox-dev-only-oauth-master-key-32-bytes-minimum!!',
         'utf8',
       );
     this.masterKeyBytes = derivedMasterKeyBytes;
@@ -233,13 +231,7 @@ export class OAuthIssuer {
         privateKey: pair.privateKey,
         publicKey:
           pair.publicKey ??
-          (await crypto.subtle.importKey(
-            'jwk',
-            pair.publicKeyJwk,
-            { name: 'Ed25519' },
-            true,
-            ['verify'],
-          )),
+          (await crypto.subtle.importKey('jwk', pair.publicKeyJwk, { name: 'Ed25519' }, true, ['verify'])),
         publicKeyJwk: pair.publicKeyJwk,
       }))();
     }
@@ -299,13 +291,11 @@ export class OAuthIssuer {
       CREATE INDEX IF NOT EXISTS idx_oauth_revoked_jti_exp ON oauth_revoked_jti(expires_at);
     `);
 
-    const authCodeCols = this.db
-      .prepare(`PRAGMA table_info(oauth_authorization_codes)`)
-      .all() as Array<{ name: string }>;
+    const authCodeCols = this.db.prepare(`PRAGMA table_info(oauth_authorization_codes)`).all() as Array<{
+      name: string;
+    }>;
     if (!authCodeCols.some(c => c.name === 'grant_family_id')) {
-      this.db.exec(
-        `ALTER TABLE oauth_authorization_codes ADD COLUMN grant_family_id TEXT NOT NULL DEFAULT ''`,
-      );
+      this.db.exec(`ALTER TABLE oauth_authorization_codes ADD COLUMN grant_family_id TEXT NOT NULL DEFAULT ''`);
     }
 
     if (this.dbPath) {
@@ -330,15 +320,11 @@ export class OAuthIssuer {
         code_challenge, resource, scope, grant_generation, consumed_at, expires_at, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
     `);
-    this.selectAuthCodeStmt = this.db.prepare(
-      `SELECT * FROM oauth_authorization_codes WHERE code_hash = ?`,
-    );
+    this.selectAuthCodeStmt = this.db.prepare(`SELECT * FROM oauth_authorization_codes WHERE code_hash = ?`);
     this.consumeAuthCodeAtomicStmt = this.db.prepare(
       `UPDATE oauth_authorization_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL`,
     );
-    this.pruneExpiredAuthCodesStmt = this.db.prepare(
-      `DELETE FROM oauth_authorization_codes WHERE expires_at <= ?`,
-    );
+    this.pruneExpiredAuthCodesStmt = this.db.prepare(`DELETE FROM oauth_authorization_codes WHERE expires_at <= ?`);
 
     this.insertRefreshTokenStmt = this.db.prepare(`
       INSERT INTO oauth_refresh_tokens (
@@ -346,9 +332,7 @@ export class OAuthIssuer {
         grant_generation, consumed_at, revoked_at, expires_at, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
     `);
-    this.selectRefreshTokenStmt = this.db.prepare(
-      `SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?`,
-    );
+    this.selectRefreshTokenStmt = this.db.prepare(`SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?`);
     this.consumeRefreshTokenAtomicStmt = this.db.prepare(
       `UPDATE oauth_refresh_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL`,
     );
@@ -358,9 +342,7 @@ export class OAuthIssuer {
     this.revokeEntryRefreshStmt = this.db.prepare(
       `UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE entry_id = ?`,
     );
-    this.pruneExpiredRefreshStmt = this.db.prepare(
-      `DELETE FROM oauth_refresh_tokens WHERE expires_at <= ?`,
-    );
+    this.pruneExpiredRefreshStmt = this.db.prepare(`DELETE FROM oauth_refresh_tokens WHERE expires_at <= ?`);
 
     this.upsertRevokedFamilyStmt = this.db.prepare(`
       INSERT INTO oauth_revoked_families (grant_family_id, entry_id, revoked_at)
@@ -376,12 +358,8 @@ export class OAuthIssuer {
       VALUES (?, ?, ?)
       ON CONFLICT(jti) DO NOTHING
     `);
-    this.selectRevokedJtiStmt = this.db.prepare(
-      `SELECT 1 AS revoked FROM oauth_revoked_jti WHERE jti = ?`,
-    );
-    this.pruneRevokedJtiStmt = this.db.prepare(
-      `DELETE FROM oauth_revoked_jti WHERE expires_at <= ?`,
-    );
+    this.selectRevokedJtiStmt = this.db.prepare(`SELECT 1 AS revoked FROM oauth_revoked_jti WHERE jti = ?`);
+    this.pruneRevokedJtiStmt = this.db.prepare(`DELETE FROM oauth_revoked_jti WHERE expires_at <= ?`);
   }
 
   /** Derives a domain-separated durable HMAC secret keyed by the issuer master key. */
@@ -474,20 +452,12 @@ export class OAuthIssuer {
 
     if (existingRow && this.sealer.unsealIssuerKey) {
       const unsealed = this.sealer.unsealIssuerKey(existingRow.sealed_key);
-      const privateKey = await crypto.subtle.importKey(
-        'jwk',
-        unsealed.privateKeyJwk,
-        { name: 'Ed25519' },
-        false,
-        ['sign'],
-      );
-      const publicKey = await crypto.subtle.importKey(
-        'jwk',
-        unsealed.publicKeyJwk,
-        { name: 'Ed25519' },
-        true,
-        ['verify'],
-      );
+      const privateKey = await crypto.subtle.importKey('jwk', unsealed.privateKeyJwk, { name: 'Ed25519' }, false, [
+        'sign',
+      ]);
+      const publicKey = await crypto.subtle.importKey('jwk', unsealed.publicKeyJwk, { name: 'Ed25519' }, true, [
+        'verify',
+      ]);
       return {
         kid: unsealed.kid,
         privateKey,
@@ -496,10 +466,7 @@ export class OAuthIssuer {
       };
     }
 
-    const generated = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
-      'sign',
-      'verify',
-    ])) as CryptoKeyPair;
+    const generated = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
     const exportedPriv = await crypto.subtle.exportKey('jwk', generated.privateKey);
     const exportedPub = await crypto.subtle.exportKey('jwk', generated.publicKey);
     if (!exportedPub.x) {
@@ -526,13 +493,9 @@ export class OAuthIssuer {
     }
 
     // Re-import private key as non-extractable in RAM
-    const nonExtractablePrivate = await crypto.subtle.importKey(
-      'jwk',
-      exportedPriv,
-      { name: 'Ed25519' },
-      false,
-      ['sign'],
-    );
+    const nonExtractablePrivate = await crypto.subtle.importKey('jwk', exportedPriv, { name: 'Ed25519' }, false, [
+      'sign',
+    ]);
     return {
       kid,
       privateKey: nonExtractablePrivate,
@@ -558,9 +521,7 @@ export class OAuthIssuer {
   }
 
   getProtectedResourceMetadata(baseUrl?: string) {
-    const effective = this.hasPinnedIssuerUrl
-      ? this.issuerUrl
-      : (baseUrl || this.issuerUrl).replace(/\/+$/, '');
+    const effective = this.hasPinnedIssuerUrl ? this.issuerUrl : (baseUrl || this.issuerUrl).replace(/\/+$/, '');
     return {
       resource: `${effective}/mcp`,
       authorization_servers: [effective],
@@ -570,9 +531,7 @@ export class OAuthIssuer {
   }
 
   getOpenIdConfiguration(baseUrl?: string) {
-    const clean = this.hasPinnedIssuerUrl
-      ? this.issuerUrl
-      : (baseUrl || this.issuerUrl).replace(/\/+$/, '');
+    const clean = this.hasPinnedIssuerUrl ? this.issuerUrl : (baseUrl || this.issuerUrl).replace(/\/+$/, '');
     return {
       issuer: clean,
       authorization_endpoint: `${clean}/oauth/authorize`,
@@ -646,11 +605,12 @@ export class OAuthIssuer {
     ownerDid: string;
     connectorEntry: ConnectorRegistrationEntry;
   }> {
-    const { claims, connectorEntry } = await this.verifyAccessToken(
-      input.connectorToken,
-      input.expectedBaseResource,
+    const { claims, connectorEntry } = await this.verifyAccessToken(input.connectorToken, input.expectedBaseResource);
+    const tokenScopes = new Set(
+      String(claims.scope || '')
+        .split(/\s+/)
+        .filter(Boolean),
     );
-    const tokenScopes = new Set(String(claims.scope || '').split(/\s+/).filter(Boolean));
     const entryScopes = connectorEntry.grantedScopes ? new Set(connectorEntry.grantedScopes) : undefined;
     const grantedDataScopes = input.requestedScopes.filter(
       scope => scope !== 'offline_access' && tokenScopes.has(scope) && (!entryScopes || entryScopes.has(scope)),
@@ -663,11 +623,8 @@ export class OAuthIssuer {
       );
     }
     const allowOffline =
-      input.requestedScopes.includes('offline_access') &&
-      (!entryScopes || entryScopes.has('offline_access'));
-    const effectiveScopes = allowOffline
-      ? [...grantedDataScopes, 'offline_access']
-      : grantedDataScopes;
+      input.requestedScopes.includes('offline_access') && (!entryScopes || entryScopes.has('offline_access'));
+    const effectiveScopes = allowOffline ? [...grantedDataScopes, 'offline_access'] : grantedDataScopes;
     const code = `ebc_${randomBytes(24).toString('base64url')}`;
     const grantFamilyId = `gf-${randomUUID()}`;
     const nowMs = this.now();
@@ -720,11 +677,10 @@ export class OAuthIssuer {
       requestedScopes: existingTx?.requestedScopes ?? MINIMAL_INITIAL_OAUTH_SCOPES,
       ownerSelectedScopes: input.approvedScopes,
     });
-    const { transaction, connectorEntry } =
-      await this.connectController.approveEnrollmentTransaction({
-        ...input,
-        grantedScopes: effectiveScopes,
-      });
+    const { transaction, connectorEntry } = await this.connectController.approveEnrollmentTransaction({
+      ...input,
+      grantedScopes: effectiveScopes,
+    });
     const code = this.issueAuthCodeRecord({
       transactionId: transaction.transactionId,
       ownerDid: input.ownerDid,
@@ -865,16 +821,16 @@ export class OAuthIssuer {
       createdAt: nowIso,
     };
 
-    const allowedProtocols =
-      session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI];
+    const allowedProtocols = session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI];
 
     const ownerSelectedScopes =
       input.approvedScopes ?? completed.ownerConsent?.approvedScopes ?? completed.connectorMeta?.approvedScopes;
     const existingConnector = this.connectController.getConnectorByClient(session.ownerDid, client.clientId);
     const isUpgrade = Boolean(existingConnector && !existingConnector.revokedAt);
-    const mergedRequestedScopes = isUpgrade && existingConnector?.grantedScopes?.length
-      ? Array.from(new Set([...existingConnector.grantedScopes, ...binding.requestedScopes]))
-      : binding.requestedScopes;
+    const mergedRequestedScopes =
+      isUpgrade && existingConnector?.grantedScopes?.length
+        ? Array.from(new Set([...existingConnector.grantedScopes, ...binding.requestedScopes]))
+        : binding.requestedScopes;
     const effectiveScopes = resolveOwnerApprovedOAuthScopes({
       requestedScopes: mergedRequestedScopes,
       ownerSelectedScopes,
@@ -902,8 +858,7 @@ export class OAuthIssuer {
           ? (input.allowedMemoryScopes ?? [])
           : (input.allowedMemoryScopes ??
             completed.ownerConsent?.allowedMemoryScopes ??
-            completed.connectorMeta?.allowedMemoryScopes ??
-            [...DEFAULT_CONNECTOR_MEMORY_SCOPES]),
+            completed.connectorMeta?.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES]),
       grantedScopes: effectiveScopes,
       delegatedGrant: {
         protocol: ASSISTANT_PROTOCOL_URI,
@@ -985,8 +940,7 @@ export class OAuthIssuer {
     };
 
     const allowedCandidate = (
-      input.allowedProtocols ??
-      (session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI])
+      input.allowedProtocols ?? (session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI])
     ).filter(uri => !isReservedModule(uri) || uri === ASSISTANT_PROTOCOL_URI || uri === DATA_PROTOCOL_URI);
     const boundedProtocols =
       input.allowedProtocols && session.scopeProtocols.length > 0
@@ -1000,22 +954,20 @@ export class OAuthIssuer {
       ownerSelectedScopes,
     });
 
-    const { transaction, connectorEntry } =
-      await this.connectController.approveEnrollmentWithVerifiedWalletClaim({
-        transactionId: input.enrollmentTransactionId,
-        ownerDid: session.ownerDid,
-        allowedProtocols: boundedProtocols,
-        allowedMemoryScopes:
-          completed.ownerConsent?.allowedMemoryScopes ?? input.allowedMemoryScopes,
-        grantedScopes: effectiveScopes,
-        providerDid: session.providerDid,
-        delegatePortableDid: session.delegatePortableDid,
-        delegateGrants: session.delegateGrants,
-        sessionRevocations: session.sessionRevocations,
-        dwnEndpoints: session.dwnEndpoints,
-        scopeProtocols: session.scopeProtocols,
-        delegatedSession,
-      });
+    const { transaction, connectorEntry } = await this.connectController.approveEnrollmentWithVerifiedWalletClaim({
+      transactionId: input.enrollmentTransactionId,
+      ownerDid: session.ownerDid,
+      allowedProtocols: boundedProtocols,
+      allowedMemoryScopes: completed.ownerConsent?.allowedMemoryScopes ?? input.allowedMemoryScopes,
+      grantedScopes: effectiveScopes,
+      providerDid: session.providerDid,
+      delegatePortableDid: session.delegatePortableDid,
+      delegateGrants: session.delegateGrants,
+      sessionRevocations: session.sessionRevocations,
+      dwnEndpoints: session.dwnEndpoints,
+      scopeProtocols: session.scopeProtocols,
+      delegatedSession,
+    });
 
     const code = this.issueAuthCodeRecord({
       transactionId: transaction.transactionId,
@@ -1038,14 +990,10 @@ export class OAuthIssuer {
 
   private async signAccessToken(claims: OAuthAccessTokenClaims): Promise<string> {
     const { kid, privateKey } = await this.getIssuerKeys();
-    const header = toBase64Url(
-      Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'at+jwt', kid })),
-    );
+    const header = toBase64Url(Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'at+jwt', kid })));
     const payload = toBase64Url(Buffer.from(JSON.stringify(claims)));
     const signingInput = Buffer.from(`${header}.${payload}`, 'ascii');
-    const sig = new Uint8Array(
-      await crypto.subtle.sign('Ed25519', privateKey, signingInput as BufferSource),
-    );
+    const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, signingInput as BufferSource));
     return `${header}.${payload}.${toBase64Url(sig)}`;
   }
 
@@ -1077,11 +1025,7 @@ export class OAuthIssuer {
     const nowSec = Math.floor(nowMs / 1000);
     const expiresIn = Math.max(60, Math.min(input.ttlSeconds ?? 90 * 86_400, 365 * 86_400));
     const entryScopes = input.entry.grantedScopes?.length ? input.entry.grantedScopes : undefined;
-    const scope = input.scope
-      ? input.scope
-      : entryScopes
-        ? entryScopes.join(' ')
-        : DEFAULT_OAUTH_SCOPES.join(' ');
+    const scope = input.scope ? input.scope : entryScopes ? entryScopes.join(' ') : DEFAULT_OAUTH_SCOPES.join(' ');
     const claims: OAuthAccessTokenClaims = {
       iss: this.issuerUrl,
       sub: input.entry.ownerDid,
@@ -1115,7 +1059,8 @@ export class OAuthIssuer {
     grantFamilyId: string;
   }): Promise<TokenResponse> {
     const nowSec = Math.floor(this.now() / 1000);
-    const configuredTtl = this.accessTokenTtlSeconds ?? (input.entry.defaultTtlSeconds > 0 ? input.entry.defaultTtlSeconds : 3600);
+    const configuredTtl =
+      this.accessTokenTtlSeconds ?? (input.entry.defaultTtlSeconds > 0 ? input.entry.defaultTtlSeconds : 3600);
     const expiresIn = Math.max(60, Math.min(configuredTtl, 86_400));
     const effectiveClientId = input.oauthClientId || input.entry.clientId;
     const claims: OAuthAccessTokenClaims = {
@@ -1232,11 +1177,9 @@ export class OAuthIssuer {
 
         const storedClientId = String(row.client_id);
         const clientMatches =
-          Boolean(input.clientId) &&
-          this.connectController.matchesClientId(storedClientId, input.clientId);
+          Boolean(input.clientId) && this.connectController.matchesClientId(storedClientId, input.clientId);
         const redirectMatches =
-          Boolean(input.redirectUri) &&
-          matchesRegisteredRedirectUri([String(row.redirect_uri)], input.redirectUri);
+          Boolean(input.redirectUri) && matchesRegisteredRedirectUri([String(row.redirect_uri)], input.redirectUri);
         const normalizeRes = (r: string) => r.trim().replace(/\/+$/, '');
         const storedResource = normalizeRes(String(row.resource));
         const suppliedResource = normalizeRes(input.resource);
@@ -1260,11 +1203,7 @@ export class OAuthIssuer {
         if (computedChallenge !== String(row.code_challenge)) {
           return {
             ok: false,
-            error: new OAuthEnrollmentError(
-              'PKCE S256 code_verifier verification failed.',
-              400,
-              'invalid_grant',
-            ),
+            error: new OAuthEnrollmentError('PKCE S256 code_verifier verification failed.', 400, 'invalid_grant'),
           };
         }
 
@@ -1293,19 +1232,15 @@ export class OAuthIssuer {
         ) {
           return {
             ok: false,
-            error: new OAuthEnrollmentError(
-              'Connector registration is no longer active.',
-              400,
-              'invalid_grant',
-            ),
+            error: new OAuthEnrollmentError('Connector registration is no longer active.', 400, 'invalid_grant'),
           };
         }
 
-        const rowScopes = String(row.scope || '').split(/\s+/).filter(Boolean);
+        const rowScopes = String(row.scope || '')
+          .split(/\s+/)
+          .filter(Boolean);
         const entryAllowed = entry.grantedScopes ? new Set(entry.grantedScopes) : undefined;
-        const effectiveRefreshScopes = entryAllowed
-          ? rowScopes.filter(s => entryAllowed.has(s))
-          : rowScopes;
+        const effectiveRefreshScopes = entryAllowed ? rowScopes.filter(s => entryAllowed.has(s)) : rowScopes;
         if (effectiveRefreshScopes.filter(s => s !== 'offline_access').length === 0) {
           return {
             ok: false,
@@ -1369,9 +1304,7 @@ export class OAuthIssuer {
             revokedConnector?: { ownerDid: string; entryId: string };
             error: OAuthEnrollmentError;
           } => {
-        const row = this.selectRefreshTokenStmt.get(tokenHash) as
-          | Record<string, unknown>
-          | undefined;
+        const row = this.selectRefreshTokenStmt.get(tokenHash) as Record<string, unknown> | undefined;
         if (!row) {
           return {
             ok: false,
@@ -1410,8 +1343,7 @@ export class OAuthIssuer {
 
         const storedClientId = String(row.client_id);
         const clientMatches =
-          Boolean(input.clientId) &&
-          this.connectController.matchesClientId(storedClientId, input.clientId);
+          Boolean(input.clientId) && this.connectController.matchesClientId(storedClientId, input.clientId);
         const normalizeRes = (r: string) => r.trim().replace(/\/+$/, '');
         const storedResource = normalizeRes(String(row.resource));
         const suppliedResource = normalizeRes(input.resource);
@@ -1461,11 +1393,11 @@ export class OAuthIssuer {
           };
         }
 
-        const rowScopes = String(row.scope || '').split(/\s+/).filter(Boolean);
+        const rowScopes = String(row.scope || '')
+          .split(/\s+/)
+          .filter(Boolean);
         const entryAllowed = entry.grantedScopes ? new Set(entry.grantedScopes) : undefined;
-        const effectiveRefreshScopes = entryAllowed
-          ? rowScopes.filter(s => entryAllowed.has(s))
-          : rowScopes;
+        const effectiveRefreshScopes = entryAllowed ? rowScopes.filter(s => entryAllowed.has(s)) : rowScopes;
         if (effectiveRefreshScopes.filter(s => s !== 'offline_access').length === 0) {
           return {
             ok: false,
@@ -1487,10 +1419,7 @@ export class OAuthIssuer {
 
     if (!rotatedOutcome.ok) {
       if (rotatedOutcome.revokedConnector) {
-        this.notifyConnectorRevoked(
-          rotatedOutcome.revokedConnector.ownerDid,
-          rotatedOutcome.revokedConnector.entryId,
-        );
+        this.notifyConnectorRevoked(rotatedOutcome.revokedConnector.ownerDid, rotatedOutcome.revokedConnector.entryId);
       }
       throw rotatedOutcome.error;
     }
@@ -1520,9 +1449,7 @@ export class OAuthIssuer {
     const refreshHash = hashToken(token);
     this.runImmediate(() => {
       this.pruneRevokedJtiStmt.run(nowSec);
-      const refreshRow = this.selectRefreshTokenStmt.get(refreshHash) as
-        | Record<string, unknown>
-        | undefined;
+      const refreshRow = this.selectRefreshTokenStmt.get(refreshHash) as Record<string, unknown> | undefined;
       if (refreshRow) {
         const grantFamilyId = String(refreshRow.grant_family_id);
         const entryId = String(refreshRow.entry_id);
@@ -1545,9 +1472,7 @@ export class OAuthIssuer {
             Buffer.from(`${headerB64}.${payloadB64}`, 'ascii') as BufferSource,
           );
           if (valid) {
-            const claims = JSON.parse(
-              fromBase64Url(payloadB64).toString('utf8'),
-            ) as Partial<OAuthAccessTokenClaims>;
+            const claims = JSON.parse(fromBase64Url(payloadB64).toString('utf8')) as Partial<OAuthAccessTokenClaims>;
             if (typeof claims.jti === 'string' && claims.jti) {
               const exp = typeof claims.exp === 'number' ? claims.exp : nowSec + 3600;
               this.runImmediate(() => {
@@ -1583,11 +1508,7 @@ export class OAuthIssuer {
       Buffer.from(`${headerB64}.${payloadB64}`, 'ascii') as BufferSource,
     );
     if (!validSig) {
-      throw new OAuthEnrollmentError(
-        'Access token signature verification failed.',
-        401,
-        'invalid_token',
-      );
+      throw new OAuthEnrollmentError('Access token signature verification failed.', 401, 'invalid_token');
     }
 
     let claims: OAuthAccessTokenClaims;
@@ -1606,7 +1527,9 @@ export class OAuthIssuer {
     }
     if (expectedResource) {
       const normExpected = expectedResource.trim().replace(/\/+$/, '');
-      const normAud = String(claims.aud || '').trim().replace(/\/+$/, '');
+      const normAud = String(claims.aud || '')
+        .trim()
+        .replace(/\/+$/, '');
       if (
         normAud !== normExpected &&
         !normAud.startsWith(`${normExpected}/c/`) &&
@@ -1633,11 +1556,7 @@ export class OAuthIssuer {
       entry.grantGeneration !== claims.grant_generation ||
       !this.sealer.hasDelegate(entry.ownerDid, entry.entryId, entry.grantGeneration)
     ) {
-      throw new OAuthEnrollmentError(
-        'Connector access has been revoked or rotated.',
-        401,
-        'invalid_token',
-      );
+      throw new OAuthEnrollmentError('Connector access has been revoked or rotated.', 401, 'invalid_token');
     }
 
     return { claims, connectorEntry: entry };

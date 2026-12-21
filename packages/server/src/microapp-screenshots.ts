@@ -14,11 +14,7 @@ import {
 } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
-import {
-  collectWorkspaceSnapshot,
-  extractFixtureDisplayTokens,
-  runAppIntentChecks,
-} from './microapp-intent-checks.js';
+import { collectWorkspaceSnapshot, extractFixtureDisplayTokens, runAppIntentChecks } from './microapp-intent-checks.js';
 
 export const MAX_PREVIEW_SCREENSHOTS = 6;
 export const MAX_PREVIEW_BYTES_EACH = 400_000;
@@ -81,8 +77,10 @@ const CHROMIUM_ARGS = [
   '--mute-audio',
 ];
 
-const SAFE_VIEW_BUTTON_PATTERN = /\b(view|map|list|calendar|board|chart|timeline|stats|grid|summary|route|day|schedule|analytics)\b/i;
-const MUTATING_BUTTON_PATTERN = /\b(delete|remove|reset|clear|disconnect|logout|sign\s*out|cancel|close|submit|save|create|add|edit|connect)\b/i;
+const SAFE_VIEW_BUTTON_PATTERN =
+  /\b(view|map|list|calendar|board|chart|timeline|stats|grid|summary|route|day|schedule|analytics)\b/i;
+const MUTATING_BUTTON_PATTERN =
+  /\b(delete|remove|reset|clear|disconnect|logout|sign\s*out|cancel|close|submit|save|create|add|edit|connect)\b/i;
 
 const MIME_BY_EXT: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -99,7 +97,12 @@ export async function closeWithTimeout(task: () => Promise<unknown>, timeoutMs: 
   let handle: ReturnType<typeof setTimeout> | undefined;
   try {
     const settled = await Promise.race([
-      Promise.resolve().then(task).then(() => true, () => true),
+      Promise.resolve()
+        .then(task)
+        .then(
+          () => true,
+          () => true,
+        ),
       new Promise<boolean>(resolveTimeout => {
         handle = setTimeout(() => resolveTimeout(false), timeoutMs);
         handle.unref?.();
@@ -114,9 +117,11 @@ export async function closeWithTimeout(task: () => Promise<unknown>, timeoutMs: 
 async function forceCloseBrowser(browser: Browser, graceMs: number): Promise<void> {
   const closed = await closeWithTimeout(() => browser.close(), graceMs);
   try {
-    const proc = (browser as unknown as {
-      process?: () => { exitCode?: number | null; signalCode?: string | null; kill?: (sig: string) => void } | null;
-    }).process?.();
+    const proc = (
+      browser as unknown as {
+        process?: () => { exitCode?: number | null; signalCode?: string | null; kill?: (sig: string) => void } | null;
+      }
+    ).process?.();
     const stillAlive = proc != null && proc.exitCode === null && proc.signalCode === null;
     if (!closed || stillAlive) {
       proc?.kill?.('SIGKILL');
@@ -143,22 +148,61 @@ const OFFLINE_TILE_SVG = [
 ].join('');
 
 const DEMO_GEO_POINTS = [
-  { lon: -80.1918, lat: 25.7743, name: 'Downtown Arts District', city: 'Miami', state: 'Florida', country: 'United States' },
-  { lon: -80.1335, lat: 25.7955, name: 'Waterfront Pavilion', city: 'Miami Beach', state: 'Florida', country: 'United States' },
-  { lon: -80.1993, lat: 25.8011, name: 'Wynwood Walls Plaza', city: 'Miami', state: 'Florida', country: 'United States' },
-  { lon: -80.1929, lat: 25.8132, name: 'Design District Gallery', city: 'Miami', state: 'Florida', country: 'United States' },
-  { lon: -80.2374, lat: 25.7271, name: 'Bayfront Terrace', city: 'Coconut Grove', state: 'Florida', country: 'United States' },
+  {
+    lon: -80.1918,
+    lat: 25.7743,
+    name: 'Downtown Arts District',
+    city: 'Miami',
+    state: 'Florida',
+    country: 'United States',
+  },
+  {
+    lon: -80.1335,
+    lat: 25.7955,
+    name: 'Waterfront Pavilion',
+    city: 'Miami Beach',
+    state: 'Florida',
+    country: 'United States',
+  },
+  {
+    lon: -80.1993,
+    lat: 25.8011,
+    name: 'Wynwood Walls Plaza',
+    city: 'Miami',
+    state: 'Florida',
+    country: 'United States',
+  },
+  {
+    lon: -80.1929,
+    lat: 25.8132,
+    name: 'Design District Gallery',
+    city: 'Miami',
+    state: 'Florida',
+    country: 'United States',
+  },
+  {
+    lon: -80.2374,
+    lat: 25.7271,
+    name: 'Bayfront Terrace',
+    city: 'Coconut Grove',
+    state: 'Florida',
+    country: 'United States',
+  },
 ] as const;
 
 function pickDemoGeoPoints(query: string) {
-  const digest = createHash('sha256').update(query.trim().toLowerCase() || 'default').digest();
+  const digest = createHash('sha256')
+    .update(query.trim().toLowerCase() || 'default')
+    .digest();
   const offset = digest[0]! % DEMO_GEO_POINTS.length;
   return Array.from({ length: 3 }, (_, i) => DEMO_GEO_POINTS[(offset + i) % DEMO_GEO_POINTS.length]!);
 }
 
 function demoUtcDate(dayOffset: number): string {
   const now = new Date();
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + dayOffset)).toISOString().slice(0, 10);
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + dayOffset))
+    .toISOString()
+    .slice(0, 10);
 }
 
 function buildDemoWeatherJson() {
@@ -364,11 +408,13 @@ async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> 
       status: 200,
       contentType: 'application/json',
       headers: cors,
-      body: JSON.stringify(pts.map(p => ({
-        lat: String(p.lat),
-        lon: String(p.lon),
-        display_name: `${p.name}, ${p.city}, ${p.state}, ${p.country}`,
-      }))),
+      body: JSON.stringify(
+        pts.map(p => ({
+          lat: String(p.lat),
+          lon: String(p.lon),
+          display_name: `${p.name}, ${p.city}, ${p.state}, ${p.country}`,
+        })),
+      ),
     });
     return;
   }
@@ -379,7 +425,17 @@ async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> 
       contentType: 'application/json',
       headers: cors,
       body: JSON.stringify({
-        results: [{ name: pt.city, latitude: pt.lat, longitude: pt.lon, country: pt.country, country_code: 'US', admin1: pt.state, timezone: 'America/New_York' }],
+        results: [
+          {
+            name: pt.city,
+            latitude: pt.lat,
+            longitude: pt.lon,
+            country: pt.country,
+            country_code: 'US',
+            admin1: pt.state,
+            timezone: 'America/New_York',
+          },
+        ],
       }),
     });
     return;
@@ -432,15 +488,14 @@ async function findSafeViewCandidates(page: Page, seenLabels: Set<string>): Prom
 
       const rect = el.getBoundingClientRect();
       if (rect.width < 12 || rect.height < 12) continue;
-      if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) continue;
+      if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth)
+        continue;
 
       const label = (el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
       if (!label || label.length > 48) continue;
 
       const isTabLike =
-        el.getAttribute('role') === 'tab' ||
-        el.hasAttribute('aria-pressed') ||
-        Boolean(el.closest('nav, header'));
+        el.getAttribute('role') === 'tab' || el.hasAttribute('aria-pressed') || Boolean(el.closest('nav, header'));
 
       results.push({
         label,
@@ -466,7 +521,11 @@ async function findSafeViewCandidates(page: Page, seenLabels: Set<string>): Prom
 }
 
 function slugId(label: string, fallback: string): string {
-  const cleaned = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  const cleaned = label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
   return cleaned || fallback;
 }
 
@@ -520,88 +579,91 @@ async function inspectDomHealth(
   innerWidth: number;
   hasVisibleButton: boolean;
 }> {
-  return page.evaluate(({ checkOverflow, allowWelcome }) => {
-    const dot = document.getElementById('runtime-dot');
-    const welcomeStatus = document.getElementById('runtime-welcome-status');
-    const isRuntimeError = dot?.dataset.state === 'error' || welcomeStatus?.dataset.tone === 'error';
-    const rawRuntimeError = isRuntimeError
-      ? (
-        document.getElementById('runtime-status')?.textContent ||
-        document.getElementById('runtime-dock-status')?.textContent ||
-        document.querySelector('#app [role="alert"]')?.textContent ||
-        'The app could not render.'
-      ).replace(/\s+/g, ' ').trim().slice(0, 400)
-      : undefined;
+  return page.evaluate(
+    ({ checkOverflow, allowWelcome }) => {
+      const dot = document.getElementById('runtime-dot');
+      const welcomeStatus = document.getElementById('runtime-welcome-status');
+      const isRuntimeError = dot?.dataset.state === 'error' || welcomeStatus?.dataset.tone === 'error';
+      const rawRuntimeError = isRuntimeError
+        ? (
+            document.getElementById('runtime-status')?.textContent ||
+            document.getElementById('runtime-dock-status')?.textContent ||
+            document.querySelector('#app [role="alert"]')?.textContent ||
+            'The app could not render.'
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 400)
+        : undefined;
 
-    const app = document.getElementById('app');
-    const welcome = document.getElementById('runtime-welcome');
-    const visibleRoot =
-      app && !app.hidden
-        ? app
-        : allowWelcome && welcome && !welcome.hidden
-          ? welcome
-          : null;
+      const app = document.getElementById('app');
+      const welcome = document.getElementById('runtime-welcome');
+      const visibleRoot = app && !app.hidden ? app : allowWelcome && welcome && !welcome.hidden ? welcome : null;
 
-    let blank = true;
-    let hasVisibleButton = false;
-    if (visibleRoot) {
-      const rect = visibleRoot.getBoundingClientRect();
-      const textLen = (visibleRoot.innerText || visibleRoot.textContent || '').trim().length;
-      const mediaCount = visibleRoot.querySelectorAll('svg, canvas, img, .leaflet-container').length;
-      blank = rect.height < 24 || (textLen === 0 && mediaCount === 0);
+      let blank = true;
+      let hasVisibleButton = false;
+      if (visibleRoot) {
+        const rect = visibleRoot.getBoundingClientRect();
+        const textLen = (visibleRoot.innerText || visibleRoot.textContent || '').trim().length;
+        const mediaCount = visibleRoot.querySelectorAll('svg, canvas, img, .leaflet-container').length;
+        blank = rect.height < 24 || (textLen === 0 && mediaCount === 0);
 
-      for (const btn of Array.from(visibleRoot.querySelectorAll<HTMLElement>('button, [role="button"]'))) {
-        if (btn.closest('#runtime-dock') || btn.closest('[hidden]')) continue;
-        const style = getComputedStyle(btn);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-        const bRect = btn.getBoundingClientRect();
-        if (bRect.width >= 16 && bRect.height >= 16) {
-          hasVisibleButton = true;
-          break;
+        for (const btn of Array.from(visibleRoot.querySelectorAll<HTMLElement>('button, [role="button"]'))) {
+          if (btn.closest('#runtime-dock') || btn.closest('[hidden]')) continue;
+          const style = getComputedStyle(btn);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+          const bRect = btn.getBoundingClientRect();
+          if (bRect.width >= 16 && bRect.height >= 16) {
+            hasVisibleButton = true;
+            break;
+          }
         }
       }
-    }
 
-    const collapsedMaps: Array<{ width: number; height: number }> = [];
-    for (const mapEl of Array.from(document.querySelectorAll<HTMLElement>('.leaflet-container'))) {
-      if (mapEl.closest('[hidden]')) continue;
-      const style = getComputedStyle(mapEl);
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
-      const mRect = mapEl.getBoundingClientRect();
-      if (mRect.width < 80 || mRect.height < 80) {
-        collapsedMaps.push({ width: Math.round(mRect.width), height: Math.round(mRect.height) });
+      const collapsedMaps: Array<{ width: number; height: number }> = [];
+      for (const mapEl of Array.from(document.querySelectorAll<HTMLElement>('.leaflet-container'))) {
+        if (mapEl.closest('[hidden]')) continue;
+        const style = getComputedStyle(mapEl);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        const mRect = mapEl.getBoundingClientRect();
+        if (mRect.width < 80 || mRect.height < 80) {
+          collapsedMaps.push({ width: Math.round(mRect.width), height: Math.round(mRect.height) });
+        }
       }
-    }
 
-    const scrollWidth = Math.round(document.documentElement.scrollWidth);
-    const innerWidth = Math.round(window.innerWidth);
-    const mobileOverflowPx = checkOverflow ? Math.max(0, scrollWidth - innerWidth) : 0;
+      const scrollWidth = Math.round(document.documentElement.scrollWidth);
+      const innerWidth = Math.round(window.innerWidth);
+      const mobileOverflowPx = checkOverflow ? Math.max(0, scrollWidth - innerWidth) : 0;
 
-    return {
-      blank,
-      ...(rawRuntimeError ? { runtimeError: rawRuntimeError } : {}),
-      collapsedMaps,
-      mobileOverflowPx,
-      scrollWidth,
-      innerWidth,
-      hasVisibleButton,
-    };
-  }, { checkOverflow: Boolean(options.checkMobileOverflow), allowWelcome: Boolean(options.allowWelcome) });
+      return {
+        blank,
+        ...(rawRuntimeError ? { runtimeError: rawRuntimeError } : {}),
+        collapsedMaps,
+        mobileOverflowPx,
+        scrollWidth,
+        innerWidth,
+        hasVisibleButton,
+      };
+    },
+    { checkOverflow: Boolean(options.checkMobileOverflow), allowWelcome: Boolean(options.allowWelcome) },
+  );
 }
 
 async function waitForAppSettled(page: Page, settleMs = 550): Promise<void> {
-  await page.waitForFunction(
-    () => {
-      if (document.getElementById('runtime-dot')?.dataset.state === 'error') return true;
-      if (document.getElementById('runtime-welcome-status')?.dataset.tone === 'error') return true;
-      const app = document.getElementById('app');
-      if (app && !app.hidden && (app.children.length > 0 || (app.textContent?.trim().length ?? 0) > 0)) return true;
-      const welcome = document.getElementById('runtime-welcome');
-      if (welcome && !welcome.hidden && (welcome.textContent?.trim().length ?? 0) > 0) return true;
-      return false;
-    },
-    { timeout: 15_000 },
-  ).catch(() => {});
+  await page
+    .waitForFunction(
+      () => {
+        if (document.getElementById('runtime-dot')?.dataset.state === 'error') return true;
+        if (document.getElementById('runtime-welcome-status')?.dataset.tone === 'error') return true;
+        const app = document.getElementById('app');
+        if (app && !app.hidden && (app.children.length > 0 || (app.textContent?.trim().length ?? 0) > 0)) return true;
+        const welcome = document.getElementById('runtime-welcome');
+        if (welcome && !welcome.hidden && (welcome.textContent?.trim().length ?? 0) > 0) return true;
+        return false;
+      },
+      { timeout: 15_000 },
+    )
+    .catch(() => {});
   await page.waitForTimeout(settleMs);
 }
 
@@ -618,7 +680,10 @@ export async function captureAppPreviewsWithReport(
   const verificationChecks = sanitizeAppVerificationChecks(options?.verificationChecks);
   const defaultTimeout = verificationChecks.length > 0 ? 85_000 : DEFAULT_TIMEOUT_MS;
   const timeoutMs = Math.max(100, options?.timeoutMs ?? defaultTimeout);
-  const maxScreenshots = Math.max(1, Math.min(MAX_PREVIEW_SCREENSHOTS, options?.maxScreenshots ?? MAX_PREVIEW_SCREENSHOTS));
+  const maxScreenshots = Math.max(
+    1,
+    Math.min(MAX_PREVIEW_SCREENSHOTS, options?.maxScreenshots ?? MAX_PREVIEW_SCREENSHOTS),
+  );
 
   let timedOut = false;
   let server: Server | undefined;
@@ -669,7 +734,8 @@ export async function captureAppPreviewsWithReport(
     const allRequiredViewsCompleted = requiredViews.every(view => view.completed);
     const allRequestedChecksExecuted =
       requestedCheckIds.length === 0 || executedCheckIds.length >= requestedCheckIds.length;
-    const structuralPassed = structuralBlocking.length === 0 && allRequiredViewsCompleted && !infrastructureError && !timedOut;
+    const structuralPassed =
+      structuralBlocking.length === 0 && allRequiredViewsCompleted && !infrastructureError && !timedOut;
 
     let resolvedInfra = infrastructureError;
     if (!resolvedInfra && timedOut) {
@@ -677,7 +743,11 @@ export async function captureAppPreviewsWithReport(
         code: 'APP_VERIFICATION_TIMEOUT',
         message: 'Headless app verification timed out before completing all required checks.',
       };
-    } else if (!resolvedInfra && structuralBlocking.length === 0 && (!allRequiredViewsCompleted || !allRequestedChecksExecuted)) {
+    } else if (
+      !resolvedInfra &&
+      structuralBlocking.length === 0 &&
+      (!allRequiredViewsCompleted || !allRequestedChecksExecuted)
+    ) {
       const missing = requiredViews.filter(view => !view.completed).map(view => view.id);
       resolvedInfra = {
         code: 'APP_VERIFIER_UNAVAILABLE',
@@ -877,7 +947,8 @@ export async function captureAppPreviewsWithReport(
       addIssue({
         severity: 'error',
         code: 'BLANK_RENDER',
-        message: 'App rendered blank in desktop demo mode (/?demo=1). Ensure your default export mounts visible workspace content when wallet.demo is true.',
+        message:
+          'App rendered blank in desktop demo mode (/?demo=1). Ensure your default export mounts visible workspace content when wallet.demo is true.',
       });
     }
     for (const collapsed of desktopHealth?.collapsedMaps ?? []) {
@@ -892,7 +963,13 @@ export async function captureAppPreviewsWithReport(
     }
 
     // 1. Desktop overview (sample data).
-    const desktopCaptured = await takeShot(page, 'desktop-overview', 'Desktop · Overview (sample data)', 'desktop', DESKTOP_VIEWPORT);
+    const desktopCaptured = await takeShot(
+      page,
+      'desktop-overview',
+      'Desktop · Overview (sample data)',
+      'desktop',
+      DESKTOP_VIEWPORT,
+    );
     if (desktopCaptured && desktopHealth) desktopViewCompleted = true;
 
     // 2. Mobile responsive overview (390x844, same loaded page — instant media-query + ResizeObserver layout).
@@ -914,7 +991,13 @@ export async function captureAppPreviewsWithReport(
           message: `Mobile layout (${MOBILE_VIEWPORT.width}x${MOBILE_VIEWPORT.height}) overflows horizontally by ${mobileHealth.mobileOverflowPx}px (scrollWidth ${mobileHealth.scrollWidth}px vs viewport ${mobileHealth.innerWidth}px). Collapse multi-column layouts below 768px and set min-width: 0 on flex/grid children.`,
         });
       }
-      const mobileCaptured = await takeShot(page, 'mobile-overview', 'Mobile · Overview (sample data)', 'mobile', MOBILE_VIEWPORT);
+      const mobileCaptured = await takeShot(
+        page,
+        'mobile-overview',
+        'Mobile · Overview (sample data)',
+        'mobile',
+        MOBILE_VIEWPORT,
+      );
       if (mobileCaptured && mobileHealth) mobileViewCompleted = true;
       await page.setViewportSize(DESKTOP_VIEWPORT).catch(() => {});
       await page.waitForTimeout(250);
@@ -924,7 +1007,11 @@ export async function captureAppPreviewsWithReport(
     const seenLabels = new Set<string>();
     let interactiveCaptured = 0;
     const maxInteractive = Math.min(2, Math.max(0, maxScreenshots - shots.length));
-    for (let step = 0; step < 3 && interactiveCaptured < maxInteractive && shots.length < maxScreenshots && !timedOut; step++) {
+    for (
+      let step = 0;
+      step < 3 && interactiveCaptured < maxInteractive && shots.length < maxScreenshots && !timedOut;
+      step++
+    ) {
       const candidates = await findSafeViewCandidates(page, seenLabels).catch(() => []);
       const next = candidates[0];
       if (!next) break;
@@ -968,7 +1055,12 @@ export async function captureAppPreviewsWithReport(
         addIssue({
           severity: 'error',
           code: 'MISSING_DEMO_DATA',
-          message: `App did not render any sample records from demo fixtures (expected at least one of: ${demoDisplayTokens.slice(0, 4).map(t => `"${t}"`).join(', ')}) on desktop overview or secondary views. Ensure useRecords()/useChildRecords() results display immediately on first load without hidden default date/status filters or mismatched schema field names.`,
+          message: `App did not render any sample records from demo fixtures (expected at least one of: ${demoDisplayTokens
+            .slice(0, 4)
+            .map(t => `"${t}"`)
+            .join(
+              ', ',
+            )}) on desktop overview or secondary views. Ensure useRecords()/useChildRecords() results display immediately on first load without hidden default date/status filters or mismatched schema field names.`,
         });
       }
     }
@@ -996,23 +1088,31 @@ export async function captureAppPreviewsWithReport(
     if (shots.length < maxScreenshots && !timedOut) {
       await page.emulateMedia({ colorScheme: 'dark' }).catch(() => {});
       if (interactiveCaptured > 0) {
-        await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => {});
+        await page
+          .goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 })
+          .catch(() => {});
         await waitForAppSettled(page, 450);
       }
-      await page.evaluate(() => {
-        document.documentElement.dataset.theme = 'dark';
-      }).catch(() => {});
+      await page
+        .evaluate(() => {
+          document.documentElement.dataset.theme = 'dark';
+        })
+        .catch(() => {});
       await page.waitForTimeout(300);
-      await takeShot(page, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT, { allowDuplicate: true });
+      await takeShot(page, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT, {
+        allowDuplicate: true,
+      });
     }
 
     // 5. Connect / Welcome splash screen (always checked when requireWalletUi is enabled).
     if ((shots.length < maxScreenshots || requireConnectView) && !timedOut) {
       try {
         await page.emulateMedia({ colorScheme: 'light' }).catch(() => {});
-        await page.evaluate(() => {
-          document.documentElement.dataset.theme = 'light';
-        }).catch(() => {});
+        await page
+          .evaluate(() => {
+            document.documentElement.dataset.theme = 'light';
+          })
+          .catch(() => {});
         await page.goto(`${started.baseUrl}/?demo=1&splash=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
         await waitForAppSettled(page, 450);
         if (!timedOut) {
@@ -1028,7 +1128,8 @@ export async function captureAppPreviewsWithReport(
               addIssue({
                 severity: 'error',
                 code: 'BROKEN_SPLASH',
-                message: 'Disconnected connect screen (/?demo=1&splash=1) rendered without a visible Connect button. Render an app-themed splash screen with a visible button calling wallet.connect() when !wallet.connected && !wallet.demo.',
+                message:
+                  'Disconnected connect screen (/?demo=1&splash=1) rendered without a visible Connect button. Render an app-themed splash screen with a visible button calling wallet.connect() when !wallet.connected && !wallet.demo.',
               });
             }
             if (splashHealth) connectViewCompleted = true;
@@ -1095,16 +1196,17 @@ export async function captureAppPreviewsWithReport(
     }
     if (server) {
       await closeWithTimeout(
-        () => new Promise<void>(resolveClose => {
-          try {
-            server!.close(() => resolveClose());
-          } catch {
-            resolveClose();
-          }
-          server!.closeIdleConnections?.();
-          server!.closeAllConnections?.();
-          server!.unref();
-        }),
+        () =>
+          new Promise<void>(resolveClose => {
+            try {
+              server!.close(() => resolveClose());
+            } catch {
+              resolveClose();
+            }
+            server!.closeIdleConnections?.();
+            server!.closeAllConnections?.();
+            server!.unref();
+          }),
         2_000,
       );
     }

@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { FILES_PROTOCOL_URI, isSafeInlineImageMime, schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
@@ -23,8 +22,6 @@ import { createBackgroundDwnHarness } from './test-support/background-dwn-harnes
 
 const BILLS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'bills')!;
 const BILLS_URI = BILLS_BUNDLE.definition.module;
-const TASKS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!;
-const TASKS_URI = TASKS_BUNDLE.definition.module;
 const FILES_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'files')!;
 
 const until = async (check: () => boolean, explain: () => string, timeoutMs = 30_000) => {
@@ -45,13 +42,19 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'p17-jobs.sqlite'), secret: 'p17-ledger-secret-32-bytes-long-abc' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'p17-jobs.sqlite'),
+    secret: 'p17-ledger-secret-32-bytes-long-abc',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
-      dwn.execute(req, options?.assertActive),
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(req, options?.assertActive),
   } as unknown as CloudCoordinator;
   const issuer = new OAuthIssuer({ masterKey: 'p17-issuer-secret-at-least-32-bytes-long' });
   const grants = issuer.connectController;
@@ -79,7 +82,13 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     workspace.start();
     await f.approveModule(BILLS_BUNDLE, 'write');
     await f.approveModule(FILES_BUNDLE, 'write');
-    grants.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [BILLS_URI, FILES_PROTOCOL_URI], 'write');
+    grants.approveConnectorModules(
+      owner,
+      entry.spiffeId,
+      entry.grantGeneration,
+      [BILLS_URI, FILES_PROTOCOL_URI],
+      'write',
+    );
 
     // Verify safe inline image vs download-only MIME classification
     assert.equal(isSafeInlineImageMime('image/png'), true);
@@ -99,14 +108,24 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     );
 
     const settleCapture = async (jobId: string) => {
-      await until(() => {
-        const s = ledger.get(owner, jobId).status;
-        return s === 'succeeded' || s === 'waiting_review' || s === 'failed';
-      }, () => JSON.stringify(ledger.get(owner, jobId)));
+      await until(
+        () => {
+          const s = ledger.get(owner, jobId).status;
+          return s === 'succeeded' || s === 'waiting_review' || s === 'failed';
+        },
+        () => JSON.stringify(ledger.get(owner, jobId)),
+      );
       if (ledger.get(owner, jobId).status === 'waiting_review') {
         const revs = (await workspace.capture.reviews(owner)).filter(r => r.jobId === jobId && r.status === 'pending');
-        await workspace.decideReviews(owner, revs.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const })), `approve-${jobId}`);
-        await until(() => ledger.get(owner, jobId).status === 'succeeded', () => JSON.stringify(ledger.get(owner, jobId)));
+        await workspace.decideReviews(
+          owner,
+          revs.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const })),
+          `approve-${jobId}`,
+        );
+        await until(
+          () => ledger.get(owner, jobId).status === 'succeeded',
+          () => JSON.stringify(ledger.get(owner, jobId)),
+        );
       }
       assert.equal(ledger.get(owner, jobId).status, 'succeeded');
     };
@@ -115,14 +134,28 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     const plainBill = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'p17-plain-bill',
       sourceText: 'Add a bill for Water Utility due on 2026-12-28.',
-      items: [{ protocol: BILLS_URI, path: 'bill', data: { payee: 'Water Utility', state: 'due', amount: { amount: '45.00', currency: 'USD' }, dueOn: '2026-12-28' } }],
+      items: [
+        {
+          protocol: BILLS_URI,
+          path: 'bill',
+          data: {
+            payee: 'Water Utility',
+            state: 'due',
+            amount: { amount: '45.00', currency: 'USD' },
+            dueOn: '2026-12-28',
+          },
+        },
+      ],
     })) as { jobId: string };
     await settleCapture(plainBill.jobId);
     const filesAfterPlain = await dwn.execute({ operation: 'query', module: FILES_PROTOCOL_URI, path: 'file' });
     assert.equal(filesAfterPlain.records?.length ?? 0, 0, 'saving fields alone retains no new original file');
 
     // 3. Seed an owner attachment in DWN and verify attachment -> Files promotion with valid RecordReference
-    const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082', 'hex');
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
     const pngSha = createHash('sha256').update(pngBytes).digest('hex');
     const writtenAtt = await dwn.execute({
       operation: 'write-attachment',
@@ -137,19 +170,34 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     const wrongAccountHandle = issueFileSelectionHandle(
       versionSecret,
       { ownerDid: 'did:jwk:other-owner', actorId: entry.spiffeId, grantGeneration: entry.grantGeneration },
-      { kind: 'attachment', targetRecordId: writtenAtt.recordId, name: 'electric-receipt.png', mediaType: 'image/png', byteLength: pngBytes.byteLength, sha256: pngSha, nowMs: clockMs },
+      {
+        kind: 'attachment',
+        targetRecordId: writtenAtt.recordId,
+        name: 'electric-receipt.png',
+        mediaType: 'image/png',
+        byteLength: pngBytes.byteLength,
+        sha256: pngSha,
+        nowMs: clockMs,
+      },
     );
     await assert.rejects(
       () =>
         mcp.callTool('record_prepare', {
           idempotencyKey: 'p17-wrong-account',
           sourceText: 'Save electric bill with receipt.',
-          items: [{
-            protocol: BILLS_URI,
-            path: 'bill',
-            data: { payee: 'Electric Bill', state: 'due', amount: { amount: '92.00', currency: 'USD' }, dueOn: '2026-12-30' },
-            fileLinks: [{ field: 'document', selectionRef: wrongAccountHandle.handle }],
-          }],
+          items: [
+            {
+              protocol: BILLS_URI,
+              path: 'bill',
+              data: {
+                payee: 'Electric Bill',
+                state: 'due',
+                amount: { amount: '92.00', currency: 'USD' },
+                dueOn: '2026-12-30',
+              },
+              fileLinks: [{ field: 'document', selectionRef: wrongAccountHandle.handle }],
+            },
+          ],
         }),
       (err: unknown) => (err as { code?: string }).code === 'INVALID_FILE_SELECTION',
     );
@@ -158,19 +206,35 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     const expiredHandle = issueFileSelectionHandle(
       versionSecret,
       { ownerDid: owner, actorId: entry.spiffeId, grantGeneration: entry.grantGeneration },
-      { kind: 'attachment', targetRecordId: writtenAtt.recordId, name: 'electric-receipt.png', mediaType: 'image/png', byteLength: pngBytes.byteLength, sha256: pngSha, ttlMs: 10_000, nowMs: clockMs - 60_000 },
+      {
+        kind: 'attachment',
+        targetRecordId: writtenAtt.recordId,
+        name: 'electric-receipt.png',
+        mediaType: 'image/png',
+        byteLength: pngBytes.byteLength,
+        sha256: pngSha,
+        ttlMs: 10_000,
+        nowMs: clockMs - 60_000,
+      },
     );
     await assert.rejects(
       () =>
         mcp.callTool('record_prepare', {
           idempotencyKey: 'p17-expired',
           sourceText: 'Save electric bill with receipt.',
-          items: [{
-            protocol: BILLS_URI,
-            path: 'bill',
-            data: { payee: 'Electric Bill', state: 'due', amount: { amount: '92.00', currency: 'USD' }, dueOn: '2026-12-30' },
-            fileLinks: [{ field: 'document', selectionRef: expiredHandle.handle }],
-          }],
+          items: [
+            {
+              protocol: BILLS_URI,
+              path: 'bill',
+              data: {
+                payee: 'Electric Bill',
+                state: 'due',
+                amount: { amount: '92.00', currency: 'USD' },
+                dueOn: '2026-12-30',
+              },
+              fileLinks: [{ field: 'document', selectionRef: expiredHandle.handle }],
+            },
+          ],
         }),
       (err: unknown) => (err as { code?: string }).code === 'EXPIRED_FILE_SELECTION',
     );
@@ -179,43 +243,70 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     const validAttHandle = issueFileSelectionHandle(
       versionSecret,
       { ownerDid: owner, actorId: entry.spiffeId, grantGeneration: entry.grantGeneration },
-      { kind: 'attachment', targetRecordId: writtenAtt.recordId, name: 'electric-receipt.png', mediaType: 'image/png', byteLength: pngBytes.byteLength, sha256: pngSha, nowMs: clockMs },
+      {
+        kind: 'attachment',
+        targetRecordId: writtenAtt.recordId,
+        name: 'electric-receipt.png',
+        mediaType: 'image/png',
+        byteLength: pngBytes.byteLength,
+        sha256: pngSha,
+        nowMs: clockMs,
+      },
     );
     await assert.rejects(
       () =>
         mcp.callTool('record_prepare', {
           idempotencyKey: 'p17-bad-field',
           sourceText: 'Save electric bill.',
-          items: [{
-            protocol: BILLS_URI,
-            path: 'bill',
-            data: { payee: 'Electric Bill', state: 'due', amount: { amount: '92.00', currency: 'USD' }, dueOn: '2026-12-30' },
-            fileLinks: [{ field: 'payee', selectionRef: validAttHandle.handle }],
-          }],
+          items: [
+            {
+              protocol: BILLS_URI,
+              path: 'bill',
+              data: {
+                payee: 'Electric Bill',
+                state: 'due',
+                amount: { amount: '92.00', currency: 'USD' },
+                dueOn: '2026-12-30',
+              },
+              fileLinks: [{ field: 'payee', selectionRef: validAttHandle.handle }],
+            },
+          ],
         }),
       (err: unknown) => (err as { code?: string }).code === 'INVALID_FILE_LINK_FIELD',
     );
 
     // Find a RecordReference file field on Bills or check schemaAllowsFileReference
     const billSchema = Object.values(BILLS_BUNDLE.schemas)[0];
-    const refField = Object.keys((billSchema as { properties?: Record<string, unknown> }).properties ?? {})
-      .find(k => schemaAllowsFileReference(billSchema, k).allowed);
+    const refField = Object.keys((billSchema as { properties?: Record<string, unknown> }).properties ?? {}).find(
+      k => schemaAllowsFileReference(billSchema, k).allowed,
+    );
     assert.ok(refField, 'Bills schema has an approved RecordReference field');
 
     // Valid promotion succeeds: promotes attachment -> files/v1 once, verifies via read-file, and links valid RecordReference!
     const promotedJob = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'p17-promote-1',
       sourceText: 'Add a bill for Electric Utility for $92 due 2026-12-30 and attach receipt.',
-      items: [{
-        protocol: BILLS_URI,
-        path: 'bill',
-        data: { payee: 'Electric Utility', state: 'due', amount: { amount: '92.00', currency: 'USD' }, dueOn: '2026-12-30' },
-        fileLinks: [{ field: refField, selectionRef: validAttHandle.handle }],
-      }],
+      items: [
+        {
+          protocol: BILLS_URI,
+          path: 'bill',
+          data: {
+            payee: 'Electric Utility',
+            state: 'due',
+            amount: { amount: '92.00', currency: 'USD' },
+            dueOn: '2026-12-30',
+          },
+          fileLinks: [{ field: refField, selectionRef: validAttHandle.handle }],
+        },
+      ],
     })) as { jobId: string };
     // Confirm job payload contains ZERO raw file bytes
     const sealedInput = JSON.stringify(ledger.input(owner, promotedJob.jobId));
-    assert.equal(sealedInput.includes(pngBytes.toString('base64')), false, 'job payload keeps binary bytes out of /accounting');
+    assert.equal(
+      sealedInput.includes(pngBytes.toString('base64')),
+      false,
+      'job payload keeps binary bytes out of /accounting',
+    );
 
     await settleCapture(promotedJob.jobId);
     const filesAfterPromote = await dwn.execute({ operation: 'query', module: FILES_PROTOCOL_URI, path: 'file' });
@@ -225,8 +316,17 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     assert.equal(readBack.file?.sha256, pngSha, 'verified encrypted file content matches original SHA-256');
 
     // Verify linked bill record carries canonical RecordReference
-    const savedStatus = (await mcp.callTool('job_status', { jobId: promotedJob.jobId })) as { records: Array<{ recordId: string }> };
-    const savedBill = (await dwn.execute({ operation: 'query', module: BILLS_URI, path: 'bill', recordId: savedStatus.records[0].recordId })).records![0];
+    const savedStatus = (await mcp.callTool('job_status', { jobId: promotedJob.jobId })) as {
+      records: Array<{ recordId: string }>;
+    };
+    const savedBill = (
+      await dwn.execute({
+        operation: 'query',
+        module: BILLS_URI,
+        path: 'bill',
+        recordId: savedStatus.records[0].recordId,
+      })
+    ).records![0];
     const linkVal = savedBill.data[refField];
     const linkedObj = (Array.isArray(linkVal) ? linkVal[0] : linkVal) as Record<string, unknown>;
     assert.equal(linkedObj.recordId, fileRec.id);
@@ -237,17 +337,32 @@ test('Plan 17: opaque file selection links approved attachment/file without raw 
     const existingFileHandle = issueFileSelectionHandle(
       versionSecret,
       { ownerDid: owner, actorId: entry.spiffeId, grantGeneration: entry.grantGeneration },
-      { kind: 'file', targetRecordId: fileRec.id, name: 'electric-receipt.png', mediaType: 'image/png', byteLength: pngBytes.byteLength, sha256: pngSha, nowMs: clockMs },
+      {
+        kind: 'file',
+        targetRecordId: fileRec.id,
+        name: 'electric-receipt.png',
+        mediaType: 'image/png',
+        byteLength: pngBytes.byteLength,
+        sha256: pngSha,
+        nowMs: clockMs,
+      },
     );
     const reuseJob = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'p17-reuse-file',
       sourceText: 'Add a bill for Gas Utility for $60 due 2026-12-31 with existing receipt file.',
-      items: [{
-        protocol: BILLS_URI,
-        path: 'bill',
-        data: { payee: 'Gas Utility', state: 'due', amount: { amount: '60.00', currency: 'USD' }, dueOn: '2026-12-31' },
-        fileLinks: [{ field: refField, selectionRef: existingFileHandle.handle }],
-      }],
+      items: [
+        {
+          protocol: BILLS_URI,
+          path: 'bill',
+          data: {
+            payee: 'Gas Utility',
+            state: 'due',
+            amount: { amount: '60.00', currency: 'USD' },
+            dueOn: '2026-12-31',
+          },
+          fileLinks: [{ field: refField, selectionRef: existingFileHandle.handle }],
+        },
+      ],
     })) as { jobId: string };
     await settleCapture(reuseJob.jobId);
     const filesAfterReuse = await dwn.execute({ operation: 'query', module: FILES_PROTOCOL_URI, path: 'file' });
@@ -271,12 +386,19 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
   });
   let appVersionQueries = 0;
   let failVersionQuery = false;
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'p18-jobs.sqlite'), secret: 'p18-ledger-secret-32-bytes-long-abc' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'p18-jobs.sqlite'),
+    secret: 'p18-ledger-secret-32-bytes-long-abc',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => {
       if (req.operation === 'query' && req.module === APPS_PROTOCOL_URI && req.path === 'appVersion') {
         appVersionQueries += 1;
         if (failVersionQuery) throw new Error('Simulated DWN timeout on appVersion');
@@ -350,11 +472,18 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
         },
       },
     };
-    await workspace.capture.upsertModule(owner, DATA_PROTOCOL_URI, 'catalog', 'custom-tracker', {
-      key: 'custom-tracker',
-      value: additiveBundle,
-      updatedAt: new Date().toISOString(),
-    }, 'seed-custom-additive');
+    await workspace.capture.upsertModule(
+      owner,
+      DATA_PROTOCOL_URI,
+      'catalog',
+      'custom-tracker',
+      {
+        key: 'custom-tracker',
+        value: additiveBundle,
+        updatedAt: new Date().toISOString(),
+      },
+      'seed-custom-additive',
+    );
 
     // Seed 3 apps:
     // 1. app-alpha (owned by connector, wallet-only, additive schema update + 2 versions)
@@ -375,7 +504,10 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
       verification: {
         status: 'verified',
         structuralPassed: true,
-        requiredViews: [{ id: 'desktop', completed: true }, { id: 'mobile', completed: true }],
+        requiredViews: [
+          { id: 'desktop', completed: true },
+          { id: 'mobile', completed: true },
+        ],
         requestedCheckIds: ['boot'],
         executedCheckIds: ['boot'],
         passedCheckIds: ['boot'],
@@ -388,13 +520,17 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
         name: 'Alpha Tracker',
         description: 'Wallet-only tracker',
         runtimeVersion: 1,
-        bindings: [{
-          module: baseCustomUri,
-          fingerprint: createHash('sha256').update(moduleFingerprintSource(baseBundle as any)).digest('hex'),
-          paths: ['item'],
-          permissions: ['read'],
-          schemaSnapshot: { definition: baseBundle.definition as any, schemas: baseBundle.schemas as any },
-        }],
+        bindings: [
+          {
+            module: baseCustomUri,
+            fingerprint: createHash('sha256')
+              .update(moduleFingerprintSource(baseBundle as any))
+              .digest('hex'),
+            paths: ['item'],
+            permissions: ['read'],
+            schemaSnapshot: { definition: baseBundle.definition as any, schemas: baseBundle.schemas as any },
+          },
+        ],
         dataSources: [],
       },
       createdAt: '2026-12-17T10:00:00.000Z',
@@ -421,23 +557,27 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
         name: 'Beta Quotes',
         description: 'Cached public data app',
         runtimeVersion: 1,
-        bindings: [{
-          module: baseCustomUri,
-          fingerprint: 'older-breaking-fp',
-          paths: ['item'],
-          permissions: ['read'],
-          schemaSnapshot: {
-            definition: baseBundle.definition as any,
-            schemas: { [baseCustomSchemaUri]: breakingPrevSchema as any },
+        bindings: [
+          {
+            module: baseCustomUri,
+            fingerprint: 'older-breaking-fp',
+            paths: ['item'],
+            permissions: ['read'],
+            schemaSnapshot: {
+              definition: baseBundle.definition as any,
+              schemas: { [baseCustomSchemaUri]: breakingPrevSchema as any },
+            },
           },
-        }],
-        dataSources: [{
-          id: 'prices',
-          label: 'Prices',
-          url: 'https://api.example.com/prices',
-          format: 'json',
-          purpose: 'Fetch public prices',
-        }],
+        ],
+        dataSources: [
+          {
+            id: 'prices',
+            label: 'Prices',
+            url: 'https://api.example.com/prices',
+            format: 'json',
+            purpose: 'Fetch public prices',
+          },
+        ],
       },
       createdAt: '2026-12-17T11:00:00.000Z',
       updatedAt: '2026-12-18T10:00:00.000Z',
@@ -458,12 +598,14 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
         name: 'Gamma Missing Mod',
         description: 'References removed module',
         runtimeVersion: 1,
-        bindings: [{
-          module: 'https://private.enbox.id/modules/removed-module/v1',
-          fingerprint: 'removed-fp',
-          paths: ['entry'],
-          permissions: ['read'],
-        }],
+        bindings: [
+          {
+            module: 'https://private.enbox.id/modules/removed-module/v1',
+            fingerprint: 'removed-fp',
+            paths: ['entry'],
+            permissions: ['read'],
+          },
+        ],
         dataSources: [],
       },
       createdAt: '2026-12-17T12:00:00.000Z',
@@ -481,18 +623,51 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
     };
 
     for (const app of [appAlpha, appBeta, appGamma, appOther]) {
-      await workspace.capture.upsertModule(owner, APPS_PROTOCOL_URI, 'app', app.appId, app as unknown as Record<string, unknown>, `seed-${app.appId}`);
+      await workspace.capture.upsertModule(
+        owner,
+        APPS_PROTOCOL_URI,
+        'app',
+        app.appId,
+        app as unknown as Record<string, unknown>,
+        `seed-${app.appId}`,
+      );
     }
     const ver1: PersonalAppVersion = {
-      schemaVersion: 1, appId: appAlpha.appId, versionId: v1, manifest: appAlpha.manifest,
-      createdAt: '2026-12-17T10:00:00.000Z', artifactDigest: 'dig1', sourceArchive: '', source: { tsx: '', css: '' },
+      schemaVersion: 1,
+      appId: appAlpha.appId,
+      versionId: v1,
+      manifest: appAlpha.manifest,
+      createdAt: '2026-12-17T10:00:00.000Z',
+      artifactDigest: 'dig1',
+      sourceArchive: '',
+      source: { tsx: '', css: '' },
     };
     const ver2: PersonalAppVersion = {
-      schemaVersion: 1, appId: appAlpha.appId, versionId: v2, manifest: appAlpha.manifest,
-      createdAt: '2026-12-18T10:00:00.000Z', artifactDigest: 'dig2', sourceArchive: '', source: { tsx: '', css: '' },
+      schemaVersion: 1,
+      appId: appAlpha.appId,
+      versionId: v2,
+      manifest: appAlpha.manifest,
+      createdAt: '2026-12-18T10:00:00.000Z',
+      artifactDigest: 'dig2',
+      sourceArchive: '',
+      source: { tsx: '', css: '' },
     };
-    await workspace.capture.upsertModule(owner, APPS_PROTOCOL_URI, 'appVersion', `${appAlpha.appId}:${v1}`, ver1 as unknown as Record<string, unknown>, 'seed-v1');
-    await workspace.capture.upsertModule(owner, APPS_PROTOCOL_URI, 'appVersion', `${appAlpha.appId}:${v2}`, ver2 as unknown as Record<string, unknown>, 'seed-v2');
+    await workspace.capture.upsertModule(
+      owner,
+      APPS_PROTOCOL_URI,
+      'appVersion',
+      `${appAlpha.appId}:${v1}`,
+      ver1 as unknown as Record<string, unknown>,
+      'seed-v1',
+    );
+    await workspace.capture.upsertModule(
+      owner,
+      APPS_PROTOCOL_URI,
+      'appVersion',
+      `${appAlpha.appId}:${v2}`,
+      ver2 as unknown as Record<string, unknown>,
+      'seed-v2',
+    );
 
     // Configure a 5-minute refresh schedule for appBeta (Plan 20)
     ledger.upsertSchedule({
@@ -578,14 +753,21 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
       expectedPublishedVersion: `v-${'9'.repeat(40)}`, // mismatch against live v1!
       idempotencyKey: 'pub-stale-1',
     })) as { jobId: string };
-    await until(() => ledger.get(owner, stalePub.jobId).status === 'failed', () => JSON.stringify(ledger.get(owner, stalePub.jobId)));
+    await until(
+      () => ledger.get(owner, stalePub.jobId).status === 'failed',
+      () => JSON.stringify(ledger.get(owner, stalePub.jobId)),
+    );
     const failedPub = ledger.get(owner, stalePub.jobId);
     assert.equal(failedPub.error?.code, 'STALE_PUBLISHED_VERSION');
     assert.equal(failedPub.error?.retryable, false);
 
     // 4. Missed wake / repeated tick yields ONE due refresh execution (Plan 20)
     let schedNow = Date.now();
-    const dueLedger = new BackgroundJobLedger({ path: join(f.dir, 'p20-sched.sqlite'), secret: 'p20-sched-secret-32-bytes-long-abc', now: () => schedNow });
+    const dueLedger = new BackgroundJobLedger({
+      path: join(f.dir, 'p20-sched.sqlite'),
+      secret: 'p20-sched-secret-32-bytes-long-abc',
+      now: () => schedNow,
+    });
     try {
       dueLedger.upsertSchedule({
         ownerDid: owner,

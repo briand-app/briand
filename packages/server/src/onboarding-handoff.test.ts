@@ -23,7 +23,7 @@ async function withServer(
     await fn(`http://127.0.0.1:${address.port}`);
   } finally {
     app.locals.closeInference?.();
-    await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
   }
 }
 
@@ -99,115 +99,124 @@ test('OnboardingStorageHandoffStore supports peek, idempotent grace claim, expir
 
   // Non-mint blind tokens are refused.
   assert.throws(
-    () => store.create({
-      mintUrl: 'https://mint.enbox.id',
-      tokens: [{ kid: 'gateway:1', msg: 'm', sig: 's' }],
-      blocksPerEndpoint: 1,
-      storageMbPerNode: 512,
-    }),
+    () =>
+      store.create({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: [{ kid: 'gateway:1', msg: 'm', sig: 's' }],
+        blocksPerEndpoint: 1,
+        storageMbPerNode: 512,
+      }),
     (err: unknown) => err instanceof OnboardingHandoffError && err.status === 400,
   );
 });
 
 test('gateway onboarding handoff CORS allows wallet.enbox.id on GET/claim and blocks evil.example', async () => {
-  await withServer({
-    auth: new InferenceAuth({ audience: 'https://app.briand.app', secure: true }),
-    origin: 'https://app.briand.app',
-    production: true,
-    oauthMasterKey: 'test-production-oauth-master-key-32-bytes!',
-    walletOrigins: ['https://wallet.enbox.id'],
-  }, async baseUrl => {
-    // Briand origin can create the handoff.
-    const createRes = await fetch(`${baseUrl}/api/onboarding/storage-handoff`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: 'https://app.briand.app',
-      },
-      body: JSON.stringify({
-        mintUrl: 'https://mint.enbox.id',
-        tokens: sampleTokens,
+  await withServer(
+    {
+      auth: new InferenceAuth({ audience: 'https://app.briand.app', secure: true }),
+      origin: 'https://app.briand.app',
+      production: true,
+      oauthMasterKey: 'test-production-oauth-master-key-32-bytes!',
+      walletOrigins: ['https://wallet.enbox.id'],
+    },
+    async baseUrl => {
+      // Briand origin can create the handoff.
+      const createRes = await fetch(`${baseUrl}/api/onboarding/storage-handoff`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://app.briand.app',
+        },
+        body: JSON.stringify({
+          mintUrl: 'https://mint.enbox.id',
+          tokens: sampleTokens,
+          blocksPerEndpoint: 1,
+          storageMbPerNode: 512,
+          credits: 2,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      assert.equal(createRes.headers.get('access-control-allow-origin'), 'https://app.briand.app');
+      const created = (await createRes.json()) as { handoffId: string; reclaimSecret: string; expiresAt: string };
+      assert.ok(created.handoffId);
+
+      // Arbitrary origins cannot create or read/claim the handoff.
+      const evilCreate = await fetch(`${baseUrl}/api/onboarding/storage-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({
+          mintUrl: 'https://mint.enbox.id',
+          tokens: sampleTokens,
+          blocksPerEndpoint: 1,
+          storageMbPerNode: 512,
+        }),
+      });
+      assert.equal(evilCreate.status, 403);
+
+      const evilPeek = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
+        headers: { Origin: 'https://evil.example' },
+      });
+      assert.equal(evilPeek.status, 403);
+
+      // Enbox Wallet gets CORS preflight + peek + claim access.
+      const preflight = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}/claim`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://wallet.enbox.id',
+          'Access-Control-Request-Method': 'POST',
+        },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://wallet.enbox.id');
+
+      const peek = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
+        headers: { Origin: 'https://wallet.enbox.id' },
+      });
+      assert.equal(peek.status, 200);
+      assert.equal(peek.headers.get('access-control-allow-origin'), 'https://wallet.enbox.id');
+      assert.deepEqual(await peek.json(), {
+        available: true,
+        claimed: false,
+        credits: 2,
         blocksPerEndpoint: 1,
         storageMbPerNode: 512,
-        credits: 2,
-      }),
-    });
-    assert.equal(createRes.status, 201);
-    assert.equal(createRes.headers.get('access-control-allow-origin'), 'https://app.briand.app');
-    const created = await createRes.json() as { handoffId: string; reclaimSecret: string; expiresAt: string };
-    assert.ok(created.handoffId);
+        expiresAt: created.expiresAt,
+      });
 
-    // Arbitrary origins cannot create or read/claim the handoff.
-    const evilCreate = await fetch(`${baseUrl}/api/onboarding/storage-handoff`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
-      body: JSON.stringify({ mintUrl: 'https://mint.enbox.id', tokens: sampleTokens, blocksPerEndpoint: 1, storageMbPerNode: 512 }),
-    });
-    assert.equal(evilCreate.status, 403);
+      // Wallet origin cannot delete/reclaim the handoff, nor read mint tokens before claim.
+      const walletDelete = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
+        method: 'DELETE',
+        headers: { Origin: 'https://wallet.enbox.id', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reclaimSecret: created.reclaimSecret }),
+      });
+      assert.equal(walletDelete.status, 403);
 
-    const evilPeek = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
-      headers: { Origin: 'https://evil.example' },
-    });
-    assert.equal(evilPeek.status, 403);
+      const claim = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}/claim`, {
+        method: 'POST',
+        headers: { Origin: 'https://wallet.enbox.id', 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(claim.status, 200);
+      assert.equal(claim.headers.get('access-control-allow-origin'), 'https://wallet.enbox.id');
+      const claimedBody = (await claim.json()) as { mintUrl: string; tokens: unknown[] };
+      assert.equal(claimedBody.mintUrl, 'https://mint.enbox.id');
+      assert.equal(claimedBody.tokens.length, 2);
 
-    // Enbox Wallet gets CORS preflight + peek + claim access.
-    const preflight = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}/claim`, {
-      method: 'OPTIONS',
-      headers: {
-        Origin: 'https://wallet.enbox.id',
-        'Access-Control-Request-Method': 'POST',
-      },
-    });
-    assert.equal(preflight.status, 204);
-    assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://wallet.enbox.id');
+      // Briand origin can reclaim only with the secret, and learns it was already claimed.
+      const badReclaim = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
+        method: 'DELETE',
+        headers: { Origin: 'https://app.briand.app', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reclaimSecret: 'nope' }),
+      });
+      assert.equal(badReclaim.status, 403);
 
-    const peek = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
-      headers: { Origin: 'https://wallet.enbox.id' },
-    });
-    assert.equal(peek.status, 200);
-    assert.equal(peek.headers.get('access-control-allow-origin'), 'https://wallet.enbox.id');
-    assert.deepEqual(await peek.json(), {
-      available: true,
-      claimed: false,
-      credits: 2,
-      blocksPerEndpoint: 1,
-      storageMbPerNode: 512,
-      expiresAt: created.expiresAt,
-    });
-
-    // Wallet origin cannot delete/reclaim the handoff, nor read mint tokens before claim.
-    const walletDelete = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
-      method: 'DELETE',
-      headers: { Origin: 'https://wallet.enbox.id', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reclaimSecret: created.reclaimSecret }),
-    });
-    assert.equal(walletDelete.status, 403);
-
-    const claim = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}/claim`, {
-      method: 'POST',
-      headers: { Origin: 'https://wallet.enbox.id', 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    assert.equal(claim.status, 200);
-    assert.equal(claim.headers.get('access-control-allow-origin'), 'https://wallet.enbox.id');
-    const claimedBody = await claim.json() as { mintUrl: string; tokens: unknown[] };
-    assert.equal(claimedBody.mintUrl, 'https://mint.enbox.id');
-    assert.equal(claimedBody.tokens.length, 2);
-
-    // Briand origin can reclaim only with the secret, and learns it was already claimed.
-    const badReclaim = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
-      method: 'DELETE',
-      headers: { Origin: 'https://app.briand.app', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reclaimSecret: 'nope' }),
-    });
-    assert.equal(badReclaim.status, 403);
-
-    const reclaim = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
-      method: 'DELETE',
-      headers: { Origin: 'https://app.briand.app', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reclaimSecret: created.reclaimSecret }),
-    });
-    assert.equal(reclaim.status, 200);
-    assert.deepEqual(await reclaim.json(), { found: true, reclaimed: false, claimed: true });
-  });
+      const reclaim = await fetch(`${baseUrl}/api/onboarding/storage-handoff/${created.handoffId}`, {
+        method: 'DELETE',
+        headers: { Origin: 'https://app.briand.app', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reclaimSecret: created.reclaimSecret }),
+      });
+      assert.equal(reclaim.status, 200);
+      assert.deepEqual(await reclaim.json(), { found: true, reclaimed: false, claimed: true });
+    },
+  );
 });

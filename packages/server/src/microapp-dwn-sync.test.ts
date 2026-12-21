@@ -40,11 +40,7 @@ async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> |
 }
 
 function normalizeRawDwnMessage(message: unknown): GenericMessage {
-  if (
-    message &&
-    typeof message === 'object' &&
-    typeof (message as { toJSON?: unknown }).toJSON === 'function'
-  ) {
+  if (message && typeof message === 'object' && typeof (message as { toJSON?: unknown }).toJSON === 'function') {
     const serialized = (message as { toJSON: () => unknown }).toJSON();
     return (typeof serialized === 'string' ? JSON.parse(serialized) : serialized) as GenericMessage;
   }
@@ -232,16 +228,17 @@ test('events micro-dapp local writes avoid ModuleAuthorizationEncryptionRoleAudi
     // 1. Reproduce the regression: sending directly to the remote DWN with `from:`
     //    writes $encryptionControl/audience only to the local DWN and fails remotely.
     await assert.rejects(
-      () => appEnbox.using(typedEvents).records.create('event', {
-        from: ownerDid,
-        data: {
-          title: 'Direct Remote Event',
-          startsAt: '2026-11-24T09:00:00Z',
-          endsAt: '2026-11-24T10:00:00Z',
-          timeZone: 'UTC',
-          state: 'planned',
-        },
-      }),
+      () =>
+        appEnbox.using(typedEvents).records.create('event', {
+          from: ownerDid,
+          data: {
+            title: 'Direct Remote Event',
+            startsAt: '2026-11-24T09:00:00Z',
+            endsAt: '2026-11-24T10:00:00Z',
+            timeZone: 'UTC',
+            state: 'planned',
+          },
+        }),
       /ModuleAuthorizationEncryptionRoleAudienceMissing/,
     );
 
@@ -263,7 +260,7 @@ test('events micro-dapp local writes avoid ModuleAuthorizationEncryptionRoleAudi
     });
     assert.equal(localAfterCreate.status.code, 200);
     assert.equal(localAfterCreate.records.length, 1);
-    assert.equal((await localAfterCreate.records[0].data.json() as any).title, 'Product Sync');
+    assert.equal(((await localAfterCreate.records[0].data.json()) as any).title, 'Product Sync');
 
     // 4. Local update matching host.ts read + raw write (without `from:`) succeeds.
     const localRead = await appEnbox.dwn.records.read({
@@ -284,13 +281,18 @@ test('events micro-dapp local writes avoid ModuleAuthorizationEncryptionRoleAudi
       published: raw.descriptor.published,
       datePublished: raw.descriptor.datePublished,
       tags: localRead.record.tags,
-      data: new Blob([JSON.stringify({
-        title: 'Product Sync (Rescheduled)',
-        startsAt: '2026-11-24T11:00:00Z',
-        endsAt: '2026-11-24T12:00:00Z',
-        timeZone: 'UTC',
-        state: 'confirmed',
-      })], { type: 'application/json' }),
+      data: new Blob(
+        [
+          JSON.stringify({
+            title: 'Product Sync (Rescheduled)',
+            startsAt: '2026-11-24T11:00:00Z',
+            endsAt: '2026-11-24T12:00:00Z',
+            timeZone: 'UTC',
+            state: 'confirmed',
+          }),
+        ],
+        { type: 'application/json' },
+      ),
     });
     assert.ok(updatedWrite.status.code >= 200 && updatedWrite.status.code < 300);
 
@@ -303,10 +305,7 @@ test('events micro-dapp local writes avoid ModuleAuthorizationEncryptionRoleAudi
     });
     assert.equal(remoteAfterPush.status.code, 200);
     assert.equal(remoteAfterPush.records.length, 1);
-    assert.equal(
-      (await remoteAfterPush.records[0].data.json() as any).title,
-      'Product Sync (Rescheduled)',
-    );
+    assert.equal(((await remoteAfterPush.records[0].data.json()) as any).title, 'Product Sync (Rescheduled)');
 
     // 6. Owner writes an event remotely -> pull sync makes it visible locally.
     await ownerEnbox.using(typedEvents).records.create('event', {
@@ -324,9 +323,9 @@ test('events micro-dapp local writes avoid ModuleAuthorizationEncryptionRoleAudi
       filter: { module: eventsUri, modulePath: 'event' },
     });
     assert.equal(localAfterPull.status.code, 200);
-    const localTitles = (await Promise.all(
-      localAfterPull.records.map(async record => (await record.data.json() as any).title),
-    )).sort();
+    const localTitles = (
+      await Promise.all(localAfterPull.records.map(async record => ((await record.data.json()) as any).title))
+    ).sort();
     assert.deepEqual(localTitles, ['Product Sync (Rescheduled)', 'Remote Owner Event']);
   });
 });
@@ -389,10 +388,7 @@ test('events micro-dapp batched parentId queries handle >50 parents cleanly with
     };
 
     const responses = await queryChunked('event/response');
-    assert.deepEqual(
-      responses.map(row => row.comment).sort(),
-      ['chunk1', 'chunk2'],
-    );
+    assert.deepEqual(responses.map(row => row.comment).sort(), ['chunk1', 'chunk2']);
     const exceptions = await queryChunked('event/exception');
     assert.equal(exceptions.length, 1);
     assert.equal(exceptions[0].cancelled, true);

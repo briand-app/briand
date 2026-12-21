@@ -4,28 +4,60 @@ import { AppDataSources, expandAppSource } from './app-data-sources.js';
 import { readFieldByPath, type AppDataSource } from '@briand/shared/app-data-sources';
 import { parseCsv, parseRss } from '@briand/microapp-runtime/data-parsers';
 
-const source: AppDataSource = { id: 'public-quotes', label: 'Public example', url: 'https://api.example.com/quotes/{symbol}', format: 'json', parameters: { symbol: { module: 'https://example.com/watchlist', path: 'item', field: 'symbol', sample: 'EXAMPLE' } } };
+const source: AppDataSource = {
+  id: 'public-quotes',
+  label: 'Public example',
+  url: 'https://api.example.com/quotes/{symbol}',
+  format: 'json',
+  parameters: { symbol: { module: 'https://example.com/watchlist', path: 'item', field: 'symbol', sample: 'EXAMPLE' } },
+};
 test('public source capabilities pin exact sources, escape lookup values, cache reads and reject forgery and SSRF', async () => {
   const seen: string[] = [];
-  const service = new AppDataSources({ secret: 'test-app-source-secret-at-least-32-bytes', dnsLookup: async host => [{ address: host === 'private.example' ? '127.0.0.1' : '93.184.216.34', family: 4 }], transport: async url => { seen.push(url.href); return { body: '{"value":12,"currency":"EUR"}', contentType: 'application/json' }; } });
+  const service = new AppDataSources({
+    secret: 'test-app-source-secret-at-least-32-bytes',
+    dnsLookup: async host => [{ address: host === 'private.example' ? '127.0.0.1' : '93.184.216.34', family: 4 }],
+    transport: async url => {
+      seen.push(url.href);
+      return { body: '{"value":12,"currency":"EUR"}', contentType: 'application/json' };
+    },
+  });
   const token = service.issue('app-example', [source]);
   const result = await service.readCapability(token, source.id, { symbol: 'A/B' });
   assert.deepEqual(result.data, { value: 12, currency: 'EUR' });
   assert.equal(seen[0], 'https://api.example.com/quotes/A%2FB');
-  await service.readCapability(token, source.id, { symbol: 'A/B' }); assert.equal(seen.length, 1);
+  await service.readCapability(token, source.id, { symbol: 'A/B' });
+  assert.equal(seen.length, 1);
   await assert.rejects(service.readCapability(token + 'changed', source.id, { symbol: 'EXAMPLE' }), /Invalid/);
   await assert.rejects(service.readCapability(token, 'other-source', {}), /not authorized/);
-  await assert.rejects(service.readCapability(token, source.id, { symbol: 'EXAMPLE', url: 'https://evil.example' }), /Unexpected/);
+  await assert.rejects(
+    service.readCapability(token, source.id, { symbol: 'EXAMPLE', url: 'https://evil.example' }),
+    /Unexpected/,
+  );
   await assert.rejects(service.probe('https://private.example/metadata', 'json'), /Private and local/);
-  assert.throws(() => expandAppSource({ ...source, url: 'https://api.example.com/?apikey=secret' }, {}), /parameter definition|authenticated access/);
+  assert.throws(
+    () => expandAppSource({ ...source, url: 'https://api.example.com/?apikey=secret' }, {}),
+    /parameter definition|authenticated access/,
+  );
   assert.throws(() => expandAppSource(source, { symbol: '..' }), /Invalid lookup/);
   assert.equal(seen.length, 1, 'Rejected requests must not reach the transport');
 });
 
 test('generic CSV and RSS helpers preserve data without DOM parsing or HTML execution', () => {
-  assert.deepEqual(parseCsv('name,value\r\n"A, B","12"\r\n"Quoted ""name""",3\r\n'), [{ name: 'A, B', value: '12' }, { name: 'Quoted "name"', value: '3' }]);
-  const items = parseRss('<rss><channel><item><title><![CDATA[Example &amp; news]]></title><link>https://example.com/a?x=1&amp;y=2</link><description><![CDATA[<strong>Public</strong> summary]]></description><pubDate>2026-11-14</pubDate></item></channel></rss>');
-  assert.deepEqual(items, [{ title: 'Example & news', url: 'https://example.com/a?x=1&y=2', summary: 'Public summary', publishedAt: '2026-11-14' }]);
+  assert.deepEqual(parseCsv('name,value\r\n"A, B","12"\r\n"Quoted ""name""",3\r\n'), [
+    { name: 'A, B', value: '12' },
+    { name: 'Quoted "name"', value: '3' },
+  ]);
+  const items = parseRss(
+    '<rss><channel><item><title><![CDATA[Example &amp; news]]></title><link>https://example.com/a?x=1&amp;y=2</link><description><![CDATA[<strong>Public</strong> summary]]></description><pubDate>2026-11-14</pubDate></item></channel></rss>',
+  );
+  assert.deepEqual(items, [
+    {
+      title: 'Example & news',
+      url: 'https://example.com/a?x=1&y=2',
+      summary: 'Public summary',
+      publishedAt: '2026-11-14',
+    },
+  ]);
 });
 
 test('AppDataSources queues concurrent bursts instead of rejecting with 503 and cleans up aborted waiters', async () => {

@@ -1,10 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import {
-  WorkerFleetProtocol,
-  WORKER_FLEET_PROTOCOL_URI,
-} from '@briand/shared/worker-fleet-protocol';
+import { WorkerFleetProtocol, WORKER_FLEET_PROTOCOL_URI } from '@briand/shared/worker-fleet-protocol';
 import { DataProtocol } from '@briand/shared/data-protocol';
 import { FLEET_TIERS, estimateMonthlyInfraCost, isFleetTierId } from '@briand/shared/fleet-tiers';
 import {
@@ -14,9 +11,6 @@ import {
   STANDARD_CAPABILITIES,
   type WorkloadRegistrationEntry,
 } from '@briand/shared/capability-contract';
-
-const capabilitySpiffeId = (ownerHash: string, capability: string) =>
-  `spiffe://enbox.id/owner/${ownerHash}/capability/${capability}`;
 
 describe('U1: Generic Worker-Fleet & Worker-Node Protocols, SPIFFE/SPIRE Lineage, and Standard + User Capabilities', () => {
   it('defines the encrypted worker-fleet/v1 protocol', () => {
@@ -118,5 +112,4 @@ describe('U1: Generic Worker-Fleet & Worker-Node Protocols, SPIFFE/SPIRE Lineage
     assert.equal(STANDARD_CAPABILITIES.validator.displayName, 'Schema Validator');
     assert.equal(STANDARD_CAPABILITIES.aggregator.displayName, 'Structured Aggregator');
   });
-
 });

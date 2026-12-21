@@ -4,11 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import {
-  EnboxUserAgent,
-  executeConnectApproval,
-  executeConnectAuthentication,
-} from '@enbox/agent';
+import { EnboxUserAgent, executeConnectApproval, executeConnectAuthentication } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { Enbox } from '@enbox/api';
 import {
@@ -65,11 +61,7 @@ async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> |
 }
 
 function normalizeRawDwnMessage(message: unknown): GenericMessage {
-  if (
-    message &&
-    typeof message === 'object' &&
-    typeof (message as { toJSON?: unknown }).toJSON === 'function'
-  ) {
+  if (message && typeof message === 'object' && typeof (message as { toJSON?: unknown }).toJSON === 'function') {
     const serialized = (message as { toJSON: () => unknown }).toJSON();
     return (typeof serialized === 'string' ? JSON.parse(serialized) : serialized) as GenericMessage;
   }
@@ -91,9 +83,7 @@ function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
       );
       return reply as DwnRpcResponse;
     },
-    async applyReplicatedMessage(
-      request: DwnReplicationApplyRequest,
-    ): Promise<ReplicationApplyResult> {
+    async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
       const rawMessage = normalizeRawDwnMessage(request.message);
       const dataStream = await toDataStream(request.data);
       return harness.dwn.applyReplicatedMessage(request.targetDid, rawMessage, {
@@ -140,9 +130,7 @@ async function mintBrowserTokenForIdentity(
   assert.equal(chalRes.status, 200);
   const cookie = chalRes.headers.get('set-cookie') || '';
   const chal = (await chalRes.json()) as InferenceChallenge;
-  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data =>
-    signer.sign({ data }),
-  );
+  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
   const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
     method: 'POST',
     headers: {
@@ -174,7 +162,8 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
     testDwnUrls: [TEST_DWN_URL],
   });
 
-  const auth = new InferenceAuth({ managementVerifier: async () => true,
+  const auth = new InferenceAuth({
+    managementVerifier: async () => true,
     audience: ['http://127.0.0.1:5173'],
     secure: false,
   });
@@ -213,9 +202,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
           challengeOverride: fixedChallenge,
         }),
       (err: unknown) =>
-        err instanceof WalletConnectError &&
-        err.status === 409 &&
-        err.code === 'challenge-already-registered',
+        err instanceof WalletConnectError && err.status === 409 && err.code === 'challenge-already-registered',
     );
 
     const parsedUri = parseWalletConnectUri(tx.connectUri);
@@ -439,8 +426,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
           oauthIssuer.walletTransactions.verifyAndClaim({
             transactionId: txExhaust.transactionId,
           }),
-        (err: unknown) =>
-          err instanceof WalletConnectError && (i < 5 ? err.status === 401 : err.status === 429),
+        (err: unknown) => err instanceof WalletConnectError && (i < 5 ? err.status === 401 : err.status === 429),
       );
     }
 
@@ -451,9 +437,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
           transactionId: txExhaust.transactionId,
         }),
       (err: unknown) =>
-        err instanceof WalletConnectError &&
-        err.status === 429 &&
-        err.code === 'verification-attempts-exhausted',
+        err instanceof WalletConnectError && err.status === 429 && err.code === 'verification-attempts-exhausted',
     );
   } finally {
     await app.locals.mcpRegistry?.close();
@@ -538,7 +522,8 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     },
   });
 
-  const auth = new InferenceAuth({ managementVerifier: async () => true,
+  const auth = new InferenceAuth({
+    managementVerifier: async () => true,
     audience: ['http://127.0.0.1:5173'],
     secure: false,
   });
@@ -628,17 +613,14 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     assert.deepEqual(statusJson.verification_symbols, handshake.symbols);
 
     // 4a. Submitting browser HTML form before wallet approval renders friendly retry HTML with the 3 symbols
-    const pendingHtmlRes = await fetch(
-      `${baseUrl}/oauth/authorize/${authzJson.transaction_id}/verify`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Accept: 'text/html,application/xhtml+xml',
-        },
-        body: '',
+    const pendingHtmlRes = await fetch(`${baseUrl}/oauth/authorize/${authzJson.transaction_id}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html,application/xhtml+xml',
       },
-    );
+      body: '',
+    });
     assert.equal(pendingHtmlRes.status, 409);
     assert.match(pendingHtmlRes.headers.get('content-type') || '', /text\/html/);
     const pendingHtml = await pendingHtmlRes.text();
@@ -674,17 +656,14 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     assert.equal(cbRes.status, 201);
 
     // 4b. Complete verified SAS handshake at /oauth/authorize/:txId/verify -> get authorization code
-    const verifyRes = await fetch(
-      `${baseUrl}/oauth/authorize/${authzJson.transaction_id}/verify`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({}),
+    const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${authzJson.transaction_id}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
-    );
+      body: JSON.stringify({}),
+    });
     assert.equal(verifyRes.status, 200);
     const verifiedJson = (await verifyRes.json()) as {
       code: string;
@@ -796,9 +775,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     });
     assert.equal(proposeRes.status, 200);
 
-    const directDwnMemoriesAfterPropose = await aliceEnbox
-      .using(AssistantProtocol)
-      .records.query('memory');
+    const directDwnMemoriesAfterPropose = await aliceEnbox.using(AssistantProtocol).records.query('memory');
     assert.equal(
       directDwnMemoriesAfterPropose.records.length,
       2,
@@ -820,24 +797,23 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     };
     assert.equal(listBody.connectors.length, 1);
     assert.equal(listBody.serverProposals.length, 0, 'new proposals use the durable queue');
-    const pending = app.locals.backgroundWorkspace.coordinator.jobs.list(alice.did.uri).find((job: any) => job.kind === 'memory.propose');
+    const pending = app.locals.backgroundWorkspace.coordinator.jobs
+      .list(alice.did.uri)
+      .find((job: any) => job.kind === 'memory.propose');
     assert.ok(pending);
     assert.equal(pending.origin.channel, 'mcp');
     assert.ok(['queued', 'running', 'waiting_permission'].includes(pending.status));
 
     // Revoke connector -> evicts live DelegatedDwnSessionPool handle and invalidates OAuth access token
-    const revokeRes = await fetch(
-      `${baseUrl}/api/connectors/${verifiedJson.entry_id}/revoke`,
-      {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${aliceBrowserToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({}),
+    const revokeRes = await fetch(`${baseUrl}/api/connectors/${verifiedJson.entry_id}/revoke`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Authorization: `Bearer ${aliceBrowserToken}`,
+        'Content-Type': 'application/json',
       },
-    );
+      body: JSON.stringify({}),
+    });
     assert.equal(revokeRes.status, 200);
 
     const mcpAfterRevoke = await fetch(`${baseUrl}/mcp`, {
@@ -854,10 +830,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
       }),
     });
     assert.equal(mcpAfterRevoke.status, 401);
-    assert.match(
-      mcpAfterRevoke.headers.get('www-authenticate') || '',
-      /resource_metadata=/,
-    );
+    assert.match(mcpAfterRevoke.headers.get('www-authenticate') || '', /resource_metadata=/);
   } finally {
     aliceEnbox.close();
     await app.locals.mcpRegistry?.close();

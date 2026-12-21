@@ -18,7 +18,13 @@ export async function gatewayApi<T>(path: string, init: RequestInit = {}, expect
   if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
   await ensureConnectedGatewaySession();
   if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-  const request = { ...init, headers: { ...Object.fromEntries(new Headers(init.headers).entries()), ...(owner ? { 'X-Enbox-Owner': owner } : {}) } };
+  const request = {
+    ...init,
+    headers: {
+      ...Object.fromEntries(new Headers(init.headers).entries()),
+      ...(owner ? { 'X-Enbox-Owner': owner } : {}),
+    },
+  };
   try {
     return await api<T>(path, request);
   } catch (err) {
@@ -44,13 +50,21 @@ function formatProtocolLabel(uri: string): string {
 }
 
 export async function resolveProtocolId(protocolUriOrId: string): Promise<string> {
-  const catalog = PROTOCOL_CATALOG.find(item => item.definition.module === protocolUriOrId || item.id === protocolUriOrId) ?? legacyReadBundle(protocolUriOrId);
+  const catalog =
+    PROTOCOL_CATALOG.find(item => item.definition.module === protocolUriOrId || item.id === protocolUriOrId) ??
+    legacyReadBundle(protocolUriOrId);
   if (catalog) return catalog.id;
-  const starter = STARTER_MODULE_PACKS.find(pack => pack.moduleUri === protocolUriOrId || pack.packId === protocolUriOrId);
+  const starter = STARTER_MODULE_PACKS.find(
+    pack => pack.moduleUri === protocolUriOrId || pack.packId === protocolUriOrId,
+  );
   if (starter) return starter.packId;
-  const personal = (await browserProtocols.list()).find(item => item.protocol === protocolUriOrId || item.id === protocolUriOrId);
+  const personal = (await browserProtocols.list()).find(
+    item => item.protocol === protocolUriOrId || item.id === protocolUriOrId,
+  );
   if (personal) return personal.id;
-  throw new Error(`No matching definition for “${formatProtocolLabel(protocolUriOrId)}” was found in your module directory.`);
+  throw new Error(
+    `No matching definition for “${formatProtocolLabel(protocolUriOrId)}” was found in your module directory.`,
+  );
 }
 
 export async function confirmStagedConnectorMemory(input: {
@@ -64,21 +78,28 @@ export async function confirmStagedConnectorMemory(input: {
   }
   const existingMemories = await browserData.memories(ownerDid);
   // Plan 16: Recover cleanly from an interrupted verdict without creating a duplicate DWN memory.
-  const alreadyCommitted = existingMemories.find(item => item.stagingProposalId === proposalId && item.status !== 'hidden');
+  const alreadyCommitted = existingMemories.find(
+    item => item.stagingProposalId === proposalId && item.status !== 'hidden',
+  );
   let saved: Memory;
   if (alreadyCommitted) {
     saved = alreadyCommitted;
   } else {
-    const predecessorId = typeof memory.supersedesId === 'string' && memory.supersedesId.trim() ? memory.supersedesId.trim() : undefined;
+    const predecessorId =
+      typeof memory.supersedesId === 'string' && memory.supersedesId.trim() ? memory.supersedesId.trim() : undefined;
     if (predecessorId) {
       const predecessor = existingMemories.find(item => item.id === predecessorId);
       if (!predecessor || predecessor.status !== 'confirmed') {
-        throw new Error('The memory this correction updates has changed, been superseded, or is no longer active. Review the current memory before confirming.');
+        throw new Error(
+          'The memory this correction updates has changed, been superseded, or is no longer active. Review the current memory before confirming.',
+        );
       }
       if (memory.reviewedPredecessorVersion) {
         const computed = await computeMemoryRevisionFingerprint(predecessor.id, existingMemories);
         if (!computed || !computed.bounded || computed.fingerprint !== memory.reviewedPredecessorVersion) {
-          throw new Error('The memory this correction updates changed since it was proposed (for example after a merge, edit, or restore). Review the current memory before confirming.');
+          throw new Error(
+            'The memory this correction updates changed since it was proposed (for example after a merge, edit, or restore). Review the current memory before confirming.',
+          );
         }
       }
     }
@@ -235,7 +256,16 @@ function normalizeDraftForModule(
     if (found) data.licenseClass = found;
   }
   if ('issuingAuthority' in props && !data.issuingAuthority) {
-    const found = pickString('authority', 'issuer', 'issuingState', 'issuingCountry', 'issuingRegion', 'state', 'country', 'jurisdiction');
+    const found = pickString(
+      'authority',
+      'issuer',
+      'issuingState',
+      'issuingCountry',
+      'issuingRegion',
+      'state',
+      'country',
+      'jurisdiction',
+    );
     if (found) data.issuingAuthority = found;
   }
   if ('issuingRegion' in props && !data.issuingRegion) {
@@ -429,7 +459,10 @@ export async function confirmPreparedConnectorDraft(draft: {
     draft.idempotencyKey && draft.idempotencyKey.length >= 16
       ? draft.idempotencyKey
       : `mcp_draft_${draft.draftId}_00000000`;
-  const cleanKey = rawKey.replace(/[^a-zA-Z0-9_-]/g, '-').padEnd(16, '0').slice(0, 128);
+  const cleanKey = rawKey
+    .replace(/[^a-zA-Z0-9_-]/g, '-')
+    .padEnd(16, '0')
+    .slice(0, 128);
   const saved = await browserProtocols.save(targetProtocolId, {
     path: normalized.path,
     data: normalized.data,

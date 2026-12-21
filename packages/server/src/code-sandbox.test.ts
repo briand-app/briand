@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { sniffImageMimeType } from '@briand/shared/attachments';
-import { executeCodeLocally, rasterizeSvgToPng, RemoteCodeSandboxRunner, sanitizeSvgForRaster } from './code-sandbox.js';
+import {
+  executeCodeLocally,
+  rasterizeSvgToPng,
+  RemoteCodeSandboxRunner,
+  sanitizeSvgForRaster,
+} from './code-sandbox.js';
 import { startBuilderServer } from './builder-machine-main.js';
 
 test('executeCodeLocally computes exact portfolio math, stats helpers, and stdout cleanly', async () => {
@@ -125,7 +130,8 @@ test('sanitizeSvgForRaster rejects unsafe SVG constructs and rasterizeSvgToPng p
     assert.throws(() => sanitizeSvgForRaster(evil));
   }
 
-  const valid = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><rect width="320" height="160" fill="#fbf8f2"/><rect x="20" y="40" width="60" height="80" fill="#2c4f7c"/></svg>';
+  const valid =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><rect width="320" height="160" fill="#fbf8f2"/><rect x="20" y="40" width="60" height="80" fill="#2c4f7c"/></svg>';
   const png = await rasterizeSvgToPng(valid);
   assert.equal(sniffImageMimeType(png.bytes), 'image/png');
   assert.ok(png.width >= 320 && png.height >= 160);

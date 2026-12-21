@@ -48,23 +48,83 @@ export const BriandProtocol = defineModule({
     module: BRIAND_PROTOCOL_URI,
     published: false,
     types: {
-      conversation: { schema: 'https://briand.app/schemas/conversation/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      message: { schema: 'https://briand.app/schemas/message/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      memory: { schema: 'https://briand.app/schemas/memory/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      trace: { schema: 'https://briand.app/schemas/trace/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      feedback: { schema: 'https://briand.app/schemas/feedback/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      attachment: { schema: 'https://briand.app/schemas/attachment/v1', dataFormats: ['application/octet-stream'], encryptionRequired: true },
-      session: { schema: 'https://briand.app/schemas/session-anchor/v1', dataFormats: ['application/json'], encryptionRequired: true },
+      conversation: {
+        schema: 'https://briand.app/schemas/conversation/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      message: {
+        schema: 'https://briand.app/schemas/message/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      memory: {
+        schema: 'https://briand.app/schemas/memory/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      trace: {
+        schema: 'https://briand.app/schemas/trace/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      feedback: {
+        schema: 'https://briand.app/schemas/feedback/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      attachment: {
+        schema: 'https://briand.app/schemas/attachment/v1',
+        dataFormats: ['application/octet-stream'],
+        encryptionRequired: true,
+      },
+      session: {
+        schema: 'https://briand.app/schemas/session-anchor/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
       delta: { dataFormats: ['application/octet-stream'], encryptionRequired: true },
-      catalog: { schema: 'https://briand.app/schemas/catalog/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      opReceipt: { schema: 'https://briand.app/schemas/op-receipt/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      purge: { schema: 'https://briand.app/schemas/purge/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      policy: { schema: 'https://briand.app/schemas/policy/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      review: { schema: 'https://briand.app/schemas/review/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      receipt: { schema: 'https://briand.app/schemas/receipt/v1', dataFormats: ['application/json'], encryptionRequired: true },
+      catalog: {
+        schema: 'https://briand.app/schemas/catalog/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      opReceipt: {
+        schema: 'https://briand.app/schemas/op-receipt/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      purge: {
+        schema: 'https://briand.app/schemas/purge/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      policy: {
+        schema: 'https://briand.app/schemas/policy/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      review: {
+        schema: 'https://briand.app/schemas/review/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      receipt: {
+        schema: 'https://briand.app/schemas/receipt/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
       app: { schema: 'https://briand.app/schemas/app/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      appVersion: { schema: 'https://briand.app/schemas/app-version/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      appSuggestion: { schema: 'https://briand.app/schemas/app-suggestion/v1', dataFormats: ['application/json'], encryptionRequired: true },
+      appVersion: {
+        schema: 'https://briand.app/schemas/app-version/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      appSuggestion: {
+        schema: 'https://briand.app/schemas/app-suggestion/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
     },
     structure: {
       conversation: { $size: { max: 65_536 } },
@@ -80,12 +140,25 @@ export const BriandProtocol = defineModule({
       session: {
         $immutable: true,
         $size: { max: 8192 },
-        $tags: { $requiredTags: ['conversationKey'], $allowUndefinedTags: false, conversationKey: { type: 'string', minLength: 64, maxLength: 64 } },
+        $tags: {
+          $requiredTags: ['conversationKey'],
+          $allowUndefinedTags: false,
+          conversationKey: { type: 'string', minLength: 64, maxLength: 64 },
+        },
         delta: { $immutable: true, $size: { max: MAX_SESSION_DELTA_BYTES } },
       },
-      catalog: { $size: { max: 262_144 }, $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } } },
-      opReceipt: { $size: { max: 65_536 }, $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } } },
-      purge: { $size: { max: 65_536 }, $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } } },
+      catalog: {
+        $size: { max: 262_144 },
+        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } },
+      },
+      opReceipt: {
+        $size: { max: 65_536 },
+        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } },
+      },
+      purge: {
+        $size: { max: 65_536 },
+        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } },
+      },
       policy: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
       review: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
       receipt: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
@@ -122,7 +195,11 @@ export const AppCacheProtocol = defineModule({
     module: APP_CACHE_PROTOCOL_URI,
     published: false,
     types: {
-      cache: { schema: 'https://briand.app/schemas/app-cache/v1', dataFormats: ['application/json'], encryptionRequired: true },
+      cache: {
+        schema: 'https://briand.app/schemas/app-cache/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
     },
     structure: {
       cache: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },

@@ -162,7 +162,10 @@ function pinnedRequest(
         signal: init.signal,
         lookup: (_host, opts, callback) => {
           if (typeof opts === 'object' && opts.all) {
-            (callback as (err: NodeJS.ErrnoException | null, addrs: { address: string; family: number }[]) => void)(null, [address]);
+            (callback as (err: NodeJS.ErrnoException | null, addrs: { address: string; family: number }[]) => void)(
+              null,
+              [address],
+            );
           } else {
             callback(null, address.address, address.family);
           }
@@ -242,7 +245,9 @@ async function probeDwnInfo(
       ok: true,
       server: typeof info.server === 'string' && info.server.trim() ? info.server.trim() : null,
       maxFileSize: typeof info.maxFileSize === 'number' && Number.isFinite(info.maxFileSize) ? info.maxFileSize : null,
-      registrationRequired: Array.isArray(info.registrationRequirements) ? info.registrationRequirements.length > 0 : null,
+      registrationRequired: Array.isArray(info.registrationRequirements)
+        ? info.registrationRequirements.length > 0
+        : null,
     };
   } catch {
     return { ok: false, server: null, maxFileSize: null, registrationRequired: null };
@@ -427,7 +432,8 @@ async function inspectDwnEndpoint(params: {
   }
 
   const usedBytes = Math.max(0, Number(parsed.usage?.storageBytes ?? 0) || 0);
-  const quotaEnforced = typeof parsed.quota?.enforceStorageLeaseQuota === 'boolean' ? parsed.quota.enforceStorageLeaseQuota : null;
+  const quotaEnforced =
+    typeof parsed.quota?.enforceStorageLeaseQuota === 'boolean' ? parsed.quota.enforceStorageLeaseQuota : null;
   const leaseLimit = Math.max(0, Number(parsed.leases?.activeBytes ?? 0) || 0);
   const quotaLimit = Math.max(0, Number(parsed.quota?.maxStorageBytes ?? 0) || 0);
   const limitBytes = quotaLimit > 0 ? quotaLimit : leaseLimit;
@@ -437,7 +443,10 @@ async function inspectDwnEndpoint(params: {
 
   const leases: AccountStorageLease[] = Array.isArray(parsed.leases?.leases)
     ? parsed.leases.leases
-        .filter((item): item is { bytes: number; expiresAt: string } => !!item && typeof item.bytes === 'number' && typeof item.expiresAt === 'string')
+        .filter(
+          (item): item is { bytes: number; expiresAt: string } =>
+            !!item && typeof item.bytes === 'number' && typeof item.expiresAt === 'string',
+        )
         .map(item => ({ bytes: item.bytes, expiresAt: item.expiresAt }))
     : [];
 
@@ -533,9 +542,7 @@ export async function buildAccountOverview(options: BuildAccountOverviewOptions)
     });
   } catch (err) {
     resolutionError =
-      err instanceof Error && err.message
-        ? err.message
-        : 'Could not resolve your Enbox Node address right now.';
+      err instanceof Error && err.message ? err.message : 'Could not resolve your Enbox Node address right now.';
   }
 
   const eastUrl = normalizeEndpointUrl(options.dwnEastUrl);

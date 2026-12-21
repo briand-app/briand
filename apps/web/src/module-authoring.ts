@@ -23,7 +23,9 @@ function writeStorage(key: string, value: string | null): void {
     if (typeof localStorage === 'undefined') return;
     if (value === null) localStorage.removeItem(key);
     else localStorage.setItem(key, value);
-  } catch { /* ignore private mode / storage failures */ }
+  } catch {
+    /* ignore private mode / storage failures */
+  }
 }
 
 let optedIn = readStorage(MODULE_AUTHORING_KEY) === '1';
@@ -82,7 +84,9 @@ export function useModuleAuthoring(): ModuleAuthoringState {
   return useSyncExternalStore(
     listener => {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      return () => {
+        listeners.delete(listener);
+      };
     },
     () => snapshot,
   );

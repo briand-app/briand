@@ -1,9 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import {
-  restoreEncryptedStateDir,
-  StateSyncScheduler,
-  StateSyncSupersededError,
-} from './cf-state-sync.js';
+import { restoreEncryptedStateDir, StateSyncScheduler, StateSyncSupersededError } from './cf-state-sync.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
 import { WorkerMachineServer } from './worker-machine-server.js';
 import type { UseBwrapMode } from './worker-sandbox.js';
@@ -66,7 +62,10 @@ export async function startWorkerMachineFromEnv(env: NodeJS.ProcessEnv = process
       ...syncOptions,
       initialEtag: restored.etag,
       pollIntervalMs: 15_000,
-      onError: err => console.warn(JSON.stringify({ event: 'worker_state_sync_failed', error: err instanceof Error ? err.message : 'unknown' })),
+      onError: err =>
+        console.warn(
+          JSON.stringify({ event: 'worker_state_sync_failed', error: err instanceof Error ? err.message : 'unknown' }),
+        ),
     });
   }
 
@@ -79,8 +78,11 @@ export async function startWorkerMachineFromEnv(env: NodeJS.ProcessEnv = process
     remoteBuilderUrl,
     onPrepareSuspend: async () => {
       if (stateSync) {
-        try { await stateSync.flushNow(); }
-        catch (err) { if (!(err instanceof StateSyncSupersededError)) throw err; }
+        try {
+          await stateSync.flushNow();
+        } catch (err) {
+          if (!(err instanceof StateSyncSupersededError)) throw err;
+        }
       }
     },
   });
@@ -99,14 +101,16 @@ export async function startWorkerMachineFromEnv(env: NodeJS.ProcessEnv = process
   const flushState = async () => {
     if (!stateSync) return;
     stateSync.stop();
-    try { await stateSync.flushNow(); }
-    catch (err) { if (!(err instanceof StateSyncSupersededError)) throw err; }
+    try {
+      await stateSync.flushNow();
+    } catch (err) {
+      if (!(err instanceof StateSyncSupersededError)) throw err;
+    }
   };
   return { runtime, server, baseUrl, flushState };
 }
 
-const isMainModule =
-  typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMainModule = typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isMainModule) {
   startWorkerMachineFromEnv()
@@ -134,9 +138,7 @@ if (isMainModule) {
       process.once('SIGTERM', () => void shutdown());
     })
     .catch(err => {
-      process.stderr.write(
-        `Worker machine startup failed: ${err instanceof Error ? err.message : String(err)}\n`,
-      );
+      process.stderr.write(`Worker machine startup failed: ${err instanceof Error ? err.message : String(err)}\n`);
       process.exit(1);
     });
 }

@@ -120,7 +120,9 @@ export async function consumePendingShare(id: string): Promise<ConsumedSharePayl
   }
 }
 
-export function extractUrlShareParams(searchParams: URLSearchParams): { title?: string; text?: string; url?: string } | null {
+export function extractUrlShareParams(
+  searchParams: URLSearchParams,
+): { title?: string; text?: string; url?: string } | null {
   const title = searchParams.get('share_title')?.trim() || searchParams.get('title')?.trim() || undefined;
   const text = searchParams.get('share_text')?.trim() || undefined;
   const url = searchParams.get('share_url')?.trim() || undefined;

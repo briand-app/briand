@@ -13,21 +13,32 @@ export function devServiceWorker(): Plugin {
       const source = resolve(server.config.root, 'src/sw.ts');
       let code = '';
       let pending: Promise<void> | undefined;
-      const compile = () => pending ??= (async () => {
-        const result = await build({
-          configFile: false, root: server.config.root, publicDir: false,
-          logLevel: 'silent', clearScreen: false,
-          define: { 'import.meta.env.PROD': 'false', 'import.meta.env.DEV': 'true' },
-          build: {
-            write: false, minify: true, sourcemap: false, target: 'es2022',
-            rolldownOptions: { input: source, output: { format: 'es', codeSplitting: false } },
-          },
-        });
-        const outputs = Array.isArray(result) ? result : [result];
-        const entry = outputs.flatMap(output => 'output' in output ? output.output : []).find(output => output.type === 'chunk' && output.isEntry);
-        if (!entry || entry.type !== 'chunk') throw new Error('Development service worker did not compile.');
-        code = entry.code;
-      })().finally(() => { pending = undefined; });
+      const compile = () =>
+        (pending ??= (async () => {
+          const result = await build({
+            configFile: false,
+            root: server.config.root,
+            publicDir: false,
+            logLevel: 'silent',
+            clearScreen: false,
+            define: { 'import.meta.env.PROD': 'false', 'import.meta.env.DEV': 'true' },
+            build: {
+              write: false,
+              minify: true,
+              sourcemap: false,
+              target: 'es2022',
+              rolldownOptions: { input: source, output: { format: 'es', codeSplitting: false } },
+            },
+          });
+          const outputs = Array.isArray(result) ? result : [result];
+          const entry = outputs
+            .flatMap(output => ('output' in output ? output.output : []))
+            .find(output => output.type === 'chunk' && output.isEntry);
+          if (!entry || entry.type !== 'chunk') throw new Error('Development service worker did not compile.');
+          code = entry.code;
+        })().finally(() => {
+          pending = undefined;
+        }));
       await compile();
       server.watcher.on('change', filename => {
         if (resolve(filename) === source) void compile().catch(error => server.config.logger.error(String(error)));
@@ -40,7 +51,10 @@ export function devServiceWorker(): Plugin {
           response.setHeader('Cache-Control', 'no-store');
           response.setHeader('Service-Worker-Allowed', '/');
           response.end(code);
-        } catch { response.statusCode = 503; response.end('Service worker build unavailable'); }
+        } catch {
+          response.statusCode = 503;
+          response.end('Service worker build unavailable');
+        }
       });
     },
   };

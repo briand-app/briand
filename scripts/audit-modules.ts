@@ -8,12 +8,17 @@ import { appPathParent, reachableAppPaths } from '@briand/shared/personal-apps';
 import { protocolPaths } from '@briand/shared/record-schema';
 
 const root = process.argv[2];
-if (!root) throw new Error('Pass the path to the canonical packages/modules directory. See packages/modules/README.md.');
+if (!root)
+  throw new Error('Pass the path to the canonical packages/modules directory. See packages/modules/README.md.');
 async function read<T>(file: string): Promise<T> {
   return JSON.parse(await readFile(join(root, file), 'utf8'));
 }
 async function readExamples(moduleId: string): Promise<{ path: string; encoding: string; data: unknown }[]> {
-  for (const rel of [`dist/artifacts/${moduleId}/examples.json`, `modules/${moduleId}/examples.json`, `${moduleId}/examples.json`]) {
+  for (const rel of [
+    `dist/artifacts/${moduleId}/examples.json`,
+    `modules/${moduleId}/examples.json`,
+    `${moduleId}/examples.json`,
+  ]) {
     try {
       await access(join(root, rel));
       return await read(rel);
@@ -51,8 +56,12 @@ for (const { bundle } of directory) {
     const provider = bundles.find(other => other.definition.module === parent.module);
     return !provider || parent.path.includes('/') || !targets.get(provider.id)?.has(parent.path);
   });
-  rows.push({ module: bundle.id, chat: paths.size, app: reachableAppPaths(bundle, bundles).length,
-    requiresExistingParent: needsParent.join(', ') });
+  rows.push({
+    module: bundle.id,
+    chat: paths.size,
+    app: reachableAppPaths(bundle, bundles).length,
+    requiresExistingParent: needsParent.join(', '),
+  });
 }
 console.table(rows);
 console.log(`${examples} valid examples across ${directory.length} modules, ${personal.length} personal collections.`);

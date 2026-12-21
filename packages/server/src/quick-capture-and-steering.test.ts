@@ -7,7 +7,11 @@ import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import type { BackgroundDataOperation, BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
+import type {
+  BackgroundDataOperation,
+  BackgroundDataRecord,
+  BackgroundDataResult,
+} from '@briand/shared/background-data';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { CaptureService } from './capture-service.js';
@@ -32,7 +36,12 @@ const BUDGETS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'budgets')!;
 const BOOKMARKS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'bookmarks')!;
 const EXPENSES_URI = PROTOCOL_CATALOG.find(b => b.id === 'expenses')?.definition.module ?? BOOKMARKS_URI;
 
-function makeRecord(id: string, path: string, data: Record<string, unknown>, module = WORKSPACE_PROTOCOL_URI): BackgroundDataRecord {
+function makeRecord(
+  id: string,
+  path: string,
+  data: Record<string, unknown>,
+  module = WORKSPACE_PROTOCOL_URI,
+): BackgroundDataRecord {
   const now = new Date().toISOString();
   return {
     id,
@@ -86,7 +95,9 @@ function makeFakeInference(handlers: {
   };
 }
 
-function makeInMemoryData(initialModules: string[] = [ASSISTANT_PROTOCOL_URI, DATA_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI]) {
+function makeInMemoryData(
+  initialModules: string[] = [ASSISTANT_PROTOCOL_URI, DATA_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI],
+) {
   const store = new Map<string, BackgroundDataRecord>();
   const promotedOps: string[] = [];
   const modules = new Set(initialModules);
@@ -95,7 +106,9 @@ function makeInMemoryData(initialModules: string[] = [ASSISTANT_PROTOCOL_URI, DA
     if (op.operation === 'status') return { ready: true, modules: [...modules] };
     if (op.operation === 'check-access') return { ready: modules.has(op.module), modules: [...modules] };
     if (op.operation === 'query') {
-      const rows = [...store.values()].filter(r => r.module === op.module && r.path === op.path && (!op.recordId || r.id === op.recordId));
+      const rows = [...store.values()].filter(
+        r => r.module === op.module && r.path === op.path && (!op.recordId || r.id === op.recordId),
+      );
       return { ready: true, records: rows };
     }
     if (op.operation === 'read-record') {
@@ -127,7 +140,10 @@ function makeInMemoryData(initialModules: string[] = [ASSISTANT_PROTOCOL_URI, DA
         byteLength: 1024,
         sha256: 'a'.repeat(64),
       };
-      store.set(key(FILES_PROTOCOL_URI, 'file', fileId), makeRecord(fileId, 'file', fileRef as unknown as Record<string, unknown>, FILES_PROTOCOL_URI));
+      store.set(
+        key(FILES_PROTOCOL_URI, 'file', fileId),
+        makeRecord(fileId, 'file', fileRef as unknown as Record<string, unknown>, FILES_PROTOCOL_URI),
+      );
       return { ready: true, fileRef };
     }
     if (op.operation === 'read-file') {
@@ -169,7 +185,10 @@ test('#7: findFileReferenceFields selects only file-specific or files/v1-pinned 
       title: { type: 'string' },
       attachments: {
         type: 'array',
-        items: { type: 'object', properties: { recordId: { type: 'string' }, moduleUri: { const: FILES_PROTOCOL_URI } } },
+        items: {
+          type: 'object',
+          properties: { recordId: { type: 'string' }, moduleUri: { const: FILES_PROTOCOL_URI } },
+        },
       },
       receiptFile: {
         type: 'object',
@@ -199,10 +218,9 @@ test('#7: findFileReferenceFields selects only file-specific or files/v1-pinned 
     findFileReferenceFields(BILLS_BUNDLE.schemas['https://enbox.id/modules/bills/v1/schemas/payment']),
     [],
   );
-  assert.deepEqual(
-    findFileReferenceFields(BILLS_BUNDLE.schemas['https://enbox.id/modules/bills/v1/schemas/bill']),
-    [{ field: 'document', isArray: false }],
-  );
+  assert.deepEqual(findFileReferenceFields(BILLS_BUNDLE.schemas['https://enbox.id/modules/bills/v1/schemas/bill']), [
+    { field: 'document', isArray: false },
+  ]);
 });
 
 test('#6: BackgroundJobLedger steering validation, secret rejection, limit, consumeSteerings, and forgetSources cleanup', () => {
@@ -301,7 +319,10 @@ test('#6: BackgroundJobLedger decidePlan validates approve/skip/secrets/state tr
 test('#6: isCompoundMultiStepRequest stays silent on simple turns and pauses only on compound work', () => {
   assert.equal(isCompoundMultiStepRequest('What is the weather in Miami?'), false);
   assert.equal(isCompoundMultiStepRequest('Save AAPL to my watchlist.'), false);
-  assert.equal(isCompoundMultiStepRequest('Find Art Basel events and save them to my calendar and add venues to Places.'), true);
+  assert.equal(
+    isCompoundMultiStepRequest('Find Art Basel events and save them to my calendar and add venues to Places.'),
+    true,
+  );
   assert.equal(isCompoundMultiStepRequest('Find top 5 coffee shops and build an interactive map app.'), true);
   assert.equal(isCompoundMultiStepRequest('Make me a plan to organize my summer trip and tasks.'), true);
   assert.equal(isCompoundMultiStepRequest('Find coffee shops and build an app', { quickCapture: true }), false);
@@ -322,17 +343,25 @@ test('#6: OpenRouterClient injects mid-flight steering between rounds and emits 
       round += 1;
       const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: string }> };
       seenUserMessages.push(...body.messages.filter(m => m.role === 'user').map(m => String(m.content)));
-      const sse = round === 1
-        ? [
-            { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'noop_read', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] },
-          ]
-        : [
-            { choices: [{ delta: { content: 'Short steered reply.' }, finish_reason: 'stop' }] },
-          ];
-      return new Response(
-        sse.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n',
-        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
-      );
+      const sse =
+        round === 1
+          ? [
+              {
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [{ index: 0, id: 'call_1', function: { name: 'noop_read', arguments: '{}' } }],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+              },
+            ]
+          : [{ choices: [{ delta: { content: 'Short steered reply.' }, finish_reason: 'stop' }] }];
+      return new Response(sse.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
     },
   });
 
@@ -354,7 +383,11 @@ test('#6: OpenRouterClient injects mid-flight steering between rounds and emits 
       {
         definition: {
           type: 'function',
-          function: { name: 'noop_read', description: 'Read fixture.', parameters: { type: 'object', properties: {}, additionalProperties: false } },
+          function: {
+            name: 'noop_read',
+            description: 'Read fixture.',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+          },
         },
         async execute() {
           return { result: { ok: true } };
@@ -365,15 +398,24 @@ test('#6: OpenRouterClient injects mid-flight steering between rounds and emits 
 
   assert.equal(result.content, 'Short steered reply.');
   assert.deepEqual(emitted, ['Keep it under two sentences.']);
-  assert.ok(seenUserMessages.some(msg => msg.includes('Mid-turn steering') && msg.includes('Keep it under two sentences.')));
+  assert.ok(
+    seenUserMessages.some(msg => msg.includes('Mid-turn steering') && msg.includes('Keep it under two sentences.')),
+  );
 });
 
 test('#7: CaptureService gates uncertainFields for review and promotes standalone keepOriginalFiles after approval', async () => {
-  const mem = makeInMemoryData([ASSISTANT_PROTOCOL_URI, DATA_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BOOKMARKS_URI, ATTACHMENT_PROTOCOL_URI, FILES_PROTOCOL_URI]);
+  const mem = makeInMemoryData([
+    ASSISTANT_PROTOCOL_URI,
+    DATA_PROTOCOL_URI,
+    WORKSPACE_PROTOCOL_URI,
+    BOOKMARKS_URI,
+    ATTACHMENT_PROTOCOL_URI,
+    FILES_PROTOCOL_URI,
+  ]);
   const capture = new CaptureService({ data: mem.exec, inference: makeFakeInference({}) });
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   try {
-    const job = ledger.enqueue({
+    ledger.enqueue({
       ownerDid: OWNER,
       kind: 'capture.records',
       title: 'Quick capture',
@@ -385,7 +427,9 @@ test('#7: CaptureService gates uncertainFields for review and promotes standalon
       lease,
       signal: new AbortController().signal,
       assertActive() {},
-      checkpoint(stage: string, value: unknown) { ledger.checkpoint(lease, stage, value); },
+      checkpoint(stage: string, value: unknown) {
+        ledger.checkpoint(lease, stage, value);
+      },
     };
 
     const candidateInput = {
@@ -405,21 +449,32 @@ test('#7: CaptureService gates uncertainFields for review and promotes standalon
       ],
     };
 
-    await assert.rejects(
-      capture.run(candidateInput, ctx, { directRequest: true }),
-      (err: unknown) => {
-        const w = err as { status?: string; message?: string };
-        return w.status === 'waiting_review' && /low confidence/i.test(w.message ?? '');
-      },
-    );
+    await assert.rejects(capture.run(candidateInput, ctx, { directRequest: true }), (err: unknown) => {
+      const w = err as { status?: string; message?: string };
+      return w.status === 'waiting_review' && /low confidence/i.test(w.message ?? '');
+    });
 
     const reviews = await capture.reviews(OWNER);
     assert.equal(reviews.length, 1);
     assert.equal(reviews[0]!.candidate.uncertainFields?.[0]?.field, 'title');
 
     // Approve with keepOriginalFiles = true (bookmark has no native file reference field)
-    await capture.decideReview(OWNER, reviews[0]!.reviewId, 'approved', 'req-qc-approve', undefined, undefined, undefined, undefined, true);
-    const completed = await capture.run(candidateInput, { ...ctx, lease: { ...lease, checkpoint: undefined } }, { directRequest: true });
+    await capture.decideReview(
+      OWNER,
+      reviews[0]!.reviewId,
+      'approved',
+      'req-qc-approve',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+    const completed = await capture.run(
+      candidateInput,
+      { ...ctx, lease: { ...lease, checkpoint: undefined } },
+      { directRequest: true },
+    );
     assert.equal((completed.result as { records: Array<{ status: string }> }).records[0]?.status, 'saved');
     assert.ok(mem.promotedOps.some(id => id.startsWith('file-keep:') && id.endsWith(':att-99')));
   } finally {
@@ -428,7 +483,14 @@ test('#7: CaptureService gates uncertainFields for review and promotes standalon
 });
 
 test('#7: CaptureService auto-links bills.bill.document without pre-approval promotion, then promotes on approval', async () => {
-  const mem = makeInMemoryData([ASSISTANT_PROTOCOL_URI, DATA_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BILLS_URI, ATTACHMENT_PROTOCOL_URI, FILES_PROTOCOL_URI]);
+  const mem = makeInMemoryData([
+    ASSISTANT_PROTOCOL_URI,
+    DATA_PROTOCOL_URI,
+    WORKSPACE_PROTOCOL_URI,
+    BILLS_URI,
+    ATTACHMENT_PROTOCOL_URI,
+    FILES_PROTOCOL_URI,
+  ]);
   const capture = new CaptureService({ data: mem.exec, inference: makeFakeInference({}) });
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   try {
@@ -444,7 +506,9 @@ test('#7: CaptureService auto-links bills.bill.document without pre-approval pro
       lease,
       signal: new AbortController().signal,
       assertActive() {},
-      checkpoint(stage: string, value: unknown) { ledger.checkpoint(lease, stage, value); },
+      checkpoint(stage: string, value: unknown) {
+        ledger.checkpoint(lease, stage, value);
+      },
     };
     const billInput = {
       source: 'site' as const,
@@ -474,7 +538,11 @@ test('#7: CaptureService auto-links bills.bill.document without pre-approval pro
     assert.equal(reviews[0]!.candidate.fileLinks?.[0]?.targetRecordId, 'att-bill-42');
 
     await capture.decideReview(OWNER, reviews[0]!.reviewId, 'approved', 'req-bill-approve');
-    const completed = await capture.run(billInput, { ...ctx, lease: { ...lease, checkpoint: undefined } }, { directRequest: true, requireReview: true });
+    const completed = await capture.run(
+      billInput,
+      { ...ctx, lease: { ...lease, checkpoint: undefined } },
+      { directRequest: true, requireReview: true },
+    );
     assert.equal((completed.result as { records: Array<{ status: string }> }).records[0]?.status, 'saved');
     assert.equal(mem.promotedOps.length, 1);
     assert.ok(mem.promotedOps[0]!.startsWith('file-promote:'));
@@ -492,7 +560,13 @@ test('#7: CaptureService auto-links bills.bill.document without pre-approval pro
 });
 
 test('#6: MicroAppService consumes mid-flight steering during build and falls back safely to lastVerified if steered rebuild fails', async () => {
-  const mem = makeInMemoryData([ASSISTANT_PROTOCOL_URI, DATA_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, APPS_PROTOCOL_URI, BOOKMARKS_URI]);
+  const mem = makeInMemoryData([
+    ASSISTANT_PROTOCOL_URI,
+    DATA_PROTOCOL_URI,
+    WORKSPACE_PROTOCOL_URI,
+    APPS_PROTOCOL_URI,
+    BOOKMARKS_URI,
+  ]);
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   const runner = new BackgroundJobRunner(ledger);
   let buildCall = 0;
@@ -504,7 +578,10 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
       jobs: ledger,
       jobRunner: runner,
       executeBackgroundData: mem.exec,
-      async appArtifact(_owner: string, op: { operation: string; package?: { source: { tsx: string; css: string } } }): Promise<AppArtifact> {
+      async appArtifact(
+        _owner: string,
+        op: { operation: string; package?: { source: { tsx: string; css: string } } },
+      ): Promise<AppArtifact> {
         if (op.operation === 'build') {
           buildCall += 1;
           if (buildCall === 2) {
@@ -551,7 +628,12 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
               description: 'Read saved bookmarks.',
               workflow: {
                 outcome: 'Browse saved bookmarks.',
-                interactions: [{ description: 'View bookmarks.', uses: [{ module: BOOKMARKS_URI, path: 'bookmark', operation: 'read' }] }],
+                interactions: [
+                  {
+                    description: 'View bookmarks.',
+                    uses: [{ module: BOOKMARKS_URI, path: 'bookmark', operation: 'read' }],
+                  },
+                ],
               },
               dataSources: [],
             }),
@@ -588,7 +670,7 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
   );
   const service = new MicroAppService(workspace);
   try {
-    const job = ledger.enqueue({
+    ledger.enqueue({
       ownerDid: OWNER,
       kind: 'apps.build',
       title: 'Build Bookmark Shelf',
@@ -600,7 +682,9 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
       lease,
       signal: new AbortController().signal,
       assertActive() {},
-      checkpoint(stage, value) { ledger.checkpoint(lease, stage, value); },
+      checkpoint(stage, value) {
+        ledger.checkpoint(lease, stage, value);
+      },
       consumeSteerings() {
         if (buildCall === 1 && !steerDelivered) {
           steerDelivered = true;
@@ -612,7 +696,11 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
     assert.ok(steerDelivered, 'Post-verify steering should be consumed');
     assert.ok(seenClarifications.length >= 2, 'Steering should trigger a rebuild pass');
     assert.ok(seenClarifications[1]!.includes('Use compact cards layout'));
-    assert.equal((out.result as { versionId: string }).versionId, `v-${'1'.repeat(40)}`, 'Must fall back cleanly to lastVerified v1');
+    assert.equal(
+      (out.result as { versionId: string }).versionId,
+      `v-${'1'.repeat(40)}`,
+      'Must fall back cleanly to lastVerified v1',
+    );
   } finally {
     await runner.close();
     ledger.close();
@@ -620,7 +708,13 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
 });
 
 test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance + quickCapture/voiceDump flags', async () => {
-  const mem = makeInMemoryData([ASSISTANT_PROTOCOL_URI, DATA_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BOOKMARKS_URI, EXPENSES_URI]);
+  const mem = makeInMemoryData([
+    ASSISTANT_PROTOCOL_URI,
+    DATA_PROTOCOL_URI,
+    WORKSPACE_PROTOCOL_URI,
+    BOOKMARKS_URI,
+    EXPENSES_URI,
+  ]);
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   const runner = new BackgroundJobRunner(ledger);
   let lastInferenceReq: InferenceRequest | undefined;
@@ -671,7 +765,9 @@ test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance
         lease,
         signal: new AbortController().signal,
         assertActive() {},
-        checkpoint(stage, value) { ledger.checkpoint(lease, stage, value); },
+        checkpoint(stage, value) {
+          ledger.checkpoint(lease, stage, value);
+        },
       }),
       (err: unknown) => (err as { code?: string }).code === TURN_PLAN_WAIT_CODE,
     );
@@ -684,7 +780,9 @@ test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance
       lease: lease2,
       signal: new AbortController().signal,
       assertActive() {},
-      checkpoint(stage, value) { ledger.checkpoint(lease2, stage, value); },
+      checkpoint(stage, value) {
+        ledger.checkpoint(lease2, stage, value);
+      },
       consumeSteerings: () => [{ id: 'st-1', text: 'Keep reply short', createdAt: new Date().toISOString() }],
     });
     assert.equal(lastInferenceReq?.approvedPlan?.userNote, 'Prefer free events');
@@ -708,7 +806,9 @@ test('#6: HTTP routes /jobs/:id/steer and /jobs/:id/plan enforce auth and accept
   const auth = {
     account: () => OWNER,
     principal: () => OWNER,
-    async requireManagement() { return OWNER; },
+    async requireManagement() {
+      return OWNER;
+    },
   } as unknown as InferenceAuth;
   const app = express();
   app.use(express.json());
@@ -730,7 +830,7 @@ test('#6: HTTP routes /jobs/:id/steer and /jobs/:id/plan enforce auth and accept
       body: JSON.stringify({ text: 'Focus on budget items.' }),
     });
     assert.equal(steerRes.status, 202);
-    const steerBody = await steerRes.json() as { steering: { text: string; status: string } };
+    const steerBody = (await steerRes.json()) as { steering: { text: string; status: string } };
     assert.equal(steerBody.steering.text, 'Focus on budget items.');
     assert.equal(steerBody.steering.status, 'queued');
 
@@ -746,7 +846,7 @@ test('#6: HTTP routes /jobs/:id/steer and /jobs/:id/plan enforce auth and accept
       body: JSON.stringify({ action: 'skip' }),
     });
     assert.equal(planRes.status, 202);
-    const planBody = await planRes.json() as { job: { status: string; progress?: { plan?: { status: string } } } };
+    const planBody = (await planRes.json()) as { job: { status: string; progress?: { plan?: { status: string } } } };
     assert.equal(planBody.job.status, 'queued');
     assert.equal(planBody.job.progress?.plan?.status, 'skipped');
   } finally {

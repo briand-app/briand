@@ -121,7 +121,10 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
     const fleetLedger = new FleetLedger({ path: ':memory:' });
     const owners = ['did:dht:phantom-a', 'did:dht:phantom-b'];
     owners.forEach((owner, index) => {
-      fleetLedger.updateMachineMetadata(owner, { machineId: `gone-${index}`, internalUrl: `http://workers.briand.internal/proxy/gone-${index}` });
+      fleetLedger.updateMachineMetadata(owner, {
+        machineId: `gone-${index}`,
+        internalUrl: `http://workers.briand.internal/proxy/gone-${index}`,
+      });
       fleetLedger.markMachineAwake(owner);
     });
     const calls: string[] = [];
@@ -144,7 +147,10 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
       }
       assert.deepEqual(fleetLedger.listRunningMachineAccountIds(), []);
       for (const owner of owners) assert.equal(fleetLedger.getMachine(owner)?.status, 'suspended');
-      assert.ok(calls.every(call => !call.includes('/machines/ensure')), 'healing never provisions');
+      assert.ok(
+        calls.every(call => !call.includes('/machines/ensure')),
+        'healing never provisions',
+      );
     } finally {
       await coordinator.close();
       fleetLedger.close();
@@ -154,7 +160,10 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
   it('still idle-suspends a running machine after a wake fails its health check', async () => {
     const fleetLedger = new FleetLedger({ path: ':memory:' });
     const owner = 'did:dht:unhealthy-wake';
-    fleetLedger.updateMachineMetadata(owner, { machineId: 'm-1', internalUrl: 'http://workers.briand.internal/proxy/hash-1' });
+    fleetLedger.updateMachineMetadata(owner, {
+      machineId: 'm-1',
+      internalUrl: 'http://workers.briand.internal/proxy/hash-1',
+    });
     fleetLedger.markMachineAwake(owner);
     const suspends: string[] = [];
     const provisioner = new CloudflareContainerProvisioner({
@@ -184,7 +193,10 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
             internalUrl: 'http://workers.briand.internal/proxy/hash-1',
           });
         }
-        if (url.endsWith('/machines/m-1/suspend')) { suspends.push(url); return Response.json({ ok: true }); }
+        if (url.endsWith('/machines/m-1/suspend')) {
+          suspends.push(url);
+          return Response.json({ ok: true });
+        }
         throw new Error(`Unexpected request ${init?.method ?? 'GET'} ${url}`);
       },
     });
@@ -206,58 +218,116 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
   // A machine that is being frozen, or has stopped answering, never replies. These cover what the gateway does then.
   function quietMachine(owner: string, options: { suspend?: () => Promise<void> } = {}) {
     const fleetLedger = new FleetLedger({ path: ':memory:' });
-    const machine = { machineId: 'm-quiet', volumeId: 'vol-quiet', state: 'awake' as const, region: 'cloudflare', internalUrl: 'http://workers.briand.internal/proxy/quiet', vcpus: 2, memoryMb: 2048, volumeGb: 2 };
-    fleetLedger.updateMachineMetadata(owner, { machineId: machine.machineId, volumeId: machine.volumeId, internalUrl: machine.internalUrl });
+    const machine = {
+      machineId: 'm-quiet',
+      volumeId: 'vol-quiet',
+      state: 'awake' as const,
+      region: 'cloudflare',
+      internalUrl: 'http://workers.briand.internal/proxy/quiet',
+      vcpus: 2,
+      memoryMb: 2048,
+      volumeGb: 2,
+    };
+    fleetLedger.updateMachineMetadata(owner, {
+      machineId: machine.machineId,
+      volumeId: machine.volumeId,
+      internalUrl: machine.internalUrl,
+    });
     fleetLedger.markMachineAwake(owner);
     const events: string[] = [];
     const provisioner = {
       ensureMachine: async () => machine,
       getMachineStatus: async () => machine,
-      wakeMachine: async () => { events.push('wake'); return { machineId: machine.machineId, state: 'awake' as const, wokeAt: new Date().toISOString(), internalUrl: machine.internalUrl, wakeLatencyMs: 1 }; },
-      suspendMachine: async () => { events.push('suspend-start'); await options.suspend?.(); events.push('suspend-end'); return { machineId: machine.machineId, state: 'suspended' as const, suspendedAt: new Date().toISOString() }; },
+      wakeMachine: async () => {
+        events.push('wake');
+        return {
+          machineId: machine.machineId,
+          state: 'awake' as const,
+          wokeAt: new Date().toISOString(),
+          internalUrl: machine.internalUrl,
+          wakeLatencyMs: 1,
+        };
+      },
+      suspendMachine: async () => {
+        events.push('suspend-start');
+        await options.suspend?.();
+        events.push('suspend-end');
+        return { machineId: machine.machineId, state: 'suspended' as const, suspendedAt: new Date().toISOString() };
+      },
     };
     return { fleetLedger, provisioner, events };
   }
   /** Never answers; ends the way a real request does when its deadline passes. */
-  const noAnswer = (init?: RequestInit) => new Promise<globalThis.Response>((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)));
+  const noAnswer = (init?: RequestInit) =>
+    new Promise<globalThis.Response>((_resolve, reject) =>
+      init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)),
+    );
 
   it('gives a request to a silent machine a deadline, and asks once more when the request only reads', async () => {
     const owner = 'did:dht:silent-machine';
     const { fleetLedger, provisioner, events } = quietMachine(owner);
     const requests: string[] = [];
     let silent = 1;
-    const coordinator = new CloudCoordinator({ fleetLedger, provisioner, idleTimeoutMs: 60_000, machineRequestTimeouts: { check: 60, data: 60 },
+    const coordinator = new CloudCoordinator({
+      fleetLedger,
+      provisioner,
+      idleTimeoutMs: 60_000,
+      machineRequestTimeouts: { check: 60, data: 60 },
       fetchImpl: async (input, init) => {
         const operation = JSON.parse(String(init?.body ?? '{}')).request?.operation ?? String(input);
         requests.push(operation);
         if (silent-- > 0) return noAnswer(init);
         return Response.json({ ok: true, result: { ready: true, modules: [] } });
-      } });
+      },
+    });
     try {
       await coordinator.ready();
       // The first status check is never answered. It is given up on after its deadline and asked again.
       const started = Date.now();
-      assert.deepEqual(await coordinator.executeBackgroundData(owner, { operation: 'status' }), { ready: true, modules: [] });
+      assert.deepEqual(await coordinator.executeBackgroundData(owner, { operation: 'status' }), {
+        ready: true,
+        modules: [],
+      });
       assert.ok(Date.now() - started < 5000, 'a silent machine does not hold a request for minutes');
       assert.deepEqual(requests, ['status', 'status']);
       assert.deepEqual(events, ['wake', 'wake'], 'the machine is checked again before the second attempt');
 
       // A write is not repeated here: its job retries it with its own receipt. The caller is told plainly.
-      silent = 1; requests.length = 0;
-      await assert.rejects(coordinator.executeBackgroundData(owner, { operation: 'commit', module: 'https://enbox.id/modules/tasks/v1', path: 'task', operationId: 'op-1', data: { title: 'x' } }),
-        (error: Error & { code?: string; status?: number }) => error.code === 'WORKER_TIMEOUT' && error.status === 504 && /did not answer in time/.test(error.message));
+      silent = 1;
+      requests.length = 0;
+      await assert.rejects(
+        coordinator.executeBackgroundData(owner, {
+          operation: 'commit',
+          module: 'https://enbox.id/modules/tasks/v1',
+          path: 'task',
+          operationId: 'op-1',
+          data: { title: 'x' },
+        }),
+        (error: Error & { code?: string; status?: number }) =>
+          error.code === 'WORKER_TIMEOUT' && error.status === 504 && /did not answer in time/.test(error.message),
+      );
       assert.deepEqual(requests, ['commit']);
 
       // A read that goes unanswered twice fails with the same plain message, not the HTTP client's.
-      silent = 2; requests.length = 0;
-      await assert.rejects(coordinator.executeBackgroundData(owner, { operation: 'query', module: 'https://enbox.id/modules/tasks/v1', path: 'task' }), /did not answer in time/);
+      silent = 2;
+      requests.length = 0;
+      await assert.rejects(
+        coordinator.executeBackgroundData(owner, {
+          operation: 'query',
+          module: 'https://enbox.id/modules/tasks/v1',
+          path: 'task',
+        }),
+        /did not answer in time/,
+      );
       assert.deepEqual(requests, ['query', 'query']);
 
       // The caller giving up is not a timeout, and is not retried.
-      silent = 1; requests.length = 0;
+      silent = 1;
+      requests.length = 0;
       const abort = new AbortController();
       const pending = coordinator.executeBackgroundData(owner, { operation: 'status' }, { signal: abort.signal });
-      await new Promise(resolve => setTimeout(resolve, 10)); abort.abort(new Error('caller left'));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      abort.abort(new Error('caller left'));
       await assert.rejects(pending, /caller left/);
       assert.deepEqual(requests, ['status']);
     } finally {
@@ -270,26 +340,47 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
     const owner = 'did:dht:burst';
     const { fleetLedger, provisioner, events } = quietMachine(owner);
     let failing = false;
-    const coordinator = new CloudCoordinator({ fleetLedger, provisioner, idleTimeoutMs: 60_000,
-      fetchImpl: async (input) => {
+    const coordinator = new CloudCoordinator({
+      fleetLedger,
+      provisioner,
+      idleTimeoutMs: 60_000,
+      fetchImpl: async input => {
         if (String(input).endsWith('/background/data')) events.push('request');
         if (failing) throw new TypeError('fetch failed');
         return Response.json({ ok: true, result: { ready: true, modules: [] } });
-      } });
+      },
+    });
     try {
       await coordinator.ready();
       // Saving a dozen records is a dozen reads and writes in a row.
-      await Promise.all(Array.from({ length: 4 }, () => coordinator.executeBackgroundData(owner, { operation: 'status' })));
+      await Promise.all(
+        Array.from({ length: 4 }, () => coordinator.executeBackgroundData(owner, { operation: 'status' })),
+      );
       for (let index = 0; index < 8; index++) await coordinator.executeBackgroundData(owner, { operation: 'status' });
-      assert.equal(events.filter(event => event === 'wake').length, 1, 'the provisioner is asked about the machine once, not before each of the twelve');
+      assert.equal(
+        events.filter(event => event === 'wake').length,
+        1,
+        'the provisioner is asked about the machine once, not before each of the twelve',
+      );
       assert.equal(events.filter(event => event === 'request').length, 12);
 
       // A machine that stops answering is no longer taken on trust: the next request checks it properly.
-      failing = true; events.length = 0;
-      await assert.rejects(coordinator.executeBackgroundData(owner, { operation: 'commit', module: 'https://enbox.id/modules/tasks/v1', path: 'task', operationId: 'op-2', data: { title: 'x' } }),
-        (error: Error & { code?: string; status?: number }) => error.code === 'WORKER_UNREACHABLE' && error.status === 503 && /could not be reached/.test(error.message));
+      failing = true;
+      events.length = 0;
+      await assert.rejects(
+        coordinator.executeBackgroundData(owner, {
+          operation: 'commit',
+          module: 'https://enbox.id/modules/tasks/v1',
+          path: 'task',
+          operationId: 'op-2',
+          data: { title: 'x' },
+        }),
+        (error: Error & { code?: string; status?: number }) =>
+          error.code === 'WORKER_UNREACHABLE' && error.status === 503 && /could not be reached/.test(error.message),
+      );
       assert.deepEqual(events, ['request'], 'the write went to the machine it trusted');
-      failing = false; events.length = 0;
+      failing = false;
+      events.length = 0;
       await coordinator.executeBackgroundData(owner, { operation: 'status' });
       assert.deepEqual(events, ['wake', 'request']);
     } finally {
@@ -301,27 +392,61 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
   it('says where a slow operation spent its time, without saying whose it was', async () => {
     const owner = 'did:dht:slow-operation';
     const { fleetLedger, provisioner } = quietMachine(owner);
-    const coordinator = new CloudCoordinator({ fleetLedger, provisioner, idleTimeoutMs: 60_000, slowOperationMs: 0,
-      fetchImpl: async () => { await new Promise(resolve => setTimeout(resolve, 35)); return Response.json({ ok: true, result: { records: [] }, timing: { workerMs: 12, sessionMs: 9 } }); } });
+    const coordinator = new CloudCoordinator({
+      fleetLedger,
+      provisioner,
+      idleTimeoutMs: 60_000,
+      slowOperationMs: 0,
+      fetchImpl: async () => {
+        await new Promise(resolve => setTimeout(resolve, 35));
+        return Response.json({ ok: true, result: { records: [] }, timing: { workerMs: 12, sessionMs: 9 } });
+      },
+    });
     const logged: Array<Record<string, unknown>> = [];
     const warn = console.warn;
-    console.warn = (line: unknown) => { try { logged.push(JSON.parse(String(line))); } catch { /* Not one of ours. */ } };
+    console.warn = (line: unknown) => {
+      try {
+        logged.push(JSON.parse(String(line)));
+      } catch {
+        /* Not one of ours. */
+      }
+    };
     try {
       await coordinator.ready();
-      await coordinator.executeBackgroundData(owner, { operation: 'query', module: 'https://enbox.id/modules/tasks/v1', path: 'task' });
+      await coordinator.executeBackgroundData(owner, {
+        operation: 'query',
+        module: 'https://enbox.id/modules/tasks/v1',
+        path: 'task',
+      });
     } finally {
       console.warn = warn;
       await coordinator.close();
       fleetLedger.close();
     }
     const operation = logged.find(entry => entry.event === 'slow_worker_operation')!;
-    assert.deepEqual({ operation: operation.operation, module: operation.module, path: operation.path, workerMs: operation.workerMs, sessionMs: operation.sessionMs, attempt: operation.attempt },
-      { operation: 'query', module: 'https://enbox.id/modules/tasks/v1', path: 'task', workerMs: 12, sessionMs: 9, attempt: 1 });
+    assert.deepEqual(
+      {
+        operation: operation.operation,
+        module: operation.module,
+        path: operation.path,
+        workerMs: operation.workerMs,
+        sessionMs: operation.sessionMs,
+        attempt: operation.attempt,
+      },
+      {
+        operation: 'query',
+        module: 'https://enbox.id/modules/tasks/v1',
+        path: 'task',
+        workerMs: 12,
+        sessionMs: 9,
+        attempt: 1,
+      },
+    );
     assert.ok(
       Number(operation.requestMs) >= 15 &&
-      Number(operation.ms) >= Number(operation.requestMs) &&
-      Number(operation.machineMs) >= 0 &&
-      Number(operation.machineMs) + Number(operation.requestMs) === Number(operation.ms),
+        Number(operation.ms) >= Number(operation.requestMs) &&
+        Number(operation.machineMs) >= 0 &&
+        Number(operation.machineMs) + Number(operation.requestMs) === Number(operation.ms),
       `unexpected timing breakdown: ${JSON.stringify(operation)}`,
     );
     const wake = logged.find(entry => entry.event === 'slow_machine_wake')!;
@@ -334,13 +459,24 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
     const { fleetLedger, provisioner, events } = quietMachine(owner);
     fleetLedger.markMachineSuspended(owner);
     // The gateway gave up on a slow start; the container finished waking moments later and ran unrecorded.
-    provisioner.wakeMachine = async () => { events.push('wake'); throw new Error('The background worker is still starting. Retry shortly.'); };
-    const coordinator = new CloudCoordinator({ fleetLedger, provisioner, idleTimeoutMs: 10, fetchImpl: async () => { throw new Error('No request is sent to a machine that did not wake.'); } });
+    provisioner.wakeMachine = async () => {
+      events.push('wake');
+      throw new Error('The background worker is still starting. Retry shortly.');
+    };
+    const coordinator = new CloudCoordinator({
+      fleetLedger,
+      provisioner,
+      idleTimeoutMs: 10,
+      fetchImpl: async () => {
+        throw new Error('No request is sent to a machine that did not wake.');
+      },
+    });
     try {
       await coordinator.ready();
       await assert.rejects(coordinator.executeBackgroundData(owner, { operation: 'status' }), /still starting/);
       assert.equal(fleetLedger.getMachine(owner)?.status, 'running', 'recorded as running, so it is not forgotten');
-      for (let waited = 0; fleetLedger.getMachine(owner)?.status === 'running' && waited < 3000; waited += 5) await new Promise(resolve => setTimeout(resolve, 5));
+      for (let waited = 0; fleetLedger.getMachine(owner)?.status === 'running' && waited < 3000; waited += 5)
+        await new Promise(resolve => setTimeout(resolve, 5));
       assert.deepEqual(events, ['wake', 'suspend-start', 'suspend-end']);
       assert.equal(fleetLedger.getMachine(owner)?.status, 'suspended');
     } finally {
@@ -352,20 +488,34 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
   it('never sends work to a machine that is being suspended: the work waits, then wakes it', async () => {
     const owner = 'did:dht:suspend-race';
     let finishSuspend!: () => void;
-    const suspended = new Promise<void>(resolve => { finishSuspend = resolve; });
+    const suspended = new Promise<void>(resolve => {
+      finishSuspend = resolve;
+    });
     const { fleetLedger, provisioner, events } = quietMachine(owner, { suspend: () => suspended });
-    const coordinator = new CloudCoordinator({ fleetLedger, provisioner, idleTimeoutMs: 10,
-      fetchImpl: async () => { events.push('request'); return Response.json({ ok: true, result: { ready: true, modules: [] } }); } });
+    const coordinator = new CloudCoordinator({
+      fleetLedger,
+      provisioner,
+      idleTimeoutMs: 10,
+      fetchImpl: async () => {
+        events.push('request');
+        return Response.json({ ok: true, result: { ready: true, modules: [] } });
+      },
+    });
     try {
       await coordinator.ready();
       coordinator.reconcileAfterRestart();
       // The machine idles out and its suspension begins.
-      for (let waited = 0; !events.includes('suspend-start') && waited < 3000; waited += 5) await new Promise(resolve => setTimeout(resolve, 5));
+      for (let waited = 0; !events.includes('suspend-start') && waited < 3000; waited += 5)
+        await new Promise(resolve => setTimeout(resolve, 5));
       assert.deepEqual(events, ['suspend-start']);
       // Work arrives while the suspension is still under way.
       const work = coordinator.executeBackgroundData(owner, { operation: 'status' });
       await new Promise(resolve => setTimeout(resolve, 40));
-      assert.deepEqual(events, ['suspend-start'], 'nothing is sent, and no wake is attempted, until the suspension has finished');
+      assert.deepEqual(
+        events,
+        ['suspend-start'],
+        'nothing is sent, and no wake is attempted, until the suspension has finished',
+      );
       finishSuspend();
       assert.deepEqual(await work, { ready: true, modules: [] });
       assert.deepEqual(events, ['suspend-start', 'suspend-end', 'wake', 'request']);
@@ -374,13 +524,20 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
       // The idle timer firing while work is in flight leaves the machine alone.
       events.length = 0;
       let release!: () => void;
-      const held = new Promise<void>(resolve => { release = resolve; });
+      const held = new Promise<void>(resolve => {
+        release = resolve;
+      });
       const coordinatorFetch = coordinator as unknown as { fetchImpl: typeof fetch };
-      coordinatorFetch.fetchImpl = async () => { events.push('request'); await held; return Response.json({ ok: true, result: { ready: true, modules: [] } }); };
+      coordinatorFetch.fetchImpl = async () => {
+        events.push('request');
+        await held;
+        return Response.json({ ok: true, result: { ready: true, modules: [] } });
+      };
       const long = coordinator.executeBackgroundData(owner, { operation: 'status' });
       await new Promise(resolve => setTimeout(resolve, 60));
       assert.ok(!events.includes('suspend-start'), 'a machine with work in flight is not idled out');
-      release(); await long;
+      release();
+      await long;
     } finally {
       finishSuspend();
       await coordinator.close();
@@ -435,7 +592,9 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
 
       const association = await syntheticAccountGrant(did, { management: true });
       const challenge = await (await request('/api/auth/challenge', {})).json();
-      const proof = await syntheticAccountProof(challenge, did, association, async data => sign(null, data, keys.privateKey));
+      const proof = await syntheticAccountProof(challenge, did, association, async data =>
+        sign(null, data, keys.privateKey),
+      );
       assert.equal((await request('/api/auth/session', proof)).status, 200);
 
       const statusJson = await (await request('/api/fleet/status')).json();
@@ -459,17 +618,22 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
         name: 'Worker Gamma',
         role: 'Code Auditor Worker',
         machineDataDir: provisioner.getMachineDataDir(machine.machineId),
-        proposals: [legacyProposal({
-          proposalId: 'prop-audit',
-          workerDid: 'did:dht:worker-gamma-01',
-          slotIndex: 1,
-          title: 'Dependency audit',
-          summary: 'No vulnerable dependencies were found.',
-        })],
+        proposals: [
+          legacyProposal({
+            proposalId: 'prop-audit',
+            workerDid: 'did:dht:worker-gamma-01',
+            slotIndex: 1,
+            title: 'Dependency audit',
+            summary: 'No vulnerable dependencies were found.',
+          }),
+        ],
       });
 
       const pending = await (await request('/api/fleet/proposals')).json();
-      assert.deepEqual(pending.proposals.map((p: { id: string }) => p.id), ['prop-audit']);
+      assert.deepEqual(
+        pending.proposals.map((p: { id: string }) => p.id),
+        ['prop-audit'],
+      );
 
       const verdictRes = await request('/api/fleet/proposals/prop-audit/verdict', {
         slotIndex: 1,

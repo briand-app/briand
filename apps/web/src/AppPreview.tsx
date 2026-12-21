@@ -73,23 +73,41 @@ export function AppScreenshotsGallery({
         tabIndex={0}
         onKeyDown={event => {
           if (previews.length <= 1) return;
-          if (event.key === 'ArrowLeft') { event.preventDefault(); goPrev(); }
-          else if (event.key === 'ArrowRight') { event.preventDefault(); goNext(); }
+          if (event.key === 'ArrowLeft') {
+            event.preventDefault();
+            goPrev();
+          } else if (event.key === 'ArrowRight') {
+            event.preventDefault();
+            goNext();
+          }
         }}
       >
         <div className="preview-notice">
           <span className="app-screenshot-meta">
             <span>Demo screenshots (sample data)</span>
             <span className={`app-viewport-badge is-${activeViewport}`}>
-              {activeViewport === 'mobile'
-                ? <><Smartphone size={12} aria-hidden="true" /> Mobile</>
-                : <><Monitor size={12} aria-hidden="true" /> Desktop</>}
+              {activeViewport === 'mobile' ? (
+                <>
+                  <Smartphone size={12} aria-hidden="true" /> Mobile
+                </>
+              ) : (
+                <>
+                  <Monitor size={12} aria-hidden="true" /> Desktop
+                </>
+              )}
             </span>
           </span>
           {previews.length > 1 && (
             <div className="app-screenshot-controls">
-              <span className="app-screenshot-counter">{safeIndex + 1} / {previews.length}</span>
-              <button type="button" className="button secondary small" aria-label="Previous screenshot" onClick={goPrev}>
+              <span className="app-screenshot-counter">
+                {safeIndex + 1} / {previews.length}
+              </span>
+              <button
+                type="button"
+                className="button secondary small"
+                aria-label="Previous screenshot"
+                onClick={goPrev}
+              >
                 <ChevronLeft size={14} aria-hidden="true" /> Previous
               </button>
               <button type="button" className="button secondary small" aria-label="Next screenshot" onClick={goNext}>
@@ -142,12 +160,18 @@ export function AppScreenshotsGallery({
           <LoaderCircle className="spin" size={20} aria-hidden="true" /> Loading preview screenshots…
         </div>
       )}
-      {error && <p className="background-error" role="alert">{error}</p>}
+      {error && (
+        <p className="background-error" role="alert">
+          {error}
+        </p>
+      )}
       {loaded && !error && (
         <div className="background-empty app-screenshot-empty">
           <ImageOff size={22} aria-hidden="true" />
           <p>Preview screenshots aren’t available for this version yet.</p>
-          <span>Publish this app to open it directly, or rebuild it to capture desktop and mobile preview screenshots.</span>
+          <span>
+            Publish this app to open it directly, or rebuild it to capture desktop and mobile preview screenshots.
+          </span>
         </div>
       )}
       <ExternalServicesBar manifest={manifest} />

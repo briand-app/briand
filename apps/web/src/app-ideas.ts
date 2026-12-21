@@ -49,7 +49,9 @@ export function deriveReceiptAppIdeas(input: {
   existingApp?: PersonalApp;
   ideas: ReceiptAppIdea[];
 } {
-  const uniqueModules = [...new Set(input.modules.filter((m): m is string => typeof m === 'string' && m.startsWith('https://')))];
+  const uniqueModules = [
+    ...new Set(input.modules.filter((m): m is string => typeof m === 'string' && m.startsWith('https://'))),
+  ];
   if (!uniqueModules.length) return { ideas: [] };
 
   // Prefer opening an existing usable app that already covers these saved collections.
@@ -143,7 +145,8 @@ export function deriveReceiptAppIdeas(input: {
     const matchedSuggestion = suggestionId ? matchingSuggestions.find(s => s.suggestionId === suggestionId) : undefined;
     ideas.push({
       id: `explore-${primary}`,
-      label: matchedSuggestion?.name && matchedSuggestion.name.length <= 42 ? matchedSuggestion.name : `${label} explorer`,
+      label:
+        matchedSuggestion?.name && matchedSuggestion.name.length <= 42 ? matchedSuggestion.name : `${label} explorer`,
       description: `Browse, filter, and update your ${label.toLowerCase()} records.`,
       modules: activeModules,
       initialRequest: `Build a clean personal workspace to browse, search, filter, and update my ${activeModules.map(moduleDisplayName).join(' and ')} records.`,

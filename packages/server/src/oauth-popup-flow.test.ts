@@ -40,33 +40,59 @@ async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> |
   if (data === undefined || data === null) return undefined;
   if (data instanceof Uint8Array) return DataStream.fromBytes(data);
   if (data instanceof ArrayBuffer) return DataStream.fromBytes(new Uint8Array(data));
-  if (typeof Blob !== 'undefined' && data instanceof Blob) return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
+  if (typeof Blob !== 'undefined' && data instanceof Blob)
+    return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
   if (typeof data === 'string') return DataStream.fromBytes(new TextEncoder().encode(data));
   return DataStream.fromBytes(await DataStream.toBytes(data as ReadableStream<Uint8Array>));
 }
 
 function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
   return {
-    get transportProtocols() { return ['http:', 'https:']; },
+    get transportProtocols() {
+      return ['http:', 'https:'];
+    },
     async sendDwnRequest(request: DwnRpcRequest): Promise<DwnRpcResponse> {
-      const msg = request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-        ? (() => { const s = (request.message as { toJSON: () => unknown }).toJSON(); return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage; })()
-        : structuredClone(request.message) as GenericMessage;
+      const msg =
+        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
+          ? (() => {
+              const s = (request.message as { toJSON: () => unknown }).toJSON();
+              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
+            })()
+          : (structuredClone(request.message) as GenericMessage);
       const dataStream = await toDataStream(request.data);
-      return (await harness.dwn.processMessage(request.targetDid, msg, dataStream ? { dataStream } : undefined)) as DwnRpcResponse;
+      return (await harness.dwn.processMessage(
+        request.targetDid,
+        msg,
+        dataStream ? { dataStream } : undefined,
+      )) as DwnRpcResponse;
     },
     async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
-      const msg = request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-        ? (() => { const s = (request.message as { toJSON: () => unknown }).toJSON(); return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage; })()
-        : structuredClone(request.message) as GenericMessage;
+      const msg =
+        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
+          ? (() => {
+              const s = (request.message as { toJSON: () => unknown }).toJSON();
+              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
+            })()
+          : (structuredClone(request.message) as GenericMessage);
       const dataStream = await toDataStream(request.data);
-      return harness.dwn.applyReplicatedMessage(request.targetDid, msg, { ...(dataStream ? { dataStream } : {}), ...(request.ancestryOnly ? { ancestryOnly: true } : {}) });
+      return harness.dwn.applyReplicatedMessage(request.targetDid, msg, {
+        ...(dataStream ? { dataStream } : {}),
+        ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
+      });
     },
     async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
       return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
     },
     async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
-      return { maxFileSize: 10 * 1024 * 1024, registrationRequirements: [], server: 'in-process', sdkVersion: '0.5.1', url: dwnUrl, version: '0.5.1', webSocketSupport: false };
+      return {
+        maxFileSize: 10 * 1024 * 1024,
+        registrationRequirements: [],
+        server: 'in-process',
+        sdkVersion: '0.5.1',
+        url: dwnUrl,
+        version: '0.5.1',
+        webSocketSupport: false,
+      };
     },
     async close(): Promise<void> {},
   };
@@ -75,12 +101,23 @@ function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
 function makeServer(oauthIssuer: OAuthIssuer) {
   return createApp({
     origin: 'http://127.0.0.1:5173',
-    auth: new InferenceAuth({ managementVerifier: async () => true, audience: ['http://127.0.0.1:5173'], secure: false }),
+    auth: new InferenceAuth({
+      managementVerifier: async () => true,
+      audience: ['http://127.0.0.1:5173'],
+      secure: false,
+    }),
     oauthIssuer,
     inference: {
       model: 'fixture',
-      generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-      run: async () => { throw new Error('unused'); },
+      generate: async () => ({
+        content: '{}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      }),
+      run: async () => {
+        throw new Error('unused');
+      },
     },
   });
 }
@@ -94,7 +131,11 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
   });
   await h.createAgentDid({ publish: false });
   h.agent.rpc = createInProcessDwnRpc(h);
-  const alice = await h.createIdentity({ name: 'Alice Popup', publish: false, testDwnUrls: ['https://dwn.example.test'] });
+  const alice = await h.createIdentity({
+    name: 'Alice Popup',
+    publish: false,
+    testDwnUrls: ['https://dwn.example.test'],
+  });
   const aliceEnbox = new Enbox({ agent: h.agent, connectedDid: alice.did.uri });
   await aliceEnbox.using(AssistantProtocol).configure();
   const resolver = {
@@ -124,7 +165,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
         `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9988/cb')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read offline_access')}&format=json`,
       );
       assert.equal(r.status, 200);
-      return { verifier, ...(await r.json()) as { transaction_id: string; wallet_uri: string } };
+      return { verifier, ...((await r.json()) as { transaction_id: string; wallet_uri: string }) };
     };
 
     // 1. HTML authorize page opens in clean stage="open" with popup button and NO upfront emojis
@@ -290,11 +331,13 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     const staleTx = await startTx();
     const sPriv1 = await X25519.generateKey();
     const sPub1 = await X25519.computePublicKey({ key: sPriv1 });
-    const sPop1 = (await (await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/popup-request`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ walletEpk: sPub1, walletOrigin: WALLET_ORIGIN }),
-    })).json()) as { jwe: string };
+    const sPop1 = (await (
+      await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/popup-request`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ walletEpk: sPub1, walletOrigin: WALLET_ORIGIN }),
+      })
+    ).json()) as { jwe: string };
     const sReq1 = await ConnectProvider.openRequest({
       jwe: sPop1.jwe,
       decryption: { mode: 'ecdh-es', recipientPrivateKey: sPriv1, walletOrigin: WALLET_ORIGIN },

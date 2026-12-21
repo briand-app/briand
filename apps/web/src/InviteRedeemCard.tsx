@@ -66,7 +66,9 @@ export function InviteRedeemCard({
   const [savedChangeCredits, setSavedChangeCredits] = useState(() => getSavedMintChangeCredits(ownerDid));
   const [pendingTokensCount, setPendingTokensCount] = useState(() => getPendingBriandTokens(ownerDid).length);
   const [pendingBatchId, setPendingBatchId] = useState(() => getPendingBriandBatchId(ownerDid));
-  const [resolvableBatch, setResolvableBatch] = useState<{ batchId: string; reason: 'ambiguous' | 'expired' } | null>(null);
+  const [resolvableBatch, setResolvableBatch] = useState<{ batchId: string; reason: 'ambiguous' | 'expired' } | null>(
+    null,
+  );
   const inFlightRef = useRef(false);
   const checkSeqRef = useRef(0);
   const ownerDidRef = useRef(ownerDid);
@@ -167,18 +169,14 @@ export function InviteRedeemCard({
     void checkCode(prefilled);
   }, [initialInviteCode, checkCode]);
 
-  const effectivePreviewCredits =
-    preview && preview.valid && checkedCode === code.trim() ? preview.credits : 0;
+  const effectivePreviewCredits = preview && preview.valid && checkedCode === code.trim() ? preview.credits : 0;
   const totalAvailableCredits = effectivePreviewCredits + savedChangeCredits;
 
   const starterPlan = useMemo(
     () => planBriandAllocation(totalAvailableCredits, vmSeatActive ? 'extend_vm' : 'starter'),
     [totalAvailableCredits, vmSeatActive],
   );
-  const llmOnlyPlan = useMemo(
-    () => planBriandAllocation(totalAvailableCredits, 'llm_only'),
-    [totalAvailableCredits],
-  );
+  const llmOnlyPlan = useMemo(() => planBriandAllocation(totalAvailableCredits, 'llm_only'), [totalAvailableCredits]);
   const activePlan = mode === 'llm_only' ? llmOnlyPlan : starterPlan;
 
   async function applyInvite(event: FormEvent) {
@@ -376,7 +374,8 @@ export function InviteRedeemCard({
       {pendingTokensCount > 0 && (
         <div className="invite-recovery-box" role="status">
           <span>
-            {pendingTokensCount} Briand credit {pendingTokensCount === 1 ? 'token is' : 'tokens are'} waiting to be applied. Finish this batch before adding another invite.
+            {pendingTokensCount} Briand credit {pendingTokensCount === 1 ? 'token is' : 'tokens are'} waiting to be
+            applied. Finish this batch before adding another invite.
           </span>
           <button
             type="button"
@@ -453,7 +452,11 @@ export function InviteRedeemCard({
                     onChange={() => setMode(vmSeatActive ? 'extend_vm' : 'starter')}
                   />
                   <span>
-                    <strong>{vmSeatActive ? 'Extend Workspace Pass (+30d) + AI credits' : '30-day Workspace Pass + AI credits'}</strong>
+                    <strong>
+                      {vmSeatActive
+                        ? 'Extend Workspace Pass (+30d) + AI credits'
+                        : '30-day Workspace Pass + AI credits'}
+                    </strong>
                     <small>{formatAllocationSummary(starterPlan)}</small>
                   </span>
                 </label>
@@ -472,7 +475,8 @@ export function InviteRedeemCard({
               </div>
             ) : (
               <p className="field-hint">
-                Briand packs start at 4 credits ($1.00). Save these credits toward your next invite, or spend 1 credit per 50 MiB/yr of storage in{' '}
+                Briand packs start at 4 credits ($1.00). Save these credits toward your next invite, or spend 1 credit
+                per 50 MiB/yr of storage in{' '}
                 <a href={`${DEFAULT_WALLET_URL}/settings/credits`} target="_blank" rel="noopener noreferrer">
                   Enbox Wallet <ExternalLink size={12} />
                 </a>
@@ -490,13 +494,14 @@ export function InviteRedeemCard({
           >
             {applying && <LoaderCircle size={13} className="spin" />}
             {!code.trim() && savedChangeCredits >= 4
-              ? `Apply saved credits ($${((activePlan.creditsUsed) * 0.25).toFixed(2)})`
+              ? `Apply saved credits ($${(activePlan.creditsUsed * 0.25).toFixed(2)})`
               : totalAvailableCredits > 0 && totalAvailableCredits < 4
                 ? 'Save credits'
                 : 'Apply invite'}
           </button>
           <span className="invite-privacy-note">
-            <Lock size={12} aria-hidden="true" /> Private redemption — your invite code is never linked to your identity.
+            <Lock size={12} aria-hidden="true" /> Private redemption — your invite code is never linked to your
+            identity.
           </span>
         </div>
       </form>
