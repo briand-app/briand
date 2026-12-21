@@ -1,12 +1,10 @@
-import { detectCredentialLeak } from './memory';
+import { detectCredentialLeak, isSecretFieldKey } from './memory';
 import { recordTitle } from './record-display';
 import { isRecord } from './record-schema';
 
 const MAX_SUMMARY_CHARS = 1_200;
 const MAX_FIELD_VALUE_CHARS = 280;
 const MAX_FIELDS = 28;
-const SECRET_KEY_RE =
-  /(?:password|passphrase|pin|privateKey|private_key|secret|apiKey|api_key|accessToken|refreshToken|authorization|cookie|seedPhrase|mnemonic|recoveryKey)/i;
 const SKIP_KEY_RE = /^(?:id|recordId|contentRecordId|contextId|parentContextId|dataCid|sha256|moduleUri|modulePath|schemaVersion|etag)$/i;
 const DATA_URL_RE = /^data:[^;,]+[;,]/i;
 const LONG_BLOB_RE = /^[A-Za-z0-9+/=_-]{96,}$/;
@@ -55,7 +53,7 @@ export function summarizeRecordForEmbedding(
     if (depth > 2 || fieldCount >= MAX_FIELDS || totalLen >= MAX_SUMMARY_CHARS) return;
     for (const [key, raw] of Object.entries(obj)) {
       if (fieldCount >= MAX_FIELDS || totalLen >= MAX_SUMMARY_CHARS) return;
-      if (SECRET_KEY_RE.test(key) || SKIP_KEY_RE.test(key)) continue;
+      if (isSecretFieldKey(key) || SKIP_KEY_RE.test(key)) continue;
       const fieldName = prefix ? `${prefix}.${key}` : key;
       const scalar = cleanScalar(raw);
       if (scalar !== undefined) {

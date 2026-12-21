@@ -17,28 +17,19 @@ import { APP_MODEL_VARIANT_ID_PATTERN } from '@briand/shared/app-model-variants'
 import {
   buildMemoryExtractionRequest,
   detectCredentialLeak,
-  fuseRecallRankings,
+  hasSecretFieldKey,
   isActiveMemory,
-  isTemporallyActive,
   normalizeMemoryRecord,
   parseMemoryCandidates,
-  recallMemoriesDetailed,
   resolveMemorySet,
-  selectCoreMemories,
+  scrubSecretFields,
   type MemoryRecord,
 } from '@briand/shared/memory';
-import { matchesSearchQuery } from '@briand/shared/search-match';
-import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
-import {
-  compareRecordsByTemporalSort,
-  extractRecordTimestampMs,
-  matchesTemporalWindow,
-  parseTemporalBound,
-  type RecordSortOrder,
-} from '@briand/shared/record-temporal';
-import type { MemorySemanticIndex } from './memory-embeddings.js';
+import { summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
+import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
+import { hybridSearchRecords, type MemorySemanticIndex } from './memory-embeddings.js';
+import { filterActiveOwnerMemories, hybridRecallMemories, suppressedDigestsFromPurgeRows } from './memory.js';
 import { extractSessionMarkers } from '@briand/shared/session-markers';
-import { filterPurgedMemories } from '@briand/shared/purge-plan';
 import { isRecord, validRecordParent, canonicalJson } from '@briand/shared/record-schema';
 import { createHash } from 'node:crypto';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
@@ -57,7 +48,7 @@ import type { AttachmentContext, InferenceResult, InferenceTool, MemoryContext }
 import { withUsageScope } from './usage-meter.js';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { ModuleAccess } from '@briand/shared/record-schema';
-import { GuardedInferenceProvider } from './policy.js';
+import { isGuardedInference } from './policy.js';
 import { appRevisionAddClause, appViewCreateClause, isAppFeatureAddition, isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest, isNegatedSaveClause, isSelfAdviceQuestion, splitRequestClauses, standaloneWatchlistSymbols, stripSavePrefix, watchlistCandidates, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
 import { MAX_CAPTURE_BATCH_RECORDS, type CaptureInput, type CaptureRunOptions } from './capture-service.js';
 import { completeDateTimes, knownTimeZone } from './record-repair.js';
@@ -816,11 +807,12 @@ export class BackgroundChatService {
     const writeCandidate = async (
       idxKey: string,
       cand: { content: string; category: string; kind: string; slotKey?: string; supersedesId?: string },
+      alreadyScreened = false,
     ) => {
       const content = cand.content.trim();
       const norm = content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
       if (content.length < 5 || content.length > 1500 || seen.has(norm) || detectCredentialLeak(content).leaked) return;
-      if (this.options.safety) {
+      if (this.options.safety && !alreadyScreened) {
         try {
           const verdict = await withUsageScope(
             { accountId: owner, operationId: `${context.lease.job.id}:mem-safety:${idxKey}`, purpose: 'safety' },
@@ -888,6 +880,7 @@ export class BackgroundChatService {
           }),
       );
       const candidates = parseMemoryCandidates(res.content, existingActive);
+      const llmAlreadyScreened = isGuardedInference(this.workspace.inference);
       for (const [idx, cand] of candidates.entries()) {
         await writeCandidate(`llm-${idx}`, {
           content: cand.content,
@@ -895,7 +888,7 @@ export class BackgroundChatService {
           kind: cand.kind ?? (cand.category === 'preference' ? 'preference' : 'fact'),
           slotKey: cand.slotKey,
           supersedesId: cand.replacesId,
-        });
+        }, llmAlreadyScreened);
       }
       const trace: MemoryExtractTrace = {
         schemaVersion: 1,
@@ -1661,11 +1654,12 @@ export class BackgroundChatService {
         }
         if (!skipMemoryScan) prefetchedPurgeRows = purgeRows;
         const allMemories = memoryRows.map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord));
-        const suppressed = new Set(purgeRows.flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])]).filter((value): value is string => typeof value === 'string'));
-        const memories = await filterPurgedMemories(allMemories, suppressed);
+        const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
+        const memories = await filterActiveOwnerMemories(allMemories, {
+          suppressedDigests: suppressed,
+          isForgotten: id => Boolean(this.workspace.coordinator?.jobs?.isForgottenSource?.(owner, id)),
+        });
         const nowIso = new Date().toISOString();
-        const lexicalDetailed = recallMemoriesDetailed(input.text, memories, 8, { confirmedOnly: true, nowIso });
-        const lexicalIds = new Set(lexicalDetailed.memories.map(m => m.id));
         const entityMatchIds = new Set(
           memories
             .filter(m => Array.isArray(m.entities) && m.entities.some(ent => {
@@ -1674,27 +1668,25 @@ export class BackgroundChatService {
             }))
             .map(m => m.id),
         );
-        let detailedRecall = lexicalDetailed;
-        let semanticMatchedIds = new Set<string>();
-        if (this.options.semanticIndex && !context.signal.aborted) {
-          const semCandidates = memories.filter(
-            m => m.status === 'confirmed' && isActiveMemory(m) && isTemporallyActive(m, nowIso) && !detectCredentialLeak(m.content).leaked,
-          );
-          const semHits = await this.options.semanticIndex.rankMemories({
-            ownerDid: owner,
-            query: input.text,
-            memories: semCandidates,
-            limit: 12,
-            timeoutMs: 800,
-            signal: context.signal,
-          });
-          if (semHits.length > 0) {
-            semanticMatchedIds = new Set(semHits.map(hit => hit.id));
-            detailedRecall = fuseRecallRankings(detailedRecall.memories, semHits, memories, 8, { nowIso });
-          }
-        }
-        const matchedIds = new Set(detailedRecall.memories.map(m => m.id));
-        const coreMemories = selectCoreMemories(memories, matchedIds, 4, { confirmedOnly: true, nowIso });
+        const {
+          detailed: detailedRecall,
+          core: coreMemories,
+          lexicalIds,
+          semanticIds: semanticMatchedIds,
+        } = await hybridRecallMemories({
+          ownerDid: owner,
+          query: input.text,
+          memories,
+          limit: 8,
+          confirmedOnly: true,
+          alreadyResolved: true,
+          nowIso,
+          semanticIndex: this.options.semanticIndex,
+          semanticLimit: 12,
+          semanticTimeoutMs: 800,
+          coreLimit: 4,
+          signal: context.signal,
+        });
         const toTraceMemory = (memory: MemoryRecord, matchReason: 'lexical' | 'semantic' | 'entity' | 'core') => {
           const ev = memory.evidence?.[0];
           const source: NonNullable<NonNullable<AssistantTurnTrace['recalledMemories']>[number]['source']> = {
@@ -1923,7 +1915,7 @@ export class BackgroundChatService {
         const getDirectory = () => directory ??= Promise.resolve(this.workspace.capture.directory(owner, context)).then(items => (resolvedDirectory = prefetchedDirectory = items));
         let accessStatus: Promise<Awaited<ReturnType<BackgroundWorkspace['data']>>> | undefined = prefetchedStatus ? Promise.resolve(prefetchedStatus) : undefined;
         const getAccessStatus = () => accessStatus ??= this.workspace.data(owner, { operation: 'status' }, context).then(status => (prefetchedStatus = status));
-        const inTurnPreVetted = inference instanceof GuardedInferenceProvider;
+        const inTurnPreVetted = isGuardedInference(inference);
         const moduleLabelList = (uris: readonly string[], dir: DirectoryModule[]) =>
           uris.map(uri => dir.find(entry => entry.bundle.definition.module === uri)?.bundle.label ?? uri).join(', ');
         const hasAppBuildContext = async () => {
@@ -2160,42 +2152,21 @@ export class BackgroundChatService {
             const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.max(1, Math.min(100, args.limit)) : 25;
             try {
               const records = await this.workspace.capture.records(owner, module, pathName, context, undefined, args.parentContextId as string | undefined);
-              const windowed = records.filter(row =>
-                matchesTemporalWindow(
-                  extractRecordTimestampMs(row.data, row.updatedAt),
-                  sinceBound.ms,
-                  untilBound.ms,
-                ),
-              );
-              let matched = queryText
-                ? windowed.filter(row => matchesSearchQuery(queryText, [JSON.stringify(row.data)]))
-                : windowed;
-              if (queryText && this.options.semanticIndex && windowed.length > 0 && !context.signal.aborted) {
-                const items = windowed
-                  .slice(0, 150)
-                  .map(row => ({
-                    id: row.id,
-                    text: summarizeRecordForEmbedding({ protocol: module, path: pathName, data: row.data }, item.bundle.label),
-                  }))
-                  .filter(entry => entry.text.length > 0);
-                if (items.length > 0) {
-                  const semHits = await this.options.semanticIndex.rankItems({
-                    ownerDid: owner,
-                    query: queryText,
-                    items,
-                    limit: Math.max(limit, 12),
-                    minCosine: 0.30,
-                    timeoutMs: 800,
-                    signal: context.signal,
-                  });
-                  if (semHits.length > 0) {
-                    matched = fuseRecordRankings(matched, semHits, windowed, windowed.length);
-                  }
-                }
-              }
-              if (sort) {
-                matched = [...matched].sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
-              }
+              const scrubbed = records.map(row => ({ ...row, data: scrubSecretFields(row.data) }));
+              const matched = await hybridSearchRecords({
+                ownerDid: owner,
+                rows: scrubbed,
+                protocol: module,
+                path: pathName,
+                bundleLabel: item.bundle.label,
+                query: queryText,
+                sinceMs: sinceBound.ms,
+                untilMs: untilBound.ms,
+                sort,
+                limit,
+                semanticIndex: this.options.semanticIndex,
+                signal: context.signal,
+              });
               for (const row of matched.slice(0, 12)) {
                 recordReferenced({
                   module,
@@ -2226,32 +2197,19 @@ export class BackgroundChatService {
             const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.max(1, Math.min(50, args.limit)) : 15;
             try {
               const rows = await this.workspace.capture.records(owner, FILES_PROTOCOL_URI, 'file', context);
-              let matched = queryText
-                ? rows.filter(row => matchesSearchQuery(queryText, [summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'), JSON.stringify(row.data)]))
-                : rows;
-              if (queryText && this.options.semanticIndex && rows.length > 0 && !context.signal.aborted) {
-                const items = rows
-                  .slice(0, 150)
-                  .map(row => ({
-                    id: row.id,
-                    text: summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'),
-                  }))
-                  .filter(entry => entry.text.length > 0);
-                if (items.length > 0) {
-                  const semHits = await this.options.semanticIndex.rankItems({
-                    ownerDid: owner,
-                    query: queryText,
-                    items,
-                    limit: Math.max(limit, 12),
-                    minCosine: 0.30,
-                    timeoutMs: 800,
-                    signal: context.signal,
-                  });
-                  if (semHits.length > 0) {
-                    matched = fuseRecordRankings(matched, semHits, rows, rows.length);
-                  }
-                }
-              }
+              const scrubbed = rows.map(row => ({ ...row, data: scrubSecretFields(row.data) }));
+              const matched = await hybridSearchRecords({
+                ownerDid: owner,
+                rows: scrubbed,
+                protocol: FILES_PROTOCOL_URI,
+                path: 'file',
+                bundleLabel: 'Files',
+                query: queryText,
+                lexicalFields: row => [summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'), JSON.stringify(row.data)],
+                limit,
+                semanticIndex: this.options.semanticIndex,
+                signal: context.signal,
+              });
               const slicedFiles = matched.slice(0, limit);
               for (const row of slicedFiles.slice(0, 8)) {
                 recordReferenced({
@@ -2594,8 +2552,7 @@ export class BackgroundChatService {
               if (missingRecordIds.length) {
                 return { result: { status: 'record_not_found', missingRecordIds, message: 'Read the collection with module_records to get exact existing recordIds.' } };
               }
-              const credentialFields = (data: unknown, depth = 0): boolean => depth > 24 || !!data && typeof data === 'object' && Object.entries(data).some(([fieldKey, child]) => /^(?:password|passphrase|api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|seed[_-]?phrase|recovery[_-]?phrase)$/i.test(fieldKey) || credentialFields(child, depth + 1));
-              if (prepared.some(item => credentialFields(item.data) || detectCredentialLeak(JSON.stringify(item.data)).leaked)) {
+              if (prepared.some(item => hasSecretFieldKey(item.data) || detectCredentialLeak(JSON.stringify(item.data)).leaked)) {
                 throw new JobExecutionError('CREDENTIAL_BLOCKED', 'Authentication secrets cannot be saved in module records.', false);
               }
               const settledUpdates = Object.values(state.saves ?? {}).filter(save => save.outcome).flatMap(save => save.input.candidates ?? [])
@@ -3193,7 +3150,7 @@ export class BackgroundChatService {
                         ...(row.parentContextId ? { parentContextId: row.parentContextId } : {}),
                         createdAt: row.createdAt,
                         updatedAt: row.updatedAt,
-                        data: row.data,
+                        data: scrubSecretFields(row.data),
                       }));
                     } catch (error) {
                       if (!(error instanceof JobWaitError)) throw error;
@@ -4115,7 +4072,7 @@ export class BackgroundChatService {
                           },
                         };
                       }
-                      if (this.options.safety) {
+                      if (this.options.safety && !isGuardedInference(this.workspace.inference)) {
                         const verdict = await this.options.safety.check({
                           stage: 'tool',
                           intent: 'Screen a proposed private collection definition for disallowed content or embedded credentials.',
@@ -4698,8 +4655,11 @@ export class BackgroundChatService {
           }
         : { ...(fullTrace as unknown as Record<string, unknown>) };
       const attachmentText = state.attachments.filter(ref => ref.analysis?.status === 'ready').map(ref => ref.analysis?.text ?? '').join('\n');
-      const shouldRunPassiveCapture = Boolean(attachmentText)
-        || (!state.directCaptureDone && !Object.keys(state.saves ?? {}).length && !isSimpleGeneralTurn(input.text));
+      const shouldRunPassiveCapture =
+        !state.directCaptureDone &&
+        !Object.keys(state.saves ?? {}).length &&
+        !input.quickCapture &&
+        (Boolean(attachmentText) || !isSimpleGeneralTurn(input.text));
       return {
         result: { conversation: { ...state.conversation.data, id: state.conversation.id }, userMessage: { ...state.userMessage!.data, id: state.userMessage!.id }, assistantMessage: { ...state.assistantMessage.data, id: state.assistantMessage.id }, run: { ...compactRun, id: written.id }, appJobs: state.queuedApps ?? [] },
         followups: [

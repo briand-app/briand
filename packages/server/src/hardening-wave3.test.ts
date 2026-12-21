@@ -21,6 +21,7 @@ import type { PolicyDecision, SafetyChecker } from './safety-classifier.js';
 import { WalletConnectController } from './wallet-oauth/connect-controller.js';
 import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
+import { hasSecretFieldKey, isSecretFieldKey } from '@briand/shared/memory';
 import type { InferenceChallenge } from '@briand/shared/auth-contract';
 import { AttachmentProtocol } from '@briand/shared/attachment-protocol';
 import { SessionProtocol } from '@briand/shared/session-protocol';
@@ -538,4 +539,55 @@ test('upsertConnectorEntry leaves SQLite unchanged on sealDelegate failure and D
     await pool.close();
     await f.close();
   }
+});
+
+test('unified secret field detection catches auth secrets and preserves benign / ID document fields', () => {
+  for (const key of [
+    'pin',
+    'pinCode',
+    'pin_code',
+    'passcode',
+    'secret',
+    'clientSecret',
+    'api-key',
+    'apiKey',
+    'privateKeyJwk',
+    'authorization',
+    'recovery_phrase',
+    'seedPhrase',
+    'nested.refresh_token',
+  ]) {
+    assert.equal(isSecretFieldKey(key), true, `expected secret key match for ${key}`);
+  }
+  for (const key of [
+    'documentNumber',
+    'licenseNumber',
+    'passportNumber',
+    'pinned',
+    'pinLocation',
+    'mapPin',
+    'opinion',
+    'shipping',
+    'secretary',
+    'recordId',
+    'contextId',
+  ]) {
+    assert.equal(isSecretFieldKey(key), false, `expected benign key for ${key}`);
+  }
+  assert.equal(hasSecretFieldKey({ auth: { 'api-key': 'val' } }), true);
+  assert.equal(hasSecretFieldKey({ documentNumber: 'D123456', pinned: true, mapPin: { lat: 1 } }), false);
+  assert.deepEqual(
+    scrubSecretFields({
+      pin: '1234',
+      clientSecret: 'abc',
+      'api-key': 'xyz',
+      privateKeyJwk: { kty: 'OKP' },
+      authorization: 'Basic foo',
+      recovery_phrase: 'word list',
+      documentNumber: 'D123456',
+      pinned: true,
+      secretary: 'Ada',
+    }),
+    { documentNumber: 'D123456', pinned: true, secretary: 'Ada' },
+  );
 });

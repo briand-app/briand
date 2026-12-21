@@ -17,6 +17,8 @@ import { BackgroundJobRunner, JobWaitError } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceError, type InferenceProvider } from './inference.js';
+import { GuardedInferenceProvider } from './policy.js';
+import { MemorySemanticIndex } from './memory-embeddings.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { standaloneWatchlistSymbols, watchlistCandidates, isDirectRecordRequest, isExplicitSaveRequest, WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
@@ -2311,6 +2313,230 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
     assert.equal((crossPassSameTypeResults[0] as { status?: string })?.status, 'already_queued', 'reworded work calendar duplicate still collapses');
     assert.notEqual((crossPassSameTypeResults[1] as { status?: string })?.status, 'already_queued', 'separate family calendar must NOT collapse into work calendar');
     assert.equal(childBuilds(j11.id).length, 2, 'work calendar before approval + family calendar after approval must produce two distinct builds');
+  } finally {
+    await runner.close();
+    ledger.close();
+    dwn.close();
+    await f.close();
+  }
+});
+
+test('chat module_records/run_code scrub secrets, quickCapture skips passive capture, recall resolves before embedding, and guarded captureTurnMemories skips duplicate LLM checks', async () => {
+  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const owner = f.owner.did.uri;
+  const dwn = new BackgroundDwnStore({
+    ownerDid: owner,
+    path: join(f.dir, 'stage1-outbox.sqlite'),
+    acquire: f.acquire,
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? (module === WATCHLIST_MODULE ? f.stockBundle : undefined),
+  });
+  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'stage1-jobs.sqlite'), secret: 'stage1-regression-secret-at-least-32-bytes' });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 10, leaseMs: 3000 });
+
+  const uploaded = await dwn.execute({
+    operation: 'write-attachment',
+    operationId: 'stage1-att-1',
+    filename: 'receipt.txt',
+    mimeType: 'text/plain',
+    data: Buffer.from('Coffee receipt $12.50', 'utf8').toString('base64'),
+  });
+
+  // Seed one superseded memory, its successor, and one forgotten memory directly in the DWN.
+  ledger.forgetSources(owner, ['conv-forgotten-chat']);
+  const oldMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'stage1-mem-old',
+    data: { content: 'Old drink preference matcha', category: 'preference', kind: 'preference', status: 'confirmed', originClass: 'user', updatedAt: '2026-01-01T00:00:00Z' },
+  });
+  await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'stage1-mem-new',
+    data: { content: 'Current drink preference espresso', category: 'preference', kind: 'preference', status: 'confirmed', originClass: 'user', supersedesId: oldMem.recordId, updatedAt: '2026-12-01T00:00:00Z' },
+  });
+  await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'stage1-mem-forgotten',
+    data: { content: 'Forgotten chat memory note', category: 'fact', kind: 'fact', status: 'confirmed', originClass: 'user', sourceConversationId: 'conv-forgotten-chat', updatedAt: '2026-12-01T00:00:00Z' },
+  });
+
+  const embeddedMemoryTexts: string[] = [];
+  const semanticIndex = new MemorySemanticIndex({
+    provider: {
+      model: 'fixture-embed',
+      async embed(texts) {
+        return texts.map(() => [1, 0, 0]);
+      },
+    },
+    minCosine: 0.1,
+  });
+  const origRank = semanticIndex.rankMemories.bind(semanticIndex);
+  semanticIndex.rankMemories = async input => {
+    embeddedMemoryTexts.push(...input.memories.map(m => m.content));
+    return origRank(input);
+  };
+
+  let moduleRecordsOut: unknown;
+  let sandboxOut: unknown;
+  const optionSafetyChecks: Array<{ stage: string; content: unknown }> = [];
+
+  const rawProvider: InferenceProvider = {
+    model: 'stage1-test',
+    generate: async () => ({
+      content: JSON.stringify({
+        memories: [{ content: 'The user enjoys jazz concerts on Fridays.', category: 'preference', kind: 'preference' }],
+      }),
+      reasoningDetails: [],
+      usage: { promptTokens: 2, completionTokens: 2, totalTokens: 4 },
+      finishReason: 'stop',
+    }),
+    run: async input => {
+      const text = input.messages.at(-1)?.content ?? '';
+      if (text.includes('Inspect my watchlist secrets')) {
+        const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
+        const codeTool = input.tools!.find(t => t.definition.function.name === 'run_code')!;
+        moduleRecordsOut = (await readTool.execute({ module: WATCHLIST_MODULE, path: 'watchlist' }, { signal: input.signal!, callId: 'mr-1' })).result;
+        sandboxOut = (await codeTool.execute({
+          purpose: 'Inspect scrubbed collection fields',
+          collections: [{ key: 'wl', module: WATCHLIST_MODULE, path: 'watchlist' }],
+          code: 'return Object.keys(input.collections.wl[0].data).sort();',
+        }, { signal: input.signal!, callId: 'rc-1' })).result;
+      }
+      if (text.includes('Save this receipt')) {
+        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+        await saveTool.execute({
+          module: WATCHLIST_MODULE,
+          path: 'watchlist',
+          records: [{ name: 'Saved receipt list' }],
+        }, { signal: input.signal!, callId: 'rs-1' });
+      }
+      return {
+        content: 'Done.',
+        reasoningDetails: [],
+        usage: { promptTokens: 2, completionTokens: 2, totalTokens: 4 },
+        subagents: [],
+        model: 'stage1-test',
+        durationMs: 1,
+        generationIds: [],
+        finishReason: 'stop',
+        toolRuns: [],
+        actions: [],
+      };
+    },
+  };
+  const guarded = new GuardedInferenceProvider(rawProvider, {
+    async check() {
+      return { allowed: true, categories: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: 'guard', version: 'test', durationMs: 1 };
+    },
+  });
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    executeBackgroundData: async (_owner: string, operation: BackgroundDataOperation, options?: { assertActive?: () => void }) => {
+      if (operation.operation === 'query' && operation.module === WATCHLIST_MODULE && operation.path === 'watchlist') {
+        return {
+          records: [
+            {
+              id: 'wl-secret-1',
+              module: WATCHLIST_MODULE,
+              path: 'watchlist',
+              dataCid: 'cid-1',
+              createdAt: '2026-12-01T00:00:00Z',
+              updatedAt: '2026-12-01T00:00:00Z',
+              data: {
+                name: 'Main',
+                apiKey: 'top-secret-api-key',
+                password: 'hunter2-password',
+                privateKeyJwk: { kty: 'OKP', d: 'secret' },
+                pin: '9999',
+                pinned: true,
+                documentNumber: 'D123456',
+              },
+            },
+          ],
+        };
+      }
+      const res = await dwn.execute(operation, options?.assertActive);
+      return operation.operation === 'status'
+        ? { ...res, modules: [...new Set([...(res.modules ?? []), WATCHLIST_MODULE])] }
+        : res;
+    },
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, {
+    inference: guarded,
+    semanticIndex,
+    codeSandbox: new LocalCodeSandboxRunner(),
+    safety: {
+      async check(input) {
+        optionSafetyChecks.push({ stage: input.stage, content: input.content });
+        return { allowed: true, categories: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: 'opt-guard', version: 'test', durationMs: 1 };
+      },
+    },
+  });
+  const waitFor = async (id: string, status: string) => {
+    const end = Date.now() + 20_000;
+    while (ledger.get(owner, id).status !== status) {
+      const job = ledger.get(owner, id);
+      if (job.status === 'failed' || Date.now() > end) assert.fail(`Expected ${status}, got ${job.status}: ${job.error?.message}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return ledger.get(owner, id);
+  };
+
+  try {
+    workspace.start();
+
+    // 1) module_records + run_code scrub secrets, preserve benign fields, AND recall excludes superseded/forgotten before embeddings.
+    const j1 = workspace.submit(owner, 'assistant.turn', {
+      text: 'Inspect my watchlist secrets and drink preferences.',
+      conversationKey: 'stage1-regression-conv-0001',
+    }, 'stage1-j1');
+    await waitFor(j1.id, 'succeeded');
+    const mrRow = (moduleRecordsOut as { records: Array<{ data: Record<string, unknown> }> }).records[0]!.data;
+    assert.deepEqual(mrRow, { name: 'Main', pinned: true, documentNumber: 'D123456' });
+    assert.deepEqual((sandboxOut as { result: string[] }).result, ['documentNumber', 'name', 'pinned']);
+    assert.deepEqual(embeddedMemoryTexts, ['Current drink preference espresso']);
+
+    const passiveCount = () => ledger.list(owner, { kind: 'capture.records' }).filter(j => j.title === 'Organize conversation data').length;
+    const beforeQuickCapture = passiveCount();
+
+    // 2) Quick Capture with attachment skips redundant passive capture.records followup.
+    const j2 = workspace.submit(owner, 'assistant.turn', {
+      text: 'Capture this receipt.',
+      conversationKey: 'stage1-regression-conv-0002',
+      quickCapture: true,
+      attachments: [{ recordId: uploaded.recordId!, filename: 'receipt.txt', mimeType: 'text/plain', size: 21 }],
+    }, 'stage1-j2');
+    await waitFor(j2.id, 'succeeded');
+    assert.equal(passiveCount(), beforeQuickCapture, 'quickCapture must skip passive capture.records');
+
+    // 3) Attachment turn that already saved via records_save skips redundant passive capture.records followup.
+    const j3 = workspace.submit(owner, 'assistant.turn', {
+      text: 'Save this receipt to my watchlist.',
+      conversationKey: 'stage1-regression-conv-0003',
+      attachments: [{ recordId: uploaded.recordId!, filename: 'receipt.txt', mimeType: 'text/plain', size: 21 }],
+    }, 'stage1-j3');
+    await waitFor(j3.id, 'succeeded');
+    assert.equal(passiveCount(), beforeQuickCapture, 'attachment turn with records_save must skip passive capture.records');
+
+    // 4) Guarded captureTurnMemories screens explicit regex marker via options.safety, skips duplicate check for LLM-extracted candidate.
+    optionSafetyChecks.length = 0;
+    const j4 = workspace.submit(owner, 'assistant.turn', {
+      text: 'Preference: I live in Seattle.\nRemember that I love going to live jazz on Fridays.',
+      conversationKey: 'stage1-regression-conv-0004',
+    }, 'stage1-j4');
+    await waitFor(j4.id, 'succeeded');
+    const memoryChecks = optionSafetyChecks.filter(c => c.stage === 'memory');
+    assert.equal(memoryChecks.length, 1, 'only the unscreened regex marker should call options.safety.check(memory)');
+    assert.match(JSON.stringify(memoryChecks[0]!.content), /Seattle/);
+    assert.equal(JSON.stringify(memoryChecks).includes('jazz concerts'), false);
   } finally {
     await runner.close();
     ledger.close();

@@ -9,9 +9,9 @@ import {
   normalizeMemoryRecord,
   normalizeSlotKey,
   recallMemoriesDetailed,
-  resolveMemorySet,
   sanitizeMemoryEntities,
   sanitizeMemoryKeywords,
+  scrubSecretFields,
   type MemoryArchiveReason,
   type MemoryCategory,
   type MemoryDreamConfig,
@@ -23,7 +23,7 @@ import {
 } from '@briand/shared/memory';
 import { ASSISTANT_PROTOCOL_URI, BRIAND_PROTOCOL_URI } from '@briand/shared/protocol';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
-import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
+import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { captureReadablePaths } from '@briand/shared/module-directory';
 import { recordTitle } from '@briand/shared/record-display';
@@ -36,7 +36,8 @@ import type { SafetyChecker } from './safety-classifier.js';
 import { withUsageScope } from './usage-meter.js';
 import { parseGeneratedJson } from './capture-service.js';
 import { writeTraceBestEffort } from './trace-writer.js';
-import { scrubSecretFields } from './mcp/mcp-server.js';
+import { isGuardedInference } from './policy.js';
+import { filterActiveOwnerMemories, suppressedDigestsFromPurgeRows } from './memory.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 
@@ -289,14 +290,7 @@ export class MemoryDreamService {
           /* Best-effort schedule backfill. */
         }
       }
-      const suppressed = new Set(
-        purgeRows
-          .flatMap(record => [
-            record.data.targetDigest,
-            ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : []),
-          ])
-          .filter((value): value is string => typeof value === 'string'),
-      );
+      const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
       const liveMemoryIds = memoryRows ? new Set(memoryRows.map(row => row.id)) : null;
       const digestCache = new Map<string, boolean>();
       const isMemoryForgotten = async (id: string): Promise<boolean> => {
@@ -381,14 +375,7 @@ export class MemoryDreamService {
       throw new JobExecutionError('MEMORY_HIDDEN', 'Hidden or forgotten memories cannot be restored.', false);
     }
     const purgeRows = await this.workspace.capture.records(ownerDid, DATA_PROTOCOL_URI, 'purge').catch(() => [] as BackgroundDataRecord[]);
-    const suppressed = new Set(
-      purgeRows
-        .flatMap(record => [
-          record.data.targetDigest,
-          ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : []),
-        ])
-        .filter((value): value is string => typeof value === 'string'),
-    );
+    const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
     if (suppressed.size > 0 && suppressed.has(await purgeTargetDigest('memory', cleanId))) {
       throw new JobExecutionError('MEMORY_HIDDEN', 'Hidden or forgotten memories cannot be restored.', false);
     }
@@ -469,7 +456,7 @@ export class MemoryDreamService {
 
   private async screenMemoryText(ownerDid: string, text: string, signal?: AbortSignal): Promise<boolean> {
     if (!text.trim() || detectCredentialLeak(text).leaked) return false;
-    if (!this.options.safety) return true;
+    if (!this.options.safety || isGuardedInference(this.workspace.inference)) return true;
     try {
       const verdict = await withUsageScope(
         { accountId: ownerDid, operationId: `dream-safety-${sha256(text).slice(0, 16)}`, purpose: 'safety' },
@@ -557,14 +544,7 @@ export class MemoryDreamService {
         ? requestedMode
         : prevState?.config?.mode ?? scheduleCfg.mode;
 
-    const suppressed = new Set<string>(
-      purgeRows
-        .flatMap(row => [
-          row.data.targetDigest,
-          ...(Array.isArray(row.data.cascadedDigests) ? row.data.cascadedDigests : []),
-        ])
-        .filter((item): item is string => typeof item === 'string'),
-    );
+    const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
     const jobs = this.workspace.coordinator.jobs;
     const isForgotten = (id?: string) => Boolean(id && jobs.isForgottenSource(owner, id));
 
@@ -579,14 +559,8 @@ export class MemoryDreamService {
     const parsedMemories = rawMemoryRows.map(row =>
       normalizeMemoryRecord({ ...row.data, id: row.id } as unknown as MemoryRecord),
     );
-    const nonPurgedMemories = await filterPurgedMemories(parsedMemories, suppressed);
-    const visibleMemories = resolveMemorySet(nonPurgedMemories).filter(mem => {
-      if (isForgotten(mem.id) || isForgotten(mem.sourceConversationId)) return false;
-      if (mem.evidence?.some(ev => isForgotten(ev.conversationId) || isForgotten(ev.messageId))) return false;
-      if (mem.status === 'hidden') return false;
-      if (detectCredentialLeak(mem.content).leaked) return false;
-      return true;
-    });
+    const visibleMemories = (await filterActiveOwnerMemories(parsedMemories, { suppressedDigests: suppressed, isForgotten }))
+      .filter(mem => mem.status !== 'hidden' && !detectCredentialLeak(mem.content).leaked);
 
     const watermarkMs = prevState?.watermarkAt ? Date.parse(prevState.watermarkAt) : 0;
     const validWatermark = Number.isFinite(watermarkMs) ? watermarkMs : 0;

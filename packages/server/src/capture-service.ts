@@ -13,7 +13,7 @@ import type { SafetyChecker } from './safety-classifier.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { withUsageScope } from './usage-meter.js';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import { detectCredentialLeak } from '@briand/shared/memory';
+import { detectCredentialLeak, hasSecretFieldKey } from '@briand/shared/memory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { completeDateTimes, knownTimeZone } from './record-repair.js';
 import { WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, watchlistCandidates } from './record-requests.js';
@@ -216,8 +216,7 @@ export function validateCaptureInput(value: unknown): CaptureInput {
     if (candidate.parentCandidateId !== undefined && (typeof candidate.parentCandidateId !== 'string' || !candidate.parentCandidateId || candidate.parentCandidateId.length > 240)) throw new JobExecutionError('INVALID_PARENT', 'Choose the direct parent record for this collection.', false);
     if (candidate.key !== undefined && (typeof candidate.key !== 'string' || !candidate.key || candidate.key.length > 120)) throw new JobExecutionError('INVALID_CAPTURE', 'Invalid candidate key.', false);
     if (candidate.parentKey !== undefined && (typeof candidate.parentKey !== 'string' || !candidate.parentKey || candidate.parentKey.length > 120)) throw new JobExecutionError('INVALID_PARENT', 'Invalid candidate parent key.', false);
-    const credentialFields = (data: unknown, depth = 0): boolean => depth > 24 || !!data && typeof data === 'object' && Object.entries(data).some(([key, child]) => /^(?:password|passphrase|api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|seed[_-]?phrase|recovery[_-]?phrase)$/i.test(key) || credentialFields(child, depth + 1));
-    if (credentialFields(candidate.data) || detectCredentialLeak(JSON.stringify(candidate.data)).leaked) throw new JobExecutionError('CREDENTIAL_BLOCKED', 'Authentication secrets cannot be saved or staged in module records.', false);
+    if (hasSecretFieldKey(candidate.data) || detectCredentialLeak(JSON.stringify(candidate.data)).leaked) throw new JobExecutionError('CREDENTIAL_BLOCKED', 'Authentication secrets cannot be saved or staged in module records.', false);
     if (candidate.defaultedFields !== undefined && (!Array.isArray(candidate.defaultedFields) || candidate.defaultedFields.length > 20 || candidate.defaultedFields.some(field => typeof field !== 'string' || !Object.hasOwn(candidate.data, field)))) throw new JobExecutionError('INVALID_CAPTURE', 'Default fields must name supplied record fields.', false);
     if (candidate.expectedDataCid !== undefined && (typeof candidate.expectedDataCid !== 'string' || !candidate.expectedDataCid.trim() || candidate.expectedDataCid.length > 160)) throw new JobExecutionError('INVALID_CAPTURE', 'Invalid expected record revision.', false);
     if (candidate.requireReview !== undefined && typeof candidate.requireReview !== 'boolean') throw new JobExecutionError('INVALID_CAPTURE', 'Invalid review requirement flag.', false);
