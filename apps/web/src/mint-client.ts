@@ -8,7 +8,6 @@ const rawMintEnv =
   typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_MINT_URL;
 
 export const DEFAULT_MINT_URL = (rawMintEnv || 'https://mint.enbox.id').trim().replace(/\/+$/, '');
-export const CREDIT_VALUE_USD_CENTS_FALLBACK = 25;
 export const MAX_EXCHANGE_INPUTS = 32;
 export const RAW_TOKEN_BYTES = 32;
 export const RSA_MODULUS_BYTES = 256;
@@ -659,14 +658,6 @@ export function readOnboardingStorageHandoff(storage?: StorageLike): OnboardingS
     return parsed as OnboardingStorageHandoff;
   } catch {
     return null;
-  }
-}
-
-export function clearOnboardingStorageHandoff(storage?: StorageLike): void {
-  try {
-    resolveStorage(storage).removeItem(ONBOARDING_HANDOFF_KEY);
-  } catch {
-    /* Ignore storage errors */
   }
 }
 

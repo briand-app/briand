@@ -417,15 +417,6 @@ export function trackUndoJob(
   emitUndo();
 }
 
-export function clearTrackedUndo(ownerDid: string, operationId: string): void {
-  const prevMap = trackedUndoByOwner.get(ownerDid);
-  if (!prevMap?.has(operationId)) return;
-  const nextMap = new Map(prevMap);
-  nextMap.delete(operationId);
-  trackedUndoByOwner.set(ownerDid, nextMap);
-  emitUndo();
-}
-
 export function clearOwnerWorkspaceStores(ownerDid?: string): void {
   if (!ownerDid) {
     resetReceiptsCache();

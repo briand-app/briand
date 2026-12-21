@@ -304,10 +304,6 @@ export class SpeechPlayer {
     return this.state;
   }
 
-  getStateKind(): SpeechChunkKind {
-    return this.stateKind;
-  }
-
   getAudioContext(): AudioContext | undefined {
     return this.ctx && this.ctx.state !== 'closed' ? this.ctx : undefined;
   }

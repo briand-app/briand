@@ -163,7 +163,6 @@ export class PublicDwnRpcClient implements EnboxRpc {
     this.dns = options.dnsLookup ?? (async hostname => (await lookup(hostname, { all: true })).map(value => ({ address: value.address, family: value.family as 4 | 6 })));
   }
   setDwnEndpointBearerToken(endpoint: string, token: string): void { this.tokens.set(normalizeDwnEndpoint(endpoint, this.options.allowLoopback), token); }
-  clearDwnEndpointBearerToken(endpoint: string): void { this.tokens.delete(normalizeDwnEndpoint(endpoint, this.options.allowLoopback)); }
   async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> { return { ok: false, status: { code: 501, message: 'Use the DID resolver for identity operations.' } }; }
   async close(): Promise<void> { for (const controller of this.controllers) controller.abort(); this.controllers.clear(); this.tokens.clear(); }
 

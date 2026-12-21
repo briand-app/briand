@@ -285,32 +285,6 @@ export function appLibraryStatus(app: PersonalApp, job: BackgroundJob | undefine
   return 'Preview ready';
 }
 
-const APP_BUILD_STAGES = new Set([
-  'app_specified',
-  'app_started',
-  'writing_app',
-  'source_generated',
-  'checking_app',
-  'verification_interrupted',
-  'reviewing_app_visuals',
-  'polishing_app_visuals',
-  'repairing_source',
-  'repairing_source_format',
-  'saving_app',
-  'app_built',
-  'publishing',
-  'published',
-]);
-
-export function appBuildPhase(
-  job: Pick<BackgroundJob, 'status' | 'stage' | 'result'> | undefined,
-): 'plan' | 'questions' | 'build' | 'ready' {
-  if (job?.status === 'succeeded') return 'ready';
-  if (job?.status === 'waiting_review' || job?.stage === 'needs_app_clarification') return 'questions';
-  if (job?.stage && APP_BUILD_STAGES.has(job.stage)) return 'build';
-  return 'plan';
-}
-
 /** A chat turn that is working on your request: saving records, thinking, or finishing up. */
 const turnSteps: Record<string, string> = {
   queued: 'Starting workspace',

@@ -281,12 +281,6 @@ export function rankModules(query: string, directory: readonly DirectoryModule[]
     .map(entry => entry.item);
 }
 
-export function searchModules(query: string, imported: readonly ProtocolBundle[] = [], limit = 8): DirectoryModule[] {
-  const directory = moduleDirectory(imported);
-  const ranked = rankModules(query, directory);
-  return (ranked.length || searchWords(query).length ? ranked : directory).slice(0, limit);
-}
-
 /** What a model needs to tell neighbouring modules apart, derived directly from DWN definition.metadata.agentGuidance. */
 export function moduleBoundaries(module: string, imported?: readonly ProtocolBundle[]): { category?: string; notFor?: string; distinguish?: string } {
   const bundle = catalogByUri.get(module) ?? imported?.find(item => item.definition.module === module);

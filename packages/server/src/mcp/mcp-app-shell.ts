@@ -6,7 +6,6 @@
  */
 
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
-export const MCP_APP_EMPTY_CSP = { connectDomains: [] as string[], resourceDomains: [] as string[] };
 
 /** Validates links that inline cards may open (HTTPS or local dev HTTP only). */
 export function safeCardUrl(u: unknown): string {

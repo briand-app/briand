@@ -591,10 +591,6 @@ export class OAuthIssuer {
     };
   }
 
-  getAuthorizationServerMetadata(baseUrl?: string) {
-    return this.getOpenIdConfiguration(baseUrl);
-  }
-
   private issueAuthCodeRecord(input: {
     transactionId: string;
     ownerDid: string;
@@ -940,37 +936,6 @@ export class OAuthIssuer {
       connectorEntry,
       session,
     };
-  }
-
-  /**
-   * Completes a verified `@enbox/connect` `delegate-read` transaction in one step for
-   * programmatic/non-interactive callers, seals the delegated DWN session with `WorkloadSealer`,
-   * and issues a single-use OAuth 2.1 authorization code.
-   */
-  async verifyWalletConnectAndIssueCode(input: {
-    walletTransactionId: string;
-    expectedOAuthBinding?: CanonicalOAuthBinding;
-    allowedMemoryScopes?: ConnectorMemoryScope[];
-    approvedScopes?: string[];
-  }): Promise<{
-    code: string;
-    redirectUri: string;
-    state?: string;
-    ownerDid: string;
-    connectorEntry: ConnectorRegistrationEntry;
-    session: VerifiedWalletSession;
-  }> {
-    await this.verifyWalletConnectCallback({
-      walletTransactionId: input.walletTransactionId,
-      expectedOAuthBinding: input.expectedOAuthBinding,
-    });
-    return this.finalizeVerifiedWalletConnectAndIssueCode({
-      walletTransactionId: input.walletTransactionId,
-      expectedOAuthBinding: input.expectedOAuthBinding,
-      requireConfirmation: false,
-      allowedMemoryScopes: input.allowedMemoryScopes,
-      approvedScopes: input.approvedScopes,
-    });
   }
 
   /**

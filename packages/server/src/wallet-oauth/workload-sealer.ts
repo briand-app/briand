@@ -5,11 +5,8 @@ import type { ModulePermissionRequest } from '@enbox/auth';
 import type { DataEncodedRecordsWriteMessage } from '@enbox/dwn-sdk-js';
 import {
   sealDelegatedSessionForMachine,
-  sealWorkerIdentityForMachine,
   unsealDelegatedSessionInMachine,
-  unsealWorkerIdentityInMachine,
   type SealedMachineDelegatedSessionEnvelope,
-  type SealedWorkerVaultEnvelope,
 } from '@briand/shared/capability-contract';
 
 export type EnboxConnectGrant = DataEncodedRecordsWriteMessage;
@@ -394,36 +391,6 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     return JSON.parse(plaintext.toString('utf8')) as SealedDelegatedSessionPayload;
-  }
-
-  /** Bridges a sealed connector delegate into the same P-256 ECDH-ES envelope
-   * (`sealWorkerIdentityForMachine`) used by isolated worker nodes so migrating MCP
-   * connector execution into a hardware enclave requires zero schema changes. */
-  async exportForHardwareEnclave(
-    ownerDid: string,
-    entryId: string,
-    expectedGrantGeneration: number,
-    enclavePublicKeyJwk: JsonWebKey,
-    connectorVerifyKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string },
-  ): Promise<SealedWorkerVaultEnvelope> {
-    const unsealed = await this.unsealDelegate(ownerDid, entryId, expectedGrantGeneration);
-    if (!unsealed) {
-      throw new Error('Cannot export revoked or missing connector delegate to enclave.');
-    }
-    return sealWorkerIdentityForMachine(
-      `did:enbox:connector:${entryId}`,
-      unsealed as unknown as Record<string, unknown>,
-      connectorVerifyKeyJwk,
-      enclavePublicKeyJwk,
-    );
-  }
-
-  static async unsealInsideHardwareEnclave(
-    envelope: SealedWorkerVaultEnvelope,
-    enclavePrivateKey: CryptoKey,
-  ): Promise<SealedDelegatePayload> {
-    const raw = await unsealWorkerIdentityInMachine(envelope, enclavePrivateKey);
-    return raw as unknown as SealedDelegatePayload;
   }
 
   close(): void {

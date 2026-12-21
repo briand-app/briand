@@ -1110,17 +1110,3 @@ export async function captureAppPreviewsWithReport(
     }
   }
 }
-
-export async function captureAppPreviews(
-  distDir: string,
-  options?: {
-    manifest?: PersonalAppManifest;
-    requireWalletUi?: boolean;
-    verificationChecks?: readonly AppRuntimeCheck[];
-    timeoutMs?: number;
-    maxScreenshots?: number;
-  },
-): Promise<AppPreviewScreenshot[]> {
-  const report = await captureAppPreviewsWithReport(distDir, options);
-  return report.previews;
-}

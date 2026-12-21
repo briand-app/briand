@@ -5,7 +5,7 @@ import {
   PAIRED_BOOTSTRAP_ALGORITHM,
   pairedBootstrapInterval,
   runMemoryEvaluationSuite,
-} from '@briand/shared/eval-harness';
+} from './test-support/eval-harness.js';
 import { normalizeMemoryRecord } from '@briand/shared/memory';
 
 test('pairedBootstrapInterval (paired-percentile-bootstrap-mulberry32/v1) is deterministic and enforces disjoint partitions', () => {

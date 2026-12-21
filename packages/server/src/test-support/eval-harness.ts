@@ -5,8 +5,8 @@ import {
   recallMemoriesDetailed,
   resolveMemorySet,
   type MemoryRecord,
-} from './memory';
-import { selectWorkerConstraintMemories } from './session-markers';
+} from '@briand/shared/memory';
+import { selectWorkerConstraintMemories } from '@briand/shared/session-markers';
 
 export const PAIRED_BOOTSTRAP_ALGORITHM = 'paired-percentile-bootstrap-mulberry32/v1';
 

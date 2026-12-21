@@ -51,13 +51,6 @@ export function coarsenEndOfUtcDay(nowMs: number = Date.now()): string {
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 59, 59, 0)).toISOString();
 }
 
-export function decimalUsdToMicros(decimalStr: string | null | undefined): number {
-  if (!decimalStr) return 0;
-  const parsed = Number(decimalStr);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-  return Math.round(parsed * MICROS_PER_USD);
-}
-
 export class EntitlementLedger {
   private static readonly RESERVATION_TTL_MS = 10 * 60_000;
   private static readonly REDEEM_RECEIPT_TTL_MS = 15 * 60_000;
@@ -525,10 +518,6 @@ export class EntitlementLedger {
         this.llmReservations.delete(reservationId);
       },
     };
-  }
-
-  releaseLlmReservation(reservationId: string): void {
-    this.llmReservations.delete(reservationId);
   }
 
   assertLlmAllowed(accountId: string, spentMicros: number): void {
