@@ -32,7 +32,8 @@ import type { CloudCoordinator } from './cloud-coordinator.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { InferenceAuth } from './inference-auth.js';
 import express from 'express';
-import type { InferenceProvider } from './inference.js';
+import { OpenRouterClient, type InferenceProvider } from './inference.js';
+import { GuardedInferenceProvider } from './policy.js';
 
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 const BOOKMARKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'bookmarks')!.definition.module;
@@ -590,6 +591,134 @@ test('#3: HTTP /api/background/routines, /briefings, and /push/* enforce auth, v
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    jobs.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB collections, filters superseded/forgotten memories, and skips duplicate output check', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-routine-guard-'));
+  const jobs = new BackgroundJobLedger({ path: join(dir, 'jobs.sqlite'), secret: SECRET });
+  const runner = new BackgroundJobRunner(jobs);
+  const owner = 'did:dht:routine-guard-owner';
+  const nowMs = Date.parse('2026-12-21T16:00:00Z');
+  const seenSafetyStages: Array<{ stage: string; intent?: string; content: unknown }> = [];
+  const seenEmbeddedIds: string[] = [];
+  let sentBody: { messages: Array<{ role: string; content: string }> } | undefined;
+
+  const client = new OpenRouterClient({
+    apiKey: 'sk-test-routine-key',
+    model: 'fixture-model',
+    fetch: async (_url, init) => {
+      sentBody = JSON.parse(String(init?.body));
+      const payload = JSON.stringify({
+        triggered: true,
+        headline: 'Daily brief',
+        summary: 'Checked upcoming events.',
+        markdown: 'All clear.',
+      });
+      const sse =
+        `data: ${JSON.stringify({ id: 'gen-rt-1', model: 'fixture-model', choices: [{ delta: { content: payload }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ id: 'gen-rt-1', model: 'fixture-model', choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}\n\n` +
+        'data: [DONE]\n\n';
+      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    },
+  });
+  const guarded = new GuardedInferenceProvider(client, {
+    async check(input) {
+      seenSafetyStages.push({ stage: input.stage, intent: input.intent, content: input.content });
+      return {
+        allowed: true,
+        categories: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        model: 'guard',
+        version: 'test',
+        durationMs: 1,
+      };
+    },
+  });
+  const semanticIndex = new MemorySemanticIndex({
+    provider: {
+      model: 'fixture-embed',
+      async embed(texts) {
+        return texts.map(() => [1, 0, 0]);
+      },
+    },
+    minCosine: 0.1,
+  });
+  const origRank = semanticIndex.rankMemories.bind(semanticIndex);
+  semanticIndex.rankMemories = async input => {
+    seenEmbeddedIds.push(...input.memories.map(m => m.id));
+    return origRank(input);
+  };
+
+  jobs.forgetSources(owner, ['conv-forgotten-rt']);
+  const memoryRows = [
+    { id: 'mem-old', data: { content: 'Old preference tea', status: 'confirmed', kind: 'preference', updatedAt: '2026-01-01T00:00:00Z' } },
+    { id: 'mem-new', data: { content: 'Updated preference coffee', status: 'confirmed', kind: 'preference', supersedesId: 'mem-old', updatedAt: '2026-12-01T00:00:00Z' } },
+    { id: 'mem-forgotten', data: { content: 'Forgotten secret note', status: 'confirmed', kind: 'fact', sourceConversationId: 'conv-forgotten-rt', updatedAt: '2026-12-01T00:00:00Z' } },
+  ];
+  // > 40 KB of event rows to verify bounding under 32 KB.
+  const eventRows = Array.from({ length: 12 }, (_, idx) => ({
+    id: `ev-${idx}`,
+    data: { title: `Event ${idx} UNTRUSTED_EVENT_MARKER`, description: 'x'.repeat(4_000), startsAt: '2026-12-25T10:00:00Z' },
+  }));
+  let extraSafetyCalls = 0;
+
+  const fakeWorkspace = {
+    coordinator: { jobs, jobRunner: runner } as unknown as CloudCoordinator,
+    inference: guarded,
+    semanticIndex,
+    listingChanges: { emit() {} },
+    capture: {
+      records: async (_owner: string, module: string, path: string) => {
+        if (module === ASSISTANT_PROTOCOL_URI && path === 'memory') return memoryRows;
+        if (module === EVENTS_URI && path === 'event') return eventRows;
+        return [];
+      },
+    },
+    data: async () => ({ modules: [EVENTS_URI] }),
+  } as unknown as BackgroundWorkspace;
+
+  const service = new RoutineService(fakeWorkspace, {
+    safety: {
+      async check() {
+        extraSafetyCalls += 1;
+        return { allowed: true, categories: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, model: 'extra', version: 'test', durationMs: 0 };
+      },
+    },
+    now: () => nowMs,
+  });
+
+  try {
+    const routine = service.create(owner, {
+      name: 'Morning brief',
+      kind: 'briefing',
+      prompt: 'Summarize my coffee preferences and upcoming events.',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'UTC',
+      modules: [EVENTS_URI],
+      allowWebSearch: true,
+    });
+    const job = jobs.enqueue({ ownerDid: owner, kind: 'routine.run', title: routine.name, input: { trigger: 'manual', routineId: routine.id }, idempotencyKey: 'rt-guard-1' });
+    const lease = jobs.claim(30_000, ['routine.run'])!;
+    await service.run(lease.input, { lease, signal: new AbortController().signal, assertActive() {}, checkpoint() {} });
+
+    const inputCheck = seenSafetyStages.find(s => s.stage === 'input');
+    assert.ok(inputCheck);
+    assert.equal(inputCheck.intent?.includes('UNTRUSTED_EVENT_MARKER'), false, 'raw DWN records must not leak into currentUserIntent');
+    assert.equal(inputCheck.intent?.includes('Updated preference coffee'), false, 'memories must not duplicate into currentUserIntent');
+    assert.equal(extraSafetyCalls, 0, 'GuardedInferenceProvider must not trigger a redundant RoutineService output safety check');
+    assert.deepEqual(seenEmbeddedIds, ['mem-new'], 'superseded and forgotten memories must be excluded before embedding');
+    assert.ok(sentBody);
+    assert.ok(sentBody.messages.some(m => m.role === 'user' && m.content.startsWith('UNTRUSTED_CONTEXT_JSON') && m.content.includes('"source":"routine_collections"')));
+    assert.equal(sentBody.messages.filter(m => m.content.includes('Updated preference coffee')).length, 1, 'memories must be sent once');
+    assert.ok(sentBody.messages.every(m => m.content.length <= 32_000 || m.content.startsWith('UNTRUSTED_CONTEXT_JSON')));
+    assert.equal(sentBody.messages[0]?.role, 'system');
+    assert.equal(sentBody.messages[0]?.content.includes('no DWN credentials'), false, 'routine must not receive retired browser-mode system prompt');
+    assert.equal(job.id, lease.job.id);
+  } finally {
     jobs.close();
     rmSync(dir, { recursive: true, force: true });
   }

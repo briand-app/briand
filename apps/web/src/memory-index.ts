@@ -1,5 +1,6 @@
 import MiniSearch from 'minisearch';
 import { sha256Hex as digest } from '@briand/shared/capability-contract';
+import { isSecretFieldKey } from '@briand/shared/memory';
 
 export type IndexKind = 'memory' | 'message' | 'record';
 export type SourceTrust = 'user' | 'assistant' | 'external';
@@ -37,7 +38,6 @@ const MAX_SERIALIZED_CHARS = 8_000_000;
 const MAX_SOURCE_CHARS = 32_000;
 const CHUNK_CHARS = 1400;
 const CHUNK_OVERLAP = 120;
-const secretField = /(?:^|\.)(?:password|passphrase|pin|privateKey|privateKeyJwk|secret|apiKey|api_key|accessToken|refreshToken|authorization)$/i;
 const lower = (value: string) => value.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ').trim();
 const unique = (values: string[]) => [...new Set(values)].slice(0, 64);
 const isoDate = (value: string) => /^\d{4}-\d{2}-\d{2}/.test(value) && Number.isFinite(Date.parse(value)) ? value : undefined;
@@ -49,7 +49,7 @@ function fieldsOf(data: unknown): {fields: Record<string, string[]>; text: strin
   const fields: Record<string, string[]> = Object.create(null); const lines: string[] = [];
   let length = 0, count = 0, truncated = false;
   const visit = (value: unknown, path: string, depth: number) => {
-    if (secretField.test(path)) return;
+    if (isSecretFieldKey(path)) return;
     if (depth > 8 || count >= 256 || length >= MAX_SOURCE_CHARS) {truncated = true;return;}
     if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
       const original = String(value); const text = original.slice(0, 2000);

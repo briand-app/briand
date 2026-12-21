@@ -267,6 +267,68 @@ export function detectCredentialLeak(text: string): {
   return { leaked: false };
 }
 
+const SECRET_FIELD_EXACT_RE = /^(?:pin|pin[_-]?code|passcode)$/i;
+const SECRET_FIELD_COMPOUND_RE =
+  /(?:api|private|secret|recovery|signing|encryption|master)[_-]?key(?:jwk)?|(?:access|refresh|auth|bearer|session|id)[_-]?token|(?:seed|recovery)[_-]?phrase/i;
+const SECRET_FIELD_TOKENS = new Set([
+  'password',
+  'passphrase',
+  'passwd',
+  'secret',
+  'mnemonic',
+  'authorization',
+]);
+
+/** Matches authentication-secret field names without flagging benign words or ID document numbers. */
+export function isSecretFieldKey(keyOrPath: string): boolean {
+  const key = keyOrPath.includes('.') ? keyOrPath.slice(keyOrPath.lastIndexOf('.') + 1) : keyOrPath;
+  if (!key) return false;
+  if (SECRET_FIELD_EXACT_RE.test(key) || SECRET_FIELD_COMPOUND_RE.test(key)) return true;
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .some(token => SECRET_FIELD_TOKENS.has(token));
+}
+
+export function hasSecretFieldKey(data: unknown, depth = 0): boolean {
+  if (depth > 24) return true;
+  if (!data || typeof data !== 'object') return false;
+  return Object.entries(data).some(([key, child]) => isSecretFieldKey(key) || hasSecretFieldKey(child, depth + 1));
+}
+
+function scrubSecretValue(value: unknown, depth: number): unknown {
+  if (depth > 12) return undefined;
+  if (typeof value === 'string') return detectCredentialLeak(value).leaked ? undefined : value;
+  if (Array.isArray(value)) {
+    const cleaned: unknown[] = [];
+    for (const item of value) {
+      if (typeof item === 'string' && detectCredentialLeak(item).leaked) continue;
+      const scrubbed = scrubSecretValue(item, depth + 1);
+      if (scrubbed !== undefined) cleaned.push(scrubbed);
+    }
+    return cleaned;
+  }
+  if (value && typeof value === 'object') return scrubSecretFieldsInternal(value as Record<string, unknown>, depth + 1);
+  return value;
+}
+
+function scrubSecretFieldsInternal(data: Record<string, unknown>, depth: number): Record<string, unknown> {
+  if (depth > 12) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (isSecretFieldKey(key)) continue;
+    if (typeof value === 'string' && detectCredentialLeak(value).leaked) continue;
+    const scrubbed = scrubSecretValue(value, depth);
+    if (scrubbed !== undefined) out[key] = scrubbed;
+  }
+  return out;
+}
+
+export function scrubSecretFields(data: Record<string, unknown>): Record<string, unknown> {
+  return scrubSecretFieldsInternal(data, 0);
+}
+
 function sanitizeEvidence(raw: unknown, fallbackConversationId?: string, fallbackMessageId?: string): MemoryEvidence[] {
   const out: MemoryEvidence[] = [];
   if (Array.isArray(raw)) {

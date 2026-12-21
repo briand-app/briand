@@ -28,9 +28,9 @@ test('all supported media uses isolated data URLs, native PDF handling and check
       assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions'); request = init; sent = JSON.parse(String(init?.body)); order.push('media'); return response();
     } });
     const result = await analyzer.analyze(input(mimeType), { signal: signal() });
-    assert.deepEqual(order, ['input', 'media', 'context', 'output']); assert.equal(result.status, 'ready');
+    assert.deepEqual(order, ['input', 'media', 'context']); assert.equal(result.status, 'ready');
     assert.equal(result.text, verdict.text); assert.ok(result.coverage.startsWith('Partial AI observations;')); assert.ok(result.coverage.length <= 500);
-    assert.equal(result.model, DEFAULT_MEDIA_MODEL); assert.equal(result.usage.totalTokens, 21); assert.equal(result.usage.cost, 0.005);
+    assert.equal(result.model, DEFAULT_MEDIA_MODEL); assert.equal(result.usage.totalTokens, 19); assert.equal(result.usage.cost, 0.004);
     assert.equal(request?.redirect, 'error'); assert.equal(new Headers(request?.headers).get('x-enbox-usage-purpose'), 'media');
     assert.equal(sent.model, DEFAULT_MEDIA_MODEL); assert.equal(sent.stream, false); assert.equal(sent.tools, undefined); assert.equal(sent.messages.length, 2);
     assert.equal(sent.messages[0].role, 'system'); assert.equal(sent.messages[1].role, 'user');
@@ -57,13 +57,13 @@ test('unsupported, oversized, forged MIME, noncanonical base64 and client config
 });
 
 test('question denial prevents media dispatch and visual or later text denials release no attachment content', async () => {
-  for (const denied of ['input', 'visual', 'context', 'output']) {
+  for (const denied of ['input', 'visual', 'context']) {
     let dispatched = 0; const checks: string[] = [];
     const analyzer = new AttachmentAnalyzer({ apiKey: 'key', safety: { async check(value) { checks.push(value.stage); return { ...(await check().check(value)), allowed: value.stage !== denied, categories: value.stage === denied ? ['prompt-injection'] : [] }; } },
       fetch: async () => { dispatched++; return response(denied === 'visual' ? { allowed: false, categories: ['violence'], text: '', coverage: 'Unsafe content was withheld.' } : verdict); } });
     const result = await analyzer.analyze(input(), { signal: signal() }); assert.equal(result.status, 'blocked'); assert.equal(result.text, ''); assert.equal(JSON.stringify(result).includes(verdict.text), false);
     assert.equal(dispatched, denied === 'input' ? 0 : 1);
-    assert.deepEqual(checks, denied === 'input' || denied === 'visual' ? ['input'] : denied === 'context' ? ['input', 'context'] : ['input', 'context', 'output']);
+    assert.deepEqual(checks, denied === 'input' || denied === 'visual' ? ['input'] : ['input', 'context']);
   }
 });
 

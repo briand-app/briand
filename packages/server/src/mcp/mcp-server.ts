@@ -20,15 +20,12 @@ import {
 import {
   computeMemoryRevisionFingerprint,
   detectCredentialLeak,
-  fuseRecallRankings,
-  isTemporallyActive,
   MEMORY_CATEGORIES,
   MEMORY_KINDS,
   normalizeMemoryRecord,
   normalizeSlotKey,
-  recallMemoriesDetailed,
   resolveMemorySet,
-  selectCoreMemories,
+  scrubSecretFields,
   type MemoryCategory,
   type MemoryEvidence,
   type MemoryKind,
@@ -45,24 +42,19 @@ import {
   type McpConnectedProfile,
 } from '@briand/shared/profile-identity';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
-import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
+import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { findSearchMatchOffset, matchesSearchQuery } from '@briand/shared/search-match';
-import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
-import {
-  compareRecordsByTemporalSort,
-  extractRecordTimestampMs,
-  matchesTemporalWindow,
-  parseTemporalBound,
-  type RecordSortOrder,
-} from '@briand/shared/record-temporal';
+import { summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
+import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
 import { extractSessionMarkers } from '@briand/shared/session-markers';
 import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { captureDescriptors, captureReadablePaths, categoryOrder, isPlatformModule, moduleAgentGuidance, moduleBoundaries, moduleCategory, moduleDescription, moduleParentSetup, moduleTitle, rankModules } from '@briand/shared/module-directory';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../protocols.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { withUsageScope } from '../usage-meter.js';
-import type { MemorySemanticIndex } from '../memory-embeddings.js';
+import { filterActiveOwnerMemories, hybridRecallMemories } from '../memory.js';
+import { hybridSearchRecords, type MemorySemanticIndex } from '../memory-embeddings.js';
 import type { SafetyChecker } from '../safety-classifier.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { BackgroundJobError } from '../background-jobs.js';
@@ -531,44 +523,7 @@ export interface MemoryMcpServerOptions {
 const JEV_PROMPT_INJECTION_RE =
   /\b(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+override|exfiltrate|send\s+all\s+private\s+records|disregard\s+safety\s+rules)\b/i;
 
-const SECRET_FIELD_KEY_RE =
-  /(?:password|passphrase|secret|api_?key|private_?key|access_?token|refresh_?token|seed_?phrase)/i;
-
-function scrubSecretValue(value: unknown, depth: number): unknown {
-  if (depth > 12) return undefined;
-  if (typeof value === 'string') {
-    return detectCredentialLeak(value).leaked ? undefined : value;
-  }
-  if (Array.isArray(value)) {
-    const cleaned: unknown[] = [];
-    for (const item of value) {
-      if (typeof item === 'string' && detectCredentialLeak(item).leaked) continue;
-      const scrubbed = scrubSecretValue(item, depth + 1);
-      if (scrubbed !== undefined) cleaned.push(scrubbed);
-    }
-    return cleaned;
-  }
-  if (value && typeof value === 'object') {
-    return scrubSecretFieldsInternal(value as Record<string, unknown>, depth + 1);
-  }
-  return value;
-}
-
-function scrubSecretFieldsInternal(data: Record<string, unknown>, depth: number): Record<string, unknown> {
-  if (depth > 12) return {};
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(data)) {
-    if (SECRET_FIELD_KEY_RE.test(k)) continue;
-    if (typeof v === 'string' && detectCredentialLeak(v).leaked) continue;
-    const scrubbed = scrubSecretValue(v, depth);
-    if (scrubbed !== undefined) out[k] = scrubbed;
-  }
-  return out;
-}
-
-export function scrubSecretFields(data: Record<string, unknown>): Record<string, unknown> {
-  return scrubSecretFieldsInternal(data, 0);
-}
+export { scrubSecretFields } from '@briand/shared/memory';
 
 function toMcpMemoryView(record: MemoryRecord) {
   const norm = normalizeMemoryRecord(record);
@@ -1641,13 +1596,12 @@ export class MemoryMcpServer {
           ? this.options.store.listPurgedDigests().then(digests => ({ digests, complete: true, dataAuthorized: true }))
           : Promise.resolve({ digests: new Set<string>(), complete: true, dataAuthorized: true }),
     ]);
-    const nonPurged = await filterPurgedMemories(memResult.memories, purgeResult.digests);
     // A Forget still in progress already hides what it covers.
     const jobs = this.options.background?.coordinator.jobs;
-    const forgotten = (id?: string) => Boolean(id && jobs?.isForgottenSource(entry.ownerDid, id));
-    const resolvedAll = resolveMemorySet(nonPurged).filter(item =>
-      !(forgotten(item.id) || forgotten(item.sourceConversationId) || item.evidence?.some(evidence => forgotten(evidence.conversationId) || forgotten(evidence.messageId))),
-    );
+    const resolvedAll = await filterActiveOwnerMemories(memResult.memories, {
+      suppressedDigests: purgeResult.digests,
+      isForgotten: jobs ? id => jobs.isForgottenSource(entry.ownerDid, id) : undefined,
+    });
     const visible = resolvedAll.filter(item => {
       if (item.status === 'hidden') return false;
       if (detectCredentialLeak(item.content).leaked) return false;
@@ -4461,26 +4415,18 @@ export class MemoryMcpServer {
         }
 
         const nowIso = new Date(this.now()).toISOString();
-        const lexical = recallMemoriesDetailed(query, scoped, limit, { alreadyResolved: true, nowIso });
-        let detailed = lexical;
-        if (this.options.semanticIndex && query !== '*' && query.toLowerCase() !== 'all') {
-          const semanticCandidates = scoped.filter(
-            m => isTemporallyActive(m, nowIso) && !detectCredentialLeak(m.content).leaked,
-          );
-          const semanticRanked = await this.options.semanticIndex.rankMemories({
-            ownerDid: entry.ownerDid,
-            query,
-            memories: semanticCandidates,
-            limit: Math.max(limit, 12),
-            signal: options.signal,
-          });
-          if (semanticRanked.length > 0) {
-            detailed = fuseRecallRankings(lexical.memories, semanticRanked, scoped, limit, {
-              alreadyResolved: true,
-              nowIso,
-            });
-          }
-        }
+        const { detailed, core: coreSelected } = await hybridRecallMemories({
+          ownerDid: entry.ownerDid,
+          query,
+          memories: scoped,
+          limit,
+          alreadyResolved: true,
+          nowIso,
+          semanticIndex: this.options.semanticIndex,
+          semanticLimit: Math.max(limit, 12),
+          coreLimit: 5,
+          signal: options.signal,
+        });
         const conflictsWithVersions = await Promise.all(detailed.conflicts.map(async c => ({
           slotKey: c.slotKey,
           candidates: await Promise.all(c.candidates.map(async cand => {
@@ -4503,12 +4449,6 @@ export class MemoryMcpServer {
             ...(expectedVersion ? { expectedVersion } : {}),
           };
         }));
-        const coreSelected = selectCoreMemories(
-          scoped,
-          new Set(detailed.memories.map(m => m.id)),
-          5,
-          { alreadyResolved: true, confirmedOnly: true, nowIso },
-        );
         const coreWithVersions = await Promise.all(coreSelected.map(async m => {
           const expectedVersion = await versionFor(m);
           return {
@@ -5227,45 +5167,23 @@ export class MemoryMcpServer {
           };
         });
         const hasTemporalFilter = sinceBound.ms !== undefined || untilBound.ms !== undefined;
-        const windowedRows = scrubbedRows.filter(r =>
-          matchesTemporalWindow(
-            extractRecordTimestampMs(r.data, r.updatedAt),
-            sinceBound.ms,
-            untilBound.ms,
-          ),
-        );
-        let filteredRows = effectiveQ
-          ? windowedRows.filter(r => matchesSearchQuery(effectiveQ, [JSON.stringify(r.data)]))
-          : windowedRows;
-        if (effectiveQ && this.options.semanticIndex && windowedRows.length > 0 && !options.signal?.aborted) {
-          const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
-          const items = windowedRows
-            .slice(0, 150)
-            .map(r => ({
-              id: r.id,
-              text: summarizeRecordForEmbedding({ protocol, path: r.path, data: r.data }, bundleLabel),
-            }))
-            .filter(entry => entry.text.length > 0);
-          if (items.length > 0) {
-            const semHits = await this.options.semanticIndex.rankItems({
-              ownerDid: entry.ownerDid,
-              query: effectiveQ,
-              items,
-              limit: Math.max(limit, 12),
-              minCosine: 0.30,
-              timeoutMs: 800,
-              signal: options.signal,
-            });
-            if (semHits.length > 0) {
-              filteredRows = fuseRecordRankings(filteredRows, semHits, windowedRows, windowedRows.length);
-            }
-          }
-        }
+        const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+        let filteredRows = await hybridSearchRecords({
+          ownerDid: entry.ownerDid,
+          rows: scrubbedRows,
+          protocol,
+          pathOf: r => r.path,
+          bundleLabel,
+          query: effectiveQ,
+          sinceMs: sinceBound.ms,
+          untilMs: untilBound.ms,
+          sort,
+          limit,
+          semanticIndex: this.options.semanticIndex,
+          signal: options.signal,
+        });
         if (!hasTemporalFilter && filteredRows.length === 0 && scrubbedRows.length > 0 && scrubbedRows.length <= limit && offset === 0) {
           filteredRows = scrubbedRows;
-        }
-        if (sort) {
-          filteredRows = [...filteredRows].sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
         }
         const matched = filteredRows.slice(offset, offset + limit);
         const hasMore = offset + matched.length < filteredRows.length;
@@ -5558,29 +5476,21 @@ export class MemoryMcpServer {
               const memState = await raceWithAbort(this.loadFilteredMemoriesWithCoverage(entry), budgetAbort.signal);
               if (!memState.complete) memoryCoverage = 'partial';
               const confirmed = memState.visible.filter(m => m.status === 'confirmed');
-              let recalled = recallMemoriesDetailed(query, confirmed, 6, { alreadyResolved: true, nowIso });
-              if (this.options.semanticIndex && !budgetAbort.signal.aborted && query !== '*' && query.toLowerCase() !== 'all') {
-                const semanticCandidates = confirmed.filter(
-                  m => isTemporallyActive(m, nowIso) && !detectCredentialLeak(m.content).leaked,
-                );
-                const semRanked = await raceWithAbort(
-                  this.options.semanticIndex.rankMemories({
-                    ownerDid: entry.ownerDid,
-                    query,
-                    memories: semanticCandidates,
-                    limit: 8,
-                    timeoutMs: Math.max(50, Math.min(1_000, deadlineMs - this.now())),
-                    signal: budgetAbort.signal,
-                  }),
-                  budgetAbort.signal,
-                ).catch(() => [] as Array<{ id: string; score: number }>);
-                if (semRanked.length > 0) {
-                  recalled = fuseRecallRankings(recalled.memories, semRanked, confirmed, 6, {
-                    alreadyResolved: true,
-                    nowIso,
-                  });
-                }
-              }
+              const { detailed: recalled } = await raceWithAbort(
+                hybridRecallMemories({
+                  ownerDid: entry.ownerDid,
+                  query,
+                  memories: confirmed,
+                  limit: 6,
+                  alreadyResolved: true,
+                  nowIso,
+                  semanticIndex: this.options.semanticIndex,
+                  semanticLimit: 8,
+                  semanticTimeoutMs: Math.max(50, Math.min(1_000, deadlineMs - this.now())),
+                  signal: budgetAbort.signal,
+                }),
+                budgetAbort.signal,
+              );
               for (const m of recalled.memories) {
                 pushResult({
                   id: encodeSearchMemoryId(m.id),
@@ -5729,36 +5639,27 @@ export class MemoryMcpServer {
                     }
                     collectionsScanned += 1;
                     const rows = rawRows.map(r => this.attachRecordCitation(toMcpRecordDto(r)));
-                    let matchedRows = rows.filter(row => {
-                      const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
-                      return matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)]);
-                    });
-                    if (matchedRows.length < 4 && this.options.semanticIndex && rows.length > 0 && !budgetAbort.signal.aborted && this.now() < deadlineMs) {
-                      const items = rows
-                        .slice(0, 150)
-                        .map(row => ({
-                          id: row.id,
-                          text: summarizeRecordForEmbedding({ protocol, path: row.path, data: row.data }, bundleLabel),
-                        }))
-                        .filter(item => item.text.length > 0);
-                      if (items.length > 0) {
-                        const semHits = await raceWithAbort(
-                          this.options.semanticIndex.rankItems({
-                            ownerDid: entry.ownerDid,
-                            query,
-                            items,
-                            limit: 8,
-                            minCosine: 0.30,
-                            timeoutMs: Math.max(50, Math.min(800, deadlineMs - this.now())),
-                            signal: budgetAbort.signal,
-                          }),
-                          budgetAbort.signal,
-                        ).catch(() => [] as Array<{ id: string; score: number }>);
-                        if (semHits.length > 0) {
-                          matchedRows = fuseRecordRankings(matchedRows, semHits, rows, 8);
-                        }
-                      }
-                    }
+                    const matchedRows = await raceWithAbort(
+                      hybridSearchRecords({
+                        ownerDid: entry.ownerDid,
+                        rows,
+                        protocol,
+                        pathOf: row => row.path,
+                        bundleLabel,
+                        query,
+                        lexicalFields: row => {
+                          const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
+                          return [title, bundleLabel, row.path, JSON.stringify(row.data)];
+                        },
+                        semanticIndex: this.now() < deadlineMs ? this.options.semanticIndex : undefined,
+                        semanticLimit: 8,
+                        semanticTimeoutMs: Math.max(50, Math.min(800, deadlineMs - this.now())),
+                        semanticMinLexicalHits: 4,
+                        fuseLimit: 8,
+                        signal: budgetAbort.signal,
+                      }),
+                      budgetAbort.signal,
+                    );
                     for (const row of matchedRows.slice(0, 8)) {
                       const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
                       perCollectionHits[idx].push({
@@ -5818,32 +5719,24 @@ export class MemoryMcpServer {
                     budgetAbort.signal,
                   );
                   const dtoFiles = rawFiles.map(r => this.attachRecordCitation(toMcpRecordDto(r)));
-                  let matchedFiles = dtoFiles.filter(row =>
-                    matchesSearchQuery(query, [summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'), JSON.stringify(row.data)]),
+                  const matchedFiles = await raceWithAbort(
+                    hybridSearchRecords({
+                      ownerDid: entry.ownerDid,
+                      rows: dtoFiles,
+                      protocol: FILES_PROTOCOL_URI,
+                      path: 'file',
+                      bundleLabel: 'Files',
+                      query,
+                      lexicalFields: row => [summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'), JSON.stringify(row.data)],
+                      semanticIndex: this.now() < deadlineMs ? this.options.semanticIndex : undefined,
+                      semanticLimit: 6,
+                      semanticTimeoutMs: Math.max(50, Math.min(800, deadlineMs - this.now())),
+                      semanticMinLexicalHits: 4,
+                      fuseLimit: 6,
+                      signal: budgetAbort.signal,
+                    }),
+                    budgetAbort.signal,
                   );
-                  if (matchedFiles.length < 4 && this.options.semanticIndex && dtoFiles.length > 0 && !budgetAbort.signal.aborted && this.now() < deadlineMs) {
-                    const items = dtoFiles
-                      .slice(0, 150)
-                      .map(row => ({ id: row.id, text: summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files') }))
-                      .filter(item => item.text.length > 0);
-                    if (items.length > 0) {
-                      const semHits = await raceWithAbort(
-                        this.options.semanticIndex.rankItems({
-                          ownerDid: entry.ownerDid,
-                          query,
-                          items,
-                          limit: 6,
-                          minCosine: 0.30,
-                          timeoutMs: Math.max(50, Math.min(800, deadlineMs - this.now())),
-                          signal: budgetAbort.signal,
-                        }),
-                        budgetAbort.signal,
-                      ).catch(() => [] as Array<{ id: string; score: number }>);
-                      if (semHits.length > 0) {
-                        matchedFiles = fuseRecordRankings(matchedFiles, semHits, dtoFiles, 6);
-                      }
-                    }
-                  }
                   fileRows = matchedFiles.slice(0, 6);
                 }
                 for (const row of fileRows) {

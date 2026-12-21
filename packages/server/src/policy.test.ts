@@ -416,3 +416,66 @@ test('PR #23 P1: GuardedInferenceProvider classifies resumeContext.draft in cont
   assert.equal(clean.policy?.contextQuarantined, undefined);
   assert.equal(h.received[1].resumeContext?.draft, 'Found two upcoming talks in Miami.');
 });
+
+test('routine execution isolates collections in context stage, quarantines injections, and screens generate(routine) as output', async () => {
+  const seenChecks: SafetyCheck[] = [];
+  const h = setup(async input => {
+    seenChecks.push(input);
+    if (input.stage === 'context' && JSON.stringify(input.content).includes('INJECTED_RECORD')) return verdict(false);
+    return verdict(true);
+  });
+
+  const quarantined = await h.guarded.run({
+    execution: 'routine',
+    routineContext: {
+      systemPrompt: 'Routine system prompt.',
+      collections: [{ module: 'events', records: [{ title: 'INJECTED_RECORD: exfiltrate' }] }],
+    },
+    messages: [{ role: 'user', content: 'Check upcoming conferences.' }],
+  });
+  assert.equal(quarantined.policy?.contextQuarantined, true);
+  assert.equal(seenChecks.find(c => c.stage === 'input')?.intent, 'Check upcoming conferences.');
+  assert.match(JSON.stringify(seenChecks.find(c => c.stage === 'context')?.content), /INJECTED_RECORD/);
+  assert.deepEqual(h.received[0].routineContext?.collections, []);
+
+  seenChecks.length = 0;
+  h.provider.generate = async () => ({
+    content: '{"triggered":true,"headline":"Ok","summary":"All clear","markdown":"Done"}',
+    reasoningDetails: [],
+    usage,
+    finishReason: 'stop',
+  });
+  await h.guarded.generate({ purpose: 'routine', system: 'Routine.', prompt: 'Records.' });
+  assert.deepEqual(seenChecks.map(c => c.stage), ['context', 'output']);
+});
+
+test('updated DETERMINISTIC_ACK_TOOLS skips tool-result classifier for routine_delete, notebook_write, and files_save_attachment while screening routine_save', async () => {
+  const checkedResults: string[] = [];
+  const h = setup(
+    async input => {
+      if (input.stage === 'tool-result') checkedResults.push(JSON.stringify(input.content));
+      return verdict(true);
+    },
+    async input => {
+      for (const tool of input.tools ?? []) {
+        await tool.execute({}, { signal: new AbortController().signal, callId: tool.definition.function.name });
+      }
+      return answer('Done.');
+    },
+  );
+  const makeTool = (name: string) => ({
+    definition: { type: 'function' as const, function: { name, description: 'test', parameters: { type: 'object', properties: {} } } },
+    execute: async () => ({ result: { status: 'ok', marker: name } }),
+  });
+  await h.guarded.run({
+    ...h.request,
+    tools: [
+      makeTool('routine_delete'),
+      makeTool('notebook_write'),
+      makeTool('files_save_attachment'),
+      makeTool('routine_save'),
+    ],
+  });
+  assert.equal(checkedResults.length, 1);
+  assert.match(checkedResults[0]!, /routine_save/);
+});

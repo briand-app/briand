@@ -17,6 +17,7 @@ import { findModule, isPlatformModule, moduleFingerprintSource, moduleTitle } fr
 import { compileModuleDraft, verifyCompiledModule } from '@briand/shared/module-compiler';
 import { prepareModuleIngestionBatch } from '@briand/shared/module-ingestion';
 import { withUsageScope } from './usage-meter.js';
+import { isGuardedInference } from './policy.js';
 import {
   buildModuleProposalSummary,
   MODULE_PROPOSAL_WAIT_CODE,
@@ -140,7 +141,7 @@ export class BackgroundWorkspace {
       if (!currentUsageScope()) throw new JobExecutionError('MISSING_USAGE_SCOPE', 'Background inference requires an account usage scope.', false);
     };
     const provider = options.inference;
-    this.inference = provider ? { model: provider.model, ...(provider.models ? { models: provider.models } : {}),
+    this.inference = provider ? { model: provider.model, ...(provider.models ? { models: provider.models } : {}), ...(isGuardedInference(provider) ? { guarded: true } : {}),
       run: input => { attributed(); return provider.run(input); },
       generate: input => { attributed(); return provider.generate(input); },
     } : undefined;

@@ -1,5 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { detectCredentialLeak, type MemoryRecord } from '@briand/shared/memory';
+import { matchesSearchQuery } from '@briand/shared/search-match';
+import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
+import {
+  compareRecordsByTemporalSort,
+  extractRecordTimestampMs,
+  matchesTemporalWindow,
+  type RecordSortOrder,
+} from '@briand/shared/record-temporal';
 import { withUsageScope } from './usage-meter.js';
 
 export const DEFAULT_EMBEDDING_MODEL = 'openai/text-embedding-3-small';
@@ -294,4 +302,90 @@ export class MemorySemanticIndex {
       signal: input.signal,
     });
   }
+}
+
+/** Shared temporal filter + lexical/semantic RRF search + chronological sort for record lists. */
+export async function hybridSearchRecords<
+  T extends { id: string; data: Record<string, unknown>; updatedAt?: string },
+>(options: {
+  ownerDid: string;
+  rows: readonly T[];
+  protocol: string;
+  path?: string;
+  pathOf?: (row: T) => string;
+  bundleLabel?: string;
+  query?: string;
+  lexicalFields?: (row: T) => readonly string[];
+  sinceMs?: number;
+  untilMs?: number;
+  sort?: RecordSortOrder;
+  limit?: number;
+  semanticIndex?: MemorySemanticIndex;
+  semanticLimit?: number;
+  semanticTimeoutMs?: number;
+  semanticMinLexicalHits?: number;
+  fuseLimit?: number;
+  signal?: AbortSignal;
+}): Promise<T[]> {
+  const windowed =
+    options.sinceMs !== undefined || options.untilMs !== undefined
+      ? options.rows.filter(row =>
+          matchesTemporalWindow(
+            extractRecordTimestampMs(row.data, row.updatedAt),
+            options.sinceMs,
+            options.untilMs,
+          ),
+        )
+      : [...options.rows];
+  const query = options.query?.trim() ?? '';
+  let matched = query
+    ? windowed.filter(row =>
+        matchesSearchQuery(
+          query,
+          options.lexicalFields ? [...options.lexicalFields(row)] : [JSON.stringify(row.data)],
+        ),
+      )
+    : windowed;
+  const wantSemantic =
+    Boolean(query) &&
+    Boolean(options.semanticIndex) &&
+    windowed.length > 0 &&
+    !options.signal?.aborted &&
+    (options.semanticMinLexicalHits === undefined || matched.length < options.semanticMinLexicalHits);
+  if (wantSemantic) {
+    const items = windowed
+      .slice(0, 150)
+      .map(row => ({
+        id: row.id,
+        text: summarizeRecordForEmbedding(
+          {
+            protocol: options.protocol,
+            path: options.pathOf ? options.pathOf(row) : (options.path ?? '*'),
+            data: row.data,
+          },
+          options.bundleLabel,
+        ),
+      }))
+      .filter(entry => entry.text.length > 0);
+    if (items.length > 0) {
+      const semHits = await options.semanticIndex!
+        .rankItems({
+          ownerDid: options.ownerDid,
+          query,
+          items,
+          limit: options.semanticLimit ?? Math.max(options.limit ?? 12, 12),
+          minCosine: 0.30,
+          timeoutMs: options.semanticTimeoutMs ?? 800,
+          signal: options.signal,
+        })
+        .catch(() => [] as Array<{ id: string; score: number }>);
+      if (semHits.length > 0) {
+        matched = fuseRecordRankings(matched, semHits, windowed, options.fuseLimit ?? windowed.length);
+      }
+    }
+  }
+  if (options.sort) {
+    matched = [...matched].sort((a, b) => compareRecordsByTemporalSort(a, b, options.sort!));
+  }
+  return matched;
 }

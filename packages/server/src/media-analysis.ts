@@ -146,7 +146,6 @@ export class AttachmentAnalyzer {
         || choice.message.refusal || choice.message.tool_calls?.length) throw new Error('Invalid inspection response');
       const verdict = parseVerdict(JSON.parse(choice.message.content));
       if (!verdict.allowed || hasSecret(verdict.text + verdict.coverage)) return blocked();
-      if (!await check('context', { source: 'authorized_first_party_user_attachment', observations: verdict.text, coverage: verdict.coverage, mediaType: mimeType })) return blocked();
       let documentPortrait: DocumentPortraitDetection | undefined;
       if (verdict.documentPortrait?.detected && ['image/jpeg', 'image/png', 'image/webp'].includes(mimeType)) {
         const candidateBox: PortraitBox = {
@@ -167,7 +166,7 @@ export class AttachmentAnalyzer {
         model: this.model,
         ...(documentPortrait ? { documentPortrait } : {}),
       };
-      if (!await check('output', { source: 'authorized_first_party_user_attachment', text: result.text, coverage: result.coverage })) return blocked();
+      if (!await check('context', { source: 'authorized_first_party_user_attachment', observations: result.text, coverage: result.coverage, mediaType: mimeType })) return blocked();
       signal.throwIfAborted(); return { ...result, usage };
     } catch (error) {
       if (error instanceof EntitlementError) throw error;
