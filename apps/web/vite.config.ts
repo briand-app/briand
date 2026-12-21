@@ -25,6 +25,31 @@ export default defineConfig({
         { src: '/favicon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
         { src: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png', purpose: 'any' },
       ],
+      share_target: {
+        action: '/share-target',
+        method: 'POST',
+        enctype: 'multipart/form-data',
+        params: {
+          title: 'title',
+          text: 'text',
+          url: 'url',
+          files: [
+            {
+              name: 'files',
+              accept: [
+                'image/*',
+                'application/pdf',
+                'text/plain',
+                'text/csv',
+                'text/markdown',
+                'application/json',
+                'video/mp4',
+                'video/webm',
+              ],
+            },
+          ],
+        },
+      },
     },
     injectManifest: {
       // The browser Enbox SDK intentionally makes the application chunk larger
