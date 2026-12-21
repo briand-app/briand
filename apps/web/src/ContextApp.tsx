@@ -17,6 +17,7 @@ import { useBackgroundJobs } from './use-background-jobs';
 import { appBuildSteps, describeVerification, extractJobVerification, extractPublicationState, jobStep } from './job-progress';
 import { useAppAb } from './app-ab';
 import { refreshSharedApps, useSharedApps } from './workspace-stores';
+import type { ActiveAppPane } from './ResponseDetails';
 import { errorText } from './ui';
 import './background-workspace.css';
 
@@ -69,7 +70,7 @@ function formatElapsed(ms: number): string {
   return `${hours}h ${remMinutes}m`;
 }
 
-export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }: JobViewProps & { jobId: string; initialJob?: BackgroundJob; restart?: () => void }) {
+export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart, onOpenInPane }: JobViewProps & { jobId: string; initialJob?: BackgroundJob; restart?: () => void; onOpenInPane?: (pane: ActiveAppPane) => void }) {
   const [activeJobId, setActiveJobId] = useState(jobId);
   const [activeInitial, setActiveInitial] = useState(initialJob);
   useEffect(() => {
@@ -289,6 +290,26 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
   const decisionKey = question && JSON.stringify([active?.id, question, isRecord(active?.result) && active.result.questions, isRecord(active?.result) && active.result.sharingApprovals]);
   const showSteps = active && ['queued', 'running', 'waiting_review'].includes(active.status);
   const stepsList = showSteps ? appBuildSteps(build, publication) : [];
+  const resolvedPublishedVersion = liveAppRecord?.publishedVersion
+    ?? (typeof deployment?.versionId === 'string' ? deployment.versionId : url ? version : undefined);
+  const openPreview = () => {
+    if (!appId || !version) return;
+    if (onOpenInPane) {
+      onOpenInPane({
+        appId,
+        versionId: version,
+        name,
+        publishedUrl: url,
+        publishedVersion: resolvedPublishedVersion,
+        buildJobId: build?.kind === 'apps.build' ? build.id : build?.appContext?.buildJobId,
+        editableApp,
+        openedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    setPreview(true);
+  };
+  const versionIsPublished = Boolean(url && resolvedPublishedVersion === version);
   if (build && build.kind !== 'apps.build' && build.kind !== 'apps.publish') return <p role="alert">This request is unavailable.</p>;
   return <article className="context-app-card" aria-label="App build">
     <header>{working ? <LoaderCircle className="spin" size={18}/> : <Sparkles size={18}/>}<strong>{name}</strong><span role="status">{status}</span></header>
@@ -309,7 +330,7 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
     )}
     {heroPreview && appId && version && !confirmedDeleted && (
       <div className="app-card-preview-strip">
-        <button type="button" className="app-card-preview-thumb" onClick={() => setPreview(true)} aria-label={`Preview ${name} (sample data)`}>
+        <button type="button" className="app-card-preview-thumb" onClick={openPreview} aria-label={`Preview ${name} (sample data)`}>
           <img src={`data:${heroPreview.mimeType};base64,${heroPreview.data}`} alt={heroPreview.caption} />
           <span className="app-card-preview-badge">Sample data</span>
         </button>
@@ -365,7 +386,11 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
       {active && ['queued', 'running'].includes(active.status) && !permission && !needsRenewal(active) && (
         <button type="button" className="button secondary" disabled={busy} onClick={() => void action(() => cancelJob(active.id))}>Cancel</button>
       )}
-      {appId && version && !confirmedDeleted && <button className={publicationHeld ? 'button primary' : 'button secondary'} onClick={() => setPreview(true)}>Preview app</button>}
+      {appId && version && !confirmedDeleted && (
+        <button className={publicationHeld ? 'button primary' : 'button secondary'} onClick={openPreview}>
+          {onOpenInPane && url ? 'Open beside chat' : 'Preview app'}
+        </button>
+      )}
       {editableApp && version && !working && !confirmedDeleted && <button type="button" className="button secondary" disabled={busy} onClick={() => setEditing(true)}><Pencil size={14}/> Edit app</button>}
       {appId && version && !confirmedDeleted && !working && !publishInProgress && (!publication || publication.status === 'cancelled' || confirmedUnpublished) && verification?.status !== 'failed' && verification?.status !== 'unavailable' && (
         <button
@@ -393,7 +418,7 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
       {restart && build?.status === 'cancelled' && <button className="button secondary" disabled={busy} onClick={restart}>Create again</button>}
       {active && ['failed','waiting_configuration'].includes(active.status) && <button className="button secondary" disabled={busy} onClick={() => void action(() => backgroundApi(`/jobs/${encodeURIComponent(active.id)}/retry`, {method:'POST'}))}>Retry</button>}
     </div>
-    {preview && appId && version && <AppDialog title={name} className="app-preview-modal" closeLabel="Close preview" onClose={() => setPreview(false)}><AppPreview appId={appId} versionId={version}/></AppDialog>}
+    {preview && appId && version && <AppDialog title={name} className="app-preview-modal" closeLabel="Close preview" onClose={() => setPreview(false)}><AppPreview appId={appId} versionId={version} appName={name} publishedUrl={url} versionIsPublished={versionIsPublished}/></AppDialog>}
     {reviewingHeldVersion && appId && version === reviewingHeldVersion && (
       <AppDialog
         title={`Review ${name} before publishing`}
@@ -409,7 +434,7 @@ export function AppBuildCard({ owner, jobId, jobs, reload, initialJob, restart }
             <span>{verification.failedChecks[0]!.summary}</span>
           </div>
         ) : null}
-        <AppPreview appId={appId} versionId={version}/>
+        <AppPreview appId={appId} versionId={version} appName={name} publishedUrl={url} versionIsPublished={versionIsPublished}/>
         <div className="app-card-actions" style={{ marginTop: 14 }}>
           <button type="button" className="button secondary" disabled={busy} onClick={() => setReviewingHeldVersion(undefined)}>
             Cancel

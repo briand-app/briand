@@ -1,22 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { ChevronLeft, ChevronRight, Globe, ImageOff, LoaderCircle, Monitor, Smartphone } from 'lucide-react';
-import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
+import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { describeServicePurpose } from '@briand/shared/public-services';
-import { backgroundApi } from './background-client';
-import { errorText } from './ui';
-
-const decode = (data: string) => new TextDecoder().decode(Uint8Array.from(atob(data), char => char.charCodeAt(0)));
-
-function parseManifest(artifact: Omit<AppArtifact, 'sourceArchive'>): PersonalAppManifest | undefined {
-  const file = artifact.files.find(item => item.path === 'manifest.json');
-  if (!file) return undefined;
-  try {
-    return JSON.parse(decode(file.data)) as PersonalAppManifest;
-  } catch {
-    return undefined;
-  }
-}
+import AppLiveFrame from './AppLiveFrame';
 
 function sourceHost(url: string): string {
   try {
@@ -31,7 +18,7 @@ function shotViewport(shot: AppPreviewScreenshot): 'desktop' | 'mobile' {
   return shot.height > shot.width ? 'mobile' : 'desktop';
 }
 
-function ExternalServicesBar({ manifest }: { manifest?: PersonalAppManifest }) {
+export function ExternalServicesBar({ manifest }: { manifest?: PersonalAppManifest }) {
   const sources = manifest?.dataSources ?? [];
   if (sources.length === 0) return null;
   return (
@@ -59,41 +46,19 @@ function ExternalServicesBar({ manifest }: { manifest?: PersonalAppManifest }) {
   );
 }
 
-export default function AppPreview({ appId, versionId }: { appId: string; versionId: string }) {
-  const [error, setError] = useState('');
-  const [loaded, setLoaded] = useState(false);
-  const [manifestState, setManifestState] = useState<PersonalAppManifest | undefined>(undefined);
-  const [previews, setPreviews] = useState<AppPreviewScreenshot[]>([]);
+/** Keyboard-navigable Desktop/Mobile screenshot gallery used as a tab and offline fallback. */
+export function AppScreenshotsGallery({
+  previews,
+  manifest,
+  loaded,
+  error,
+}: {
+  previews: AppPreviewScreenshot[];
+  manifest?: PersonalAppManifest;
+  loaded: boolean;
+  error?: string;
+}) {
   const [activeIndex, setActiveIndex] = useState(0);
-
-  useEffect(() => {
-    let disposed = false;
-    setLoaded(false);
-    setError('');
-    setManifestState(undefined);
-    setPreviews([]);
-    setActiveIndex(0);
-
-    void backgroundApi<Omit<AppArtifact, 'sourceArchive'>>(
-      `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}/artifact?preview=1`,
-    )
-      .then(value => {
-        if (disposed) return;
-        setManifestState(parseManifest(value));
-        setPreviews(Array.isArray(value.previews) ? value.previews : []);
-        setLoaded(true);
-      })
-      .catch(err => {
-        if (!disposed) {
-          setError(errorText(err));
-          setLoaded(true);
-        }
-      });
-
-    return () => {
-      disposed = true;
-    };
-  }, [appId, versionId]);
 
   if (previews.length > 0) {
     const safeIndex = Math.min(activeIndex, previews.length - 1);
@@ -162,7 +127,7 @@ export default function AppPreview({ appId, versionId }: { appId: string; versio
             })}
           </div>
         )}
-        <ExternalServicesBar manifest={manifestState} />
+        <ExternalServicesBar manifest={manifest} />
       </div>
     );
   }
@@ -185,7 +150,36 @@ export default function AppPreview({ appId, versionId }: { appId: string; versio
           <span>Publish this app to open it directly, or rebuild it to capture desktop and mobile preview screenshots.</span>
         </div>
       )}
-      <ExternalServicesBar manifest={manifestState} />
+      <ExternalServicesBar manifest={manifest} />
     </div>
+  );
+}
+
+/** Interactive live micro-app preview (with seamless fallback to builder screenshots). */
+export default function AppPreview({
+  appId,
+  versionId,
+  appName = 'App',
+  publishedUrl,
+  versionIsPublished = false,
+  defaultView = 'live',
+}: {
+  appId: string;
+  versionId: string;
+  appName?: string;
+  publishedUrl?: string;
+  versionIsPublished?: boolean;
+  defaultView?: 'live' | 'screenshots';
+}) {
+  return (
+    <AppLiveFrame
+      appId={appId}
+      versionId={versionId}
+      appName={appName}
+      publishedUrl={publishedUrl}
+      versionIsPublished={versionIsPublished}
+      layout="modal"
+      defaultView={defaultView}
+    />
   );
 }

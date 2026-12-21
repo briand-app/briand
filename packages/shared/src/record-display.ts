@@ -117,6 +117,16 @@ export function recordTitle(data: unknown): string | undefined {
   return undefined;
 }
 
+/** The exact top-level key used by recordTitle, or undefined when nested/non-object. */
+export function recordTitleField(data: unknown): string | undefined {
+  if (!isFields(data)) return undefined;
+  for (const field of TITLE_FIELDS) {
+    const value = data[field];
+    if (typeof value === 'string' && value.trim()) return field;
+  }
+  return undefined;
+}
+
 export interface RecordFact { key: string; label: string; value: string }
 /**
  * The fields worth reading, in schema order. Summary mode drops the title field,

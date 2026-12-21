@@ -1,7 +1,36 @@
-import { useState } from 'react';
-import { Check, ChevronDown, Database, ExternalLink, LoaderCircle, MessageCircle, Pencil, RotateCcw, Share2, Trash2, X, Zap } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown, Database, ExternalLink, LoaderCircle, MessageCircle, Pencil, RotateCcw, Share2, Sparkles, Trash2, X, Zap } from 'lucide-react';
 import type { AnyTraceRecord, AppBuildTrace, AppPublishTrace, AssistantTurnTrace, CaptureTrace, MemoryExtractTrace, TraceReferencedRecord } from '@briand/shared/traces';
+import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { Activity, Memory, Run } from './api';
+import AppLiveFrame from './AppLiveFrame';
+
+export interface ActiveAppPane {
+  appId: string;
+  versionId: string;
+  name: string;
+  publishedUrl?: string;
+  publishedVersion?: string;
+  buildJobId?: string;
+  editableApp?: PersonalApp;
+  openedAt?: string;
+}
+
+const SPLIT_PANE_WIDTH_KEY = 'briand:split-pane-width';
+const MIN_SPLIT_WIDTH = 360;
+const DEFAULT_SPLIT_WIDTH = 540;
+
+function readInitialSplitWidth(): number {
+  try {
+    const raw = Number(sessionStorage.getItem(SPLIT_PANE_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_SPLIT_WIDTH) {
+      return Math.min(raw, Math.round(window.innerWidth * 0.72));
+    }
+  } catch {
+    /* ignore */
+  }
+  return Math.max(MIN_SPLIT_WIDTH, Math.min(DEFAULT_SPLIT_WIDTH, Math.round(window.innerWidth * 0.48)));
+}
 
 type InspectableTrace = (Run | AnyTraceRecord) & { id?: string; traceId?: string };
 
@@ -364,12 +393,15 @@ function AppBuildDetails({ trace }: { trace: AppBuildTrace }) {
   </>;
 }
 
-/** Side panel beside a conversation: live progress, memory/record provenance, and full trace details. */
+/** Side panel beside a conversation: live interactive micro-app preview, provenance, and trace details. */
 export default function ResponseDetails({
   runs,
   activities,
   focusedTraceId,
   memories,
+  activeApp,
+  onClearApp,
+  onEditApp,
   onCorrectMemory,
   onForgetMemory,
   onOpenConversation,
@@ -381,23 +413,135 @@ export default function ResponseDetails({
   runs: InspectableTrace[];
   activities: Activity[];
   focusedTraceId?: string;
+  activeApp?: ActiveAppPane;
+  onClearApp?: () => void;
+  onEditApp?: (app: PersonalApp, buildJobId?: string) => void;
   onShareFeedback?: () => void;
   onClose(): void;
 } & ProvenanceCallbacks) {
   const provenance: ProvenanceCallbacks = { memories, onCorrectMemory, onForgetMemory, onOpenConversation, onOpenModule, onUndoReceipt };
-  return <aside className="detail-panel" aria-label="Response details">
+  const [paneTab, setPaneTab] = useState<'app' | 'details'>(() => (activeApp ? 'app' : 'details'));
+  const [splitWidth, setSplitWidth] = useState<number>(readInitialSplitWidth);
+  const [dragging, setDragging] = useState(false);
+  const prevAppKeyRef = useRef<string | undefined>(activeApp ? `${activeApp.appId}:${activeApp.versionId}` : undefined);
+  const prevFocusRef = useRef<string | undefined>(focusedTraceId);
+
+  useEffect(() => {
+    const appKey = activeApp ? `${activeApp.appId}:${activeApp.versionId}` : undefined;
+    if (appKey && appKey !== prevAppKeyRef.current) {
+      setPaneTab('app');
+    } else if (!appKey) {
+      setPaneTab('details');
+    }
+    prevAppKeyRef.current = appKey;
+  }, [activeApp?.appId, activeApp?.versionId]);
+
+  useEffect(() => {
+    if (focusedTraceId && focusedTraceId !== prevFocusRef.current) {
+      setPaneTab('details');
+    }
+    prevFocusRef.current = focusedTraceId;
+  }, [focusedTraceId]);
+
+  const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = splitWidth;
+    setDragging(true);
+    const onMove = (moveEvent: PointerEvent) => {
+      const maxWidth = Math.max(MIN_SPLIT_WIDTH, Math.round(window.innerWidth * 0.72));
+      const next = Math.max(MIN_SPLIT_WIDTH, Math.min(maxWidth, startWidth + (startX - moveEvent.clientX)));
+      setSplitWidth(next);
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setDragging(false);
+      const maxWidth = Math.max(MIN_SPLIT_WIDTH, Math.round(window.innerWidth * 0.72));
+      const finalWidth = Math.max(MIN_SPLIT_WIDTH, Math.min(maxWidth, startWidth + (startX - upEvent.clientX)));
+      try {
+        sessionStorage.setItem(SPLIT_PANE_WIDTH_KEY, String(finalWidth));
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const versionIsPublished = Boolean(
+    activeApp?.publishedUrl &&
+    activeApp.publishedVersion &&
+    activeApp.publishedVersion === activeApp.versionId,
+  );
+  const showAppTab = Boolean(activeApp && paneTab === 'app');
+
+  return <aside
+    className={`detail-panel${activeApp ? ' is-app-pane' : ''}${dragging ? ' is-resizing' : ''}`}
+    style={activeApp ? ({ '--detail-panel-width': `${splitWidth}px` } as React.CSSProperties) : undefined}
+    aria-label={showAppTab && activeApp ? `${activeApp.name} preview` : 'Response details'}
+  >
+    {activeApp && (
+      <div
+        className="detail-panel-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize side panel"
+        onPointerDown={startResize}
+      />
+    )}
     <div className="panel-heading">
-      <div><Zap size={17} /><h2>Response details</h2></div>
+      {activeApp ? (
+        <div className="panel-tabs" role="tablist" aria-label="Side panel view">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={paneTab === 'app'}
+            className={`panel-tab${paneTab === 'app' ? ' is-active' : ''}`}
+            onClick={() => setPaneTab('app')}
+          >
+            <Sparkles size={14} aria-hidden="true" />
+            <span>{activeApp.name}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={paneTab === 'details'}
+            className={`panel-tab${paneTab === 'details' ? ' is-active' : ''}`}
+            onClick={() => setPaneTab('details')}
+          >
+            <Zap size={14} aria-hidden="true" />
+            <span>Details</span>
+          </button>
+        </div>
+      ) : (
+        <div><Zap size={17} /><h2>Response details</h2></div>
+      )}
       <div className="panel-heading-actions">
-        {onShareFeedback && runs.length > 0 && (
+        {!showAppTab && onShareFeedback && runs.length > 0 && (
           <button type="button" className="text-button" onClick={onShareFeedback}>
             <Share2 size={14} /> Share traces
           </button>
         )}
-        <button className="icon-button" aria-label="Close panel" onClick={onClose}><X size={18} /></button>
+        <button className="icon-button" aria-label="Close panel" onClick={() => { onClearApp?.(); onClose(); }}><X size={18} /></button>
       </div>
     </div>
-    <div className="panel-body">
+    {activeApp && (
+      <div className="panel-app-body" hidden={!showAppTab}>
+        <AppLiveFrame
+          appId={activeApp.appId}
+          versionId={activeApp.versionId}
+          appName={activeApp.name}
+          publishedUrl={activeApp.publishedUrl}
+          versionIsPublished={versionIsPublished}
+          layout="split"
+          dragging={dragging}
+          onEdit={activeApp.editableApp && onEditApp ? () => onEditApp(activeApp.editableApp!, activeApp.buildJobId) : undefined}
+        />
+      </div>
+    )}
+    <div className="panel-body" hidden={showAppTab}>
       {activities.length > 0 && <div className="activity-group">
         <h3>Current response</h3>
         {activities.map((activity, index) => <div key={`${activity.id}-${index}`} className="activity-item">

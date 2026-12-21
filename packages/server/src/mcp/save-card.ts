@@ -9,27 +9,13 @@
  * every dynamic value is written with textContent.
  */
 import { BRIAND_MARK_SVG } from './brand.js';
+import { MCP_APP_MIME_TYPE, extractWidgetScript, safeCardUrl } from './mcp-app-shell.js';
 
-export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
-
-/** Validates links that the inline card may open (HTTPS or local dev HTTP only). */
-export function safeCardUrl(u: unknown): string {
-  if (typeof u !== 'string') return '';
-  try {
-    const parsed = new URL(u);
-    if (parsed.protocol === 'https:') return parsed.href;
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) return parsed.href;
-  } catch {
-    return '';
-  }
-  return '';
-}
+export { MCP_APP_MIME_TYPE, safeCardUrl };
 
 /** Extracts the inline script body from rendered card HTML so server tests can compile it. */
 export function extractSaveCardScript(html: string): string {
-  const match = html.match(/<script>([\s\S]*?)<\/script>/i);
-  if (!match) throw new Error('Save card HTML is missing an inline <script> block.');
-  return match[1];
+  return extractWidgetScript(html);
 }
 
 export const SAVE_CARD_HTML = `<!doctype html>

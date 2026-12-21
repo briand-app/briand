@@ -72,6 +72,43 @@ function Field({ name, schema, root, required, uncertain, value, onChange }: { n
     maxLength={s.maxLength} onChange={event => text(event.target.value)}/></div>;
 }
 
+/** Returns true when a schema field supports compact inline editing in approval cards. */
+export function isInlineEditableKind(schema: JsonSchema | undefined, root: JsonSchema): boolean {
+  if (!schema) return false;
+  return SIMPLE.has(fieldShape(schema, root).kind);
+}
+
+/** Reuses Field directly for single-field inline popovers inside approval cards. */
+export function InlineFieldControl({
+  name,
+  schema,
+  root,
+  required,
+  uncertain,
+  value,
+  onChange,
+}: {
+  name: string;
+  schema: JsonSchema;
+  root: JsonSchema;
+  required: boolean;
+  uncertain?: boolean;
+  value: unknown;
+  onChange(next: unknown): void;
+}) {
+  return (
+    <Field
+      name={name}
+      schema={schema}
+      root={root}
+      required={required}
+      uncertain={uncertain}
+      value={value}
+      onChange={onChange}
+    />
+  );
+}
+
 /**
  * A compact form for one record: the fields it already has and the ones the schema
  * requires, or every simple field once the person asks for more. Provenance, links

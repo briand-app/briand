@@ -1,6 +1,6 @@
 import type { CaptureReview, CaptureUncertainField, CaptureValidationIssue } from '@briand/shared/workspace-protocol';
-import type { JsonSchema } from '@briand/shared/json-schema';
-import { displayValue, humanize, isTechnicalField } from '@briand/shared/record-display';
+import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
+import { displayValue, fieldShape, humanize, isTechnicalField } from '@briand/shared/record-display';
 
 export interface ReviewDraftState {
   selected: boolean;
@@ -9,6 +9,7 @@ export interface ReviewDraftState {
   parentContextId?: string;
   fileLinks?: Record<string, { kind: 'file' | 'attachment'; recordId: string; name?: string }>;
   keepOriginalFiles?: boolean;
+  verifiedFields?: string[];
   allFields: boolean;
   showAllSummary?: boolean;
 }
@@ -212,4 +213,74 @@ export function reviewFieldDiffs(
 export function formatValidationIssue(issue: CaptureValidationIssue): string {
   const field = issue.path ? humanize(issue.path.split('.').at(-1) ?? issue.path) : '';
   return field ? `${field}: ${issue.message}` : issue.message;
+}
+
+const MONEY_AMOUNT_RE = /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
+const CURRENCY_CODE_RE = /^[A-Za-z]{3}$/;
+const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Lightweight synchronous validation for inline edits inside approval cards. */
+export function draftClientIssues(
+  data: Record<string, unknown>,
+  schema: JsonSchema,
+): CaptureValidationIssue[] {
+  const resolved = resolveSchema(schema, schema);
+  if (!resolved || typeof resolved !== 'object') return [];
+  const props = resolved.properties ?? {};
+  const required = new Set(resolved.required ?? []);
+  const issues: CaptureValidationIssue[] = [];
+
+  for (const key of required) {
+    if (isTechnicalField(key)) continue;
+    const val = data[key];
+    const propSchema = props[key];
+    const shape = propSchema ? fieldShape(propSchema, schema) : undefined;
+    if (val === undefined || val === null || (typeof val === 'string' && !val.trim())) {
+      issues.push({ path: key, message: 'is required' });
+      continue;
+    }
+    if (shape?.kind === 'Amount and currency') {
+      const obj = typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : undefined;
+      if (!obj || obj.amount === undefined || String(obj.amount).trim() === '') {
+        issues.push({ path: key, message: 'amount is required' });
+      }
+    }
+  }
+
+  for (const [key, propSchema] of Object.entries(props)) {
+    if (isTechnicalField(key) || !(key in data)) continue;
+    const val = data[key];
+    if (val === undefined || val === null || val === '') continue;
+    const shape = fieldShape(propSchema, schema);
+    if (shape.kind === 'Amount and currency') {
+      if (typeof val !== 'object' || Array.isArray(val)) {
+        issues.push({ path: key, message: 'enter an amount and 3-letter currency' });
+        continue;
+      }
+      const obj = val as Record<string, unknown>;
+      const amt = obj.amount === undefined ? '' : String(obj.amount).trim();
+      const cur = obj.currency === undefined ? '' : String(obj.currency).trim();
+      if (amt && !MONEY_AMOUNT_RE.test(amt)) {
+        issues.push({ path: key, message: 'enter a valid non-negative amount' });
+      }
+      if (amt && !CURRENCY_CODE_RE.test(cur)) {
+        issues.push({ path: key, message: 'use a 3-letter currency code (e.g. USD)' });
+      } else if (cur && !CURRENCY_CODE_RE.test(cur)) {
+        issues.push({ path: key, message: 'use a 3-letter currency code (e.g. USD)' });
+      }
+    } else if (shape.kind === 'Email address' && typeof val === 'string' && !BASIC_EMAIL_RE.test(val.trim())) {
+      issues.push({ path: key, message: 'enter a valid email address' });
+    } else if (shape.kind === 'Web address' && typeof val === 'string') {
+      try {
+        const parsed = new URL(val.trim());
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          issues.push({ path: key, message: 'use an http:// or https:// web address' });
+        }
+      } catch {
+        issues.push({ path: key, message: 'enter a valid web address' });
+      }
+    }
+  }
+
+  return issues;
 }

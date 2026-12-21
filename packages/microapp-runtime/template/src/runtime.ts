@@ -289,7 +289,8 @@ const orderedBySchema = (schema: any, value: any): any =>
 
 /** Run the compiled standalone Ajv validator in its dedicated Web Worker. */
 export async function validateRecordWithWorker(moduleUri: string, path: string, data: unknown): Promise<void> {
-  const validator = new Worker(new URL('./validator.js', location.href));
+  const customValidatorUrl = (globalThis as { __BRIAND_VALIDATOR_URL__?: string }).__BRIAND_VALIDATOR_URL__;
+  const validator = new Worker(customValidatorUrl || new URL('./validator.js', location.href));
   try {
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => {

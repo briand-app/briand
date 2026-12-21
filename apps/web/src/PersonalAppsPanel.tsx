@@ -435,7 +435,15 @@ export default function PersonalAppsPanel({ connected, ownerDid, onConnect, onAc
           </div>
         );
       })()}
-      {previewVersion ? <AppPreview appId={selected.appId} versionId={previewVersion}/> : !previewError && <p role="status" className="background-muted">Loading preview…</p>}
+      {previewVersion ? (
+        <AppPreview
+          appId={selected.appId}
+          versionId={previewVersion}
+          appName={selected.name}
+          publishedUrl={selected.publishedUrl}
+          versionIsPublished={Boolean(selected.publishedUrl && selected.publishedVersion === previewVersion)}
+        />
+      ) : !previewError && <p role="status" className="background-muted">Loading preview…</p>}
       <details className="preview-options"><summary>App options</summary>
         <div className="preview-options-actions">
           <button className="button secondary" disabled={!previewVersion || !!busy} onClick={() => previewVersion && void download(selected, previewVersion)}><Download size={14}/> Export source</button>

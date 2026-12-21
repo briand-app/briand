@@ -7,7 +7,7 @@ import { clearReviewFileLink, validateReviewUploadFile } from './review-file-uti
 export { clearReviewFileLink, validateReviewUploadFile };
 import type { ModuleAccess, ProtocolDetail } from '@briand/shared/record-schema';
 import { moduleTitle } from '@briand/shared/module-directory';
-import { plural, recordFacts, recordTitle, typeLabel } from '@briand/shared/record-display';
+import { plural, recordFacts, recordTitle, recordTitleField, typeLabel } from '@briand/shared/record-display';
 import { backgroundApi, browserBackground, useBackgroundConnection } from './background-client';
 import { retrySignInNow } from './inference-auth';
 import { browserData, browserProtocols } from './enbox-client';
@@ -15,9 +15,10 @@ import { browserAttachments } from './attachment-store';
 import { findDirectoryBundle } from './browser-protocols';
 import { watchChanges } from './change-stream';
 import type { JsonSchema } from './SchemaFields';
-import { RecordEditor } from './RecordEditor';
+import { InlineFieldControl, RecordEditor, isInlineEditableKind } from './RecordEditor';
 import {
   canOneClickSaveAll,
+  draftClientIssues,
   formatValidationIssue,
   groupReviewsByCollection,
   reviewBadges,
@@ -131,6 +132,7 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
   const [modules, setModules] = useState<Record<string, ProtocolDetail>>({});
   const [drafts, setDrafts] = useState<Record<string, ReviewDraftState>>({});
   const [editingReviewId, setEditingReviewId] = useState<string | null>(null);
+  const [inlineEdit, setInlineEdit] = useState<{ reviewId: string; field: string; isTitle?: boolean; originalValue: unknown; wasVerified?: boolean; draftTitle?: string } | null>(null);
   const [automaticByModule, setAutomaticByModule] = useState<Record<string, boolean>>({});
   const [step, setStep] = useState(0);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -259,7 +261,11 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
       ),
     ),
   );
-  const fastPathSaveAll = isWizard && !saving && canOneClickSaveAll(undecided, drafts);
+  const hasClientIssues = chosen.some(review =>
+    review.candidate.operation !== 'delete' &&
+    draftClientIssues(drafts[review.reviewId]?.data ?? review.candidate.data, schemaFor(review)).length > 0,
+  );
+  const fastPathSaveAll = isWizard && !saving && !hasClientIssues && canOneClickSaveAll(undecided, drafts);
   const badges = reviewBadges(reviews, drafts);
 
   const walletAccessCollections = [...new Set(
@@ -419,13 +425,54 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
     const hasMoreFields = fullFacts.length > summaryFacts.length;
     const shownFacts = draft.showAllSummary ? fullFacts : summaryFacts;
     const diffs = review.before ? reviewFieldDiffs(review.before, draft.data, schema, 6) : [];
-    const issues = reviewValidationIssues(review);
-    const uncertainList = reviewUncertainFields(review);
-    const uncertainSet = new Set(uncertainList.map(item => item.field));
-    const uncertainReasons = new Map(uncertainList.map(item => [item.field, item.reason]));
+    const verifiedSet = new Set(draft.verifiedFields ?? []);
+    const serverIssues = reviewValidationIssues(review).filter(issue => {
+      const leaf = issue.path.split('.').at(-1) ?? issue.path;
+      return !verifiedSet.has(issue.path) && !verifiedSet.has(leaf);
+    });
     const done = standing(review) !== 'pending';
     const isDeleteItem = review.candidate.operation === 'delete';
+    const clientIssues = !done && !isDeleteItem ? draftClientIssues(draft.data, schema) : [];
+    const seenIssueKeys = new Set<string>();
+    const issues = [...clientIssues, ...serverIssues].filter(issue => {
+      const key = `${issue.path}:${issue.message}`;
+      if (seenIssueKeys.has(key)) return false;
+      seenIssueKeys.add(key);
+      return true;
+    });
+    const uncertainList = reviewUncertainFields(review).filter(item => !verifiedSet.has(item.field));
+    const uncertainSet = new Set(uncertainList.map(item => item.field));
+    const uncertainReasons = new Map(uncertainList.map(item => [item.field, item.reason]));
     const isEditing = editingReviewId === review.reviewId && !done && !isDeleteItem;
+    const activeInline = !done && !isDeleteItem && !isEditing && inlineEdit?.reviewId === review.reviewId ? inlineEdit : null;
+    const schemaProps = (typeof schema === 'object' && schema?.properties) ? schema.properties : {};
+    const schemaRequired = new Set(typeof schema === 'object' && Array.isArray(schema?.required) ? schema.required : []);
+    const titleKey = recordTitleField(draft.data);
+    const titleText = recordTitle(draft.data) ?? typeLabel(review.candidate.path);
+    const markVerified = (field: string) => {
+      const existing = draft.verifiedFields ?? [];
+      return existing.includes(field) ? existing : [...existing, field];
+    };
+    const commitInlineTitle = (nextText: string) => {
+      if (!activeInline?.isTitle || !titleKey) return;
+      const trimmed = nextText.trim();
+      const nextData = { ...draft.data };
+      if (trimmed) nextData[titleKey] = trimmed;
+      else nextData[titleKey] = activeInline.originalValue;
+      update(review.reviewId, { data: nextData, verifiedFields: markVerified(titleKey) });
+      setInlineEdit(null);
+    };
+    const cancelInlineEdit = () => {
+      if (!activeInline) return;
+      const nextData = { ...draft.data };
+      if (activeInline.originalValue === undefined) delete nextData[activeInline.field];
+      else nextData[activeInline.field] = activeInline.originalValue;
+      const nextVerified = activeInline.wasVerified
+        ? draft.verifiedFields
+        : (draft.verifiedFields ?? []).filter(field => field !== activeInline.field);
+      update(review.reviewId, { data: nextData, verifiedFields: nextVerified });
+      setInlineEdit(null);
+    };
     const opBadge = mixedOps && isDeleteItem ? 'Delete'
       : mixedOps && (review.candidate.operation === 'update' || Boolean(review.before)) ? 'Update'
       : undefined;
@@ -437,7 +484,7 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         {reviews.length > 1 && (
           <input
             type="checkbox"
-            aria-label={`Include ${recordTitle(draft.data) ?? kind}`}
+            aria-label={`Include ${titleText}`}
             checked={draft.selected}
             disabled={busy || done}
             onChange={event => update(review.reviewId, { selected: event.target.checked })}
@@ -445,7 +492,40 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
         )}
         <div className="review-item-body">
           <div className="review-item-summary">
-            <strong>{recordTitle(draft.data) ?? typeLabel(review.candidate.path)}</strong>
+            {activeInline?.isTitle && titleKey ? (
+              <input
+                type="text"
+                className="review-title-input"
+                aria-label="Edit title"
+                value={activeInline.draftTitle ?? ''}
+                autoFocus
+                onChange={event => setInlineEdit(prev => (prev ? { ...prev, draftTitle: event.target.value } : null))}
+                onKeyDown={event => {
+                  if (event.key === 'Enter') { event.preventDefault(); commitInlineTitle(activeInline.draftTitle ?? ''); }
+                  else if (event.key === 'Escape') { event.preventDefault(); cancelInlineEdit(); }
+                }}
+                onBlur={() => commitInlineTitle(activeInline.draftTitle ?? '')}
+              />
+            ) : titleKey && !done && !isDeleteItem && !isEditing ? (
+              <button
+                type="button"
+                className="review-title-button"
+                disabled={busy}
+                title="Click to edit title"
+                onClick={() => setInlineEdit({
+                  reviewId: review.reviewId,
+                  field: titleKey,
+                  isTitle: true,
+                  originalValue: draft.data[titleKey],
+                  wasVerified: verifiedSet.has(titleKey),
+                  draftTitle: String(draft.data[titleKey] ?? ''),
+                })}
+              >
+                {titleText}
+              </button>
+            ) : (
+              <strong>{titleText}</strong>
+            )}
             {!singleModule && !isWizard && <span className="pill muted">{labelOf(review.candidate.module)}</span>}
             {opBadge && <span className={`pill ${isDeleteItem ? 'danger' : 'muted'}`}>{opBadge}</span>}
             {diffs.length > 0 ? (
@@ -461,15 +541,51 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               </span>
             ) : shownFacts.length > 0 && (
               <span className="review-facts">
-                {shownFacts.map(fact => (
-                  <span
-                    key={fact.key}
-                    className={uncertainSet.has(fact.key) ? 'is-uncertain' : undefined}
-                    title={uncertainReasons.get(fact.key) || fact.label}
-                  >
-                    {fact.value}
-                  </span>
-                ))}
+                {shownFacts.map(fact => {
+                  const propSchema = schemaProps[fact.key];
+                  const canInline = !done && !isDeleteItem && !isEditing && isInlineEditableKind(propSchema, schema);
+                  const isActiveChip = Boolean(activeInline && !activeInline.isTitle && activeInline.field === fact.key);
+                  const cls = [
+                    canInline ? 'review-fact-chip' : '',
+                    uncertainSet.has(fact.key) ? 'is-uncertain' : '',
+                    isActiveChip ? 'is-active' : '',
+                  ].filter(Boolean).join(' ') || undefined;
+                  if (canInline) {
+                    return (
+                      <button
+                        key={fact.key}
+                        type="button"
+                        className={cls}
+                        disabled={busy}
+                        title={uncertainReasons.get(fact.key) ? `Click to edit · ${uncertainReasons.get(fact.key)}` : `Click to edit ${fact.label}`}
+                        onClick={() => {
+                          if (isActiveChip) {
+                            update(review.reviewId, { verifiedFields: markVerified(fact.key) });
+                            setInlineEdit(null);
+                          } else {
+                            setInlineEdit({
+                              reviewId: review.reviewId,
+                              field: fact.key,
+                              originalValue: draft.data[fact.key],
+                              wasVerified: verifiedSet.has(fact.key),
+                            });
+                          }
+                        }}
+                      >
+                        {fact.value}
+                      </button>
+                    );
+                  }
+                  return (
+                    <span
+                      key={fact.key}
+                      className={cls}
+                      title={uncertainReasons.get(fact.key) || fact.label}
+                    >
+                      {fact.value}
+                    </span>
+                  );
+                })}
               </span>
             )}
             {!isEditing && diffs.length === 0 && hasMoreFields && (
@@ -482,6 +598,56 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               </button>
             )}
           </div>
+          {activeInline && !activeInline.isTitle && schemaProps[activeInline.field] && (
+            <div
+              className="review-inline-popover"
+              onKeyDown={event => {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  cancelInlineEdit();
+                } else if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+                  event.preventDefault();
+                  update(review.reviewId, { verifiedFields: markVerified(activeInline.field) });
+                  setInlineEdit(null);
+                }
+              }}
+            >
+              <InlineFieldControl
+                name={activeInline.field}
+                schema={schemaProps[activeInline.field]!}
+                root={schema}
+                required={schemaRequired.has(activeInline.field)}
+                uncertain={uncertainSet.has(activeInline.field)}
+                value={draft.data[activeInline.field]}
+                onChange={nextVal => {
+                  const copy = { ...draft.data };
+                  if (nextVal === undefined) delete copy[activeInline.field];
+                  else copy[activeInline.field] = nextVal;
+                  update(review.reviewId, { data: copy, verifiedFields: markVerified(activeInline.field) });
+                }}
+              />
+              <div className="review-inline-popover-actions">
+                <button
+                  type="button"
+                  className="button primary small"
+                  onClick={() => {
+                    update(review.reviewId, { verifiedFields: markVerified(activeInline.field) });
+                    setInlineEdit(null);
+                  }}
+                >
+                  Done
+                </button>
+                <button type="button" className="text-button" onClick={cancelInlineEdit}>Cancel</button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => { setInlineEdit(null); setEditingReviewId(review.reviewId); }}
+                >
+                  All fields
+                </button>
+              </div>
+            </div>
+          )}
           {uncertainList.length > 0 && !done && (
             <p className="review-uncertain-note" role="status">
               <AlertCircle size={13} aria-hidden="true" />
@@ -644,7 +810,10 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
             className="text-button review-edit"
             disabled={busy}
             aria-expanded={isEditing}
-            onClick={() => setEditingReviewId(isEditing ? null : review.reviewId)}
+            onClick={() => {
+              if (!isEditing) setInlineEdit(null);
+              setEditingReviewId(isEditing ? null : review.reviewId);
+            }}
           >
             {isEditing ? 'Done' : <><Pencil size={13} /> Edit</>}
           </button>
@@ -830,7 +999,8 @@ export function ReviewRequest({ reviews, onDecided, inChat = false }: { reviews:
               <button
                 type="button"
                 className={primaryButtonClass}
-                disabled={busy || !chosen.length || needsChoice}
+                disabled={busy || !chosen.length || needsChoice || hasClientIssues}
+                title={hasClientIssues ? 'Fix the highlighted fields before saving.' : undefined}
                 onClick={() => void decide(true)}
               >
                 {acting === 'approved'

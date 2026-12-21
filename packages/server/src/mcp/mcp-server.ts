@@ -120,6 +120,8 @@ import {
 } from './mcp-prompts.js';
 import { DEFAULT_OAUTH_SCOPES } from '../wallet-oauth/connect-controller.js';
 import { MCP_APP_MIME_TYPE, SAVE_CARD_HTML } from './save-card.js';
+import { RECORDS_CARD_HTML } from './records-card.js';
+import { MEMORY_CARD_HTML } from './memory-card.js';
 import { BRIAND_SKILL_URI, readMcpSkillResource } from './mcp-skills.js';
 import { projectJobToMcpTask, type McpTaskView } from './mcp-tasks.js';
 import {
@@ -918,6 +920,9 @@ function sliceCenteredExcerpt(text: string, max: number, matchOffset = -1): stri
 /** The MCP Apps card that shows a save or app request, its approval link, and its progress. */
 export const SAVE_CARD_URI = 'ui://briand/save-card-v2.html';
 export const LEGACY_SAVE_CARD_URI = 'ui://briand/save-card-v1.html';
+/** Interactive MCP Apps widgets for structured record search and recalled memories. */
+export const RECORDS_CARD_URI = 'ui://briand/records-card-v1.html';
+export const MEMORY_CARD_URI = 'ui://briand/memory-card-v1.html';
 export const SAVE_CARD_CSP = { connectDomains: [] as string[], resourceDomains: [] as string[] };
 export const UI_CARD_TOOLS = new Set([
   'record_prepare',
@@ -929,7 +934,27 @@ export const UI_CARD_TOOLS = new Set([
   'job_answer',
   'job_cancel',
 ]);
-const WIDGET_CALLABLE_TOOLS = new Set(['job_status', 'job_respond', 'job_answer', 'job_cancel']);
+export const TOOL_UI_RESOURCE_URI: Readonly<Record<string, string>> = {
+  record_prepare: SAVE_CARD_URI,
+  module_install: SAVE_CARD_URI,
+  job_status: SAVE_CARD_URI,
+  job_respond: SAVE_CARD_URI,
+  app_build: SAVE_CARD_URI,
+  app_publish: SAVE_CARD_URI,
+  job_answer: SAVE_CARD_URI,
+  job_cancel: SAVE_CARD_URI,
+  record_search: RECORDS_CARD_URI,
+  memory_recall: MEMORY_CARD_URI,
+};
+const WIDGET_CALLABLE_TOOLS = new Set([
+  'job_status',
+  'job_respond',
+  'job_answer',
+  'job_cancel',
+  'record_search',
+  'memory_recall',
+  'memory_propose',
+]);
 const TOOL_INVOCATION_LABELS: Readonly<Record<string, { invoking: string; invoked: string }>> = {
   record_prepare: { invoking: 'Preparing Briand save…', invoked: 'Sent to Briand' },
   module_install: { invoking: 'Requesting wallet access…', invoked: 'Access requested' },
@@ -937,6 +962,8 @@ const TOOL_INVOCATION_LABELS: Readonly<Record<string, { invoking: string; invoke
   job_respond: { invoking: 'Sending response to Briand…', invoked: 'Response sent' },
   app_build: { invoking: 'Starting Briand app build…', invoked: 'App build updated' },
   app_publish: { invoking: 'Publishing Briand app…', invoked: 'App publish updated' },
+  record_search: { invoking: 'Searching Briand records…', invoked: 'Records loaded' },
+  memory_recall: { invoking: 'Recalling Briand memories…', invoked: 'Memories loaded' },
 };
 export const BACKGROUND_ONLY_TOOLS = new Set([
   'app_list',
@@ -991,14 +1018,15 @@ export const TOOL_REQUIRED_SCOPE: Readonly<Record<string, McpScopeRequirement>> 
 /** Every advertised tool carries a top-level human title and `_meta.securitySchemes`; UI tools also expose MCP Apps + OpenAI metadata. */
 export const MEMORY_MCP_TOOLS = TOOL_DEFINITIONS.map(tool => {
   const securitySchemes = securitySchemesForScopeRequirement(TOOL_REQUIRED_SCOPE[tool.name]);
-  if (!UI_CARD_TOOLS.has(tool.name)) {
+  const resourceUri = TOOL_UI_RESOURCE_URI[tool.name];
+  const widgetCallable = WIDGET_CALLABLE_TOOLS.has(tool.name);
+  if (!resourceUri && !widgetCallable) {
     return {
       ...tool,
       title: TOOL_TITLES[tool.name],
       _meta: { securitySchemes },
     };
   }
-  const widgetCallable = WIDGET_CALLABLE_TOOLS.has(tool.name);
   const invocation = TOOL_INVOCATION_LABELS[tool.name];
   return {
     ...tool,
@@ -1006,10 +1034,10 @@ export const MEMORY_MCP_TOOLS = TOOL_DEFINITIONS.map(tool => {
     _meta: {
       securitySchemes,
       ui: {
-        resourceUri: SAVE_CARD_URI,
+        ...(resourceUri ? { resourceUri } : {}),
         ...(widgetCallable ? { visibility: ['model', 'app'] as const } : {}),
       },
-      'openai/outputTemplate': SAVE_CARD_URI,
+      ...(resourceUri ? { 'openai/outputTemplate': resourceUri } : {}),
       ...(widgetCallable ? { 'openai/widgetAccessible': true } : {}),
       ...(invocation
         ? {
@@ -1252,7 +1280,14 @@ export class MemoryMcpServer {
   private isLocalResourceSupported(uri: string): boolean {
     if (!this.options.localMode) return true;
     if (uri === BRIAND_SKILL_URI) return true;
-    if (uri === SAVE_CARD_URI || uri === LEGACY_SAVE_CARD_URI) return false;
+    if (
+      uri === SAVE_CARD_URI ||
+      uri === LEGACY_SAVE_CARD_URI ||
+      uri === RECORDS_CARD_URI ||
+      uri === MEMORY_CARD_URI
+    ) {
+      return false;
+    }
     if (uri === BRIAND_PROFILE_URI) return false;
     if (uri === BRIAND_MEMORY_PROFILE_URI) return this.supportsConfirmedRecall();
     if (uri === BRIAND_APPS_URI) return Boolean(this.options.background);
@@ -1276,13 +1311,29 @@ export class MemoryMcpServer {
     }> = [
       ...(this.options.localMode
         ? []
-        : [{
-            uri: SAVE_CARD_URI,
-            name: 'briand-save-card',
-            title: 'Briand request card',
-            description: 'Interactive inline card for Briand save, access, and app-build requests.',
-            mimeType: MCP_APP_MIME_TYPE,
-          }]),
+        : [
+            {
+              uri: SAVE_CARD_URI,
+              name: 'briand-save-card',
+              title: 'Briand request card',
+              description: 'Interactive inline card for Briand save, access, and app-build requests.',
+              mimeType: MCP_APP_MIME_TYPE,
+            },
+            {
+              uri: RECORDS_CARD_URI,
+              name: 'briand-records-card',
+              title: 'Briand records card',
+              description: 'Interactive inline card for viewing and paginating Enbox collection records.',
+              mimeType: MCP_APP_MIME_TYPE,
+            },
+            {
+              uri: MEMORY_CARD_URI,
+              name: 'briand-memory-card',
+              title: 'Briand memories card',
+              description: 'Interactive inline card for filtering recalled memories and proposing edits.',
+              mimeType: MCP_APP_MIME_TYPE,
+            },
+          ]),
       ...listVisibleMcpDataResources({
         grantedScopes: effective,
         background: Boolean(this.options.background),
@@ -1316,6 +1367,23 @@ export class MemoryMcpServer {
             uri,
             mimeType: MCP_APP_MIME_TYPE,
             text: SAVE_CARD_HTML,
+            _meta: {
+              ui: {
+                prefersBorder: true,
+                csp: SAVE_CARD_CSP,
+              },
+            },
+          },
+        ],
+      };
+    }
+    if (uri === RECORDS_CARD_URI || uri === MEMORY_CARD_URI) {
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: MCP_APP_MIME_TYPE,
+            text: uri === RECORDS_CARD_URI ? RECORDS_CARD_HTML : MEMORY_CARD_HTML,
             _meta: {
               ui: {
                 prefersBorder: true,

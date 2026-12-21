@@ -90,7 +90,8 @@ import { isTerminalJob, type BackgroundJob, type JobProgressStep, type JobSteeri
 import { isRecord } from '@briand/shared/record-schema';
 import { BriandMark, BriandWordmark } from './BriandMark';
 import { AppBuildCard, CollectionApp, messageAppJobs } from './ContextApp';
-import type { AppDraft } from './AppCreator';
+import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
+import type { PersonalApp } from '@briand/shared/personal-apps';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
 import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
 import { consumePendingShare, extractUrlShareParams, formatSharedDraftText } from './share-target';
@@ -142,7 +143,7 @@ import { browserConversationCrdt } from './conversation-crdt';
 import { CopyButton, EmptyState, Modal, PanelFallback, errorCodeOf, errorText, isConnectCancelledError, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from './ui';
 import { OnboardingFlow, type OnboardingConnectIntent } from './OnboardingFlow';
 import { MessageActions, MessageSources, actionRecords } from './MessageActions';
-import ResponseDetails from './ResponseDetails';
+import ResponseDetails, { type ActiveAppPane } from './ResponseDetails';
 import FeedbackDialog from './FeedbackDialog';
 import { collectConversationTraces, jobConversationId } from './trace-bundle';
 import type { AnyTraceRecord, AssistantTurnTrace, FeedbackFailureContext, FeedbackRating, FeedbackRecord } from '@briand/shared/traces';
@@ -556,6 +557,8 @@ export default function App() {
   }, [sidebar]);
 
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [activeAppPane, setActiveAppPane] = useState<ActiveAppPane | undefined>(undefined);
+  const [editingAppPane, setEditingAppPane] = useState<{ app: PersonalApp; buildJobId?: string } | undefined>(undefined);
   const [importing, setImporting] = useState(false);
   function closeSidebar() {
     setSidebar(false);
@@ -671,6 +674,7 @@ export default function App() {
     setFocusedMessageId(undefined);
     setPendingConversationId(undefined);
     setDetailsOpen(false);
+    setActiveAppPane(undefined);
     setWorkspaceView('activity');
     setSidebar(false);
   }
@@ -678,6 +682,7 @@ export default function App() {
     if (view === 'activity') { openActivity(); return; }
     if (view !== 'chat') stopReadAloudRef.current();
     setDetailsOpen(false);
+    setActiveAppPane(undefined);
     setSidebar(false);
     setWorkspaceView(view);
   }
@@ -719,6 +724,74 @@ export default function App() {
   // on screen stays as it is meanwhile: dropping it would unmount the card that asked for the approval.
   const backgroundWork = useBackgroundJobs(browser.did, dataConnected);
   const pendingReviews = useReviews(browser.did, dataConnected);
+
+  // Auto-refresh the open live app split pane when a newer rebuild or publish completes for that app.
+  useEffect(() => {
+    if (!activeAppPane) return;
+    const openedAt = activeAppPane.openedAt || '';
+    const latestBuild = backgroundWork.jobs
+      .filter(job => {
+        if (job.kind !== 'apps.build' || job.status !== 'succeeded' || !isRecord(job.result)) return false;
+        const appObj = isRecord(job.result.app) ? job.result.app : undefined;
+        if (appObj?.appId !== activeAppPane.appId || typeof job.result.versionId !== 'string') return false;
+        const finishedAt = job.updatedAt || job.createdAt || '';
+        return Boolean(openedAt && finishedAt > openedAt);
+      })
+      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
+    const latestPublish = backgroundWork.jobs
+      .filter(job => {
+        if (job.kind !== 'apps.publish' || job.status !== 'succeeded' || !isRecord(job.result)) return false;
+        const appObj = isRecord(job.result.app) ? job.result.app : undefined;
+        const pub = isRecord(job.result.publication) ? job.result.publication : undefined;
+        const matchesApp = appObj?.appId === activeAppPane.appId || pub?.appId === activeAppPane.appId;
+        const url = typeof appObj?.publishedUrl === 'string'
+          ? appObj.publishedUrl
+          : typeof pub?.url === 'string'
+            ? pub.url
+            : '';
+        return matchesApp && url.startsWith('https://');
+      })
+      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
+
+    const buildRes = latestBuild && isRecord(latestBuild.result) ? latestBuild.result : undefined;
+    const nextVersionId = typeof buildRes?.versionId === 'string' ? buildRes.versionId : activeAppPane.versionId;
+    const buildApp = buildRes && isRecord(buildRes.app) && isRecord(buildRes.app.manifest)
+      ? (buildRes.app as unknown as PersonalApp)
+      : activeAppPane.editableApp;
+    const pubApp = latestPublish && isRecord(latestPublish.result) && isRecord(latestPublish.result.app)
+      ? latestPublish.result.app
+      : undefined;
+    const pubRes = latestPublish && isRecord(latestPublish.result) && isRecord(latestPublish.result.publication)
+      ? latestPublish.result.publication
+      : undefined;
+    const nextPublishedUrl = typeof pubApp?.publishedUrl === 'string'
+      ? pubApp.publishedUrl
+      : typeof pubRes?.url === 'string'
+        ? pubRes.url
+        : activeAppPane.publishedUrl;
+    const nextPublishedVersion = typeof pubApp?.publishedVersion === 'string'
+      ? pubApp.publishedVersion
+      : typeof pubRes?.versionId === 'string'
+        ? pubRes.versionId
+        : activeAppPane.publishedVersion;
+
+    if (
+      nextVersionId !== activeAppPane.versionId ||
+      nextPublishedUrl !== activeAppPane.publishedUrl ||
+      nextPublishedVersion !== activeAppPane.publishedVersion
+    ) {
+      setActiveAppPane(prev => (prev && prev.appId === activeAppPane.appId
+        ? {
+            ...prev,
+            versionId: nextVersionId,
+            publishedUrl: nextPublishedUrl,
+            publishedVersion: nextPublishedVersion,
+            editableApp: buildApp ?? prev.editableApp,
+            ...(latestBuild ? { buildJobId: latestBuild.id, openedAt: latestBuild.updatedAt || latestBuild.createdAt || prev.openedAt } : {}),
+          }
+        : prev));
+    }
+  }, [backgroundWork.jobs, activeAppPane]);
   const conversationTurns = backgroundWork.jobs.filter(job =>
     job.kind === 'assistant.turn' && !!selected && job.progress?.conversation?.id === selected);
   const conversationWaits = conversationTurns.filter(job => job.status === 'waiting_permission' || job.status === 'waiting_review');
@@ -1559,6 +1632,7 @@ export default function App() {
     setMemories([]);
     setRemoteInboxCounts({ remoteTotal: 0, connectorMemoryIds: [] });
     setDetailsOpen(false);
+    setActiveAppPane(undefined);
     // Initial wallet restoration can finish after a collection link renders.
     // Leave that destination in place. Clear it when leaving an actual owner.
     if (previous) {
@@ -1869,6 +1943,7 @@ export default function App() {
     setError('');
     setSidebar(false);
     setDetailsOpen(false);
+    setActiveAppPane(undefined);
     userScrolled.current = false;
     if (!id) {
       setLoadingChat(false);
@@ -3194,7 +3269,16 @@ export default function App() {
             onReloadJobs={backgroundWork.reload}
           />
         )}
-        {isAssistant && browser.did && messageAppJobs(m).map(id => <AppBuildCard key={id} owner={browser.did!} jobId={id} jobs={backgroundWork.jobs} reload={backgroundWork.reload} />)}
+        {isAssistant && browser.did && messageAppJobs(m).map(id => (
+          <AppBuildCard
+            key={id}
+            owner={browser.did!}
+            jobId={id}
+            jobs={backgroundWork.jobs}
+            reload={backgroundWork.reload}
+            onOpenInPane={pane => { setActiveAppPane(pane); setFocusedTraceId(undefined); setDetailsOpen(true); }}
+          />
+        ))}
         {isAssistant && browser.did && !messageAppJobs(m).length && (() => {
           const validModules = Array.isArray(m.savedModules) && m.savedModules.length > 0 && m.savedModules.every(module => typeof module === 'string')
             ? m.savedModules
@@ -3963,6 +4047,9 @@ export default function App() {
               activities={activities}
               focusedTraceId={focusedTraceId}
               memories={memories}
+              activeApp={activeAppPane}
+              onClearApp={() => setActiveAppPane(undefined)}
+              onEditApp={(app, buildJobId) => setEditingAppPane({ app, buildJobId })}
               onCorrectMemory={async (memoryId, newContent) => {
                 const { created, superseded } = await browserData.supersedeMemory(memoryId, {
                   content: newContent,
@@ -3989,6 +4076,16 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {editingAppPane && browser.did && (
+        <AppCreator
+          owner={browser.did}
+          draft={draftFromApp(editingAppPane.app)}
+          context={editingAppPane.buildJobId ? { buildJobId: editingAppPane.buildJobId } : undefined}
+          onClose={() => setEditingAppPane(undefined)}
+          onCreated={() => { setEditingAppPane(undefined); backgroundWork.reload(); }}
+        />
+      )}
 
       {voiceModeOpen && (
         <VoiceModeOverlay
