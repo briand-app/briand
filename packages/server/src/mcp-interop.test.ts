@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -1475,6 +1475,27 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
         title?: string;
       }>;
       assert.ok(proposeJobs.length >= 1, 'detached SessionEnd worker created a memory.propose job in Briand');
+      await until(
+        () => {
+          const sessionsFile = join(cliStateDir, 'hook-sessions.json');
+          if (!existsSync(sessionsFile) || existsSync(join(cliStateDir, 'sessions.lock'))) return false;
+          try {
+            const all = JSON.parse(readFileSync(sessionsFile, 'utf8')) as Record<
+              string,
+              { pendingProposals?: unknown[] }
+            >;
+            const entries = Object.values(all);
+            return (
+              entries.length > 0 &&
+              entries.every(entry => !Array.isArray(entry.pendingProposals) || entry.pendingProposals.length === 0)
+            );
+          } catch {
+            return false;
+          }
+        },
+        () => 'detached SessionEnd worker drained hook-sessions.json and released sessions.lock',
+        8_000,
+      );
     } finally {
       await new Promise<void>(r => http.close(() => r()));
       http.closeAllConnections();
@@ -1482,7 +1503,7 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       issuer.close();
     }
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
