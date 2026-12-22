@@ -1717,10 +1717,6 @@ export async function queryMemoriesWithCoverageFromEnbox(
   return { memories: collected, complete };
 }
 
-export async function queryMemoriesFromEnbox(enbox: Enbox): Promise<MemoryRecord[]> {
-  return (await queryMemoriesWithCoverageFromEnbox(enbox)).memories;
-}
-
 export async function queryPurgedDigestsWithCoverageFromEnbox(
   enbox: Enbox,
 ): Promise<{ digests: string[]; complete: boolean }> {
@@ -1745,10 +1741,6 @@ export async function queryPurgedDigestsWithCoverageFromEnbox(
     }
   }
   return { digests: [...digests], complete };
-}
-
-export async function queryPurgedDigestsFromEnbox(enbox: Enbox): Promise<string[]> {
-  return (await queryPurgedDigestsWithCoverageFromEnbox(enbox)).digests;
 }
 
 interface NativeSessionMessage {

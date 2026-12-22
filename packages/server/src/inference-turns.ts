@@ -72,12 +72,8 @@ export class InferenceTurns {
         return new Promise<ToolReply>((resolve, reject) => {
           const abort = () =>
             this.reject(turn, callId, new InferenceToolError('The browser tool request was stopped.'));
-          const isFleetRun = ['fleet_run_worker', 'fleet_run_workflow', 'fleet_spawn_worker'].includes(
-            definition.function.name,
-          );
-          const timeoutMs = isFleetRun
-            ? Math.max(this.toolTimeoutMs, 120_000)
-            : definition.function.name === 'attachment_inspect'
+          const timeoutMs =
+            definition.function.name === 'attachment_inspect'
               ? Math.max(this.toolTimeoutMs, 90_000)
               : this.toolTimeoutMs;
           const timer = setTimeout(

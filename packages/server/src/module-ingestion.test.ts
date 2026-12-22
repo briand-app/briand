@@ -3,12 +3,9 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { compileModuleDraft } from '@briand/shared/module-compiler';
 import { captureDescriptors } from '@briand/shared/module-directory';
-import {
-  MAX_INGESTION_CHUNK_SIZE,
-  compareModelCatalog,
-  prepareModuleIngestionBatch,
-} from '@briand/shared/module-ingestion';
+import { MAX_INGESTION_CHUNK_SIZE, prepareModuleIngestionBatch } from '@briand/shared/module-ingestion';
 import { validateImportedSchema } from './schema-validation.js';
+import { compareModelCatalog } from './test-support/model-catalog-comparison.js';
 import { createOpenWeightModelsDraft } from './test-support/module-authoring-fixtures.js';
 
 const openWeightFixture: Record<string, Record<string, unknown>[]> = JSON.parse(

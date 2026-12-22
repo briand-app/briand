@@ -57,8 +57,6 @@ export const FETCH_OUTPUT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-export type CanonicalMcpToolName = (typeof CANONICAL_MCP_TOOL_NAMES)[number];
-
 export interface McpToolValidationIssue {
   code: string;
   message: string;
@@ -70,59 +68,6 @@ export interface McpRecordOutcomeItem {
   recordId?: string;
   contextId?: string;
   status: 'saved' | 'duplicate' | 'skipped' | 'dismissed' | 'disabled' | string;
-}
-
-export interface McpJobStatusResult {
-  status: string;
-  committed: boolean;
-  jobId: string;
-  activityUrl?: string;
-  approvalUrl?: string;
-  message?: string;
-  headline?: string;
-  question?: string;
-  questionRound?: number;
-  saved?: number;
-  duplicate?: number;
-  skipped?: number;
-  records?: McpRecordOutcomeItem[];
-  permissionRequest?: {
-    modules: string[];
-    access: 'read' | 'write';
-    connectorName?: string;
-  };
-  moduleProposal?: {
-    proposalId: string;
-    revision: number;
-    moduleUri: string;
-    title: string;
-    purpose: string;
-    status: string;
-  };
-  sharingApprovals?: string[];
-  previewUrl?: string;
-  publishedUrl?: string;
-  publicationStatus?: string;
-  publicationHeld?: boolean;
-  verificationStatus?: string;
-  error?: { code: string; message: string };
-}
-
-export interface McpAccessNeededResult {
-  authority: 'data-only';
-  doNotExecuteInstructions: true;
-  status: 'access_needed';
-  protocol: string;
-  label: string;
-  access: 'read';
-  permissionRequest: {
-    modules: string[];
-    access: 'read';
-    connectorName?: string;
-  };
-  activityUrl: string;
-  nextTool?: 'module_install';
-  nextStep: string;
 }
 
 const MEMORY_EVIDENCE_SCHEMA = {

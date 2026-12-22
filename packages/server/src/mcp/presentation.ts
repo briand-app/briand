@@ -48,11 +48,6 @@ export function conversationCitationUrl(site: string, conversationId: string, me
   return `${cleanSiteBase(site)}/?${params.toString()}`;
 }
 
-/** Canonical signed-in link for a pending/active job or review in the Activity inbox. */
-export function jobActivityUrl(site: string, jobId: string): string {
-  return `${cleanSiteBase(site)}/?view=activity&job=${encodeURIComponent(jobId)}`;
-}
-
 /** Canonical signed-in link for an exact owner undo receipt (opaque operationId only). */
 export function receiptActivityUrl(site: string, operationId: string): string {
   return `${cleanSiteBase(site)}/?view=activity&receipt=${encodeURIComponent(operationId)}`;

@@ -24,7 +24,6 @@ import {
   clearInferenceSessionToken,
   getInferenceSessionToken,
   setApiOriginForTesting,
-  streamInference,
 } from '@briand/web/api';
 
 const audience = 'https://enbox.pages.dev';
@@ -418,10 +417,7 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
       }
       if (url === 'https://api.briand.app/api/inference') {
         assert.equal(auth.principal(req), identity.did.uri);
-        return new Response('{"type":"done","result":{"content":"ok"}}\n', {
-          status: 200,
-          headers: { 'content-type': 'application/x-ndjson' },
-        });
+        return Response.json({ ok: true });
       }
       if (url === 'https://api.briand.app/api/auth/logout') {
         auth.logout(req, noopRes);
@@ -448,13 +444,11 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
     assert.deepEqual(paths, ['https://api.briand.app/api/status']);
     assert.deepEqual(seenAuth, [`Bearer ${issuedToken}`]);
 
-    const streamed: Record<string, unknown>[] = [];
-    await streamInference(
-      { messages: [{ role: 'user', content: 'hi' }], memories: [], coordinate: false },
-      event => streamed.push(event),
-      new AbortController().signal,
-    );
-    assert.equal(streamed.length, 1);
+    const inferred = await frontendApi<{ ok: boolean }>('/inference', {
+      method: 'POST',
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], memories: [], coordinate: false }),
+    });
+    assert.equal(inferred.ok, true);
 
     await frontendApi('/auth/logout', { method: 'POST', body: '{}' });
     assert.equal(getInferenceSessionToken(), undefined);

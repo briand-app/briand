@@ -16,7 +16,7 @@ import {
   type FleetWorkflowRecord,
   type WorkerStatus,
 } from '@briand/shared/worker-fleet-protocol';
-import { type FleetTierId, type FleetTierSpec } from '@briand/shared/fleet-tiers';
+import { type FleetTierSpec } from '@briand/shared/fleet-tiers';
 import {
   buildWorkerSpiffeId,
   extractEd25519PublicKeyFromDidJwk,
@@ -48,7 +48,6 @@ import { BrowserProtocolService } from './browser-protocols';
 import { browserData, browserProtocols } from './enbox-client';
 import { ensureGatewaySession } from './inference-auth';
 
-export type WorkerTierId = FleetTierId;
 export type WorkerTierSpec = FleetTierSpec;
 
 export {

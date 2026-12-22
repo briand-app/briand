@@ -489,68 +489,6 @@ function getCachedMachineEcdhPublicKey(machinePublicKeyJwk: JsonWebKey): Promise
   return cached;
 }
 
-export async function sealWorkerIdentityForMachine(
-  workerDid: string,
-  portableIdentity: Record<string, unknown>,
-  publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string },
-  machinePublicKeyJwk: JsonWebKey,
-): Promise<SealedWorkerVaultEnvelope> {
-  const machinePubKey = await getCachedMachineEcdhPublicKey(machinePublicKeyJwk);
-  const ephemeralPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
-    'deriveKey',
-  ])) as CryptoKeyPair;
-  const aesKey = await crypto.subtle.deriveKey(
-    { name: 'ECDH', public: machinePubKey },
-    ephemeralPair.privateKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt'],
-  );
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plaintext = new TextEncoder().encode(JSON.stringify(portableIdentity));
-  const encrypted = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(workerDid) },
-      aesKey,
-      plaintext,
-    ),
-  );
-  const epk = await crypto.subtle.exportKey('jwk', ephemeralPair.publicKey);
-  return {
-    version: 1,
-    workerDid,
-    epk,
-    iv: toBase64Url(iv),
-    ciphertext: toBase64Url(encrypted),
-    publicKeyJwk,
-  };
-}
-
-export async function unsealWorkerIdentityInMachine(
-  envelope: SealedWorkerVaultEnvelope,
-  machinePrivateKey: CryptoKey,
-): Promise<Record<string, unknown>> {
-  if (!envelope || envelope.version !== 1 || typeof envelope.workerDid !== 'string') {
-    throw new Error('Invalid SealedWorkerVaultEnvelope version or workerDid.');
-  }
-  const epk = await crypto.subtle.importKey('jwk', envelope.epk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const aesKey = await crypto.subtle.deriveKey(
-    { name: 'ECDH', public: epk },
-    machinePrivateKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['decrypt'],
-  );
-  const iv = fromBase64Url(envelope.iv);
-  const ciphertext = fromBase64Url(envelope.ciphertext);
-  const decrypted = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource, additionalData: new TextEncoder().encode(envelope.workerDid) },
-    aesKey,
-    ciphertext as BufferSource,
-  );
-  return JSON.parse(new TextDecoder().decode(decrypted)) as Record<string, unknown>;
-}
-
 /**
  * Enclave-sealed envelope for a delegated remote DWN read session (`@enbox/connect`),
  * ensuring the multi-tenant Gateway cannot decrypt user DWN records without the

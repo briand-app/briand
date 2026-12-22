@@ -119,18 +119,6 @@ export interface PersonalAppSchemaUpdate {
   reasons?: string[];
 }
 
-export interface AppRefreshStatus {
-  hasCachedSources: boolean;
-  mode?: 'direct_wallet' | 'cached_sources';
-  enabled?: boolean;
-  intervalMinutes?: number;
-  lastCompletedAt?: string;
-  nextDueEstimateAt?: string;
-  cadenceNote?: string;
-  ownerScheduleNote?: string;
-  scheduleUrl?: string;
-  note?: string;
-}
 export interface PersonalApp {
   schemaVersion: 1;
   appId: string;

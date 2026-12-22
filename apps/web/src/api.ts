@@ -267,7 +267,6 @@ export type {
   AccountStorageLease,
   AccountWorkspaceSummary,
 };
-export type AccountEntitlementSummary = AccountEntitlementOverview;
 export interface RedeemEntitlementsResponse {
   redeemed: {
     addedVmDays: number;
@@ -333,78 +332,6 @@ export async function api<T>(path: string, options?: RequestInit & { timeoutMs?:
     if (isLogout) clearInferenceSessionToken();
   }
 }
-export interface InferenceContextMessage {
-  role: 'user' | 'assistant';
-  content: string;
-}
-export interface InferenceMemory {
-  id: string;
-  content: string;
-  category?: string;
-  kind?: MemoryKind;
-  status?: MemoryStatus;
-  originClass?: MemoryOriginClass;
-  slotKey?: string;
-  source?: {
-    protocol?: string;
-    protocolId?: string;
-    path?: string;
-    recordId?: string;
-    sourceMessageId?: string;
-    conversationId?: string;
-    sourceType?: string;
-    updatedAt?: string;
-    trust?: string;
-    actorSpiffeId?: string;
-  };
-}
-export async function streamInference(
-  body: { messages: InferenceContextMessage[]; memories: InferenceMemory[]; coordinate: boolean },
-  onEvent: (event: Record<string, unknown>) => void,
-  signal: AbortSignal,
-) {
-  const response = await fetch(apiUrl('/inference'), {
-    method: 'POST',
-    credentials: apiCredentials(),
-    headers: mergeHeaders(),
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (response.status === 401) clearInferenceSessionToken();
-  if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new ApiError(
-      data.error || `Unable to run inference (${response.status}).`,
-      response.status,
-      [],
-      typeof data.code === 'string' ? data.code : undefined,
-    );
-  }
-  if (!response.body) throw new Error('Your browser could not open the inference stream.');
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let pending = '',
-    bytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      bytes += value?.byteLength || 0;
-      if (bytes > 4_000_000) throw new Error('The inference response exceeded the supported size.');
-      pending += decoder.decode(value, { stream: !done });
-      const lines = pending.split('\n');
-      pending = lines.pop() || '';
-      for (const line of lines) if (line.trim()) onEvent(JSON.parse(line));
-      if (done) {
-        if (pending.trim()) onEvent(JSON.parse(pending));
-        break;
-      }
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
-
 export interface ProtocolSummary {
   workflow?: string;
   id: string;
