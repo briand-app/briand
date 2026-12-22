@@ -6,15 +6,15 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import type { EnclaveAttestationProvider } from '@briand/shared/enclave-attestation';
-import { FLEET_TIERS, type FleetTierId } from '@briand/shared/fleet-tiers';
 import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
-import type {
-  EnsureMachineInput,
-  MachineProvisioner,
-  ProvisionedMachine,
-  SuspendMachineOptions,
-  WakeMachineOptions,
-  WakeMachineResult,
+import {
+  DEFAULT_WORKER_MACHINE_SPEC,
+  type EnsureMachineInput,
+  type MachineProvisioner,
+  type ProvisionedMachine,
+  type SuspendMachineOptions,
+  type WakeMachineOptions,
+  type WakeMachineResult,
 } from './machine-provisioner.js';
 import {
   WorkerMachineRuntime,
@@ -44,7 +44,7 @@ export interface LocalWorkerMachineProvisionerOptions {
 interface LocalMachineEntry {
   ownerDid: string;
   ownerDidHash: string;
-  tier: FleetTierId;
+  tier: string;
   dataDir: string;
   machine: ProvisionedMachine;
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
@@ -122,11 +122,12 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
     if (pendingEnsure) {
       await pendingEnsure;
     }
-    const spec = FLEET_TIERS[input.tier];
+    const spec = DEFAULT_WORKER_MACHINE_SPEC;
+    const tier = input.tier ?? 'standard';
     const existingMachineId = this.byOwnerDid.get(ownerDid);
     if (existingMachineId && this.byMachineId.has(existingMachineId)) {
       const existing = this.byMachineId.get(existingMachineId)!;
-      existing.tier = input.tier;
+      existing.tier = tier;
       existing.machine.vcpus = Math.max(2, spec.cpus);
       existing.machine.memoryMb = Math.max(2048, spec.memoryMb);
       existing.machine.volumeGb = Math.max(2, spec.volumeGb);
@@ -177,7 +178,7 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
       const entry: LocalMachineEntry = {
         ownerDid,
         ownerDidHash,
-        tier: input.tier,
+        tier,
         dataDir,
         machine,
         gatewayPublicKeyJwk: input.gatewayPublicKeyJwk ?? this.defaultGatewayPublicKeyJwk,

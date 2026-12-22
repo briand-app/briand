@@ -242,34 +242,9 @@ export class WorkerMachineServer {
         return;
       }
 
-      // POST /internal/worker/proposals/:proposalId/verdict
-      const verdictMatch = /^\/internal\/worker\/proposals\/([^/]+)\/verdict$/.exec(reqPath);
-      if (method === 'POST' && verdictMatch) {
-        const proposalId = decodeURIComponent(verdictMatch[1]);
-        const body = parseBody<{
-          slotIndex: number;
-          verdict: 'accepted' | 'rejected';
-          committedRecordId?: string;
-          verifiedWorkerSignature?: boolean;
-        }>();
-        const verdictOut = await this.runtime.recordProposalVerdict({
-          slotIndex: body.slotIndex,
-          proposalId,
-          verdict: body.verdict,
-          committedRecordId: body.committedRecordId,
-          verifiedWorkerSignature: body.verifiedWorkerSignature,
-        });
-        sendJsonResponse(res, 200, {
-          ok: true,
-          proposal: verdictOut.proposal,
-          node: verdictOut.node,
-        });
-        return;
-      }
-
       // POST /internal/worker/purge
       if (method === 'POST' && reqPath === '/internal/worker/purge') {
-        const body = parseBody<{ recordIds: string[]; conversationIds?: string[] }>();
+        const body = parseBody<{ recordIds: string[]; conversationIds?: string[]; jobIds?: string[] }>();
         const purgeOut = this.runtime.purgeForgetSet(body);
         sendJsonResponse(res, 200, {
           ok: true,
@@ -287,7 +262,6 @@ export class WorkerMachineServer {
 
       sendJsonResponse(res, 404, { ok: false, error: `Unknown worker machine route: ${method} ${reqPath}` });
     } catch (error) {
-      const node = (error as { node?: unknown })?.node;
       if (
         error instanceof WorkerSandboxSecurityError ||
         error instanceof MemoryMcpError ||
@@ -299,14 +273,11 @@ export class WorkerMachineServer {
           error: error.message,
           code: error.code,
           ...(error instanceof MicroAppBuildError && error.verification ? { verification: error.verification } : {}),
-          ...(node ? { node } : {}),
         });
         return;
       }
       const message = error instanceof Error ? error.message : 'Worker machine request failed.';
-      const status = /not found|No worker is registered/.test(message)
-        ? 404
-        : ((error as { status?: number })?.status ?? 500);
+      const status = /not found/.test(message) ? 404 : ((error as { status?: number })?.status ?? 500);
       const at = errorOrigin(error),
         transport = transportReasons(error);
       sendJsonResponse(res, status >= 400 && status <= 599 ? status : 500, {
@@ -314,7 +285,6 @@ export class WorkerMachineServer {
         error: message,
         ...(at ? { at } : {}),
         ...(transport ? { transport } : {}),
-        ...(node ? { node } : {}),
       });
     }
   }

@@ -10,7 +10,6 @@ import { CloudCoordinator } from './cloud-coordinator.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
 import { LocalWorkerMachineProvisioner } from './local-worker-provisioner.js';
-import { legacyProposal, seedLegacyWorker } from './test-support/legacy-workers.js';
 
 function listAllFilesRecursive(dir: string): string[] {
   const results: string[] = [];
@@ -46,7 +45,10 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.equal(gatewayDump.includes('PrivateKeyJwk'), false);
       const leakedKey = (await generateEd25519KeyPair()).publicKeyJwk;
       assert.throws(
-        () => fleetLedger.saveNodeSnapshot(ownerDid, 1, { leakedKey: { ...leakedKey, d: 'private-scalar' } }),
+        () =>
+          fleetLedger.updateMachineMetadata(ownerDid, {
+            enclavePublicKeyJwk: { ...leakedKey, d: 'private-scalar' },
+          }),
         /Security violation.*forbidden in Gateway FleetLedger/,
       );
 
@@ -186,7 +188,7 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
     }
   });
 
-  it('stops the machine server on suspend, serves mirror reads while suspended, and cold-boots with its state on wake', async () => {
+  it('stops the machine server on suspend, serves status while suspended, and cold-boots with its sealed keys on wake', async () => {
     const rootDir = mkdtempSync(join(tmpdir(), 'enbox-split-suspend-wake-'));
     const fleetLedger = new FleetLedger({ path: ':memory:' });
     const coordinator = new CloudCoordinator({
@@ -197,26 +199,8 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
 
     try {
       const ownerDid = 'did:dht:bob-suspend-wake';
-      const workerDid = 'did:dht:worker-coldboot';
       const machine = await coordinator.wakeMachine(ownerDid);
       const localProv = coordinator.provisioner as LocalWorkerMachineProvisioner;
-      seedLegacyWorker(coordinator, fleetLedger, {
-        accountId: ownerDid,
-        slotIndex: 1,
-        workerDid,
-        name: 'Worker ColdBoot',
-        role: 'Ops Engineer',
-        machineDataDir: localProv.getMachineDataDir(machine.machineId),
-        proposals: [
-          legacyProposal({
-            proposalId: 'prop-cold',
-            workerDid,
-            slotIndex: 1,
-            title: 'Runbook',
-            summary: 'Rotate logs weekly.',
-          }),
-        ],
-      });
 
       const serverBeforeSuspend = localProv.getActiveMachineServer(machine.machineId);
       assert.ok(serverBeforeSuspend);
@@ -229,25 +213,21 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.equal(localProv.getActiveMachineServer(machine.machineId), undefined);
       await assert.rejects(() => fetch(`${urlBeforeSuspend}/internal/worker/healthz`));
 
-      // The Gateway mirror answers reads without waking the machine.
-      const overviewWhileSuspended = await coordinator.getFleetOverview(ownerDid);
-      assert.equal(overviewWhileSuspended.machine.state, 'suspended');
-      assert.equal(overviewWhileSuspended.workers[0].pendingProposals, 1);
-      assert.equal(coordinator.getWorkerNodeState(ownerDid, 1).proposals.length, 1);
+      // Machine status answers from the Gateway ledger without waking the machine.
+      const statusWhileSuspended = await coordinator.getMachineStatus(ownerDid);
+      assert.equal(statusWhileSuspended.state, 'suspended');
+      assert.equal(statusWhileSuspended.status, 'suspended');
+      assert.deepEqual(statusWhileSuspended.enclavePublicKeyJwk, machine.enclavePublicKeyJwk);
       assert.equal(
         localProv.getActiveMachineServer(machine.machineId),
         undefined,
-        'mirror reads must not wake the machine',
+        'status reads must not wake the machine',
       );
 
-      // A verdict wakes the machine, which cold-boots from /data with the proposal intact.
-      const accepted = await coordinator.verifyAndRecordProposalVerdict({
-        accountId: ownerDid,
-        slotIndex: 1,
-        proposalId: 'prop-cold',
-        verdict: 'accepted',
-      });
-      assert.equal(accepted.status, 'accepted');
+      // Waking cold-boots from /data with the exact same enclave identity.
+      const woke = await coordinator.wakeMachine(ownerDid);
+      assert.equal(woke.state, 'awake');
+      assert.deepEqual(woke.enclavePublicKeyJwk, machine.enclavePublicKeyJwk);
       assert.ok(localProv.getActiveMachineServer(machine.machineId)?.isListening());
     } finally {
       await coordinator.close();

@@ -7,6 +7,8 @@ import { DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   MAX_DIRECTORY_MODULES,
+  PREFERENCES_PROTOCOL_URI,
+  PROFILE_PROTOCOL_URI,
   moduleDescription,
   moduleDirectory,
   moduleTitle,
@@ -16,9 +18,7 @@ import {
 } from '@briand/shared/module-directory';
 import { appModuleParentOptions } from '@briand/shared/personal-apps';
 import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
-import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { createTypedProtocol, findDirectoryBundle, iterateRecordPage } from '@briand/shared/typed-module';
-import { PREFERENCES_PROTOCOL_URI, PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import {
   canonicalJson as browserCanonical,
   isRecord as isObject,
@@ -332,8 +332,6 @@ export class BrowserProtocolService {
     const imported = await this.imports(expected);
     const fromImported = imported.find(item => item.id === id || item.definition.module === id);
     if (fromImported) return fromImported;
-    const legacy = legacyReadBundle(id);
-    if (legacy) return legacy;
     throw new BrowserProtocolError('Protocol not found.', 404);
   }
   private async publishedInstalledModules(api: Enbox): Promise<Set<string> | null> {

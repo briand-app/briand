@@ -221,7 +221,7 @@ test('EntitlementError propagates intact across SafetyClassifier, GuardedInferen
       err.message.includes('https://briand.app/?view=settings'),
   );
 
-  // 5. /api/inference/attachment & /api/inference/memory enforce pre-flight assertLlmAllowed
+  // 5. /api/inference/transcribe & /api/inference/speak enforce pre-flight assertLlmAllowed
   const entLedger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
   const usageLedger = new UsageLedger({ path: ':memory:' });
   const origin = 'http://127.0.0.1:5173';
@@ -233,9 +233,17 @@ test('EntitlementError propagates intact across SafetyClassifier, GuardedInferen
     usageLedger,
     coordinator,
     oauthIssuer: issuer,
-    attachmentAnalyzer: {
-      analyze: async () => {
-        throw new Error('must not analyze');
+    speechTranscriber: {
+      transcribe: async () => {
+        throw new Error('must not transcribe');
+      },
+    },
+    speechSynthesizer: {
+      model: 'fixture-tts',
+      defaultVoice: 'nova',
+      voices: [],
+      synthesize: async () => {
+        throw new Error('must not synthesize');
       },
     },
     inference: {
@@ -256,23 +264,23 @@ test('EntitlementError propagates intact across SafetyClassifier, GuardedInferen
   try {
     const { cookie, ownerDid } = await establishAuthCookie(b2, origin);
 
-    const attRes = await fetch(`${b2}/api/inference/attachment`, {
+    const transcribeRes = await fetch(`${b2}/api/inference/transcribe`, {
       method: 'POST',
       headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filename: 'a.png', mimeType: 'image/png', data: 'AA==', question: 'what' }),
+      body: JSON.stringify({ audio: 'AA==', format: 'wav' }),
     });
-    assert.equal(attRes.status, 402);
-    const attJson = (await attRes.json()) as { code?: string };
-    assert.equal(attJson.code, 'LLM_CREDITS_REQUIRED');
+    assert.equal(transcribeRes.status, 402);
+    const transcribeJson = (await transcribeRes.json()) as { code?: string };
+    assert.equal(transcribeJson.code, 'LLM_CREDITS_REQUIRED');
 
-    const memRes = await fetch(`${b2}/api/inference/memory`, {
+    const speakRes = await fetch(`${b2}/api/inference/speak`, {
       method: 'POST',
       headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userMessage: 'hello', assistantMessage: 'world', existing: [] }),
+      body: JSON.stringify({ text: 'hello world' }),
     });
-    assert.equal(memRes.status, 402);
-    const memJson = (await memRes.json()) as { code?: string };
-    assert.equal(memJson.code, 'LLM_CREDITS_REQUIRED');
+    assert.equal(speakRes.status, 402);
+    const speakJson = (await speakRes.json()) as { code?: string };
+    assert.equal(speakJson.code, 'LLM_CREDITS_REQUIRED');
 
     // Verify /api/entitlements omits internal operator notes
     entLedger.adminAdjustAccount(ownerDid, { llmUsdCents: 100, notes: 'OPERATOR_ONLY_NOTE' });

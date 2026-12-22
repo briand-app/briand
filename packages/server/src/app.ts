@@ -5,21 +5,8 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import { InferenceAuth } from './inference-auth.js';
-import { InferenceTurns, TurnError } from './inference-turns.js';
-import {
-  InferenceError,
-  type InferenceProvider,
-  type InferenceTool,
-  type ChatMessage,
-  type MemoryContext,
-} from './inference.js';
-import {
-  buildMemoryExtractionRequest,
-  isMemoryRecord,
-  MEMORY_KINDS,
-  MEMORY_ORIGIN_CLASSES,
-  MEMORY_STATUSES,
-} from '@briand/shared/memory';
+import { TurnError } from './http-error.js';
+import type { InferenceProvider, InferenceTool } from './inference.js';
 import { isRecord as object } from '@briand/shared/record-schema';
 import type { UsageLedger } from './usage-ledger.js';
 import { withUsageScope } from './usage-meter.js';
@@ -31,8 +18,7 @@ import { LocalCodeSandboxRunner, type CodeSandboxRunner } from './code-sandbox.j
 import { createWebFetchTool } from './web-fetch.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { FleetLedger } from './fleet-ledger.js';
-import { CloudCoordinator, type ConnectorManagementDelegate } from './cloud-coordinator.js';
-import { createFleetRouter } from './fleet-routes.js';
+import { CloudCoordinator } from './cloud-coordinator.js';
 import type { MachineProvisioner } from './machine-provisioner.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { mountRemoteMcpAndOAuthRoutes } from './mcp/remote-mcp-routes.js';
@@ -44,7 +30,7 @@ import { MIN_ROUTINE_CREDITS_MICROS } from './routine-service.js';
 import { WebPushService } from './web-push.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { ChangeFeed } from './change-feed.js';
-import type { AppPublisher } from './microapp-service.js';
+import type { AppPublisher } from './microapps/index.js';
 import type { AppDataSources } from './app-data-sources.js';
 import { WorkspaceManagementVerifier } from './workspace-management.js';
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
@@ -61,7 +47,6 @@ export interface AppOptions {
   protectedValues?: string[];
   origin?: string;
   production?: boolean;
-  turns?: InferenceTurns;
   searchTools?: () => readonly InferenceTool[];
   webFetchTool?: () => InferenceTool;
   codeSandbox?: CodeSandboxRunner;
@@ -107,8 +92,6 @@ export interface AppOptions {
   dwnWestAdminToken?: string;
   onStateDirty?: () => void;
   onStateFlush?: () => Promise<void>;
-  syntheticSmokeActors?: readonly string[];
-  telemetryHeartbeatMs?: number;
 }
 const text = (value: unknown, label: string, max = 32000) => {
   if (typeof value !== 'string' || !value.trim() || value.length > max)
@@ -118,101 +101,10 @@ const text = (value: unknown, label: string, max = 32000) => {
 const exact = (value: Record<string, unknown>, keys: string[]) => {
   if (Object.keys(value).some(key => !keys.includes(key))) throw new TurnError(400, 'Unsupported request fields.');
 };
-function contextInput(value: Record<string, unknown>): {
-  messages: ChatMessage[];
-  memories: MemoryContext[];
-  coordinate: boolean;
-} {
-  exact(value, ['messages', 'memories', 'coordinate']);
-  if (!Array.isArray(value.messages) || !value.messages.length || value.messages.length > 50)
-    throw new TurnError(400, 'Provide 1–50 conversation messages.');
-  const messages = value.messages.map(item => {
-    if (!object(item) || !['user', 'assistant'].includes(String(item.role)))
-      throw new TurnError(400, 'Only user and assistant conversation messages are accepted.');
-    exact(item, ['role', 'content']);
-    return { role: item.role as ChatMessage['role'], content: text(item.content, 'Message') };
-  });
-  if (messages.at(-1)?.role !== 'user') throw new TurnError(400, 'The last message must be from the user.');
-  if (value.coordinate !== undefined && typeof value.coordinate !== 'boolean')
-    throw new TurnError(400, 'Coordinate must be a boolean.');
-  if (value.memories !== undefined && (!Array.isArray(value.memories) || value.memories.length > 20))
-    throw new TurnError(400, 'Provide at most 20 selected context records.');
-  const memories = ((value.memories || []) as unknown[]).map(item => {
-    if (!object(item)) throw new TurnError(400, 'Invalid context record.');
-    exact(item, ['id', 'content', 'category', 'kind', 'status', 'originClass', 'slotKey', 'source']);
-    const memory: MemoryContext = {
-      id: text(item.id, 'Context ID', 200),
-      content: text(item.content, 'Context text', 4000),
-    };
-    if (item.category !== undefined) memory.category = text(item.category, 'Context category', 80);
-    if (item.kind !== undefined) {
-      const kind = text(item.kind, 'Context kind', 40);
-      if (!(MEMORY_KINDS as readonly string[]).includes(kind)) throw new TurnError(400, 'Invalid context kind.');
-      memory.kind = kind;
-    }
-    if (item.status !== undefined) {
-      const status = text(item.status, 'Context status', 40);
-      if (!(MEMORY_STATUSES as readonly string[]).includes(status)) throw new TurnError(400, 'Invalid context status.');
-      memory.status = status;
-    }
-    if (item.originClass !== undefined) {
-      const originClass = text(item.originClass, 'Context originClass', 40);
-      if (!(MEMORY_ORIGIN_CLASSES as readonly string[]).includes(originClass))
-        throw new TurnError(400, 'Invalid context originClass.');
-      memory.originClass = originClass;
-    }
-    if (item.slotKey !== undefined) memory.slotKey = text(item.slotKey, 'Context slotKey', 120);
-    if (item.source !== undefined) {
-      if (!object(item.source)) throw new TurnError(400, 'Invalid context provenance.');
-      const fields = [
-        'protocol',
-        'protocolId',
-        'path',
-        'recordId',
-        'field',
-        'conversationId',
-        'sourceMessageId',
-        'sourceType',
-        'updatedAt',
-        'trust',
-        'actorSpiffeId',
-      ];
-      exact(item.source, fields);
-      const source: Record<string, string> = {};
-      for (const key of fields)
-        if (item.source[key] !== undefined)
-          source[key] = text(item.source[key], `Source ${key}`, key === 'protocol' ? 2000 : 500);
-      Object.assign(memory, { source });
-    }
-    return memory;
-  });
-  if (Buffer.byteLength(JSON.stringify({ messages, memories }), 'utf8') > 128000)
-    throw new TurnError(413, 'Select a smaller context packet.');
-  return { messages, memories, coordinate: value.coordinate === true };
-}
 const errorMessage = (error: unknown, expandedSecrets: readonly string[] = []) =>
   error instanceof Error
     ? redactProtectedSecrets(error.message, expandedSecrets).slice(0, 500)
-    : 'The inference request could not be completed.';
-
-/** No DWN, wallet delegate, filesystem persistence or user-record API lives here.
- * The browser supplies bounded untrusted context and owns every data operation. */
-export function createConnectorDelegate(oauthIssuer: OAuthIssuer): ConnectorManagementDelegate {
-  return {
-    listConnectors: (accountId: string) => oauthIssuer.connectController.listConnectorsForOwner(accountId),
-    revokeConnector: (accountId: string, clientIdOrEntryId: string) => {
-      const byId = oauthIssuer.connectController.getConnectorById(clientIdOrEntryId);
-      const target =
-        byId && byId.ownerDid === accountId
-          ? byId
-          : oauthIssuer.connectController.getConnectorByClient(accountId, clientIdOrEntryId);
-      if (!target) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
-      const revoked = oauthIssuer.revokeConnector(accountId, target.entryId);
-      if (!revoked) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
-      return revoked;
-    },
-  };
-}
+    : 'The request could not be completed.';
 
 export function createApp({
   auth,
@@ -221,7 +113,6 @@ export function createApp({
   protectedValues,
   origin,
   production = false,
-  turns = new InferenceTurns(),
   searchTools,
   webFetchTool,
   codeSandbox,
@@ -267,8 +158,6 @@ export function createApp({
   dwnWestAdminToken,
   onStateDirty,
   onStateFlush,
-  syntheticSmokeActors,
-  telemetryHeartbeatMs,
 }: AppOptions) {
   const management = new WorkspaceManagementVerifier({
     rpc: dwnRpcClient,
@@ -289,8 +178,6 @@ export function createApp({
     dwnEastAdminToken,
     dwnWestAdminToken,
   ]);
-  const pending = new Set<string>();
-  const mediaPending = new Map<string, Set<AbortController>>();
   const speechPending = new Map<string, Set<AbortController>>();
   const ttsPending = new Map<string, Set<AbortController>>();
   const mapPendingCount = (map: Map<string, Set<AbortController>>) => {
@@ -298,8 +185,7 @@ export function createApp({
     for (const controllers of map.values()) total += controllers.size;
     return total;
   };
-  const activeInFlightCount = () =>
-    mapPendingCount(mediaPending) + mapPendingCount(speechPending) + mapPendingCount(ttsPending);
+  const activeInFlightCount = () => mapPendingCount(speechPending) + mapPendingCount(ttsPending);
   const limits = new Map<string, { count: number; until: number }>();
   const createOriginMatcher = (
     allowedOrigins: readonly string[],
@@ -366,15 +252,12 @@ export function createApp({
       })
     : undefined;
   const activeOAuthIssuer = oauthIssuer ?? ownedOAuthIssuer!;
-  const syncConnectorDelegate = createConnectorDelegate(activeOAuthIssuer);
   const coordinator =
     passedCoordinator ??
     new CloudCoordinator({
       fleetLedger: fleetLedger ?? ownedFleetLedger!,
       provisioner: machineProvisioner,
-      protectedValues: protectedValues ?? [],
       defaultDwnEndpoints: defaultDwnEndpoints ? [...defaultDwnEndpoints] : undefined,
-      connectorDelegate: syncConnectorDelegate,
       oauthMasterKey,
       dwnSessionPoolOptions: { production, didResolver, didDhtNetwork, rpcClient: dwnRpcClient },
     });
@@ -512,14 +395,12 @@ export function createApp({
   };
   app.locals.waitForIdle = async (timeoutMs: number) => {
     const deadline = Date.now() + timeoutMs;
-    while ((turns.size || pending.size || activeInFlightCount()) && Date.now() < deadline)
-      await new Promise(resolve => setTimeout(resolve, 25));
-    return !turns.size && !pending.size && !activeInFlightCount();
+    while (activeInFlightCount() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+    return !activeInFlightCount();
   };
   app.locals.closeInference = () => {
     app.locals.closeChanges();
-    turns.closeAll();
-    for (const map of [mediaPending, speechPending, ttsPending]) {
+    for (const map of [speechPending, ttsPending]) {
       for (const controllers of map.values()) for (const controller of controllers) controller.abort();
     }
     if (!ownedOAuthIssuer) activeOAuthIssuer.sealer.setEnclaveSessionBridge?.(undefined);
@@ -572,8 +453,7 @@ export function createApp({
       pathLower.startsWith('/mcp/') ||
       pathLower.startsWith('/oauth/') ||
       pathLower.startsWith('/.well-known/') ||
-      pathLower.startsWith('/wallet/connect/') ||
-      pathLower.startsWith('/api/hooks/');
+      pathLower.startsWith('/wallet/connect/');
     const isApiOrHealth = pathLower === '/healthz' || pathLower === '/api' || pathLower.startsWith('/api/');
     const isAdminApi = pathLower === '/api/admin' || pathLower.startsWith('/api/admin/');
     if (isOAuthOrMcp) {
@@ -650,7 +530,6 @@ export function createApp({
     res.json({ ok: true });
   });
   app.use('/api', (req, _res, next) => {
-    if (req.method === 'POST' && /^\/inference\/turns\/[^/]+\/results$/.test(req.path)) return next();
     const key = req.ip || 'unknown';
     const now = Date.now();
     if (limits.size >= 10000) for (const [k, v] of limits) if (v.until < now) limits.delete(k);
@@ -733,41 +612,6 @@ export function createApp({
       next();
     };
   };
-  // Admit authenticated media work before allocating the larger JSON body.
-  // Files are transient inference input; originals go browser -> encrypted DWN.
-  app.post(
-    '/api/inference/attachment',
-    admitInFlight({
-      pendingMap: mediaPending,
-      isConfigured: () => Boolean(attachmentAnalyzer),
-      unauthMessage: 'Authenticate this browser before analyzing attachments.',
-      unconfiguredMessage: 'Attachment analysis is not configured.',
-      maxPerAccount: 1,
-      perAccountStatus: 409,
-      perAccountMessage: 'An attachment is already being analyzed for this account.',
-      maxGlobal: 2,
-      busyMessage: 'Attachment analysis is busy. Please retry shortly.',
-      ownerLocalKey: 'mediaOwner',
-      controllerLocalKey: 'mediaController',
-    }),
-    express.json({ limit: '12mb' }),
-    async (req, res) => {
-      if (!object(req.body)) throw new TurnError(400, 'The attachment request must be an object.');
-      exact(req.body, ['filename', 'mimeType', 'data', 'question']);
-      const input = {
-        filename: text(req.body.filename, 'Filename', 255),
-        mimeType: text(req.body.mimeType, 'Media type', 100),
-        data: text(req.body.data, 'Attachment data', 12 * 1024 * 1024),
-        question: text(req.body.question, 'Attachment question', 8000),
-      };
-      const controller = res.locals.mediaController as AbortController;
-      const result = await withUsageScope(
-        { accountId: res.locals.mediaOwner as string, operationId: randomUUID(), purpose: 'media' },
-        () => attachmentAnalyzer!.analyze(input, { signal: controller.signal }),
-      );
-      res.json(result);
-    },
-  );
   // Admit authenticated dictation before allocating the larger JSON body.
   // Audio bytes stay transient in RAM and are never logged or persisted.
   app.post(
@@ -950,10 +794,6 @@ export function createApp({
       }
     },
   );
-  // Worker webhooks were retired; old senders get a clear answer instead of a 404.
-  app.post('/api/hooks/:triggerId', (_req, _res, next) =>
-    next(new TurnError(410, 'Worker webhooks have been retired. Use background jobs.')),
-  );
   app.use((req, res, next) => {
     const p = req.path.toLowerCase();
     return p.startsWith('/wallet/connect/') || p.startsWith('/oauth/') || p === '/mcp' || p.startsWith('/mcp/')
@@ -973,11 +813,6 @@ export function createApp({
       next(error);
     }
   });
-  const principal = (req: Request) => {
-    const identity = auth.principal(req);
-    if (!identity) throw new TurnError(401, 'Authenticate this browser before requesting inference.');
-    return identity;
-  };
   const account = (req: Request) => {
     const owner = auth.account(req);
     if (!owner) throw new TurnError(401, 'Verify this browser’s account before requesting inference.');
@@ -1064,83 +899,6 @@ export function createApp({
     auth.logout(req, res);
     res.json({ ok: true });
   });
-  app.post('/api/inference/turns/:id/results', (req, res) => {
-    turns.submit(principal(req), String(req.params.id), req.body);
-    res.json({ accepted: true });
-  });
-  app.post('/api/inference', async (req, res) => {
-    const owner = principal(req);
-    if (!inference) throw new TurnError(503, 'Inference is not configured on this server.');
-    const input = contextInput(req.body);
-    if (!checkLlmEntitlement(auth.account(req), res)) return;
-    if (pending.size + turns.size >= 24)
-      throw new TurnError(503, 'The inference service is busy. Please retry shortly.');
-    const emit = (event: unknown) => {
-      if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n');
-    };
-    const turn = turns.start(owner, emit, auth.account(req) ?? undefined);
-    res.on('close', () => {
-      if (!res.writableEnded) turns.close(turn.id);
-    });
-    res.status(200).setHeader('Content-Type', 'application/x-ndjson');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.flushHeaders();
-    emit({ type: 'turn', turnId: turn.id });
-    try {
-      const result = await withUsageScope({ accountId: account(req), operationId: turn.id, purpose: 'answer' }, () =>
-        inference.run({
-          ...input,
-          tools: [...turn.tools, ...(searchTools?.() ?? [])],
-          signal: turn.signal,
-          onEvent: emit,
-        }),
-      );
-      emit({ type: 'done', result });
-    } catch (error) {
-      const partial = error instanceof InferenceError ? error.partialResult : undefined;
-      emit({
-        type: 'error',
-        error: errorMessage(error, expandedSecrets),
-        ...(error instanceof EntitlementError ? { code: error.code } : {}),
-        ...(partial ? { result: partial } : {}),
-      });
-    } finally {
-      turn.finish();
-      res.end();
-    }
-  });
-  app.post('/api/inference/memory', async (req, res) => {
-    const owner = principal(req);
-    if (!inference) throw new TurnError(503, 'Inference is not configured on this server.');
-    if (!checkLlmEntitlement(auth.account(req), res)) return;
-    exact(req.body, ['userMessage', 'assistantMessage', 'existing']);
-    const userMessage = text(req.body.userMessage, 'User message');
-    const assistantMessage = text(req.body.assistantMessage, 'Assistant message', 64000);
-    if (!Array.isArray(req.body.existing) || req.body.existing.length > 200 || !req.body.existing.every(isMemoryRecord))
-      throw new TurnError(400, 'Provide a bounded list of existing memory facts.');
-    if (Buffer.byteLength(JSON.stringify(req.body), 'utf8') > 128000)
-      throw new TurnError(413, 'The memory context packet is too large.');
-    if (pending.has(owner)) throw new TurnError(409, 'Memory inference is already running for this browser.');
-    if (pending.size + turns.size >= 24)
-      throw new TurnError(503, 'The inference service is busy. Please retry shortly.');
-    const abort = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded) abort.abort();
-    });
-    pending.add(owner);
-    try {
-      res.json(
-        await withUsageScope({ accountId: account(req), operationId: randomUUID(), purpose: 'memory' }, () =>
-          inference.generate({
-            ...buildMemoryExtractionRequest({ userMessage, assistantMessage, existing: req.body.existing }),
-            signal: abort.signal,
-          }),
-        ),
-      );
-    } finally {
-      pending.delete(owner);
-    }
-  });
   const sourceLimits = new Map<string, { count: number; until: number }>();
   app.post('/api/app-data', async (req, res) => {
     if (!dataSources) throw new TurnError(503, 'External data-source access is unavailable.');
@@ -1164,11 +922,7 @@ export function createApp({
       ),
     );
   });
-  app.use('/api/fleet', createFleetRouter({ auth, coordinator }));
-  app.use(
-    '/api/background',
-    createBackgroundRouter({ auth, workspace: backgroundWorkspace, changes, oauthIssuer: activeOAuthIssuer, webPush }),
-  );
+  app.use('/api/background', createBackgroundRouter({ auth, workspace: backgroundWorkspace, changes, webPush }));
   mcpRegistry = mountRemoteMcpAndOAuthRoutes(app, {
     auth,
     oauthIssuer: activeOAuthIssuer,
@@ -1184,8 +938,6 @@ export function createApp({
     background: backgroundWorkspace,
     isAllowedOrigin,
     onStateDirty,
-    syntheticSmokeActors,
-    telemetryHeartbeatMs,
   });
   stopChanges.push(mcpRegistry.staging.changes.add(owner => changes.notify(owner, 'connectors')));
   app.locals.mcpRegistry = mcpRegistry;

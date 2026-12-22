@@ -24,12 +24,8 @@ import {
   generateEd25519KeyPair,
   ownerDidHash,
   unsealDelegatedSessionInMachine,
-  verifyWorkerProposalSignature,
   type ConnectorRegistrationEntry,
-  type FidesTaintLabel,
   type SealedMachineDelegatedSessionEnvelope,
-  type SealedWorkerVaultEnvelope,
-  type WorkloadRegistrationEntry,
 } from '@briand/shared/capability-contract';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import {
@@ -37,19 +33,8 @@ import {
   type EnclaveAttestationDocument,
   type EnclaveAttestationProvider,
 } from '@briand/shared/enclave-attestation';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
-import { matchWorkerNodePurgeImpact } from '@briand/shared/purge-plan';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { canonicalJson } from '@briand/shared/record-schema';
-import {
-  type WorkerActionRecord,
-  type WorkerContextRecord,
-  type WorkerMemoryRecord,
-  type WorkerProposalRecord,
-  type WorkerRunRecord,
-  type WorkerThinkingRecord,
-  type WorkerTraceRecord,
-} from '@briand/shared/worker-node-protocol';
-import type { FleetWorkerSlot } from './fleet-ledger.js';
 import {
   DelegatedDwnSessionPool,
   queryMemoriesWithCoverageFromEnbox,
@@ -66,136 +51,7 @@ import {
 } from './mcp/delegated-dwn-store.js';
 import { MemoryMcpError } from './mcp/mcp-server.js';
 import type { SealedDelegatePayload, SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
-import { WorkerSandboxManager, type AuthorizedUserGrant, type UseBwrapMode } from './worker-sandbox.js';
-
-export interface WorkerNodePurgeSummary {
-  slotIndex: number;
-  workerDid: string;
-  workerName: string;
-  purgedProposals: number;
-  purgedMemories: number;
-  purgedActions: number;
-  scrubbedContext: boolean;
-}
-
-export function purgeWorkerNodeRecords(
-  node: {
-    context: WorkerContextRecord;
-    memories: WorkerMemoryRecord[];
-    runs: WorkerRunRecord[];
-    thinking: (WorkerThinkingRecord & { id: string })[];
-    actions: (WorkerActionRecord & { id: string })[];
-    traces: (WorkerTraceRecord & { id: string })[];
-    proposals: (WorkerProposalRecord & { id: string })[];
-    grants?: Map<string, unknown>;
-  },
-  slot: Pick<FleetWorkerSlot, 'slotIndex' | 'workerDid' | 'name' | 'role'>,
-  targetRecords: ReadonlySet<string>,
-  targetConvs: ReadonlySet<string>,
-  now: string,
-): { summary: WorkerNodePurgeSummary; changed: boolean } {
-  const { affectedRunIds, matchingProposals, matchingMemories, contextScrubbed } = matchWorkerNodePurgeImpact(
-    node,
-    targetRecords,
-    targetConvs,
-  );
-
-  const removedProposalIds = new Set<string>(matchingProposals.map(prop => prop.id || prop.proposalId));
-  const beforeProposals = node.proposals.length;
-  node.proposals = node.proposals.filter(prop => {
-    const extraDataMatch =
-      Array.isArray(prop.recordData?.sourceRecordIds) &&
-      (prop.recordData.sourceRecordIds as unknown[]).some(id => targetRecords.has(String(id)));
-    if (removedProposalIds.has(prop.id || prop.proposalId) || extraDataMatch) {
-      affectedRunIds.add(prop.runId);
-      removedProposalIds.add(prop.id || prop.proposalId);
-      return false;
-    }
-    return true;
-  });
-  const purgedProposals = beforeProposals - node.proposals.length;
-
-  const matchedMemorySet = new Set(matchingMemories);
-  const beforeMemories = node.memories.length;
-  node.memories = node.memories.filter(mem => !matchedMemorySet.has(mem));
-  const purgedMemories = beforeMemories - node.memories.length;
-
-  const beforeActions = node.actions.length;
-  if (affectedRunIds.size > 0) {
-    node.runs = node.runs.filter(run => !affectedRunIds.has(run.runId));
-    node.thinking = node.thinking.filter(th => !affectedRunIds.has(th.runId));
-    node.actions = node.actions.filter(
-      act => !affectedRunIds.has(act.runId) && !act.recordIds?.some(id => targetRecords.has(id)),
-    );
-    node.traces = node.traces.filter(tr => !affectedRunIds.has(tr.runId));
-  } else {
-    node.actions = node.actions.filter(act => !act.recordIds?.some(id => targetRecords.has(id)));
-  }
-  const purgedActions = beforeActions - node.actions.length;
-
-  if (node.grants) {
-    for (const [grantKey] of node.grants) {
-      for (const recId of targetRecords) {
-        if (grantKey.includes(`-${recId}:`)) {
-          node.grants.delete(grantKey);
-          break;
-        }
-      }
-    }
-  }
-
-  const ws = node.context.workingState ?? {};
-  const lastProposalId = typeof ws.lastProposalId === 'string' ? ws.lastProposalId : undefined;
-  const scrubbedContext = contextScrubbed || (lastProposalId !== undefined && removedProposalIds.has(lastProposalId));
-
-  if (scrubbedContext) {
-    const nextWorkingState = { ...ws };
-    delete nextWorkingState.lastRunId;
-    delete nextWorkingState.lastProposalId;
-    delete nextWorkingState.lastSourceRecordIds;
-    const remainingTaints = new Set<FidesTaintLabel>();
-    for (const m of node.memories) {
-      for (const t of m.taintLabels ?? []) remainingTaints.add(t);
-    }
-    for (const r of node.runs) {
-      for (const t of r.taintLabels ?? []) remainingTaints.add(t);
-    }
-    node.context = {
-      ...node.context,
-      summary: `${slot.name} (${slot.role}) initialized in Lot #${slot.slotIndex}.`,
-      taintLabels: [...remainingTaints],
-      workingState: nextWorkingState,
-      updatedAt: now,
-    };
-  }
-
-  const changed = purgedProposals > 0 || purgedMemories > 0 || purgedActions > 0 || scrubbedContext;
-  return {
-    changed,
-    summary: {
-      slotIndex: slot.slotIndex,
-      workerDid: slot.workerDid,
-      workerName: slot.name,
-      purgedProposals,
-      purgedMemories,
-      purgedActions,
-      scrubbedContext,
-    },
-  };
-}
-
-export interface MachineWorkerNodeState {
-  slot: FleetWorkerSlot;
-  registrationEntry?: WorkloadRegistrationEntry;
-  activeGrants?: Array<Omit<AuthorizedUserGrant, 'dwnPermissionGrant'>>;
-  context: WorkerContextRecord;
-  memories: WorkerMemoryRecord[];
-  runs: WorkerRunRecord[];
-  thinking: (WorkerThinkingRecord & { id: string })[];
-  actions: (WorkerActionRecord & { id: string })[];
-  traces: (WorkerTraceRecord & { id: string })[];
-  proposals: (WorkerProposalRecord & { id: string })[];
-}
+import { WorkerSandboxManager, type UseBwrapMode } from './worker-sandbox.js';
 
 interface SealedEnclaveKeysEnvelope {
   version: 1 | 2;
@@ -212,38 +68,6 @@ interface UnsealedMachineKeyMaterial {
   enclavePublicKeyJwk: JsonWebKey;
   coordinatorPrivateKeyJwk: JsonWebKey;
   coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-}
-
-interface PersistedWorkerSlotRow {
-  slot_index: number;
-  slot_json: string;
-  registration_entry_json: string;
-  grants_json: string;
-  sealed_vault_envelope_json: string | null;
-  worker_public_key_jwk_json: string | null;
-  context_json: string;
-  memories_json: string;
-  runs_json: string;
-  thinking_json: string;
-  actions_json: string;
-  traces_json: string;
-  proposals_json: string;
-  updated_at: string;
-}
-
-interface RuntimeSlotRecord {
-  slot: FleetWorkerSlot;
-  registrationEntry: WorkloadRegistrationEntry;
-  grants: Map<string, AuthorizedUserGrant>;
-  sealedVaultEnvelope?: SealedWorkerVaultEnvelope;
-  workerPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  context: WorkerContextRecord;
-  memories: WorkerMemoryRecord[];
-  runs: WorkerRunRecord[];
-  thinking: (WorkerThinkingRecord & { id: string })[];
-  actions: (WorkerActionRecord & { id: string })[];
-  traces: (WorkerTraceRecord & { id: string })[];
-  proposals: (WorkerProposalRecord & { id: string })[];
 }
 
 function ensureDir0700(dirPath: string): void {
@@ -504,9 +328,6 @@ export class WorkerMachineRuntime {
 
   private closed = false;
 
-  private readonly getSlotStmt: StatementSync;
-  private readonly listSlotsStmt: StatementSync;
-  private readonly upsertSlotStmt: StatementSync;
   private readonly upsertDelegatedSessionStmt: StatementSync;
   private readonly getDelegatedSessionStmt: StatementSync;
   private readonly deleteDelegatedSessionStmt: StatementSync;
@@ -566,22 +387,6 @@ export class WorkerMachineRuntime {
     const sqlitePath = join(this.dataDir, 'worker-state.sqlite');
     this.db = openSecureSqliteDatabase(sqlitePath, { secureDelete: false });
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS worker_slots (
-        slot_index INTEGER PRIMARY KEY,
-        slot_json TEXT NOT NULL,
-        registration_entry_json TEXT NOT NULL,
-        grants_json TEXT NOT NULL,
-        sealed_vault_envelope_json TEXT,
-        worker_public_key_jwk_json TEXT,
-        context_json TEXT NOT NULL,
-        memories_json TEXT NOT NULL,
-        runs_json TEXT NOT NULL,
-        thinking_json TEXT NOT NULL,
-        actions_json TEXT NOT NULL,
-        traces_json TEXT NOT NULL,
-        proposals_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS revoked_delegated_sessions (context_id TEXT PRIMARY KEY, grant_generation INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS delegated_dwn_sessions (
         context_id TEXT PRIMARY KEY,
@@ -592,29 +397,6 @@ export class WorkerMachineRuntime {
       );
     `);
 
-    this.getSlotStmt = this.db.prepare(`SELECT * FROM worker_slots WHERE slot_index = ?`);
-    this.listSlotsStmt = this.db.prepare(`SELECT * FROM worker_slots ORDER BY slot_index ASC`);
-    this.upsertSlotStmt = this.db.prepare(`
-      INSERT INTO worker_slots (
-        slot_index, slot_json, registration_entry_json, grants_json,
-        sealed_vault_envelope_json, worker_public_key_jwk_json,
-        context_json, memories_json, runs_json, thinking_json, actions_json, traces_json, proposals_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(slot_index) DO UPDATE SET
-        slot_json = excluded.slot_json,
-        registration_entry_json = excluded.registration_entry_json,
-        grants_json = excluded.grants_json,
-        sealed_vault_envelope_json = excluded.sealed_vault_envelope_json,
-        worker_public_key_jwk_json = excluded.worker_public_key_jwk_json,
-        context_json = excluded.context_json,
-        memories_json = excluded.memories_json,
-        runs_json = excluded.runs_json,
-        thinking_json = excluded.thinking_json,
-        actions_json = excluded.actions_json,
-        traces_json = excluded.traces_json,
-        proposals_json = excluded.proposals_json,
-        updated_at = excluded.updated_at
-    `);
     this.upsertDelegatedSessionStmt = this.db.prepare(`
       INSERT INTO delegated_dwn_sessions (
         context_id, grant_generation, allowed_protocols_json, sealed_envelope_json, updated_at
@@ -656,93 +438,6 @@ export class WorkerMachineRuntime {
       now: () => Date.parse(this.now()) || Date.now(),
     });
     return provider.issueAttestation(options);
-  }
-
-  private parseSlotRow(row: PersistedWorkerSlotRow): RuntimeSlotRecord {
-    return {
-      slot: JSON.parse(row.slot_json) as FleetWorkerSlot,
-      registrationEntry: JSON.parse(row.registration_entry_json) as WorkloadRegistrationEntry,
-      grants: new Map(JSON.parse(row.grants_json) as Array<[string, AuthorizedUserGrant]>),
-      sealedVaultEnvelope: row.sealed_vault_envelope_json
-        ? (JSON.parse(row.sealed_vault_envelope_json) as SealedWorkerVaultEnvelope)
-        : undefined,
-      workerPublicKeyJwk: row.worker_public_key_jwk_json
-        ? (JSON.parse(row.worker_public_key_jwk_json) as { kty: 'OKP'; crv: 'Ed25519'; x: string })
-        : undefined,
-      context: JSON.parse(row.context_json) as WorkerContextRecord,
-      memories: JSON.parse(row.memories_json) as WorkerMemoryRecord[],
-      runs: JSON.parse(row.runs_json) as WorkerRunRecord[],
-      thinking: JSON.parse(row.thinking_json) as (WorkerThinkingRecord & { id: string })[],
-      actions: JSON.parse(row.actions_json) as (WorkerActionRecord & { id: string })[],
-      traces: JSON.parse(row.traces_json) as (WorkerTraceRecord & { id: string })[],
-      proposals: JSON.parse(row.proposals_json) as (WorkerProposalRecord & { id: string })[],
-    };
-  }
-
-  private loadSlotRecord(slotIndex: number): RuntimeSlotRecord | undefined {
-    const row = this.getSlotStmt.get(slotIndex) as unknown as PersistedWorkerSlotRow | undefined;
-    return row ? this.parseSlotRow(row) : undefined;
-  }
-
-  private saveSlotRecord(rec: RuntimeSlotRecord): void {
-    const maxHistory = 200;
-    if (rec.runs.length > maxHistory) rec.runs.length = maxHistory;
-    if (rec.thinking.length > maxHistory) rec.thinking.length = maxHistory;
-    if (rec.actions.length > maxHistory) rec.actions.length = maxHistory;
-    if (rec.traces.length > maxHistory) rec.traces.length = maxHistory;
-    if (rec.memories.length > maxHistory) rec.memories.length = maxHistory;
-    if (rec.proposals.length > maxHistory) {
-      let resolvedKept = 0;
-      rec.proposals = rec.proposals.filter(prop => {
-        if (prop.status === 'pending') return true;
-        if (resolvedKept < maxHistory) {
-          resolvedKept += 1;
-          return true;
-        }
-        return false;
-      });
-    }
-    const nowMs = Date.parse(this.now()) || Date.now();
-    for (const [grantKey, grant] of rec.grants) {
-      if (Date.parse(grant.expiresAt) <= nowMs) {
-        rec.grants.delete(grantKey);
-      }
-    }
-    const ts = this.now();
-    this.upsertSlotStmt.run(
-      rec.slot.slotIndex,
-      JSON.stringify(rec.slot),
-      JSON.stringify(rec.registrationEntry),
-      JSON.stringify([...rec.grants.entries()]),
-      rec.sealedVaultEnvelope ? JSON.stringify(rec.sealedVaultEnvelope) : null,
-      rec.workerPublicKeyJwk ? JSON.stringify(rec.workerPublicKeyJwk) : null,
-      JSON.stringify(rec.context),
-      JSON.stringify(rec.memories),
-      JSON.stringify(rec.runs),
-      JSON.stringify(rec.thinking),
-      JSON.stringify(rec.actions),
-      JSON.stringify(rec.traces),
-      JSON.stringify(rec.proposals),
-      ts,
-    );
-  }
-
-  private toKeyFreeNodeState(rec: RuntimeSlotRecord): MachineWorkerNodeState {
-    const activeGrants = [...rec.grants.values()].map(({ dwnPermissionGrant: _rawGrant, ...safeGrant }) =>
-      structuredClone(safeGrant),
-    );
-    return {
-      slot: structuredClone(rec.slot),
-      registrationEntry: structuredClone(rec.registrationEntry),
-      activeGrants,
-      context: structuredClone(rec.context),
-      memories: structuredClone(rec.memories),
-      runs: structuredClone(rec.runs),
-      thinking: structuredClone(rec.thinking),
-      actions: structuredClone(rec.actions),
-      traces: structuredClone(rec.traces),
-      proposals: structuredClone(rec.proposals),
-    };
   }
 
   private mutateSession<T>(contextId: string, action: () => Promise<T>): Promise<T> {
@@ -924,11 +619,6 @@ export class WorkerMachineRuntime {
       displayName: `Account background service (${contextId})`,
       allowedProtocols,
       allowedMemoryScopes: [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-      allowedCapabilities: ['validator'],
-      fidesPolicy: {
-        allowWithPrivateDwnTaint: true,
-        taintAdded: ['private-dwn'],
-      },
       grantGeneration: Number(row.grant_generation),
       defaultTtlSeconds: 300,
       createdAt: unsealedSession.createdAt,
@@ -1227,63 +917,6 @@ export class WorkerMachineRuntime {
     }
   }
 
-  listSlots(): MachineWorkerNodeState[] {
-    const rows = this.listSlotsStmt.all() as unknown as PersistedWorkerSlotRow[];
-    return rows.map(r => this.toKeyFreeNodeState(this.parseSlotRow(r)));
-  }
-
-  async recordProposalVerdict(input: {
-    slotIndex: number;
-    proposalId: string;
-    verdict: 'accepted' | 'rejected';
-    committedRecordId?: string;
-    verifiedWorkerSignature?: boolean;
-  }): Promise<{ proposal: WorkerProposalRecord & { id: string }; node: MachineWorkerNodeState }> {
-    const rec = this.loadSlotRecord(input.slotIndex);
-    if (!rec) throw new Error(`No worker is registered in Lot #${input.slotIndex}.`);
-    const proposal = rec.proposals.find(p => p.id === input.proposalId || p.proposalId === input.proposalId);
-    if (!proposal) throw new Error(`Proposal ${input.proposalId} was not found in Lot #${input.slotIndex}.`);
-
-    if (input.verdict === 'accepted') {
-      if (input.verifiedWorkerSignature === false) {
-        throw new Error('Worker proposal signature verification failed.');
-      }
-      if (proposal.workerSignature && proposal.workerPublicKeyJwk) {
-        const valid = await verifyWorkerProposalSignature({
-          proposalId: proposal.proposalId,
-          runId: proposal.runId,
-          workerDid: proposal.workerDid,
-          slotIndex: proposal.slotIndex,
-          targetProtocol: proposal.targetProtocol,
-          targetPath: proposal.targetPath,
-          recordData: proposal.recordData,
-          workerSignature: proposal.workerSignature,
-          workerPublicKeyJwk: proposal.workerPublicKeyJwk,
-        });
-        if (!valid) {
-          throw new Error('Worker proposal signature verification failed.');
-        }
-      }
-    }
-
-    proposal.status = input.verdict;
-    proposal.verdictBy = this.ownerDid;
-    proposal.verdictAt = this.now();
-    if (input.committedRecordId) {
-      proposal.committedRecordId = input.committedRecordId;
-    }
-    const run = rec.runs.find(r => r.runId === proposal.runId);
-    if (run) {
-      run.status = input.verdict === 'accepted' ? 'accepted' : 'rejected';
-    }
-    rec.slot.status = rec.proposals.some(p => p.status === 'pending') ? 'proposal_ready' : 'idle';
-    this.saveSlotRecord(rec);
-    return {
-      proposal: structuredClone(proposal),
-      node: this.toKeyFreeNodeState(rec),
-    };
-  }
-
   purgeForgetSet(input: {
     recordIds: readonly string[];
     conversationIds?: readonly string[];
@@ -1293,35 +926,9 @@ export class WorkerMachineRuntime {
     const targetConvs = new Set((input.conversationIds ?? []).filter(Boolean));
     for (const convId of targetConvs) targetRecords.add(convId);
     this.backgroundDwn.forget([...targetRecords], input.jobIds ?? []);
-
-    const rows = this.listSlotsStmt.all() as unknown as PersistedWorkerSlotRow[];
-    let totalPurgedProposals = 0;
-    let totalPurgedMemories = 0;
-    let totalPurgedActions = 0;
-    let totalScrubbedContexts = 0;
-    const nodesSummary: WorkerNodePurgeSummary[] = [];
-
-    for (const row of rows) {
-      const rec = this.parseSlotRow(row);
-      const { summary, changed } = purgeWorkerNodeRecords(rec, rec.slot, targetRecords, targetConvs, this.now());
-      if (changed) {
-        totalPurgedProposals += summary.purgedProposals;
-        totalPurgedMemories += summary.purgedMemories;
-        totalPurgedActions += summary.purgedActions;
-        if (summary.scrubbedContext) totalScrubbedContexts++;
-        rec.slot.status = rec.proposals.some(p => p.status === 'pending') ? 'proposal_ready' : 'idle';
-        this.saveSlotRecord(rec);
-      }
-      nodesSummary.push(summary);
-    }
-
     return {
-      totalPurgedProposals,
-      totalPurgedMemories,
-      totalPurgedActions,
-      totalScrubbedContexts,
-      nodes: nodesSummary,
-      updatedNodes: this.listSlots(),
+      forgottenRecords: targetRecords.size,
+      forgottenJobs: (input.jobIds ?? []).length,
     };
   }
 

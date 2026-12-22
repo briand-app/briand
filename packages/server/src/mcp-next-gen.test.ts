@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { BRIAND_AGENT_SKILL_MD } from '@briand/shared/briand-skill';
@@ -28,8 +29,6 @@ import {
   signMrtrRequestState,
   verifyMrtrRequestState,
 } from './mcp/mcp-tasks.js';
-import { runLifecycleHook } from './mcp/hook-adapter.js';
-import { InMemoryHookStateStore } from './test-support/hook-state-stores.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
@@ -748,24 +747,38 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
 });
 
 test('Hook SessionStart falls back to coreContext when query-matched memories are empty', async () => {
-  const store = new InMemoryHookStateStore();
-  const mockMcp = {
-    supportsConfirmedRecall: () => true,
-    callTool: async () => ({
+  const dir = mkdtempSync(join(tmpdir(), 'briand-nextgen-hook-'));
+  try {
+    const pluginMod = await import(
+      resolve(fileURLToPath(new URL('../../..', import.meta.url)), 'plugins/claude-code/scripts/briand-hooks.mjs')
+    );
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'nextgen-hook',
+      authEpoch: 'e-core',
+      accessToken: 'tok-core',
+      ownerDid: 'did:dht:nextgen-hook-owner',
+      connectorEntryId: 'conn-core',
+      grantGeneration: 1,
+      scope: 'memory:read offline_access',
+    };
+    const callTool = async () => ({
       memories: [],
       coreContext: [{ id: 'core-1', kind: 'constraint', content: 'Always use TypeScript strict mode.' }],
-    }),
-  };
-  const started = await runLifecycleHook(
-    mockMcp,
-    { event: 'SessionStart', sessionId: 's-core-1' },
-    { stateStore: store },
-  );
-  assert.match(started.injectedContext ?? '', /Always use TypeScript strict mode\./);
-  const prompted = await runLifecycleHook(
-    mockMcp,
-    { event: 'UserPromptSubmit', sessionId: 's-core-1', prompt: 'hi' },
-    { stateStore: store },
-  );
-  assert.equal(prompted.injectedContext, undefined);
+    });
+    const started = await pluginMod.runHookFromPayload(
+      'SessionStart',
+      { session_id: 's-core-1' },
+      { stateDir: dir, auth, forceEnabled: true, callTool },
+    );
+    assert.match(started.injectedContext ?? '', /Always use TypeScript strict mode\./);
+    const prompted = await pluginMod.runHookFromPayload(
+      'UserPromptSubmit',
+      { session_id: 's-core-1', prompt: 'hi' },
+      { stateDir: dir, auth, forceEnabled: true, callTool },
+    );
+    assert.equal(prompted.injectedContext, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,26 +1,26 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DidDht } from '@enbox/dids';
-import { verifyWorkloadGrantProof } from './account-proof.js';
-import { FleetLedger, FleetQuotaError } from './fleet-ledger.js';
-import { WORKER_FLEET_PROTOCOL_URI } from '@briand/shared/worker-fleet-protocol';
+import { ACCOUNT_GRANT_PROTOCOL } from '@briand/shared/auth-contract';
 import { syntheticAccountGrant } from '@briand/shared/synthetic-account';
+import { verifyWorkloadGrantProof } from './account-proof.js';
+import { FleetLedger } from './fleet-ledger.js';
 
-describe('U2: Workload Account Proofs and Fleet Quota & Machine Ledger', () => {
-  it('verifies owner-signed workload grants to Worker DIDs on worker-fleet/v1', async () => {
+describe('Workload Account Proofs and Machine Ledger', () => {
+  it('verifies owner-signed account grants on the active protocol', async () => {
     const owner = await DidDht.create({ options: { publish: false } });
-    const worker = await DidDht.create({ options: { publish: false } });
+    const delegate = await DidDht.create({ options: { publish: false } });
     const expiresAt = Date.now() + 60_000;
-    const { grant } = await syntheticAccountGrant(worker.uri, {
+    const { grant } = await syntheticAccountGrant(delegate.uri, {
       owner,
       expiresAt,
-      protocol: WORKER_FLEET_PROTOCOL_URI,
+      protocol: ACCOUNT_GRANT_PROTOCOL,
     });
 
-    const verified = await verifyWorkloadGrantProof(grant, owner.uri, worker.uri);
+    const verified = await verifyWorkloadGrantProof(grant, owner.uri, delegate.uri);
     assert.equal(verified.ownerDid, owner.uri);
-    assert.equal(verified.granteeDid, worker.uri);
-    assert.equal(verified.protocol, WORKER_FLEET_PROTOCOL_URI);
+    assert.equal(verified.granteeDid, delegate.uri);
+    assert.equal(verified.protocol, ACCOUNT_GRANT_PROTOCOL);
     assert.equal(verified.expiresAt, expiresAt);
   });
 
@@ -30,41 +30,23 @@ describe('U2: Workload Account Proofs and Fleet Quota & Machine Ledger', () => {
     const accountId = 'did:dht:owner-fleet-1';
 
     const machine = ledger.ensureMachine(accountId);
-    assert.equal(machine.tier, 'starter');
+    assert.equal(machine.tier, 'standard');
     assert.equal(machine.status, 'suspended');
+    assert.equal(machine.tierSpec.cpus, 2);
+    assert.equal(machine.tierSpec.memoryMb, 2048);
+    assert.equal(machine.tierSpec.volumeGb, 2);
     assert.match(machine.coordinatorDid, /^did:dht:coordinator-/);
 
-    // Any number of legacy workers may run at once; there is no concurrency allowance.
-    for (let slot = 1; slot <= 6; slot++) {
-      ledger.registerWorker(accountId, {
-        slotIndex: slot,
-        workerDid: `did:dht:worker-${slot}`,
-        name: `Worker #${slot}`,
-        role: 'Data Processor',
-      });
-      ledger.setWorkerStatus(accountId, slot, 'running');
-    }
+    ledger.markMachineAwake(accountId);
     assert.equal(ledger.getMachine(accountId)?.status, 'running');
 
-    // Lot numbers stay bounded by the machine size.
-    assert.throws(
-      () =>
-        ledger.registerWorker(accountId, {
-          slotIndex: 21,
-          workerDid: 'did:dht:worker-21',
-          name: 'Worker #21',
-          role: 'Extra',
-        }),
-      (err: unknown) => err instanceof FleetQuotaError && err.code === 'MAX_LOTS_EXCEEDED',
-    );
-
-    // Compute time is still recorded...
+    // Compute time is recorded on suspend...
     clock += 30 * 60 * 1000;
     const suspended = ledger.markMachineSuspended(accountId);
     assert.equal(suspended.activeComputeSeconds, 1800);
     assert.equal(suspended.activeHours, 0.5);
 
-    // ...but even far past any former allowance, waking is never refused.
+    // ...and waking is never refused based on accumulated hours.
     ledger.markMachineAwake(accountId);
     clock += 2000 * 3600 * 1000;
     ledger.markMachineSuspended(accountId);

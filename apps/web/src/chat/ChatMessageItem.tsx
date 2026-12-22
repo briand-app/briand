@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { AnyTraceRecord, AssistantTurnTrace } from '@briand/shared/traces';
-import { stripDsmlMarkup } from '@briand/shared/worker-triggers';
+import { stripDsmlMarkup } from '@briand/shared/dsml';
 import type { Message } from '../api';
 import { AppBuildCard, CollectionApp, messageAppJobs } from '../apps/ContextApp';
 import { BriandMark } from '../shared/BriandMark';
@@ -23,7 +23,7 @@ import { CopyButton } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { ChatThinking } from './ChatThinking';
 import { InlineSaveReceipt } from './InlineSaveReceipt';
-import { MessageActions, MessageSources } from './MessageActions';
+import { MessageSources } from './MessageSources';
 import MessageAttachments from './MessageAttachments';
 
 /** GitHub-flavored markdown: tables, task lists and strikethrough in replies. */
@@ -283,17 +283,6 @@ export function ChatMessageItem({ app, message: raw }: { app: WorkspaceAppState;
             ownerDid={ownerDid}
             enabled={attachments.attachmentsAllowed}
             autoPreview={isAssistant}
-          />
-        )}
-        {m.actions && (
-          <MessageActions
-            actions={m.actions}
-            savedIds={data.approvedModuleActionIds}
-            savingId={data.approvingModuleActionId}
-            onSave={action => void data.approveAndSaveModuleAction(action)}
-            onEdit={data.editActionInData}
-            onReview={data.reviewActionInData}
-            onOpenInbox={() => nav.setWorkspaceView('inbox')}
           />
         )}
         {isAssistant && <MessageSources sources={m.sources} />}

@@ -4,7 +4,7 @@ import { isRecord } from '@briand/shared/record-schema';
 import { parseTemporalBound } from '@briand/shared/record-temporal';
 import { MAX_CAPTURE_BATCH_RECORDS } from '../capture/index.js';
 
-/** Canonical 15 user-facing MCP tools (excluding internal compatibility aliases). */
+/** Canonical 15 user-facing MCP tools. */
 export const CANONICAL_MCP_TOOL_NAMES = [
   'memory_recall',
   'memory_propose',
@@ -600,12 +600,12 @@ function hasForbiddenBinaryKey(obj: unknown): boolean {
 }
 
 /**
- * Shared request argument validation applied identically across MCP JSON-RPC (`tools/call`),
- * compatibility dispatch, and REST `/tools/:toolName` (OpenAPI) endpoints before execution.
+ * Shared request argument validation applied identically across MCP JSON-RPC (`tools/call`)
+ * and REST `/tools/:toolName` (OpenAPI) endpoints before execution.
  *
  * Uses Ajv compiled directly from `MCP_TOOL_INPUT_SCHEMAS` (the exact schemas advertised by
- * `tools/list`), preceded only by explicit security error codes, explicit legacy compatibility
- * branches, and followed by cross-field semantic checks.
+ * `tools/list`), preceded only by explicit security error codes and followed by cross-field
+ * semantic checks.
  */
 export function validateMcpToolArguments(
   toolName: string,
@@ -619,7 +619,7 @@ export function validateMcpToolArguments(
   }
   const args = (rawArgs ?? {}) as Record<string, unknown>;
 
-  // 1. Pre-schema security error codes & explicit legacy compatibility branches.
+  // 1. Pre-schema security error codes.
   if (toolName === 'memory_propose') {
     if (
       args.conversation !== undefined ||
@@ -637,7 +637,7 @@ export function validateMcpToolArguments(
   }
 
   if (toolName === 'record_prepare') {
-    if (hasForbiddenBinaryKey(args) || hasForbiddenBinaryKey(args.data)) {
+    if (hasForbiddenBinaryKey(args)) {
       return {
         ok: false,
         issue: {
@@ -661,92 +661,6 @@ export function validateMcpToolArguments(
         }
       }
     }
-    if (Array.isArray(args.records)) {
-      for (const row of args.records) {
-        if (hasForbiddenBinaryKey(row) || (isRecord(row) && hasForbiddenBinaryKey(row.data))) {
-          return {
-            ok: false,
-            issue: {
-              code: 'RAW_FILE_BYTES_FORBIDDEN',
-              message:
-                'Raw file bytes cannot be sent in MCP arguments. Pass an owner-approved selectionRef via fileLinks instead.',
-            },
-          };
-        }
-      }
-    }
-    // Explicit legacy compatibility branch: unadvertised single-record `data` or `records[]` inputs.
-    if (args.items === undefined && (args.data !== undefined || args.records !== undefined)) {
-      if (!nonEmptyString(args.idempotencyKey, 240)) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey.' } };
-      }
-      if (args.protocol !== undefined && !nonEmptyString(args.protocol, 1024)) {
-        return {
-          ok: false,
-          issue: { code: 'INVALID_ARGUMENTS', message: 'protocol must be a non-empty string up to 1024 characters.' },
-        };
-      }
-      if (args.path !== undefined && !nonEmptyString(args.path, 256)) {
-        return {
-          ok: false,
-          issue: { code: 'INVALID_ARGUMENTS', message: 'path must be a non-empty string up to 256 characters.' },
-        };
-      }
-      if (args.expectedVersion !== undefined && !nonEmptyString(args.expectedVersion, 256)) {
-        return {
-          ok: false,
-          issue: { code: 'INVALID_ARGUMENTS', message: 'expectedVersion must be a non-empty opaque handle.' },
-        };
-      }
-      if (args.sourceText !== undefined && (typeof args.sourceText !== 'string' || args.sourceText.length > 64_000)) {
-        return {
-          ok: false,
-          issue: { code: 'INVALID_ARGUMENTS', message: 'sourceText must be a string up to 64000 characters.' },
-        };
-      }
-      if (args.timeZone !== undefined && (typeof args.timeZone !== 'string' || args.timeZone.length > 64)) {
-        return {
-          ok: false,
-          issue: { code: 'INVALID_ARGUMENTS', message: 'timeZone must be a string up to 64 characters.' },
-        };
-      }
-      if (
-        args.parentContextId !== undefined &&
-        (typeof args.parentContextId !== 'string' || args.parentContextId.length > 600)
-      ) {
-        return {
-          ok: false,
-          issue: { code: 'INVALID_ARGUMENTS', message: 'parentContextId must be a string up to 600 characters.' },
-        };
-      }
-      return { ok: true, args };
-    }
-  }
-
-  if (toolName === 'module_install' && args.records !== undefined) {
-    // Explicit legacy compatibility branch: staging `records[]` through `module_install`.
-    if (!nonEmptyString(args.protocol, 1024)) {
-      return {
-        ok: false,
-        issue: { code: 'DIRECTORY_MODULE_REQUIRED', message: 'Choose an authored personal data module.' },
-      };
-    }
-    if (args.access !== undefined) {
-      return {
-        ok: false,
-        issue: {
-          code: 'INVALID_ARGUMENTS',
-          message: 'Do not combine access with records in module_install; use record_prepare to stage records.',
-        },
-      };
-    }
-    if (args.idempotencyKey !== undefined && !nonEmptyString(args.idempotencyKey, 240)) {
-      return {
-        ok: false,
-        issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey for module_install.' },
-      };
-    }
-    return { ok: true, args };
   }
 
   if (toolName === 'job_respond' && args.action === 'retry' && args.userConfirmed !== true) {
@@ -900,16 +814,6 @@ export function validateMcpToolArguments(
       return { ok: true, args };
     }
 
-    case 'record_get':
-      if (
-        !nonEmptyString(args.protocol, 1024) ||
-        !nonEmptyString(args.path, 256) ||
-        !nonEmptyString(args.recordId, 256)
-      ) {
-        return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide protocol, path, and recordId.' } };
-      }
-      return { ok: true, args };
-
     case 'record_prepare':
       if (!nonEmptyString(args.idempotencyKey, 240)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey.' } };
@@ -969,7 +873,6 @@ export function validateMcpToolArguments(
 
     case 'app_build':
     case 'app_publish':
-    case 'app_suggest':
       if (!nonEmptyString(args.idempotencyKey, 240)) {
         return { ok: false, issue: { code: 'INVALID_ARGUMENTS', message: 'Provide a stable idempotencyKey.' } };
       }

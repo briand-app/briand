@@ -3,9 +3,20 @@ import { BRIAND_AGENT_SKILL_MD, BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { ChevronDown, Copy, Download, LoaderCircle, Plug, ShieldCheck, Sparkles } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Download,
+  LoaderCircle,
+  Plug,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 import type { Memory } from '../api.js';
-import { confirmPreparedConnectorDraft, confirmStagedConnectorMemory, gatewayApi } from '../approval-service.js';
+import { confirmStagedConnectorMemory, dismissStagedConnectorMemory, gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { isConnectCancelledError } from '../error-text';
@@ -14,17 +25,16 @@ import { withApprovalReason } from '../wallet-approval';
 import { ConnectorCard } from './ConnectorCard';
 import { ConnectorEnrollForm } from './ConnectorEnrollForm';
 import { ConnectorQuickConnect } from './ConnectorQuickConnect';
-import { ConnectorReviewSection } from './ConnectorReviewSection';
 import { ConnectorSetupCard, CopyLabel } from './ConnectorSetupCard';
 import {
   type ConnectorConnectionBundle,
   type ConnectorReplacementImpact,
   type ConnectorsApiResponse,
-  type PreparedModuleDraft,
   type QuickConnectPreset,
   copyTextToClipboard,
   downloadMarkdownFile,
   formatProtocolLabel,
+  verifiedDomainLabel,
 } from './connector-helpers';
 
 function upsertConnector(
@@ -119,7 +129,6 @@ export function ConnectorPanel({
   const [connectors, setConnectors] = useState<ConnectorRegistrationEntry[]>([]);
   const [serverProposals, setServerProposals] = useState<Memory[]>([]);
   const [proposalIdMap, setProposalIdMap] = useState<Record<string, string>>({});
-  const [preparedDrafts, setPreparedDrafts] = useState<PreparedModuleDraft[]>([]);
   const [loading, setLoading] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [revokingModuleKey, setRevokingModuleKey] = useState<string | null>(null);
@@ -212,46 +221,17 @@ export function ConnectorPanel({
   }
 
   async function handleOpenConnectionSetup(conn: ConnectorRegistrationEntry, options?: { openUrl?: string }) {
-    const cached = connectionBundlesByClient[conn.clientId];
-    if (cached) {
-      setActiveConnection({ connector: conn, connection: cached });
-      const copied = await copyValue(`quick-${conn.clientId}`, cached.mcpUrl);
-      setSetupCopied(copied);
-      if (options?.openUrl && typeof window !== 'undefined') {
-        window.open(options.openUrl, '_blank', 'noopener,noreferrer');
-      }
+    const bundle = connectionBundlesByClient[conn.clientId] ?? publicSetup;
+    if (!bundle) {
+      setError('Connection setup details are not available yet. Try refreshing.');
+      return;
     }
-    setQuickBusyClientId(conn.clientId);
     setError('');
-    try {
-      const res = await gatewayApi<{
-        connector: ConnectorRegistrationEntry;
-        connection: ConnectorConnectionBundle;
-      }>(
-        `/connectors/${encodeURIComponent(conn.entryId)}/token`,
-        {
-          method: 'POST',
-          body: '{}',
-        },
-        ownerDid,
-      );
-      if (res.connection) {
-        setConnectionBundlesByClient(prev => ({
-          ...prev,
-          [res.connector.clientId]: res.connection,
-        }));
-        setActiveConnection({ connector: res.connector, connection: res.connection });
-        if (!cached) {
-          const copied = await copyValue(`quick-${conn.clientId}`, res.connection.mcpUrl);
-          setSetupCopied(copied);
-        }
-      }
-    } catch (err) {
-      if (!cached) {
-        setError(errorText(err));
-      }
-    } finally {
-      setQuickBusyClientId(null);
+    setActiveConnection({ connector: conn, connection: bundle });
+    const copied = await copyValue(`quick-${conn.clientId}`, bundle.baseMcpUrl || bundle.mcpUrl);
+    setSetupCopied(copied);
+    if (options?.openUrl && typeof window !== 'undefined') {
+      window.open(options.openUrl, '_blank', 'noopener,noreferrer');
     }
   }
 
@@ -260,14 +240,11 @@ export function ConnectorPanel({
       setConnectors([]);
       setServerProposals([]);
       setProposalIdMap({});
-      setPreparedDrafts([]);
       return;
     }
     setLoading(true);
     setError('');
     try {
-      // List connectors without minting bearer tokens on page load or SSE refreshes;
-      // setup links are minted on demand via POST /connectors/:entryId/token.
       const data = await gatewayApi<ConnectorsApiResponse>('/connectors');
       setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
       if (data.setup) setPublicSetup(data.setup);
@@ -295,9 +272,6 @@ export function ConnectorPanel({
         setProposalIdMap({});
         setServerProposals(Array.isArray(data.unreviewedProposals) ? data.unreviewedProposals : []);
       }
-      setPreparedDrafts(
-        Array.isArray(data.preparedDrafts) ? data.preparedDrafts.filter(d => d.status === 'pending') : [],
-      );
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -429,41 +403,8 @@ export function ConnectorPanel({
     setBusyItemId(suggestion.id);
     setError('');
     try {
-      await gatewayApi(`/connectors/proposals/${encodeURIComponent(proposalId)}/verdict`, {
-        method: 'POST',
-        body: JSON.stringify({ verdict: 'dismissed' }),
-      });
+      await dismissStagedConnectorMemory(proposalId);
       setServerProposals(prev => prev.filter(item => item.id !== suggestion.id));
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusyItemId(null);
-    }
-  }
-
-  async function handleSavePreparedDraft(draft: PreparedModuleDraft) {
-    setBusyItemId(draft.draftId);
-    setError('');
-    try {
-      await confirmPreparedConnectorDraft(draft);
-      setPreparedDrafts(prev => prev.filter(d => d.draftId !== draft.draftId));
-      onMemorySaved?.();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusyItemId(null);
-    }
-  }
-
-  async function handleDismissPreparedDraft(draft: PreparedModuleDraft) {
-    setBusyItemId(draft.draftId);
-    setError('');
-    try {
-      await gatewayApi(`/connectors/drafts/${encodeURIComponent(draft.draftId)}/verdict`, {
-        method: 'POST',
-        body: JSON.stringify({ verdict: 'dismissed' }),
-      });
-      setPreparedDrafts(prev => prev.filter(d => d.draftId !== draft.draftId));
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -535,18 +476,78 @@ export function ConnectorPanel({
         </div>
       ) : (
         <>
-          <ConnectorReviewSection
-            suggestions={combinedSuggestions}
-            memoryIds={memoryIds}
-            preparedDrafts={preparedDrafts}
-            busyItemId={busyItemId}
-            onConfirmMemory={onConfirmMemory}
-            onDismissMemory={onDismissMemory}
-            onConfirmServerProposal={s => void handleConfirmServerProposal(s)}
-            onDismissServerProposal={s => void handleDismissServerProposal(s)}
-            onSavePreparedDraft={d => void handleSavePreparedDraft(d)}
-            onDismissPreparedDraft={d => void handleDismissPreparedDraft(d)}
-          />
+          {combinedSuggestions.length > 0 && (
+            <section className="page-section" aria-labelledby="tool-review-heading">
+              <div className="section-heading">
+                <div>
+                  <h2 id="tool-review-heading">Suggestions awaiting review ({combinedSuggestions.length})</h2>
+                  <p>Nothing a tool suggests is saved until you confirm it.</p>
+                </div>
+              </div>
+              <div className="memory-list">
+                {combinedSuggestions.map(suggestion => {
+                  const toolName =
+                    suggestion.provenance?.displayName || suggestion.provenance?.clientId || 'Connected tool';
+                  const verifiedDomain = verifiedDomainLabel(suggestion.provenance?.verifiedOrigin);
+                  const isBrowserSynced = memoryIds.has(suggestion.id);
+                  const isItemBusy = busyItemId === suggestion.id;
+                  return (
+                    <article
+                      key={suggestion.id}
+                      className="memory-card needs-review"
+                      data-testid={`suggestion-card-${suggestion.id}`}
+                    >
+                      <div className="suggestion-source">
+                        {verifiedDomain ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
+                        <span>
+                          {verifiedDomain
+                            ? `Suggested from ${verifiedDomain} (verified)`
+                            : `Suggested from ${toolName} (unverified tool)`}
+                        </span>
+                      </div>
+                      <p>{suggestion.content}</p>
+                      <div className="memory-footer">
+                        <div className="memory-actions">
+                          {isBrowserSynced ? (
+                            <>
+                              <button
+                                type="button"
+                                className="memory-confirm-btn"
+                                onClick={() => onConfirmMemory(suggestion)}
+                              >
+                                <Check size={14} /> Confirm
+                              </button>
+                              <button type="button" onClick={() => onDismissMemory(suggestion)}>
+                                <Trash2 size={14} /> Dismiss
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="memory-confirm-btn"
+                                disabled={isItemBusy}
+                                onClick={() => void handleConfirmServerProposal(suggestion)}
+                              >
+                                {isItemBusy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />} Confirm
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isItemBusy}
+                                onClick={() => void handleDismissServerProposal(suggestion)}
+                              >
+                                <Trash2 size={14} /> Dismiss
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          )}
           <ConnectorQuickConnect
             publicSetup={publicSetup}
             activeConnectors={activeConnectors}

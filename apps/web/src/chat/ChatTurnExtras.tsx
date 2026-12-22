@@ -15,7 +15,7 @@ import { BriandMark } from '../shared/BriandMark';
 import { errorText, isEntitlementErrorCode } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { ChatThinking } from './ChatThinking';
-import { MessageSources } from './MessageActions';
+import { MessageSources } from './MessageSources';
 import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
 import type { FailedTurnState } from './types';
 

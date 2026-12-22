@@ -1,7 +1,7 @@
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
+import { TurnError } from '../../http-error.js';
 import { InferenceAuthenticationError, type InferenceAuth } from '../../inference-auth.js';
-import { TurnError } from '../../inference-turns.js';
 import { OAuthEnrollmentError } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
 import { createWalletConnectRoutes } from '../../wallet-oauth/wallet-connect-routes.js';
@@ -62,12 +62,10 @@ function mountWalletAndDiscoveryRoutes(
   };
   app.options('/.well-known/oauth-protected-resource', sendOAuthCorsPreflight);
   app.options('/.well-known/oauth-protected-resource/mcp', sendOAuthCorsPreflight);
-  app.options('/.well-known/oauth-protected-resource/mcp/c/:connectorToken', sendOAuthCorsPreflight);
   app.options('/.well-known/oauth-authorization-server', sendOAuthCorsPreflight);
   app.options('/.well-known/openid-configuration', sendOAuthCorsPreflight);
   app.get('/.well-known/oauth-protected-resource', sendProtectedResourceMeta);
   app.get('/.well-known/oauth-protected-resource/mcp', sendProtectedResourceMeta);
-  app.get('/.well-known/oauth-protected-resource/mcp/c/:connectorToken', sendProtectedResourceMeta);
 
   const sendAuthServerMeta = (req: Request, res: Response) => {
     http.setOAuthCorsHeaders(res);

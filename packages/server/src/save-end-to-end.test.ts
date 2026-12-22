@@ -1,17 +1,56 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DwnPermissionGrant } from '@enbox/agent';
-import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { findModule } from '@briand/shared/module-directory';
+import { findModule, type ModuleCaptureHints } from '@briand/shared/module-directory';
+import type { ProtocolBundle } from '@briand/shared/record-schema';
 import type { InferenceProvider } from './inference.js';
+import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
   inferenceResult,
   until,
 } from './test-support/background-workspace-harness.js';
+
+const PRIVATE_HOLDINGS_URI = 'https://private.example/modules/holdings/v1';
+const PRIVATE_HOLDING_SCHEMA_URI = `${PRIVATE_HOLDINGS_URI}/schemas/holding`;
+
+function createPrivateHoldingsBundle(capture?: ModuleCaptureHints): ProtocolBundle {
+  return {
+    id: 'private-holdings',
+    label: 'Private Holdings',
+    description: 'Private imported stock holdings fixture.',
+    source: 'imported',
+    ...(capture ? { capture } : {}),
+    definition: {
+      module: PRIVATE_HOLDINGS_URI,
+      published: false,
+      types: {
+        holding: {
+          schema: PRIVATE_HOLDING_SCHEMA_URI,
+          dataFormats: ['application/json'],
+          encryptionRequired: true,
+        },
+      },
+      structure: { holding: {} },
+    },
+    schemas: {
+      [PRIVATE_HOLDING_SCHEMA_URI]: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['symbol', 'status'],
+        properties: {
+          symbol: { type: 'string', minLength: 1 },
+          status: { type: 'string', enum: ['watching', 'holding', 'sold'] },
+          shares: { type: 'number', minimum: 0 },
+          notes: { type: 'string' },
+        },
+      },
+    },
+  };
+}
 
 /**
  * The save flow as it runs in production, minus Fly and HTTP: the gateway's workspace and job runner, the real
@@ -64,7 +103,7 @@ async function setup(name: string, inference?: InferenceProvider) {
 
 const holdings = (count: number) =>
   Array.from({ length: count }, (_unused, index) => ({
-    module: STOCKS_PROTOCOL_URI,
+    module: PRIVATE_HOLDINGS_URI,
     path: 'holding',
     data: { symbol: `EV${String.fromCharCode(65 + index)}`, status: 'holding', shares: index + 1 },
     excerpt: 'My holdings.',
@@ -76,6 +115,9 @@ test('saving nine reviewed records through the real worker runtime saves all nin
   const { owner, workspace, ledger } = s;
   try {
     // Holdings carry a sensitive field, so every one of them waits for the owner's review.
+    const imported = createPrivateHoldingsBundle({ sensitiveFields: ['shares'] });
+    await s.f.approveModule(imported, 'delete');
+    await s.sealSession([s.f.stockBundle, imported], ['read', 'write', 'delete']);
     await workspace.capture.upsertModule(
       owner,
       DATA_PROTOCOL_URI,
@@ -83,7 +125,7 @@ test('saving nine reviewed records through the real worker runtime saves all nin
       'private-stock-fixture',
       {
         key: 'private-stock-fixture',
-        value: { ...s.f.stockBundle, source: 'imported', capture: { sensitiveFields: ['shares'] } },
+        value: imported,
         updatedAt: new Date().toISOString(),
       },
       'import-private-stocks',
@@ -121,7 +163,7 @@ test('saving nine reviewed records through the real worker runtime saves all nin
       'succeeded',
       `the request ended ${settled.status}: ${settled.error?.code} ${settled.error?.message}`,
     );
-    const saved = (await workspace.capture.records(owner, STOCKS_PROTOCOL_URI, 'holding'))
+    const saved = (await workspace.capture.records(owner, PRIVATE_HOLDINGS_URI, 'holding'))
       .map(record => record.data.symbol)
       .sort();
     assert.deepEqual(saved, ['EVA', 'EVB', 'EVC', 'EVD', 'EVE', 'EVF', 'EVG', 'EVH', 'EVI']);
@@ -153,16 +195,16 @@ test('a worker told to prepare for suspension still answers the requests that fo
         setTimeout(() => reject(new Error(`The worker did not answer ${op.operation} within ${ms} ms.`)), ms).unref(),
       ),
     ]);
-  const query = { operation: 'query' as const, module: STOCKS_PROTOCOL_URI, path: 'holding' };
+  const query = { operation: 'query' as const, module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' };
   try {
     assert.equal(
       (
         await ask({
           operation: 'commit',
-          module: STOCKS_PROTOCOL_URI,
-          path: 'holding',
+          module: CANONICAL_STOCKS_PROTOCOL_URI,
+          path: 'watchlist',
           operationId: 'before-suspend',
-          data: { symbol: 'KEEP', status: 'watching' },
+          data: { name: 'KEEP' },
         })
       ).committed,
       true,
@@ -190,10 +232,10 @@ test('a worker told to prepare for suspension still answers the requests that fo
         ask({ operation: 'status' }),
         ask({
           operation: 'commit',
-          module: STOCKS_PROTOCOL_URI,
-          path: 'holding',
+          module: CANONICAL_STOCKS_PROTOCOL_URI,
+          path: 'watchlist',
           operationId: `during-suspend-${round}`,
-          data: { symbol: `RND${round}`, status: 'watching' },
+          data: { name: `RND${round}` },
         }),
       ];
       await Promise.all(crossing);
@@ -211,17 +253,17 @@ test('a worker holding a revoked session ahead of a valid one still reads and wr
   const { f, owner, sealSession } = env;
   const runtime = env.runtime!;
   const ask = (op: BackgroundDataOperation) => runtime.executeBackgroundData(op, Date.now() + 30_000);
-  const write = (symbol: string) =>
+  const write = (name: string) =>
     ask({
       operation: 'commit',
-      module: STOCKS_PROTOCOL_URI,
-      path: 'holding',
-      operationId: `two-sessions:${symbol}`,
-      data: { symbol, status: 'watching' },
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: `two-sessions:${name}`,
+      data: { name },
     });
-  const symbols = async () =>
-    (await ask({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' }))
-      .records!.map(record => record.data.symbol)
+  const names = async () =>
+    (await ask({ operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' }))
+      .records!.map(record => record.data.name)
       .sort();
   try {
     await sealSession();
@@ -232,14 +274,16 @@ test('a worker holding a revoked session ahead of a valid one still reads and wr
     const newest = f.sessionPayload;
     await sealSession();
     assert.equal((await write('TWO')).committed, true);
-    assert.deepEqual(await symbols(), ['ONE', 'TWO']);
+    assert.deepEqual(await names(), ['ONE', 'TWO']);
 
     // The owner revokes the newest session's permissions for this collection. The earlier session still has them.
     for (const grant of newest.delegateGrants
       .map(message => DwnPermissionGrant.parse(message))
       .filter(
         grant =>
-          grant.scope.interface === 'Records' && 'module' in grant.scope && grant.scope.module === STOCKS_PROTOCOL_URI,
+          grant.scope.interface === 'Records' &&
+          'module' in grant.scope &&
+          grant.scope.module === CANONICAL_STOCKS_PROTOCOL_URI,
       )) {
       await f.harness.agent.permissions.createRevocation({ author: owner, grant, store: true });
     }
@@ -263,11 +307,14 @@ test('a worker holding a revoked session ahead of a valid one still reads and wr
     assert.deepEqual(asked, [false], 'nothing was refused, so nothing was asked');
     // Reads learn the same way, once, for reading.
     asked.length = 0;
-    assert.deepEqual(await symbols(), ['FOUR', 'ONE', 'THREE', 'TWO']);
-    assert.deepEqual(await symbols(), ['FOUR', 'ONE', 'THREE', 'TWO']);
+    assert.deepEqual(await names(), ['FOUR', 'ONE', 'THREE', 'TWO']);
+    assert.deepEqual(await names(), ['FOUR', 'ONE', 'THREE', 'TWO']);
     assert.deepEqual(asked, [false, true, false]);
     // The access check agrees with what saving actually does.
-    assert.equal((await ask({ operation: 'check-access', module: STOCKS_PROTOCOL_URI, access: 'write' })).ready, true);
+    assert.equal(
+      (await ask({ operation: 'check-access', module: CANONICAL_STOCKS_PROTOCOL_URI, access: 'write' })).ready,
+      true,
+    );
     assert.equal((await write('FIVE')).committed, true);
 
     // When the earlier session loses the permission too, nothing stands, and the owner is asked for access.
@@ -275,7 +322,9 @@ test('a worker holding a revoked session ahead of a valid one still reads and wr
       .map(message => DwnPermissionGrant.parse(message))
       .filter(
         grant =>
-          grant.scope.interface === 'Records' && 'module' in grant.scope && grant.scope.module === STOCKS_PROTOCOL_URI,
+          grant.scope.interface === 'Records' &&
+          'module' in grant.scope &&
+          grant.scope.module === CANONICAL_STOCKS_PROTOCOL_URI,
       )) {
       await f.harness.agent.permissions.createRevocation({ author: owner, grant, store: true });
     }
@@ -284,7 +333,7 @@ test('a worker holding a revoked session ahead of a valid one still reads and wr
       (error: Error & { code?: string }) => error.code === 'BACKGROUND_PERMISSION_REQUIRED',
     );
     await assert.rejects(
-      ask({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' }),
+      ask({ operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' }),
       (error: Error & { code?: string }) => error.code === 'BACKGROUND_PERMISSION_REQUIRED',
     );
   } finally {
@@ -570,6 +619,9 @@ test('records saved side by side are not duplicated: two that are the same thing
   const s = await setup('lanes');
   const { owner, workspace, ledger } = s;
   try {
+    const imported = createPrivateHoldingsBundle({ identityFields: { holding: ['symbol'] } });
+    await s.f.approveModule(imported, 'delete');
+    await s.sealSession([s.f.stockBundle, imported], ['read', 'write', 'delete']);
     await workspace.capture.upsertModule(
       owner,
       DATA_PROTOCOL_URI,
@@ -577,13 +629,13 @@ test('records saved side by side are not duplicated: two that are the same thing
       'private-stock-fixture',
       {
         key: 'private-stock-fixture',
-        value: { ...s.f.stockBundle, source: 'imported' },
+        value: imported,
         updatedAt: new Date().toISOString(),
       },
       'import-private-stocks',
     );
     // The owner lets this collection save without asking, so records are written in the same pass that finds them.
-    await workspace.setPolicy(owner, STOCKS_PROTOCOL_URI, 'automatic', 'lanes-policy');
+    await workspace.setPolicy(owner, PRIVATE_HOLDINGS_URI, 'automatic', 'lanes-policy');
     workspace.start();
     // Six records in one request, one holding named three times.
     const text = 'Save these stocks.';
@@ -596,7 +648,7 @@ test('records saved side by side are not duplicated: two that are the same thing
         sourceId: 'lanes-request',
         text,
         candidates: ['AAA', 'BBB', 'AAA', 'CCC', 'DDD', 'AAA'].map(symbol => ({
-          module: STOCKS_PROTOCOL_URI,
+          module: PRIVATE_HOLDINGS_URI,
           path: 'holding',
           data: { symbol, status: 'watching' },
           excerpt: text,
@@ -611,7 +663,7 @@ test('records saved side by side are not duplicated: two that are the same thing
     );
     const done = ledger.get(owner, job.id);
     assert.equal(done.status, 'succeeded', `${done.status}: ${done.error?.code} ${done.error?.message}`);
-    const saved = (await workspace.capture.records(owner, STOCKS_PROTOCOL_URI, 'holding'))
+    const saved = (await workspace.capture.records(owner, PRIVATE_HOLDINGS_URI, 'holding'))
       .map(record => record.data.symbol)
       .sort();
     assert.deepEqual(saved, ['AAA', 'BBB', 'CCC', 'DDD'], 'the holding named three times is saved once');
@@ -621,7 +673,7 @@ test('records saved side by side are not duplicated: two that are the same thing
     assert.ok(s.load.peak > 1 && s.load.peak <= 4, `at most ${s.load.peak} requests at once`);
 
     // The same when the records wait for review first and are approved together.
-    await workspace.setPolicy(owner, STOCKS_PROTOCOL_URI, 'review', 'lanes-review-policy');
+    await workspace.setPolicy(owner, PRIVATE_HOLDINGS_URI, 'review', 'lanes-review-policy');
     const reviewed = workspace.submit(
       owner,
       'capture.records',
@@ -630,7 +682,7 @@ test('records saved side by side are not duplicated: two that are the same thing
         sourceId: 'lanes-reviewed',
         text,
         candidates: ['EEE', 'FFF', 'EEE'].map(symbol => ({
-          module: STOCKS_PROTOCOL_URI,
+          module: PRIVATE_HOLDINGS_URI,
           path: 'holding',
           data: { symbol, status: 'watching' },
           excerpt: text,
@@ -656,7 +708,9 @@ test('records saved side by side are not duplicated: two that are the same thing
     );
     assert.equal(ledger.get(owner, reviewed.id).status, 'succeeded', ledger.get(owner, reviewed.id).error?.message);
     assert.deepEqual(
-      (await workspace.capture.records(owner, STOCKS_PROTOCOL_URI, 'holding')).map(record => record.data.symbol).sort(),
+      (await workspace.capture.records(owner, PRIVATE_HOLDINGS_URI, 'holding'))
+        .map(record => record.data.symbol)
+        .sort(),
       ['AAA', 'BBB', 'CCC', 'DDD', 'EEE', 'FFF'],
     );
     assert.deepEqual(
@@ -674,6 +728,9 @@ test('one record stumbling while several are saved is tried again by itself; the
   const s = await setup('stumble');
   const { owner, workspace, ledger } = s;
   try {
+    const imported = createPrivateHoldingsBundle({ sensitiveFields: ['shares'] });
+    await s.f.approveModule(imported, 'delete');
+    await s.sealSession([s.f.stockBundle, imported], ['read', 'write', 'delete']);
     await workspace.capture.upsertModule(
       owner,
       DATA_PROTOCOL_URI,
@@ -681,7 +738,7 @@ test('one record stumbling while several are saved is tried again by itself; the
       'private-stock-fixture',
       {
         key: 'private-stock-fixture',
-        value: { ...s.f.stockBundle, source: 'imported', capture: { sensitiveFields: ['shares'] } },
+        value: imported,
         updatedAt: new Date().toISOString(),
       },
       'import-private-stocks',
@@ -701,7 +758,7 @@ test('one record stumbling while several are saved is tried again by itself; the
     s.trouble.stumble = op => {
       if (
         op.operation !== 'commit' ||
-        op.module !== STOCKS_PROTOCOL_URI ||
+        op.module !== PRIVATE_HOLDINGS_URI ||
         stumbled.size >= 2 ||
         stumbled.has(String(op.data.symbol))
       )
@@ -720,13 +777,15 @@ test('one record stumbling while several are saved is tried again by itself; the
     assert.equal(stumbled.size, 2, 'two writes stumbled');
     assert.equal(done.attempts, attemptsBefore + 1, 'saved in the one pass, without starting the request over');
     assert.deepEqual(
-      (await workspace.capture.records(owner, STOCKS_PROTOCOL_URI, 'holding')).map(record => record.data.symbol).sort(),
+      (await workspace.capture.records(owner, PRIVATE_HOLDINGS_URI, 'holding'))
+        .map(record => record.data.symbol)
+        .sort(),
       ['EVA', 'EVB', 'EVC', 'EVD', 'EVE', 'EVF', 'EVG', 'EVH', 'EVI'],
     );
 
     // A write that keeps failing still fails the attempt, and the request is retried as a whole, as before.
     s.trouble.stumble = op =>
-      op.operation === 'commit' && op.module === STOCKS_PROTOCOL_URI && op.data.symbol === 'ZZZ';
+      op.operation === 'commit' && op.module === PRIVATE_HOLDINGS_URI && op.data.symbol === 'ZZZ';
     const stuck = workspace.submit(
       owner,
       'capture.records',
@@ -736,7 +795,7 @@ test('one record stumbling while several are saved is tried again by itself; the
         text: 'My holdings.',
         candidates: [
           {
-            module: STOCKS_PROTOCOL_URI,
+            module: PRIVATE_HOLDINGS_URI,
             path: 'holding',
             data: { symbol: 'ZZZ', status: 'holding', shares: 1 },
             excerpt: 'My holdings.',
@@ -758,7 +817,7 @@ test('one record stumbling while several are saved is tried again by itself; the
       'the stuck request to be retried',
     );
     assert.ok(
-      !(await workspace.capture.records(owner, STOCKS_PROTOCOL_URI, 'holding')).some(
+      !(await workspace.capture.records(owner, PRIVATE_HOLDINGS_URI, 'holding')).some(
         record => record.data.symbol === 'ZZZ',
       ),
     );

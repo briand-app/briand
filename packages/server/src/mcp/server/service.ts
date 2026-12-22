@@ -13,15 +13,6 @@ import { detectCredentialLeak, type MemoryKind, type MemoryRecord, normalizeSlot
 import { moduleTitle } from '@briand/shared/module-directory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import {
-  CallToolRequestSchema,
-  GetPromptRequestSchema,
-  ListPromptsRequestSchema,
-  ListResourcesRequestSchema,
-  ListToolsRequestSchema,
-  ReadResourceRequestSchema,
-} from '@modelcontextprotocol/sdk/types.js';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
 import { BackgroundJobError } from '../../background-jobs.js';
 import { EntitlementError } from '../../entitlement-ledger.js';
@@ -29,7 +20,7 @@ import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { withUsageScope } from '../../usage-meter.js';
 import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
 import type { McpTaskView } from '../mcp-tasks.js';
-import { recordCitationUrl, resultText } from '../presentation.js';
+import { recordCitationUrl } from '../presentation.js';
 import { isCrdtDeltaPath, OpaqueCursorStore } from '../record-cursor.js';
 import { validateMcpToolArguments } from '../tool-contracts.js';
 import { dispatchMcpTool } from '../tools/index.js';
@@ -37,21 +28,13 @@ import { issueMemoryVersionHandle, issueRecordVersionHandle } from '../version-h
 import { cancelTask, getTask, updateTask } from './jobs.js';
 import { buildInitializeInstructions } from './profile.js';
 import { getPrompt, listPrompts, listResources, readResource } from './resources.js';
-import {
-  ENBOX_MCP_SERVER_INSTRUCTIONS,
-  LOCAL_MCP_SERVER_INSTRUCTIONS,
-  listVisibleMcpTools,
-  TOOL_REQUIRED_SCOPE,
-  UI_CARD_TOOLS,
-  WRITE_RATE_LIMITED_TOOLS,
-} from './tool-definitions.js';
+import { listVisibleMcpTools, TOOL_REQUIRED_SCOPE, WRITE_RATE_LIMITED_TOOLS } from './tool-definitions.js';
 import {
   JEV_PROMPT_INJECTION_RE,
-  MCP_RESULT_META,
   type McpConnectorOrigin,
-  type McpRecordCursorPayload,
+  type McpModuleRecordPageState,
   type McpServerContext,
-  type McpSessionCursorPayload,
+  type McpSessionsPageState,
   type McpToolCallOptions,
   MemoryMcpError,
   type MemoryMcpServerOptions,
@@ -74,8 +57,8 @@ const MODULE_URI_ALIASES: Readonly<Record<string, string>> = {
 export class MemoryMcpServer implements McpServerContext {
   readonly now: () => number;
   readonly versionSecret: string;
-  readonly recordCursors: OpaqueCursorStore<McpRecordCursorPayload>;
-  readonly sessionCursors: OpaqueCursorStore<McpSessionCursorPayload>;
+  readonly recordCursors: OpaqueCursorStore<McpModuleRecordPageState>;
+  readonly sessionCursors: OpaqueCursorStore<McpSessionsPageState>;
   readonly proposalIdempotency = new Map<string, { record: MemoryRecord; payloadDigest: string }>();
   readonly batchIdempotency = new Map<string, { payloadDigest: string; result: Record<string, unknown> }>();
   readonly profileHintCache = new Map<string, { value: McpConnectedProfile | null; expiresAt: number }>();
@@ -183,54 +166,14 @@ export class MemoryMcpServer implements McpServerContext {
     return tokenScopes ?? entryScopes;
   }
 
-  /** Returns true when this server's backing store holds owner-confirmed memories eligible for recall. */
-  supportsConfirmedRecall(): boolean {
-    if (this.options.store.supportsConfirmedRecall === false) return false;
-    return true;
-  }
-
-  /** Derives the exact set of supported tools in local stdio mode from actual backing-store capabilities. */
-  localSupportedTools(): ReadonlySet<string> | undefined {
-    if (!this.options.localMode) return undefined;
-    const supported = new Set<string>(['memory_propose', 'protocol_list']);
-    if (this.supportsConfirmedRecall()) supported.add('memory_recall');
-    if (this.options.store.upsertSession) supported.add('conversation_sync');
-    if (this.options.store.listSessions || this.options.store.querySessionsPage) supported.add('session_search');
-    if (
-      this.options.store.listModuleRecords ||
-      this.options.store.getModuleRecord ||
-      this.options.store.listLiveModuleRecords ||
-      this.options.store.queryLiveModuleRecordsPage
-    ) {
-      supported.add('record_search');
-    }
-    if (this.options.store.stagePreparedRecord && this.options.localReviewAvailable === true) {
-      supported.add('record_prepare');
-    }
-    if (supported.has('memory_recall') || supported.has('session_search') || supported.has('record_search')) {
-      supported.add('search');
-      supported.add('fetch');
-    }
-    return supported;
-  }
-
   /** Returns the advertised tools visible for this server's capabilities and the caller's scopes. */
   listTools(options?: { grantedScopes?: readonly string[] }) {
     const entry =
       typeof this.options.connectorEntry === 'function' ? this.options.connectorEntry() : this.options.connectorEntry;
-    const tools = listVisibleMcpTools({
+    return listVisibleMcpTools({
       grantedScopes: this.resolveEffectiveScopes(entry, options?.grantedScopes),
       background: Boolean(this.options.background),
     });
-    const localAllowed = this.localSupportedTools();
-    if (!localAllowed) return tools;
-    return tools
-      .filter(tool => localAllowed.has(tool.name))
-      .map(tool => {
-        // Strip interactive card metadata in local stdio mode (no remote card host).
-        const { _meta: _omitMeta, ...clean } = tool as typeof tool & { _meta?: unknown };
-        return clean;
-      });
   }
 
   /** Returns the MCP Prompts visible for this server's capabilities and the caller's scopes. */
@@ -530,16 +473,8 @@ export class MemoryMcpServer implements McpServerContext {
     options: McpToolCallOptions = {},
   ): Promise<Record<string, unknown>> {
     const entry = await this.attestCall(options.expectedGrantGeneration);
-    const localAllowed = this.localSupportedTools();
-    if (localAllowed && !localAllowed.has(name)) {
-      throw new MemoryMcpError(
-        `Tool "${name}" is not available in local SQLite draft mode. Connect to the remote Briand OAuth MCP server for wallet-backed operations.`,
-        400,
-        'UNSUPPORTED_OPERATION',
-      );
-    }
     const effectiveScopes = this.resolveEffectiveScopes(entry, options.grantedScopes);
-    const isJobTool = name === 'job_status' || name === 'job_respond' || name === 'job_cancel' || name === 'job_answer';
+    const isJobTool = name === 'job_status' || name === 'job_respond';
     if (effectiveScopes !== undefined) {
       const required = TOOL_REQUIRED_SCOPE[name];
       if (!required) {
@@ -555,7 +490,7 @@ export class MemoryMcpServer implements McpServerContext {
         );
       }
       if (isJobTool) {
-        const isAnswer = name === 'job_answer' || (name === 'job_respond' && args.action === 'answer');
+        const isAnswer = name === 'job_respond' && args.action === 'answer';
         if (isAnswer && !effectiveScopes.includes('apps:manage')) {
           throw new MemoryMcpError(
             formatInsufficientScopeMessage('apps:manage', effectiveScopes, 'Answering app-builder clarifications'),
@@ -585,65 +520,10 @@ export class MemoryMcpServer implements McpServerContext {
       {
         entry,
         effectiveScopes,
-        localAllowed,
         signal: options.signal,
       },
       args,
     );
-  }
-
-  /** Creates a standard `@modelcontextprotocol/sdk` Server bound to this `MemoryMcpServer`. */
-  createSdkServer(): Server {
-    const sdk = new Server(
-      { name: 'briand-mcp', title: 'Briand', version: '2.0.0' },
-      {
-        capabilities: {
-          tools: { listChanged: false },
-          prompts: { listChanged: false },
-          resources: {},
-        },
-        instructions: this.options.localMode ? LOCAL_MCP_SERVER_INSTRUCTIONS : ENBOX_MCP_SERVER_INSTRUCTIONS,
-      },
-    );
-
-    sdk.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: this.listTools().map(t => ({ ...t })),
-    }));
-
-    sdk.setRequestHandler(ListPromptsRequestSchema, async () => ({
-      prompts: this.listPrompts(),
-    }));
-
-    sdk.setRequestHandler(GetPromptRequestSchema, async req =>
-      this.getPrompt(req.params.name, req.params.arguments as Record<string, unknown> | undefined),
-    );
-
-    sdk.setRequestHandler(ListResourcesRequestSchema, async () => ({
-      resources: this.listResources(),
-    }));
-
-    sdk.setRequestHandler(ReadResourceRequestSchema, async req => this.readResource(req.params.uri));
-
-    sdk.setRequestHandler(CallToolRequestSchema, async req => {
-      try {
-        const out = await this.callTool(req.params.name, (req.params.arguments as Record<string, unknown>) ?? {});
-        const resultMeta = (out as Record<symbol, unknown>)[MCP_RESULT_META];
-        return {
-          content: [{ type: 'text', text: resultText(out, { uiCard: UI_CARD_TOOLS.has(req.params.name) }) }],
-          structuredContent: out,
-          ...(resultMeta && typeof resultMeta === 'object' ? { _meta: resultMeta as Record<string, unknown> } : {}),
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'MCP tool execution failed.';
-        return {
-          isError: true,
-          content: [{ type: 'text', text: message }],
-          structuredContent: { error: err instanceof MemoryMcpError ? err.code : 'tool_error', message },
-        };
-      }
-    });
-
-    return sdk;
   }
 }
 
@@ -664,11 +544,6 @@ export async function createDefaultLocalConnectorEntry(input: {
     displayName: input.displayName || input.clientId,
     allowedProtocols: input.allowedProtocols ?? [ASSISTANT_PROTOCOL_URI],
     allowedMemoryScopes: [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-    allowedCapabilities: ['inference', 'validator'],
-    fidesPolicy: {
-      allowWithPrivateDwnTaint: true,
-      taintAdded: ['untrusted-external'],
-    },
     grantGeneration: 1,
     defaultTtlSeconds: 300,
     createdAt: nowIso,

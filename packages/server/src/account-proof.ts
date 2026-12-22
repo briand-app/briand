@@ -8,9 +8,8 @@ import {
   type DataEncodedRecordsWriteMessage,
 } from '@enbox/dwn-sdk-js';
 import { ACCOUNT_GRANT_PROTOCOL, serializeAccountGrant } from '@briand/shared/auth-contract';
-import { WORKER_FLEET_PROTOCOL_URI } from '@briand/shared/worker-fleet-protocol';
 
-export const WORKLOAD_GRANT_PROTOCOLS: readonly string[] = [ACCOUNT_GRANT_PROTOCOL, WORKER_FLEET_PROTOCOL_URI];
+export const WORKLOAD_GRANT_PROTOCOLS: readonly string[] = [ACCOUNT_GRANT_PROTOCOL];
 
 export class AccountProofError extends Error {
   constructor() {

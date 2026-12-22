@@ -6,7 +6,7 @@ import type { PersonalApp } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import type { InferenceProvider } from './inference.js';
 import { detectAppPromptCapabilities, planningModule, validateAppWorkflow } from './microapp-planning.js';
-import { MicroAppService } from './microapp-service.js';
+import { MicroAppService } from './microapps/index.js';
 import {
   createMicroAppTestEnv,
   minimalAppTsx,

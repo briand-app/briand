@@ -51,11 +51,10 @@ import {
   type ModuleDefinition,
 } from '@enbox/dwn-sdk-js';
 import { ProfileDefinition } from '@enbox/modules';
-import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
+import { PROFILE_PROTOCOL_URI, stripModuleAgentGuidance } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { canonicalJson as sharedCanonicalJson } from '@briand/shared/record-schema';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 
 export const CONNECT_VERIFICATION_ATTEMPTS = 5;

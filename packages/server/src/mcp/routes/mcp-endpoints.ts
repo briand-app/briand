@@ -6,7 +6,7 @@ import { listVisibleMcpTools } from '../mcp-server.js';
 import { CANONICAL_MCP_TOOL_NAMES } from '../tool-contracts.js';
 import { buildClaudeDesktopBundleZip } from './bundles.js';
 import type { McpRequestDispatcher } from './mcp-dispatch.js';
-import { buildOpenApiSpecForConnector, buildPublicOpenApiSpec } from './openapi.js';
+import { buildPublicOpenApiSpec } from './openapi.js';
 import type { RemoteMcpBridgeRegistry, RemoteMcpRouterOptions } from './registry.js';
 import { buildMcpServerCard, extractBearerOnly, type McpHttpContext, resolveSafeBaseUrl } from './shared.js';
 
@@ -18,9 +18,9 @@ interface McpEndpointsDeps {
   dispatchMcpRequest: McpRequestDispatcher;
 }
 
-function sendDesktopBundleZip(res: Response, ext: 'dxt' | 'mcpb', zipBuf: Buffer): Response {
+function sendDesktopBundleZip(res: Response, zipBuf: Buffer): Response {
   res.setHeader('Content-Type', 'application/octet-stream');
-  res.setHeader('Content-Disposition', `attachment; filename="briand.${ext}"`);
+  res.setHeader('Content-Disposition', 'attachment; filename="briand.mcpb"');
   res.setHeader('Content-Length', String(zipBuf.length));
   return res.status(200).send(zipBuf);
 }
@@ -51,11 +51,9 @@ async function invokeAuthenticatedRestTool(
     toolName: string;
     baseUrl: string;
     signal: AbortSignal;
-    onVerified?: (entry: Parameters<McpHttpContext['recordLegacyHit']>[0]) => void;
   },
 ): Promise<Response> {
   const { claims, connectorEntry } = await deps.oauthIssuer.verifyAccessToken(input.token, `${input.baseUrl}/mcp`);
-  input.onVerified?.(connectorEntry);
   deps.http.checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
   deps.http.checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
   const mcpServer = await deps.registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
@@ -176,159 +174,7 @@ function mountPublicMcpEndpoints(
     if (!http.applyMcpCorsAndCheckOrigin(req, res)) return rejectDisallowedOrigin(res);
     http.checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
     const visibleTools = listVisibleMcpTools({ background: Boolean(options.background) });
-    return sendDesktopBundleZip(res, 'mcpb', buildClaudeDesktopBundleZip(baseUrl, 'mcpb', visibleTools));
-  });
-}
-
-function mountLegacyConnectorMcpEndpoints(
-  app: express.Express,
-  deps: McpEndpointsDeps,
-  handleMcpOptions: express.RequestHandler,
-) {
-  const { options, oauthIssuer, http, dispatchMcpRequest } = deps;
-
-  // Personal Pre-Authenticated MCP URLs & ChatGPT OpenAPI Action Endpoints (/mcp/c/:connectorToken)
-  // Usage is measured per UTC day and per connector entry (never logging token or URL path).
-  app.options('/mcp/c/:connectorToken', handleMcpOptions);
-  app.options('/mcp/c/:connectorToken/openapi.json', handleMcpOptions);
-  app.options('/mcp/c/:connectorToken/tools/:toolName', handleMcpOptions);
-
-  app.get('/mcp/c/:connectorToken', async (req, res) => {
-    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    if (!http.applyMcpCorsAndCheckOrigin(req, res)) return rejectDisallowedOrigin(res);
-    let recorded = false;
-    try {
-      http.checkMcpRateLimit(`mcp-c-get:${req.ip || 'unknown'}`, 600);
-      const token = String(req.params.connectorToken || '').trim();
-      const verified = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
-      http.recordLegacyHit(verified.connectorEntry, 'mcp');
-      recorded = true;
-      res.setHeader('Allow', 'POST, DELETE, OPTIONS');
-      return res.status(405).json({
-        error: 'method_not_allowed',
-        error_description: 'SSE GET stream is not used; send JSON-RPC requests via POST.',
-      });
-    } catch (err) {
-      if (!recorded) http.recordLegacyHit(undefined, 'mcp');
-      return http.sendMcpErrorResponse(req, res, err, baseUrl, 'Invalid or revoked connector URL.');
-    }
-  });
-
-  app.delete('/mcp/c/:connectorToken', async (req, res) => {
-    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    if (!http.applyMcpCorsAndCheckOrigin(req, res)) return rejectDisallowedOrigin(res);
-    try {
-      const token = String(req.params.connectorToken || '').trim();
-      const verified = token ? await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`) : undefined;
-      http.recordLegacyHit(verified?.connectorEntry, 'mcp');
-    } catch {
-      http.recordLegacyHit(undefined, 'mcp');
-    }
-    return res.status(204).end();
-  });
-
-  app.post('/mcp/c/:connectorToken', http.mcpJsonMiddleware, async (req, res) => {
-    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    let recorded = false;
-    try {
-      http.checkMcpRateLimit(`mcp-c:${req.ip || 'unknown'}`, 600);
-      const token = String(req.params.connectorToken || '').trim();
-      return await dispatchMcpRequest(req, res, token, baseUrl, {
-        onVerified: entry => {
-          http.recordLegacyHit(entry, 'mcp');
-          recorded = true;
-        },
-      });
-    } catch (err) {
-      if (!recorded) http.recordLegacyHit(undefined, 'mcp');
-      return http.sendMcpErrorResponse(req, res, err, baseUrl);
-    }
-  });
-
-  app.get('/mcp/c/:connectorToken/openapi.json', async (req, res) => {
-    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    if (!http.applyMcpCorsAndCheckOrigin(req, res)) return rejectDisallowedOrigin(res);
-    let recorded = false;
-    try {
-      http.checkMcpRateLimit(`mcp-openapi:${req.ip || 'unknown'}`, 60);
-      const token = String(req.params.connectorToken || '').trim();
-      const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
-      http.recordLegacyHit(connectorEntry, 'openapi');
-      recorded = true;
-      const grantedScopes = String(claims.scope || '')
-        .split(/\s+/)
-        .filter(Boolean);
-      return res.json(
-        buildOpenApiSpecForConnector(baseUrl, token, connectorEntry, {
-          grantedScopes,
-          background: Boolean(options.background),
-        }),
-      );
-    } catch (err) {
-      if (!recorded) http.recordLegacyHit(undefined, 'openapi');
-      return http.sendMcpErrorResponse(req, res, err, baseUrl, 'Invalid or revoked connector OpenAPI URL.');
-    }
-  });
-
-  const serveClaudeDesktopBundle = async (req: Request, res: Response, ext: 'dxt' | 'mcpb') => {
-    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    if (!http.applyMcpCorsAndCheckOrigin(req, res)) return rejectDisallowedOrigin(res);
-    let recorded = false;
-    try {
-      http.checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
-      const token = String(req.params.connectorToken || '').trim();
-      const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
-      http.recordLegacyHit(connectorEntry, 'bundle');
-      recorded = true;
-      const grantedScopes = String(claims.scope || '')
-        .split(/\s+/)
-        .filter(Boolean);
-      const visibleTools = listVisibleMcpTools({
-        grantedScopes,
-        background: Boolean(options.background),
-      });
-      // Never embed personal bearer tokens inside downloaded desktop archives.
-      return sendDesktopBundleZip(res, ext, buildClaudeDesktopBundleZip(baseUrl, ext, visibleTools));
-    } catch (err) {
-      if (!recorded) http.recordLegacyHit(undefined, 'bundle');
-      return http.sendMcpErrorResponse(req, res, err, baseUrl, 'Invalid or revoked connector bundle URL.');
-    }
-  };
-
-  app.get('/mcp/c/:connectorToken/briand.dxt', (req, res) => void serveClaudeDesktopBundle(req, res, 'dxt'));
-  app.get('/mcp/c/:connectorToken/briand.mcpb', (req, res) => void serveClaudeDesktopBundle(req, res, 'mcpb'));
-  app.get('/mcp/c/:connectorToken/enbox.dxt', (req, res) => void serveClaudeDesktopBundle(req, res, 'dxt'));
-  app.get('/mcp/c/:connectorToken/enbox.mcpb', (req, res) => void serveClaudeDesktopBundle(req, res, 'mcpb'));
-
-  app.post('/mcp/c/:connectorToken/tools/:toolName', http.mcpJsonMiddleware, async (req, res) => {
-    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    if (!http.applyMcpCorsAndCheckOrigin(req, res)) return rejectDisallowedOrigin(res);
-    const controller = new AbortController();
-    const onClose = () => {
-      if (!res.writableEnded) controller.abort();
-    };
-    res.on('close', onClose);
-    let recorded = false;
-    try {
-      http.checkMcpRateLimit(`mcp-tool:${req.ip || 'unknown'}`, 600);
-      const token = String(req.params.connectorToken || '').trim();
-      const toolName = String(req.params.toolName || '').trim();
-      return await invokeAuthenticatedRestTool(deps, req, res, {
-        token,
-        toolName,
-        baseUrl,
-        signal: controller.signal,
-        onVerified: entry => {
-          http.recordLegacyHit(entry, 'tool');
-          recorded = true;
-        },
-      });
-    } catch (err) {
-      if (!recorded) http.recordLegacyHit(undefined, 'tool');
-      return http.sendMcpErrorResponse(req, res, err, baseUrl, 'Tool execution failed.');
-    } finally {
-      res.off('close', onClose);
-    }
+    return sendDesktopBundleZip(res, buildClaudeDesktopBundleZip(baseUrl, visibleTools));
   });
 }
 
@@ -340,5 +186,7 @@ export function mountMcpEndpoints(app: express.Express, deps: McpEndpointsDeps):
     return res.status(204).end();
   };
   mountPublicMcpEndpoints(app, deps, handleMcpOptions);
-  mountLegacyConnectorMcpEndpoints(app, deps, handleMcpOptions);
+  app.all('/mcp/{*path}', (_req, res) =>
+    res.status(404).json({ error: 'not_found', error_description: 'MCP endpoint not found.' }),
+  );
 }

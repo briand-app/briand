@@ -43,8 +43,6 @@ function makeEntry(overrides: Partial<import('@briand/shared/capability-contract
     allowedProtocols: [ASSISTANT_PROTOCOL_URI, TASKS_URI, STOCKS_URI, NOTEBOOK_PROTOCOL_URI],
     moduleAccess: { [TASKS_URI]: 'read' as const, [STOCKS_URI]: 'read' as const },
     allowedMemoryScopes: ['fact', 'preference', 'decision', 'constraint', 'session'] as const,
-    allowedCapabilities: ['inference'] as const,
-    fidesPolicy: { allowWithPrivateDwnTaint: true, taintAdded: ['untrusted-external'] as const },
     grantGeneration: 1,
     defaultTtlSeconds: 300,
     createdAt: '2026-12-18T00:00:00.000Z',

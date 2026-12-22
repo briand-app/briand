@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, Check, Clock, ExternalLink, Flag, LoaderCircle, RefreshCw, Square } from 'lucide-react';
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobStatus } from '@briand/shared/background-jobs';
 import { ApiError, type Memory } from '../api';
+import type { ServerStagedConnectorProposal } from '../approval-service';
 import { backgroundApi, browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { verifiedDomainLabel } from '../connectors/connector-helpers';
 import { useBackgroundJobs } from '../use-background-jobs';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
 import { ModuleProposalCard } from '../data/ModuleProposalCard';
@@ -65,8 +67,9 @@ export default function BackgroundActivityPanel({
   memories = [],
   onConfirmMemory,
   onDismissMemory,
-  legacy,
-  legacyOpen,
+  connectorProposals = [],
+  onConfirmConnectorProposal,
+  onDismissConnectorProposal,
   jobId,
   receiptId,
 }: {
@@ -82,8 +85,10 @@ export default function BackgroundActivityPanel({
   /** Suggested memories awaiting a decision. */ memories?: Memory[];
   onConfirmMemory?(memory: Memory): Promise<void>;
   onDismissMemory?(memory: Memory): Promise<void>;
-  legacy?: ReactNode;
-  legacyOpen?: boolean;
+  /** Server-staged memory proposals from connected MCP tools (`memory:propose`). */
+  connectorProposals?: ServerStagedConnectorProposal[];
+  onConfirmConnectorProposal?(proposal: ServerStagedConnectorProposal): Promise<void>;
+  onDismissConnectorProposal?(proposal: ServerStagedConnectorProposal): Promise<void>;
   jobId?: string;
   receiptId?: string;
 }) {
@@ -173,11 +178,6 @@ export default function BackgroundActivityPanel({
       void loadFocusedReceipt();
     });
   }, [receiptId, connected, ownerDid, loadFocusedReceipt]);
-  // Opens automatically when items arrive and stays open while the user works through them.
-  const [legacyExpanded, setLegacyExpanded] = useState(!!legacyOpen);
-  useEffect(() => {
-    if (legacyOpen) setLegacyExpanded(true);
-  }, [legacyOpen]);
   const act = async (key: string, work: () => Promise<unknown>) => {
     setBusy(key);
     setError('');
@@ -503,7 +503,7 @@ export default function BackgroundActivityPanel({
     !actionable.length &&
     !recentVisible.length &&
     !jobError &&
-    (!!jobId || (!reviews.length && !memories.length && !legacyOpen));
+    (!!jobId || (!reviews.length && !memories.length && !connectorProposals.length));
   return (
     <section className="background-page" aria-label="Background activity">
       <header className="background-heading">
@@ -566,12 +566,58 @@ export default function BackgroundActivityPanel({
               <p>{jobId ? 'Loading request…' : 'Loading your inbox…'}</p>
             </div>
           )}
-          {(reviews.length > 0 || (!jobId && memories.length > 0)) && (
+          {(reviews.length > 0 || (!jobId && (memories.length > 0 || connectorProposals.length > 0))) && (
             <section className="review-section">
               <h2>Needs your review</h2>
               {reviewRequests(reviews).map(group => (
                 <ReviewRequest key={group[0].jobId} reviews={group} onDecided={decided} />
               ))}
+              {!jobId &&
+                connectorProposals.map(proposal => {
+                  const domain = verifiedDomainLabel(proposal.memory.provenance?.verifiedOrigin);
+                  const toolName =
+                    proposal.memory.provenance?.displayName || proposal.memory.provenance?.clientId || 'Connected tool';
+                  return (
+                    <article
+                      className="capture-review-card"
+                      key={proposal.proposalId}
+                      data-testid={`inbox-connector-proposal-${proposal.proposalId}`}
+                    >
+                      <div>
+                        <span className="background-status">
+                          {domain
+                            ? `Suggested memory · ${toolName} (${domain})`
+                            : `Suggested memory · ${toolName} (unverified)`}
+                        </span>
+                        <p>{proposal.memory.content}</p>
+                      </div>
+                      <div className="review-actions">
+                        <button
+                          className="button primary"
+                          disabled={!!busy}
+                          onClick={() =>
+                            void act(proposal.proposalId, async () => {
+                              await onConfirmConnectorProposal?.(proposal);
+                            })
+                          }
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          className="button secondary"
+                          disabled={!!busy}
+                          onClick={() =>
+                            void act(proposal.proposalId, async () => {
+                              await onDismissConnectorProposal?.(proposal);
+                            })
+                          }
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
               {!jobId &&
                 memories.map(memory => (
                   <article className="capture-review-card" key={memory.id}>
@@ -678,16 +724,6 @@ export default function BackgroundActivityPanel({
             <details className="legacy-review">
               <summary>Activity log ({activityLogJobs.length})</summary>
               <div className="background-job-list">{activityLogJobs.slice(0, 40).map(renderJob)}</div>
-            </details>
-          )}
-          {!jobId && legacy && legacyOpen && (
-            <details
-              className="legacy-review"
-              open={legacyExpanded}
-              onToggle={event => setLegacyExpanded(event.currentTarget.open)}
-            >
-              <summary>From connected tools and earlier sessions</summary>
-              {legacy}
             </details>
           )}
         </>

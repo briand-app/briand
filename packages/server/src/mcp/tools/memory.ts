@@ -315,12 +315,6 @@ async function commitPreparedMemoryProposal(
     status: 'staged-unreviewed',
     deduplicated: false,
     jevOfflineQuarantined: prepared.offlineQuarantined,
-    ...(ctx.options.localMode
-      ? {
-          storageScope: 'local-draft-only',
-          message: 'Saved as a local draft in SQLite (remains local; not yet reviewed in your Enbox wallet).',
-        }
-      : {}),
     memory: normalizeMemoryRecord(created),
   };
 }

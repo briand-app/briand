@@ -2,13 +2,12 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DwnInterface, DwnPermissionGrant } from '@enbox/agent';
-import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { AttachmentProtocol, ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { CANONICAL_STOCKS_PROTOCOL_URI, createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { BrowserDataClient } from '@briand/web/enbox-client';
 
 test('nothing is asked of the DWN before a request: a lost permission is learned from the DWN refusing it', async () => {
@@ -70,25 +69,25 @@ test('nothing is asked of the DWN before a request: a lost permission is learned
     acquire,
     resolveBundle: async () => f.stockBundle,
   });
-  const query = { operation: 'query' as const, module: STOCKS_PROTOCOL_URI, path: 'holding' };
-  const write = (symbol: string) => ({
+  const query = { operation: 'query' as const, module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' };
+  const write = (name: string) => ({
     operation: 'commit' as const,
-    module: STOCKS_PROTOCOL_URI,
-    path: 'holding',
-    operationId: `refusal:${symbol}`,
-    data: { symbol, status: 'watching' },
+    module: CANONICAL_STOCKS_PROTOCOL_URI,
+    path: 'watchlist',
+    operationId: `refusal:${name}`,
+    data: { name },
   });
-  const symbols = async () => (await store.execute(query)).records!.map(record => record.data.symbol).sort();
+  const names = async () => (await store.execute(query)).records!.map(record => record.data.name).sort();
   try {
     // Reads, writes and the status check go straight to the request.
     assert.equal((await store.execute(write('ONE'))).committed, true);
-    assert.deepEqual(await symbols(), ['ONE']);
+    assert.deepEqual(await names(), ['ONE']);
     assert.equal((await store.execute({ operation: 'status' })).ready, true);
     assert.deepEqual(asked, [false, false, false]);
     // The one operation whose purpose is to ask, asks.
     asked.length = 0;
     assert.equal(
-      (await store.execute({ operation: 'check-access', module: STOCKS_PROTOCOL_URI, access: 'read' })).ready,
+      (await store.execute({ operation: 'check-access', module: CANONICAL_STOCKS_PROTOCOL_URI, access: 'read' })).ready,
       true,
     );
     assert.deepEqual(asked, [true]);
@@ -96,7 +95,7 @@ test('nothing is asked of the DWN before a request: a lost permission is learned
     // The DWN refuses a read. Only now is it asked which session still stands, and the read is made again.
     asked.length = 0;
     refuse = 'read';
-    assert.deepEqual(await symbols(), ['ONE']);
+    assert.deepEqual(await names(), ['ONE']);
     assert.deepEqual(asked, [false, true]);
     // When no session stands, the DWN's refusal is what the caller is told, and the owner is asked for access.
     asked.length = 0;
@@ -115,7 +114,7 @@ test('nothing is asked of the DWN before a request: a lost permission is learned
     standing = true;
     assert.equal((await store.execute(write('TWO'))).committed, true);
     assert.deepEqual(asked, [false, true]);
-    assert.deepEqual(await symbols(), ['ONE', 'TWO']);
+    assert.deepEqual(await names(), ['ONE', 'TWO']);
     // With no session standing, the write is refused and nothing is written.
     asked.length = 0;
     refuse = 'write';
@@ -127,7 +126,7 @@ test('nothing is asked of the DWN before a request: a lost permission is learned
     );
     assert.deepEqual(asked, [false, true]);
     standing = true;
-    assert.deepEqual(await symbols(), ['ONE', 'TWO'], 'nothing was written');
+    assert.deepEqual(await names(), ['ONE', 'TWO'], 'nothing was written');
   } finally {
     store.close();
     await f.close();
@@ -146,10 +145,10 @@ test('background writes use real encrypted DWN records and reconcile a lost ackn
   try {
     const op = {
       operation: 'commit' as const,
-      module: STOCKS_PROTOCOL_URI,
-      path: 'holding',
-      operationId: 'capture:message-1:stock',
-      data: { symbol: 'EXAMPLE', status: 'watching' },
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: 'capture:message-1:watchlist',
+      data: { name: 'EXAMPLE' },
     };
     f.loseNextWriteAcknowledgement();
     await assert.rejects(store.execute(op));
@@ -161,14 +160,14 @@ test('background writes use real encrypted DWN records and reconcile a lost ackn
     assert.equal(receipt.recordId?.startsWith('dwn-auto-'), false);
     const repeat = await store.execute(op);
     assert.equal(repeat.recordId, receipt.recordId);
-    const query = await store.execute({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' });
+    const query = await store.execute({ operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' });
     assert.equal(query.records?.length, 1);
     assert.deepEqual(query.records?.[0].data, op.data);
     const remote = await f.ownerEnbox.dwn.records.read({ filter: { recordId: receipt.recordId } });
     assert.ok(remote.record?.encryption, 'Actual remote record must be encrypted');
-    await assert.rejects(store.execute({ ...op, data: { symbol: 'CHANGED', status: 'watching' } }), /different data/);
+    await assert.rejects(store.execute({ ...op, data: { name: 'CHANGED' } }), /different data/);
     await assert.rejects(
-      store.execute({ ...op, operationId: 'bad-schema', data: { symbol: 'INVALID' } }),
+      store.execute({ ...op, operationId: 'bad-schema', data: { description: 'Missing required name' } }),
       /module schema/,
     );
     await assert.rejects(
@@ -185,24 +184,28 @@ test('background writes use real encrypted DWN records and reconcile a lost ackn
       operationId: 'update:message-2',
       recordId: receipt.recordId,
       expectedDataCid: receipt.dataCid,
-      data: { symbol: 'EXAMPLE', status: 'watching', notes: 'Follow earnings' },
+      data: { name: 'EXAMPLE', notes: 'Follow earnings' },
     });
     assert.equal(update.recordId, receipt.recordId);
-    const updated = await store.execute({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' });
+    const updated = await store.execute({
+      operation: 'query',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+    });
     assert.equal(updated.records?.length, 1);
     assert.equal(updated.records?.[0].data.notes, 'Follow earnings');
     const { enbox } = await f.acquire();
     const { grant } = await enbox.agent.permissions.getPermissionForRequest({
       connectedDid: f.owner.did.uri,
       delegateDid: enbox.delegateDid!,
-      module: STOCKS_PROTOCOL_URI,
-      modulePath: 'holding',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      modulePath: 'watchlist',
       delegate: true,
       messageType: DwnInterface.RecordsWrite,
     });
     await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant, store: true });
     await assert.rejects(
-      store.execute({ ...op, operationId: 'after-revocation', data: { symbol: 'REVOKED', status: 'watching' } }),
+      store.execute({ ...op, operationId: 'after-revocation', data: { name: 'REVOKED' } }),
       /revoked|expired|grant|permission/i,
     );
   } finally {
@@ -280,10 +283,10 @@ test('the approved browser delegate is sealed to the worker without another wall
         await runtime.executeBackgroundData(
           {
             operation: 'commit',
-            module: STOCKS_PROTOCOL_URI,
-            path: 'holding',
+            module: CANONICAL_STOCKS_PROTOCOL_URI,
+            path: 'watchlist',
             operationId: 'single-approval-save',
-            data: { symbol: 'ONE', status: 'watching' },
+            data: { name: 'ONE' },
           },
           Date.now() + 30000,
         )
@@ -291,12 +294,12 @@ test('the approved browser delegate is sealed to the worker without another wall
       true,
     );
     const saved = await runtime.executeBackgroundData(
-      { operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' },
+      { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
       Date.now() + 30000,
     );
     assert.deepEqual(
       saved.records?.map(record => record.data),
-      [{ symbol: 'ONE', status: 'watching' }],
+      [{ name: 'ONE' }],
       'The exported browser signer must also decrypt the encrypted records it writes.',
     );
     const legacyPayload = {
@@ -323,11 +326,11 @@ test('the approved browser delegate is sealed to the worker without another wall
     assert.deepEqual(
       (
         await runtime.executeBackgroundData(
-          { operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' },
+          { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
           Date.now() + 30000,
         )
       ).records?.map(record => record.data),
-      [{ symbol: 'ONE', status: 'watching' }],
+      [{ name: 'ONE' }],
       'Already-enrolled signing-only exports recover without another approval.',
     );
     assert.equal(walletCalls, 0);
@@ -365,13 +368,13 @@ test('a new browser connection keeps earlier module grants and stopping work cle
       envelope: first,
     });
     await f.renew();
-    const scopes = f.allowedModules.filter(uri => uri !== STOCKS_PROTOCOL_URI);
+    const scopes = f.allowedModules.filter(uri => uri !== CANONICAL_STOCKS_PROTOCOL_URI);
     const next = {
       ...f.sessionPayload,
       scopeProtocols: scopes,
       delegateGrants: f.sessionPayload.delegateGrants.filter(message => {
         const grant = DwnPermissionGrant.parse(message);
-        return !('module' in grant.scope) || grant.scope.module !== STOCKS_PROTOCOL_URI;
+        return !('module' in grant.scope) || grant.scope.module !== CANONICAL_STOCKS_PROTOCOL_URI;
       }),
     };
     const second = await sealDelegatedSessionForMachine({
@@ -392,7 +395,7 @@ test('a new browser connection keeps earlier module grants and stopping work cle
     runtime = new WorkerMachineRuntime(options);
     assert.ok(
       (await runtime.executeBackgroundData({ operation: 'status' }, Date.now() + 30000)).modules?.includes(
-        STOCKS_PROTOCOL_URI,
+        CANONICAL_STOCKS_PROTOCOL_URI,
       ),
     );
     assert.equal(
@@ -400,10 +403,10 @@ test('a new browser connection keeps earlier module grants and stopping work cle
         await runtime.executeBackgroundData(
           {
             operation: 'commit',
-            module: STOCKS_PROTOCOL_URI,
-            path: 'holding',
+            module: CANONICAL_STOCKS_PROTOCOL_URI,
+            path: 'watchlist',
             operationId: 'preserved-approval',
-            data: { symbol: 'KEPT', status: 'watching' },
+            data: { name: 'KEPT' },
           },
           Date.now() + 30000,
         )
@@ -416,17 +419,17 @@ test('a new browser connection keeps earlier module grants and stopping work cle
         grant =>
           grant.scope.interface === 'Records' &&
           grant.scope.method === 'Write' &&
-          grant.scope.module === STOCKS_PROTOCOL_URI,
+          grant.scope.module === CANONICAL_STOCKS_PROTOCOL_URI,
       )!;
     await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant, store: true });
     await assert.rejects(
       runtime.executeBackgroundData(
         {
           operation: 'commit',
-          module: STOCKS_PROTOCOL_URI,
-          path: 'holding',
+          module: CANONICAL_STOCKS_PROTOCOL_URI,
+          path: 'watchlist',
           operationId: 'revoked-previous-approval',
-          data: { symbol: 'BLOCKED', status: 'watching' },
+          data: { name: 'BLOCKED' },
         },
         Date.now() + 30000,
       ),
@@ -436,7 +439,7 @@ test('a new browser connection keeps earlier module grants and stopping work cle
     assert.ok(
       (
         await runtime.executeBackgroundData(
-          { operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' },
+          { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
           Date.now() + 30000,
         )
       ).records!.length >= 1,
@@ -447,13 +450,13 @@ test('a new browser connection keeps earlier module grants and stopping work cle
         grant =>
           grant.scope.interface === 'Records' &&
           ['Query', 'Read'].includes(grant.scope.method) &&
-          grant.scope.module === STOCKS_PROTOCOL_URI,
+          grant.scope.module === CANONICAL_STOCKS_PROTOCOL_URI,
       )) {
       await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant: read, store: true });
     }
     await assert.rejects(
       runtime.executeBackgroundData(
-        { operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' },
+        { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
         Date.now() + 30000,
       ),
       // This wording is the store's report of the DWN's own refusal, not of a check made beforehand.
@@ -516,15 +519,14 @@ test('an account worker restores its sealed background delegate after restart wi
     const result = await runtime.executeBackgroundData(
       {
         operation: 'commit',
-        module: STOCKS_PROTOCOL_URI,
-        path: 'holding',
+        module: CANONICAL_STOCKS_PROTOCOL_URI,
+        path: 'watchlist',
         operationId: 'after-worker-restart',
-        data: { symbol: 'RESTART', status: 'watching' },
+        data: { name: 'RESTART' },
       },
       Date.now() + 30_000,
     );
     assert.equal(result.committed, true);
-    assert.deepEqual(runtime.listSlots(), []);
     await runtime.evictDelegatedReadSession(BACKGROUND_CONTEXT_ID);
     await runtime.close();
     runtime = new WorkerMachineRuntime(options);
@@ -539,7 +541,7 @@ test('an account worker restores its sealed background delegate after restart wi
     );
     await assert.rejects(
       runtime.executeBackgroundData(
-        { operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' },
+        { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
         Date.now() + 30_000,
       ),
       /missing or superseded|revoked or replaced/,
@@ -562,11 +564,11 @@ test('a prepared encrypted write can reconcile after explicit grant renewal, whi
   try {
     const operation = {
       operation: 'commit' as const,
-      module: STOCKS_PROTOCOL_URI,
-      path: 'holding',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
       operationId: 'prepared-before-renewal',
       sourceJobId: 'job-renewal',
-      data: { symbol: 'RENEWED', status: 'watching' },
+      data: { name: 'RENEWED' },
     };
     f.loseNextWriteBeforeAdmission();
     await assert.rejects(store.execute(operation), /before remote admission/);
@@ -574,8 +576,8 @@ test('a prepared encrypted write can reconcile after explicit grant renewal, whi
     const { grant } = await enbox.agent.permissions.getPermissionForRequest({
       connectedDid: f.owner.did.uri,
       delegateDid: enbox.delegateDid!,
-      module: STOCKS_PROTOCOL_URI,
-      modulePath: 'holding',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      modulePath: 'watchlist',
       delegate: true,
       messageType: DwnInterface.RecordsWrite,
     });
@@ -587,7 +589,8 @@ test('a prepared encrypted write can reconcile after explicit grant renewal, whi
     const committed = await store.execute(operation);
     assert.equal(committed.committed, true);
     assert.equal(
-      (await store.execute({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' })).records?.length,
+      (await store.execute({ operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' })).records
+        ?.length,
       1,
     );
     store.forget([], ['job-renewal']);

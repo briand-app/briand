@@ -7,7 +7,7 @@ import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import type { InferenceProvider } from './inference.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';
-import { APP_REPAIR_INSTRUCTIONS, buildAppRepairInstructions, MicroAppService } from './microapp-service.js';
+import { APP_REPAIR_INSTRUCTIONS, buildAppRepairInstructions, MicroAppService } from './microapps/index.js';
 import {
   createMicroAppTestEnv,
   minimalAppSource,

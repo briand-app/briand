@@ -1303,10 +1303,6 @@ export class MicroAppArtifactStore {
       lotRootDir: buildRoot,
       workDir,
       vaultDir: join(buildRoot, 'vault'),
-      socketDir: join(buildRoot, 'sockets'),
-      coordinatorSocketPath: join(buildRoot, 'sockets', 'coordinator.sock'),
-      dwnSocketPath: join(buildRoot, 'sockets', 'dwn.sock'),
-      capabilitySocketPath: join(buildRoot, 'sockets', 'capability.sock'),
     };
     await mkdir(join(workDir, 'src'), { recursive: true, mode: 0o700 });
     const templateDir = this.options.templateDir ?? MICROAPP_TEMPLATE_DIR;

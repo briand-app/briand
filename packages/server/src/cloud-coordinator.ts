@@ -4,31 +4,13 @@ import { createHash, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  buildCoordinatorSpiffeId,
-  buildWorkerSpiffeId,
-  STANDARD_CAPABILITIES,
-  verifyWorkerProposalSignature,
-  type CapabilityId,
-  type ConnectorRegistrationEntry,
-  type SealedMachineDelegatedSessionEnvelope,
-  type WorkloadRegistrationEntry,
-} from '@briand/shared/capability-contract';
-import type { FleetTierId } from '@briand/shared/fleet-tiers';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 import type {
-  PendingWorkerProposal,
-  WorkerActionRecord,
-  WorkerContextRecord,
-  WorkerMemoryRecord,
-  WorkerProposalRecord,
-  WorkerRunRecord,
-  WorkerThinkingRecord,
-  WorkerTraceRecord,
-} from '@briand/shared/worker-node-protocol';
-import { isIncompleteOrToolMarkupWorkerOutput } from '@briand/shared/worker-triggers';
-import { FleetLedger, type FleetMachineState, type FleetWorkerSlot } from './fleet-ledger.js';
+  ConnectorRegistrationEntry,
+  SealedMachineDelegatedSessionEnvelope,
+} from '@briand/shared/capability-contract';
+import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
+import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
+import { FleetLedger, type FleetMachineState, type MachineStatus } from './fleet-ledger.js';
 import type { MachineProvisioner, ProvisionedMachine } from './machine-provisioner.js';
 import { loadOrCreateGatewaySigningKey } from './gateway-signing-key.js';
 import {
@@ -41,36 +23,31 @@ import type {
   MachineDelegatedReadResult,
 } from './mcp/delegated-dwn-store.js';
 import { MemoryMcpError } from './mcp/mcp-server.js';
-import { redactProtectedSecrets, expandProtectedSecrets } from './policy.js';
 import type { EnclaveDelegatedSessionBridge, SealedDelegatePayload } from './wallet-oauth/workload-sealer.js';
-import { purgeWorkerNodeRecords, type WorkerNodePurgeSummary } from './worker-machine-runtime.js';
 import type { UseBwrapMode } from './worker-sandbox.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-runner.js';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts';
 
-export interface WorkerNodeDwnState {
-  slot: FleetWorkerSlot;
-  registrationEntry?: WorkloadRegistrationEntry;
-  context: WorkerContextRecord;
-  memories: WorkerMemoryRecord[];
-  runs: WorkerRunRecord[];
-  thinking: (WorkerThinkingRecord & { id: string })[];
-  actions: (WorkerActionRecord & { id: string })[];
-  traces: (WorkerTraceRecord & { id: string })[];
-  proposals: (WorkerProposalRecord & { id: string })[];
-}
-
-export interface ConnectorManagementDelegate {
-  listConnectors(accountId: string): ConnectorRegistrationEntry[];
-  revokeConnector(accountId: string, clientIdOrEntryId: string): ConnectorRegistrationEntry;
+export interface MachineStatusView {
+  machineId: string;
+  volumeId: string;
+  region: string;
+  state: 'suspended' | 'awake';
+  status: MachineStatus;
+  vcpus: number;
+  memoryMb: number;
+  volumeGb: number;
+  enclavePublicKeyJwk?: JsonWebKey;
+  coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
+  enclaveAttestation?: EnclaveAttestationDocument;
+  updatedAt?: string;
 }
 
 export interface CloudCoordinatorOptions {
   fleetLedger: FleetLedger;
   provisioner?: MachineProvisioner;
-  protectedValues?: string[];
   lotsRootDir?: string;
   defaultDwnEndpoints?: string[];
   idleTimeoutMs?: number;
@@ -79,7 +56,6 @@ export interface CloudCoordinatorOptions {
     privateKey: CryptoKey;
     publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   };
-  connectorDelegate?: ConnectorManagementDelegate;
   useBwrap?: UseBwrapMode;
   bwrapBinary?: string;
   dwnSessionPoolOptions?: LocalWorkerMachineProvisionerOptions['dwnSessionPoolOptions'];
@@ -95,8 +71,6 @@ export interface CloudCoordinatorOptions {
   onJobDiagnostic?: (event: JobDiagnosticEvent) => void;
   now?: () => string;
 }
-
-type KeyFreeMirrorSnapshot = Omit<WorkerNodeDwnState, 'slot'>;
 
 /** Durable queue kinds for operations delivered to a worker machine on its next wake. */
 const MACHINE_OP_DELEGATED_SESSION = 'delegated-session';
@@ -119,9 +93,6 @@ interface GatewaySigningKeys {
   privateKey: CryptoKey;
   publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
 }
-
-const DEFAULT_ALLOWED_CAPABILITIES: CapabilityId[] = Object.keys(STANDARD_CAPABILITIES) as CapabilityId[];
-const DEFAULT_ALLOWED_PROTOCOLS: string[] = [ASSISTANT_PROTOCOL_URI];
 
 /**
  * Associates an ephemeral local machine root directory with a `FleetLedger` instance when
@@ -197,11 +168,9 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   readonly fleetLedger: FleetLedger;
   readonly provisioner: MachineProvisioner;
   private readonly ownsProvisioner: boolean;
-  private readonly protectedValues: string[];
   private readonly lotsRootDir: string;
   private readonly defaultDwnEndpoints: string[];
   private readonly idleTimeoutMs: number;
-  private readonly connectorDelegate?: ConnectorManagementDelegate;
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeouts: { check: number; data: number; build: number };
   private readonly slowOperationMs: number;
@@ -226,7 +195,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
   constructor(options: CloudCoordinatorOptions) {
     this.fleetLedger = options.fleetLedger;
-    this.protectedValues = expandProtectedSecrets(options.protectedValues ?? []);
     this.lotsRootDir = options.lotsRootDir ?? resolveDefaultLotsRootDir(options.fleetLedger);
     this.triggerMasterSecret = resolveDefaultTriggerMasterSecret(options.fleetLedger, options.oauthMasterKey);
     this.jobs = new BackgroundJobLedger({
@@ -245,7 +213,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     this.idleTimeoutMs =
       options.idleTimeoutMs ??
       (typeof options.idleTimeoutSeconds === 'number' ? options.idleTimeoutSeconds * 1000 : 60_000);
-    this.connectorDelegate = options.connectorDelegate;
     this.fetchImpl = options.fetchImpl ?? fetch;
     // Checks normally answer in seconds, but a machine fresh from a cold start has been seen to take most of a
     // minute, and a slow answer is better than a false alarm. Reads and writes reach the owner's DWN and can take
@@ -287,10 +254,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
         () => {},
       );
     }
-  }
-
-  private ownerHash(accountId: string): string {
-    return createHash('sha256').update(accountId).digest('hex').slice(0, 24);
   }
 
   /** Resolves once the Gateway signing key is loaded. */
@@ -448,148 +411,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     return keys.publicKeyJwk;
   }
 
-  private redactSecrets(text: string): string {
-    return redactProtectedSecrets(text, this.protectedValues);
-  }
-
-  private buildDefaultRegistrationEntry(
-    slot: FleetWorkerSlot,
-    allowedCapabilities: CapabilityId[] = DEFAULT_ALLOWED_CAPABILITIES,
-    allowedProtocols: string[] = DEFAULT_ALLOWED_PROTOCOLS,
-  ): WorkloadRegistrationEntry {
-    const ownerHash = this.ownerHash(slot.accountId);
-    const parentSpiffeId = buildCoordinatorSpiffeId(ownerHash, 'coordinator');
-    const spiffeId = buildWorkerSpiffeId(ownerHash, slot.slotIndex, slot.workerDid);
-    const padded = String(slot.slotIndex).padStart(2, '0');
-    const ts = this.now();
-    return {
-      entryId: `spire-entry-lot-${padded}-${createHash('sha256').update(`${slot.accountId}:${slot.workerDid}`).digest('hex').slice(0, 10)}`,
-      ownerDid: slot.accountId,
-      parentSpiffeId,
-      spiffeId,
-      slotIndex: slot.slotIndex,
-      workerDid: slot.workerDid,
-      selectors: {
-        cgroupPath: `/lots/slot-${padded}`,
-        slotIndex: slot.slotIndex,
-        workerDid: slot.workerDid,
-      },
-      allowedCapabilities: [...allowedCapabilities],
-      allowedProtocols: [...allowedProtocols],
-      defaultTtlSeconds: 300,
-      createdAt: ts,
-      updatedAt: ts,
-    };
-  }
-
-  private buildInitialMirrorSnapshot(slot: FleetWorkerSlot): KeyFreeMirrorSnapshot {
-    const ts = this.now();
-    const registrationEntry = this.buildDefaultRegistrationEntry(slot, [...DEFAULT_ALLOWED_CAPABILITIES]);
-    return {
-      registrationEntry,
-      context: {
-        schemaVersion: 1,
-        workerDid: slot.workerDid,
-        slotIndex: slot.slotIndex,
-        name: slot.name,
-        role: slot.role,
-        summary: `${slot.name} (${slot.workerDid}) initialized with live DWN sync in Lot #${slot.slotIndex}.`,
-        workingState: {
-          activeGoal: `Ready in Lot #${String(slot.slotIndex).padStart(2, '0')} (${slot.role})`,
-          dwnSync: 'live-websocket',
-          spiffeId: registrationEntry.spiffeId,
-          parentSpiffeId: registrationEntry.parentSpiffeId,
-        },
-        taintLabels: [],
-        updatedAt: ts,
-      },
-      memories: [
-        {
-          schemaVersion: 1,
-          category: 'identity',
-          content: `I am ${slot.name}, a stateful worker assigned to Lot #${slot.slotIndex} with DID ${slot.workerDid} and SPIFFE ID ${registrationEntry.spiffeId}.`,
-          taintLabels: [],
-          updatedAt: ts,
-        },
-      ],
-      runs: [],
-      thinking: [],
-      actions: [],
-      traces: [],
-      proposals: [],
-    };
-  }
-
-  private loadOrInitMirrorSnapshot(slot: FleetWorkerSlot): KeyFreeMirrorSnapshot {
-    const persisted = this.fleetLedger.loadNodeSnapshot<KeyFreeMirrorSnapshot>(slot.accountId, slot.slotIndex);
-    if (persisted && persisted.context?.workerDid === slot.workerDid) {
-      return {
-        registrationEntry: persisted.registrationEntry ?? this.buildDefaultRegistrationEntry(slot),
-        context: persisted.context,
-        memories: persisted.memories ?? [],
-        runs: persisted.runs ?? [],
-        thinking: persisted.thinking ?? [],
-        actions: persisted.actions ?? [],
-        traces: persisted.traces ?? [],
-        proposals: persisted.proposals ?? [],
-      };
-    }
-    const fresh = this.buildInitialMirrorSnapshot(slot);
-    this.fleetLedger.saveNodeSnapshot(slot.accountId, slot.slotIndex, fresh);
-    return fresh;
-  }
-
-  private saveMirrorFromMachineNode(accountId: string, node: WorkerNodeDwnState): void {
-    const keyFree: KeyFreeMirrorSnapshot = {
-      registrationEntry: node.registrationEntry,
-      context: {
-        ...node.context,
-        summary: this.redactSecrets(node.context.summary),
-      },
-      memories: (node.memories ?? []).map(m => ({
-        ...m,
-        content: this.redactSecrets(m.content),
-      })),
-      runs: (node.runs ?? []).map(r => ({
-        ...r,
-        task: this.redactSecrets(r.task),
-        ...(r.error ? { error: this.redactSecrets(r.error) } : {}),
-      })),
-      thinking: (node.thinking ?? []).map(t => ({
-        ...t,
-        summary: this.redactSecrets(t.summary),
-        content: this.redactSecrets(t.content),
-      })),
-      actions: (node.actions ?? []).map(a => ({
-        ...a,
-        summary: this.redactSecrets(a.summary),
-        ...(a.stdout ? { stdout: this.redactSecrets(a.stdout) } : {}),
-        ...(a.stderr ? { stderr: this.redactSecrets(a.stderr) } : {}),
-      })),
-      traces: (node.traces ?? []).map(tr => ({
-        ...tr,
-        ...(tr.reason ? { reason: this.redactSecrets(tr.reason) } : {}),
-      })),
-      proposals: node.proposals ?? [],
-    };
-    this.fleetLedger.saveNodeSnapshot(accountId, node.slot.slotIndex, keyFree);
-    this.fleetLedger.syncSlotProposals({
-      accountId,
-      slotIndex: node.slot.slotIndex,
-      workerDid: node.slot.workerDid,
-      workerName: node.slot.name,
-      workerRole: node.slot.role,
-      proposals: node.proposals ?? [],
-    });
-    if (node.slot.status) {
-      try {
-        this.fleetLedger.setWorkerStatus(accountId, node.slot.slotIndex, node.slot.status);
-      } catch {
-        /* ignore status transition if slot not yet in ledger */
-      }
-    }
-  }
-
   private clearIdleTimer(accountId: string): void {
     const existing = this.idleTimers.get(accountId);
     if (existing) {
@@ -656,10 +477,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     };
   }
 
-  async ensureMachine(accountId: string, tier?: FleetTierId): Promise<ProvisionedMachine> {
+  async ensureMachine(accountId: string, tier?: string): Promise<ProvisionedMachine> {
     await this.beforeMachineWake?.(accountId);
     const existing = this.fleetLedger.getMachine(accountId);
-    const targetTier = tier ?? existing?.tier ?? 'starter';
+    const targetTier = tier ?? existing?.tier ?? 'standard';
     const keys = await this.gatewayKeysPromise;
     const provisioned = await this.provisioner.ensureMachine({
       ownerDid: accountId,
@@ -1056,9 +877,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     // It answered, so it is up: keep trusting it through a burst of requests.
     if (this.verifiedAwake.has(accountId)) this.verifiedAwake.set(accountId, Date.now());
     if (!res.ok || json.ok === false) {
-      if (json.node && typeof json.node === 'object') {
-        this.saveMirrorFromMachineNode(accountId, json.node as WorkerNodeDwnState);
-      }
       const err = new Error(
         String(json.error ?? `Worker Machine request ${method} ${path} failed (${res.status}).`),
       ) as Error & {
@@ -1111,17 +929,8 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
     for (const op of this.fleetLedger.listMachineOps<QueuedPurge>(accountId, MACHINE_OP_PURGE)) {
       try {
-        const purgeOut = await this.sendSignedMachineRequest<{ updatedNodes?: WorkerNodeDwnState[] }>(
-          accountId,
-          machine,
-          'POST',
-          '/internal/worker/purge',
-          op.payload,
-        );
+        await this.sendSignedMachineRequest(accountId, machine, 'POST', '/internal/worker/purge', op.payload);
         this.fleetLedger.deleteMachineOp(op.opId);
-        for (const updatedNode of purgeOut.updatedNodes ?? []) {
-          this.saveMirrorFromMachineNode(accountId, updatedNode);
-        }
       } catch (error) {
         const status = (error as { status?: number })?.status;
         if (status === 400 || status === 403 || status === 409) {
@@ -1136,168 +945,49 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     this.syncedAwakeMachines.add(accountId);
   }
 
-  // Connectors live in the OAuth issuer; the Gateway passes it in as the delegate.
-  listConnectors(accountId: string): ConnectorRegistrationEntry[] {
-    return this.connectorDelegate?.listConnectors(accountId) ?? [];
-  }
-
-  revokeConnector(accountId: string, clientIdOrEntryId: string): ConnectorRegistrationEntry {
-    if (!this.connectorDelegate) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
-    return this.connectorDelegate.revokeConnector(accountId, clientIdOrEntryId);
-  }
-
-  /**
-   * Reads a worker node's synced key-free DWN mirror (`worker-node/v1`: context, memories,
-   * runs, thinking, actions, traces, and proposals) directly from `FleetLedger` in `<2ms`
-   * WITHOUT waking a suspended Worker Machine!
-   */
-  getWorkerNodeState(accountId: string, slotIndex: number): WorkerNodeDwnState {
-    const slot = this.fleetLedger.getWorkerSlot(accountId, slotIndex);
-    if (!slot) {
-      throw new Error(`No worker is registered in Lot #${slotIndex}.`);
-    }
-    const mirror = this.loadOrInitMirrorSnapshot(slot);
+  toPublicMachineStatus(machine: ProvisionedMachine, row?: FleetMachineState): MachineStatusView {
+    const { internalUrl: _internalUrl, ...rest } = machine;
     return {
-      slot: structuredClone(slot),
-      registrationEntry: structuredClone(mirror.registrationEntry),
-      context: structuredClone(mirror.context),
-      memories: structuredClone(mirror.memories),
-      runs: structuredClone(mirror.runs),
-      thinking: structuredClone(mirror.thinking),
-      actions: structuredClone(mirror.actions),
-      traces: structuredClone(mirror.traces),
-      proposals: structuredClone(mirror.proposals),
+      ...rest,
+      status: row?.status ?? (machine.state === 'awake' ? 'running' : 'suspended'),
+      ...(row?.updatedAt ? { updatedAt: row.updatedAt } : {}),
     };
   }
 
   /**
-   * Verifies (when signed) and records the user's browser-mediated Model A verdict
-   * on the Worker Machine and updates the Gateway key-free read mirror.
+   * Returns public machine metadata and enclave attestation for `accountId`,
+   * ensuring the machine record if missing or attestation is stale, without
+   * waking a suspended container.
    */
-  async verifyAndRecordProposalVerdict(input: {
-    accountId: string;
-    slotIndex: number;
-    proposalId: string;
-    verdict: 'accepted' | 'rejected';
-    committedRecordId?: string;
-    verifiedWorkerSignature?: boolean;
-  }): Promise<WorkerProposalRecord & { id: string }> {
-    const slot = this.fleetLedger.getWorkerSlot(input.accountId, input.slotIndex);
-    if (!slot) throw new Error(`No worker is registered in Lot #${input.slotIndex}.`);
-
-    // Pre-verify signature against mirrored proposal if available before waking
-    const mirror = this.loadOrInitMirrorSnapshot(slot);
-    const mirroredProp = mirror.proposals.find(p => p.id === input.proposalId || p.proposalId === input.proposalId);
-    if (!mirroredProp) {
-      throw new Error(`Proposal ${input.proposalId} was not found in Lot #${input.slotIndex}.`);
+  async getMachineStatus(accountId: string): Promise<MachineStatusView> {
+    let ledgerMachine = this.fleetLedger.getMachine(accountId);
+    const nowMs = Date.parse(this.now()) || Date.now();
+    const attestationStale =
+      !ledgerMachine?.enclaveAttestation || Date.parse(ledgerMachine.enclaveAttestation.expiresAt) <= nowMs + 300_000;
+    let machine: ProvisionedMachine;
+    if (!ledgerMachine || attestationStale) {
+      machine = await this.ensureMachine(accountId);
+      ledgerMachine = this.fleetLedger.getMachine(accountId)!;
+    } else {
+      machine = this.ledgerMachineToProvisioned(ledgerMachine);
     }
-    if (input.verdict === 'accepted') {
-      if (input.verifiedWorkerSignature === false) {
-        throw new Error('Worker proposal signature verification failed.');
-      }
-      if (mirroredProp.workerSignature && mirroredProp.workerPublicKeyJwk) {
-        const valid = await verifyWorkerProposalSignature({
-          proposalId: mirroredProp.proposalId,
-          runId: mirroredProp.runId,
-          workerDid: mirroredProp.workerDid,
-          slotIndex: mirroredProp.slotIndex,
-          targetProtocol: mirroredProp.targetProtocol,
-          targetPath: mirroredProp.targetPath,
-          recordData: mirroredProp.recordData,
-          workerSignature: mirroredProp.workerSignature,
-          workerPublicKeyJwk: mirroredProp.workerPublicKeyJwk,
-        });
-        if (!valid) {
-          throw new Error('Worker proposal signature verification failed.');
-        }
-      }
-    }
-
-    const machine = await this.wakeMachine(input.accountId);
-    const res = await this.sendSignedMachineRequest<{
-      ok: true;
-      proposal: WorkerProposalRecord & { id: string };
-      node: WorkerNodeDwnState;
-    }>(input.accountId, machine, 'POST', `/internal/worker/proposals/${encodeURIComponent(input.proposalId)}/verdict`, {
-      slotIndex: input.slotIndex,
-      verdict: input.verdict,
-      committedRecordId: input.committedRecordId,
-      verifiedWorkerSignature: input.verifiedWorkerSignature,
-    });
-
-    this.saveMirrorFromMachineNode(input.accountId, res.node);
-    this.fleetLedger.recordProposalVerdict(input.accountId, input.proposalId, input.verdict, res.proposal);
-    return structuredClone(res.proposal);
+    return this.toPublicMachineStatus(machine, ledgerMachine);
   }
 
   /**
-   * Cascading Clean Forget across all worker nodes for an account:
-   * Immediately scrubs the Gateway key-free read mirror AND propagates the forget-set
-   * to the single-tenant Worker Machine (immediately if awake, or queued on next wake if suspended).
+   * Cascading Clean Forget for an account: forgets matching background job sources,
+   * cancels active jobs referencing them, and propagates the forget-set to the
+   * single-tenant Worker Machine (`BackgroundDwnStore.forget`) immediately if awake
+   * or durably queued for its next wake.
    */
-  purgeForgetSetFromWorkers(
+  purgeOwner(
     accountId: string,
     input: { recordIds: readonly string[]; conversationIds?: readonly string[] },
-  ): {
-    totalPurgedProposals: number;
-    totalPurgedMemories: number;
-    totalPurgedActions: number;
-    totalScrubbedContexts: number;
-    nodes: Array<{
-      slotIndex: number;
-      workerDid: string;
-      workerName: string;
-      purgedProposals: number;
-      purgedMemories: number;
-      purgedActions: number;
-      scrubbedContext: boolean;
-    }>;
-  } {
-    const cleanRecordIds = [...input.recordIds.filter(Boolean)];
-    const cleanConvIds = [...(input.conversationIds ?? []).filter(Boolean)];
+  ): { ok: true; forgottenCount: number; forgottenJobIds: string[] } {
+    const cleanRecordIds = [...new Set(input.recordIds.filter(Boolean))];
+    const cleanConvIds = [...new Set((input.conversationIds ?? []).filter(Boolean))];
     const jobIds = this.jobs.forgetSources(accountId, [...cleanRecordIds, ...cleanConvIds]);
     for (const id of jobIds) this.jobRunner.cancel(accountId, id);
-    const targetRecords = new Set(cleanRecordIds);
-    const targetConvs = new Set(cleanConvIds);
-    for (const convId of targetConvs) targetRecords.add(convId);
-
-    const slots = this.fleetLedger.listWorkers(accountId);
-    let totalPurgedProposals = 0;
-    let totalPurgedMemories = 0;
-    let totalPurgedActions = 0;
-    let totalScrubbedContexts = 0;
-    const nodes: WorkerNodePurgeSummary[] = [];
-
-    for (const slot of slots) {
-      const mirror = this.loadOrInitMirrorSnapshot(slot);
-      const { summary, changed } = purgeWorkerNodeRecords(mirror, slot, targetRecords, targetConvs, this.now());
-      if (changed) {
-        totalPurgedProposals += summary.purgedProposals;
-        totalPurgedMemories += summary.purgedMemories;
-        totalPurgedActions += summary.purgedActions;
-        if (summary.scrubbedContext) totalScrubbedContexts++;
-        const hasPending = mirror.proposals.some(p => p.status === 'pending');
-        this.fleetLedger.setWorkerStatus(accountId, slot.slotIndex, hasPending ? 'proposal_ready' : 'idle');
-        this.fleetLedger.saveNodeSnapshot(accountId, slot.slotIndex, mirror);
-      }
-      nodes.push(summary);
-    }
-
-    this.fleetLedger.purgeCascadingRecords(accountId, {
-      recordIds: cleanRecordIds,
-      conversationIds: cleanConvIds,
-    });
-    for (const slot of slots) {
-      const mirror = this.loadOrInitMirrorSnapshot(slot);
-      this.fleetLedger.syncSlotProposals({
-        accountId,
-        slotIndex: slot.slotIndex,
-        workerDid: slot.workerDid,
-        workerName: slot.name,
-        workerRole: slot.role,
-        proposals: mirror.proposals,
-      });
-    }
 
     if (cleanRecordIds.length > 0 || cleanConvIds.length > 0) {
       const opId = this.fleetLedger.enqueueMachineOp({
@@ -1309,19 +999,14 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       const ledgerMachine = this.fleetLedger.getMachine(accountId);
       if (ledgerMachine?.status === 'running' && ledgerMachine.internalUrl) {
         const machine = this.ledgerMachineToProvisioned(ledgerMachine);
-        const bg = this.sendSignedMachineRequest<{ updatedNodes?: WorkerNodeDwnState[] }>(
-          accountId,
-          machine,
-          'POST',
-          '/internal/worker/purge',
-          { recordIds: cleanRecordIds, conversationIds: cleanConvIds, jobIds },
-        )
-          .then(out => {
+        const bg = this.sendSignedMachineRequest(accountId, machine, 'POST', '/internal/worker/purge', {
+          recordIds: cleanRecordIds,
+          conversationIds: cleanConvIds,
+          jobIds,
+        })
+          .then(() => {
             if (this.closed) return;
             this.fleetLedger.deleteMachineOp(opId);
-            for (const updatedNode of out.updatedNodes ?? []) {
-              this.saveMirrorFromMachineNode(accountId, updatedNode);
-            }
           })
           .catch(() => {
             /* Already queued durably for the next wake. */
@@ -1336,120 +1021,9 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     }
 
     return {
-      totalPurgedProposals,
-      totalPurgedMemories,
-      totalPurgedActions,
-      totalScrubbedContexts,
-      nodes,
-    };
-  }
-
-  /**
-   * Lists pending (`!autoCommitted && status === 'pending'`) legacy worker proposals for
-   * `accountId` from the Gateway ledger and mirror, never contacting the machine: nothing
-   * creates new proposals, and verdicts and purges update the mirror as they happen.
-   */
-  async listPendingProposals(accountId: string): Promise<PendingWorkerProposal[]> {
-    const isBrokenProposal = (prop: WorkerProposalRecord): boolean => {
-      const rawContent =
-        typeof prop.recordData?.content === 'string' && prop.recordData.content.trim()
-          ? prop.recordData.content
-          : prop.summary;
-      return isIncompleteOrToolMarkupWorkerOutput(rawContent);
-    };
-
-    const byId = new Map<string, PendingWorkerProposal>();
-    for (const cached of this.fleetLedger.listPendingProposals(accountId)) {
-      const pid = cached.id || cached.proposalId;
-      if (isBrokenProposal(cached)) {
-        this.fleetLedger.recordProposalVerdict(accountId, pid, 'rejected');
-        continue;
-      }
-      byId.set(pid, cached);
-    }
-
-    // Include any pending proposals already present in Gateway slot mirrors
-    for (const slot of this.fleetLedger.listWorkers(accountId)) {
-      const mirror = this.loadOrInitMirrorSnapshot(slot);
-      let mirrorMutated = false;
-      for (const prop of mirror.proposals) {
-        if (!prop.autoCommitted && prop.status === 'pending') {
-          const pid = prop.id || prop.proposalId;
-          if (isBrokenProposal(prop)) {
-            prop.status = 'rejected';
-            mirrorMutated = true;
-            this.fleetLedger.recordProposalVerdict(accountId, pid, 'rejected', prop);
-            continue;
-          }
-          if (!byId.has(pid)) {
-            const enriched: PendingWorkerProposal = {
-              ...prop,
-              id: pid,
-              workerName: slot.name,
-              workerRole: slot.role,
-            };
-            byId.set(pid, enriched);
-            this.fleetLedger.upsertPendingProposal({
-              accountId,
-              slotIndex: slot.slotIndex,
-              workerDid: slot.workerDid,
-              workerName: slot.name,
-              workerRole: slot.role,
-              proposal: prop,
-            });
-          }
-        }
-      }
-      if (mirrorMutated) {
-        this.fleetLedger.saveNodeSnapshot(accountId, slot.slotIndex, mirror);
-      }
-    }
-
-    const list = [...byId.values()];
-    list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return list;
-  }
-
-  /**
-   * Serves Fleet status, machine metadata, cost estimate, and worker summaries
-   * directly from the Gateway `FleetLedger` mirror WITHOUT waking a suspended machine!
-   */
-  async getFleetOverview(accountId: string) {
-    let ledgerMachine = this.fleetLedger.getMachine(accountId);
-    const nowMs = Date.parse(this.now()) || Date.now();
-    const attestationStale =
-      !ledgerMachine?.enclaveAttestation || Date.parse(ledgerMachine.enclaveAttestation.expiresAt) <= nowMs + 300_000;
-    let machine: ProvisionedMachine;
-    if (!ledgerMachine || attestationStale) {
-      machine = await this.ensureMachine(accountId);
-      ledgerMachine = this.fleetLedger.getMachine(accountId)!;
-    } else {
-      machine = this.ledgerMachineToProvisioned(ledgerMachine);
-    }
-
-    const cost = this.fleetLedger.estimateCost(accountId, ledgerMachine);
-    const workers = this.fleetLedger.listWorkers(accountId).map(slot => {
-      const mirror = this.loadOrInitMirrorSnapshot(slot);
-      const reg = mirror.registrationEntry ?? this.buildDefaultRegistrationEntry(slot);
-      return {
-        ...slot,
-        spiffeId: reg.spiffeId,
-        parentSpiffeId: reg.parentSpiffeId,
-        activeGoal: String(mirror.context.workingState.activeGoal ?? ''),
-        summary: mirror.context.summary,
-        pendingProposals: mirror.proposals.filter(p => p.status === 'pending').length,
-        totalRuns: mirror.runs.length,
-      };
-    });
-    const pendingProposals = this.fleetLedger.listPendingProposals(accountId);
-    const connectors = this.listConnectors(accountId);
-    return {
-      machine,
-      ledgerMachine,
-      cost,
-      workers,
-      pendingProposals,
-      connectors,
+      ok: true,
+      forgottenCount: jobIds.length,
+      forgottenJobIds: jobIds,
     };
   }
 
@@ -1471,7 +1045,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       volumeId: string;
       accountId: string | null;
       region: string;
-      tier: FleetTierId;
+      tier: string;
       ledgerStatus: string;
       liveState: string | null;
       activeComputeSeconds: number;
@@ -1509,7 +1083,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
         volumeId: live.volumeId ?? vol?.id ?? '',
         accountId: null as string | null,
         region: live.region,
-        tier: (live.tier ?? 'starter') as FleetTierId,
+        tier: live.tier ?? 'standard',
         ledgerStatus: 'orphaned',
         liveState: live.state,
         activeComputeSeconds: 0,

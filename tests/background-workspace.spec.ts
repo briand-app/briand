@@ -1,10 +1,11 @@
-import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
+import jsQR from 'jsqr';
+import sharp from 'sharp';
 import { mockBrowserData } from './browser-data-mock';
-import { createBackgroundSseServer, mockStandardApiRoutes, mockWorkersClientModule } from './background-api-mock';
+import { createBackgroundSseServer, mockEnclaveClientModule, mockStandardApiRoutes } from './background-api-mock';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
@@ -87,7 +88,7 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
   });
   const stockRecord = { id: 'watchlist-1', data: { name: 'EXAMPLE' }, updatedAt: date };
   if (options.granted) {
-    await mockWorkersClientModule(page);
+    await mockEnclaveClientModule(page);
   }
   const records: Record<string, any[]> = {
     conversation: [],
@@ -423,7 +424,6 @@ test('data, apps and background activity replace worker setup and preserve modul
   expect(suggestedBuild).toMatchObject({ suggestionId: 'idea-1', modules: [STOCKS_PROTOCOL_URI], request: '' });
   expect(suggestedBuild).not.toHaveProperty('writeModules');
   await expect(page.getByRole('heading', { name: 'Your apps', exact: true })).toBeVisible();
-  expect(mock.requests.some(request => request.path === '/api/fleet/workers' && request.method === 'POST')).toBe(false);
   await page.screenshot({ path: `/tmp/briand-activity-${testInfo.project.name}.png`, fullPage: true });
 });
 
@@ -600,7 +600,7 @@ test('the initial wallet connection automatically supplies worker access without
   page,
 }) => {
   const mock = await mockWorkspace(page, { connected: false });
-  await mockWorkersClientModule(page);
+  await mockEnclaveClientModule(page);
   let ready = false,
     transfers = 0;
   await page.route('**/api/background/session*', route => {
@@ -628,7 +628,7 @@ test('a linked request shows only the verified requester and scope, then resumes
     if (route.request().method() === 'POST') granted = true;
     return route.fulfill({ json: { ready: true, modules: granted ? [STOCKS_PROTOCOL_URI] : [] } });
   });
-  await mockWorkersClientModule(page);
+  await mockEnclaveClientModule(page);
   const job = {
     id: 'job-claude',
     kind: 'records.read',
@@ -2873,17 +2873,10 @@ const EVENTS_PROTOCOL_URI = EVENTS_BUNDLE.definition.module;
 const BILLS_BUNDLE = PROTOCOL_CATALOG.find(entry => entry.id === 'bills')!;
 const BILLS_PROTOCOL_URI = BILLS_BUNDLE.definition.module;
 
-function decodeQrPng(pngPath: string): string {
-  const out = execFileSync(
-    'python3',
-    [
-      '-c',
-      'import sys, cv2; img = cv2.imread(sys.argv[1]); data, _, _ = cv2.QRCodeDetector().detectAndDecode(img); print(data, end="")',
-      pngPath,
-    ],
-    { encoding: 'utf8' },
-  );
-  return out.trim();
+async function decodeQrPng(pngPath: string): Promise<string> {
+  const { data, info } = await sharp(pngPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const decoded = jsQR(new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength), info.width, info.height);
+  return decoded?.data.trim() ?? '';
 }
 
 async function captureThemeScreenshots(
@@ -2965,7 +2958,7 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     },
   );
 
-  const undoSubmissions: Array<{ operationId: string; idempotencyKey?: string }> = [];
+  const undoSubmissions: Array<{ operationId: string; idempotencyKey?: string; jobId: string }> = [];
   const authCalls: Array<{ modules?: string[]; access?: unknown }> = [];
   await page.route('**/__dwn-test/wallet/connect', route => {
     const body = route.request().postDataJSON();
@@ -2978,9 +2971,10 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
       if (route.request().method() === 'POST') {
         const body = route.request().postDataJSON();
         if (body?.kind === 'capture.undo') {
-          undoSubmissions.push({ operationId: body.input?.operationId, idempotencyKey: body.idempotencyKey });
+          const jobId = `job-undo-${undoSubmissions.length + 1}`;
+          undoSubmissions.push({ operationId: body.input?.operationId, idempotencyKey: body.idempotencyKey, jobId });
           const undoJob = {
-            id: `job-undo-${undoSubmissions.length}`,
+            id: jobId,
             kind: 'capture.undo',
             status: 'running',
             title: 'Undo saved record',
@@ -3095,22 +3089,30 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     // 1. Clicking Undo enters Undoing… and stays pending (never optimistically marked undone) while jobs run.
     await mixedCard.getByRole('button', { name: 'Undo', exact: true }).click();
     await expect(mixedCard.getByRole('button', { name: 'Undoing…' })).toBeDisabled();
-    expect(undoSubmissions.map(s => s.operationId).sort()).toEqual(['op-bill-1', 'op-ev-1', 'op-ev-2']);
+    await expect
+      .poll(() => undoSubmissions.map(s => s.operationId).sort())
+      .toEqual(['op-bill-1', 'op-ev-1', 'op-ev-2']);
 
     // 2. Push partial outcome: 2 succeeded, 1 failed with UNDO_RECORD_CHANGED -> shows conflict + Retry remaining undo!
-    const job1 = mock.jobs.find(j => j.id === 'job-undo-1')!;
-    const job2 = mock.jobs.find(j => j.id === 'job-undo-2')!;
-    const job3 = mock.jobs.find(j => j.id === 'job-undo-3')!;
-    Object.assign(job1, { status: 'succeeded', stage: 'completed', updatedAt: '2026-11-15T00:03:00Z' });
-    Object.assign(job2, {
-      status: 'failed',
-      stage: 'failed',
-      updatedAt: '2026-11-15T00:03:00Z',
-      error: { code: 'UNDO_RECORD_CHANGED', message: 'Speaker Dinner was changed elsewhere and could not be undone.' },
-    });
-    Object.assign(job3, { status: 'succeeded', stage: 'completed', updatedAt: '2026-11-15T00:03:00Z' });
+    const ev2JobId = undoSubmissions.find(s => s.operationId === 'op-ev-2')!.jobId;
+    const initialUndoJobs = undoSubmissions.map(s => mock.jobs.find(j => j.id === s.jobId)!);
+    for (const job of initialUndoJobs) {
+      if (job.id === ev2JobId) {
+        Object.assign(job, {
+          status: 'failed',
+          stage: 'failed',
+          updatedAt: '2026-11-15T00:03:00Z',
+          error: {
+            code: 'UNDO_RECORD_CHANGED',
+            message: 'Speaker Dinner was changed elsewhere and could not be undone.',
+          },
+        });
+      } else {
+        Object.assign(job, { status: 'succeeded', stage: 'completed', updatedAt: '2026-11-15T00:03:00Z' });
+      }
+    }
     for (const res of clients) {
-      res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [job1, job2, job3] })}\n\n`);
+      res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: initialUndoJobs })}\n\n`);
     }
     await expect(mixedCard.getByRole('alert')).toContainText('Undid 2 of 3 items');
     await expect(mixedCard.getByRole('alert')).toContainText('Speaker Dinner was changed elsewhere');
@@ -3124,7 +3126,7 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     expect(undoSubmissions[beforeRetryCount]!.operationId).toBe('op-ev-2');
 
     // Complete the retried undo -> card marks all undone!
-    const job4 = mock.jobs.find(j => j.id === 'job-undo-4')!;
+    const job4 = mock.jobs.find(j => j.id === undoSubmissions[beforeRetryCount]!.jobId)!;
     Object.assign(job4, { status: 'succeeded', stage: 'completed', updatedAt: '2026-11-15T00:04:00Z' });
     for (const res of clients) {
       res.write(`event: change\ndata: ${JSON.stringify({ topic: 'jobs', jobs: [job4] })}\n\n`);
@@ -3480,7 +3482,7 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
   try {
     const sampleQrPng = join(qrTmp, 'sample.png');
     await qrSurface.screenshot({ path: sampleQrPng });
-    expect(decodeQrPng(sampleQrPng)).toBe('https://events-demo.on.briand.app/?demo=1');
+    expect(await decodeQrPng(sampleQrPng)).toBe('https://events-demo.on.briand.app/?demo=1');
     await captureThemeScreenshots(page, 'share-dialog', testInfo.project.name, dialog);
 
     // Switch to Use your own wallet -> both URL input and rendered QR update to clean URL!
@@ -3496,7 +3498,7 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
     await page.waitForTimeout(100);
     const walletQrPng = join(qrTmp, 'wallet-dark.png');
     await qrSurface.screenshot({ path: walletQrPng });
-    expect(decodeQrPng(walletQrPng)).toBe('https://events-demo.on.briand.app/');
+    expect(await decodeQrPng(walletQrPng)).toBe('https://events-demo.on.briand.app/');
     await page.evaluate(() => {
       document.documentElement.dataset.theme = 'light';
     });

@@ -1,16 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
-import { FLEET_TIERS, type FleetTierId } from '@briand/shared/fleet-tiers';
 import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
-import type {
-  EnsureMachineInput,
-  LiveMachineInfo,
-  LiveVolumeInfo,
-  MachineProvisioner,
-  ProvisionedMachine,
-  SuspendMachineOptions,
-  WakeMachineOptions,
-  WakeMachineResult,
+import {
+  DEFAULT_WORKER_MACHINE_SPEC,
+  type EnsureMachineInput,
+  type LiveMachineInfo,
+  type LiveVolumeInfo,
+  type MachineProvisioner,
+  type ProvisionedMachine,
+  type SuspendMachineOptions,
+  type WakeMachineOptions,
+  type WakeMachineResult,
 } from './machine-provisioner.js';
 
 export interface CloudflareContainerProvisionerOptions {
@@ -52,7 +52,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
     method: string,
     path: string,
     bodyStr: string,
-    options?: { ownerDid?: string; tier?: FleetTierId; gatewayPrivateKey?: CryptoKey },
+    options?: { ownerDid?: string; tier?: string; gatewayPrivateKey?: CryptoKey },
   ): Promise<Record<string, string>> {
     const privKey = options?.gatewayPrivateKey;
     const ownerDid = options?.ownerDid;
@@ -88,7 +88,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       throw new Error('ensureMachine requires ownerDid.');
     }
     const ownerHash = input.ownerDidHash ?? createHash('sha256').update(ownerDid).digest('hex');
-    const spec = FLEET_TIERS[input.tier];
+    const spec = DEFAULT_WORKER_MACHINE_SPEC;
 
     const res = await this.fetchImpl(`${this.controlUrl}/machines/ensure`, {
       method: 'POST',
@@ -96,7 +96,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       body: JSON.stringify({
         ownerDid,
         ownerDidHash: ownerHash,
-        tier: input.tier,
+        tier: input.tier ?? 'standard',
         ...(input.knownMachineId ? { knownMachineId: input.knownMachineId } : {}),
         ...(input.knownVolumeId ? { knownVolumeId: input.knownVolumeId } : {}),
         ...(input.gatewayPublicKeyJwk ? { gatewayPublicKeyJwk: input.gatewayPublicKeyJwk } : {}),

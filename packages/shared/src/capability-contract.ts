@@ -1,25 +1,15 @@
 /**
- * SPIFFE/SPIRE-inspired workload attestation, registration entries, FIDES
- * information-flow control, and Capability SVID contract.
+ * SPIFFE/SPIRE-inspired connector registration entries, actor provenance,
+ * machine-enclave session sealing, and shared WebCrypto primitives.
  *
  * Trust Hierarchy:
  * - Trust domain: `enbox.id`
- * - Workload SPIFFE IDs: `spiffe://enbox.id/owner/<hash>/lot/<slot>/worker/<did>`
  * - Coordinator SPIFFE IDs: `spiffe://enbox.id/owner/<hash>/coordinator/<id>`
- * - Capability SPIFFE IDs: `spiffe://enbox.id/owner/<hash>/capability/<id>`
  * - Connector SPIFFE IDs: `spiffe://enbox.id/owner/<hash>/connector/<clientId>`
  */
 
 export const SPIFFE_TRUST_DOMAIN = 'enbox.id';
 
-export type StandardCapabilityId = 'inference' | 'search' | 'media' | 'sandbox-parser' | 'validator' | 'aggregator';
-
-export type CustomCapabilityId = `custom:${string}`;
-export type CapabilityId = StandardCapabilityId | CustomCapabilityId;
-
-export type FidesTaintLabel = 'private-dwn' | 'untrusted-external' | 'cross-slot';
-export type TaintedSearchMode = 'quarantined-preplan' | 'strict-block';
-export type JevSafetyStage = 'input' | 'context' | 'tool' | 'tool-result' | 'output' | 'memory';
 export const WORKLOAD_KINDS = ['worker', 'coordinator', 'connector'] as const;
 export type WorkloadKind = (typeof WORKLOAD_KINDS)[number];
 export const ACTOR_ORIGIN_CLASSES = ['user', 'tool', 'external', 'agent'] as const;
@@ -47,7 +37,7 @@ export interface SpiffeActorProvenance {
   clientId?: string;
   displayName?: string;
   verifiedOrigin?: string;
-  taintLabels?: FidesTaintLabel[];
+  taintLabels?: string[];
   recordedAt: string;
 }
 
@@ -85,176 +75,6 @@ export function validateSpiffeActorProvenance(value: unknown): { valid: boolean;
   return { valid: true };
 }
 
-export interface StandardCapabilitySpec {
-  /** Capability identifier used in protocol schemas and SVIDs. */
-  capabilityId: StandardCapabilityId;
-  /** Canonical slug for the capability. */
-  slug:
-    | 'inference'
-    | 'web-search'
-    | 'media-analysis'
-    | 'document-parser'
-    | 'schema-validator'
-    | 'structured-aggregator';
-  /** Human-readable display name. */
-  displayName:
-    | 'Reasoning & Synthesis'
-    | 'Web Search'
-    | 'Media Analysis'
-    | 'Document Parser'
-    | 'Schema Validator'
-    | 'Structured Aggregator';
-  /** Short description of what the capability does. */
-  summary: string;
-  /** Execution isolation & egress profile. */
-  executionMode: 'provider-api' | 'ephemeral-sandbox' | 'in-process-deterministic';
-  /** Whether the capability makes external network requests. */
-  externalNetwork: boolean;
-  /** Whether the capability consumes metered LLM/provider budget. */
-  meteredBudget: boolean;
-  /** Whether a worker tainted with `private-dwn` can invoke this capability without explicit declassification. */
-  allowWithPrivateDwnTaint: boolean;
-  /** FIDES taint labels added to the worker run after invoking this capability. */
-  taintAdded: readonly FidesTaintLabel[];
-  /** Jev safety classifier stages enforced around this capability. */
-  jevStages: readonly JevSafetyStage[];
-}
-
-export const STANDARD_CAPABILITIES: Record<StandardCapabilityId, StandardCapabilitySpec> = {
-  inference: {
-    capabilityId: 'inference',
-    slug: 'inference',
-    displayName: 'Reasoning & Synthesis',
-    summary: 'Stateless LLM reasoning, specialist synthesis, and write-back proposal drafting.',
-    executionMode: 'provider-api',
-    externalNetwork: false,
-    meteredBudget: true,
-    allowWithPrivateDwnTaint: true,
-    taintAdded: [],
-    jevStages: ['input', 'context', 'output', 'memory'],
-  },
-  search: {
-    capabilityId: 'search',
-    slug: 'web-search',
-    displayName: 'Web Search',
-    summary:
-      'Guarded public web search with citation extraction; requires outbound slip inspection when run carries private-dwn taint.',
-    executionMode: 'provider-api',
-    externalNetwork: true,
-    meteredBudget: true,
-    allowWithPrivateDwnTaint: false,
-    taintAdded: ['untrusted-external'],
-    jevStages: ['tool', 'tool-result'],
-  },
-  media: {
-    capabilityId: 'media',
-    slug: 'media-analysis',
-    displayName: 'Media Analysis',
-    summary: 'Stateless multimodal attachment, image, audio, and PDF inspection.',
-    executionMode: 'provider-api',
-    externalNetwork: false,
-    meteredBudget: true,
-    allowWithPrivateDwnTaint: true,
-    taintAdded: ['untrusted-external'],
-    jevStages: ['tool', 'tool-result', 'output'],
-  },
-  'sandbox-parser': {
-    capabilityId: 'sandbox-parser',
-    slug: 'document-parser',
-    displayName: 'Document Parser',
-    summary: 'Disposable, air-gapped micro-sandbox for untrusted file, JSON, CSV, and snippet parsing.',
-    executionMode: 'ephemeral-sandbox',
-    externalNetwork: false,
-    meteredBudget: false,
-    allowWithPrivateDwnTaint: true,
-    taintAdded: ['untrusted-external'],
-    jevStages: ['tool', 'tool-result'],
-  },
-  validator: {
-    capabilityId: 'validator',
-    slug: 'schema-validator',
-    displayName: 'Schema Validator',
-    summary: 'Deterministic air-gapped JSON Schema, DWN protocol, and structural payload validator.',
-    executionMode: 'in-process-deterministic',
-    externalNetwork: false,
-    meteredBudget: false,
-    allowWithPrivateDwnTaint: true,
-    taintAdded: [],
-    jevStages: ['tool', 'memory'],
-  },
-  aggregator: {
-    capabilityId: 'aggregator',
-    slug: 'structured-aggregator',
-    displayName: 'Structured Aggregator',
-    summary:
-      'Deterministic local numeric/table aggregator (sums, counts, group-bys) over DWN records before LLM formatting.',
-    executionMode: 'in-process-deterministic',
-    externalNetwork: false,
-    meteredBudget: false,
-    allowWithPrivateDwnTaint: true,
-    taintAdded: [],
-    jevStages: ['tool', 'tool-result'],
-  },
-};
-
-/**
- * Declarative specification for a User-Created Capability.
- * Stored encrypted in the owner's `worker-fleet/v1` DWN under the `capability` record type.
- */
-export interface UserCapabilitySpec {
-  schemaVersion: 1;
-  capabilityId: CustomCapabilityId;
-  name: string;
-  description: string;
-  driver: 'http-webhook' | 'mcp-stdio' | 'wasm-module' | 'sandbox-script';
-  /** Target HTTPS endpoint when `driver === 'http-webhook'`. Hostname must appear in `egressPolicy.allowedHosts`. */
-  webhookUrl?: string;
-  /** Inline JavaScript module/body executed inside an air-gapped sandbox when `driver === 'sandbox-script'`. */
-  scriptBody?: string;
-  inputSchema: Record<string, unknown>;
-  outputSchema: Record<string, unknown>;
-  egressPolicy: {
-    allowNetwork: boolean;
-    /** Exact HTTPS hostnames permitted when `allowNetwork` is true. Wildcards (`*`) are forbidden. */
-    allowedHosts: string[];
-  };
-  fidesPolicy: {
-    /** Networked user capabilities must default to `false` so `private-dwn` taint cannot exfiltrate. */
-    allowWithPrivateDwnTaint: boolean;
-    taintAdded: FidesTaintLabel[];
-  };
-  /** Jev safety checkpoints required when invoking this user capability. */
-  jevStages: JevSafetyStage[];
-  maxTimeoutMs: number;
-  enabled: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-/**
- * SPIRE-style Workload Registration Entry binding a Parent Coordinator SPIFFE ID
- * and kernel/DWN selectors to a Worker Node's SPIFFE ID and allowed capabilities.
- */
-export interface WorkloadRegistrationEntry {
-  entryId: string;
-  ownerDid: string;
-  parentSpiffeId: string;
-  spiffeId: string;
-  slotIndex: number;
-  workerDid: string;
-  selectors: {
-    cgroupPath: string;
-    slotIndex: number;
-    workerDid: string;
-  };
-  allowedCapabilities: CapabilityId[];
-  allowedProtocols: string[];
-  taintedSearchMode?: TaintedSearchMode;
-  defaultTtlSeconds: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
 /**
  * SPIRE-style Registration Entry binding an external MCP Connector (`claude-code`,
  * `codex`, `cursor`, OAuth 2.1 client, etc.) to a scoped `spiffe://enbox.id` identity,
@@ -275,11 +95,6 @@ export interface ConnectorRegistrationEntry {
   grantedScopes?: string[];
   /** Owner-approved access through the account worker for this connection lineage. */
   moduleAccess?: Record<string, 'read' | 'write'>;
-  allowedCapabilities: CapabilityId[];
-  fidesPolicy: {
-    allowWithPrivateDwnTaint: boolean;
-    taintAdded: FidesTaintLabel[];
-  };
   grantGeneration: number;
   /** Stable connection lineage preserved across OAuth scope upgrades and rotated on revoke/replace. Defaults to `grantGeneration` when absent. */
   lineageGeneration?: number;
@@ -301,14 +116,6 @@ export function assertValidConnectorClientId(clientId: string): string {
     throw new Error('Invalid connector clientId for SPIFFE ID; expected 1-64 lowercase [a-z0-9._-] characters.');
   }
   return clientId;
-}
-
-export function buildWorkerSpiffeId(ownerHash: string, slotIndex: number, workerDid: string): string {
-  if (!/^[a-f0-9]{16,64}$/.test(ownerHash)) throw new Error('Invalid owner hash for SPIFFE ID.');
-  if (!Number.isInteger(slotIndex) || slotIndex < 1 || slotIndex > 100)
-    throw new Error('Invalid slot index for SPIFFE ID.');
-  if (!workerDid.startsWith('did:')) throw new Error('Invalid worker DID for SPIFFE ID.');
-  return `spiffe://${SPIFFE_TRUST_DOMAIN}/owner/${ownerHash}/lot/${slotIndex}/worker/${encodeURIComponent(workerDid)}`;
 }
 
 export function buildCoordinatorSpiffeId(ownerHash: string, coordinatorId = 'coordinator'): string {
@@ -379,20 +186,6 @@ export function getCachedEd25519VerifyKey(x: string): Promise<CryptoKey> {
     svidVerifyKeyCache.set(x, cached);
   }
   return cached;
-}
-
-/**
- * Sealed ECDH-ES (P-256) + AES-256-GCM key envelope used by the browser client to
- * deliver a Worker's PortableIdentity into the personal machine's `/lots/slot-XX/vault`
- * without ever transmitting raw `privateKeys` in plaintext JSON.
- */
-export interface SealedWorkerVaultEnvelope {
-  version: 1;
-  workerDid: string;
-  epk: JsonWebKey;
-  iv: string;
-  ciphertext: string;
-  publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
 }
 
 const machineEcdhKeyCache = new Map<string, Promise<CryptoKey>>();
@@ -523,76 +316,4 @@ export async function unsealDelegatedSessionInMachine<TPayload = Record<string, 
     ciphertext as BufferSource,
   );
   return JSON.parse(new TextDecoder().decode(decrypted)) as TPayload;
-}
-
-export function canonicalProposalSignBytes(input: {
-  proposalId: string;
-  runId: string;
-  workerDid: string;
-  slotIndex: number;
-  targetProtocol: string;
-  targetPath: string;
-  recordData: Record<string, unknown>;
-}): Uint8Array {
-  return new TextEncoder().encode(
-    JSON.stringify({
-      purpose: 'enbox-worker-proposal-v1',
-      proposalId: input.proposalId,
-      runId: input.runId,
-      workerDid: input.workerDid,
-      slotIndex: input.slotIndex,
-      targetProtocol: input.targetProtocol,
-      targetPath: input.targetPath,
-      recordData: input.recordData,
-    }),
-  );
-}
-
-export function extractEd25519PublicKeyFromDidJwk(did: string): { kty: 'OKP'; crv: 'Ed25519'; x: string } | null {
-  try {
-    if (typeof did !== 'string' || !did.startsWith('did:jwk:')) return null;
-    const encoded = did.slice('did:jwk:'.length).split('#')[0];
-    if (!encoded) return null;
-    const parsed = JSON.parse(new TextDecoder().decode(fromBase64Url(encoded))) as Record<string, unknown>;
-    if (
-      parsed &&
-      parsed.kty === 'OKP' &&
-      parsed.crv === 'Ed25519' &&
-      typeof parsed.x === 'string' &&
-      parsed.x.length >= 42 &&
-      !('d' in parsed)
-    ) {
-      return { kty: 'OKP', crv: 'Ed25519', x: parsed.x };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export async function verifyWorkerProposalSignature(input: {
-  proposalId: string;
-  runId: string;
-  workerDid: string;
-  slotIndex: number;
-  targetProtocol: string;
-  targetPath: string;
-  recordData: Record<string, unknown>;
-  workerSignature: string;
-  workerPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-}): Promise<boolean> {
-  try {
-    if (typeof input.workerPublicKeyJwk?.x !== 'string' || !input.workerPublicKeyJwk.x) return false;
-    const pubKey = await getCachedEd25519VerifyKey(input.workerPublicKeyJwk.x);
-    const sigBytes = fromBase64Url(input.workerSignature);
-    if (sigBytes.length !== 64) return false;
-    return await crypto.subtle.verify(
-      'Ed25519',
-      pubKey,
-      sigBytes as BufferSource,
-      canonicalProposalSignBytes(input) as BufferSource,
-    );
-  } catch {
-    return false;
-  }
 }

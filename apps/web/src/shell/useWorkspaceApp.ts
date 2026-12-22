@@ -25,8 +25,8 @@ export function useWorkspaceApp() {
   dataBridgeRef.current = {
     onError: session.setError,
     onSetDetailsOpen: nav.setDetailsOpen,
-    onSetWorkspaceView: nav.setWorkspaceView,
     onNavigate: nav.navigate,
+    onOpenIndexedRecord: nav.openModuleRecord,
     onSelectConversation: id => void chat.selectConversation(id),
     onSetMessages: chat.setMessages,
     getActiveChat: () => ({ selected: chat.selected, busy: chat.busy }),
@@ -34,7 +34,6 @@ export function useWorkspaceApp() {
 
   navBridgeRef.current = {
     onStopReadAloud: voice.stopReadAloud,
-    onResetDataEditor: data.clearDataEditor,
     getConversations: () => data.conversations,
     onSelectConversation: (id, force, options) => void chat.selectConversation(id, force, options),
     onClearSelectedChat: chat.clearSelectedChat,
@@ -43,7 +42,6 @@ export function useWorkspaceApp() {
   sessionBridgeRef.current = {
     onProtocolCatalogChanged: data.bumpProtocolRevision,
     onRefreshData: data.refreshData,
-    onResumePendingWorkflow: data.resumePendingWorkflow,
     onRefreshInboxBadge: data.refreshInboxBadge,
     onRestrictIndex: () => nav.setDetailsOpen(false),
     hasDraftAttachments: () => attachments.draftAttachments.length > 0,
@@ -94,7 +92,6 @@ export function useWorkspaceApp() {
     session.browser.phase === 'initializing' ||
     chat.loadingChat ||
     data.loadingData ||
-    session.protocolUpdateBlocked ||
     !!session.browser.pendingSync ||
     !!attachments.draftAttachments.length ||
     attachments.enablingAttachments ||

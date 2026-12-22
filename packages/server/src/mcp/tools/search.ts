@@ -1,17 +1,13 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
-import { isPlatformModule } from '@briand/shared/module-directory';
+import { isPlatformModule, PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { abbreviateDid } from '@briand/shared/profile-identity';
 import { recordTitle, typeLabel } from '@briand/shared/record-display';
-import { summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { matchesSearchQuery } from '@briand/shared/search-match';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { hybridRecallMemories } from '../../memory.js';
-import { hybridSearchRecords } from '../../memory-embeddings.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { conversationCitationUrl, memoryCitationUrl, recordCitationUrl } from '../presentation.js';
-import { isCrdtDeltaPath } from '../record-cursor.js';
 import { connectorModuleScopes, loadFilteredMemoriesWithCoverage, readConnectedProfile } from '../server/profile.js';
 import {
   clipText,
@@ -20,9 +16,8 @@ import {
   type McpServerContext,
   type McpToolCallContext,
   type McpToolHandler,
-  toMcpRecordDto,
 } from '../server/types.js';
-import { readBackgroundRecords } from './records-read.js';
+import { readBackgroundRecords, readDelegatedRecordsPage } from './records-read.js';
 import {
   encodeSearchMemoryId,
   encodeSearchRecordId,
@@ -157,7 +152,42 @@ async function searchMemorySource(
   }
 }
 
-async function scanBackgroundCollection(
+async function readCollectionPage(
+  ctx: McpServerContext,
+  call: McpToolCallContext,
+  protocol: string,
+  path: string,
+  query: string,
+  cursor: string | undefined,
+  budgetSignal: AbortSignal,
+  onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
+): Promise<Record<string, unknown> | undefined> {
+  if (ctx.options.background) {
+    return readBackgroundRecords(
+      ctx,
+      call.entry,
+      protocol,
+      path,
+      { query, limit: 8, ...(cursor ? { cursor } : {}) },
+      false,
+      call.effectiveScopes,
+      budgetSignal,
+      onRawPageCoverage,
+    );
+  }
+  if (!call.entry.allowedProtocols.includes(protocol)) return undefined;
+  return readDelegatedRecordsPage(ctx, call.entry, {
+    protocol,
+    canonicalPath: path,
+    query,
+    limit: 8,
+    rawCursor: cursor,
+    signal: budgetSignal,
+    onRawPageCoverage,
+  });
+}
+
+async function scanCollection(
   ctx: McpServerContext,
   call: McpToolCallContext,
   protocol: string,
@@ -183,19 +213,9 @@ async function scanBackgroundCollection(
     }
     let rawPageCoverage: 'complete' | 'partial' | undefined;
     const res = await raceWithAbort(
-      readBackgroundRecords(
-        ctx,
-        call.entry,
-        protocol,
-        '*',
-        { query, limit: 8, ...(cursor ? { cursor } : {}) },
-        false,
-        call.effectiveScopes,
-        budgetSignal,
-        raw => {
-          rawPageCoverage = raw;
-        },
-      ),
+      readCollectionPage(ctx, call, protocol, '*', query, cursor, budgetSignal, raw => {
+        rawPageCoverage = raw;
+      }),
       budgetSignal,
     );
     if (budgetSignal.aborted || ctx.now() >= deadlineMs) {
@@ -203,7 +223,7 @@ async function scanBackgroundCollection(
       collectionComplete = false;
       break;
     }
-    if (!('records' in res) || !Array.isArray(res.records)) {
+    if (!res || !('records' in res) || !Array.isArray(res.records)) {
       collectionComplete = false;
       break;
     }
@@ -216,7 +236,12 @@ async function scanBackgroundCollection(
       if (seenRecordKeys.has(dedupeKey)) continue;
       seenRecordKeys.add(dedupeKey);
       const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
-      if (!matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)])) continue;
+      if (
+        !ctx.options.semanticIndex &&
+        !matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)])
+      ) {
+        continue;
+      }
       hits.push(toRecordSearchHit(ctx, call.entry, protocol, row.path, row, title));
       kept += 1;
     }
@@ -243,106 +268,21 @@ async function scanBackgroundCollection(
   };
 }
 
-async function scanLocalCollection(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  protocol: string,
-  bundleLabel: string,
-  query: string,
-  budgetSignal: AbortSignal,
-  deadlineMs: number,
-): Promise<{ hits: SearchResultItem[]; scanned: boolean; timedOut: boolean }> {
-  const rawRows = (await raceWithAbort(ctx.options.store.listModuleRecords!(protocol, '*'), budgetSignal)).filter(
-    r => !isCrdtDeltaPath(protocol, r.path),
-  );
-  if (budgetSignal.aborted || ctx.now() >= deadlineMs) {
-    return { hits: [], scanned: false, timedOut: true };
-  }
-  const rows = rawRows.map(r => ctx.attachRecordCitation(toMcpRecordDto(r)));
-  const matchedRows = await raceWithAbort(
-    hybridSearchRecords({
-      ownerDid: entry.ownerDid,
-      rows,
-      protocol,
-      pathOf: row => row.path,
-      bundleLabel,
-      query,
-      lexicalFields: row => {
-        const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
-        return [title, bundleLabel, row.path, JSON.stringify(row.data)];
-      },
-      semanticIndex: ctx.now() < deadlineMs ? ctx.options.semanticIndex : undefined,
-      semanticLimit: 8,
-      semanticTimeoutMs: Math.max(50, Math.min(800, deadlineMs - ctx.now())),
-      semanticMinLexicalHits: 4,
-      fuseLimit: 8,
-      signal: budgetSignal,
-    }),
-    budgetSignal,
-  );
-  const hits: SearchResultItem[] = matchedRows.slice(0, 8).map(row => {
-    const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
-    return toRecordSearchHit(ctx, entry, protocol, row.path, row, title);
-  });
-  return { hits, scanned: true, timedOut: false };
-}
-
 async function searchFilesMetadataSource(
   ctx: McpServerContext,
   call: McpToolCallContext,
   query: string,
   budgetSignal: AbortSignal,
-  deadlineMs: number,
   resultsCount: () => number,
   pushResult: (item: SearchResultItem) => void,
 ): Promise<void> {
   // Also search `files/v1` metadata (never raw bytes) when authorized; fail open.
   try {
-    let fileRows: FetchedRecordData[] = [];
-    if (ctx.options.background) {
-      const res = await raceWithAbort(
-        readBackgroundRecords(
-          ctx,
-          call.entry,
-          FILES_PROTOCOL_URI,
-          'file',
-          { query, limit: 8 },
-          false,
-          call.effectiveScopes,
-          budgetSignal,
-        ),
-        budgetSignal,
-      );
-      if ('records' in res && Array.isArray(res.records)) fileRows = res.records as FetchedRecordData[];
-    } else if (call.entry.allowedProtocols.includes(FILES_PROTOCOL_URI) && ctx.options.store.listModuleRecords) {
-      const rawFiles = await raceWithAbort(
-        ctx.options.store.listModuleRecords(FILES_PROTOCOL_URI, 'file'),
-        budgetSignal,
-      );
-      const dtoFiles = rawFiles.map(r => ctx.attachRecordCitation(toMcpRecordDto(r)));
-      const matchedFiles = await raceWithAbort(
-        hybridSearchRecords({
-          ownerDid: call.entry.ownerDid,
-          rows: dtoFiles,
-          protocol: FILES_PROTOCOL_URI,
-          path: 'file',
-          bundleLabel: 'Files',
-          query,
-          lexicalFields: row => [
-            summarizeRecordForEmbedding({ protocol: FILES_PROTOCOL_URI, path: 'file', data: row.data }, 'Files'),
-            JSON.stringify(row.data),
-          ],
-          semanticIndex: ctx.now() < deadlineMs ? ctx.options.semanticIndex : undefined,
-          semanticLimit: 6,
-          semanticTimeoutMs: Math.max(50, Math.min(800, deadlineMs - ctx.now())),
-          semanticMinLexicalHits: 4,
-          fuseLimit: 6,
-          signal: budgetSignal,
-        }),
-        budgetSignal,
-      );
-      fileRows = matchedFiles.slice(0, 6);
-    }
+    const res = await raceWithAbort(
+      readCollectionPage(ctx, call, FILES_PROTOCOL_URI, 'file', query, undefined, budgetSignal),
+      budgetSignal,
+    );
+    const fileRows = res && 'records' in res && Array.isArray(res.records) ? (res.records as FetchedRecordData[]) : [];
     for (const row of fileRows) {
       if (resultsCount() >= 20) break;
       const title =
@@ -378,23 +318,8 @@ async function scanSingleCollection(
 ): Promise<{ hits: SearchResultItem[]; scanned: boolean; partial: boolean; failed: boolean; timedOut: boolean }> {
   const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
   try {
-    if (ctx.options.background) {
-      const outcome = await scanBackgroundCollection(ctx, call, protocol, bundleLabel, query, budgetSignal, deadlineMs);
-      return { ...outcome, failed: false };
-    }
-    if (call.entry.allowedProtocols.includes(protocol) && ctx.options.store.listModuleRecords) {
-      const outcome = await scanLocalCollection(
-        ctx,
-        call.entry,
-        protocol,
-        bundleLabel,
-        query,
-        budgetSignal,
-        deadlineMs,
-      );
-      return { ...outcome, partial: false, failed: false };
-    }
-    return { hits: [], scanned: false, partial: true, failed: false, timedOut: false };
+    const outcome = await scanCollection(ctx, call, protocol, bundleLabel, query, budgetSignal, deadlineMs);
+    return { ...outcome, failed: false };
   } catch {
     const timedOut = budgetSignal.aborted || ctx.now() >= deadlineMs;
     return { hits: [], scanned: false, partial: false, failed: !timedOut, timedOut };
@@ -458,7 +383,7 @@ async function searchCollectionsSource(
   mergeRoundRobinHits(perCollectionHits, resultsCount, pushResult);
 
   if (authorized?.has(FILES_PROTOCOL_URI) && resultsCount() < 20 && !budgetSignal.aborted && ctx.now() < deadlineMs) {
-    await searchFilesMetadataSource(ctx, call, query, budgetSignal, deadlineMs, resultsCount, pushResult);
+    await searchFilesMetadataSource(ctx, call, query, budgetSignal, resultsCount, pushResult);
   }
 
   return {
@@ -473,18 +398,13 @@ async function searchCollectionsSource(
 }
 
 function resolveSearchPermissions(call: McpToolCallContext) {
-  const { entry, effectiveScopes, localAllowed } = call;
+  const { entry, effectiveScopes } = call;
   return {
-    canReadMemory:
-      (effectiveScopes === undefined || effectiveScopes.includes('memory:read')) &&
-      (!localAllowed || localAllowed.has('memory_recall')),
-    canReadModule:
-      (effectiveScopes === undefined || effectiveScopes.includes('module:read')) &&
-      (!localAllowed || localAllowed.has('record_search')),
+    canReadMemory: effectiveScopes === undefined || effectiveScopes.includes('memory:read'),
+    canReadModule: effectiveScopes === undefined || effectiveScopes.includes('module:read'),
     canReadSession:
       (effectiveScopes === undefined || effectiveScopes.includes('session:read')) &&
-      (entry.allowedMemoryScopes.includes('*') || entry.allowedMemoryScopes.includes('session')) &&
-      (!localAllowed || localAllowed.has('session_search')),
+      (entry.allowedMemoryScopes.includes('*') || entry.allowedMemoryScopes.includes('session')),
   };
 }
 

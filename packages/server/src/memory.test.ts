@@ -4,15 +4,12 @@ import {
   confirmMemoryStatus,
   detectCredentialLeak,
   detectSlotConflicts,
-  extractMemories,
-  MemoryExtractionError,
   normalizeMemoryRecord,
   parseMemoryCandidates,
   recallMemories,
   recallMemoriesDetailed,
   resolveMemorySet,
 } from './memory.js';
-import { OpenRouterClient } from './inference.js';
 
 test('memory recall ranks relevant facts ahead of general preferences and excludes unrelated facts', () => {
   const memories = [
@@ -56,73 +53,6 @@ test('malformed model memory output fails instead of silently declaring memories
   assert.throws(() => parseMemoryCandidates('not json', []), /invalid JSON/);
   assert.throws(() => parseMemoryCandidates('{"memories": "yes"}', []), /invalid catalogue/);
   assert.deepEqual(parseMemoryCandidates('```json\n{"memories":[]}\n```', []), []);
-});
-
-test('memory extraction calls configured provider with bounded source data and retains usage and traces', async () => {
-  let request: any;
-  const client = new OpenRouterClient({
-    apiKey: 'test',
-    model: 'test',
-    fetch: (async (_url, init) => {
-      request = JSON.parse(String(init?.body));
-      return new Response(
-        'data: ' +
-          JSON.stringify({
-            id: 'gen-memory',
-            choices: [
-              {
-                delta: {
-                  content: '{"memories":[{"content":"The user prefers tea.","category":"preference"}]}',
-                  reasoning_details: [{ index: 0, type: 'reasoning.text', text: 'Durable preference.' }],
-                },
-                finish_reason: 'stop',
-              },
-            ],
-            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
-          }) +
-          '\n\ndata: [DONE]\n\n',
-      );
-    }) as typeof fetch,
-  });
-  const result = await extractMemories(client, {
-    userMessage: 'I prefer tea.',
-    assistantMessage: 'I understand.',
-    existing: [],
-  });
-  assert.equal(result.memories[0]?.content, 'The user prefers tea.');
-  assert.equal(result.usage.totalTokens, 30);
-  assert.equal(result.reasoningDetails.length, 1);
-  assert.equal(result.generationId, 'gen-memory');
-  assert.equal(request.tools, undefined);
-  assert.deepEqual(request.response_format, { type: 'json_object' });
-  assert.match(request.messages[0].content, /Do not duplicate structured collection items/);
-  assert.equal(JSON.parse(request.messages[1].content).userMessage, 'I prefer tea.');
-});
-
-test('invalid extraction output still retains provider accounting', async () => {
-  const client = new OpenRouterClient({
-    apiKey: 'test',
-    model: 'test',
-    fetch: (async () =>
-      new Response(
-        'data: ' +
-          JSON.stringify({
-            id: 'gen-invalid-memory',
-            choices: [{ delta: { content: 'not JSON' }, finish_reason: 'stop' }],
-            usage: { prompt_tokens: 11, completion_tokens: 2, total_tokens: 13 },
-          }) +
-          '\n\ndata: [DONE]\n\n',
-      )) as typeof fetch,
-  });
-  await assert.rejects(
-    extractMemories(client, { userMessage: 'Tea please', assistantMessage: 'Okay', existing: [] }),
-    (error: unknown) => {
-      assert.ok(error instanceof MemoryExtractionError);
-      assert.equal(error.telemetry.usage.totalTokens, 13);
-      assert.equal(error.telemetry.generationId, 'gen-invalid-memory');
-      return true;
-    },
-  );
 });
 
 test('normalizeMemoryRecord and resolveMemorySet handle legacy records, offline supersession edges, and immutable originClass', () => {

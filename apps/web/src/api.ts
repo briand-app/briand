@@ -4,8 +4,6 @@ import type { WebSource } from '@briand/shared/web-sources';
 import type { SpiffeActorProvenance } from '@briand/shared/capability-contract';
 import type { MemoryEvidence, MemoryKind, MemoryOriginClass, MemoryStatus } from '@briand/shared/memory';
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
-import type { InlineWorkerProposal, ProtocolAction } from '@briand/shared/record-schema';
-export type { InlineWorkerProposal, ProtocolAction };
 import type {
   AppCodeAttemptTrace,
   AppPlanningAttemptTrace,
@@ -150,7 +148,6 @@ export interface Message {
   createdAt: string;
   reasoning?: string;
   runId?: string;
-  actions?: ProtocolAction[];
   attachments?: AttachmentRef[];
   sources?: WebSource[];
   savedModules?: string[];

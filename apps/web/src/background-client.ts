@@ -4,7 +4,7 @@ import { apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from 
 import { gatewayApi } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { ensureGatewaySession, retrySignInNow } from './inference-auth';
-import { browserWorkers } from './workers-client';
+import { getMachineStatus, verifyAndPinMachineEnclave, wakeMachine } from './enclave-client';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
@@ -191,12 +191,10 @@ class BrowserBackgroundClient {
           }
           if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
           setStage('starting_workspace');
-          const status = await browserWorkers.getStatus();
-          const machine = status.machine?.enclavePublicKeyJwk
-            ? status.machine
-            : (await browserWorkers.wakeMachine()).machine;
+          const status = await getMachineStatus();
+          const machine = status.machine?.enclavePublicKeyJwk ? status.machine : (await wakeMachine()).machine;
           setStage('verifying_workspace');
-          const key = await browserWorkers.verifyAndPinMachineEnclave(machine);
+          const key = await verifyAndPinMachineEnclave(machine);
           if (!key || !machine?.machineId) throw new Error('Couldn’t verify your private workspace. Please retry.');
           setStage('securing_connection');
           const sealed = await browserData.sealWorkspaceSession(machine.machineId, key, Date.now());

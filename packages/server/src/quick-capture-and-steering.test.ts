@@ -17,7 +17,7 @@ import { BackgroundJobRunner } from './background-job-runner.js';
 import { CaptureService } from './capture/index.js';
 import { BackgroundChatService } from './chat/index.js';
 import { BackgroundWorkspace } from './background-workspace.js';
-import { MicroAppService } from './microapp-service.js';
+import { MicroAppService } from './microapps/index.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { InferenceAuth } from './inference-auth.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';

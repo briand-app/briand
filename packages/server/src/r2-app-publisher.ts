@@ -5,7 +5,7 @@ import type { AppArtifact } from '@briand/shared/app-artifacts';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { appSlugCandidate, isValidAppSlug } from './app-slug.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
-import type { AppPublication, AppPublisher, CurrentAppDeployment } from './microapp-service.js';
+import type { AppPublication, AppPublisher, CurrentAppDeployment } from './microapps/index.js';
 import { hostedHeaders, releaseDigest, releaseFile, upgradeHostedShell } from './published-wallet-origin.js';
 
 export interface R2AppPublisherOptions {

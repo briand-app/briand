@@ -20,11 +20,6 @@ export function isCrdtDeltaPath(moduleUri: string, path: string): boolean {
   return false;
 }
 
-/** Legacy integer-offset cursor accepted during migration. */
-export function isLegacyOffsetCursor(cursor: string): boolean {
-  return /^\d+$/.test(cursor.trim());
-}
-
 export function cursorBindingDigest(binding: Record<string, unknown>): string {
   return createHash('sha256').update(canonicalJson(binding)).digest('hex');
 }
@@ -94,21 +89,18 @@ export class OpaqueCursorStore<TState> {
     return entry.state;
   }
 
-  resolveOpaqueOrOffsetCursor(
+  resolveOpaqueCursor(
     rawCursor: string | undefined,
     expectedBindingDigest: string,
     accept?: (state: TState) => boolean,
-  ): { state?: TState; legacyOffset: number } {
-    if (!rawCursor) return { legacyOffset: 0 };
+  ): TState | undefined {
+    if (!rawCursor) return undefined;
     if (this.isOpaque(rawCursor)) {
       const state = this.resolve(rawCursor, expectedBindingDigest);
       if (!state || (accept && !accept(state))) {
         throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
       }
-      return { state, legacyOffset: 0 };
-    }
-    if (isLegacyOffsetCursor(rawCursor)) {
-      return { legacyOffset: Math.min(Number(rawCursor), 10_000) };
+      return state;
     }
     throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
   }

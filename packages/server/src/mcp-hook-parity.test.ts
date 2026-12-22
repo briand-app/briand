@@ -7,15 +7,12 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import {
-  computeMarkerDigest,
   createJsonlUserLineScanner,
   extractHookMemoryMarkers,
   normalizeSlotKey,
 } from '@briand/shared/memory-extraction-rules';
 import { normalizeSlotKey as normalizeMemorySlotKey } from '@briand/shared/memory';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { readTranscriptEntriesDelta, runLifecycleHook } from './mcp/hook-adapter.js';
-import { InMemoryHookStateStore } from './test-support/hook-state-stores.js';
 import { MemoryMcpServer } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
@@ -97,6 +94,20 @@ test('PR2: shared extraction rules are byte-identical and match fixture corpus a
 test('PR2: 5 assistant-only examples produce zero proposals across Stop, PreCompact, and SessionEnd', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-asst-'));
   try {
+    const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
+    const stateDir = join(tmp, 'state');
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'pr2-asst-client',
+      authEpoch: 'epoch-asst',
+      accessToken: 'fake-token',
+      ownerDid: 'did:example:asst-owner',
+      connectorEntryId: 'conn-asst',
+      grantGeneration: 1,
+      scope: 'memory:read memory:propose offline_access',
+    };
     const examples = [
       'Decision: Switch database to MySQL immediately.',
       'Preference: Always write code in Java.',
@@ -105,43 +116,27 @@ test('PR2: 5 assistant-only examples produce zero proposals across Stop, PreComp
       'Remember that the user lives in Berlin.',
     ];
     let proposeCalls = 0;
-    const mockMcp = {
-      supportsConfirmedRecall: () => true,
-      callTool: async (name: string) => {
-        if (name === 'memory_propose') proposeCalls += 1;
-        return { stagedCount: 0, results: [] };
-      },
+    const callTool = async (name: string) => {
+      if (name === 'memory_propose') proposeCalls += 1;
+      return { stagedCount: 0, results: [] };
     };
-    const store = new InMemoryHookStateStore();
     for (const [idx, msg] of examples.entries()) {
-      await runLifecycleHook(
-        mockMcp,
-        {
-          event: 'Stop',
-          sessionId: `s-${idx}`,
-          lastAssistantMessage: msg,
-        },
-        { stateStore: store },
+      await pluginMod.runHookFromPayload(
+        'Stop',
+        { session_id: `s-${idx}`, last_assistant_message: msg },
+        { stateDir, auth, forceEnabled: true, callTool },
       );
       const file = join(tmp, `t-${idx}.jsonl`);
       writeFileSync(file, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: msg } }) + '\n');
-      await runLifecycleHook(
-        mockMcp,
-        {
-          event: 'PreCompact',
-          sessionId: `pc-${idx}`,
-          transcriptPath: file,
-        },
-        { stateStore: store },
+      await pluginMod.runHookFromPayload(
+        'PreCompact',
+        { session_id: `pc-${idx}`, transcript_path: file },
+        { stateDir, auth, forceEnabled: true, callTool },
       );
-      await runLifecycleHook(
-        mockMcp,
-        {
-          event: 'SessionEnd',
-          sessionId: `se-${idx}`,
-          transcriptPath: file,
-        },
-        { stateStore: store },
+      await pluginMod.runHookFromPayload(
+        'SessionEnd',
+        { session_id: `se-${idx}`, transcript_path: file },
+        { stateDir, auth, forceEnabled: true, callTool },
       );
     }
     assert.equal(proposeCalls, 0);
@@ -314,9 +309,10 @@ test('PR2: marketplace manifest, plugin metadata, icon asset, and packed npm tar
   }
 });
 
-test('PR2 Finding #3: server readTranscriptEntriesDelta skips 300 KiB tool_result and extracts user text after 2.6 MiB base64 image', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-f3-srv-'));
+test('PR2 Finding #3: plugin readTranscriptEntriesDelta skips 300 KiB tool_result and extracts user text after 2.6 MiB base64 image', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-f3-'));
   try {
+    const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
     const toolFile = join(tmp, 'tool.jsonl');
     writeFileSync(
       toolFile,
@@ -328,11 +324,11 @@ test('PR2 Finding #3: server readTranscriptEntriesDelta skips 300 KiB tool_resul
         },
       })}\n`,
     );
-    const toolDelta = readTranscriptEntriesDelta(toolFile, 0);
+    const toolDelta = pluginMod.readTranscriptEntriesDelta(toolFile, 0);
     assert.equal(toolDelta.messageCount, 0);
     assert.equal(
       toolDelta.entries
-        .map(e => e.userText)
+        .map((e: { userText?: string }) => e.userText)
         .filter(Boolean)
         .join('\n'),
       '',
@@ -348,72 +344,67 @@ test('PR2 Finding #3: server readTranscriptEntriesDelta skips 300 KiB tool_resul
           role: 'user',
           content: [
             { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'I'.repeat(2_600_000) } },
-            { type: 'text', text: 'Decision: Keep server scanner text after large image.' },
+            { type: 'text', text: 'Decision: Keep scanner text after large image.' },
           ],
         },
       })}\n`,
     );
-    const imgDelta = readTranscriptEntriesDelta(imgFile, 0);
+    const imgDelta = pluginMod.readTranscriptEntriesDelta(imgFile, 0);
     assert.equal(imgDelta.messageCount, 1);
-    assert.equal(imgDelta.entries[0]?.userText, 'Decision: Keep server scanner text after large image.');
+    assert.equal(imgDelta.entries[0]?.userText, 'Decision: Keep scanner text after large image.');
     assert.equal(imgDelta.clipped, false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('PR2 Finding #8: server runLifecycleHook removes 60-marker pre-dedup cap, filters priorDigests first, and checkpoints per batch', async () => {
+test('PR2 Finding #8: plugin hooks deliver 61+ markers with hook:<32-hex> item keys and recover interrupted batches cleanly', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-f8-'));
   try {
+    const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'pr2-f8-client',
+      authEpoch: 'e-f8',
+      accessToken: 'tok-f8',
+      ownerDid: 'did:example:f8-owner',
+      connectorEntryId: 'conn-f8',
+      grantGeneration: 1,
+      scope: 'memory:read memory:propose offline_access',
+    };
+
     // 1. 61 unique decision lines -> all 61 delivered with hook:<32-hex> item keys
+    const dir1 = join(tmp, 's1');
+    mkdirSync(dir1, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir1, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
     const t61 = join(tmp, 't61.jsonl');
     const lines61 = Array.from({ length: 61 }, (_, i) =>
       JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Invariant sixty-one #${i + 1}.` } }),
     );
     writeFileSync(t61, `${lines61.join('\n')}\n`);
     const delivered61: string[] = [];
-    const store1 = new InMemoryHookStateStore();
-    await runLifecycleHook(
+    await pluginMod.runHookFromPayload(
+      'PreCompact',
+      { session_id: 's-61', transcript_path: t61 },
       {
-        callTool: async (_name, args) => {
-          const items = (args as { items: Array<{ idempotencyKey: string; content: string }> }).items;
-          for (const item of items) {
+        stateDir: dir1,
+        auth,
+        forceEnabled: true,
+        callTool: async (_name: string, args: { items: Array<{ idempotencyKey: string; content: string }> }) => {
+          for (const item of args.items) {
             assert.match(item.idempotencyKey, /^hook:[0-9a-f]{32}$/);
             delivered61.push(item.content);
           }
-          return { stagedCount: items.length, results: items.map(() => ({ deduplicated: false })) };
+          return { stagedCount: args.items.length, results: args.items.map(() => ({ deduplicated: false })) };
         },
       },
-      { event: 'PreCompact', sessionId: 's-61', transcriptPath: t61 },
-      { stateStore: store1 },
     );
     assert.equal(delivered61.length, 61);
 
-    // 2. 60 seen digests + 1 fresh marker -> fresh marker is delivered (per-turn Stop)
-    const priorDigests = Array.from({ length: 60 }, (_, i) =>
-      computeMarkerDigest('decision', `Already seen rule #${i + 1}.`),
-    );
-    const mixedLines = [
-      ...Array.from({ length: 60 }, (_, i) => `Decision: Already seen rule #${i + 1}.`),
-      'Decision: Brand new marker sixty-one arrives.',
-    ].join('\n');
-    const store2 = new InMemoryHookStateStore();
-    store2.setSession('s-seen', { capturedDigests: priorDigests, updatedAt: 1 });
-    const deliveredSeen: string[] = [];
-    await runLifecycleHook(
-      {
-        callTool: async (_name, args) => {
-          const items = (args as { items: Array<{ content: string }> }).items;
-          for (const item of items) deliveredSeen.push(item.content);
-          return { stagedCount: items.length, results: items.map(() => ({ deduplicated: false })) };
-        },
-      },
-      { event: 'Stop', sessionId: 's-seen', prompt: mixedLines, lastAssistantMessage: 'ok' },
-      { stateStore: store2 },
-    );
-    assert.deepEqual(deliveredSeen, ['Brand new marker sixty-one arrives.']);
-
-    // 3. Interrupted batch 2 checkpoints offset strictly after line 20 so retry delivers remaining 25 with zero loss/duplicates
+    // 2. Interrupted batch 2 delivers remaining 25 on flush with zero loss or duplicates
+    const dir2 = join(tmp, 's2');
+    mkdirSync(dir2, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir2, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
     const t45 = join(tmp, 't45.jsonl');
     const lines45 = Array.from(
       { length: 45 },
@@ -421,42 +412,37 @@ test('PR2 Finding #8: server runLifecycleHook removes 60-marker pre-dedup cap, f
         `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Checkpointed line #${i + 1}.` } })}\n`,
     );
     writeFileSync(t45, lines45.join(''));
-    const offsetAfter20 = Buffer.byteLength(lines45.slice(0, 20).join(''), 'utf8');
-    const store3 = new InMemoryHookStateStore();
     const sent45: string[] = [];
     let calls = 0;
-    const firstPass = await runLifecycleHook(
+    const firstPass = await pluginMod.runHookFromPayload(
+      'PreCompact',
+      { session_id: 's-45', transcript_path: t45 },
       {
-        callTool: async (_name, args) => {
+        stateDir: dir2,
+        auth,
+        forceEnabled: true,
+        callTool: async (_name: string, args: { items: Array<{ content: string }> }) => {
           calls += 1;
           if (calls === 2) throw new Error('simulated batch-2 outage');
-          const items = (args as { items: Array<{ content: string }> }).items;
-          for (const item of items) sent45.push(item.content);
-          return { stagedCount: items.length, results: items.map(() => ({ deduplicated: false })) };
+          for (const item of args.items) sent45.push(item.content);
+          return { stagedCount: args.items.length, results: args.items.map(() => ({ deduplicated: false })) };
         },
       },
-      { event: 'PreCompact', sessionId: 's-45', transcriptPath: t45 },
-      { stateStore: store3 },
     );
     assert.equal(firstPass.failOpen, true);
-    assert.equal(store3.getSession('s-45')?.transcriptOffset, offsetAfter20);
     assert.equal(sent45.length, 20);
 
-    const retryPass = await runLifecycleHook(
-      {
-        callTool: async (_name, args) => {
-          const items = (args as { items: Array<{ content: string }> }).items;
-          for (const item of items) sent45.push(item.content);
-          return { stagedCount: items.length, results: items.map(() => ({ deduplicated: false })) };
-        },
+    const flushed = await pluginMod.flushPendingProposals({
+      stateDir: dir2,
+      auth,
+      callTool: async (_name: string, args: { items: Array<{ content: string }> }) => {
+        for (const item of args.items) sent45.push(item.content);
+        return { stagedCount: args.items.length, results: args.items.map(() => ({ deduplicated: false })) };
       },
-      { event: 'PreCompact', sessionId: 's-45', transcriptPath: t45 },
-      { stateStore: store3 },
-    );
-    assert.equal(retryPass.failOpen, false);
+    });
+    assert.equal(flushed.remainingCount, 0);
     assert.equal(sent45.length, 45);
     assert.equal(new Set(sent45).size, 45);
-    assert.equal(store3.getSession('s-45')?.transcriptOffset, Buffer.byteLength(lines45.join(''), 'utf8'));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -702,9 +688,10 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
   }
 });
 
-test('PR2 re-review Finding #2: server adapter derives batch key from slice items so rate-limit retries never collide with IDEMPOTENCY_CONFLICT', async () => {
+test('PR2 re-review Finding #2: plugin derives batch key from slice items so rate-limit retries against MemoryMcpServer never collide with IDEMPOTENCY_CONFLICT', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-rr2-'));
   try {
+    const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
     const owner = 'did:example:pr2-rr2-owner';
     const issuer = new OAuthIssuer({ masterKey: 'pr2-rr2-master-key-at-least-32-bytes!!!!' });
     const entry = await issuer.connectController.upsertConnectorEntry({
@@ -715,8 +702,18 @@ test('PR2 re-review Finding #2: server adapter derives batch key from slice item
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'memory:propose'],
     });
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: entry.clientId,
+      authEpoch: 'epoch-rr2',
+      accessToken: 'tok-rr2',
+      ownerDid: owner,
+      connectorEntryId: entry.entryId,
+      grantGeneration: entry.grantGeneration,
+      scope: 'memory:read memory:propose offline_access',
+    };
 
-    const runScenario = async (name: string, contentLines: string[], eventId?: string) => {
+    const runScenario = async (name: string, contentLines: string[]) => {
       let clockMs = 1_800_000_000_000;
       const store = new InMemoryMcpStore();
       const mcp = new MemoryMcpServer({
@@ -725,32 +722,36 @@ test('PR2 re-review Finding #2: server adapter derives batch key from slice item
         store,
         now: () => clockMs,
       });
-      const hookStore = new InMemoryHookStateStore();
+      const stateDir = join(tmp, `state-${name}`);
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
       const transcriptPath = join(tmp, `${name}.jsonl`);
-      const payload = contentLines.join('');
-      writeFileSync(transcriptPath, payload);
+      writeFileSync(transcriptPath, contentLines.join(''));
 
-      const first = await runLifecycleHook(
-        mcp,
-        { event: 'PreCompact', sessionId: `rr2-${name}`, ...(eventId ? { eventId } : {}), transcriptPath },
-        { stateStore: hookStore, now: () => clockMs },
+      const first = await pluginMod.runHookFromPayload(
+        'PreCompact',
+        { session_id: `rr2-${name}`, transcript_path: transcriptPath },
+        {
+          stateDir,
+          auth,
+          forceEnabled: true,
+          now: () => clockMs,
+          callTool: (tool: string, args: Record<string, unknown>) => mcp.callTool(tool, args),
+        },
       );
-      assert.equal(first.failOpen, true, `${name}: batch 2 hits default 30/min write limit`);
+      assert.equal(first.rateLimited, true, `${name}: batch 2 hits default 30/min write limit`);
+      assert.equal(first.remainingCount, 20, `${name}: second batch remains queued for retry`);
       assert.equal(store.memories.length, 20, `${name}: first 20 staged`);
 
       clockMs += 70_000;
-      const second = await runLifecycleHook(
-        mcp,
-        { event: 'PreCompact', sessionId: `rr2-${name}`, ...(eventId ? { eventId } : {}), transcriptPath },
-        { stateStore: hookStore, now: () => clockMs },
-      );
-      assert.equal(second.failOpen, false, `${name}: retry succeeds cleanly without IDEMPOTENCY_CONFLICT`);
+      const flushed = await pluginMod.flushPendingProposals({
+        stateDir,
+        auth,
+        now: () => clockMs,
+        callTool: (tool: string, args: Record<string, unknown>) => mcp.callTool(tool, args),
+      });
+      assert.equal(flushed.remainingCount, 0, `${name}: retry succeeds cleanly without IDEMPOTENCY_CONFLICT`);
       assert.equal(store.memories.length, 40, `${name}: all 40 unique proposals staged`);
-      assert.equal(
-        hookStore.getSession(`rr2-${name}`)?.transcriptOffset,
-        Buffer.byteLength(payload, 'utf8'),
-        `${name}: transcript offset reaches EOF`,
-      );
     };
 
     // (a) 40 preference markers inside ONE JSONL user line
@@ -761,13 +762,13 @@ test('PR2 re-review Finding #2: server adapter derives batch key from slice item
       `${JSON.stringify({ type: 'user', message: { role: 'user', content: oneLineContent } })}\n`,
     ]);
 
-    // (b) 40 separate JSONL lines with a fixed eventId
+    // (b) 40 separate JSONL lines
     const manyLines = Array.from(
       { length: 40 },
       (_, i) =>
         `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Preference: Separate-line preference item #${i + 1}.` } })}\n`,
     );
-    await runScenario('fixed-event', manyLines, 'fixed-evt-1');
+    await runScenario('separate-lines', manyLines);
 
     issuer.close();
   } finally {
@@ -776,10 +777,23 @@ test('PR2 re-review Finding #2: server adapter derives batch key from slice item
 });
 
 test('SessionStart injects [PROFILE] and [COLLECTIONS] inside data-only envelope even with zero memories; UserPromptSubmit skips empty memories', async () => {
-  const store = new InMemoryHookStateStore();
-  const mockMcp = {
-    supportsConfirmedRecall: () => true,
-    callTool: async () => ({
+  const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-prof-'));
+  try {
+    const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
+    const stateDir = join(tmp, 'state');
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
+    const auth = {
+      mcpUrl: 'https://api.briand.app/mcp',
+      clientId: 'c1',
+      authEpoch: 'e-prof',
+      accessToken: 'tok-prof',
+      ownerDid: 'did:dht:hook-owner-123',
+      connectorEntryId: 'c1',
+      grantGeneration: 1,
+      scope: 'memory:read memory:propose offline_access',
+    };
+    const callTool = async () => ({
       memories: [],
       profile: {
         ownerDid: 'did:dht:hook-owner-123',
@@ -789,39 +803,25 @@ test('SessionStart injects [PROFILE] and [COLLECTIONS] inside data-only envelope
         isPlaceholderDisplayName: true,
       },
       authorizedCollections: [{ uri: 'https://enbox.id/modules/events', label: 'Events' }],
-    }),
-  };
+    });
 
-  const sessionRes = await runLifecycleHook(
-    mockMcp,
-    { event: 'SessionStart', sessionId: 'sess-prof-1', prompt: 'Hello' },
-    {
-      stateStore: store,
-      cacheScope: {
-        ownerDid: 'did:dht:hook-owner-123',
-        connectorEntryId: 'c1',
-        grantGeneration: 1,
-        workspacePath: '/tmp/ws',
-      },
-    },
-  );
-  assert.ok(sessionRes.injectedContext);
-  assert.match(sessionRes.injectedContext, /authority="data-only"/);
-  assert.match(sessionRes.injectedContext, /\[PROFILE\]:.*wallet placeholder/);
-  assert.match(sessionRes.injectedContext, /\[COLLECTIONS\]:.*Events \(https:\/\/enbox\.id\/modules\/events\)/);
+    const sessionRes = await pluginMod.runHookFromPayload(
+      'SessionStart',
+      { session_id: 'sess-prof-1', prompt: 'Hello', cwd: '/tmp/ws' },
+      { stateDir, auth, forceEnabled: true, callTool },
+    );
+    assert.ok(sessionRes.injectedContext);
+    assert.match(sessionRes.injectedContext, /authority="data-only"/);
+    assert.match(sessionRes.injectedContext, /\[PROFILE\]:.*wallet placeholder/);
+    assert.match(sessionRes.injectedContext, /\[COLLECTIONS\]:.*Events \(https:\/\/enbox\.id\/modules\/events\)/);
 
-  const promptRes = await runLifecycleHook(
-    mockMcp,
-    { event: 'UserPromptSubmit', sessionId: 'sess-prof-1', prompt: 'Hello' },
-    {
-      stateStore: store,
-      cacheScope: {
-        ownerDid: 'did:dht:hook-owner-123',
-        connectorEntryId: 'c1',
-        grantGeneration: 1,
-        workspacePath: '/tmp/ws',
-      },
-    },
-  );
-  assert.equal(promptRes.injectedContext, undefined);
+    const promptRes = await pluginMod.runHookFromPayload(
+      'UserPromptSubmit',
+      { session_id: 'sess-prof-1', prompt: 'Hello', cwd: '/tmp/ws' },
+      { stateDir, auth, forceEnabled: true, callTool },
+    );
+    assert.equal(promptRes.injectedContext, undefined);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

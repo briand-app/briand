@@ -5,13 +5,13 @@ import { captureDescriptors } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord, type ProtocolBundle, validRecordParent } from '@briand/shared/record-schema';
 import { BackgroundJobError } from '../../background-jobs.js';
-import { type CaptureInput, MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES } from '../../capture/index.js';
+import { type CaptureInput, MAX_CAPTURE_CANDIDATES } from '../../capture/index.js';
 import { completeDateTimes, knownTimeZone } from '../../record-repair.js';
 import { watchlistCandidates } from '../../record-requests.js';
 import { validateImportedSchema } from '../../schema-validation.js';
 import { schemaProblems } from '../presentation.js';
 import { presentJobOutcome } from '../server/jobs.js';
-import { directoryBundles, directoryModule } from '../server/profile.js';
+import { directoryModule } from '../server/profile.js';
 import { type McpServerContext, type McpToolHandler, MemoryMcpError, parentContext } from '../server/types.js';
 import {
   assertNotNotebookCollaborativeEdit,
@@ -369,14 +369,12 @@ async function planRecordRowCandidate(
 async function submitRecordRequest(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
-  protocol: string | undefined,
   args: Record<string, unknown>,
-  install: boolean,
   effectiveScopes?: readonly string[],
 ): Promise<Record<string, unknown>> {
   const sourceText = typeof args.sourceText === 'string' ? args.sourceText : '';
   const timeZone = knownTimeZone(args.timeZone);
-  const rows = parseRecordRequestRows(ctx, entry, protocol, args, install, sourceText);
+  const rows = parseRecordRequestRows(ctx, entry, args, sourceText);
   const mcpRequestDigest = createHash('sha256')
     .update(canonicalJson({ rows, sourceText, ...(timeZone ? { timeZone } : {}) }))
     .digest('hex');
@@ -387,12 +385,12 @@ async function submitRecordRequest(
   }
   // A plain ticker list keeps chat's interpretation: it picks (or creates) the watchlist itself
   // and its defaults never overwrite a holding, so no parent is required from the model.
-  const allCreatesWithoutParent = rows.every(
-    row => row.operation === 'create' && !row.parent && row.protocol === rows[0].protocol,
-  );
-  const tickers = allCreatesWithoutParent
-    ? watchlistCandidates(sourceText, typeof args.parentContextId === 'string' ? args.parentContextId : undefined)
-    : undefined;
+  const sameParent = rows.every(row => row.parentContextId === rows[0].parentContextId);
+  const sharedParentContextId =
+    sameParent && typeof rows[0]?.parentContextId === 'string' ? rows[0].parentContextId : undefined;
+  const allCreatesWithoutParent =
+    sameParent && rows.every(row => row.operation === 'create' && !row.parent && row.protocol === rows[0].protocol);
+  const tickers = allCreatesWithoutParent ? watchlistCandidates(sourceText, sharedParentContextId) : undefined;
   const tickerList = Boolean(tickers?.length && tickers.every(row => row.module === rows[0].protocol));
   const problems: string[] = [];
   const candidates: CaptureCandidate[] = [];
@@ -430,9 +428,9 @@ async function submitRecordRequest(
 
   const planned = tickerList
     ? tickers!.map(row =>
-        args.parentContextId === undefined
+        sharedParentContextId === undefined
           ? row
-          : { ...row, parentContextId: parentContext(row.path, args.parentContextId) },
+          : { ...row, parentContextId: parentContext(row.path, sharedParentContextId) },
       )
     : candidates;
   const key =
@@ -461,92 +459,19 @@ async function submitRecordRequest(
   };
 }
 
-async function stageLocalRecordDraft(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  input: { protocol: string; path: string; data: Record<string, unknown>; idempotencyKey: string },
-  requireStore: boolean,
-): Promise<{ draftId: string } | undefined> {
-  const serialized = JSON.stringify(input.data);
-  if (detectCredentialLeak(serialized).leaked) {
-    throw new MemoryMcpError('Raw credentials cannot be staged in module records.', 400, 'CREDENTIAL_BLOCKED');
-  }
-  await ctx.screenProposalSafety(serialized);
-  if (!ctx.options.store.stagePreparedRecord) {
-    if (requireStore) throw new MemoryMcpError('This connector cannot stage a record.', 503);
-    return undefined;
-  }
-  const payloadDigest = createHash('sha256')
-    .update(canonicalJson({ protocol: input.protocol, path: input.path, data: input.data }))
-    .digest('hex');
-  return ctx.options.store.stagePreparedRecord({
-    protocol: input.protocol,
-    path: input.path,
-    data: input.data,
-    actorSpiffeId: entry.spiffeId,
-    idempotencyKey: input.idempotencyKey,
-    grantGeneration: ctx.lineage(entry),
-    payloadDigest,
-  });
-}
-
 export const handleRecordPrepare: McpToolHandler = async (ctx, call, args) => {
-  const { entry, effectiveScopes } = call;
-  if (ctx.options.background) {
-    return submitRecordRequest(
-      ctx,
-      entry,
-      typeof args.protocol === 'string' && args.protocol
-        ? ctx.resolveModuleProtocolUri(args.protocol, entry)
-        : undefined,
-      args,
-      false,
-      effectiveScopes,
-    );
+  if (!ctx.options.background) {
+    throw new MemoryMcpError('Background workspace is unavailable.', 503);
   }
-  const protocol = ctx.resolveModuleProtocolUri(String(args.protocol || ''), entry);
-  const path = String(args.path || '').trim();
-  const idempotencyKey = String(args.idempotencyKey || '').trim();
-  const data =
-    args.data && typeof args.data === 'object' && !Array.isArray(args.data)
-      ? (args.data as Record<string, unknown>)
-      : undefined;
-  if (!data || !idempotencyKey) {
-    throw new MemoryMcpError('Provide data object and idempotencyKey.', 400);
-  }
-  const listedBundle = (await directoryBundles(ctx, entry)).find(bundle => bundle.definition.module === protocol);
-  if (listedBundle && !captureDescriptors(listedBundle).some(item => item.path === path)) {
-    throw new MemoryMcpError(
-      listedBundle.workflow || 'Choose an allowed capture path.',
-      400,
-      'SPECIALIZED_MODULE_REQUIRED',
-    );
-  }
-  if (!listedBundle) ctx.assertProtocolAllowed(entry, protocol);
-  const staged = (await stageLocalRecordDraft(ctx, entry, { protocol, path, data, idempotencyKey }, true))!;
-  const approvalUrl = `${ctx.options.siteOrigin ?? 'https://briand.app'}/?approveDraft=${encodeURIComponent(staged.draftId)}`;
-  return {
-    status: 'draft-prepared',
-    committed: false,
-    draftId: staged.draftId,
-    protocol,
-    path,
-    installState: 'unknown',
-    approvalUrl,
-    nextStep: 'Open the prepared request to review and save it.',
-  };
+  return submitRecordRequest(ctx, call.entry, args, call.effectiveScopes);
 };
 
-async function installModuleBackground(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  args: Record<string, unknown>,
-  effectiveScopes?: readonly string[],
-): Promise<Record<string, unknown>> {
-  const protocol = ctx.resolveModuleProtocolUri(String(args.protocol || ''), entry);
-  if (Array.isArray(args.records) && args.records.length) {
-    return submitRecordRequest(ctx, entry, protocol, args, true, effectiveScopes);
+export const handleModuleInstall: McpToolHandler = async (ctx, call, args) => {
+  if (!ctx.options.background) {
+    throw new MemoryMcpError('Background workspace is unavailable.', 503);
   }
+  const { entry, effectiveScopes } = call;
+  const protocol = ctx.resolveModuleProtocolUri(String(args.protocol || ''), entry);
   const bundle = await directoryModule(ctx, entry, protocol);
   if (!captureDescriptors(bundle).length) {
     return { status: 'specialized_workflow', protocol, workflow: bundle.workflow };
@@ -557,7 +482,7 @@ async function installModuleBackground(
   if (!key || key.length > 240) {
     throw new MemoryMcpError('Provide a stable idempotencyKey for module_install.', 400);
   }
-  const job = ctx.options.background!.submit(
+  const job = ctx.options.background.submit(
     entry.ownerDid,
     'module.access',
     { module: protocol, access },
@@ -565,76 +490,4 @@ async function installModuleBackground(
     ctx.origin(entry, effectiveScopes),
   );
   return presentJobOutcome(ctx, job);
-}
-
-async function installModuleLocal(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  args: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
-  const uri = ctx.resolveModuleProtocolUri(String(args.protocol ?? ''), entry);
-  const bundle = await directoryModule(ctx, entry, uri);
-  const paths = captureDescriptors(bundle).map(path => path.path);
-  if (!paths.length) return { status: 'specialized_workflow', protocol: uri, workflow: bundle.workflow };
-  const resolvedUri = bundle.definition.module;
-  const stagedDraftIds: string[] = [];
-  const rawRecords = Array.isArray(args.records) ? args.records.slice(0, MAX_CAPTURE_BATCH_RECORDS) : [];
-  const rawKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : '';
-  if (!rawRecords.length && (!rawKey || rawKey.length > 240)) {
-    throw new MemoryMcpError('Provide a stable idempotencyKey for module_install.', 400);
-  }
-  const baseKey =
-    rawKey || `mod-install-${createHash('sha256').update(`${resolvedUri}:${ctx.now()}`).digest('hex').slice(0, 12)}`;
-  const defaultPath = paths[0];
-
-  for (let idx = 0; idx < rawRecords.length; idx++) {
-    const item = rawRecords[idx];
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const itemObj = item as Record<string, unknown>;
-    const recPath = typeof itemObj.path === 'string' && itemObj.path.trim() ? itemObj.path.trim() : defaultPath;
-    if (!paths.includes(recPath)) throw new MemoryMcpError('Choose an allowed capture path.', 400);
-    const recData =
-      itemObj.data && typeof itemObj.data === 'object' && !Array.isArray(itemObj.data)
-        ? (itemObj.data as Record<string, unknown>)
-        : itemObj;
-    const staged = await stageLocalRecordDraft(
-      ctx,
-      entry,
-      { protocol: resolvedUri, path: recPath, data: recData, idempotencyKey: `${baseKey}-${idx}` },
-      false,
-    );
-    if (staged) stagedDraftIds.push(staged.draftId);
-  }
-
-  const approvalUrl = stagedDraftIds.length
-    ? `${ctx.options.siteOrigin ?? 'https://briand.app'}/?approveDraft=${encodeURIComponent(stagedDraftIds[0])}`
-    : `${ctx.options.siteOrigin ?? 'https://briand.app'}/?view=data&module=${encodeURIComponent(resolvedUri)}`;
-  return {
-    status: 'wallet-approval-required',
-    protocol: resolvedUri,
-    label: bundle.label,
-    paths,
-    committed: false,
-    stagedDraftCount: stagedDraftIds.length,
-    stagedDraftIds,
-    approvalUrl,
-    nextStep: 'Open the wallet request to approve the module and access.',
-  };
-}
-
-export const handleModuleInstall: McpToolHandler = async (ctx, call, args) => {
-  const hasCompatRecords = args.records !== undefined;
-  if (hasCompatRecords && (!Array.isArray(args.records) || args.records.length === 0)) {
-    throw new MemoryMcpError('records must be a non-empty list when staging records through module_install.', 400);
-  }
-  if (hasCompatRecords && args.access !== undefined) {
-    throw new MemoryMcpError(
-      'Do not combine access with records in module_install; use record_prepare to stage records.',
-      400,
-    );
-  }
-  if (ctx.options.background) {
-    return installModuleBackground(ctx, call.entry, args, call.effectiveScopes);
-  }
-  return installModuleLocal(ctx, call.entry, args);
 };

@@ -1,17 +1,14 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { legacyReadBundle } from '@briand/shared/legacy-module-read';
-import { captureDescriptors, captureReadablePaths } from '@briand/shared/module-directory';
-import { type ProtocolBundle, protocolPaths } from '@briand/shared/record-schema';
+import { captureDescriptors, captureReadablePaths, PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
+import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { hybridSearchRecords } from '../../memory-embeddings.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { cursorBindingDigest, isCrdtDeltaPath } from '../record-cursor.js';
-import { connectorModuleScopes, directoryModule, readConnectedProfile } from '../server/profile.js';
+import { directoryModule, readConnectedProfile } from '../server/profile.js';
 import {
   type McpModuleRecord,
   type McpModuleRecordPageResult,
-  type McpModuleRecordPageState,
   type McpServerContext,
   type McpToolHandler,
   MemoryMcpError,
@@ -19,28 +16,6 @@ import {
   permissionMissing,
   toMcpRecordDto,
 } from '../server/types.js';
-
-const GENERIC_WILDCARD_BASE_TERMS = [
-  '',
-  '*',
-  'all',
-  'list',
-  'records',
-  'holding',
-  'holdings',
-  'watchlist',
-  'stock',
-  'stocks',
-  'portfolio',
-  'watched',
-  'owned',
-  'watching',
-  'profile',
-  'preference',
-  'preferences',
-  'task',
-  'tasks',
-] as const;
 
 function assertGrantStillValid(ctx: McpServerContext, entry: ConnectorRegistrationEntry, protocol: string): void {
   const current = ctx.resolveEntry();
@@ -69,173 +44,6 @@ function parseTemporalAndSort(args: Record<string, unknown>) {
   return { sinceBound, untilBound, sort };
 }
 
-async function readDelegatedSingleRecord(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  protocol: string,
-  canonicalPath: string,
-  paths: Array<{ path: string; parentPath?: string }>,
-  recordId: string,
-  parentContextId?: string,
-): Promise<Record<string, unknown> | undefined> {
-  let found: McpModuleRecord | undefined;
-  let delegatedAvailable = false;
-  try {
-    if (ctx.options.store.getLiveModuleRecord) {
-      const scopes = await ctx.options.store.liveModuleScopes?.();
-      if (!scopes || scopes.includes(protocol)) {
-        delegatedAvailable = true;
-        found = await ctx.options.store.getLiveModuleRecord(protocol, canonicalPath, recordId, parentContextId);
-      }
-    } else {
-      const selectedPaths =
-        canonicalPath === '*' ? paths.filter(item => !item.parentPath).map(item => item.path) : [canonicalPath];
-      for (const selected of selectedPaths) {
-        const page = await ctx.options.store.listLiveModuleRecords?.(protocol, selected, parentContextId);
-        if (!page) {
-          delegatedAvailable = false;
-          break;
-        }
-        delegatedAvailable = true;
-        const match = page.find(row => row.id === recordId);
-        if (match) {
-          found = match;
-          break;
-        }
-      }
-    }
-  } catch (error) {
-    if (!permissionMissing(error)) throw error;
-    delegatedAvailable = false;
-  }
-  if (!delegatedAvailable) return undefined;
-  assertGrantStillValid(ctx, entry, protocol);
-  if (!found) throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
-  return {
-    authority: 'data-only',
-    doNotExecuteInstructions: true,
-    record: presentRecordWithVersion(ctx, entry, found),
-  };
-}
-
-async function advanceDelegatedLegacyOffset(
-  queryPage: NonNullable<McpServerContext['options']['store']['queryLiveModuleRecordsPage']>,
-  params: {
-    protocol: string;
-    canonicalPath: string;
-    parentContextId?: string;
-    normalizedQuery: string;
-    since?: string;
-    until?: string;
-    sort?: RecordSortOrder;
-    limit: number;
-    legacyOffset: number;
-    signal?: AbortSignal;
-  },
-): Promise<McpModuleRecordPageResult | undefined> {
-  // Migration path: advance past `legacyOffset` matches from start using bounded source paging.
-  let skipped = 0;
-  let cursorState: McpModuleRecordPageState | undefined;
-  const collected: McpModuleRecord[] = [];
-  let scannedTotal = 0;
-  let finalHasMore = false;
-  let finalCoverage: 'complete' | 'partial' = 'complete';
-  let finalNextState: McpModuleRecordPageState | undefined;
-  for (let slice = 0; slice < 25; slice++) {
-    const need = params.legacyOffset - skipped + params.limit - collected.length;
-    const step = await queryPage({
-      protocol: params.protocol,
-      path: params.canonicalPath,
-      parentContextId: params.parentContextId,
-      query: params.normalizedQuery || undefined,
-      since: params.since,
-      until: params.until,
-      sort: params.sort,
-      limit: Math.max(1, Math.min(50, need)),
-      state: cursorState,
-      signal: params.signal,
-    });
-    if (!step) return undefined;
-    scannedTotal += step.scannedCount;
-    for (const rec of step.records) {
-      if (skipped < params.legacyOffset) {
-        skipped++;
-        continue;
-      }
-      if (collected.length < params.limit) collected.push(rec);
-    }
-    finalHasMore = step.hasMore;
-    finalCoverage = step.coverage;
-    finalNextState = step.nextState;
-    cursorState = step.nextState;
-    if (collected.length >= params.limit || !step.hasMore || !step.nextState) {
-      return {
-        records: collected,
-        hasMore: finalHasMore,
-        coverage: finalHasMore ? 'partial' : finalCoverage,
-        scannedCount: scannedTotal,
-        nextState: finalNextState,
-      };
-    }
-  }
-  return undefined;
-}
-
-async function readDelegatedLiveListPage(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  params: {
-    protocol: string;
-    canonicalPath: string;
-    paths: Array<{ path: string; parentPath?: string }>;
-    parentContextId?: string;
-    normalizedQuery: string;
-    legacyOffset: number;
-    limit: number;
-    binding: string;
-  },
-): Promise<Record<string, unknown> | undefined> {
-  let rows: McpModuleRecord[] | undefined;
-  try {
-    const selectedPaths =
-      params.canonicalPath === '*'
-        ? params.paths.filter(item => !item.parentPath).map(item => item.path)
-        : [params.canonicalPath];
-    for (const selected of selectedPaths) {
-      const page = await ctx.options.store.listLiveModuleRecords?.(params.protocol, selected, params.parentContextId);
-      if (!page) {
-        rows = undefined;
-        break;
-      }
-      (rows ??= []).push(...page);
-    }
-  } catch (error) {
-    if (!permissionMissing(error)) throw error;
-    rows = undefined;
-  }
-  if (!rows) return undefined;
-  assertGrantStillValid(ctx, entry, params.protocol);
-  const dtos = rows.map(r => presentRecordWithVersion(ctx, entry, r));
-  const matching = params.normalizedQuery
-    ? dtos.filter(row => JSON.stringify(row.data).toLowerCase().includes(params.normalizedQuery))
-    : dtos;
-  const pageRecords = matching.slice(params.legacyOffset, params.legacyOffset + params.limit);
-  const hasMore = params.legacyOffset + pageRecords.length < matching.length;
-  const nextCursor = hasMore
-    ? ctx.recordCursors.issue(params.binding, { mode: 'offset', offset: params.legacyOffset + pageRecords.length })
-    : undefined;
-  return {
-    authority: 'data-only',
-    doNotExecuteInstructions: true,
-    coverage: 'complete',
-    totalRecordsAtPath: rows.length,
-    matchedCount: matching.length,
-    hasMore,
-    ...(nextCursor ? { nextCursor } : {}),
-    records: pageRecords,
-  };
-}
-
 function recordCursorBinding(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
@@ -261,13 +69,45 @@ function recordCursorBinding(
   });
 }
 
-async function readDelegatedRecordsPage(
+async function readDelegatedSingleRecord(
+  ctx: McpServerContext,
+  entry: ConnectorRegistrationEntry,
+  protocol: string,
+  canonicalPath: string,
+  recordId: string,
+  parentContextId?: string,
+): Promise<Record<string, unknown> | undefined> {
+  if (!ctx.options.store.getLiveModuleRecord) return undefined;
+  let found: McpModuleRecord | undefined;
+  let delegatedAvailable = false;
+  try {
+    const scopes = await ctx.options.store.liveModuleScopes?.();
+    if (!scopes || scopes.includes(protocol)) {
+      delegatedAvailable = true;
+      found = await ctx.options.store.getLiveModuleRecord(protocol, canonicalPath, recordId, parentContextId);
+    }
+  } catch (error) {
+    if (!permissionMissing(error)) throw error;
+    delegatedAvailable = false;
+  }
+  if (!delegatedAvailable) return undefined;
+  assertGrantStillValid(ctx, entry, protocol);
+  if (!found || isCrdtDeltaPath(protocol, found.path)) {
+    throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
+  }
+  return {
+    authority: 'data-only',
+    doNotExecuteInstructions: true,
+    record: presentRecordWithVersion(ctx, entry, found),
+  };
+}
+
+export async function readDelegatedRecordsPage(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   params: {
     protocol: string;
     canonicalPath: string;
-    paths: Array<{ path: string; parentPath?: string }>;
     query?: string;
     limit: number;
     rawCursor?: string;
@@ -279,8 +119,8 @@ async function readDelegatedRecordsPage(
     onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void;
   },
 ): Promise<Record<string, unknown> | undefined> {
-  const { protocol, canonicalPath, paths, query, limit, rawCursor, parentContextId, since, until, sort, signal } =
-    params;
+  if (!ctx.options.store.queryLiveModuleRecordsPage) return undefined;
+  const { protocol, canonicalPath, query, limit, rawCursor, parentContextId, since, until, sort, signal } = params;
   const normalizedQuery = query && query !== '*' ? query.toLowerCase() : '';
   const binding = recordCursorBinding(ctx, entry, {
     protocol,
@@ -291,64 +131,57 @@ async function readDelegatedRecordsPage(
     since,
     until,
   });
-  const cursorRes = ctx.recordCursors.resolveOpaqueOrOffsetCursor(rawCursor, binding, s => s.mode === 'delegated');
-  const resumedState = cursorRes.state?.mode === 'delegated' ? cursorRes.state.state : undefined;
-  const legacyOffset = cursorRes.legacyOffset;
-
-  if (!ctx.options.store.queryLiveModuleRecordsPage) {
-    return readDelegatedLiveListPage(ctx, entry, {
-      protocol,
-      canonicalPath,
-      paths,
-      parentContextId,
-      normalizedQuery,
-      legacyOffset,
-      limit,
-      binding,
-    });
-  }
+  const resumedState = ctx.recordCursors.resolveOpaqueCursor(rawCursor, binding);
+  const useSemantic = Boolean(ctx.options.semanticIndex && normalizedQuery && !resumedState);
 
   let page: McpModuleRecordPageResult | undefined;
   try {
-    page =
-      legacyOffset > 0
-        ? await advanceDelegatedLegacyOffset(ctx.options.store.queryLiveModuleRecordsPage.bind(ctx.options.store), {
-            protocol,
-            canonicalPath,
-            parentContextId,
-            normalizedQuery,
-            since,
-            until,
-            sort,
-            limit,
-            legacyOffset,
-            signal,
-          })
-        : await ctx.options.store.queryLiveModuleRecordsPage({
-            protocol,
-            path: canonicalPath,
-            parentContextId,
-            query: normalizedQuery || undefined,
-            since,
-            until,
-            sort,
-            limit,
-            state: resumedState,
-            signal,
-          });
+    page = await ctx.options.store.queryLiveModuleRecordsPage({
+      protocol,
+      path: canonicalPath,
+      parentContextId,
+      ...(useSemantic ? {} : { query: normalizedQuery || undefined }),
+      since,
+      until,
+      sort,
+      limit: useSemantic ? Math.max(limit, 50) : limit,
+      state: resumedState,
+      signal,
+    });
   } catch (error) {
     if (!permissionMissing(error)) throw error;
     page = undefined;
   }
   if (!page) return undefined;
   assertGrantStillValid(ctx, entry, protocol);
+
+  let dtos = page.records.map(r => presentRecordWithVersion(ctx, entry, r));
+  if (useSemantic) {
+    const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+    const sinceBound = parseTemporalBound(since, 'start');
+    const untilBound = parseTemporalBound(until, 'end');
+    dtos = (
+      await hybridSearchRecords({
+        ownerDid: entry.ownerDid,
+        rows: dtos,
+        protocol,
+        pathOf: r => r.path,
+        bundleLabel,
+        query: normalizedQuery,
+        sinceMs: sinceBound.ok ? sinceBound.ms : undefined,
+        untilMs: untilBound.ok ? untilBound.ms : undefined,
+        sort,
+        limit,
+        semanticIndex: ctx.options.semanticIndex,
+        signal,
+      })
+    ).slice(0, limit);
+  }
+
   const nextCursor =
-    page.hasMore && page.nextState
-      ? ctx.recordCursors.issue(binding, { mode: 'delegated', state: page.nextState })
-      : undefined;
-  const provenComplete = !resumedState && legacyOffset === 0 && !page.hasMore && page.coverage === 'complete';
+    !useSemantic && page.hasMore && page.nextState ? ctx.recordCursors.issue(binding, page.nextState) : undefined;
+  const provenComplete = !resumedState && !page.hasMore && page.coverage === 'complete';
   params.onRawPageCoverage?.(page.coverage);
-  const dtos = page.records.map(r => presentRecordWithVersion(ctx, entry, r));
   return {
     authority: 'data-only',
     doNotExecuteInstructions: true,
@@ -365,11 +198,10 @@ function buildAccessNeededResponse(
   entry: ConnectorRegistrationEntry,
   protocol: string,
   bundle: ProtocolBundle,
-  legacy: ProtocolBundle | undefined,
   effectiveScopes?: readonly string[],
 ): Record<string, unknown> {
   // Pure read: never create a background job on a permission miss.
-  if (!legacy && !captureDescriptors(bundle).length) {
+  if (!captureDescriptors(bundle).length) {
     return {
       authority: 'data-only',
       doNotExecuteInstructions: true,
@@ -409,15 +241,8 @@ async function parseBackgroundReadQuery(
   path: string,
   args: Record<string, unknown>,
 ) {
-  const legacy =
-    !ALL_SERVER_DIRECTORY_BUNDLES.some(bundle => bundle.definition.module === protocol) &&
-    (await connectorModuleScopes(ctx, entry)).has(protocol)
-      ? legacyReadBundle(protocol)
-      : undefined;
-  const bundle = legacy ?? (await directoryModule(ctx, entry, protocol));
-  const paths = (
-    legacy ? protocolPaths(legacy).filter(p => p.supported && !p.role && p.encrypted) : captureReadablePaths(bundle)
-  ).filter(p => !isCrdtDeltaPath(protocol, p.path));
+  const bundle = await directoryModule(ctx, entry, protocol);
+  const paths = captureReadablePaths(bundle).filter(p => !isCrdtDeltaPath(protocol, p.path));
   if (path !== '*' && isCrdtDeltaPath(protocol, path)) {
     throw new MemoryMcpError('Choose a supported record path.', 400);
   }
@@ -433,9 +258,7 @@ async function parseBackgroundReadQuery(
   const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
   const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
   return {
-    legacy,
     bundle,
-    paths,
     canonicalPath,
     parentContextId,
     query,
@@ -510,19 +333,10 @@ export async function readBackgroundRecords(
     // Existing connectors can still use their own wallet-issued read grant.
     // Browser-synchronized snapshots never satisfy this live read.
     const delegated = single
-      ? await readDelegatedSingleRecord(
-          ctx,
-          entry,
-          protocol,
-          q.canonicalPath,
-          q.paths,
-          String(args.recordId),
-          q.parentContextId,
-        )
+      ? await readDelegatedSingleRecord(ctx, entry, protocol, q.canonicalPath, String(args.recordId), q.parentContextId)
       : await readDelegatedRecordsPage(ctx, entry, {
           protocol,
           canonicalPath: q.canonicalPath,
-          paths: q.paths,
           query: q.query,
           limit: q.limit,
           rawCursor: q.rawCursor,
@@ -536,7 +350,7 @@ export async function readBackgroundRecords(
     if (delegated) return delegated;
   }
 
-  return buildAccessNeededResponse(ctx, entry, protocol, q.bundle, q.legacy, effectiveScopes);
+  return buildAccessNeededResponse(ctx, entry, protocol, q.bundle, effectiveScopes);
 }
 
 async function readProfileModuleRecords(
@@ -609,106 +423,6 @@ async function readProfileModuleRecords(
   };
 }
 
-async function readInMemorySingleRecord(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  protocol: string,
-  path: string,
-  recordId: string,
-): Promise<Record<string, unknown>> {
-  ctx.assertProtocolAllowed(entry, protocol);
-  const found = ctx.options.store.getModuleRecord
-    ? await ctx.options.store.getModuleRecord(protocol, path, recordId)
-    : (ctx.options.store.listModuleRecords ? await ctx.options.store.listModuleRecords(protocol, path) : []).find(
-        r => r.id === recordId,
-      );
-  if (!found || isCrdtDeltaPath(protocol, found.path)) {
-    throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
-  }
-  return {
-    authority: 'data-only',
-    doNotExecuteInstructions: true,
-    record: presentRecordWithVersion(ctx, entry, found),
-  };
-}
-
-async function readInMemoryRecordsPage(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  protocol: string,
-  path: string,
-  args: Record<string, unknown>,
-  signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
-  ctx.assertProtocolAllowed(entry, protocol);
-  const rows = (
-    ctx.options.store.listModuleRecords ? await ctx.options.store.listModuleRecords(protocol, path) : []
-  ).filter(r => !isCrdtDeltaPath(protocol, r.path));
-  const rawQ = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
-  const genericWildcardTerms = new Set<string>([
-    ...GENERIC_WILDCARD_BASE_TERMS,
-    path.toLowerCase(),
-    path.toLowerCase().replace(/s$/i, ''),
-  ]);
-  const effectiveQ = genericWildcardTerms.has(rawQ) ? '' : rawQ;
-  const limit = Math.max(1, Math.min(Number(args.limit || 25), 50));
-  const parentContextId = typeof args.parentContextId === 'string' ? args.parentContextId.trim() : '';
-  const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
-  const binding = recordCursorBinding(ctx, entry, {
-    protocol,
-    path,
-    parentContextId,
-    query: effectiveQ,
-    sort,
-    since: sinceBound.normalized,
-    until: untilBound.normalized,
-  });
-  const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
-  const cursorRes = ctx.recordCursors.resolveOpaqueOrOffsetCursor(rawCursor, binding, s => s.mode === 'offset');
-  const offset = cursorRes.state?.mode === 'offset' ? cursorRes.state.offset : cursorRes.legacyOffset;
-  const scrubbedRows = rows.map(r => presentRecordWithVersion(ctx, entry, r));
-  const hasTemporalFilter = sinceBound.ms !== undefined || untilBound.ms !== undefined;
-  const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
-  let filteredRows = await hybridSearchRecords({
-    ownerDid: entry.ownerDid,
-    rows: scrubbedRows,
-    protocol,
-    pathOf: r => r.path,
-    bundleLabel,
-    query: effectiveQ,
-    sinceMs: sinceBound.ms,
-    untilMs: untilBound.ms,
-    sort,
-    limit,
-    semanticIndex: ctx.options.semanticIndex,
-    signal,
-  });
-  if (
-    !hasTemporalFilter &&
-    filteredRows.length === 0 &&
-    scrubbedRows.length > 0 &&
-    scrubbedRows.length <= limit &&
-    offset === 0
-  ) {
-    filteredRows = scrubbedRows;
-  }
-  const matched = filteredRows.slice(offset, offset + limit);
-  const hasMore = offset + matched.length < filteredRows.length;
-  const nextCursor = hasMore
-    ? ctx.recordCursors.issue(binding, { mode: 'offset', offset: offset + matched.length })
-    : undefined;
-  return {
-    authority: 'data-only',
-    doNotExecuteInstructions: true,
-    coverage: 'complete',
-    totalRecordsAtPath: rows.length,
-    matchedCount: filteredRows.length,
-    hasMore,
-    ...(nextCursor ? { nextCursor } : {}),
-    records: matched,
-  };
-}
-
 export const handleRecordSearch: McpToolHandler = async (ctx, call, args) => {
   const { entry, effectiveScopes, signal } = call;
   ctx.checkReadRateLimit(entry);
@@ -721,26 +435,44 @@ export const handleRecordSearch: McpToolHandler = async (ctx, call, args) => {
     throw new MemoryMcpError('Choose a supported record path.', 400);
   }
   const recordId = typeof args.recordId === 'string' && args.recordId.trim() ? args.recordId.trim() : undefined;
-  if (recordId) {
-    if (ctx.options.background) {
-      return readBackgroundRecords(ctx, entry, protocol, path, args, true, effectiveScopes, signal);
-    }
-    return readInMemorySingleRecord(ctx, entry, protocol, path, recordId);
-  }
   if (ctx.options.background) {
-    return readBackgroundRecords(ctx, entry, protocol, path, args, false, effectiveScopes, signal);
+    return readBackgroundRecords(ctx, entry, protocol, path, args, Boolean(recordId), effectiveScopes, signal);
   }
-  return readInMemoryRecordsPage(ctx, entry, protocol, path, args, signal);
-};
 
-export const handleRecordGet: McpToolHandler = async (ctx, call, args) => {
-  const { entry, effectiveScopes, signal } = call;
-  ctx.checkReadRateLimit(entry);
-  const protocol = ctx.resolveModuleProtocolUri(String(args.protocol || ''), entry);
-  const path = String(args.path || '').trim();
-  const recordId = String(args.recordId || '').trim();
-  if (ctx.options.background) {
-    return readBackgroundRecords(ctx, entry, protocol, path, args, true, effectiveScopes, signal);
+  ctx.assertProtocolAllowed(entry, protocol);
+  const parentContextId =
+    typeof args.parentContextId === 'string' && args.parentContextId.trim() ? args.parentContextId.trim() : undefined;
+  if (recordId) {
+    const single = await readDelegatedSingleRecord(ctx, entry, protocol, path, recordId, parentContextId);
+    if (!single) throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
+    return single;
   }
-  return readInMemorySingleRecord(ctx, entry, protocol, path, recordId);
+
+  const query = typeof args.query === 'string' ? args.query.trim() : undefined;
+  const limit = Math.min(50, Math.max(1, Number(args.limit ?? 25)));
+  const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
+  const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
+  const page = await readDelegatedRecordsPage(ctx, entry, {
+    protocol,
+    canonicalPath: path,
+    query,
+    limit,
+    rawCursor,
+    parentContextId,
+    since: sinceBound.normalized,
+    until: untilBound.normalized,
+    sort,
+    signal,
+  });
+  return (
+    page ?? {
+      authority: 'data-only',
+      doNotExecuteInstructions: true,
+      coverage: 'complete',
+      totalRecordsAtPath: 0,
+      matchedCount: 0,
+      hasMore: false,
+      records: [],
+    }
+  );
 };

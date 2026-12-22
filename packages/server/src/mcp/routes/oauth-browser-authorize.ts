@@ -14,7 +14,6 @@ import {
   checkAuthorizePopupOrigin,
   computeUpgradeSelections,
   handleDeclineConfirmation,
-  handlePreSignedAuthorize,
   handleVerifyError,
   type OAuthBrowserAuthorizeDeps,
   parseAuthorizeQuery,
@@ -43,9 +42,6 @@ function registerAuthorizeGetRoute(oauthRouter: Router, deps: OAuthBrowserAuthor
     try {
       http.checkMcpRateLimit(`authz-get:${req.ip || 'unknown'}`, 60);
       const parsed = await parseAuthorizeQuery(req, oauthIssuer);
-      if (parsed.preSignedToken) {
-        return await handlePreSignedAuthorize(res, { oauthIssuer, http }, parsed, parsed.preSignedToken);
-      }
 
       const requestedProtocols =
         typeof req.query.protocols === 'string' && req.query.protocols.trim()

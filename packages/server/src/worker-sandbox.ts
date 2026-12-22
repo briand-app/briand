@@ -1,9 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, existsSync, openSync, realpathSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { type FidesTaintLabel } from '@briand/shared/capability-contract';
 
 export class WorkerSandboxSecurityError extends Error {
   constructor(
@@ -157,19 +156,10 @@ export interface WorkerLotLayout {
   workerDid: string;
   workDir: string;
   vaultDir: string;
-  socketDir: string;
-  coordinatorSocketPath: string;
-  dwnSocketPath: string;
-  capabilitySocketPath: string;
   cgroupPath: string;
 }
 
-export function resolveWorkerLotLayout(
-  baseLotsDir: string,
-  slotIndex: number,
-  workerDid: string,
-  runSocketDir?: string,
-): WorkerLotLayout {
+export function resolveWorkerLotLayout(baseLotsDir: string, slotIndex: number, workerDid: string): WorkerLotLayout {
   if (!Number.isInteger(slotIndex) || slotIndex < 1 || slotIndex > 100) {
     throw new WorkerSandboxSecurityError('Invalid worker lot slot index.', 'INVALID_SLOT_INDEX', 400);
   }
@@ -177,17 +167,12 @@ export function resolveWorkerLotLayout(
   const lotRootDir = resolve(baseLotsDir, `slot-${padded}`);
   const workDir = join(lotRootDir, 'work');
   const vaultDir = join(lotRootDir, 'vault');
-  const socketDir = runSocketDir ? join(resolve(runSocketDir), `slot-${padded}`) : join(lotRootDir, 'run');
   return {
     lotRootDir,
     slotIndex,
     workerDid,
     workDir,
     vaultDir,
-    socketDir,
-    coordinatorSocketPath: join(socketDir, 'coordinator.sock'),
-    dwnSocketPath: join(socketDir, 'dwn.sock'),
-    capabilitySocketPath: join(socketDir, 'capability.sock'),
     cgroupPath: `/lots/slot-${padded}`,
   };
 }
@@ -268,9 +253,6 @@ export function buildWorkerBwrapArgs(
     '--bind',
     layout.workDir,
     '/workspace',
-    '--bind',
-    layout.socketDir,
-    '/run/lot',
     '--chdir',
     '/workspace',
     '--clearenv',
@@ -289,15 +271,6 @@ export function buildWorkerBwrapArgs(
     '--setenv',
     'ENBOX_SLOT_INDEX',
     String(layout.slotIndex),
-    '--setenv',
-    'ENBOX_COORDINATOR_SOCKET',
-    '/run/lot/coordinator.sock',
-    '--setenv',
-    'ENBOX_DWN_SOCKET',
-    '/run/lot/dwn.sock',
-    '--setenv',
-    'ENBOX_CAPABILITY_SOCKET',
-    '/run/lot/capability.sock',
   );
 
   if (options.ipcToken) {
@@ -306,23 +279,6 @@ export function buildWorkerBwrapArgs(
 
   args.push('--', ...command);
   return args;
-}
-
-export interface AuthorizedUserGrant {
-  grantId: string;
-  ownerDid: string;
-  workerDid: string;
-  granteeDid?: string;
-  protocol: string;
-  /** Optional path prefix pinning (e.g. `['memory']`) for fine-grained DWN grants. */
-  allowedPaths?: readonly string[];
-  /** When true, authorizes unattended `workerDid`-signed `write`s to `allowedPaths` subject to `maxAllowedTaints`. */
-  allowWrite?: boolean;
-  /** Maximum FIDES taint labels permitted when `allowWrite` is true (defaults to `['private-dwn', 'cross-slot']`, blocking `untrusted-external`). */
-  maxAllowedTaints?: readonly FidesTaintLabel[];
-  /** Optional serialized `@enbox/connect` / DWN `PermissionGrant` message for remote DWN relay writes. */
-  dwnPermissionGrant?: Record<string, unknown>;
-  expiresAt: string;
 }
 
 export interface SandboxExecutionResult {
@@ -420,8 +376,6 @@ export async function executeWorkerLotCommand(
     throw new WorkerSandboxSecurityError('Provide a non-empty command array.', 'INVALID_COMMAND', 400);
   }
   await mkdir(layout.workDir, { recursive: true, mode: 0o700 });
-  await mkdir(layout.socketDir, { recursive: true, mode: 0o700 });
-  await chmod(layout.socketDir, 0o700).catch(() => {});
 
   const timeoutMs = Math.max(100, Math.min(60_000, options.timeoutMs ?? 10_000));
   const maxOutputBytes = options.maxOutputBytes ?? 32_768;
@@ -460,9 +414,6 @@ export async function executeWorkerLotCommand(
     PATH: `/usr/local/bin:/usr/bin:/bin:${dirname(process.execPath)}`,
     ENBOX_WORKER_DID: layout.workerDid,
     ENBOX_SLOT_INDEX: String(layout.slotIndex),
-    ENBOX_COORDINATOR_SOCKET: useBwrap ? '/run/lot/coordinator.sock' : layout.coordinatorSocketPath,
-    ENBOX_DWN_SOCKET: useBwrap ? '/run/lot/dwn.sock' : layout.dwnSocketPath,
-    ENBOX_CAPABILITY_SOCKET: useBwrap ? '/run/lot/capability.sock' : layout.capabilitySocketPath,
     ...(options.ipcToken ? { ENBOX_IPC_TOKEN: options.ipcToken } : {}),
   };
 

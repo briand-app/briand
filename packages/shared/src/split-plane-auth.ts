@@ -1,16 +1,15 @@
 import { fromBase64Url, getCachedEd25519VerifyKey, sha256Hex, toBase64Url } from './capability-contract';
-import type { FleetTierId } from './fleet-tiers';
 
 export { sha256Hex as sha256BodyHex };
 
 export interface GatewayToMachineClaims {
   purpose: 'enbox-gateway-to-machine-v1';
   iss: 'enbox-gateway';
-  /** Target Fly/local machineId (`aud`). */
+  /** Target worker machineId (`aud`). */
   aud: string;
   ownerDid: string;
   ownerDidHash: string;
-  tier: FleetTierId;
+  tier?: string;
   method: string;
   path: string;
   bodySha256: string;

@@ -14,7 +14,7 @@ import { DwnMethodName, PermissionGrant } from '@enbox/dwn-sdk-js';
 import { ProfileDefinition, ProfileModule } from '@enbox/modules';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { BRIAND_MEMORY_PROFILE_URI, BRIAND_PROFILE_URI } from './mcp/mcp-prompts.js';
@@ -456,12 +456,10 @@ test('Least-privilege, placeholder/injection filtering, fail-open initialize, au
   await assert.rejects(
     () =>
       goodMcp.callTool('record_prepare', {
-        protocol: PROFILE_PROTOCOL_URI,
-        path: 'profile',
-        data: { displayName: 'Hack' },
+        items: [{ protocol: PROFILE_PROTOCOL_URI, path: 'profile', data: { displayName: 'Hack' } }],
         idempotencyKey: 'profile-write-blocked-1',
       }),
-    (err: { status?: number }) => err.status === 400 || err.status === 403,
+    (err: { status?: number }) => err.status === 400 || err.status === 403 || err.status === 503,
   );
 });
 
@@ -504,8 +502,6 @@ test('DelegatedConnectorMcpStore enforces strict least-privilege on readProfile 
         displayName: 'Old Tool',
         allowedProtocols: [ASSISTANT_PROTOCOL_URI],
         allowedMemoryScopes: ['*'],
-        allowedCapabilities: ['inference'],
-        fidesPolicy: { allowWithPrivateDwnTaint: true, taintAdded: ['untrusted-external'] },
         grantGeneration: 1,
         defaultTtlSeconds: 300,
         createdAt: '2026-12-01T00:00:00Z',

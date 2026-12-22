@@ -1,7 +1,6 @@
 import { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
 import { DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol';
-import { legacyReadBundle } from '@briand/shared/legacy-module-read';
 import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import {
   compareRecordsByTemporalSort,
@@ -52,8 +51,7 @@ export async function resolveCatalogBundleFromEnbox(
   protocol: string,
   allowDataCatalog: boolean,
 ): Promise<ProtocolBundle | undefined> {
-  const fromCatalog =
-    ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol) ?? legacyReadBundle(protocol);
+  const fromCatalog = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol);
   if (fromCatalog) return fromCatalog;
   if (!allowDataCatalog) return undefined;
 

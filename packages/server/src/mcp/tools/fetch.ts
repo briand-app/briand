@@ -1,7 +1,7 @@
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { abbreviateDid } from '@briand/shared/profile-identity';
 import { recordTitle, typeLabel } from '@briand/shared/record-display';
 import { isRecord } from '@briand/shared/record-schema';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { conversationCitationUrl, memoryCitationUrl, recordCitationUrl } from '../presentation.js';
 import { isCrdtDeltaPath } from '../record-cursor.js';
@@ -28,12 +28,11 @@ async function fetchProfileItem(
   call: McpToolCallContext,
   rawId: string,
 ): Promise<Record<string, unknown>> {
-  const { entry, effectiveScopes, localAllowed } = call;
+  const { entry, effectiveScopes } = call;
   if (
     (effectiveScopes !== undefined &&
       !effectiveScopes.includes('memory:read') &&
       !effectiveScopes.includes('module:read')) ||
-    (localAllowed && !localAllowed.has('memory_recall') && !localAllowed.has('record_search')) ||
     !entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI)
   ) {
     throw notFoundError();
@@ -79,11 +78,8 @@ async function fetchMemoryItem(
   rawId: string,
   memoryId: string,
 ): Promise<Record<string, unknown>> {
-  const { entry, effectiveScopes, localAllowed } = call;
-  if (
-    (effectiveScopes !== undefined && !effectiveScopes.includes('memory:read')) ||
-    (localAllowed && !localAllowed.has('memory_recall'))
-  ) {
+  const { entry, effectiveScopes } = call;
+  if (effectiveScopes !== undefined && !effectiveScopes.includes('memory:read')) {
     throw notFoundError();
   }
   const memory = await getConfirmedMemoryById(ctx, entry, memoryId);
@@ -137,12 +133,12 @@ async function lookupFetchRecord(
     }
   }
   if (!entry.allowedProtocols.includes(target.protocol)) throw notFoundError();
-  const raw = ctx.options.store.getModuleRecord
-    ? await ctx.options.store.getModuleRecord(target.protocol, target.path, target.recordId)
-    : (ctx.options.store.listModuleRecords
-        ? await ctx.options.store.listModuleRecords(target.protocol, target.path)
-        : []
-      ).find(r => r.id === target.recordId);
+  const raw = await ctx.options.store.getLiveModuleRecord?.(
+    target.protocol,
+    target.path,
+    target.recordId,
+    target.parentContextId,
+  );
   if (!raw || isCrdtDeltaPath(target.protocol, raw.path)) return undefined;
   return ctx.attachRecordCitation(toMcpRecordDto(raw));
 }
@@ -153,11 +149,8 @@ async function fetchRecordItem(
   rawId: string,
   parsed: Extract<ParsedSearchItemId, { type: 'record' | 'record_handle' }>,
 ): Promise<Record<string, unknown>> {
-  const { entry, effectiveScopes, localAllowed } = call;
-  if (
-    (effectiveScopes !== undefined && !effectiveScopes.includes('module:read')) ||
-    (localAllowed && !localAllowed.has('record_search'))
-  ) {
+  const { entry, effectiveScopes } = call;
+  if (effectiveScopes !== undefined && !effectiveScopes.includes('module:read')) {
     throw notFoundError();
   }
   const resolvedTarget =
@@ -207,11 +200,10 @@ async function fetchSessionItem(
   rawId: string,
   parsed: Extract<ParsedSearchItemId, { type: 'session' }>,
 ): Promise<Record<string, unknown>> {
-  const { entry, effectiveScopes, localAllowed, signal } = call;
+  const { entry, effectiveScopes, signal } = call;
   if (
     (effectiveScopes !== undefined && !effectiveScopes.includes('session:read')) ||
-    (!entry.allowedMemoryScopes.includes('*') && !entry.allowedMemoryScopes.includes('session')) ||
-    (localAllowed && !localAllowed.has('session_search'))
+    (!entry.allowedMemoryScopes.includes('*') && !entry.allowedMemoryScopes.includes('session'))
   ) {
     throw notFoundError();
   }

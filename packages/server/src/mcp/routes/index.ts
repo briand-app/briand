@@ -30,14 +30,10 @@ export function mountRemoteMcpAndOAuthRoutes(
     background: options.background,
     semanticIndex: options.semanticIndex,
     onStateDirty: options.onStateDirty,
-    telemetryHeartbeatMs: options.telemetryHeartbeatMs,
     now: options.now,
   });
 
-  app.locals.getLegacyMcpTelemetryReport = (opts?: { days?: number; nowMs?: number }) =>
-    registry.staging.getLegacyTelemetryReport(opts);
-
-  const http = createMcpHttpContext(options, registry);
+  const http = createMcpHttpContext(options);
   mountOAuthRoutes(app, options, http);
 
   const dispatchMcpRequest = createMcpRequestDispatcher({ options, oauthIssuer, registry, http });

@@ -137,8 +137,6 @@ export function computeSearchHandle(
 }
 
 export interface MemoryMcpDataStore {
-  /** False for local draft-only SQLite stores that do not hold owner-confirmed DWN memories. */
-  supportsConfirmedRecall?: boolean;
   listMemories(): Promise<MemoryRecord[]>;
   listMemoriesWithCoverage?(): Promise<{ memories: MemoryRecord[]; complete: boolean }>;
   createMemory(
@@ -164,7 +162,6 @@ export interface MemoryMcpDataStore {
     complete: boolean;
     dataAuthorized: boolean;
   }>;
-  listSessions?(): Promise<McpSessionRecord[]>;
   querySessionsPage?(input?: {
     conversationId?: string;
     state?: McpSessionsPageState;
@@ -173,11 +170,6 @@ export interface MemoryMcpDataStore {
   }): Promise<McpSessionsPageResult>;
   upsertSession?(session: McpSessionRecord): Promise<McpSessionRecord>;
   liveModuleScopes?(): Promise<readonly string[]>;
-  listLiveModuleRecords?(
-    protocol: string,
-    path: string,
-    parentContextId?: string,
-  ): Promise<McpModuleRecord[] | undefined>;
   queryLiveModuleRecordsPage?(input: {
     protocol: string;
     path: string;
@@ -197,8 +189,6 @@ export interface MemoryMcpDataStore {
     recordId: string,
     parentContextId?: string,
   ): Promise<McpModuleRecord | undefined>;
-  listModuleRecords?(protocol: string, path: string): Promise<McpModuleRecord[]>;
-  getModuleRecord?(protocol: string, path: string, recordId: string): Promise<McpModuleRecord | undefined>;
   readProfile?(): Promise<McpConnectedProfile | undefined>;
   putSearchHandle?(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string;
   getSearchHandle?(input: {
@@ -206,15 +196,6 @@ export interface MemoryMcpDataStore {
     connectorEntryId: string;
     handle: string;
   }): SearchRecordHandleTarget | undefined;
-  stagePreparedRecord?(input: {
-    protocol: string;
-    path: string;
-    data: Record<string, unknown>;
-    actorSpiffeId: string;
-    idempotencyKey: string;
-    grantGeneration?: number;
-    payloadDigest?: string;
-  }): Promise<{ draftId: string }>;
 }
 
 export class MemoryMcpError extends Error {
@@ -243,10 +224,6 @@ export interface MemoryMcpServerOptions {
   now?: () => number;
   /** Durable HMAC secret used to sign opaque record & memory `expectedVersion` handles across restarts. */
   versionSecret?: string;
-  /** Local stdio CLI mode: derive tools/prompts/resources strictly from local SQLite capabilities with no wallet claims. */
-  localMode?: boolean;
-  /** True only when a local review UI exists for local SQLite staged record drafts. */
-  localReviewAvailable?: boolean;
   /** Shared deadline budget in ms for OpenAI-compatible parallel `search` scans (default 4500ms). */
   searchBudgetMs?: number;
 }
@@ -326,12 +303,6 @@ export function permissionMissing(error: unknown): boolean {
   );
 }
 
-export type McpRecordCursorPayload =
-  { mode: 'delegated'; state: McpModuleRecordPageState } | { mode: 'offset'; offset: number };
-
-export type McpSessionCursorPayload =
-  { mode: 'source'; state: McpSessionsPageState } | { mode: 'offset'; offset: number };
-
 export interface McpToolCallOptions {
   expectedGrantGeneration?: number;
   grantedScopes?: readonly string[];
@@ -341,7 +312,6 @@ export interface McpToolCallOptions {
 export interface McpToolCallContext {
   readonly entry: ConnectorRegistrationEntry;
   readonly effectiveScopes?: readonly string[];
-  readonly localAllowed?: ReadonlySet<string>;
   readonly signal?: AbortSignal;
 }
 
@@ -391,8 +361,8 @@ export interface McpServerContext {
   readonly options: MemoryMcpServerOptions;
   readonly now: () => number;
   readonly versionSecret: string;
-  readonly recordCursors: OpaqueCursorStore<McpRecordCursorPayload>;
-  readonly sessionCursors: OpaqueCursorStore<McpSessionCursorPayload>;
+  readonly recordCursors: OpaqueCursorStore<McpModuleRecordPageState>;
+  readonly sessionCursors: OpaqueCursorStore<McpSessionsPageState>;
   readonly proposalIdempotency: Map<string, { record: MemoryRecord; payloadDigest: string }>;
   readonly batchIdempotency: Map<string, { payloadDigest: string; result: Record<string, unknown> }>;
   readonly profileHintCache: Map<string, { value: McpConnectedProfile | null; expiresAt: number }>;
@@ -408,8 +378,6 @@ export interface McpServerContext {
     tokenScopes?: readonly string[],
   ): readonly string[] | undefined;
   attestCall(expectedGeneration?: number): Promise<ConnectorRegistrationEntry>;
-  supportsConfirmedRecall(): boolean;
-  localSupportedTools(): ReadonlySet<string> | undefined;
   checkReadRateLimit(entry: ConnectorRegistrationEntry): void;
   checkWriteRateLimit(entry: ConnectorRegistrationEntry, cost?: number): void;
   isMemoryScopeAllowed(entry: ConnectorRegistrationEntry, kind: MemoryKind): boolean;

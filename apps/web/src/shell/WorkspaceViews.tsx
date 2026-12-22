@@ -6,11 +6,9 @@ import { EmptyState, PanelFallback } from '../shared/ui';
 import { LocalSearchPanel } from './LocalSearchPanel';
 import type { WorkspaceAppState } from './useWorkspaceApp';
 
-const ProtocolPanel = lazy(() => import('../data/ProtocolPanel'));
 const PersonalAppsPanel = lazy(() => import('../apps/PersonalAppsPanel'));
 const DataDirectoryPanel = lazy(() => import('../data/DataDirectoryPanel'));
 const BackgroundActivityPanel = lazy(() => import('../inbox/BackgroundActivityPanel'));
-const InboxPanel = lazy(() => import('../inbox/InboxPanel'));
 const ConnectorPanel = lazy(() => import('../connectors/ConnectorPanel'));
 const SettingsPage = lazy(() => import('../settings/SettingsPage'));
 
@@ -28,58 +26,36 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
     <div className="view-container">
       {nav.dataOpen && (
         <Suspense fallback={<PanelFallback label="Loading your data…" />}>
-          {data.dataEditorModule !== undefined || data.protocolAction ? (
-            <ProtocolPanel
-              key={ownerDid || 'disconnected'}
-              active={nav.dataOpen}
-              connected={session.dataConnected}
-              initialModuleId={data.dataEditorModule}
-              revision={data.protocolRevision}
-              action={data.protocolAction}
-              onAuthorize={protocolId => void session.startConnection(protocolId)}
-              onBack={data.clearDataEditor}
-              onActionHandled={() => {
-                data.setDataEditorModule('');
-                data.setProtocolAction(null);
-              }}
-              onCatalogChanged={async () => {
-                data.bumpProtocolRevision();
-              }}
-              onUpdateBlockedChange={session.setProtocolUpdateBlocked}
-            />
-          ) : (
-            <DataDirectoryPanel
-              key={ownerDid}
-              connected={session.dataConnected}
-              ownerDid={ownerDid}
-              focusedModuleUri={nav.focusedModuleUri}
-              focusedRecordId={nav.focusedRecordId}
-              focusedRecordPath={nav.focusedRecordPath}
-              focusedRecordParent={nav.focusedRecordParent}
-              onSelectModuleUri={uri => {
-                nav.setFocusedModuleUri(uri);
-                nav.setFocusedRecordId(undefined);
-                nav.setFocusedRecordPath(undefined);
-                nav.setFocusedRecordParent(undefined);
-              }}
-              onConnect={onConnect}
-              renderApp={module =>
-                ownerDid && (
-                  <CollectionApp
-                    key={module}
-                    owner={ownerDid}
-                    modules={[module]}
-                    jobs={data.backgroundWork.jobs}
-                    reload={data.backgroundWork.reload}
-                  />
-                )
-              }
-              onEditModule={id => data.setDataEditorModule(id ?? '')}
-              onEditProfile={() => session.setProfileWizardMode('edit')}
-              revision={data.protocolRevision}
-              onCatalogChanged={data.bumpProtocolRevision}
-            />
-          )}
+          <DataDirectoryPanel
+            key={ownerDid}
+            connected={session.dataConnected}
+            ownerDid={ownerDid}
+            focusedModuleUri={nav.focusedModuleUri}
+            focusedRecordId={nav.focusedRecordId}
+            focusedRecordPath={nav.focusedRecordPath}
+            focusedRecordParent={nav.focusedRecordParent}
+            onSelectModuleUri={uri => {
+              nav.setFocusedModuleUri(uri);
+              nav.setFocusedRecordId(undefined);
+              nav.setFocusedRecordPath(undefined);
+              nav.setFocusedRecordParent(undefined);
+            }}
+            onConnect={onConnect}
+            renderApp={module =>
+              ownerDid && (
+                <CollectionApp
+                  key={module}
+                  owner={ownerDid}
+                  modules={[module]}
+                  jobs={data.backgroundWork.jobs}
+                  reload={data.backgroundWork.reload}
+                />
+              )
+            }
+            onEditProfile={() => session.setProfileWizardMode('edit')}
+            revision={data.protocolRevision}
+            onCatalogChanged={data.bumpProtocolRevision}
+          />
         </Suspense>
       )}
 
@@ -114,19 +90,9 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             memories={data.memoriesToReview}
             onConfirmMemory={memory => data.confirmMemory(memory, { rethrow: true })}
             onDismissMemory={memory => data.hideMemory(memory, { rethrow: true })}
-            legacyOpen={nav.workspaceView === 'inbox' || data.remoteInboxCounts.remoteTotal > 0}
-            legacy={
-              <InboxPanel
-                key={`inbox:${ownerDid || 'disconnected'}`}
-                active={nav.inboxOpen}
-                connected={session.dataConnected}
-                ownerDid={ownerDid}
-                onConnect={onConnect}
-                onMemorySaved={onRefreshData}
-                onOpenModule={idOrUri => void data.openModuleFromInbox(idOrUri)}
-                onPendingCountChange={data.handleInboxPendingCountChange}
-              />
-            }
+            connectorProposals={data.stagedConnectorProposals}
+            onConfirmConnectorProposal={data.confirmConnectorProposal}
+            onDismissConnectorProposal={data.dismissConnectorProposal}
           />
         </Suspense>
       )}

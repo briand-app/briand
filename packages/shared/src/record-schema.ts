@@ -3,57 +3,6 @@ import type { ModuleDefinition } from '@enbox/dwn-sdk-js';
 export type ProtocolDefinition = ModuleDefinition;
 
 export type JsonSchema = boolean | { [key: string]: any };
-export interface InlineWorkerProposal {
-  id: string;
-  proposalId: string;
-  runId: string;
-  workerDid: string;
-  slotIndex: number;
-  title: string;
-  summary: string;
-  targetProtocol: string;
-  targetPath: string;
-  recordData: Record<string, unknown>;
-  diffSummary: string;
-  status: 'pending' | 'accepted' | 'rejected';
-  workerSignature?: string;
-  workerPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  createdAt: string;
-}
-export interface PendingRecordDraft {
-  path: string;
-  data: unknown;
-  recordId?: string;
-  parentContextId?: string;
-  recipient?: string;
-  protocolRole?: string;
-  tags?: Record<string, unknown>;
-  dataFormat?: string;
-  idempotencyKey?: string;
-}
-export interface ProtocolAction {
-  id: string;
-  type: 'protocol_install' | 'record_prepare' | 'worker_proposal';
-  protocolId: string;
-  path?: string;
-  data?: unknown;
-  recordId?: string;
-  parentContextId?: string;
-  recipient?: string;
-  protocolRole?: string;
-  tags?: Record<string, unknown>;
-  dataFormat?: string;
-  title?: string;
-  slotIndex?: number;
-  workerName?: string;
-  workerRole?: string;
-  proposal?: InlineWorkerProposal;
-  pendingRecord?: PendingRecordDraft;
-  pendingRecords?: PendingRecordDraft[];
-  moduleUri?: string;
-  moduleLabel?: string;
-  authorized?: boolean;
-}
 export interface ProtocolBundle {
   id: string;
   label: string;

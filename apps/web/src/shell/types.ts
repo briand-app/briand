@@ -4,12 +4,8 @@ import type { FeedbackFailureContext, FeedbackRating } from '@briand/shared/trac
 import type { Conversation, Memory, Message } from '../api';
 import type { InvitePreview } from '../mint-client';
 
-/** Every view the workspace can show. `inbox` and `workers` are legacy URL aliases. */
-export type WorkspaceView =
-  'chat' | 'activity' | 'memory' | 'data' | 'apps' | 'connections' | 'search' | 'settings' | 'workers' | 'inbox';
-
-/** A primary navigation destination with legacy URL aliases resolved. */
-export type PrimaryView = 'chat' | 'activity' | 'memory' | 'data' | 'apps' | 'connections' | 'search' | 'settings';
+/** Canonical top-level workspace destinations. */
+export type WorkspaceView = 'chat' | 'activity' | 'memory' | 'data' | 'apps' | 'connections' | 'search' | 'settings';
 
 /** Deep-link URL query locators parsed from `window.location.search`. */
 export interface UrlLocators {
@@ -46,12 +42,6 @@ export interface ActiveAppPane {
 export interface EditingAppPane {
   app: PersonalApp;
   buildJobId?: string;
-}
-
-/** Server-staged inbox items counted separately from local unreviewed memories. */
-export interface RemoteInboxCounts {
-  remoteTotal: number;
-  connectorMemoryIds: string[];
 }
 
 /** Cascading forget preview displayed before permanently removing a memory. */

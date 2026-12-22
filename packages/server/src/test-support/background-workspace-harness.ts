@@ -33,7 +33,6 @@ export function inferenceResult(content: string, overrides: Partial<InferenceRes
     generationIds: [],
     finishReason: 'stop',
     toolRuns: [],
-    actions: [],
     ...overrides,
   };
 }

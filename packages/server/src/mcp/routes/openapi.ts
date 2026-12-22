@@ -1,4 +1,3 @@
-import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { isRecord } from '@briand/shared/record-schema';
 import { OAUTH_SUPPORTED_SCOPES } from '../../wallet-oauth/connect-controller.js';
 import {
@@ -207,58 +206,6 @@ export function buildPublicOpenApiSpec(baseUrl: string, options?: { background?:
         JobStatusResponse: JOB_STATUS_OUTPUT_SCHEMA,
       },
     },
-    paths,
-  };
-}
-
-export function buildOpenApiSpecForConnector(
-  baseUrl: string,
-  token: string,
-  entry: ConnectorRegistrationEntry,
-  options?: { grantedScopes?: readonly string[]; background?: boolean },
-) {
-  const cleanBase = baseUrl.replace(/\/+$/, '');
-  const serverUrl = `${cleanBase}/mcp/c/${encodeURIComponent(token)}`;
-  const paths: Record<string, unknown> = {};
-  for (const tool of listVisibleMcpTools(options)) {
-    paths[`/tools/${tool.name}`] = {
-      post: {
-        operationId: tool.name,
-        summary: tool.description,
-        description: tool.description,
-        'x-openai-isConsequential': !tool.annotations?.readOnlyHint,
-        requestBody: {
-          required: true,
-          content: {
-            'application/json': {
-              schema: tool.inputSchema,
-            },
-          },
-        },
-        responses: {
-          '200': {
-            description: `Result from ${tool.name}`,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  additionalProperties: true,
-                },
-              },
-            },
-          },
-        },
-      },
-    };
-  }
-  return {
-    openapi: '3.1.0',
-    info: {
-      title: `Briand — memory and personal data (${entry.displayName})`,
-      description: ENBOX_MCP_SERVER_INSTRUCTIONS,
-      version: '1.0.0',
-    },
-    servers: [{ url: serverUrl }],
     paths,
   };
 }

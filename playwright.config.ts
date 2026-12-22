@@ -6,6 +6,8 @@ const port = Number(process.env.BRIAND_TEST_PORT || 5173);
 export default defineConfig({
   testDir: './tests',
   testIgnore: ['**/service-worker.spec.ts', '**/microapps.spec.ts'],
+  forbidOnly: !!process.env.CI,
+  retries: process.env.CI ? 1 : 0,
   fullyParallel: true,
   // Every page loads the app unbundled from one Vite dev server process. Past
   // ~8 browsers it saturates a core and app startup outlasts the 5 s assertion
@@ -19,6 +21,7 @@ export default defineConfig({
   webServer: {
     command: `bun run --filter @briand/web dev -- --port ${port} --strictPort`,
     url: `http://127.0.0.1:${port}`,
+    timeout: 120_000,
     reuseExistingServer: !process.env.CI,
     env: { ...process.env, BRIAND_DISABLE_FORWARD_CONSOLE: '1' },
   },

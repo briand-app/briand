@@ -499,7 +499,6 @@ export function workspaceAnswer(content: string): InferenceResult {
     generationIds: [],
     finishReason: 'stop',
     toolRuns: [],
-    actions: [],
   };
 }
 

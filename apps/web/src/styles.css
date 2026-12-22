@@ -80,9 +80,6 @@
   --spring: cubic-bezier(.34, 1.56, .64, 1);
   --ease: cubic-bezier(.2, .7, .2, 1);
 
-  /* Legacy alias still referenced by ProtocolPanel */
-  --muted: var(--ink-3);
-
   color-scheme: light;
   font-family: var(--font);
   font-size: 14px;
@@ -727,26 +724,6 @@ code { font-family: var(--mono); font-size: .88em; }
 .live-activity > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scroll-bottom { position: absolute; left: 50%; transform: translateX(-50%); top: -48px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow); border-radius: 50%; }
 
-/* Inline actions proposed by the assistant */
-.protocol-chat-actions { display: grid; gap: 10px; margin: 14px 0 4px; }
-.protocol-chat-action {
-  display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; text-align: left;
-  border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--surface); color: var(--ink); font-size: 14px; font-weight: 550;
-  transition: border-color .15s, background .15s;
-}
-.protocol-chat-action:hover { border-color: var(--accent-line); background: var(--accent-softer); }
-.protocol-chat-action > svg:first-child { color: var(--accent); }
-.protocol-chat-action span { flex: 1; min-width: 0; }
-.protocol-chat-action small { display: block; margin-top: 2px; font-size: 12.5px; font-weight: 400; color: var(--ink-3); }
-.save-card { padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-sm); }
-.save-card.saved { border-color: var(--accent-line); background: var(--accent-softer); }
-.save-card-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.save-card-title { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; }
-.save-card-title > svg { color: var(--accent); }
-.save-card-note { margin: 8px 0 0; font-size: 13px; color: var(--ink-2); line-height: 1.5; }
-.save-card-items { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; }
-.save-card-items li { padding: 4px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
-
 /* Composer */
 .composer-area { width: 100%; max-width: 808px; margin: 0 auto; padding: 0 24px 18px; position: relative; }
 .composer-area > .error-banner, .composer-area > .notice-banner { margin-bottom: 10px; }
@@ -1129,7 +1106,6 @@ code { font-family: var(--mono); font-size: .88em; }
 .purge-summary { padding: 10px 14px; border-radius: var(--radius); background: var(--accent-softer); border: 1px solid var(--accent-soft); font-size: 14px; }
 .purge-list { margin: 14px 0 0; font-size: 14px; }
 .purge-list ul { margin: 6px 0 0; padding-left: 20px; line-height: 1.6; }
-.draft-fields { margin: 12px 0 0; }
 
 /* ==========================================================================
    Responsive
@@ -1213,8 +1189,6 @@ code { font-family: var(--mono); font-size: .88em; }
   .markdown pre { padding: 12px; font-size: 12.5px; max-width: 100%; }
   .markdown table { font-size: 13px; }
   .markdown th, .markdown td { padding: 8px 10px; }
-  .save-card { padding: 13px 14px; }
-  .save-card .card-actions .button { flex: 1 1 auto; }
   .chat-welcome { padding: 16px 0 24px; }
   .chat-welcome .briand-mark { width: 104px; height: 104px; }
   .chat-welcome h1 { font-size: clamp(32px, 8.5vw, 42px); margin-top: 20px; }

@@ -74,7 +74,10 @@ test.beforeAll(async () => {
   origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
 test.afterAll(async () => {
-  if (server) await new Promise<void>((done, reject) => server.close(error => (error ? reject(error) : done())));
+  if (server) {
+    server.closeAllConnections?.();
+    await new Promise<void>((done, reject) => server.close(error => (error ? reject(error) : done())));
+  }
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 test.beforeEach(() => {

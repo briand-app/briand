@@ -6,13 +6,10 @@ import { createHash } from 'node:crypto';
 import type { BackgroundWorkspace, ReviewDecision } from './background-workspace.js';
 import type { ChangeFeed } from './change-feed.js';
 import type { InferenceAuth } from './inference-auth.js';
-import { TurnError } from './inference-turns.js';
+import { TurnError } from './http-error.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
-import { connectorLineageGeneration } from '@briand/shared/capability-contract';
-import { issueFileSelectionHandle } from './mcp/file-selection.js';
-import type { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import type { WebPushService } from './web-push.js';
 import { ROUTINE_CADENCES, ROUTINE_KINDS } from '@briand/shared/routines';
 
@@ -28,7 +25,6 @@ export function createBackgroundRouter(options: {
   auth: InferenceAuth;
   workspace: BackgroundWorkspace;
   changes?: ChangeFeed;
-  oauthIssuer?: OAuthIssuer;
   webPush?: WebPushService;
 }): Router {
   const router = Router();
@@ -45,6 +41,54 @@ export function createBackgroundRouter(options: {
     } catch (error) {
       next(error);
     }
+  });
+  router.get('/machine/status', async (req, res) => {
+    res.json({ machine: await workspace.coordinator.getMachineStatus(owner(req)) });
+  });
+  router.post('/machine/wake', async (req, res) => {
+    exact(req.body ?? {}, []);
+    const accountId = owner(req);
+    const machine = await workspace.coordinator.wakeMachine(accountId);
+    const row = workspace.coordinator.fleetLedger.getMachine(accountId);
+    res.json({ machine: workspace.coordinator.toPublicMachineStatus(machine, row) });
+  });
+  router.post('/forget', (req, res) => {
+    exact(req.body, [
+      'recordIds',
+      'conversationIds',
+      'purgeRecordId',
+      'targetType',
+      'targetId',
+      'memoryIds',
+      'messageIds',
+      'runIds',
+      'indexSourceIds',
+    ]);
+    const idList = (value: unknown, label: string, maxItems = 200): string[] => {
+      if (value === undefined) return [];
+      if (!Array.isArray(value) || value.length > maxItems)
+        throw new TurnError(400, `Provide an array of at most ${maxItems} ${label}.`);
+      return value.map(item => string(item, label, 256));
+    };
+    const recordIds = [
+      ...idList(req.body.recordIds, 'record IDs', 200),
+      ...idList(req.body.memoryIds, 'memory IDs', 200),
+      ...idList(req.body.messageIds, 'message IDs', 200),
+      ...idList(req.body.runIds, 'run IDs', 200),
+      ...idList(req.body.indexSourceIds, 'index source IDs', 200),
+    ];
+    const conversationIds = [...idList(req.body.conversationIds, 'conversation IDs', 50)];
+    if (req.body.purgeRecordId !== undefined) string(req.body.purgeRecordId, 'purge record ID', 256);
+    if (req.body.targetType !== undefined) {
+      if (req.body.targetType !== 'memory' && req.body.targetType !== 'conversation')
+        throw new TurnError(400, 'Invalid forget target type.');
+    }
+    if (req.body.targetId !== undefined) {
+      const targetId = string(req.body.targetId, 'target ID', 256);
+      if (req.body.targetType === 'conversation') conversationIds.push(targetId);
+      else recordIds.push(targetId);
+    }
+    res.json(workspace.coordinator.purgeOwner(owner(req), { recordIds, conversationIds }));
   });
   router.get('/jobs', (req, res) =>
     res.json({ jobs: workspace.coordinator.jobs.list(owner(req)), inferenceReady: Boolean(workspace.inference) }),
@@ -457,45 +501,6 @@ export function createBackgroundRouter(options: {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${version.appId}-${version.versionId}.zip"`);
     res.send(sourceArchiveZip(version.sourceArchive));
-  });
-  router.post('/files/selection', async (req, res) => {
-    exact(req.body, ['connectorId', 'kind', 'recordId', 'ttlSeconds']);
-    const ownerDid = owner(req);
-    const kind = req.body.kind === 'attachment' ? 'attachment' : req.body.kind === 'file' ? 'file' : undefined;
-    if (!kind) throw new TurnError(400, 'Choose kind "file" or "attachment".');
-    const recordId = string(req.body.recordId, 'record ID', 256);
-    const connectorId = string(req.body.connectorId, 'connector ID', 200);
-    const ttlSeconds = req.body.ttlSeconds === undefined ? 900 : Number(req.body.ttlSeconds);
-    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > 86_400) {
-      throw new TurnError(400, 'Choose ttlSeconds between 30 and 86400.');
-    }
-    const connector = options.oauthIssuer?.connectController.getConnectorById(connectorId);
-    if (!connector || connector.ownerDid !== ownerDid || connector.revokedAt) {
-      throw new TurnError(404, 'Active connected tool not found.');
-    }
-    const fileMeta = await workspace.readAttachedFileMetadata(ownerDid, kind, recordId);
-    if (!fileMeta.ok) {
-      throw new TurnError(fileMeta.reason === 'not_found' ? 404 : 422, fileMeta.message);
-    }
-    const { name, mediaType, byteLength, sha256 } = fileMeta;
-    const secret = options.oauthIssuer
-      ? options.oauthIssuer.deriveSecret(`briand-mcp-version-v1:${ownerDid}`)
-      : createHash('sha256').update(`briand-mcp-version-v1:${ownerDid}`).digest('hex');
-    const issued = issueFileSelectionHandle(
-      secret,
-      { ownerDid, actorId: connector.spiffeId, grantGeneration: connectorLineageGeneration(connector) },
-      { kind, targetRecordId: recordId, name, mediaType, byteLength, sha256, ttlMs: ttlSeconds * 1000 },
-    );
-    res.json({
-      selectionRef: issued.handle,
-      expiresAt: issued.expiresAt,
-      kind,
-      recordId,
-      ...(name ? { name } : {}),
-      ...(mediaType ? { mediaType } : {}),
-      ...(byteLength !== undefined ? { byteLength } : {}),
-      ...(sha256 ? { sha256 } : {}),
-    });
   });
   router.post('/apps/:id/refresh-schedule', async (req, res) => {
     exact(req.body, ['intervalMinutes', 'enabled']);

@@ -11,7 +11,6 @@ import {
   moduleDirectory,
   moduleFingerprintSource,
 } from '@briand/shared/module-directory';
-import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { canonicalJson, protocolPaths, SYNTHETIC_CID_RE, type ProtocolBundle } from '@briand/shared/record-schema';
 import {
   normalizeRecordForSchema,
@@ -27,10 +26,13 @@ import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { releaseDigest, releaseFile, upgradeHostedShell, verifiedPublicRelease } from './published-wallet-origin.js';
+import { releaseFile, upgradeHostedShell } from './published-wallet-origin.js';
+
+const WATCHLISTS_BUNDLE = findModule('stock-watchlists')!.bundle;
+const WATCHLISTS_URI = WATCHLISTS_BUNDLE.definition.module;
 
 export function sampleAppPackage(): AppBuildPackage {
-  const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
+  const bundle = WATCHLISTS_BUNDLE;
   return {
     manifest: {
       schemaVersion: 1,
@@ -40,9 +42,9 @@ export function sampleAppPackage(): AppBuildPackage {
       runtimeVersion: 1,
       bindings: [
         {
-          module: STOCKS_PROTOCOL_URI,
+          module: WATCHLISTS_URI,
           fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
-          paths: ['holding'],
+          paths: ['watchlist'],
           permissions: ['read'],
         },
       ],
@@ -51,7 +53,7 @@ export function sampleAppPackage(): AppBuildPackage {
     modules: [{ ...bundle, paths: protocolPaths(bundle) }],
     source: {
       tsx: `import React, {useState} from 'react'; import {useFeature,useStore} from '@enbox/react'; import {AppStore} from './runtime';
-export default function App(){ const app=useFeature(AppStore); const col=app.collection('${STOCKS_PROTOCOL_URI}','holding'); const {records,status,error}=useStore(col); const [filter,setFilter]=useState(''); return <main><h1>My watchlist</h1><label>Filter<input aria-label="Filter" value={filter} onChange={e=>setFilter(e.target.value)}/></label><button onClick={()=>void col.refresh()}>Refresh records</button>{status==='loading'?<p>Loading…</p>:null}{error?<p role="alert">{error.message}</p>:null}<ul>{records.filter(r=>String(r.value.symbol).includes(filter)).map(r=><li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul></main>}`,
+export default function App(){ const app=useFeature(AppStore); const col=app.collection('${WATCHLISTS_URI}','watchlist'); const {records,status,error}=useStore(col); const [filter,setFilter]=useState(''); return <main><h1>My watchlist</h1><label>Filter<input aria-label="Filter" value={filter} onChange={e=>setFilter(e.target.value)}/></label><button onClick={()=>void col.refresh()}>Refresh records</button>{status==='loading'?<p>Loading…</p>:null}{error?<p role="alert">{error.message}</p>:null}<ul>{records.filter(r=>String(r.value.name).includes(filter)).map(r=><li key={r.record.id}>{String(r.value.name)}</li>)}</ul></main>}`,
       css: 'body{margin:0;font-family:system-ui;color:#243b2b;background:#f7f8f5}main{max-width:900px;margin:auto;padding:32px}li{padding:12px;background:white;margin:8px 0}input,button{padding:10px;margin:8px}',
     },
   };
@@ -328,9 +330,9 @@ test('micro-app builds are real static bundles with portable source and immutabl
       },
     });
     await store.build(
-      app(`type Row = { record: { id: string }; value: { symbol?: string } };
-      export default function App(){ const app = useFeature(AppStore); const col = app.collection('${STOCKS_PROTOCOL_URI}', 'holding'); const rows = useStore(col).records as unknown as Row[]; const [busy] = useState<string>(0 as any);
-        return <ul>{rows.map(row => <li key={row.record.id}><button onClick={() => void col.patch.run({ id: row.record.id, patch: { ...row.value } })}>{row.value.symbol}{busy}</button></li>)}</ul>; }`),
+      app(`type Row = { record: { id: string }; value: { name?: string } };
+      export default function App(){ const app = useFeature(AppStore); const col = app.collection('${WATCHLISTS_URI}', 'watchlist'); const rows = useStore(col).records as unknown as Row[]; const [busy] = useState<string>(0 as any);
+        return <ul>{rows.map(row => <li key={row.record.id}><button onClick={() => void col.patch.run({ id: row.record.id, patch: { ...row.value } })}>{row.value.name}{busy}</button></li>)}</ul>; }`),
     );
     // Standard web APIs (approved curated fetch, localStorage, iframe), Recharts, and Leaflet/lucide-react build cleanly, and
     // importing leaflet auto-bundles sanitized Leaflet CSS into styles.css without relative image URLs.
@@ -347,7 +349,7 @@ test('micro-app builds are real static bundles with portable source and immutabl
           import { AppStore } from './runtime';
           export default function App() {
             const app = useFeature(AppStore);
-            const { records } = useStore(app.collection('${STOCKS_PROTOCOL_URI}', 'holding'));
+            const { records } = useStore(app.collection('${WATCHLISTS_URI}', 'watchlist'));
             const mapRef = useRef<HTMLDivElement>(null);
             useEffect(() => {
               if (!mapRef.current) return;
@@ -358,7 +360,7 @@ test('micro-app builds are real static bundles with portable source and immutabl
               void fetch('https://photon.komoot.io/api/?q=Orlando');
               return localStorage.getItem('cache');
             };
-            const chartData = records.map((r, i) => ({ name: String(r.value.symbol ?? i), v: i + 1 }));
+            const chartData = records.map((r, i) => ({ name: String(r.value.name ?? i), v: i + 1 }));
             return <main><div ref={mapRef} /><MapPin size={16} /><ResponsiveContainer width="100%" height={120}><BarChart data={chartData}><Bar dataKey="v" /></BarChart></ResponsiveContainer><iframe title="embed" src="https://example.com" /><button onClick={loadCache}>{records.length}</button></main>;
           }`,
       },
@@ -403,7 +405,7 @@ test('micro-app builds are real static bundles with portable source and immutabl
     );
 
     const nestedWithoutWithin = `import { useFeature, useStore } from '@enbox/react'; import { AppStore } from './runtime';
-      export default function App(){ const app = useFeature(AppStore); const notes = useStore(app.collection('${STOCKS_PROTOCOL_URI}', 'holding/note') as any); return <p>{notes.records.length}</p>; }`;
+      export default function App(){ const app = useFeature(AppStore); const notes = useStore(app.collection('${WATCHLISTS_URI}', 'watchlist/stock') as any); return <p>{notes.records.length}</p>; }`;
     await assert.rejects(
       store.build({ ...input, source: { ...input.source, tsx: nestedWithoutWithin } }),
       /Nested collection requires a parent contextId|Unknown collection binding/,
@@ -510,8 +512,8 @@ test('build.mjs catches invalid bindings, read-only writes, unauthorized deletes
       ...deletableBase,
       requireWalletUi: true,
       requiredWrites: [
-        { module: STOCKS_PROTOCOL_URI, path: 'holding', operation: 'create' },
-        { module: STOCKS_PROTOCOL_URI, path: 'holding', operation: 'delete' },
+        { module: WATCHLISTS_URI, path: 'watchlist', operation: 'create' },
+        { module: WATCHLISTS_URI, path: 'watchlist', operation: 'delete' },
       ],
       source: {
         ...deletableBase.source,
@@ -521,17 +523,17 @@ test('build.mjs catches invalid bindings, read-only writes, unauthorized deletes
           export default function App() {
             const conn = useEnboxConnection();
             const app = useFeature(AppStore);
-            const col = app.collection('${STOCKS_PROTOCOL_URI}', 'holding');
+            const col = app.collection('${WATCHLISTS_URI}', 'watchlist');
             const { records } = useStore(col);
             const feed = useDataSource('quotes');
-            const [sym, setSym] = useState('');
+            const [name, setName] = useState('');
             if (!conn.isConnected) return <main><button onClick={() => void conn.connect()}>Connect</button></main>;
             const submit = async (e: React.FormEvent<HTMLFormElement>) => {
               e.preventDefault();
-              await col.create.run({ symbol: sym, status: 'watching' });
+              await col.create.run({ name });
               void fetch('https://quotes.example.com/v1/status');
             };
-            return <main><form onSubmit={submit}><input value={sym} onChange={e => setSym(e.currentTarget.value)} /><button>Add</button></form>{records.map(r => <button key={r.record.id} onClick={() => void col.delete.run(r.record.id)}>Remove</button>)}{feed.loading ? 'loading' : ''}</main>;
+            return <main><form onSubmit={submit}><input value={name} onChange={e => setName(e.currentTarget.value)} /><button>Add</button></form>{records.map(r => <button key={r.record.id} onClick={() => void col.delete.run(r.record.id)}>Remove</button>)}{feed.loading ? 'loading' : ''}</main>;
           }`,
       },
     });
@@ -547,10 +549,10 @@ test('build.mjs catches invalid bindings, read-only writes, unauthorized deletes
           import { AppStore, useDataSource } from './runtime';
           export default function App() {
             const app = useFeature(AppStore);
-            const badRead = useStore(app.collection('${STOCKS_PROTOCOL_URI}', 'nonexistent'));
-            const col = app.collection('${STOCKS_PROTOCOL_URI}', 'holding');
+            const badRead = useStore(app.collection('${WATCHLISTS_URI}', 'nonexistent'));
+            const col = app.collection('${WATCHLISTS_URI}', 'watchlist');
             const badFeed = useDataSource('missing-feed');
-            const onAdd = () => void col.create.run({ symbol: 'AAPL', status: 'watching' });
+            const onAdd = () => void col.create.run({ name: 'Tech' });
             const onDel = () => void col.delete.run('id-1');
             return <main><button onClick={onAdd}>{badRead.records.length}{String(badFeed.loading)}</button><button onClick={onDel}>Del</button></main>;
           }`,
@@ -576,7 +578,7 @@ test('build.mjs catches invalid bindings, read-only writes, unauthorized deletes
           import { AppStore } from './runtime';
           export default function App() {
             const app = useFeature(AppStore);
-            const col = app.collection('${STOCKS_PROTOCOL_URI}', 'holding');
+            const col = app.collection('${WATCHLISTS_URI}', 'watchlist');
             return <button onClick={() => void col.delete.run('id-1')}>Delete</button>;
           }`,
         },
@@ -610,8 +612,8 @@ test('build.mjs catches invalid bindings, read-only writes, unauthorized deletes
           import { AppStore } from './runtime';
           export default function App() {
             const app = useFeature(AppStore);
-            const col = app.collection('${STOCKS_PROTOCOL_URI}', 'holding');
-            return <button onClick={() => void col.create.run({ tickerSymbol: 'AAPL', status: 'watching' })}>Add</button>;
+            const col = app.collection('${WATCHLISTS_URI}', 'watchlist');
+            return <button onClick={() => void col.create.run({ tickerSymbol: 'AAPL', name: 'Tech' })}>Add</button>;
           }`,
         },
       }),
@@ -884,37 +886,6 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
     assert.ok(upgraded.some(file => file.path === 'icon.svg'));
     assert.ok(upgraded.some(file => file.path === 'icon-192.png'));
     assert.deepEqual(upgraded.find(file => file.path === 'app.js')!.data, byPath.get('app.js'));
-
-    // verifiedPublicRelease reproduces the exact digest for branded releases with icon.svg + icon-192.png.
-    const headersText = byPath.get('_headers')!.toString('utf8');
-    const cspLine = headersText.split('\n').find(line => /Content-Security-Policy:/i.test(line))!;
-    const csp = cspLine.slice(cspLine.indexOf(':') + 1).trim();
-    const expectedDigest = releaseDigest(
-      artifact.files.map(file => releaseFile(file.path, Buffer.from(file.data, 'base64'))),
-    );
-    const mockFetch: typeof fetch = async input => {
-      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
-      const filePath = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-      const data = byPath.get(filePath);
-      if (!data) return new Response('Not found', { status: 404 });
-      const headers = new Headers({
-        'x-content-type-options': 'nosniff',
-        'referrer-policy': 'strict-origin',
-        'content-security-policy': csp,
-        'content-type': filePath.endsWith('.js')
-          ? 'application/javascript'
-          : filePath.endsWith('.svg')
-            ? 'image/svg+xml'
-            : filePath.endsWith('.png')
-              ? 'image/png'
-              : 'text/html',
-      });
-      return new Response(new Uint8Array(data), { status: 200, headers });
-    };
-    const verified = await verifiedPublicRelease(mockFetch, 'https://moms-recipes.on.briand.app', expectedDigest);
-    assert.equal(verified.effectiveDigest, expectedDigest);
-    assert.ok(verified.files.some(file => file.path === 'icon.svg'));
-    assert.ok(verified.files.some(file => file.path === 'icon-192.png'));
 
     // Backward compatibility: pre-icon 10-file artifacts stored on disk still pass store.read() integrity checks.
     const legacyAppId = 'app-legacy-pre-icon';

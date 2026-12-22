@@ -458,9 +458,13 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
         params: {
           name: 'record_prepare',
           arguments: {
-            protocol: f.stockBundle.definition.module,
-            path: 'watchlist',
-            data: { name: 'Blocked after module revoke' },
+            items: [
+              {
+                protocol: f.stockBundle.definition.module,
+                path: 'watchlist',
+                data: { name: 'Blocked after module revoke' },
+              },
+            ],
             sourceText: 'Save watchlist Blocked after module revoke.',
             idempotencyKey: 'blocked-after-single-revoke',
           },
@@ -516,8 +520,6 @@ test('Plan 04: canonical payload digest detects changed text, appended items, sh
     allowedProtocols: [ASSISTANT_PROTOCOL_URI],
     allowedMemoryScopes: ['fact', 'preference', 'decision', 'constraint'] as const,
     grantedScopes: ['memory:read', 'memory:propose'],
-    allowedCapabilities: ['inference', 'validator'] as const,
-    fidesPolicy: { allowWithPrivateDwnTaint: true, taintAdded: ['untrusted-external'] as const },
     grantGeneration: 1,
     defaultTtlSeconds: 300,
     createdAt: '2026-12-01T00:00:00.000Z',

@@ -49,8 +49,7 @@ export const browserAttachments={
           expiresAt: '2099-01-01T00:00:00Z',
           inferenceReady: true,
         });
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
       if (path === '/__attachment-test/access') return json({ allowed });
       if (path === '/__attachment-test/enable') {
         allowed = true;

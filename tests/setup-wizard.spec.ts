@@ -20,9 +20,7 @@ test('a new wallet starts with chat and data without a worker setup wizard', asy
           expiresAt: '2099-01-01T00:00:00Z',
           inferenceReady: true,
         });
-      if (path === '/api/connectors')
-        return json({ connectors: [], serverProposals: [], preparedDrafts: [], backgroundSync: true });
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], backgroundSync: true });
       if (path === '/__dwn-test/conversations') return json({ conversations: [] });
       if (path === '/__dwn-test/memories') return json({ memories: [] });
       if (path === '/__dwn-test/protocols') return json({ protocols: [] });
@@ -36,5 +34,4 @@ test('a new wallet starts with chat and data without a worker setup wizard', asy
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeEnabled();
-  expect(requests.some(request => request.path === '/api/fleet/workers' && request.method === 'POST')).toBe(false);
 });

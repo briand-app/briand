@@ -9,13 +9,6 @@ import {
   normalizeSearchHandleTarget,
   type SearchRecordHandleTarget,
 } from '../server/types.js';
-import {
-  LegacyTelemetryStore,
-  type LegacyMcpTelemetryReport,
-  type LegacyMcpTrafficClass,
-  type LegacyMcpUrlRouteKind,
-  type LegacyMcpUrlUsageRow,
-} from './legacy-telemetry.js';
 
 export type StagedVerdictStatus = 'pending' | 'confirmed' | 'dismissed';
 
@@ -33,33 +26,12 @@ export interface StagedMemoryProposal {
   updatedAt: string;
 }
 
-export interface StagedPreparedDraft {
-  draftId: string;
-  ownerDid: string;
-  entryId: string;
-  actorSpiffeId: string;
-  idempotencyKey: string;
-  protocol: string;
-  path: string;
-  data: Record<string, unknown>;
-  status: StagedVerdictStatus;
-  committedRecordId?: string;
-  verdictAt?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
 interface StagingStatements {
   upsertProposal: StatementSync;
   selectProposalByKey: StatementSync;
   selectProposalById: StatementSync;
   listProposals: StatementSync;
   updateProposalVerdict: StatementSync;
-  upsertDraft: StatementSync;
-  selectDraftByKey: StatementSync;
-  selectDraftById: StatementSync;
-  listDrafts: StatementSync;
-  updateDraftVerdict: StatementSync;
   insertBatchKey: StatementSync;
   selectBatchKey: StatementSync;
   upsertContinuation: StatementSync;
@@ -89,25 +61,9 @@ function initStagingSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_mcp_proposals_owner ON mcp_memory_proposals(owner_did, status, updated_at DESC);
 
-    CREATE TABLE IF NOT EXISTS mcp_prepared_drafts (
-      draft_id TEXT PRIMARY KEY,
-      owner_did TEXT NOT NULL,
-      entry_id TEXT NOT NULL,
-      actor_spiffe_id TEXT NOT NULL,
-      idempotency_key TEXT NOT NULL,
-      grant_generation INTEGER NOT NULL DEFAULT 0,
-      payload_digest TEXT,
-      protocol TEXT NOT NULL,
-      path TEXT NOT NULL,
-      data_json TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',
-      committed_record_id TEXT,
-      verdict_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(owner_did, actor_spiffe_id, idempotency_key)
-    );
-    CREATE INDEX IF NOT EXISTS idx_mcp_drafts_owner ON mcp_prepared_drafts(owner_did, status, updated_at DESC);
+    DROP TABLE IF EXISTS mcp_prepared_drafts;
+    DROP TABLE IF EXISTS mcp_legacy_url_usage;
+    DROP TABLE IF EXISTS mcp_legacy_telemetry_state;
 
     CREATE TABLE IF NOT EXISTS mcp_idempotency_keys (
       owner_did TEXT NOT NULL,
@@ -154,14 +110,12 @@ function initStagingSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_mcp_search_handles_updated ON mcp_search_handles(updated_at);
   `);
 
-  for (const table of ['mcp_memory_proposals', 'mcp_prepared_drafts'] as const) {
-    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-    if (!cols.some(c => c.name === 'payload_digest')) {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN payload_digest TEXT`);
-    }
-    if (!cols.some(c => c.name === 'grant_generation')) {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN grant_generation INTEGER NOT NULL DEFAULT 0`);
-    }
+  const cols = db.prepare('PRAGMA table_info(mcp_memory_proposals)').all() as Array<{ name: string }>;
+  if (!cols.some(c => c.name === 'payload_digest')) {
+    db.exec('ALTER TABLE mcp_memory_proposals ADD COLUMN payload_digest TEXT');
+  }
+  if (!cols.some(c => c.name === 'grant_generation')) {
+    db.exec('ALTER TABLE mcp_memory_proposals ADD COLUMN grant_generation INTEGER NOT NULL DEFAULT 0');
   }
 }
 
@@ -189,29 +143,6 @@ function prepareStagingStatements(db: DatabaseSync): StagingStatements {
       UPDATE mcp_memory_proposals
       SET status = ?, committed_record_id = ?, verdict_at = ?, memory_json = ?, updated_at = ?
       WHERE owner_did = ? AND proposal_id = ?
-    `),
-    upsertDraft: db.prepare(`
-      INSERT INTO mcp_prepared_drafts (
-        draft_id, owner_did, entry_id, actor_spiffe_id, idempotency_key,
-        grant_generation, payload_digest,
-        protocol, path, data_json, status, committed_record_id, verdict_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
-      ON CONFLICT(owner_did, actor_spiffe_id, idempotency_key) DO NOTHING
-    `),
-    selectDraftByKey: db.prepare(`
-      SELECT * FROM mcp_prepared_drafts
-      WHERE owner_did = ? AND actor_spiffe_id = ? AND idempotency_key = ?
-    `),
-    selectDraftById: db.prepare(`
-      SELECT * FROM mcp_prepared_drafts WHERE owner_did = ? AND draft_id = ?
-    `),
-    listDrafts: db.prepare(`
-      SELECT * FROM mcp_prepared_drafts WHERE owner_did = ? ORDER BY created_at DESC
-    `),
-    updateDraftVerdict: db.prepare(`
-      UPDATE mcp_prepared_drafts
-      SET status = ?, committed_record_id = ?, verdict_at = ?, updated_at = ?
-      WHERE owner_did = ? AND draft_id = ?
     `),
     insertBatchKey: db.prepare(`
       INSERT INTO mcp_idempotency_keys (
@@ -297,25 +228,15 @@ function mapProposalRow(row: Record<string, unknown>): StagedMemoryProposal {
   };
 }
 
-function mapDraftRow(row: Record<string, unknown>): StagedPreparedDraft {
-  return {
-    draftId: String(row.draft_id),
-    ...mapStagedMeta(row),
-    protocol: String(row.protocol),
-    path: String(row.path),
-    data: JSON.parse(String(row.data_json)) as Record<string, unknown>,
-  };
-}
-
 /**
- * Durable SQLite store for MCP `memory_propose` / `session_checkpoint` proposals
- * and `record_prepare` drafts. Survives Gateway restarts and tracks owner Confirm/Dismiss verdicts.
+ * Durable SQLite store for MCP `memory_propose` proposals, idempotency keys,
+ * MRTR continuations, and search handles. Survives Gateway restarts and tracks
+ * owner Confirm/Dismiss verdicts.
  */
 export class PersistentMcpStagingStore {
-  /** Told which owner's queue changed after a proposal or draft is staged or decided. */
+  /** Told which owner's queue changed after a proposal is staged or decided. */
   readonly changes = new OwnerChangeListeners();
   private readonly stmts: StagingStatements;
-  private readonly telemetry: LegacyTelemetryStore;
   private readonly handleSecret: Buffer;
   private readonly onStateDirty?: () => void;
 
@@ -328,7 +249,6 @@ export class PersistentMcpStagingStore {
     this.handleSecret = options.handleSecret ? Buffer.from(options.handleSecret) : randomBytes(32);
     initStagingSchema(this.db);
     this.stmts = prepareStagingStatements(this.db);
-    this.telemetry = new LegacyTelemetryStore(this.db, fn => this.runTx(fn), this.now, this.onStateDirty);
   }
 
   private runTx<T>(fn: () => T): T {
@@ -669,101 +589,5 @@ export class PersistentMcpStagingStore {
         );
       },
     );
-  }
-
-  stagePreparedDraft(input: {
-    ownerDid: string;
-    entryId: string;
-    actorSpiffeId: string;
-    idempotencyKey: string;
-    grantGeneration?: number;
-    payloadDigest?: string;
-    protocol: string;
-    path: string;
-    data: Record<string, unknown>;
-  }): { draft: StagedPreparedDraft; deduplicated: boolean } {
-    const digest =
-      input.payloadDigest ??
-      createHash('sha256')
-        .update(canonicalJson({ protocol: input.protocol, path: input.path, data: input.data }))
-        .digest('hex');
-    const generation = input.grantGeneration ?? 0;
-    const { item: draft, deduplicated } = this.stageIdempotentRow(
-      this.stmts.selectDraftByKey,
-      mapDraftRow,
-      { ...input, generation, digest },
-      'This idempotencyKey was already used for a different record draft.',
-      nowIso =>
-        this.stmts.upsertDraft.run(
-          `draft-${randomUUID()}`,
-          input.ownerDid,
-          input.entryId,
-          input.actorSpiffeId,
-          input.idempotencyKey,
-          generation,
-          digest,
-          input.protocol,
-          input.path,
-          JSON.stringify(input.data),
-          nowIso,
-          nowIso,
-        ),
-    );
-    return { draft, deduplicated };
-  }
-
-  listDraftsForOwner(ownerDid: string, options: { status?: StagedVerdictStatus } = {}): StagedPreparedDraft[] {
-    return this.listForOwner(this.stmts.listDrafts, mapDraftRow, ownerDid, options.status);
-  }
-
-  applyDraftVerdict(input: {
-    ownerDid: string;
-    draftId: string;
-    verdict: 'confirmed' | 'dismissed';
-    committedRecordId?: string;
-  }): StagedPreparedDraft | undefined {
-    return this.applyVerdict(
-      this.stmts.selectDraftById,
-      mapDraftRow,
-      input.ownerDid,
-      input.draftId,
-      input.committedRecordId,
-      (_current, committedRecordId, nowIso) => {
-        this.stmts.updateDraftVerdict.run(
-          input.verdict,
-          committedRecordId,
-          nowIso,
-          nowIso,
-          input.ownerDid,
-          input.draftId,
-        );
-      },
-    );
-  }
-
-  recordTelemetryObservation(nowMs?: number, options: { markReset?: boolean; incompleteReason?: string } = {}): void {
-    this.telemetry.recordTelemetryObservation(nowMs, options);
-  }
-
-  markLegacyTelemetryStateReset(nowMs?: number): void {
-    this.telemetry.markLegacyTelemetryStateReset(nowMs);
-  }
-
-  recordLegacyUrlUsage(
-    entryId: string,
-    routeKind: LegacyMcpUrlRouteKind,
-    trafficClass: LegacyMcpTrafficClass = 'real',
-  ): void {
-    this.telemetry.recordLegacyUrlUsage(entryId, routeKind, trafficClass);
-  }
-
-  listLegacyUrlUsage(options: { sinceDayUtc?: string; entryId?: string } = {}): LegacyMcpUrlUsageRow[] {
-    return this.telemetry.listLegacyUrlUsage(options);
-  }
-
-  getLegacyTelemetryReport(
-    options: { days?: number; nowMs?: number; maxGapMs?: number; requiredConsecutiveDays?: number } = {},
-  ): LegacyMcpTelemetryReport {
-    return this.telemetry.getLegacyTelemetryReport(options);
   }
 }

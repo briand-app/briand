@@ -10,9 +10,8 @@ import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetwo
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import { ProfileModule } from '@enbox/modules';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { legacyReadBundle } from '@briand/shared/legacy-module-read';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../../dwn-endpoints.js';
 import { PublicDwnRpcClient } from '../../dwn-rpc-client.js';
@@ -208,9 +207,7 @@ export class DelegatedDwnSessionPool {
       .filter(uri => !internalUris.has(uri))
       .flatMap(uri => {
         const known =
-          internalWorkspaceBundle(uri) ??
-          ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri) ??
-          legacyReadBundle(uri);
+          internalWorkspaceBundle(uri) ?? ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri);
         return known ? [known] : [];
       })
       .map(b => ({

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -20,13 +20,6 @@ import { BackgroundJobRunner } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
-import {
-  MAX_INJECTED_CONTEXT_CHARS,
-  parseBoundedHookStdin,
-  readTranscriptEntriesDelta,
-  runLifecycleHook,
-} from './mcp/hook-adapter.js';
-import { FileHookStateStore, InMemoryHookStateStore } from './test-support/hook-state-stores.js';
 import { MEMORY_MCP_TOOLS, MemoryMcpServer } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
@@ -790,58 +783,26 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     assert.equal(serverJson.remotes[0]?.type, 'streamable-http');
     assert.equal(serverJson.remotes[0]?.url, 'https://api.briand.app/mcp');
 
-    // --- Item 9: Legacy /mcp/c/:connectorToken & pre-signed authorize usage metrics (no token/path stored) ---
+    // --- Item 9: Legacy /mcp/c/:connectorToken* endpoints & pre-signed authorize are retired ---
     const legacyTok = stdTok.accessToken;
-    await fetch(`${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 90, method: 'ping' }),
-    });
-    await fetch(`${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/openapi.json`);
-    await fetch(`${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/tools/memory_recall`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: 'hello' }),
-    });
-    await fetch(`${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/briand.mcpb`);
-    await fetch(
-      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(loopbackReg.client_id)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:4321/callback')}&code_challenge=${'c'.repeat(43)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp/c/${legacyTok}`)}&scope=memory:read`,
-      { redirect: 'manual' },
-    );
-
-    const todayUtc = new Date().toISOString().slice(0, 10);
-    const todayStartMs = Date.parse(`${todayUtc}T00:00:00.000Z`);
-    const staging = app.locals.mcpRegistry.staging;
-    for (let offset = 0; offset < 86_400_000; offset += 30 * 60_000) {
-      staging.recordTelemetryObservation(todayStartMs + offset);
+    for (const [method, url] of [
+      ['POST', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}`],
+      ['GET', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/openapi.json`],
+      ['POST', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/tools/memory_recall`],
+      ['GET', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/briand.mcpb`],
+    ] as const) {
+      const legacyRes = await fetch(url, {
+        method,
+        ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: '{}' } : {}),
+      });
+      assert.equal(legacyRes.status, 404, `retired legacy route ${method} ${url} returns 404`);
     }
-    staging.recordTelemetryObservation(todayStartMs + 86_400_000 - 1_000);
-
-    const report = app.locals.getLegacyMcpTelemetryReport({
-      days: 1,
-      nowMs: todayStartMs + 86_400_000 + 60_000,
-    }) as {
-      rows: Array<{ dayUtc: string; routeCategory: string; requests: number | null }>;
-    };
-    const byCategory = Object.fromEntries(report.rows.map(r => [r.routeCategory, r.requests]));
-    assert.equal(byCategory.legacy_connector_url, 4);
-    assert.equal(byCategory.presigned_authorize, 1);
-
-    const usageRows = staging.listLegacyUrlUsage({ entryId: stdEntry.entryId }) as Array<{
-      dayUtc: string;
-      entryId: string;
-      routeKind: string;
-      count: number;
-    }>;
-    const byKind = Object.fromEntries(usageRows.map(r => [r.routeKind, r.count]));
-    assert.equal(byKind.mcp, 1);
-    assert.equal(byKind.openapi, 1);
-    assert.equal(byKind.tool, 1);
-    assert.equal(byKind.bundle, 1);
-    assert.equal(byKind.presigned_authorize, 1);
-    const serialized = JSON.stringify({ report, usageRows });
-    assert.equal(serialized.includes(legacyTok), false, 'raw token is never stored in legacy usage metrics');
-    assert.equal(serialized.includes('/mcp/c/'), false, 'raw URL path is never stored in legacy usage metrics');
+    const legacyAuthzRes = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(loopbackReg.client_id)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:4321/callback')}&code_challenge=${'c'.repeat(43)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp/c/${legacyTok}`)}&scope=memory:read`,
+      { headers: { Accept: 'application/json' }, redirect: 'manual' },
+    );
+    assert.equal(legacyAuthzRes.status, 400);
+    assert.equal(app.locals.getLegacyMcpTelemetryReport, undefined);
   } finally {
     http.closeAllConnections();
     await closeServer();
@@ -925,23 +886,41 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
       );
     }
 
-    // Hook adapter's memory_propose payload validates against advertised schema
+    // Plugin hook's memory_propose payload validates against advertised schema
     const proposeValidator = getToolSchemaValidator('memory_propose')!;
+    const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
+    const hookStateDir = mkdtempSync(join(tmpdir(), 'briand-interop-hook-'));
     let capturedHookArgs: Record<string, unknown> | undefined;
-    await runLifecycleHook(
-      {
-        callTool: async (name, args) => {
-          if (name === 'memory_propose') capturedHookArgs = args;
-          return { stagedCount: 1, results: [{ deduplicated: false }] };
+    try {
+      await pluginMod.runHookFromPayload(
+        'PreCompact',
+        {
+          session_id: 'sess-hook-schema-check-' + 'x'.repeat(140),
+          transcriptText: 'User: Decision: Always validate MCP hook payloads against the advertised JSON Schema.',
         },
-      },
-      {
-        event: 'PreCompact',
-        sessionId: 'sess-hook-schema-check-' + 'x'.repeat(140),
-        transcriptText: 'Decision: Always validate MCP hook payloads against the advertised JSON Schema.',
-      },
-    );
-    assert.ok(capturedHookArgs, 'hook adapter issued memory_propose');
+        {
+          stateDir: hookStateDir,
+          forceEnabled: true,
+          auth: {
+            mcpUrl: 'https://api.briand.app/mcp',
+            clientId: 'interop-hook-client',
+            authEpoch: 'epoch-interop-hook',
+            accessToken: 'fake-token',
+            ownerDid: 'did:example:interop-hook-owner',
+            connectorEntryId: 'conn-interop-hook',
+            grantGeneration: 1,
+            scope: 'memory:read memory:propose offline_access',
+          },
+          callTool: async (name: string, args: Record<string, unknown>) => {
+            if (name === 'memory_propose') capturedHookArgs = args;
+            return { stagedCount: 1, results: [{ deduplicated: false }] };
+          },
+        },
+      );
+    } finally {
+      rmSync(hookStateDir, { recursive: true, force: true });
+    }
+    assert.ok(capturedHookArgs, 'plugin hook issued memory_propose');
     assert.equal(
       Boolean(proposeValidator(capturedHookArgs)),
       true,
@@ -1163,191 +1142,9 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
     assert.ok(cmd.includes('${CLAUDE_PLUGIN_ROOT}'), `${event} hook references \${CLAUDE_PLUGIN_ROOT}`);
   }
 
-  // 2. Unit-test hook-adapter.ts with real Claude Code payloads, workspace cache isolation, and 401/403 cache clear
+  // 2. End-to-end test of standalone `briand-hooks.mjs` CLI against a real Express `/mcp` server!
   const tmpDir = mkdtempSync(join(tmpdir(), 'briand-item7-'));
   try {
-    const parsedStdin = parseBoundedHookStdin(
-      JSON.stringify({
-        hook_event_name: 'SessionEnd',
-        session_id: 'cc-sess-1',
-        cwd: '/tmp/workspace-a',
-        transcript_path: join(tmpDir, 'transcript.jsonl'),
-        stop_hook_active: false,
-        last_assistant_message: 'Got it.',
-      }),
-    );
-    assert.equal(parsedStdin.event, 'SessionEnd');
-    assert.equal(parsedStdin.cwd, '/tmp/workspace-a');
-    assert.equal(parsedStdin.stopHookActive, false);
-
-    const stateStore = new FileHookStateStore(join(tmpDir, 'state'));
-    let recallCalls = 0;
-    const mockMcp = {
-      supportsConfirmedRecall: () => true,
-      callTool: async (name: string) => {
-        if (name === 'memory_recall') {
-          recallCalls += 1;
-          return {
-            memories: Array.from({ length: 30 }, (_, i) => ({
-              id: `mem-${i}`,
-              kind: 'fact',
-              content: `Workspace recall #${recallCalls} item ${i}: ${'x'.repeat(400)}`,
-            })),
-          };
-        }
-        return { stagedCount: 1, results: [{ deduplicated: false }] };
-      },
-    };
-
-    const wsA = await runLifecycleHook(
-      mockMcp,
-      { event: 'SessionStart', sessionId: 's1', cwd: '/tmp/ws-a', prompt: 'Start work' },
-      {
-        stateStore,
-        cacheScope: { ownerDid: 'did:example:u1', connectorEntryId: 'conn-1', grantGeneration: 1 },
-      },
-    );
-    assert.equal(wsA.exitCode, 0);
-    assert.ok(
-      wsA.injectedContext && wsA.injectedContext.length < 10_000,
-      'injected context stays strictly under 10,000 chars',
-    );
-    assert.ok(wsA.injectedContext.length <= MAX_INJECTED_CONTEXT_CHARS);
-    assert.equal(recallCalls, 1);
-
-    // Same workspace hits cache
-    const wsACached = await runLifecycleHook(
-      mockMcp,
-      { event: 'SessionStart', sessionId: 's1', cwd: '/tmp/ws-a', prompt: 'Start work' },
-      {
-        stateStore,
-        cacheScope: { ownerDid: 'did:example:u1', connectorEntryId: 'conn-1', grantGeneration: 1 },
-      },
-    );
-    assert.equal(wsACached.cacheHit, true);
-    assert.equal(recallCalls, 1);
-
-    // Verify 0600 permissions on recall-cache.json
-    const cacheMode = statSync(join(tmpDir, 'state', 'recall-cache.json')).mode & 0o777;
-    assert.equal(cacheMode, 0o600, 'recall cache file is stored with 0600 permissions');
-
-    // Different workspace MUST NOT receive ws-a's cached context
-    const wsB = await runLifecycleHook(
-      mockMcp,
-      { event: 'SessionStart', sessionId: 's2', cwd: '/tmp/ws-b', prompt: 'Start work' },
-      {
-        stateStore,
-        cacheScope: { ownerDid: 'did:example:u1', connectorEntryId: 'conn-1', grantGeneration: 1 },
-      },
-    );
-    assert.equal(wsB.cacheHit, false);
-    assert.equal(recallCalls, 2, 'workspace B never receives workspace A cached context');
-    assert.notEqual(wsB.injectedContext, wsA.injectedContext);
-
-    // 401/403 immediately clears the recall cache
-    const revokedMcp = {
-      supportsConfirmedRecall: () => true,
-      callTool: async () => {
-        const err = new Error('REVOKED') as Error & { status: number };
-        err.status = 401;
-        throw err;
-      },
-    };
-    const revokedOut = await runLifecycleHook(
-      revokedMcp,
-      { event: 'SessionStart', sessionId: 's3', cwd: '/tmp/ws-c', prompt: 'Start work' },
-      {
-        stateStore,
-        cacheScope: { ownerDid: 'did:example:u1', connectorEntryId: 'conn-1', grantGeneration: 1 },
-      },
-    );
-    assert.equal(revokedOut.exitCode, 0);
-    assert.equal(revokedOut.failOpen, true);
-    const afterClear = await runLifecycleHook(
-      mockMcp,
-      { event: 'SessionStart', sessionId: 's1', cwd: '/tmp/ws-a', prompt: 'Start work' },
-      {
-        stateStore,
-        cacheScope: { ownerDid: 'did:example:u1', connectorEntryId: 'conn-1', grantGeneration: 1 },
-      },
-    );
-    assert.equal(afterClear.cacheHit, false, '401 cleared recall cache for all workspaces');
-
-    // Stop hook honors stop_hook_active, combines UserPromptSubmit + last_assistant_message, and never duplicates
-    const memState = new InMemoryHookStateStore();
-    let stagedBatches = 0;
-    const captureMcp = {
-      supportsConfirmedRecall: () => true,
-      callTool: async (name: string) => {
-        if (name === 'memory_recall') return { memories: [] };
-        stagedBatches += 1;
-        return { stagedCount: 1, results: [{ deduplicated: false }] };
-      },
-    };
-    const skippedStop = await runLifecycleHook(
-      captureMcp,
-      {
-        event: 'Stop',
-        sessionId: 'stop-sess',
-        stopHookActive: true,
-        lastAssistantMessage: 'Decision: Use Bun for package management.',
-      },
-      { stateStore: memState },
-    );
-    assert.equal(skippedStop.skippedStopHookActive, true);
-    assert.equal(stagedBatches, 0);
-
-    await runLifecycleHook(
-      captureMcp,
-      {
-        event: 'UserPromptSubmit',
-        sessionId: 'stop-sess',
-        prompt: 'Decision: Use strict TypeScript across all packages.',
-      },
-      { stateStore: memState },
-    );
-    const stop1 = await runLifecycleHook(
-      captureMcp,
-      { event: 'Stop', sessionId: 'stop-sess', stopHookActive: false, lastAssistantMessage: 'Acknowledged.' },
-      { stateStore: memState },
-    );
-    assert.equal(stop1.exitCode, 0);
-    assert.equal(stop1.stagedCount, 1);
-    const stop2 = await runLifecycleHook(
-      captureMcp,
-      { event: 'Stop', sessionId: 'stop-sess', stopHookActive: false, lastAssistantMessage: 'Acknowledged.' },
-      { stateStore: memState },
-    );
-    assert.equal(stop2.stagedCount, 0, 'repeating Stop does not stage duplicates');
-
-    // Incremental JSONL transcript_path reader + PreCompact / SessionEnd offset tracking
-    const transcriptFile = join(tmpDir, 'claude-session.jsonl');
-    writeFileSync(
-      transcriptFile,
-      [
-        JSON.stringify({
-          type: 'user',
-          message: { role: 'user', content: 'Constraint: Never ship plaintext secrets in logs.' },
-        }),
-        JSON.stringify({
-          type: 'assistant',
-          message: { role: 'assistant', content: [{ type: 'text', text: 'Understood.' }] },
-        }),
-      ].join('\n') + '\n',
-    );
-    const delta1 = readTranscriptEntriesDelta(transcriptFile, 0);
-    assert.equal(delta1.messageCount, 1, 'Option 2A extracts user-authored entries only');
-    assert.match(
-      delta1.entries
-        .map(e => e.userText)
-        .filter(Boolean)
-        .join('\n'),
-      /Never ship plaintext secrets/,
-    );
-    const delta2 = readTranscriptEntriesDelta(transcriptFile, delta1.nextOffset);
-    assert.equal(delta2.messageCount, 0, 'second read from saved offset returns 0 new lines');
-
-    // 3. End-to-end test of standalone `briand-hooks.mjs` CLI against a real Express `/mcp` server!
     const owner = 'did:example:hooks-e2e-owner';
     const issuer = new OAuthIssuer({ masterKey: 'hooks-e2e-master-key-at-least-32-bytes' });
     const app = createApp({

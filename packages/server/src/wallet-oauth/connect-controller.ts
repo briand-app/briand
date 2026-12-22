@@ -1199,11 +1199,6 @@ export class WalletConnectController {
       allowedMemoryScopes,
       ...(grantedScopes ? { grantedScopes } : {}),
       ...(moduleAccess && Object.keys(moduleAccess).length ? { moduleAccess } : {}),
-      allowedCapabilities: ['inference', 'validator'],
-      fidesPolicy: {
-        allowWithPrivateDwnTaint: true,
-        taintAdded: ['untrusted-external'],
-      },
       grantGeneration,
       lineageGeneration,
       defaultTtlSeconds: 300,

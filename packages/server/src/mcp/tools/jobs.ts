@@ -18,12 +18,10 @@ import {
   MemoryMcpError,
 } from '../server/types.js';
 
-type JobToolName = 'job_status' | 'job_respond' | 'job_cancel' | 'job_answer';
+type JobToolName = 'job_status' | 'job_respond';
 type JobRespondAction = 'answer' | 'cancel' | 'retry';
 
 function resolveRespondAction(name: JobToolName, args: Record<string, unknown>): JobRespondAction | undefined {
-  if (name === 'job_answer') return 'answer';
-  if (name === 'job_cancel') return 'cancel';
   if (name === 'job_respond') {
     if (args.action === 'answer' || args.action === 'cancel' || args.action === 'retry') {
       return args.action;
@@ -209,5 +207,3 @@ function makeJobToolHandler(name: JobToolName): McpToolHandler {
 
 export const handleJobStatus: McpToolHandler = makeJobToolHandler('job_status');
 export const handleJobRespond: McpToolHandler = makeJobToolHandler('job_respond');
-export const handleJobCancel: McpToolHandler = makeJobToolHandler('job_cancel');
-export const handleJobAnswer: McpToolHandler = makeJobToolHandler('job_answer');

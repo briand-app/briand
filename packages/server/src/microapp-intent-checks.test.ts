@@ -9,27 +9,26 @@ import { chromium } from 'playwright-core';
 import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
-import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { runAppIntentChecks } from './microapp-intent-checks.js';
 import { captureAppPreviewsWithReport, closeWithTimeout } from './microapp-screenshots.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
-function createBaseStocksBuildPackage(): AppBuildPackage {
-  const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
+function createBaseTasksBuildPackage(): AppBuildPackage {
+  const bundle = findModule('tasks')!.bundle;
   const paths = protocolPaths(bundle);
   return {
     manifest: {
       schemaVersion: 1,
       appId: 'app-intent-base',
-      name: 'Watchlist Intent Test',
+      name: 'Tasks Intent Test',
       description: 'Test write verification and intent checks.',
       runtimeVersion: 1,
       bindings: [
         {
-          module: STOCKS_PROTOCOL_URI,
+          module: bundle.definition.module,
           fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
-          paths: ['holding'],
+          paths: ['task'],
           permissions: ['read', 'write'],
         },
       ],
@@ -117,7 +116,7 @@ test('intent checks verify demo-store writes independently of dom_changed and di
       });
     };
 
-    const writableBase = createBaseStocksBuildPackage();
+    const writableBase = createBaseTasksBuildPackage();
     const MOD = writableBase.manifest.bindings[0]!.module;
     const plannerExpect = (text: string) => [
       { kind: 'text_visible' as const, text },
@@ -131,13 +130,13 @@ test('intent checks verify demo-store writes independently of dom_changed and di
       verificationChecks: [
         {
           id: 'create-inline-reset',
-          description: 'Create holding in inline form and reset required field',
+          description: 'Create task in inline form and reset required field',
           expectedOperation: 'create',
           expectedModule: MOD,
-          expectedPath: 'holding',
+          expectedPath: 'task',
           steps: [
-            { action: 'fill', target: 'Symbol', value: 'ACME' },
-            { action: 'click', target: 'Save holding', role: 'button' },
+            { action: 'fill', target: 'Title', value: 'ACME' },
+            { action: 'click', target: 'Save task', role: 'button' },
           ],
           expect: plannerExpect('ACME'),
         },
@@ -150,9 +149,9 @@ const MOD = ${JSON.stringify(MOD)};
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const col = app.collection(MOD, 'holding');
+  const col = app.collection(MOD, 'task');
   const { records } = useStore(col);
-  const [symbol, setSymbol] = useState('');
+  const [title, setTitle] = useState('');
   const [err, setErr] = useState('');
   if (!conn.isConnected) {
     return <main><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
@@ -161,21 +160,21 @@ export default function App() {
     e.preventDefault();
     setErr('');
     try {
-      await col.create.run({ symbol: symbol.trim().toUpperCase(), status: 'watching' });
-      setSymbol('');
+      await col.create.run({ title: title.trim().toUpperCase(), state: 'todo' });
+      setTitle('');
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : 'Save failed');
     }
   };
   return (
     <main style={{ padding: 24 }}>
-      <h1>Inline Reset Watchlist</h1>
+      <h1>Inline Reset Tasks</h1>
       <form onSubmit={onSubmit}>
-        <label>Symbol<input required value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
+        <label>Title<input required value={title} onChange={e => setTitle(e.target.value)} /></label>
         {err && <p role="alert">{err}</p>}
-        <button type="submit">Save holding</button>
+        <button type="submit">Save task</button>
       </form>
-      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).symbol || '')}</li>)}</ul>
+      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).title || '')}</li>)}</ul>
     </main>
   );
 }`,
@@ -193,14 +192,14 @@ export default function App() {
       manifest: { ...writableBase.manifest, appId: 'app-write-valid-update' },
       verificationChecks: [
         {
-          id: 'update-holding',
-          description: 'Update an existing holding symbol',
+          id: 'update-task',
+          description: 'Update an existing task title',
           expectedOperation: 'update',
           expectedModule: MOD,
-          expectedPath: 'holding',
+          expectedPath: 'task',
           steps: [
             { action: 'click', target: 'Edit first', role: 'button' },
-            { action: 'fill', target: 'Symbol', value: 'UPD1' },
+            { action: 'fill', target: 'Title', value: 'UPD1' },
             { action: 'click', target: 'Save changes', role: 'button' },
           ],
           expect: plannerExpect('UPD1'),
@@ -214,10 +213,10 @@ const MOD = ${JSON.stringify(MOD)};
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const col = app.collection(MOD, 'holding');
+  const col = app.collection(MOD, 'task');
   const { records } = useStore(col);
   const [editing, setEditing] = useState(false);
-  const [symbol, setSymbol] = useState('');
+  const [title, setTitle] = useState('');
   if (!conn.isConnected) {
     return <main><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
   }
@@ -225,20 +224,20 @@ export default function App() {
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!first) return;
-    await col.patch.run({ id: first.record.id, patch: { symbol: symbol.trim().toUpperCase() } });
+    await col.patch.run({ id: first.record.id, patch: { title: title.trim().toUpperCase() } });
     setEditing(false);
   };
   return (
     <main style={{ padding: 24 }}>
-      <h1>Update Watchlist</h1>
-      <button type="button" onClick={() => { setSymbol(String((first?.value as any)?.symbol || '')); setEditing(true); }}>Edit first</button>
+      <h1>Update Tasks</h1>
+      <button type="button" onClick={() => { setTitle(String((first?.value as any)?.title || '')); setEditing(true); }}>Edit first</button>
       {editing && (
         <form onSubmit={onSubmit}>
-          <label>Symbol<input required value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
+          <label>Title<input required value={title} onChange={e => setTitle(e.target.value)} /></label>
           <button type="submit">Save changes</button>
         </form>
       )}
-      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).symbol || '')}</li>)}</ul>
+      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).title || '')}</li>)}</ul>
     </main>
   );
 }`,
@@ -258,8 +257,8 @@ export default function App() {
           description: 'Submit create form that must actually persist',
           expectedOperation: 'create',
           steps: [
-            { action: 'fill', target: 'Symbol', value: 'FAKE' },
-            { action: 'click', target: 'Save holding', role: 'button' },
+            { action: 'fill', target: 'Title', value: 'FAKE' },
+            { action: 'click', target: 'Save task', role: 'button' },
           ],
           expect: plannerExpect('FAKE'),
         },
@@ -272,26 +271,26 @@ const MOD = ${JSON.stringify(MOD)};
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const { records } = useStore(app.collection(MOD, 'holding'));
-  const [symbol, setSymbol] = useState('');
+  const { records } = useStore(app.collection(MOD, 'task'));
+  const [title, setTitle] = useState('');
   const [fakeItems, setFakeItems] = useState<string[]>([]);
   if (!conn.isConnected) {
     return <main><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
   }
   const onSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    setFakeItems(prev => [...prev, symbol.trim().toUpperCase()]);
-    setSymbol('');
+    setFakeItems(prev => [...prev, title.trim().toUpperCase()]);
+    setTitle('');
   };
   return (
     <main style={{ padding: 24 }}>
       <h1>Optimistic Fake App</h1>
       <form onSubmit={onSubmit}>
-        <label>Symbol<input required value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
-        <button type="submit">Save holding</button>
+        <label>Title<input required value={title} onChange={e => setTitle(e.target.value)} /></label>
+        <button type="submit">Save task</button>
       </form>
       <ul>
-        {records.map(r => <li key={r.record.id}>{String((r.value as any).symbol || '')}</li>)}
+        {records.map(r => <li key={r.record.id}>{String((r.value as any).title || '')}</li>)}
         {fakeItems.map((s, i) => <li key={i}>{s}</li>)}
       </ul>
     </main>
@@ -313,13 +312,13 @@ export default function App() {
       verificationChecks: [
         {
           id: 'create-unrelated',
-          description: 'Submit create form with specific symbol',
+          description: 'Submit create form with specific title',
           expectedOperation: 'create',
           expectedModule: MOD,
-          expectedPath: 'holding',
+          expectedPath: 'task',
           steps: [
-            { action: 'fill', target: 'Symbol', value: 'REAL1' },
-            { action: 'click', target: 'Save holding', role: 'button' },
+            { action: 'fill', target: 'Title', value: 'REAL1' },
+            { action: 'click', target: 'Save task', role: 'button' },
           ],
           expect: plannerExpect('REAL1'),
         },
@@ -332,28 +331,28 @@ const MOD = ${JSON.stringify(MOD)};
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const col = app.collection(MOD, 'holding');
+  const col = app.collection(MOD, 'task');
   const { records } = useStore(col);
-  const [symbol, setSymbol] = useState('');
+  const [title, setTitle] = useState('');
   const [localOnly, setLocalOnly] = useState<string[]>([]);
   if (!conn.isConnected) {
     return <main><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
   }
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLocalOnly(prev => [...prev, symbol]);
-    await col.create.run({ symbol: 'NOISE', status: 'watching' });
-    setSymbol('');
+    setLocalOnly(prev => [...prev, title]);
+    await col.create.run({ title: 'NOISE', state: 'todo' });
+    setTitle('');
   };
   return (
     <main style={{ padding: 24 }}>
       <h1>Unrelated Write App</h1>
       <form onSubmit={onSubmit}>
-        <label>Symbol<input required value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
-        <button type="submit">Save holding</button>
+        <label>Title<input required value={title} onChange={e => setTitle(e.target.value)} /></label>
+        <button type="submit">Save task</button>
       </form>
       <ul>
-        {records.map(r => <li key={r.record.id}>{String((r.value as any).symbol || '')}</li>)}
+        {records.map(r => <li key={r.record.id}>{String((r.value as any).title || '')}</li>)}
         {localOnly.map((s, i) => <li key={i}>{s}</li>)}
       </ul>
     </main>
@@ -374,9 +373,9 @@ export default function App() {
       verificationChecks: [
         {
           id: 'create-blocked-validation',
-          description: 'Submit form without required symbol',
+          description: 'Submit form without required title',
           expectedOperation: 'create',
-          steps: [{ action: 'click', target: 'Save holding', role: 'button' }],
+          steps: [{ action: 'click', target: 'Save task', role: 'button' }],
           expect: plannerExpect('ANY'),
         },
       ],
@@ -393,13 +392,13 @@ export default function App() {
       verificationChecks: [
         {
           id: 'create-prefix-collision',
-          description: 'Save symbol SEVN without accepting SEVNX',
+          description: 'Save title SEVN without accepting SEVNX',
           expectedOperation: 'create',
           expectedModule: MOD,
-          expectedPath: 'holding',
+          expectedPath: 'task',
           steps: [
-            { action: 'fill', target: 'Symbol', value: 'SEVN' },
-            { action: 'click', target: 'Save holding', role: 'button' },
+            { action: 'fill', target: 'Title', value: 'SEVN' },
+            { action: 'click', target: 'Save task', role: 'button' },
           ],
           expect: plannerExpect('SEVN'),
         },
@@ -412,25 +411,25 @@ const MOD = ${JSON.stringify(MOD)};
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const col = app.collection(MOD, 'holding');
+  const col = app.collection(MOD, 'task');
   const { records } = useStore(col);
-  const [symbol, setSymbol] = useState('');
+  const [title, setTitle] = useState('');
   if (!conn.isConnected) {
     return <main><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
   }
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await col.create.run({ symbol: symbol.trim().toUpperCase() + 'X', status: 'watching' });
-    setSymbol('');
+    await col.create.run({ title: title.trim().toUpperCase() + 'X', state: 'todo' });
+    setTitle('');
   };
   return (
     <main style={{ padding: 24 }}>
       <h1>Prefix Bug App</h1>
       <form onSubmit={onSubmit}>
-        <label>Symbol<input required value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
-        <button type="submit">Save holding</button>
+        <label>Title<input required value={title} onChange={e => setTitle(e.target.value)} /></label>
+        <button type="submit">Save task</button>
       </form>
-      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).symbol || '')}</li>)}</ul>
+      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).title || '')}</li>)}</ul>
     </main>
   );
 }`,
@@ -445,20 +444,20 @@ export default function App() {
     );
     assert.equal(prefixReport.verification.failedChecks[0]?.kind, 'assertion_failed');
 
-    // 7. Finding F: Expected string written into an unrelated field (notes: SEVN while symbol: WRONG) MUST FAIL!
+    // 7. Finding F: Expected string written into an unrelated field (notes: SEVN while title: WRONG) MUST FAIL!
     const wrongFieldPkg: AppBuildPackage = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-write-wrong-field' },
       verificationChecks: [
         {
           id: 'create-wrong-field',
-          description: 'Save symbol SEVN in symbol field, not unrelated notes',
+          description: 'Save title SEVN in title field, not unrelated notes',
           expectedOperation: 'create',
           expectedModule: MOD,
-          expectedPath: 'holding',
+          expectedPath: 'task',
           steps: [
-            { action: 'fill', target: 'Symbol', value: 'SEVN' },
-            { action: 'click', target: 'Save holding', role: 'button' },
+            { action: 'fill', target: 'Title', value: 'SEVN' },
+            { action: 'click', target: 'Save task', role: 'button' },
           ],
           expect: plannerExpect('SEVN'),
         },
@@ -471,23 +470,23 @@ const MOD = ${JSON.stringify(MOD)};
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const col = app.collection(MOD, 'holding');
+  const col = app.collection(MOD, 'task');
   const { records } = useStore(col);
-  const [symbol, setSymbol] = useState('');
+  const [title, setTitle] = useState('');
   if (!conn.isConnected) {
     return <main><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
   }
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await col.create.run({ symbol: 'WRONG', notes: symbol.trim().toUpperCase(), status: 'watching' });
-    setSymbol('');
+    await col.create.run({ title: 'WRONG', notes: title.trim().toUpperCase(), state: 'todo' });
+    setTitle('');
   };
   return (
     <main style={{ padding: 24 }}>
       <h1>Wrong Field App</h1>
       <form onSubmit={onSubmit}>
-        <label>Symbol<input required value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
-        <button type="submit">Save holding</button>
+        <label>Title<input required value={title} onChange={e => setTitle(e.target.value)} /></label>
+        <button type="submit">Save task</button>
       </form>
       <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).notes || '')}</li>)}</ul>
     </main>
@@ -500,7 +499,7 @@ export default function App() {
     assert.equal(
       wrongFieldReport.verification.status,
       'failed',
-      'Form persisting SEVN in notes while symbol is WRONG must be rejected',
+      'Form persisting SEVN in notes while title is WRONG must be rejected',
     );
 
     // 8. Finding F: Legitimate normalized input (reuses cached inlineResetPkg distDir!) MUST PASS!
@@ -510,13 +509,13 @@ export default function App() {
       verificationChecks: [
         {
           id: 'create-normalized-ok',
-          description: 'Save normalized symbol',
+          description: 'Save normalized title',
           expectedOperation: 'create',
           expectedModule: MOD,
-          expectedPath: 'holding',
+          expectedPath: 'task',
           steps: [
-            { action: 'fill', target: 'Symbol', value: '  sevn  ' },
-            { action: 'click', target: 'Save holding', role: 'button' },
+            { action: 'fill', target: 'Title', value: '  sevn  ' },
+            { action: 'click', target: 'Save task', role: 'button' },
           ],
           expect: plannerExpect('SEVN'),
         },
@@ -703,13 +702,13 @@ export default function App() {
       manifest: { ...writableBase.manifest, appId: 'app-upsert-create-ok' },
       verificationChecks: [
         {
-          id: 'upsert-holding',
-          description: 'Upsert holding record when demo fixture already exists',
+          id: 'upsert-task',
+          description: 'Upsert task record when demo fixture already exists',
           expectedOperation: 'create',
           expectedModule: MOD,
-          expectedPath: 'holding',
-          steps: [{ action: 'click', target: 'Mark watching', role: 'button' }],
-          expect: [{ kind: 'text_visible', text: 'Saved status' }, { kind: 'no_alert_error' }],
+          expectedPath: 'task',
+          steps: [{ action: 'click', target: 'Mark done', role: 'button' }],
+          expect: [{ kind: 'text_visible', text: 'Saved state' }, { kind: 'no_alert_error' }],
         },
       ],
       source: {
@@ -720,7 +719,7 @@ const MOD = ${JSON.stringify(MOD)};
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const col = app.collection(MOD, 'holding');
+  const col = app.collection(MOD, 'task');
   const { records } = useStore(col);
   const [saved, setSaved] = useState(false);
   if (!conn.isConnected) {
@@ -729,15 +728,15 @@ export default function App() {
   const onClick = async () => {
     const first = records[0];
     if (!first) return;
-    await col.patch.run({ id: first.record.id, patch: { status: 'watching' } });
+    await col.patch.run({ id: first.record.id, patch: { state: 'done' } });
     setSaved(true);
   };
   return (
     <main style={{ padding: 24 }}>
-      <h1>Upsert Holding</h1>
-      <button type="button" onClick={onClick}>Mark watching</button>
-      {saved && <p>Saved status</p>}
-      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).symbol || '')}</li>)}</ul>
+      <h1>Upsert Task</h1>
+      <button type="button" onClick={onClick}>Mark done</button>
+      {saved && <p>Saved state</p>}
+      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).title || '')}</li>)}</ul>
     </main>
   );
 }`,

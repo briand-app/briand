@@ -1,4 +1,5 @@
 import type { ModuleMetadata } from '@enbox/dwn-sdk-js';
+import { PreferencesDefinition, ProfileDefinition } from '@enbox/modules';
 import {
   BRIAND_MODULE_CATEGORIES,
   BRIAND_MODULE_KEYWORDS,
@@ -16,6 +17,9 @@ import {
 } from './record-schema.js';
 import { appPathParent } from './personal-apps.js';
 import { isReservedModule } from './reserved-modules.js';
+
+export const PROFILE_PROTOCOL_URI = ProfileDefinition.module;
+export const PREFERENCES_PROTOCOL_URI = PreferencesDefinition.module;
 
 const MAX_TITLE_CP = 100;
 const MAX_DESCRIPTION_CP = 500;
