@@ -1,10 +1,11 @@
 # CRDT-backed conversation metadata
 
-Briand uses `@enbox/crdt` 0.3.0 and its matching Yjs 13.6.31 runtime for
+Briand uses `@enbox/crdt` 0.3.1 and its matching Yjs 13.6.31 runtime for
 conversation titles, message membership, causal ordering and deletion markers.
-Message bodies, sources, runs and attachment references remain in the existing
-encrypted `assistant/v1` records. The application does not merge a transcript
-as one text document, and the deployed `assistant/v1` definition is unchanged.
+Message bodies, sources, traces and attachment references live alongside the
+CRDT session records inside the unified encrypted `BriandProtocol`
+(`https://briand.app/modules/briand/v1`). The application does not merge a
+transcript as one text document.
 
 ## The implemented document
 
@@ -23,11 +24,11 @@ Yjs actors may seed the same legacy record concurrently and still materialize
 one logical message. Actors retain independent identities for later edits.
 
 Existing messages use their DWN record ID as their logical ID. New messages use
-a browser-generated logical UUID retained with the send intent. The durable
-intent helper in `apps/web/src/conversation-records.ts` associates that UUID with the
-physical record, checks its payload and scope, and recovers interrupted local
-creation before retrying. Two deliberate sends of identical text have different
-logical IDs and remain distinct.
+a browser-generated logical UUID retained with the outgoing turn draft
+(`apps/web/src/chat/useChatTurn.ts` and `apps/web/src/enbox-client.ts`), which
+associates that UUID with the physical record, checks its payload and scope, and
+recovers interrupted local creation before retrying. Two deliberate sends of
+identical text have different logical IDs and remain distinct.
 
 Causal `afterId` and `replyTo` links determine ordering before clock timestamps.
 Concurrent siblings use creation time and logical ID as a deterministic tie
@@ -44,10 +45,11 @@ pending-sync bookkeeping.
 
 ## Native storage and synchronization
 
-`packages/shared/src/session-protocol.ts` declares a separate private protocol:
+`packages/shared/src/session-protocol.ts` re-exports the session paths defined in
+the unified private `BriandProtocol` (`packages/shared/src/briand-protocol.ts`):
 
 ```text
-https://briand.enbox.id/protocols/sessions/v1
+https://briand.app/modules/briand/v1
 session       immutable encrypted JSON anchor
 └── delta     immutable encrypted @enbox/crdt frames, at most 2 MiB each
 ```
@@ -86,10 +88,12 @@ before clearing wallet storage. Active-grant replacement drains existing work
 before changing delegates. Expired access can renew first so retained work can
 be written with current authorization.
 
-The browser manifest requests the session protocol alongside existing core,
-data-library and attachment permissions. Restored sessions are checked against
-actual delegated capabilities; a saved UI flag does not grant access. A new
-capability requires browser wallet approval. No server receives DWN keys.
+The browser manifest requests `BriandProtocol` (which includes session anchors
+and deltas alongside conversations, messages, memories, attachments, workspace
+policies, and personal apps) plus Enbox Profile under one initial consent.
+Restored sessions are checked against actual delegated capabilities; a saved UI
+flag does not grant access. A new capability requires browser wallet approval.
+No server receives unsealed owner root keys.
 
 Normal online CRDT mutations check that the native conversation still exists.
 A newly created local conversation is allowed while its own publication is

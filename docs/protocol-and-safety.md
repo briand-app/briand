@@ -8,14 +8,12 @@ A DWN protocol definition describes valid record paths, formats, relationships, 
 
 The built-in [module directory](../packages/shared/src/module-directory.ts) mirrors the canonical `@enbox/modules` package bundle and capture index in [`packages/modules`](../packages/modules/README.md).
 
-Core application protocols use the `enbox.id` namespace:
+Core application protocols use the `briand.app` namespace (defined in [`packages/shared/src/briand-protocol.ts`](../packages/shared/src/briand-protocol.ts)):
 
-- `https://enbox.id/protocols/assistant/v1` — conversations, messages, memories (with SPIFFE provenance and Clean Forget evidence), and runs.
-- `https://enbox.id/protocols/data/v1` — imported module bundles, idempotent write receipts, and Clean Forget `purge` tombstones.
-- `https://enbox.id/protocols/attachments/v1` — encrypted file attachments.
-- `https://enbox.id/protocols/sessions/v1` — `@enbox/crdt` Yjs conversation synchronization deltas.
-- `https://enbox.id/protocols/background-workspace/v1` — background workspace policies, reviews, receipts, and job state.
-- `https://enbox.id/protocols/personal-apps/v1` — generated personal micro-dapp specs, publications, and refresh state.
+- `https://briand.app/modules/briand/v1` (`BriandProtocol`) — unified private encrypted module consolidating conversations, messages, memories (with SPIFFE provenance and Clean Forget evidence), traces, feedback, encrypted file attachments, `@enbox/crdt` Yjs `session`/`delta` frames, imported module catalogs, idempotent `opReceipt` and Clean Forget `purge` tombstones, background capture `policy`/`review`/`receipt` records, and personal micro-dapp `app`/`appVersion`/`appSuggestion` records under a single consent.
+- `https://briand.app/modules/app-cache/v1` (`AppCacheProtocol`) — separate encrypted cache module so standalone micro-dapps with external data sources never request access to private Briand conversations or traces.
+
+Personal data collections (such as Profile, Files, Events, Tasks, Watchlists, Notes, and Bookmarks) live under their canonical `@enbox/modules` URIs in [`packages/modules`](../packages/modules/README.md).
 
 [SchemaFields](../apps/web/src/data/SchemaFields.tsx) renders objects, arrays, strings, numbers, booleans, enums, defaults, constants, and common date/email/URL inputs. Disposable browser workers validate complete payloads against JSON Schema with bounded execution time.
 
@@ -24,7 +22,7 @@ Core application protocols use the `enbox.id` namespace:
 1. **Background Capture & Review Workflow:** Explicit record saves and workspace jobs validate payloads against each module's JSON Schema before requesting owner approval. Personal-app builds on the Worker Machine run under `bubblewrap + seccomp` (required by default and always in production via `ENBOX_USE_BWRAP=required`; it never silently falls back to an unsandboxed process).
 2. **Wallet OAuth 2.1 & MCP Bridge Workflow:**
    - External MCP connectors authenticate via `@enbox/connect` (`/wallet/connect/*`) with encrypted transaction state, 4-digit PIN verification, and permanent challenge replay tombstones.
-   - Authorized connectors read encrypted DWN protocols through delegated grants hydrated in `DelegatedDwnMcpStore` (`localDwnStrategy: 'off'`, `sync: 'off'`). Connector memory proposals (`memory_propose`) are staged in `ENBOX_OAUTH_DB` until confirmed or dismissed by the user in the browser.
+   - Authorized connectors read encrypted DWN modules through delegated grants hydrated in `DelegatedConnectorMcpStore` (`packages/server/src/mcp/stores/connector-store.ts`, via `DelegatedDwnSessionPool` with `localDwnStrategy: 'off'`, `sync: 'off'`). Connector memory proposals (`memory_propose`) are staged in `PersistentMcpStagingStore` (`ENBOX_OAUTH_DB`) until confirmed or dismissed by the user in the browser (Inbox or Connected tools).
 
 ## Hosted Inference Safety
 
