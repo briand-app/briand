@@ -13,8 +13,8 @@ import { AttachmentAnalysisError } from '../../media-analysis.js';
 import { ANALYZABLE_ATTACHMENT_MIMES } from '../attachments.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
 
-export const MAX_GENERATED_IMAGES_PER_TURN = 2;
-export const MAX_ATTACHMENT_INSPECTIONS_PER_TURN = 4;
+const MAX_GENERATED_IMAGES_PER_TURN = 2;
+const MAX_ATTACHMENT_INSPECTIONS_PER_TURN = 4;
 
 const REFERENCE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 

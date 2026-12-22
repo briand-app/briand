@@ -10,9 +10,7 @@ import {
   decideModuleFit,
   findModuleOverlaps,
   hasExplicitNoSaveNegation,
-  type ModuleAlternativeGap,
   type ModuleOverlapDraft,
-  type ModuleOverlapMatch,
 } from '@briand/shared/module-decision';
 import { captureDescriptors, type DirectoryModule } from '@briand/shared/module-directory';
 import { prepareModuleIngestionBatch } from '@briand/shared/module-ingestion';
@@ -25,9 +23,9 @@ import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import { JobWaitError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
-import { isGuardedInference } from '../../policy.js';
 import { validateImportedSchema } from '../../schema-validation.js';
 import { defineChatTool, type ChatTurnContext } from '../types.js';
+import { MODULE_PROPOSE_DESCRIPTION, MODULE_PROPOSE_PROPERTIES } from './module-authoring-schema.js';
 
 type ToolResult = Awaited<ReturnType<InferenceTool['execute']>>;
 
@@ -37,253 +35,11 @@ const EXPLICIT_PERSISTENCE_VERB_RE =
   /\b(?:create|build|design|make|propose|track|catalog|catalogue|log|store|save|keep|maintain|collect)\b/i;
 const SIMPLE_LINK_KEEP_RE = /\b(?:keep this paper|save this link)\b/i;
 
-const MODULE_PROPOSE_DESCRIPTION =
-  'Propose a new private Enbox collection ONLY when the owner explicitly asked to track or catalog structured data that no existing collection can store without losing units, identity, links, or provenance. Describe versioned types, fields, units, identity keys, update rules, missing-value rules, and typed foreign-key references; maintained code compiles schemas, IDs, closed source provenance ({ kind: "import"|"measurement"|"derived", uri: "https://...", observedAt: "<ISO-8601>" }), and wallet rules. Never call this for one-off answers, explicit no-save requests, bookmarks, or views over existing collections.';
-
-const MODULE_PROPOSE_PROPERTIES: Record<string, unknown> = {
-  draft: {
-    type: 'object',
-    description:
-      'Versioned ModuleDraft (version: 1). Never declare a "source" field; maintained code compiles closed provenance { kind, uri, observedAt } onto each record.',
-    properties: {
-      version: { type: 'integer', enum: [1] },
-      title: { type: 'string', minLength: 2, maxLength: 80 },
-      purpose: { type: 'string', minLength: 10, maxLength: 400 },
-      notFor: { type: 'string', minLength: 10, maxLength: 400 },
-      agentGuidance: { type: 'string', maxLength: 800 },
-      keywords: { type: 'array', maxItems: 16, items: { type: 'string', maxLength: 40 } },
-      appViews: {
-        type: 'array',
-        maxItems: 5,
-        items: { type: 'string', enum: ['table', 'board', 'timeline', 'chart', 'cards'] },
-      },
-      sensitive: { type: 'boolean' },
-      provenance: { type: 'string', enum: ['required', 'optional'] },
-      types: {
-        type: 'array',
-        minItems: 1,
-        maxItems: 16,
-        items: {
-          type: 'object',
-          properties: {
-            name: {
-              type: 'string',
-              description: 'camelCase record type name (e.g. "release", "artifact", "benchmark").',
-            },
-            oneRecord: { type: 'string', description: 'What one record of this type represents.' },
-            description: { type: 'string' },
-            identityKind: { type: 'string', enum: ['entity', 'observation'] },
-            identity: {
-              type: 'array',
-              minItems: 1,
-              maxItems: 4,
-              items: { type: 'string' },
-              description: 'Required scalar field names forming the durable identity key.',
-            },
-            updateRule: {
-              type: 'string',
-              description: 'How repeat imports update vs append observations.',
-            },
-            missingValueRule: {
-              type: 'string',
-              description: 'Omit unknown optional values instead of inventing zeroes.',
-            },
-            immutable: { type: 'boolean' },
-            maxSizeBytes: { type: 'integer', minimum: 1024, maximum: 65536 },
-            fields: {
-              type: 'array',
-              minItems: 1,
-              maxItems: 40,
-              items: {
-                type: 'object',
-                properties: {
-                  name: { type: 'string', description: 'camelCase field name (never "source").' },
-                  kind: {
-                    type: 'string',
-                    enum: [
-                      'id',
-                      'text',
-                      'enum',
-                      'integer',
-                      'number',
-                      'boolean',
-                      'date',
-                      'date-time',
-                      'https-url',
-                      'sha256',
-                      'string-array',
-                      'id-array',
-                      'money',
-                      'quantity',
-                      'record-ref',
-                    ],
-                  },
-                  description: { type: 'string' },
-                  required: { type: 'boolean' },
-                  unit: {
-                    type: 'string',
-                    description:
-                      'Explicit unit for numeric/quantity measurements (e.g. "GiB", "percent", "g", "tokens/s").',
-                  },
-                  enum: { type: 'array', minItems: 2, maxItems: 64, items: { type: 'string' } },
-                  minimum: { type: 'number' },
-                  maximum: { type: 'number' },
-                  exclusiveMinimum: { type: 'number' },
-                  exclusiveMaximum: { type: 'number' },
-                  minLength: { type: 'integer', minimum: 1 },
-                  maxLength: { type: 'integer', minimum: 1 },
-                  minItems: { type: 'integer', minimum: 1 },
-                  maxItems: { type: 'integer', minimum: 1 },
-                  missingBehavior: { type: 'string' },
-                  sensitive: { type: 'boolean' },
-                  targetModule: {
-                    type: 'string',
-                    maxLength: 512,
-                    description:
-                      'Optional target Enbox module URI for record-ref fields (e.g. https://enbox.id/modules/places/v1).',
-                  },
-                  references: {
-                    type: 'object',
-                    description: 'Typed foreign-key reference to a target type identity field.',
-                    properties: {
-                      type: { type: 'string' },
-                      field: { type: 'string' },
-                    },
-                    required: ['type', 'field'],
-                    additionalProperties: false,
-                  },
-                },
-                required: ['name', 'kind', 'description'],
-                additionalProperties: false,
-              },
-            },
-            rules: {
-              type: 'array',
-              maxItems: 4,
-              items: {
-                type: 'object',
-                properties: {
-                  kind: { type: 'string', enum: ['unit_bounds', 'require_any_of'] },
-                  unitField: { type: 'string' },
-                  valueField: { type: 'string' },
-                  cases: {
-                    type: 'array',
-                    items: {
-                      type: 'object',
-                      properties: {
-                        unit: { type: 'string' },
-                        minimum: { type: 'number' },
-                        maximum: { type: 'number' },
-                        exclusiveMinimum: { type: 'number' },
-                        exclusiveMaximum: { type: 'number' },
-                      },
-                      required: ['unit'],
-                      additionalProperties: false,
-                    },
-                  },
-                  fields: { type: 'array', items: { type: 'string' } },
-                  whenAllMissing: { type: 'array', items: { type: 'string' } },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-            },
-            examples: {
-              type: 'object',
-              properties: {
-                valid: { type: 'array', items: { type: 'object' } },
-                invalid: { type: 'array', items: { type: 'object' } },
-              },
-            },
-          },
-          required: [
-            'name',
-            'oneRecord',
-            'description',
-            'identityKind',
-            'identity',
-            'updateRule',
-            'missingValueRule',
-            'fields',
-          ],
-          additionalProperties: false,
-        },
-      },
-    },
-    required: ['version', 'title', 'purpose', 'notFor', 'types'],
-    additionalProperties: false,
-  },
-  whyExistingFallShort: {
-    type: 'string',
-    minLength: 10,
-    maxLength: 600,
-    description: 'Plain explanation of what existing collections would lose.',
-  },
-  alternatives: {
-    type: 'array',
-    minItems: 1,
-    maxItems: 5,
-    items: {
-      type: 'object',
-      properties: {
-        module: { type: 'string', maxLength: 512 },
-        label: { type: 'string', maxLength: 120 },
-        whyInsufficient: { type: 'string', maxLength: 400 },
-        lostInformation: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 8,
-          items: { type: 'string', maxLength: 200 },
-        },
-      },
-      required: ['module', 'label', 'whyInsufficient', 'lostInformation'],
-      additionalProperties: false,
-    },
-  },
-  evolveModuleUri: {
-    type: 'string',
-    maxLength: 512,
-    description:
-      'Optional URI of an existing private collection (https://briand.app/modules/private/<id>/v<N>) to evolve to v<N+1> when the owner asks to extend or revise its schema.',
-  },
-  origins: {
-    type: 'array',
-    maxItems: 12,
-    items: { type: 'string', maxLength: 512 },
-  },
-  expectedSizeNote: { type: 'string', maxLength: 240 },
-  stagedRows: {
-    type: 'object',
-    description:
-      'Optional bounded map (<=250 rows total) of typeName -> rows[] staged privately for explicit owner confirmation after collection creation. Each row MUST match its schema and include closed source: { kind: "import" | "measurement" | "derived", uri: "https://...", observedAt: "<ISO-8601 date-time>" }.',
-    additionalProperties: {
-      type: 'array',
-      items: { type: 'object' },
-    },
-  },
-};
-
 interface EvolveTarget {
   opaqueId: string;
   targetUri: string;
   nextVersion: number;
   existingBundle: DirectoryModule['bundle'];
-}
-
-interface DraftOutline {
-  title?: string;
-  purpose?: string;
-  fields: string[];
-  units: string[];
-  identity: string[];
-  relationships: string[];
-  overlapPaths: Array<{
-    name: string;
-    oneRecord?: string;
-    identity: string[];
-    fields: string[];
-    units: string[];
-  }>;
 }
 
 /** Records a failed proposal compile/validation attempt against the 1-repair budget and persists checkpoint state. */
@@ -313,7 +69,7 @@ function matchesEvolveLineage(moduleUri: string, evolve?: Pick<EvolveTarget, 'ta
   return moduleUri === baseUri || moduleUri.startsWith(`${baseUri}/v`);
 }
 
-function extractDraftOutline(rawDraftArg: unknown): DraftOutline {
+function extractDraftOutline(rawDraftArg: unknown) {
   const rawDraft = isRecord(rawDraftArg) ? rawDraftArg : {};
   const draftTypes = Array.isArray(rawDraft.types) ? rawDraft.types.filter(isRecord) : [];
   const overlapPaths = draftTypes.map(t => ({
@@ -354,18 +110,15 @@ function extractDraftOutline(rawDraftArg: unknown): DraftOutline {
   };
 }
 
-function resolveEvolveTarget(
-  rawEvolveUri: string,
-  freshDir: readonly DirectoryModule[],
-): { ok: true; evolve?: EvolveTarget } | { ok: false; response: ToolResult } {
-  if (!rawEvolveUri) return { ok: true };
+function resolveEvolveTarget(rawEvolveUri: string, freshDir: readonly DirectoryModule[]) {
+  if (!rawEvolveUri) return { ok: true as const, evolve: undefined };
   const evolveMatch = PRIVATE_MODULE_URI_RE.exec(rawEvolveUri);
   const existingPrivate = evolveMatch
     ? freshDir.find(entry => entry.bundle.source === 'imported' && entry.bundle.definition.module === rawEvolveUri)
     : undefined;
   if (!evolveMatch || !existingPrivate) {
     return {
-      ok: false,
+      ok: false as const,
       response: {
         result: {
           status: 'invalid_draft',
@@ -390,15 +143,13 @@ function resolveEvolveTarget(
     const ver = Number(modUri.slice(versionedPrefix.length));
     if (Number.isInteger(ver) && ver > maxVer) maxVer = ver;
   }
-  return {
-    ok: true,
-    evolve: {
-      opaqueId,
-      targetUri: rawEvolveUri,
-      nextVersion: maxVer + 1,
-      existingBundle: existingPrivate.bundle,
-    },
+  const evolve: EvolveTarget = {
+    opaqueId,
+    targetUri: rawEvolveUri,
+    nextVersion: maxVer + 1,
+    existingBundle: existingPrivate.bundle,
   };
+  return { ok: true as const, evolve };
 }
 
 /** Keeps at most one pending proposal per turn: replays exact matches and defers changed or different ones. */
@@ -458,12 +209,13 @@ async function handlePendingProposal(
  */
 function checkExistingCollectionFit(
   ctx: ChatTurnContext,
-  outline: DraftOutline,
+  rawDraftArg: unknown,
   freshDir: readonly DirectoryModule[],
   authorizedModules: readonly string[],
   activeDrafts: readonly ModuleOverlapDraft[],
   evolve?: EvolveTarget,
-): { blocked: ToolResult } | { blocked?: undefined; overlaps: ModuleOverlapMatch[] } {
+) {
+  const outline = extractDraftOutline(rawDraftArg);
   const decisionContext = {
     directory: freshDir,
     authorizedModules,
@@ -590,22 +342,10 @@ function checkExistingCollectionFit(
       },
     };
   }
-  return { overlaps };
+  return { blocked: undefined, overlaps };
 }
 
-async function compileAndVerifyProposal(
-  ctx: ChatTurnContext,
-  rawDraftArg: unknown,
-  evolve?: EvolveTarget,
-): Promise<
-  | {
-      ok: true;
-      compiled: CompiledModuleProposal;
-      upgradeMode?: 'in_place_additive' | 'breaking_new_uri';
-      breakingReasons?: string[];
-    }
-  | { ok: false; response: ToolResult }
-> {
+async function compileAndVerifyProposal(ctx: ChatTurnContext, rawDraftArg: unknown, evolve?: EvolveTarget) {
   const opaqueId = evolve?.opaqueId ?? ctx.state.moduleProposal?.opaqueId;
   let upgradeMode: 'in_place_additive' | 'breaking_new_uri' | undefined;
   let breakingReasons: string[] | undefined;
@@ -628,7 +368,7 @@ async function compileAndVerifyProposal(
   }
   if (!compiledResult.ok) {
     return {
-      ok: false,
+      ok: false as const,
       response: recordProposalRepairFailure(
         ctx,
         compiledResult.diagnostics,
@@ -640,7 +380,7 @@ async function compileAndVerifyProposal(
   const verified = await verifyCompiledModule(compiledResult.compiled, validateImportedSchema);
   if (!verified.valid) {
     return {
-      ok: false,
+      ok: false as const,
       response: recordProposalRepairFailure(
         ctx,
         verified.diagnostics,
@@ -649,14 +389,11 @@ async function compileAndVerifyProposal(
       ),
     };
   }
-  return { ok: true, compiled: compiledResult.compiled, upgradeMode, breakingReasons };
+  return { ok: true as const, compiled: compiledResult.compiled, upgradeMode, breakingReasons };
 }
 
-async function checkProposalSafety(
-  ctx: ChatTurnContext,
-  compiled: CompiledModuleProposal,
-): Promise<ToolResult | undefined> {
-  if (!ctx.options.safety || isGuardedInference(ctx.workspace.inference)) return undefined;
+async function checkProposalSafety(ctx: ChatTurnContext, compiled: CompiledModuleProposal) {
+  if (!ctx.options.safety || ctx.inTurnPreVetted) return undefined;
   const verdict = await ctx.options.safety.check({
     stage: 'tool',
     intent: 'Screen a proposed private collection definition for disallowed content or embedded credentials.',
@@ -687,14 +424,11 @@ async function validateProposalStagedRows(
   ctx: ChatTurnContext,
   rawStagedArg: unknown,
   compiled: CompiledModuleProposal,
-): Promise<
-  | { ok: true; stagedRows?: Record<string, Record<string, unknown>[]>; stagedRowCount: number }
-  | { ok: false; response: ToolResult }
-> {
-  if (rawStagedArg === undefined) return { ok: true, stagedRowCount: 0 };
+) {
+  if (rawStagedArg === undefined) return { ok: true as const, stagedRows: undefined, stagedRowCount: 0 };
   if (!isRecord(rawStagedArg)) {
     return {
-      ok: false,
+      ok: false as const,
       response: recordProposalRepairFailure(
         ctx,
         [
@@ -787,7 +521,7 @@ async function validateProposalStagedRows(
 
   if (stagedDiagnostics.length) {
     return {
-      ok: false,
+      ok: false as const,
       response: recordProposalRepairFailure(
         ctx,
         stagedDiagnostics.slice(0, 20),
@@ -796,10 +530,10 @@ async function validateProposalStagedRows(
       ),
     };
   }
-  return { ok: true, stagedRows: stagedRowCount > 0 ? validated : undefined, stagedRowCount };
+  return { ok: true as const, stagedRows: stagedRowCount > 0 ? validated : undefined, stagedRowCount };
 }
 
-function normalizeProposalAlternatives(rawAlternatives: unknown): ModuleAlternativeGap[] {
+function normalizeProposalAlternatives(rawAlternatives: unknown) {
   if (!Array.isArray(rawAlternatives)) return [];
   return rawAlternatives
     .filter(isRecord)
@@ -853,7 +587,6 @@ async function executeModulePropose(ctx: ChatTurnContext, args: Record<string, u
   return ctx.workspace.withModuleAuthoringLock(ctx.owner, async () => {
     const [freshDir, access] = await Promise.all([ctx.refreshDirectory(), ctx.getAccessStatus()]);
     const activeDrafts = ctx.workspace.coordinator.jobs.listActiveModuleProposalDrafts(ctx.owner);
-    const outline = extractDraftOutline(args.draft);
 
     const rawEvolveUri = typeof args.evolveModuleUri === 'string' ? args.evolveModuleUri.trim() : '';
     const evolveResult = resolveEvolveTarget(rawEvolveUri, freshDir);
@@ -861,7 +594,7 @@ async function executeModulePropose(ctx: ChatTurnContext, args: Record<string, u
 
     const fit = checkExistingCollectionFit(
       ctx,
-      outline,
+      args.draft,
       freshDir,
       access.modules ?? [],
       activeDrafts,

@@ -2,12 +2,7 @@ import { createHash } from 'node:crypto';
 import type { AttachmentRef } from '@briand/shared/attachments';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { detectCredentialLeak, hasSecretFieldKey } from '@briand/shared/memory';
-import {
-  captureDescriptors,
-  captureReadablePaths,
-  type DirectoryModule,
-  moduleParentSetup,
-} from '@briand/shared/module-directory';
+import { captureDescriptors, captureReadablePaths, type DirectoryModule } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord, validRecordParent } from '@briand/shared/record-schema';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
@@ -16,23 +11,13 @@ import type { InferenceTool } from '../../inference.js';
 import { completeDateTimes } from '../../record-repair.js';
 import { type SchemaValidationResult, validateImportedSchema } from '../../schema-validation.js';
 import { enrichIdentityDocumentSources, IDENTITY_DOCUMENT_MODULE } from '../attachments.js';
-import { boundParentSetup } from '../directory.js';
+import { parentRecordRequiredResult } from '../directory.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
 
 type CaptureDescriptor = ReturnType<typeof captureDescriptors>[number];
+type ParentSaveInput = { module: string; path: string; data: Record<string, unknown>; parentContextId?: string };
 
-interface ParentSaveInput {
-  module: string;
-  path: string;
-  data: Record<string, unknown>;
-  parentContextId?: string;
-}
-
-function captureWaitResult(
-  ctx: ChatTurnContext,
-  error: unknown,
-  message: string | ((wait: JobWaitError) => string),
-): { result: Record<string, unknown> } {
+function captureWaitResult(ctx: ChatTurnContext, error: unknown, message: string | ((wait: JobWaitError) => string)) {
   if (!(error instanceof JobWaitError)) throw error;
   ctx.waits.push(error);
   return {
@@ -55,13 +40,13 @@ function formatSchemaProblems(
 
 function settledCandidates(
   state: ChatTurnContext['state'],
-  opts?: { excludeParentSetupRequired?: boolean },
+  excludeParentSetupRequired = false,
 ): NonNullable<CaptureInput['candidates']> {
   return Object.values(state.saves ?? {})
     .filter(
       save =>
         save.outcome &&
-        (!opts?.excludeParentSetupRequired ||
+        (!excludeParentSetupRequired ||
           (save.outcome.result as { status?: string } | undefined)?.status !== 'parent_setup_required'),
     )
     .flatMap(save => save.input.candidates ?? []);
@@ -79,6 +64,101 @@ function alreadySettledResult(state: ChatTurnContext['state'], message: string) 
   };
 }
 
+function recordNotFoundResult(missingRecordIds: string[]) {
+  return {
+    result: {
+      status: 'record_not_found',
+      missingRecordIds,
+      message: 'Read the collection with module_records to get exact existing recordIds.',
+    },
+  };
+}
+
+async function loadExistingRecordsById(
+  ctx: ChatTurnContext,
+  moduleUri: string,
+  pathName: string,
+  parentContextId: string | undefined,
+  access: 'write' | 'delete',
+  requiredIds?: readonly string[],
+) {
+  const accessMsg =
+    access === 'write'
+      ? 'Briand will apply these updates after wallet write approval.'
+      : 'Briand needs delete permission in your wallet before continuing.';
+  const readMsg =
+    access === 'write'
+      ? 'Briand will resume reading and updating after wallet approval.'
+      : 'Briand will continue deleting after wallet approval.';
+  try {
+    await ctx.workspace.data(ctx.owner, { operation: 'check-access', module: moduleUri, access }, ctx.context);
+  } catch (error) {
+    return { ok: false as const, response: captureWaitResult(ctx, error, accessMsg) };
+  }
+  let existing: BackgroundDataRecord[];
+  try {
+    existing = await ctx.workspace.capture.records(
+      ctx.owner,
+      moduleUri,
+      pathName,
+      ctx.context,
+      undefined,
+      parentContextId,
+    );
+  } catch (error) {
+    return { ok: false as const, response: captureWaitResult(ctx, error, readMsg) };
+  }
+  const byId = new Map(existing.map(row => [row.id, row]));
+  if (requiredIds) {
+    const missingRecordIds = requiredIds.filter(id => !byId.has(id));
+    if (missingRecordIds.length) return { ok: false as const, response: recordNotFoundResult(missingRecordIds) };
+  }
+  return { ok: true as const, byId };
+}
+
+async function validateRecordsForCorrection(
+  ctx: ChatTurnContext,
+  items: readonly { data: Record<string, unknown>; recordId?: string }[],
+  schema: NonNullable<CaptureDescriptor['schema']>,
+  schemas: DirectoryModule['bundle']['schemas'],
+  mode: 'save' | 'update',
+) {
+  const problems: Array<{ record: number; recordId?: string; problems: string[] }> = [];
+  for (const [index, item] of items.entries()) {
+    const check = await validateImportedSchema(schema, schemas, item.data);
+    if (!check.valid) {
+      problems.push({
+        record: index + 1,
+        ...(item.recordId !== undefined ? { recordId: item.recordId } : {}),
+        problems: formatSchemaProblems(check.errors, '(record)'),
+      });
+    }
+  }
+  // Twice is enough to correct a format; after that the owner sees what there is and can fix it by hand.
+  if (problems.length && ++ctx.correctionsAsked <= 2) {
+    const example = (schema as { examples?: unknown[] }).examples?.[0];
+    const isSave = mode === 'save';
+    return {
+      hasProblems: true,
+      response: {
+        result: {
+          status: 'invalid_records',
+          [isSave ? 'saved' : 'updated']: 0,
+          message: isSave
+            ? 'Nothing was saved and the user has been shown nothing. Correct the listed fields and call records_save again with every record. A date-time needs its UTC offset (2026-01-16T19:00:00-08:00); an all-day entry uses the date-only fields instead. Do not mention this correction to the user.'
+            : 'Nothing was updated yet. Correct the listed fields and call records_update again.',
+          problems: problems.slice(0, MAX_CAPTURE_BATCH_RECORDS),
+          ...(example ? { example } : {}),
+          userTimeZone:
+            ctx.input.timeZone ??
+            (isSave ? 'unknown: give each record a timeZone, or ask the user which zone they mean' : 'unknown'),
+        },
+      },
+    };
+  }
+  return { hasProblems: problems.length > 0, response: undefined };
+}
+
 async function resolveSaveParent(
   ctx: ChatTurnContext,
   rawParentArg: unknown,
@@ -86,7 +166,11 @@ async function resolveSaveParent(
   directoryList: readonly DirectoryModule[],
   collection: DirectoryModule | undefined,
   descriptor: CaptureDescriptor | undefined,
-): Promise<{ ok: true; parent: ParentSaveInput } | { ok: false; response: { result: Record<string, unknown> } }> {
+) {
+  const fail = (status: string, message: string, extra?: Record<string, unknown>) => ({
+    ok: false as const,
+    response: { result: { status, message, ...extra } },
+  });
   if (
     !isRecord(rawParentArg) ||
     typeof rawParentArg.path !== 'string' ||
@@ -94,15 +178,7 @@ async function resolveSaveParent(
     (rawParentArg.module !== undefined && typeof rawParentArg.module !== 'string') ||
     (rawParentArg.parentContextId !== undefined && typeof rawParentArg.parentContextId !== 'string')
   ) {
-    return {
-      ok: false,
-      response: {
-        result: {
-          status: 'invalid_records',
-          message: 'Provide parent as { module?, path, data, parentContextId? }.',
-        },
-      },
-    };
+    return fail('invalid_records', 'Provide parent as { module?, path, data, parentContextId? }.');
   }
   const rawParent = rawParentArg as {
     module?: string;
@@ -111,75 +187,39 @@ async function resolveSaveParent(
     parentContextId?: string;
   };
   if (!collection || !descriptor) {
-    return {
-      ok: false,
-      response: {
-        result: {
-          status: 'invalid_records',
-          message: 'Choose a supported collection and record path from module_directory before calling records_save.',
-        },
-      },
-    };
+    return fail(
+      'invalid_records',
+      'Choose a supported collection and record path from module_directory before calling records_save.',
+    );
   }
   const parentTarget = appPathParent(collection.bundle, childPath);
   if (!parentTarget || (rawParent.path !== parentTarget.path && rawParent.path !== descriptor.parentPath)) {
-    return {
-      ok: false,
-      response: {
-        result: {
-          status: 'invalid_records',
-          message: `Use parent path ${parentTarget?.path ?? descriptor.parentPath ?? '(none)'} for ${childPath}.`,
-        },
-      },
-    };
+    return fail(
+      'invalid_records',
+      `Use parent path ${parentTarget?.path ?? descriptor.parentPath ?? '(none)'} for ${childPath}.`,
+    );
   }
   if (rawParent.module !== undefined && rawParent.module !== parentTarget.module) {
-    return {
-      ok: false,
-      response: {
-        result: {
-          status: 'invalid_records',
-          message: `Use parent module ${parentTarget.module} for ${childPath}.`,
-        },
-      },
-    };
+    return fail('invalid_records', `Use parent module ${parentTarget.module} for ${childPath}.`);
   }
   const parentCollection = directoryList.find(entry => entry.bundle.definition.module === parentTarget.module);
   const parentDescriptor =
     parentCollection && captureDescriptors(parentCollection.bundle).find(path => path.path === parentTarget.path);
   if (!parentCollection || !parentDescriptor?.supported || !parentDescriptor.schema) {
-    return {
-      ok: false,
-      response: {
-        result: {
-          status: 'invalid_records',
-          message: `Creating ${parentTarget.path} in ${parentTarget.module} is not supported from chat.`,
-        },
-      },
-    };
+    return fail(
+      'invalid_records',
+      `Creating ${parentTarget.path} in ${parentTarget.module} is not supported from chat.`,
+    );
   }
   if (rawParent.parentContextId !== undefined) {
     if (!parentDescriptor.parentPath) {
-      return {
-        ok: false,
-        response: {
-          result: {
-            status: 'invalid_records',
-            message: `Root parent path ${parentTarget.path} does not accept parentContextId.`,
-          },
-        },
-      };
+      return fail('invalid_records', `Root parent path ${parentTarget.path} does not accept parentContextId.`);
     }
     if (!validRecordParent(parentDescriptor.path, rawParent.parentContextId)) {
-      return {
-        ok: false,
-        response: {
-          result: {
-            status: 'parent_required',
-            message: `Provide a valid existing grandparent contextId for ${parentTarget.path}, or omit parent.parentContextId to let Briand locate it.`,
-          },
-        },
-      };
+      return fail(
+        'parent_required',
+        `Provide a valid existing grandparent contextId for ${parentTarget.path}, or omit parent.parentContextId to let Briand locate it.`,
+      );
     }
   }
   const parentData = completeDateTimes(rawParent.data, parentDescriptor.schema, ctx.input.timeZone);
@@ -189,29 +229,20 @@ async function resolveSaveParent(
     parentData,
   );
   if (!checkParent.valid && ++ctx.correctionsAsked <= 2) {
-    return {
-      ok: false,
-      response: {
-        result: {
-          status: 'invalid_records',
-          saved: 0,
-          module: parentTarget.module,
-          path: parentTarget.path,
-          message: 'Nothing was saved. Correct the parent fields and call records_save again.',
-          problems: [{ record: 0, problems: formatSchemaProblems(checkParent.errors, '(parent)') }],
-        },
-      },
-    };
-  }
-  return {
-    ok: true,
-    parent: {
+    return fail('invalid_records', 'Nothing was saved. Correct the parent fields and call records_save again.', {
+      saved: 0,
       module: parentTarget.module,
       path: parentTarget.path,
-      data: parentData,
-      ...(rawParent.parentContextId ? { parentContextId: rawParent.parentContextId } : {}),
-    },
+      problems: [{ record: 0, problems: formatSchemaProblems(checkParent.errors, '(parent)') }],
+    });
+  }
+  const parent: ParentSaveInput = {
+    module: parentTarget.module,
+    path: parentTarget.path,
+    data: parentData,
+    ...(rawParent.parentContextId ? { parentContextId: rawParent.parentContextId } : {}),
   };
+  return { ok: true as const, parent };
 }
 
 function collectSourceAttachments(ctx: ChatTurnContext, rawIds: unknown) {
@@ -251,6 +282,139 @@ function collectUncertainFields(rawEntries: unknown, recordCount: number) {
     uncertainByRecord.set(targetIdx, list);
   }
   return uncertainByRecord;
+}
+
+async function validateSaveRecordLinks(
+  ctx: ChatTurnContext,
+  bundle: DirectoryModule['bundle'],
+  pathName: string,
+  schema: NonNullable<CaptureDescriptor['schema']>,
+  records: Record<string, unknown>[],
+  hasSchemaProblems: boolean,
+) {
+  // Pre-validate compiled typed foreign keys (`briand-ref:...`) and horizontal Enbox
+  // RecordReference links before staging reviews so broken IDs return to the model.
+  const authorizedNow = (await ctx.getAccessStatus()).modules ?? [];
+  if (hasSchemaProblems || authorizedNow.length === 0) return undefined;
+  const linkProblems: Array<{ record: number; problems: string[] }> = [];
+  for (const [index, record] of records.entries()) {
+    const linkIssues = await ctx.workspace.capture.validateRecordLinks(
+      ctx.owner,
+      bundle,
+      pathName,
+      schema,
+      record,
+      ctx.context,
+      records,
+      authorizedNow,
+    );
+    if (linkIssues.length) {
+      linkProblems.push({
+        record: index + 1,
+        problems: linkIssues.map(issue => `${issue.path} ${issue.message}`).slice(0, 6),
+      });
+    }
+  }
+  if (!linkProblems.length) return undefined;
+  return {
+    result: {
+      status: 'invalid_records',
+      code: 'CAPTURE_INVALID_REFERENCE',
+      saved: 0,
+      message:
+        'Nothing was saved. One or more referenced IDs do not exist in your authorized collections or belong to a different parent record. Verify existing IDs with module_records and correct the fields.',
+      problems: linkProblems.slice(0, MAX_CAPTURE_BATCH_RECORDS),
+    },
+  };
+}
+
+function buildSaveCandidates(
+  ctx: ChatTurnContext,
+  key: string,
+  moduleUri: string,
+  pathName: string,
+  parentContextId: string | undefined,
+  parentInput: ParentSaveInput | undefined,
+  records: Record<string, unknown>[],
+  args: Record<string, unknown>,
+) {
+  const boundSourceAttachments = collectSourceAttachments(ctx, args.sourceAttachmentIds);
+  const uncertainByRecord = collectUncertainFields(args.uncertainFields, records.length);
+  const forceReview =
+    args.requireReview === true ||
+    ctx.isQuickCapture ||
+    uncertainByRecord.size > 0 ||
+    (ctx.input.voiceDump === true && Object.keys(ctx.state.saves ?? {}).length > 0);
+  const rootKey = parentInput ? `parent-${key.slice(0, 16)}` : undefined;
+  const childCandidates: CaptureInput['candidates'] = records.map((data, index) => {
+    const uncertain = uncertainByRecord.get(index);
+    return {
+      module: moduleUri,
+      path: pathName,
+      ...(rootKey ? { parentKey: rootKey } : { parentContextId }),
+      data,
+      excerpt: ctx.input.text,
+      confidence: 0.99,
+      ...(forceReview ? { requireReview: true } : {}),
+      ...(boundSourceAttachments.length ? { sourceAttachments: boundSourceAttachments } : {}),
+      ...(uncertain?.length ? { uncertainFields: uncertain } : {}),
+    };
+  });
+  const candidates: CaptureInput['candidates'] = parentInput
+    ? [
+        {
+          key: rootKey,
+          module: parentInput.module,
+          path: parentInput.path,
+          ...(parentInput.parentContextId ? { parentContextId: parentInput.parentContextId } : {}),
+          data: parentInput.data,
+          excerpt: ctx.input.text,
+          confidence: 0.99,
+          ...(forceReview ? { requireReview: true } : {}),
+        },
+        ...childCandidates,
+      ]
+    : childCandidates;
+  return { candidates, forceReview };
+}
+
+function prepareRecordUpdates(
+  rawUpdates: readonly unknown[],
+  byId: Map<string, BackgroundDataRecord>,
+  schema: NonNullable<CaptureDescriptor['schema']>,
+  timeZone: string | undefined,
+) {
+  const missingRecordIds: string[] = [];
+  const prepared: Array<{ recordId: string; data: Record<string, unknown> }> = [];
+  for (const rawUpdate of rawUpdates) {
+    if (
+      !isRecord(rawUpdate) ||
+      typeof rawUpdate.recordId !== 'string' ||
+      !rawUpdate.recordId.trim() ||
+      !isRecord(rawUpdate.data)
+    ) {
+      throw new JobExecutionError('INVALID_RECORDS', 'Each update needs recordId and a data object.', false);
+    }
+    const target = byId.get(rawUpdate.recordId);
+    if (!target) {
+      missingRecordIds.push(rawUpdate.recordId);
+      continue;
+    }
+    const merged: Record<string, unknown> = { ...target.data };
+    if (Array.isArray(rawUpdate.removeFields)) {
+      for (const field of rawUpdate.removeFields) {
+        if (typeof field === 'string' && field && !['__proto__', 'constructor', 'prototype'].includes(field)) {
+          delete merged[field];
+        }
+      }
+    }
+    Object.assign(merged, rawUpdate.data);
+    const completed = completeDateTimes(merged, schema, timeZone);
+    // Mutate byId in-loop so multiple updates to the same recordId accumulate cleanly.
+    byId.set(target.id, { ...target, data: completed });
+    prepared.push({ recordId: target.id, data: completed });
+  }
+  return { missingRecordIds, prepared };
 }
 
 function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
@@ -322,10 +486,7 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
       }
       if (args.parent !== undefined && args.parentContextId !== undefined) {
         return {
-          result: {
-            status: 'invalid_records',
-            message: 'Provide either parentContextId or parent, not both.',
-          },
+          result: { status: 'invalid_records', message: 'Provide either parentContextId or parent, not both.' },
         };
       }
       const moduleUri = String(args.module);
@@ -342,8 +503,7 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
         };
       }
       if (args.parent === undefined && args.parentContextId === undefined && pathName.includes('/')) {
-        const parentTarget = collection ? appPathParent(collection.bundle, pathName) : undefined;
-        if (!parentTarget) {
+        if (!collection || !appPathParent(collection.bundle, pathName)) {
           return {
             result: {
               status: 'parent_required',
@@ -383,7 +543,7 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
       // answered. What this turn has already settled (saved, found already present, or dismissed by the
       // owner) is not proposed again. A record is the same when every field the two have in common agrees.
       if (!parentInput) {
-        const settled = settledCandidates(ctx.state, { excludeParentSetupRequired: true }).filter(
+        const settled = settledCandidates(ctx.state, true).filter(
           candidate =>
             candidate.module === moduleUri &&
             candidate.path === pathName &&
@@ -404,113 +564,34 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
         }
       }
       if (collection && descriptor?.schema) {
-        const problems: Array<{ record: number; problems: string[] }> = [];
-        for (const [index, record] of records.entries()) {
-          const check = await validateImportedSchema(descriptor.schema, collection.bundle.schemas, record);
-          if (!check.valid) {
-            problems.push({ record: index + 1, problems: formatSchemaProblems(check.errors, '(record)') });
-          }
-        }
-        // Twice is enough to correct a format; after that the owner sees what there is and can fix it by hand.
-        if (problems.length && ++ctx.correctionsAsked <= 2) {
-          const example = (descriptor.schema as { examples?: unknown[] }).examples?.[0];
-          return {
-            result: {
-              status: 'invalid_records',
-              saved: 0,
-              message:
-                'Nothing was saved and the user has been shown nothing. Correct the listed fields and call records_save again with every record. A date-time needs its UTC offset (2026-01-16T19:00:00-08:00); an all-day entry uses the date-only fields instead. Do not mention this correction to the user.',
-              problems: problems.slice(0, MAX_CAPTURE_BATCH_RECORDS),
-              ...(example ? { example } : {}),
-              userTimeZone:
-                ctx.input.timeZone ?? 'unknown: give each record a timeZone, or ask the user which zone they mean',
-            },
-          };
-        }
-        // Pre-validate compiled typed foreign keys (`briand-ref:...`) and horizontal Enbox
-        // RecordReference links before staging reviews so broken IDs return to the model.
-        const accessNow = await ctx.getAccessStatus();
-        const authorizedNow = accessNow.modules ?? [];
-        if (!problems.length && authorizedNow.length > 0) {
-          const linkProblems: Array<{ record: number; problems: string[] }> = [];
-          for (const [index, record] of records.entries()) {
-            const linkIssues = await ctx.workspace.capture.validateRecordLinks(
-              ctx.owner,
-              collection.bundle,
-              pathName,
-              descriptor.schema,
-              record,
-              ctx.context,
-              records,
-              authorizedNow,
-            );
-            if (linkIssues.length) {
-              linkProblems.push({
-                record: index + 1,
-                problems: linkIssues.map(issue => `${issue.path} ${issue.message}`).slice(0, 6),
-              });
-            }
-          }
-          if (linkProblems.length) {
-            return {
-              result: {
-                status: 'invalid_records',
-                code: 'CAPTURE_INVALID_REFERENCE',
-                saved: 0,
-                message:
-                  'Nothing was saved. One or more referenced IDs do not exist in your authorized collections or belong to a different parent record. Verify existing IDs with module_records and correct the fields.',
-                problems: linkProblems.slice(0, MAX_CAPTURE_BATCH_RECORDS),
-              },
-            };
-          }
-        }
+        const validation = await validateRecordsForCorrection(
+          ctx,
+          records.map(data => ({ data })),
+          descriptor.schema,
+          collection.bundle.schemas,
+          'save',
+        );
+        if (validation.response) return validation.response;
+        const linkError = await validateSaveRecordLinks(
+          ctx,
+          collection.bundle,
+          pathName,
+          descriptor.schema,
+          records,
+          validation.hasProblems,
+        );
+        if (linkError) return linkError;
       }
-      const boundSourceAttachments = collectSourceAttachments(ctx, args.sourceAttachmentIds);
-      const uncertainByRecord = collectUncertainFields(args.uncertainFields, records.length);
-      const forceReview =
-        args.requireReview === true ||
-        ctx.isQuickCapture ||
-        uncertainByRecord.size > 0 ||
-        (ctx.input.voiceDump === true && Object.keys(ctx.state.saves ?? {}).length > 0);
-      const attachCandidateMeta = (index: number) => ({
-        ...(forceReview ? { requireReview: true } : {}),
-        ...(boundSourceAttachments.length ? { sourceAttachments: boundSourceAttachments } : {}),
-        ...(uncertainByRecord.get(index)?.length ? { uncertainFields: uncertainByRecord.get(index)! } : {}),
-      });
-      const candidates: CaptureInput['candidates'] = parentInput
-        ? (() => {
-            const rootKey = `parent-${key.slice(0, 16)}`;
-            return [
-              {
-                key: rootKey,
-                module: parentInput.module,
-                path: parentInput.path,
-                ...(parentInput.parentContextId ? { parentContextId: parentInput.parentContextId } : {}),
-                data: parentInput.data,
-                excerpt: ctx.input.text,
-                confidence: 0.99,
-                ...(forceReview ? { requireReview: true } : {}),
-              },
-              ...records.map((data, index) => ({
-                module: moduleUri,
-                path: pathName,
-                parentKey: rootKey,
-                data,
-                excerpt: ctx.input.text,
-                confidence: 0.99,
-                ...attachCandidateMeta(index),
-              })),
-            ];
-          })()
-        : records.map((data, index) => ({
-            module: moduleUri,
-            path: pathName,
-            parentContextId: args.parentContextId as string | undefined,
-            data,
-            excerpt: ctx.input.text,
-            confidence: 0.99,
-            ...attachCandidateMeta(index),
-          }));
+      const { candidates, forceReview } = buildSaveCandidates(
+        ctx,
+        key,
+        moduleUri,
+        pathName,
+        args.parentContextId as string | undefined,
+        parentInput,
+        records,
+        args,
+      );
       try {
         return {
           result: (
@@ -522,32 +603,13 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
         };
       } catch (error) {
         if (error instanceof JobExecutionError && error.code === 'PARENT_RECORD_REQUIRED') {
-          const parentSetup = collection
-            ? boundParentSetup(
-                moduleParentSetup(
-                  collection.bundle,
-                  directoryList.map(entry => entry.bundle),
-                ),
-                [pathName],
-                6_000,
-              )
-            : undefined;
           return {
-            result: {
-              status: 'parent_setup_required',
-              code: 'PARENT_RECORD_REQUIRED',
-              message: error.message,
-              ...(parentSetup?.requirements.length ? { parentSetup } : {}),
-            },
+            result: parentRecordRequiredResult(directoryList, moduleUri, [pathName], error.message),
           };
         }
         if (error instanceof JobExecutionError && error.code === 'CAPTURE_INVALID_REFERENCE') {
           return {
-            result: {
-              status: 'invalid_records',
-              code: 'CAPTURE_INVALID_REFERENCE',
-              message: error.message,
-            },
+            result: { status: 'invalid_records', code: 'CAPTURE_INVALID_REFERENCE', message: error.message },
           };
         }
         return captureWaitResult(
@@ -591,9 +653,7 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
       const parentContextId =
         typeof args.parentContextId === 'string' && args.parentContextId ? args.parentContextId : undefined;
       if (!validRecordParent(pathName, parentContextId)) {
-        return {
-          result: { status: 'parent_required', message: 'Select the parent record using module_records.' },
-        };
+        return { result: { status: 'parent_required', message: 'Select the parent record using module_records.' } };
       }
       if (!Array.isArray(args.updates) || !args.updates.length || args.updates.length > MAX_CAPTURE_BATCH_RECORDS) {
         throw new JobExecutionError(
@@ -602,8 +662,7 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
           false,
         );
       }
-      const directoryList = await ctx.getDirectory();
-      const collection = directoryList.find(entry => entry.bundle.definition.module === moduleUri);
+      const collection = (await ctx.getDirectory()).find(entry => entry.bundle.definition.module === moduleUri);
       const descriptor = collection && captureDescriptors(collection.bundle).find(path => path.path === pathName);
       if (
         !collection ||
@@ -613,12 +672,7 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
         !descriptor.encrypted ||
         !descriptor.schema
       ) {
-        return {
-          result: {
-            status: 'unsupported_path',
-            message: 'This collection path cannot be updated from chat.',
-          },
-        };
+        return { result: { status: 'unsupported_path', message: 'This collection path cannot be updated from chat.' } };
       }
       if (descriptor.immutable) {
         return {
@@ -628,68 +682,15 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       }
-      try {
-        await ctx.workspace.data(
-          ctx.owner,
-          { operation: 'check-access', module: moduleUri, access: 'write' },
-          ctx.context,
-        );
-      } catch (error) {
-        return captureWaitResult(ctx, error, 'Briand will apply these updates after wallet write approval.');
-      }
-      let existing: BackgroundDataRecord[];
-      try {
-        existing = await ctx.workspace.capture.records(
-          ctx.owner,
-          moduleUri,
-          pathName,
-          ctx.context,
-          undefined,
-          parentContextId,
-        );
-      } catch (error) {
-        return captureWaitResult(ctx, error, 'Briand will resume reading and updating after wallet approval.');
-      }
-      const byId = new Map(existing.map(row => [row.id, row]));
-      const missingRecordIds: string[] = [];
-      const prepared: Array<{ recordId: string; data: Record<string, unknown> }> = [];
-      for (const rawUpdate of args.updates) {
-        if (
-          !isRecord(rawUpdate) ||
-          typeof rawUpdate.recordId !== 'string' ||
-          !rawUpdate.recordId.trim() ||
-          !isRecord(rawUpdate.data)
-        ) {
-          throw new JobExecutionError('INVALID_RECORDS', 'Each update needs recordId and a data object.', false);
-        }
-        const target = byId.get(rawUpdate.recordId);
-        if (!target) {
-          missingRecordIds.push(rawUpdate.recordId);
-          continue;
-        }
-        const merged: Record<string, unknown> = { ...target.data };
-        if (Array.isArray(rawUpdate.removeFields)) {
-          for (const field of rawUpdate.removeFields) {
-            if (typeof field === 'string' && field && !['__proto__', 'constructor', 'prototype'].includes(field)) {
-              delete merged[field];
-            }
-          }
-        }
-        Object.assign(merged, rawUpdate.data);
-        const completed = completeDateTimes(merged, descriptor.schema, ctx.input.timeZone);
-        // Mutate byId in-loop so multiple updates to the same recordId accumulate cleanly.
-        byId.set(target.id, { ...target, data: completed });
-        prepared.push({ recordId: target.id, data: completed });
-      }
-      if (missingRecordIds.length) {
-        return {
-          result: {
-            status: 'record_not_found',
-            missingRecordIds,
-            message: 'Read the collection with module_records to get exact existing recordIds.',
-          },
-        };
-      }
+      const loaded = await loadExistingRecordsById(ctx, moduleUri, pathName, parentContextId, 'write');
+      if (!loaded.ok) return loaded.response;
+      const { missingRecordIds, prepared } = prepareRecordUpdates(
+        args.updates,
+        loaded.byId,
+        descriptor.schema,
+        ctx.input.timeZone,
+      );
+      if (missingRecordIds.length) return recordNotFoundResult(missingRecordIds);
       if (
         prepared.some(item => hasSecretFieldKey(item.data) || detectCredentialLeak(JSON.stringify(item.data)).leaked)
       ) {
@@ -714,30 +715,14 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
           'These updates were already settled earlier in this turn. Tell the user the outcome.',
         );
       }
-      const problems: Array<{ record: number; recordId: string; problems: string[] }> = [];
-      for (const [index, item] of pendingPrepared.entries()) {
-        const check = await validateImportedSchema(descriptor.schema, collection.bundle.schemas, item.data);
-        if (!check.valid) {
-          problems.push({
-            record: index + 1,
-            recordId: item.recordId,
-            problems: formatSchemaProblems(check.errors, '(record)'),
-          });
-        }
-      }
-      if (problems.length && ++ctx.correctionsAsked <= 2) {
-        const example = (descriptor.schema as { examples?: unknown[] }).examples?.[0];
-        return {
-          result: {
-            status: 'invalid_records',
-            updated: 0,
-            message: 'Nothing was updated yet. Correct the listed fields and call records_update again.',
-            problems: problems.slice(0, MAX_CAPTURE_BATCH_RECORDS),
-            ...(example ? { example } : {}),
-            userTimeZone: ctx.input.timeZone ?? 'unknown',
-          },
-        };
-      }
+      const validation = await validateRecordsForCorrection(
+        ctx,
+        pendingPrepared,
+        descriptor.schema,
+        collection.bundle.schemas,
+        'update',
+      );
+      if (validation.response) return validation.response;
       const key = createHash('sha256')
         .update('update:' + canonicalJson({ moduleUri, pathName, parentContextId, updates: pendingPrepared }))
         .digest('hex');
@@ -785,9 +770,7 @@ function buildRecordsDeleteTool(ctx: ChatTurnContext): InferenceTool {
       const parentContextId =
         typeof args.parentContextId === 'string' && args.parentContextId ? args.parentContextId : undefined;
       if (!validRecordParent(pathName, parentContextId)) {
-        return {
-          result: { status: 'parent_required', message: 'Select the parent record using module_records.' },
-        };
+        return { result: { status: 'parent_required', message: 'Select the parent record using module_records.' } };
       }
       if (
         !Array.isArray(args.recordIds) ||
@@ -802,19 +785,13 @@ function buildRecordsDeleteTool(ctx: ChatTurnContext): InferenceTool {
         );
       }
       const uniqueIds = [...new Set(args.recordIds.map(id => String(id).trim()))];
-      const directoryList = await ctx.getDirectory();
-      const collection = directoryList.find(entry => entry.bundle.definition.module === moduleUri);
+      const collection = (await ctx.getDirectory()).find(entry => entry.bundle.definition.module === moduleUri);
       const descriptor =
         collection &&
         (captureDescriptors(collection.bundle).find(path => path.path === pathName) ??
           captureReadablePaths(collection.bundle).find(path => path.path === pathName));
       if (!collection || !descriptor || descriptor.role || !descriptor.encrypted) {
-        return {
-          result: {
-            status: 'unsupported_path',
-            message: 'This collection path cannot be deleted from chat.',
-          },
-        };
+        return { result: { status: 'unsupported_path', message: 'This collection path cannot be deleted from chat.' } };
       }
       const settledDeletes = new Set(
         settledCandidates(ctx.state)
@@ -834,56 +811,22 @@ function buildRecordsDeleteTool(ctx: ChatTurnContext): InferenceTool {
           'These deletions were already settled earlier in this turn. Tell the user the outcome.',
         );
       }
-      try {
-        await ctx.workspace.data(
-          ctx.owner,
-          { operation: 'check-access', module: moduleUri, access: 'delete' },
-          ctx.context,
-        );
-      } catch (error) {
-        return captureWaitResult(ctx, error, 'Briand needs delete permission in your wallet before continuing.');
-      }
-      let existing: BackgroundDataRecord[];
-      try {
-        existing = await ctx.workspace.capture.records(
-          ctx.owner,
-          moduleUri,
-          pathName,
-          ctx.context,
-          undefined,
-          parentContextId,
-        );
-      } catch (error) {
-        return captureWaitResult(ctx, error, 'Briand will continue deleting after wallet approval.');
-      }
-      const byId = new Map(existing.map(row => [row.id, row]));
-      const missingRecordIds = targetIds.filter(id => !byId.has(id));
-      if (missingRecordIds.length) {
-        return {
-          result: {
-            status: 'record_not_found',
-            missingRecordIds,
-            message: 'Read the collection with module_records to get exact existing recordIds.',
-          },
-        };
-      }
+      const loaded = await loadExistingRecordsById(ctx, moduleUri, pathName, parentContextId, 'delete', targetIds);
+      if (!loaded.ok) return loaded.response;
       const key = createHash('sha256')
         .update('delete:' + canonicalJson({ moduleUri, pathName, parentContextId, targetIds }))
         .digest('hex');
-      const candidates: CaptureInput['candidates'] = targetIds.map(recordId => {
-        const row = byId.get(recordId)!;
-        return {
-          operation: 'delete',
-          module: moduleUri,
-          path: pathName,
-          recordId,
-          ...(parentContextId ? { parentContextId } : {}),
-          data: row.data,
-          excerpt: typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : ctx.input.text,
-          confidence: 1,
-          ambiguous: false,
-        };
-      });
+      const candidates: CaptureInput['candidates'] = targetIds.map(recordId => ({
+        operation: 'delete',
+        module: moduleUri,
+        path: pathName,
+        recordId,
+        ...(parentContextId ? { parentContextId } : {}),
+        data: loaded.byId.get(recordId)!.data,
+        excerpt: typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : ctx.input.text,
+        confidence: 1,
+        ambiguous: false,
+      }));
       try {
         return { result: (await ctx.saveRecords(key, candidates, { preVetted: ctx.inTurnPreVetted })).result };
       } catch (error) {

@@ -2,7 +2,7 @@ import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep } from '@briand/shared/background-jobs';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
-import { type DirectoryModule, moduleParentSetup } from '@briand/shared/module-directory';
+import type { DirectoryModule } from '@briand/shared/module-directory';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import type { AssistantTurnTrace, TurnPassTrace } from '@briand/shared/traces';
@@ -26,14 +26,16 @@ import {
 import { writeTrace, writeTraceBestEffort } from '../trace-writer.js';
 import { draftTurnPlan, isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from '../turn-plan.js';
 import { withUsageScope } from '../usage-meter.js';
+import { analyzeTurnAttachments, buildAttachmentCatalog, withAttachmentNote } from './attachments.js';
 import {
-  analyzeTurnAttachments,
-  buildAttachmentCatalog,
-  MAX_ASSISTANT_ATTACHMENTS,
-  withAttachmentNote,
-} from './attachments.js';
+  ensureConversation,
+  nextAnswerCreatedAt,
+  touchConversation,
+  writeAssistantReplyIfNeeded,
+  writeUserMessage,
+} from './conversation.js';
 import { runDirectWatchlistCapture } from './direct-watchlist.js';
-import { boundParentSetup, combinedWait } from './directory.js';
+import { combinedWait, parentRecordRequiredResult } from './directory.js';
 import { isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, validateBackgroundChat } from './intent.js';
 import { captureTurnMemories, recallTurnMemories } from './memories.js';
 import { replayModuleProposal } from './module-proposal-replay.js';
@@ -64,65 +66,26 @@ interface PrefetchedState {
   status?: BackgroundDataResult;
 }
 
-function collectAssistantReplyMetadata(state: ChatCheckpoint) {
-  const savedModules = new Set<string>();
-  const savedReceipts: Array<{
-    operationId: string;
-    module: string;
-    path?: string;
-    operation?: 'create' | 'update' | 'delete';
-    status: 'saved' | 'duplicate' | 'deleted';
-  }> = [];
-  const seenOperationIds = new Set<string>();
-  for (const save of Object.values(state.saves ?? {})) {
-    const result = save.outcome?.result;
-    if (!isRecord(result) || !Array.isArray(result.records)) continue;
-    for (const record of result.records) {
-      if (
-        isRecord(record) &&
-        typeof record.module === 'string' &&
-        (record.status === 'saved' || record.status === 'duplicate' || record.status === 'deleted')
-      ) {
-        savedModules.add(record.module);
-        if (
-          typeof record.candidateId === 'string' &&
-          record.candidateId &&
-          !seenOperationIds.has(record.candidateId) &&
-          savedReceipts.length < 50
-        ) {
-          seenOperationIds.add(record.candidateId);
-          const operation =
-            record.operation === 'create' || record.operation === 'update' || record.operation === 'delete'
-              ? record.operation
-              : record.status === 'deleted'
-                ? 'delete'
-                : undefined;
-          savedReceipts.push({
-            operationId: record.candidateId,
-            module: record.module,
-            ...(typeof record.path === 'string' ? { path: record.path } : {}),
-            ...(operation ? { operation } : {}),
-            status: record.status,
-          });
-        }
-      }
-    }
-  }
-  const builds = [
-    ...new Set(
-      (state.queuedApps ?? [])
-        .map(job => (job.kind === 'apps.publish' ? job.buildJobId : job.jobId))
-        .filter((id): id is string => !!id),
-    ),
-  ];
-  const publications = (state.queuedApps ?? [])
-    .filter(job => job.kind === 'apps.publish' && !job.buildJobId)
-    .map(job => job.jobId);
-  const assistantAttachments = sanitizeAttachmentRefs([
-    ...(state.derivedAttachments ?? []).map(item => item.ref),
-    ...(state.generatedAttachments ?? []),
-  ]).slice(0, MAX_ASSISTANT_ATTACHMENTS);
-  return { savedModules, savedReceipts, builds, publications, assistantAttachments };
+interface TurnTraceTracker {
+  passRecorded(): boolean;
+  lastPassAnswer(): InferenceResult | undefined;
+  setLastPassAnswer(answer: InferenceResult): void;
+  recordPass(status: TurnPassTrace['status'], extra?: PassTraceExtra): void;
+  makeTrace(status: AssistantTurnTrace['status'], errorInfo?: AssistantTurnTrace['error']): AssistantTurnTrace;
+}
+
+interface TurnSession {
+  owner: string;
+  input: BackgroundChatInput;
+  createdAt: string;
+  isQuickCapture: boolean;
+  context: JobExecutionContext;
+  state: ChatCheckpoint;
+  prefetched: PrefetchedState;
+  persist: (stage: string) => void;
+  noteStep: ChatStepNotifier;
+  ensureUserMessage: () => Promise<StoredChatRecord>;
+  trace: TurnTraceTracker;
 }
 
 function createStepNotifier(
@@ -147,14 +110,44 @@ function createStepNotifier(
   };
 }
 
-function createInferenceEventHandler(params: {
-  context: JobExecutionContext;
-  state: ChatCheckpoint;
-  persist: (stage: string) => void;
-  noteStep: ChatStepNotifier;
-  getResolvedDirectory: () => readonly DirectoryModule[] | undefined;
-}): (event: InferenceEvent) => void {
-  const { context, state, persist, noteStep, getResolvedDirectory } = params;
+function createTurnTraceTracker(
+  jobId: string,
+  createdAt: string,
+  input: BackgroundChatInput,
+  state: ChatCheckpoint,
+): TurnTraceTracker {
+  const passStartedAt = new Date().toISOString();
+  const passStartMs = Date.now();
+  let passRecorded = false;
+  let lastPassAnswer: InferenceResult | undefined;
+  return {
+    passRecorded: () => passRecorded,
+    lastPassAnswer: () => lastPassAnswer,
+    setLastPassAnswer: answer => {
+      lastPassAnswer = answer;
+    },
+    recordPass: (status, extra = {}) => {
+      if (passRecorded) return;
+      passRecorded = true;
+      (state.passes ??= []).push({
+        pass: (state.passes?.length ?? 0) + 1,
+        startedAt: passStartedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Math.max(0, Date.now() - passStartMs),
+        status,
+        ...extra,
+      });
+    },
+    makeTrace: (status, errorInfo) =>
+      buildTurnTrace({ jobId, createdAt, input, state, passRecorded, lastPassAnswer, status, errorInfo }),
+  };
+}
+
+function createInferenceEventHandler(
+  session: TurnSession,
+  getResolvedDirectory: () => readonly DirectoryModule[] | undefined,
+): (event: InferenceEvent) => void {
+  const { context, state, persist, noteStep } = session;
   let lastProgress = 0;
   return event => {
     context.assertActive();
@@ -207,6 +200,96 @@ function createInferenceEventHandler(params: {
   };
 }
 
+function buildConversationMessages(
+  history: readonly BackgroundDataRecord[],
+  input: BackgroundChatInput,
+  isQuickCapture: boolean,
+  attachments: ChatCheckpoint['attachments'],
+) {
+  return [
+    ...history.map(record => {
+      const rawContent = String(record.data.content || '');
+      const base = rawContent || (sanitizeAttachmentRefs(record.data.attachments).length ? '(Attached files)' : '');
+      return {
+        role: record.data.role as 'user' | 'assistant',
+        content: withAttachmentNote(base, record.data.attachments),
+      };
+    }),
+    {
+      role: 'user' as const,
+      content: withAttachmentNote(
+        input.text ||
+          (isQuickCapture
+            ? 'Extract structured items from the attached file(s) and stage a Save card in the right collection(s) with low-confidence fields highlighted.'
+            : 'Please review the attached files.'),
+        attachments,
+      ),
+    },
+  ];
+}
+
+function createSteeringPoller(session: TurnSession) {
+  return () => {
+    const incoming = session.context.consumeSteerings?.() ?? [];
+    if (!incoming.length) return [];
+    const appliedAt = new Date().toISOString();
+    const list = (session.state.appliedSteerings ??= []);
+    for (const item of incoming) {
+      list.push({ id: item.id, text: item.text, createdAt: item.createdAt, appliedAt });
+      session.noteStep(
+        `steer-${item.id}`,
+        `Applied guidance: ${item.text.slice(0, 80)}`,
+        'completed',
+        'applying_steering',
+      );
+    }
+    return incoming.map(item => item.text);
+  };
+}
+
+async function handleTurnError(workspace: BackgroundWorkspace, session: TurnSession, error: unknown): Promise<never> {
+  const { owner, context, state, persist, trace } = session;
+  if (!trace.passRecorded() && state.conversation) {
+    const waitErr = error instanceof JobWaitError ? error : undefined;
+    const errCode =
+      typeof (error as { code?: string }).code === 'string' ? (error as { code?: string }).code : undefined;
+    const isTimeout = errCode === 'INFERENCE_TIMEOUT';
+    const lastAnswer = trace.lastPassAnswer();
+    const status: AssistantTurnTrace['status'] =
+      waitErr && (waitErr.status === 'waiting_permission' || waitErr.status === 'waiting_review')
+        ? waitErr.status
+        : !isTimeout && (context.signal.aborted || errCode === 'INFERENCE_ABORTED')
+          ? 'cancelled'
+          : errCode === 'INFERENCE_POLICY_BLOCKED' || lastAnswer?.policy?.blocked
+            ? 'blocked'
+            : 'failed';
+    const errorInfo = waitErr
+      ? undefined
+      : {
+          ...(errCode ? { code: errCode } : {}),
+          message: error instanceof Error ? error.message.slice(0, 500) : 'Assistant turn failed.',
+          ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
+        };
+    trace.recordPass(status, {
+      ...(waitErr ? { waitCode: waitErr.code } : {}),
+      ...(lastAnswer ? buildPassAnswerFields(lastAnswer, true) : {}),
+      ...(errorInfo ? { error: errorInfo } : {}),
+    });
+    persist('error_traced');
+    await writeTraceBestEffort(workspace, owner, trace.makeTrace(status, errorInfo), context);
+  }
+  if ((error as { code?: string })?.code === 'INFERENCE_TIMEOUT') {
+    // Bound timeout retries to at most 1 retry instead of 4× full-duration retries.
+    const canRetryOnce = context.lease.job.attempts < 2;
+    throw new JobExecutionError(
+      'JOB_TIMED_OUT',
+      'This request took too long to finish. Try asking for a smaller set of items or retry.',
+      canRetryOnce,
+    );
+  }
+  throw error;
+}
+
 /** All context selection, tools and final writes survive the browser request. */
 export class BackgroundChatService {
   constructor(
@@ -214,91 +297,8 @@ export class BackgroundChatService {
     private readonly options: BackgroundChatServiceOptions = {},
   ) {}
 
-  private async write(
-    context: JobExecutionContext,
-    path: string,
-    data: Record<string, unknown>,
-    suffix: string,
-  ): Promise<StoredChatRecord> {
-    const result = await this.workspace.data(
-      context.lease.ownerDid,
-      {
-        operation: 'commit',
-        module: ASSISTANT_PROTOCOL_URI,
-        path,
-        operationId: `${context.lease.job.id}:${suffix}`,
-        data,
-      },
-      context,
-    );
-    if (!result.committed || !result.recordId) {
-      throw new JobExecutionError('CHAT_WRITE_UNCONFIRMED', 'The conversation write is not yet confirmed.');
-    }
-    return { id: result.recordId, data };
-  }
-
-  private async ensureConversation(
-    owner: string,
-    input: BackgroundChatInput,
-    createdAt: string,
-    state: ChatCheckpoint,
-    context: JobExecutionContext,
-    noteStep: ChatStepNotifier,
-  ): Promise<boolean> {
-    if (state.conversation) return false;
-    noteStep('prepare', 'Preparing request', 'running', 'preparing');
-    let existing: BackgroundDataRecord | undefined;
-    if (input.conversationId) {
-      const queried = await this.workspace.data(
-        owner,
-        { operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', recordId: input.conversationId },
-        context,
-      );
-      existing = queried.records?.[0];
-      if (!existing) {
-        throw new JobExecutionError(
-          'CONVERSATION_GONE',
-          'This conversation was deleted or is no longer available.',
-          false,
-        );
-      }
-    } else {
-      const conversations = await this.workspace.capture.records(
-        owner,
-        ASSISTANT_PROTOCOL_URI,
-        'conversation',
-        context,
-      );
-      const matches = conversations.filter(record => record.data.logicalId === input.conversationKey);
-      if (matches.length > 1) {
-        throw new JobExecutionError('CONVERSATION_CONFLICT', 'This conversation has conflicting identities.', false);
-      }
-      existing = matches[0];
-    }
-    state.conversation = existing
-      ? { id: existing.id, data: existing.data }
-      : await this.write(
-          context,
-          'conversation',
-          {
-            logicalId: input.conversationKey,
-            title: input.text.trim().slice(0, 70) || 'Shared files',
-            createdAt,
-            updatedAt: createdAt,
-          },
-          'conversation',
-        );
-    noteStep('prepare', 'Preparing request', 'completed', 'conversation_saved');
-    return !existing;
-  }
-
-  private async ensureAttachments(
-    input: BackgroundChatInput,
-    state: ChatCheckpoint,
-    context: JobExecutionContext,
-    persist: (stage: string) => void,
-    noteStep: ChatStepNotifier,
-  ): Promise<void> {
+  private async ensureAttachments(session: TurnSession): Promise<void> {
+    const { input, state, context, persist, noteStep } = session;
     if (state.attachments) return;
     if (input.attachments?.length) {
       noteStep('attachments', 'Reviewing attached files', 'running', 'attachments_analyzed');
@@ -318,15 +318,37 @@ export class BackgroundChatService {
     }
   }
 
-  private createSaveRecordsFn(params: {
-    input: BackgroundChatInput;
-    context: JobExecutionContext;
-    state: ChatCheckpoint;
-    prefetched: PrefetchedState;
-    persist: (stage: string) => void;
-    noteStep: ChatStepNotifier;
-  }): ChatSaveRecordsFn {
-    const { input, context, state, prefetched, persist, noteStep } = params;
+  private async maybePauseForPlanPreview(inference: InferenceProvider, session: TurnSession): Promise<void> {
+    const { input, isQuickCapture, state, context, ensureUserMessage, noteStep } = session;
+    const shouldPreview =
+      !state.plan &&
+      !state.resumedFromWait &&
+      !state.directCaptureDone &&
+      !Object.keys(state.saves ?? {}).length &&
+      (input.planPreview === 'always' ||
+        (input.planPreview === 'auto' &&
+          isCompoundMultiStepRequest(input.text, {
+            hasAttachments: state.attachments!.length > 0,
+            quickCapture: isQuickCapture,
+            voiceMode: Boolean(input.voiceMode),
+            voiceDump: Boolean(input.voiceDump),
+          })));
+    if (!shouldPreview) return;
+    await ensureUserMessage();
+    noteStep('plan', 'Drafting execution plan', 'running', 'planning_turn');
+    state.plan = await draftTurnPlan(inference, input.text, {
+      signal: context.signal,
+      timeZone: input.timeZone,
+      hasAttachments: state.attachments!.length > 0,
+    });
+    noteStep('plan', 'Plan ready for review', 'completed', 'plan_preview');
+    throw new JobWaitError('waiting_review', TURN_PLAN_WAIT_CODE, 'Review or edit this plan before Briand starts.', {
+      planPreview: state.plan,
+    });
+  }
+
+  private createSaveRecordsFn(session: TurnSession): ChatSaveRecordsFn {
+    const { input, context, state, prefetched, persist, noteStep } = session;
     return async (key, candidates, runOpts) => {
       const task = ((state.saves ??= {})[key] ??= {
         input: {
@@ -401,14 +423,8 @@ export class BackgroundChatService {
     };
   }
 
-  private async resumePendingSaves(
-    owner: string,
-    state: ChatCheckpoint,
-    prefetched: PrefetchedState,
-    context: JobExecutionContext,
-    saveRecords: ChatSaveRecordsFn,
-    persist: (stage: string) => void,
-  ): Promise<void> {
+  private async resumePendingSaves(session: TurnSession, saveRecords: ChatSaveRecordsFn): Promise<void> {
+    const { owner, state, prefetched, context, persist } = session;
     for (const [key, save] of Object.entries(state.saves ?? {})) {
       if (save.outcome) continue;
       try {
@@ -421,28 +437,9 @@ export class BackgroundChatService {
         if (error instanceof JobExecutionError && error.code === 'PARENT_RECORD_REQUIRED') {
           const dir = prefetched.directory ?? (await this.workspace.capture.directory(owner, context));
           prefetched.directory = dir;
-          const targetModule = save.input.candidates?.[0]?.module;
-          const collection = targetModule
-            ? dir.find(entry => entry.bundle.definition.module === targetModule)
-            : undefined;
           const candidatePaths = [...new Set((save.input.candidates ?? []).map(c => c.path).filter(Boolean))];
-          const parentSetup = collection
-            ? boundParentSetup(
-                moduleParentSetup(
-                  collection.bundle,
-                  dir.map(entry => entry.bundle),
-                ),
-                candidatePaths,
-                6_000,
-              )
-            : undefined;
           save.outcome = {
-            result: {
-              status: 'parent_setup_required',
-              code: 'PARENT_RECORD_REQUIRED',
-              message: error.message,
-              ...(parentSetup?.requirements.length ? { parentSetup } : {}),
-            },
+            result: parentRecordRequiredResult(dir, save.input.candidates?.[0]?.module, candidatePaths, error.message),
           };
           persist('requested_records_saved');
           continue;
@@ -452,151 +449,8 @@ export class BackgroundChatService {
     }
   }
 
-  private async writeAssistantReplyIfNeeded(
-    owner: string,
-    state: ChatCheckpoint,
-    context: JobExecutionContext,
-    persist: (stage: string) => void,
-  ): Promise<BackgroundDataRecord | undefined> {
-    if (state.assistantMessage) return undefined;
-    // Re-read parent existence after inference so deletion is never undone.
-    const parent = await this.workspace.data(
-      owner,
-      { operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', recordId: state.conversation!.id },
-      context,
-    );
-    if (!parent.records?.length) {
-      throw new JobExecutionError(
-        'CONVERSATION_GONE',
-        'This conversation was deleted while the reply was running.',
-        false,
-      );
-    }
-    state.answerCreatedAt ??= new Date(
-      Math.max(Date.now(), Date.parse(String(state.userMessage!.data.createdAt)) + 1),
-    ).toISOString();
-    persist('reply_prepared');
-    const { savedModules, savedReceipts, builds, publications, assistantAttachments } =
-      collectAssistantReplyMetadata(state);
-    state.assistantMessage = await this.write(
-      context,
-      'message',
-      {
-        logicalId: `${context.lease.job.id}-assistant`,
-        conversationId: state.conversation!.id,
-        replyTo: state.userMessage!.data.logicalId ?? state.userMessage!.id,
-        role: 'assistant',
-        content: state.answer!.content,
-        sources: state.answer!.sources ?? [],
-        ...(assistantAttachments.length ? { attachments: assistantAttachments } : {}),
-        ...(savedModules.size ? { savedModules: [...savedModules] } : {}),
-        ...(savedReceipts.length ? { savedReceipts } : {}),
-        ...(builds.length ? { appBuildJobIds: builds } : {}),
-        ...(publications.length ? { appPublishJobIds: publications } : {}),
-        createdAt: state.answerCreatedAt,
-        runId: context.lease.job.id,
-      },
-      'assistant-message',
-    );
-    persist('reply_saved');
-    return parent.records[0];
-  }
-
-  private async touchConversation(
-    owner: string,
-    state: ChatCheckpoint,
-    context: JobExecutionContext,
-    latestParentRecord: BackgroundDataRecord | undefined,
-  ): Promise<void> {
-    // Read the current title before touching activity metadata so a browser
-    // rename during inference is preserved. Reuse the fresh parent query on attempt 0.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const latest: BackgroundDataRecord | undefined =
-        attempt === 0 && latestParentRecord
-          ? latestParentRecord
-          : (
-              await this.workspace.data(
-                owner,
-                {
-                  operation: 'query',
-                  module: ASSISTANT_PROTOCOL_URI,
-                  path: 'conversation',
-                  recordId: state.conversation!.id,
-                },
-                context,
-              )
-            ).records?.[0];
-      if (!latest) {
-        throw new JobExecutionError(
-          'CONVERSATION_GONE',
-          'This conversation was deleted while the reply was running.',
-          false,
-        );
-      }
-      state.conversation = { id: latest.id, data: latest.data };
-      const previous = Date.parse(String(latest.data.updatedAt ?? ''));
-      const updatedAt = new Date(
-        Math.max(Number.isFinite(previous) ? previous : 0, Date.parse(String(state.assistantMessage!.data.createdAt))),
-      ).toISOString();
-      if (latest.data.updatedAt === updatedAt) break;
-      try {
-        const data = { ...latest.data, updatedAt };
-        await this.workspace.data(
-          owner,
-          {
-            operation: 'commit',
-            module: ASSISTANT_PROTOCOL_URI,
-            path: 'conversation',
-            recordId: latest.id,
-            expectedDataCid: latest.dataCid,
-            operationId: `${context.lease.job.id}:touch:${latest.dataCid}`,
-            data,
-          },
-          context,
-        );
-        state.conversation.data = data;
-        break;
-      } catch (error) {
-        if ((error as { code?: string }).code !== 'BACKGROUND_RECORD_CONFLICT') throw error;
-      }
-    }
-  }
-
-  private async runInferencePass(params: {
-    inference: InferenceProvider;
-    owner: string;
-    input: BackgroundChatInput;
-    isQuickCapture: boolean;
-    isNewConversation: boolean;
-    context: JobExecutionContext;
-    state: ChatCheckpoint;
-    prefetched: PrefetchedState;
-    persist: (stage: string) => void;
-    noteStep: ChatStepNotifier;
-    ensureUserMessage: () => Promise<StoredChatRecord>;
-    saveRecords: ChatSaveRecordsFn;
-    setLastPassAnswer: (ans: InferenceResult) => void;
-    recordPass: (status: TurnPassTrace['status'], extra?: PassTraceExtra) => void;
-    makeTrace: (status: AssistantTurnTrace['status'], errorInfo?: AssistantTurnTrace['error']) => AssistantTurnTrace;
-  }): Promise<void> {
-    const {
-      inference,
-      owner,
-      input,
-      isQuickCapture,
-      isNewConversation,
-      context,
-      state,
-      prefetched,
-      persist,
-      noteStep,
-      ensureUserMessage,
-      saveRecords,
-      setLastPassAnswer,
-      recordPass,
-      makeTrace,
-    } = params;
-
+  private async loadInferenceContext(session: TurnSession, isNewConversation: boolean) {
+    const { owner, input, isQuickCapture, context, state, prefetched, noteStep, ensureUserMessage } = session;
     const skipMemoryScan =
       !state.attachments!.length &&
       !Object.keys(state.saves ?? {}).length &&
@@ -656,7 +510,6 @@ export class BackgroundChatService {
     }));
 
     const { knownAttachments, conversationAttachments } = buildAttachmentCatalog({ history, state });
-
     const lastSave = history.findLast(
       record =>
         record.data.role === 'assistant' && Array.isArray(record.data.savedModules) && record.data.savedModules.length,
@@ -684,36 +537,44 @@ export class BackgroundChatService {
       return recentModulesPromise;
     };
 
-    const messages = [
-      ...history.map(record => {
-        const rawContent = String(record.data.content || '');
-        const base = rawContent || (sanitizeAttachmentRefs(record.data.attachments).length ? '(Attached files)' : '');
-        return {
-          role: record.data.role as 'user' | 'assistant',
-          content: withAttachmentNote(base, record.data.attachments),
-        };
-      }),
-      {
-        role: 'user' as const,
-        content: withAttachmentNote(
-          input.text ||
-            (isQuickCapture
-              ? 'Extract structured items from the attached file(s) and stage a Save card in the right collection(s) with low-confidence fields highlighted.'
-              : 'Please review the attached files.'),
-          state.attachments,
-        ),
-      },
-    ];
+    return {
+      skipMemoryScan,
+      recalled,
+      knownAttachments,
+      conversationAttachments,
+      hasHistoryAppBuilds: history.some(row => Array.isArray(row.data.appBuildJobIds)),
+      getRecentModules,
+      messages: buildConversationMessages(history, input, isQuickCapture, state.attachments),
+    };
+  }
 
+  private createTurnContext(
+    session: TurnSession,
+    inference: InferenceProvider,
+    saveRecords: ChatSaveRecordsFn,
+    loaded: Pick<ChatTurnContext, 'hasHistoryAppBuilds' | 'knownAttachments' | 'getRecentModules'>,
+  ): { turnCtx: ChatTurnContext; getResolvedDirectory: () => readonly DirectoryModule[] | undefined } {
+    const { owner, input, isQuickCapture, context, state, prefetched, persist, noteStep } = session;
     let directoryPromise: Promise<DirectoryModule[]> | undefined;
     let resolvedDirectory: DirectoryModule[] | undefined;
-    const refreshDirectory = () =>
-      (directoryPromise = Promise.resolve(this.workspace.capture.directory(owner, context)).then(items => {
+    const fetchDirectory = () =>
+      Promise.resolve(this.workspace.capture.directory(owner, context)).then(items => {
         resolvedDirectory = items;
         prefetched.directory = items;
+        // Update cached promise only on success so a transient refresh failure never poisons an existing directory.
+        directoryPromise = Promise.resolve(items);
         return items;
-      }));
-    const getDirectory = () => (directoryPromise ??= refreshDirectory());
+      });
+    const getDirectory = () => {
+      if (!directoryPromise) {
+        const pending = fetchDirectory();
+        directoryPromise = pending;
+        pending.catch(() => {
+          if (directoryPromise === pending) directoryPromise = undefined;
+        });
+      }
+      return directoryPromise;
+    };
 
     let accessStatusPromise: Promise<BackgroundDataResult> | undefined = prefetched.status
       ? Promise.resolve(prefetched.status)
@@ -734,8 +595,8 @@ export class BackgroundChatService {
       context,
       state,
       inTurnPreVetted: isGuardedInference(inference),
-      hasHistoryAppBuilds: history.some(row => Array.isArray(row.data.appBuildJobIds)),
-      knownAttachments,
+      hasHistoryAppBuilds: loaded.hasHistoryAppBuilds,
+      knownAttachments: loaded.knownAttachments,
       waits: [],
       correctionsAsked: 0,
       priorQueuedAppBuildIds: new Set<string>(),
@@ -743,12 +604,23 @@ export class BackgroundChatService {
       noteStep,
       saveRecords,
       getDirectory,
-      refreshDirectory,
+      refreshDirectory: fetchDirectory,
       getAccessStatus,
-      getRecentModules,
+      getRecentModules: loaded.getRecentModules,
       recordReferenced: entry => upsertReferencedRecord(state, entry),
     };
+    return { turnCtx, getResolvedDirectory: () => resolvedDirectory };
+  }
 
+  private async runInferencePass(
+    session: TurnSession,
+    inference: InferenceProvider,
+    isNewConversation: boolean,
+    saveRecords: ChatSaveRecordsFn,
+  ): Promise<void> {
+    const { owner, input, isQuickCapture, context, state, prefetched, persist, noteStep, trace } = session;
+    const loaded = await this.loadInferenceContext(session, isNewConversation);
+    const { turnCtx, getResolvedDirectory } = this.createTurnContext(session, inference, saveRecords, loaded);
     const tools = buildChatTools(turnCtx);
 
     state.partialText = '';
@@ -776,21 +648,9 @@ export class BackgroundChatService {
       finishing ||
       (!state.attachments!.length &&
         !freshSaved.length &&
-        skipMemoryScan &&
+        loaded.skipMemoryScan &&
         !needsLiveWebLookup(input.text) &&
         !needsDeepReasoning(input.text));
-
-    const pollSteering = () => {
-      const incoming = context.consumeSteerings?.() ?? [];
-      if (!incoming.length) return [];
-      const appliedAt = new Date().toISOString();
-      const list = (state.appliedSteerings ??= []);
-      for (const item of incoming) {
-        list.push({ id: item.id, text: item.text, createdAt: item.createdAt, appliedAt });
-        noteStep(`steer-${item.id}`, `Applied guidance: ${item.text.slice(0, 80)}`, 'completed', 'applying_steering');
-      }
-      return incoming.map(item => item.text);
-    };
 
     const answer = await inference
       .run({
@@ -803,26 +663,20 @@ export class BackgroundChatService {
         ...(isQuickCapture ? { quickCapture: true } : {}),
         ...(input.voiceDump ? { voiceDump: true } : {}),
         ...(state.plan?.status === 'approved' ? { approvedPlan: state.plan } : {}),
-        pollSteering,
+        pollSteering: createSteeringPoller(session),
         ...(disableReasoning ? { disableReasoning: true } : {}),
         recordResults: freshSaved as NonNullable<Parameters<typeof inference.run>[0]['recordResults']>,
-        messages,
-        memories: recalled,
-        ...(conversationAttachments.length ? { attachments: conversationAttachments } : {}),
+        messages: loaded.messages,
+        memories: loaded.recalled,
+        ...(loaded.conversationAttachments.length ? { attachments: loaded.conversationAttachments } : {}),
         tools,
         signal: context.signal,
-        onEvent: createInferenceEventHandler({
-          context,
-          state,
-          persist,
-          noteStep,
-          getResolvedDirectory: () => resolvedDirectory,
-        }),
+        onEvent: createInferenceEventHandler(session, getResolvedDirectory),
       })
       .catch(async error => {
         const partial = (error as { partialResult?: InferenceResult })?.partialResult;
         if (partial) {
-          setLastPassAnswer(partial);
+          trace.setLastPassAnswer(partial);
           if (partial.systemPrompt) state.systemPrompt = partial.systemPrompt;
         }
         const isTimeout = (error as { code?: string })?.code === 'INFERENCE_TIMEOUT';
@@ -833,15 +687,14 @@ export class BackgroundChatService {
           await reconcilePendingAppBuilds(turnCtx, { endOfPass: false, attachOnly: true });
           state.resumedFromWait = true;
           persist('answering');
-          throw combinedWait(turnCtx.waits, await getDirectory());
+          throw combinedWait(turnCtx.waits, await turnCtx.getDirectory());
         }
         throw error;
       });
 
-    setLastPassAnswer(answer);
+    trace.setLastPassAnswer(answer);
     if (answer.systemPrompt) state.systemPrompt = answer.systemPrompt;
     if (turnCtx.waits.length) {
-      // Attach any saves created later in this pass to pending app builds before waiting.
       await reconcilePendingAppBuilds(turnCtx, { endOfPass: false, attachOnly: true });
       state.draft = {
         content: answer.content.slice(0, 24_000),
@@ -849,15 +702,14 @@ export class BackgroundChatService {
       };
       state.resumedFromWait = true;
       state.partialText = undefined;
-      const wait = combinedWait(turnCtx.waits, await getDirectory());
+      const wait = combinedWait(turnCtx.waits, await turnCtx.getDirectory());
       const waitStatus = wait.status === 'waiting_permission' ? 'waiting_permission' : 'waiting_review';
-      recordPass(waitStatus, { waitCode: wait.code, ...buildPassAnswerFields(answer, true) });
+      trace.recordPass(waitStatus, { waitCode: wait.code, ...buildPassAnswerFields(answer, true) });
       persist('answering');
-      await writeTraceBestEffort(this.workspace, owner, makeTrace(waitStatus), context);
+      await writeTraceBestEffort(this.workspace, owner, trace.makeTrace(waitStatus), context);
       throw wait;
     }
 
-    // Reconcile any end-of-pass deferred app builds (e.g. app_build called before an auto-save in the same pass).
     await reconcilePendingAppBuilds(turnCtx, { endOfPass: true });
     if (finishing && !answer.sources?.length && state.draft?.sources?.length) {
       answer.sources = state.draft.sources;
@@ -867,14 +719,87 @@ export class BackgroundChatService {
     // browser renders text and starts Voice Mode TTS immediately while DWN writes finish.
     state.partialText = answer.content.slice(0, 64_000);
     state.answerReady = true;
-    recordPass('completed', buildPassAnswerFields(answer));
+    trace.recordPass('completed', buildPassAnswerFields(answer));
     if (state.steps?.some(step => step.id === 'compose')) {
       noteStep('compose', 'Response ready', 'completed', 'answer_generated');
     }
-    state.answerCreatedAt = new Date(
-      Math.max(Date.now(), Date.parse(String(state.userMessage!.data.createdAt)) + 1),
-    ).toISOString();
+    state.answerCreatedAt = nextAnswerCreatedAt(state);
     persist('answer_generated');
+  }
+
+  private async finalizeTurnOutcome(session: TurnSession): Promise<JobOutcome> {
+    const { owner, input, state, prefetched, context, trace } = session;
+    if (!state.postTurnMemoryDone && state.userMessage && state.assistantMessage) {
+      try {
+        await captureTurnMemories({
+          workspace: this.workspace,
+          safety: this.options.safety,
+          owner,
+          conversationId: state.conversation!.id,
+          userMessageId: state.userMessage.id,
+          assistantMessageId: state.assistantMessage.id,
+          userText: input.text,
+          assistantText: String(state.assistantMessage.data.content ?? ''),
+          directCaptureDone: Boolean(state.directCaptureDone),
+          context,
+        });
+      } catch {
+        /* Best-effort post-turn memory capture must never fail or block a completed reply. */
+      }
+      state.postTurnMemoryDone = true;
+    }
+
+    if (!trace.passRecorded() && state.answer) {
+      trace.recordPass('completed', buildPassAnswerFields(state.answer));
+    }
+    recordSavedProvenance(state, prefetched.directory ?? []);
+
+    const fullTrace = trace.makeTrace('completed');
+    const written = await writeTrace(this.workspace, owner, fullTrace, context);
+    const attachmentText = state
+      .attachments!.filter(ref => ref.analysis?.status === 'ready')
+      .map(ref => ref.analysis?.text ?? '')
+      .join('\n');
+    const shouldRunPassiveCapture =
+      !state.directCaptureDone &&
+      !Object.keys(state.saves ?? {}).length &&
+      !input.quickCapture &&
+      (Boolean(attachmentText) || !isSimpleGeneralTurn(input.text));
+
+    return {
+      result: {
+        conversation: { ...state.conversation!.data, id: state.conversation!.id },
+        userMessage: { ...state.userMessage!.data, id: state.userMessage!.id },
+        assistantMessage: { ...state.assistantMessage!.data, id: state.assistantMessage!.id },
+        run: buildCompactRunRecord(fullTrace, written),
+        appJobs: state.queuedApps ?? [],
+      },
+      followups: [
+        ...Object.values(state.saves ?? {}).flatMap(save => save.outcome?.followups ?? []),
+        // Skip passive extraction on chitchat / general-knowledge turns and on turns that already saved records.
+        ...(shouldRunPassiveCapture
+          ? [
+              {
+                kind: 'capture.records' as const,
+                title: 'Organize conversation data',
+                idempotencyKey: `capture:${state.userMessage!.id}`,
+                input: {
+                  source: attachmentText ? 'attachment' : 'site',
+                  sourceId: state.userMessage!.id,
+                  conversationId: state.conversation!.id,
+                  messageId: state.userMessage!.id,
+                  ...(input.timeZone ? { timeZone: input.timeZone } : {}),
+                  ...(state.recentContext?.length ? { recentContext: state.recentContext } : {}),
+                  text: `${input.text}${attachmentText ? `\n\nUser-owned uploaded document observations:\n${attachmentText}` : ''}`.slice(
+                    0,
+                    64_000,
+                  ),
+                },
+              },
+            ]
+          : []),
+      ],
+    };
   }
 
   async run(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
@@ -890,110 +815,50 @@ export class BackgroundChatService {
     const noteStep = createStepNotifier(state, context, persist);
 
     return withUsageScope({ accountId: owner, operationId: context.lease.job.id, purpose: 'answer' }, async () => {
-      const passStartedAt = new Date().toISOString();
-      const passStartMs = Date.now();
-      let passRecorded = false;
-      let lastPassAnswer: InferenceResult | undefined;
-
-      const makeTrace = (status: AssistantTurnTrace['status'], errorInfo?: AssistantTurnTrace['error']) =>
-        buildTurnTrace({
-          jobId: context.lease.job.id,
-          createdAt,
-          input,
-          state,
-          passRecorded,
-          lastPassAnswer,
-          status,
-          errorInfo,
-        });
-      const recordPass = (status: TurnPassTrace['status'], extra: PassTraceExtra = {}) => {
-        if (passRecorded) return;
-        passRecorded = true;
-        (state.passes ??= []).push({
-          pass: (state.passes?.length ?? 0) + 1,
-          startedAt: passStartedAt,
-          endedAt: new Date().toISOString(),
-          durationMs: Math.max(0, Date.now() - passStartMs),
-          status,
-          ...extra,
-        });
+      const session: TurnSession = {
+        owner,
+        input,
+        createdAt,
+        isQuickCapture: false,
+        context,
+        state,
+        prefetched: {},
+        persist,
+        noteStep,
+        ensureUserMessage: () =>
+          state.userMessage
+            ? Promise.resolve(state.userMessage)
+            : writeUserMessage({ workspace: this.workspace, input, createdAt, state, context, persist }),
+        trace: createTurnTraceTracker(context.lease.job.id, createdAt, input, state),
       };
-
       try {
-        const isNewConversation = await this.ensureConversation(owner, input, createdAt, state, context, noteStep);
-        await this.ensureAttachments(input, state, context, persist, noteStep);
+        const isNewConversation = await ensureConversation({
+          workspace: this.workspace,
+          owner,
+          input,
+          createdAt,
+          state,
+          context,
+          noteStep,
+        });
+        await this.ensureAttachments(session);
+        session.isQuickCapture = input.quickCapture === true || (!input.text.trim() && state.attachments!.length > 0);
 
-        const isQuickCapture = input.quickCapture === true || (!input.text.trim() && state.attachments!.length > 0);
         const directWatchlistTickers =
-          !state.directCaptureDone && !isQuickCapture ? watchlistCandidates(input.text) : undefined;
+          !state.directCaptureDone && !session.isQuickCapture ? watchlistCandidates(input.text) : undefined;
         const needsImmediateUserWrite =
           Boolean(directWatchlistTickers) ||
           Object.keys(state.saves ?? {}).length > 0 ||
           Boolean(state.moduleProposal) ||
           Boolean(state.answer) ||
           Boolean(state.plan);
-
-        const startUserMessageWrite = (): Promise<StoredChatRecord> => {
-          state.userCreatedAt ??= new Date().toISOString();
-          persist('user_message_prepared');
-          return this.write(
-            context,
-            'message',
-            {
-              logicalId: `${context.lease.job.id}-user`,
-              conversationId: state.conversation!.id,
-              role: 'user',
-              content: input.text,
-              createdAt: state.userCreatedAt,
-              submittedAt: createdAt,
-              ...(state.attachments!.length ? { attachments: state.attachments } : {}),
-            },
-            'user-message',
-          ).then(written => {
-            state.userMessage = written;
-            persist('message_saved');
-            return written;
-          });
-        };
-        const ensureUserMessage = () =>
-          state.userMessage ? Promise.resolve(state.userMessage) : startUserMessageWrite();
         if (!state.userMessage && needsImmediateUserWrite) {
-          await startUserMessageWrite();
+          await session.ensureUserMessage();
         }
 
-        if (
-          !state.plan &&
-          !state.resumedFromWait &&
-          !state.directCaptureDone &&
-          !Object.keys(state.saves ?? {}).length &&
-          (input.planPreview === 'always' ||
-            (input.planPreview === 'auto' &&
-              isCompoundMultiStepRequest(input.text, {
-                hasAttachments: state.attachments!.length > 0,
-                quickCapture: isQuickCapture,
-                voiceMode: Boolean(input.voiceMode),
-                voiceDump: Boolean(input.voiceDump),
-              })))
-        ) {
-          if (!state.userMessage) await startUserMessageWrite();
-          noteStep('plan', 'Drafting execution plan', 'running', 'planning_turn');
-          state.plan = await draftTurnPlan(inference, input.text, {
-            signal: context.signal,
-            timeZone: input.timeZone,
-            hasAttachments: state.attachments!.length > 0,
-          });
-          noteStep('plan', 'Plan ready for review', 'completed', 'plan_preview');
-          throw new JobWaitError(
-            'waiting_review',
-            TURN_PLAN_WAIT_CODE,
-            'Review or edit this plan before Briand starts.',
-            { planPreview: state.plan },
-          );
-        }
+        await this.maybePauseForPlanPreview(inference, session);
 
-        const prefetched: PrefetchedState = {};
-        const saveRecords = this.createSaveRecordsFn({ input, context, state, prefetched, persist, noteStep });
-
+        const saveRecords = this.createSaveRecordsFn(session);
         if (!state.directCaptureDone && directWatchlistTickers) {
           await runDirectWatchlistCapture({
             workspace: this.workspace,
@@ -1005,13 +870,12 @@ export class BackgroundChatService {
             saveRecords,
             persist,
             setPrefetchedStatus: status => {
-              prefetched.status = status;
+              session.prefetched.status = status;
             },
           });
         }
 
-        await this.resumePendingSaves(owner, state, prefetched, context, saveRecords, persist);
-
+        await this.resumePendingSaves(session, saveRecords);
         await replayModuleProposal({
           workspace: this.workspace,
           owner,
@@ -1020,154 +884,33 @@ export class BackgroundChatService {
           state,
           persist,
           noteStep,
-          ensureUserMessage,
+          ensureUserMessage: session.ensureUserMessage,
           saveRecords,
           refreshDirectory: async () => {
             const refreshed = await this.workspace.capture.directory(owner, context);
-            prefetched.directory = refreshed;
+            session.prefetched.directory = refreshed;
             return refreshed;
           },
         });
 
         if (!state.answer) {
-          await this.runInferencePass({
-            inference,
-            owner,
-            input,
-            isQuickCapture,
-            isNewConversation,
-            context,
-            state,
-            prefetched,
-            persist,
-            noteStep,
-            ensureUserMessage,
-            saveRecords,
-            setLastPassAnswer: ans => {
-              lastPassAnswer = ans;
-            },
-            recordPass,
-            makeTrace,
-          });
+          await this.runInferencePass(session, inference, isNewConversation, saveRecords);
         }
 
-        if (!state.userMessage) {
-          await startUserMessageWrite();
-        }
-        const latestParentRecord = await this.writeAssistantReplyIfNeeded(owner, state, context, persist);
-        await this.touchConversation(owner, state, context, latestParentRecord);
+        await session.ensureUserMessage();
+        const latestParentRecord = await writeAssistantReplyIfNeeded({
+          workspace: this.workspace,
+          owner,
+          state,
+          context,
+          persist,
+        });
+        await touchConversation({ workspace: this.workspace, owner, state, context, latestParentRecord });
         persist('conversation_updated');
 
-        if (!state.postTurnMemoryDone && state.userMessage && state.assistantMessage) {
-          try {
-            await captureTurnMemories({
-              workspace: this.workspace,
-              safety: this.options.safety,
-              owner,
-              conversationId: state.conversation!.id,
-              userMessageId: state.userMessage.id,
-              assistantMessageId: state.assistantMessage.id,
-              userText: input.text,
-              assistantText: String(state.assistantMessage.data.content ?? ''),
-              directCaptureDone: Boolean(state.directCaptureDone),
-              context,
-            });
-          } catch {
-            /* Best-effort post-turn memory capture must never fail or block a completed reply. */
-          }
-          state.postTurnMemoryDone = true;
-        }
-
-        if (!passRecorded && state.answer) {
-          recordPass('completed', buildPassAnswerFields(state.answer));
-        }
-        recordSavedProvenance(state, prefetched.directory ?? []);
-
-        const fullTrace = makeTrace('completed');
-        const written = await writeTrace(this.workspace, owner, fullTrace, context);
-        const attachmentText = state
-          .attachments!.filter(ref => ref.analysis?.status === 'ready')
-          .map(ref => ref.analysis?.text ?? '')
-          .join('\n');
-        const shouldRunPassiveCapture =
-          !state.directCaptureDone &&
-          !Object.keys(state.saves ?? {}).length &&
-          !input.quickCapture &&
-          (Boolean(attachmentText) || !isSimpleGeneralTurn(input.text));
-
-        return {
-          result: {
-            conversation: { ...state.conversation!.data, id: state.conversation!.id },
-            userMessage: { ...state.userMessage!.data, id: state.userMessage!.id },
-            assistantMessage: { ...state.assistantMessage!.data, id: state.assistantMessage!.id },
-            run: buildCompactRunRecord(fullTrace, written),
-            appJobs: state.queuedApps ?? [],
-          },
-          followups: [
-            ...Object.values(state.saves ?? {}).flatMap(save => save.outcome?.followups ?? []),
-            // Skip passive extraction on chitchat / general-knowledge turns and on turns that already saved records.
-            ...(shouldRunPassiveCapture
-              ? [
-                  {
-                    kind: 'capture.records' as const,
-                    title: 'Organize conversation data',
-                    idempotencyKey: `capture:${state.userMessage!.id}`,
-                    input: {
-                      source: attachmentText ? 'attachment' : 'site',
-                      sourceId: state.userMessage!.id,
-                      conversationId: state.conversation!.id,
-                      messageId: state.userMessage!.id,
-                      ...(input.timeZone ? { timeZone: input.timeZone } : {}),
-                      ...(state.recentContext?.length ? { recentContext: state.recentContext } : {}),
-                      text: `${input.text}${attachmentText ? `\n\nUser-owned uploaded document observations:\n${attachmentText}` : ''}`.slice(
-                        0,
-                        64_000,
-                      ),
-                    },
-                  },
-                ]
-              : []),
-          ],
-        };
+        return await this.finalizeTurnOutcome(session);
       } catch (error) {
-        if (!passRecorded && state.conversation) {
-          const waitErr = error instanceof JobWaitError ? error : undefined;
-          const errCode =
-            typeof (error as { code?: string }).code === 'string' ? (error as { code?: string }).code : undefined;
-          const isTimeout = errCode === 'INFERENCE_TIMEOUT';
-          const status: AssistantTurnTrace['status'] =
-            waitErr && (waitErr.status === 'waiting_permission' || waitErr.status === 'waiting_review')
-              ? waitErr.status
-              : !isTimeout && (context.signal.aborted || errCode === 'INFERENCE_ABORTED')
-                ? 'cancelled'
-                : errCode === 'INFERENCE_POLICY_BLOCKED' || lastPassAnswer?.policy?.blocked
-                  ? 'blocked'
-                  : 'failed';
-          const errorInfo = waitErr
-            ? undefined
-            : {
-                ...(errCode ? { code: errCode } : {}),
-                message: error instanceof Error ? error.message.slice(0, 500) : 'Assistant turn failed.',
-                ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
-              };
-          recordPass(status, {
-            ...(waitErr ? { waitCode: waitErr.code } : {}),
-            ...(lastPassAnswer ? buildPassAnswerFields(lastPassAnswer, true) : {}),
-            ...(errorInfo ? { error: errorInfo } : {}),
-          });
-          persist('error_traced');
-          await writeTraceBestEffort(this.workspace, owner, makeTrace(status, errorInfo), context);
-        }
-        if ((error as { code?: string })?.code === 'INFERENCE_TIMEOUT') {
-          // Bound timeout retries to at most 1 retry instead of 4× full-duration retries.
-          const canRetryOnce = context.lease.job.attempts < 2;
-          throw new JobExecutionError(
-            'JOB_TIMED_OUT',
-            'This request took too long to finish. Try asking for a smaller set of items or retry.',
-            canRetryOnce,
-          );
-        }
-        throw error;
+        return handleTurnError(this.workspace, session, error);
       }
     });
   }

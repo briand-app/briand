@@ -10,7 +10,7 @@ import {
 } from '@briand/shared/memory';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { extractSessionMarkers } from '@briand/shared/session-markers';
-import type { AssistantTurnTrace, MemoryExtractTrace, TraceUsage } from '@briand/shared/traces';
+import type { AssistantTurnTrace, MemoryExtractTrace } from '@briand/shared/traces';
 import type { JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { MemoryContext } from '../inference.js';
@@ -22,8 +22,7 @@ import { withUsageScope } from '../usage-meter.js';
 import { isSimpleGeneralTurn } from './intent.js';
 import type { BackgroundChatServiceOptions } from './types.js';
 
-export const DO_NOT_REMEMBER_RE =
-  /\b(?:do\s+not|don['’]t)\s+(?:remember|save|store)\b|\bforget\s+(?:that|this|what)\b/i;
+const DO_NOT_REMEMBER_RE = /\b(?:do\s+not|don['’]t)\s+(?:remember|save|store)\b|\bforget\s+(?:that|this|what)\b/i;
 
 const PERSONAL_MEMORY_SIGNAL_RE =
   /\b(?:remember\s+that|from\s+now\s+on|my\s+name\s+is|call\s+me|i\s+prefer|i['’]d\s+rather|i\s+always|i\s+never|always\s+use|never\s+use|i\s+decided|we\s+decided|i\s+live\s+in|i\s+moved\s+to|i\s+work\s+(?:at|for|as)|i['’]?m\s+(?:allergic|vegetarian|vegan|gluten[- ]free|lactose[- ]intolerant)|i\s+am\s+(?:allergic|vegetarian|vegan)|my\s+favorite|my\s+goal\s+is|keep\s+in\s+mind\s+that)\b/i;
@@ -37,27 +36,13 @@ export function hasPersonalMemorySignal(text: string): boolean {
   return PERSONAL_MEMORY_SIGNAL_RE.test(trimmed);
 }
 
-export function sumTraceUsage(items: readonly (TraceUsage | undefined)[]): TraceUsage | undefined {
-  const valid = items.filter((u): u is TraceUsage => Boolean(u));
-  if (!valid.length) return undefined;
-  return valid.reduce<TraceUsage>(
-    (acc, part) => ({
-      promptTokens: acc.promptTokens + part.promptTokens,
-      completionTokens: acc.completionTokens + part.completionTokens,
-      totalTokens: acc.totalTokens + part.totalTokens,
-      ...(acc.cost !== undefined || part.cost !== undefined ? { cost: (acc.cost ?? 0) + (part.cost ?? 0) } : {}),
-    }),
-    { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-  );
-}
-
 const normalizeMemoryKey = (text: string): string =>
   text
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 
-export interface CaptureTurnMemoriesInput {
+interface CaptureTurnMemoriesInput {
   workspace: BackgroundWorkspace;
   safety?: BackgroundChatServiceOptions['safety'];
   owner: string;
@@ -220,9 +205,9 @@ export async function captureTurnMemories(params: CaptureTurnMemoriesInput): Pro
   }
 }
 
-export type RecalledTraceMemory = NonNullable<AssistantTurnTrace['recalledMemories']>[number];
+type RecalledTraceMemory = NonNullable<AssistantTurnTrace['recalledMemories']>[number];
 
-export interface RecallTurnMemoriesInput {
+interface RecallTurnMemoriesInput {
   workspace: BackgroundWorkspace;
   semanticIndex?: MemorySemanticIndex;
   owner: string;

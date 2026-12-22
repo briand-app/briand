@@ -11,7 +11,7 @@ import { JobExecutionError, JobWaitError } from '../../background-job-runner.js'
 import type { InferenceTool } from '../../inference.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
 
-export const MAX_CODE_RUNS_PER_TURN = 4;
+const MAX_CODE_RUNS_PER_TURN = 4;
 
 interface SandboxCollectionRecord {
   id: string;

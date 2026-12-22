@@ -40,7 +40,7 @@ function summarizeOversizedSchema(schema: unknown): OversizedSchemaSummary {
   };
 }
 
-export function boundParentSetup(
+function boundParentSetup(
   parentSetup: ReturnType<typeof moduleParentSetup>,
   onlyPaths?: readonly string[],
   maxBytes = 6_000,
@@ -66,6 +66,37 @@ export function boundParentSetup(
   return {
     hasOwnRoot: parentSetup.hasOwnRoot,
     requirements: kept,
+  };
+}
+
+/** Builds the standardized `parent_setup_required` payload for a `PARENT_RECORD_REQUIRED` error. */
+export function parentRecordRequiredResult(
+  dir: readonly DirectoryModule[],
+  moduleUri: string | undefined,
+  candidatePaths: readonly string[],
+  message: string,
+): {
+  status: 'parent_setup_required';
+  code: 'PARENT_RECORD_REQUIRED';
+  message: string;
+  parentSetup?: ReturnType<typeof moduleParentSetup>;
+} {
+  const collection = moduleUri ? dir.find(entry => entry.bundle.definition.module === moduleUri) : undefined;
+  const parentSetup = collection
+    ? boundParentSetup(
+        moduleParentSetup(
+          collection.bundle,
+          dir.map(entry => entry.bundle),
+        ),
+        candidatePaths,
+        6_000,
+      )
+    : undefined;
+  return {
+    status: 'parent_setup_required',
+    code: 'PARENT_RECORD_REQUIRED',
+    message,
+    ...(parentSetup?.requirements.length ? { parentSetup } : {}),
   };
 }
 

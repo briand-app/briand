@@ -13,11 +13,4 @@ export {
 } from './intent.js';
 export { hasPersonalMemorySignal } from './memories.js';
 export { BackgroundChatService } from './service.js';
-export type {
-  BackgroundChatInput,
-  BackgroundChatServiceOptions,
-  ChatCheckpoint,
-  ChatTurnContext,
-  DerivedAttachmentEntry,
-  PendingAppBuildIntent,
-} from './types.js';
+export type { BackgroundChatInput, BackgroundChatServiceOptions } from './types.js';

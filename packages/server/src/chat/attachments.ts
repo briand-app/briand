@@ -175,7 +175,7 @@ async function extractIdentityPortrait(params: {
   }
 }
 
-export interface AnalyzeTurnAttachmentsParams {
+interface AnalyzeTurnAttachmentsParams {
   workspace: BackgroundWorkspace;
   attachmentAnalyzer?: BackgroundChatServiceOptions['attachmentAnalyzer'];
   input: BackgroundChatInput;
@@ -298,7 +298,7 @@ interface CatalogEntry {
   createdAt?: string;
 }
 
-export interface BuildAttachmentCatalogInput {
+interface BuildAttachmentCatalogInput {
   history: readonly Pick<BackgroundDataRecord, 'id' | 'data'>[];
   state: Pick<
     ChatCheckpoint,

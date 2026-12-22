@@ -4,7 +4,7 @@ import { isRecord } from '@briand/shared/record-schema';
 import { requestedAppChange, requestedPublication } from './intent.js';
 import type { ChatCheckpoint, ChatSaveEntry, ChatTurnContext, PendingAppBuildIntent, QueuedAppEntry } from './types.js';
 
-export interface SaveKeySummary {
+interface SaveKeySummary {
   pendingKeys: string[];
   committedModules: string[];
   dismissedModules: string[];
@@ -12,7 +12,7 @@ export interface SaveKeySummary {
   totalRecords: number;
 }
 
-export interface SubmitAppBuildResult {
+interface SubmitAppBuildResult {
   status: string;
   jobId?: string;
   job?: unknown;
@@ -20,7 +20,7 @@ export interface SubmitAppBuildResult {
   missingModules?: string[];
 }
 
-export type SettledBuildSavesVerdict =
+type SettledBuildSavesVerdict =
   | { outcome: 'ready'; resolvedModules: string[] }
   | { outcome: 'skipped_dismissed' }
   | { outcome: 'blocked_missing_modules'; missingModules: string[]; failureReason: string };
@@ -31,7 +31,7 @@ export function getNonProposalSaveEntries(state: Pick<ChatCheckpoint, 'saves'>):
 }
 
 /** Collects every distinct module URI referenced by a save entry's candidates or outcome records. */
-export function saveEntryModules(save: Pick<ChatSaveEntry, 'input' | 'outcome'>): string[] {
+function saveEntryModules(save: Pick<ChatSaveEntry, 'input' | 'outcome'>): string[] {
   const fromCandidates = (save.input.candidates ?? [])
     .map(c => c.module)
     .filter((m): m is string => typeof m === 'string' && m.length > 0);
@@ -115,7 +115,7 @@ export function recordQueuedApp(
 }
 
 /** Formats a comma-separated list of human-readable module labels from the directory. */
-export function moduleLabelList(uris: readonly string[], dir: readonly DirectoryModule[]): string {
+function moduleLabelList(uris: readonly string[], dir: readonly DirectoryModule[]): string {
   return uris.map(uri => dir.find(entry => entry.bundle.definition.module === uri)?.bundle.label ?? uri).join(', ');
 }
 
