@@ -44,8 +44,6 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
-    "@briand/microapp-runtime": "workspace:*",
-    "@briand/modules": "workspace:*",
     "@briand/server": "workspace:*",
     "@briand/shared": "workspace:*",
     "@briand/web": "workspace:*",
@@ -53,7 +51,6 @@
     "@playwright/test": "^1.56.1",
     "@types/node": "^22.19.0",
     "concurrently": "^9.2.1",
-    "esbuild": "0.28.2",
     "jsqr": "^1.4.0",
     "tsx": "^4.20.6",
     "turbo": "^2.9.14",

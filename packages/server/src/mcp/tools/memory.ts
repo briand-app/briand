@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import {
   computeMemoryRevisionFingerprint,
@@ -8,7 +9,6 @@ import {
   type MemoryEvidence,
   type MemoryKind,
   type MemoryRecord,
-  normalizeMemoryRecord,
   normalizeSlotKey,
 } from '@briand/shared/memory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
@@ -32,14 +32,12 @@ import {
 import { verifyMemoryVersionHandle } from '../version-handles.js';
 
 type PreparedMemoryProposal =
-  | { deduplicated: true; existing: MemoryRecord; payloadDigest: string }
+  | { deduplicated: true; existingJob: BackgroundJob; payloadDigest: string }
   | {
       deduplicated: false;
       idempotencyKey: string;
-      dedupKey: string;
       payloadDigest: string;
       memoryInput: Omit<MemoryRecord, 'id'>;
-      offlineQuarantined: boolean;
     };
 
 function computeMemoryProposalDigest(input: {
@@ -210,25 +208,27 @@ async function prepareMemoryProposal(
   const { content, idempotencyKey, kind, category, evidence, slotKey, supersedesId, expectedVersion, payloadDigest } =
     parsed;
 
-  const lineage = ctx.lineage(entry);
-  const dedupKey = `${entry.ownerDid}\0${entry.entryId}\0${lineage}\0memory_propose\0${idempotencyKey}`;
-  const cached = ctx.proposalIdempotency.get(dedupKey);
-  if (cached) {
-    if (cached.payloadDigest !== payloadDigest) {
+  const jobs = ctx.options.background!.coordinator.jobs;
+  const bgKey = ctx.backgroundKey(entry, idempotencyKey);
+  const existingJob =
+    jobs.findByIdempotencyKey(entry.ownerDid, `memory.propose:${bgKey}`) ??
+    jobs.findByIdempotencyKey(entry.ownerDid, bgKey);
+  if (existingJob) {
+    const existingInput = jobs.input(entry.ownerDid, existingJob.id);
+    const sameActor =
+      existingJob.kind === 'memory.propose' &&
+      existingJob.origin?.channel === 'mcp' &&
+      existingJob.origin.actorId === entry.spiffeId &&
+      (ctx.originLineage(existingJob.origin) === undefined ||
+        ctx.originLineage(existingJob.origin) === ctx.lineage(entry));
+    if (!sameActor || !isRecord(existingInput) || existingInput.mcpPayloadDigest !== payloadDigest) {
       throw new MemoryMcpError(
         'This idempotencyKey was already used for a different memory proposal.',
         409,
         'IDEMPOTENCY_CONFLICT',
       );
     }
-    return { deduplicated: true, existing: cached.record, payloadDigest };
-  }
-  const existing = ctx.options.store.findStagedMemoryByIdempotency?.(entry.spiffeId, idempotencyKey, {
-    payloadDigest,
-    grantGeneration: lineage,
-  });
-  if (existing) {
-    return { deduplicated: true, existing, payloadDigest };
+    return { deduplicated: true, existingJob, payloadDigest };
   }
 
   // Plan 16: Validate predecessor revision, kind, slot, and suppression coverage BEFORE staging any item.
@@ -265,61 +265,37 @@ async function prepareMemoryProposal(
     createdAt: nowIso,
     updatedAt: nowIso,
   };
-  return { deduplicated: false, idempotencyKey, dedupKey, payloadDigest, memoryInput, offlineQuarantined };
+  return { deduplicated: false, idempotencyKey, payloadDigest, memoryInput };
 }
 
-async function commitPreparedMemoryProposal(
+function commitPreparedMemoryProposal(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   prepared: PreparedMemoryProposal,
   effectiveScopes?: readonly string[],
-): Promise<Record<string, unknown>> {
+): Record<string, unknown> {
   if (prepared.deduplicated) {
-    return {
-      status: 'staged-unreviewed',
-      deduplicated: true,
-      memory: normalizeMemoryRecord(prepared.existing),
-    };
+    return { ...presentJobOutcome(ctx, prepared.existingJob), deduplicated: true };
   }
-  if (ctx.options.background) {
-    const {
-      createdAt: _created,
-      updatedAt: _updated,
-      validFrom: _valid,
-      provenance: originalProvenance,
-      ...memory
-    } = prepared.memoryInput;
-    const { recordedAt: _recorded, grantGeneration: _generation, ...actor } = originalProvenance!;
-    const job = ctx.options.background.submit(
-      entry.ownerDid,
-      'memory.propose',
-      { memory: { ...memory, provenance: actor } },
-      ctx.backgroundKey(entry, prepared.idempotencyKey),
-      ctx.origin(entry, effectiveScopes),
-    );
-    return presentJobOutcome(ctx, job);
-  }
-  const created = await ctx.options.store.createMemory(prepared.memoryInput, {
-    idempotencyKey: prepared.idempotencyKey,
-    actorSpiffeId: entry.spiffeId,
-    grantGeneration: ctx.lineage(entry),
-    payloadDigest: prepared.payloadDigest,
-  });
-  if (ctx.proposalIdempotency.size >= 2_000) {
-    const oldest = ctx.proposalIdempotency.keys().next().value;
-    if (oldest !== undefined) ctx.proposalIdempotency.delete(oldest);
-  }
-  ctx.proposalIdempotency.set(prepared.dedupKey, { record: created, payloadDigest: prepared.payloadDigest });
-
-  return {
-    status: 'staged-unreviewed',
-    deduplicated: false,
-    jevOfflineQuarantined: prepared.offlineQuarantined,
-    memory: normalizeMemoryRecord(created),
-  };
+  const {
+    createdAt: _created,
+    updatedAt: _updated,
+    validFrom: _valid,
+    provenance: originalProvenance,
+    ...memory
+  } = prepared.memoryInput;
+  const { recordedAt: _recorded, grantGeneration: _generation, ...actor } = originalProvenance!;
+  const job = ctx.options.background!.submit(
+    entry.ownerDid,
+    'memory.propose',
+    { memory: { ...memory, provenance: actor }, mcpPayloadDigest: prepared.payloadDigest },
+    ctx.backgroundKey(entry, prepared.idempotencyKey),
+    ctx.origin(entry, effectiveScopes),
+  );
+  return presentJobOutcome(ctx, job);
 }
 
-export async function proposeMemory(
+async function proposeMemory(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   args: Record<string, unknown>,
@@ -605,10 +581,7 @@ async function proposeMemoryBatch(
   }
   const writeUnits = Math.max(1, preparedItems.filter(item => !item.deduplicated).length);
   ctx.checkWriteRateLimit(entry, writeUnits);
-  const results: Record<string, unknown>[] = [];
-  for (const prepared of preparedItems) {
-    results.push(await commitPreparedMemoryProposal(ctx, entry, prepared, effectiveScopes));
-  }
+  const results = preparedItems.map(prepared => commitPreparedMemoryProposal(ctx, entry, prepared, effectiveScopes));
   const batchResult = {
     status: 'batch-staged',
     stagedCount: results.length,
@@ -632,6 +605,9 @@ async function proposeMemoryBatch(
 }
 
 export const handleMemoryPropose: McpToolHandler = async (ctx, call, args) => {
+  if (!ctx.options.background) {
+    throw new MemoryMcpError('Background workspace is unavailable.', 503);
+  }
   if (Array.isArray(args.items)) {
     return proposeMemoryBatch(ctx, call.entry, args, args.items, call.effectiveScopes);
   }

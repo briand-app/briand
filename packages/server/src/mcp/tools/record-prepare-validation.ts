@@ -3,9 +3,8 @@ import { FILES_PROTOCOL_URI, schemaAllowsFileReference } from '@briand/shared/fi
 import type { captureDescriptors } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { isRecord } from '@briand/shared/record-schema';
-import type { CaptureFileLink, CaptureFileRequest } from '@briand/shared/workspace-protocol';
+import type { CaptureFileRequest } from '@briand/shared/workspace-protocol';
 import { MAX_CAPTURE_BATCH_RECORDS } from '../../capture/index.js';
-import { verifyFileSelectionHandle } from '../file-selection.js';
 import { isCrdtDeltaPath } from '../record-cursor.js';
 import { type McpServerContext, MemoryMcpError, permissionMissing } from '../server/types.js';
 import { verifyRecordVersionHandle } from '../version-handles.js';
@@ -19,7 +18,6 @@ export interface RecordRequestRow {
   recordId?: string;
   expectedVersion?: string;
   removeFields?: string[];
-  fileLinks?: Array<{ field: string; selectionRef: string }>;
   fileRequests?: CaptureFileRequest[];
   data: Record<string, unknown>;
   parentContextId?: unknown;
@@ -29,7 +27,6 @@ export interface RecordRequestRow {
 export type CaptureDescriptor = ReturnType<typeof captureDescriptors>[number];
 
 export interface ValidatedFileAttachments {
-  verifiedFileLinks?: CaptureFileLink[];
   cleanFileRequests?: CaptureFileRequest[];
   withValidationFileStubs: (base: Record<string, unknown>) => Record<string, unknown>;
 }
@@ -75,28 +72,6 @@ function parseRowParent(
       ? { parentContextId: item.parent.parentContextId.trim() }
       : {}),
   };
-}
-
-function parseRowFileLinks(
-  rawFileLinks: unknown,
-  index: number,
-): Array<{ field: string; selectionRef: string }> | undefined {
-  if (rawFileLinks === undefined) return undefined;
-  if (!Array.isArray(rawFileLinks) || rawFileLinks.length > 8) {
-    throw new MemoryMcpError(`items[${index}].fileLinks must contain at most 8 entries.`, 400);
-  }
-  return rawFileLinks.map((rawLink, linkIdx) => {
-    if (
-      !isRecord(rawLink) ||
-      typeof rawLink.field !== 'string' ||
-      !rawLink.field.trim() ||
-      typeof rawLink.selectionRef !== 'string' ||
-      !rawLink.selectionRef.trim()
-    ) {
-      throw new MemoryMcpError(`items[${index}].fileLinks[${linkIdx}] requires field and selectionRef.`, 400);
-    }
-    return { field: rawLink.field.trim(), selectionRef: rawLink.selectionRef.trim() };
-  });
 }
 
 function parseRowFileRequests(rawFileRequests: unknown, index: number): CaptureFileRequest[] | undefined {
@@ -179,7 +154,6 @@ function parseItemsRow(
   if (expectedVersion && operation !== 'update') {
     throw new MemoryMcpError(`items[${index}].expectedVersion requires an update with recordId.`, 400);
   }
-  const fileLinks = parseRowFileLinks(item.fileLinks, index);
   const fileRequests = parseRowFileRequests(item.fileRequests, index);
 
   return {
@@ -189,7 +163,6 @@ function parseItemsRow(
     ...(recordId ? { recordId } : {}),
     ...(expectedVersion ? { expectedVersion } : {}),
     ...(removeFields?.length ? { removeFields } : {}),
-    ...(fileLinks?.length ? { fileLinks } : {}),
     ...(fileRequests?.length ? { fileRequests } : {}),
     data: item.data,
     parentContextId: item.parentContextId,
@@ -238,23 +211,12 @@ export function assertNotNotebookCollaborativeEdit(row: RecordRequestRow, target
 }
 
 function createValidationFileStubs(
-  verifiedFileLinks?: CaptureFileLink[],
   validatedFileRequests?: Array<CaptureFileRequest & { isArray: boolean }>,
 ): (base: Record<string, unknown>) => Record<string, unknown> {
   return base => {
-    if (!verifiedFileLinks?.length && !validatedFileRequests?.length) return base;
+    if (!validatedFileRequests?.length) return base;
     const copy: Record<string, unknown> = { ...base };
-    for (const link of verifiedFileLinks ?? []) {
-      const stub = { recordId: link.targetRecordId, moduleUri: FILES_PROTOCOL_URI, modulePath: 'file' };
-      if (link.isArray) {
-        const prev = Array.isArray(copy[link.field]) ? [...(copy[link.field] as unknown[])] : [];
-        prev.push(stub);
-        copy[link.field] = prev;
-      } else {
-        copy[link.field] = stub;
-      }
-    }
-    for (const reqItem of validatedFileRequests ?? []) {
+    for (const reqItem of validatedFileRequests) {
       const stub = { recordId: 'pending-owner-file', moduleUri: FILES_PROTOCOL_URI, modulePath: 'file' };
       if (reqItem.isArray) {
         const prev = Array.isArray(copy[reqItem.field]) ? [...(copy[reqItem.field] as unknown[])] : [];
@@ -269,57 +231,15 @@ function createValidationFileStubs(
 }
 
 export function validateRowFileAttachments(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
   prefix: string,
   targetSchema: CaptureDescriptor['schema'],
   row: RecordRequestRow,
 ): ValidatedFileAttachments {
-  // Plan 17: Verify opaque owner-approved file selection handles and schema-approved RecordReference fields.
-  let verifiedFileLinks: CaptureFileLink[] | undefined;
-  if (row.fileLinks?.length) {
-    verifiedFileLinks = [];
-    for (const link of row.fileLinks) {
-      const fieldCheck = schemaAllowsFileReference(targetSchema, link.field);
-      if (!fieldCheck.allowed) {
-        throw new MemoryMcpError(
-          `${prefix}: field "${link.field}" is not a schema-approved RecordReference field for linking Enbox Files.`,
-          400,
-          'INVALID_FILE_LINK_FIELD',
-        );
-      }
-      const verifiedSel = verifyFileSelectionHandle(
-        ctx.versionSecret,
-        link.selectionRef,
-        { ownerDid: entry.ownerDid, actorId: entry.spiffeId, grantGeneration: ctx.lineage(entry) },
-        ctx.now(),
-      );
-      if (!verifiedSel.ok) {
-        throw new MemoryMcpError(
-          verifiedSel.reason === 'expired'
-            ? `${prefix}: file selection reference expired. Select the file again in Briand.`
-            : `${prefix}: file selection reference is invalid or belongs to a different account or tool session.`,
-          verifiedSel.reason === 'expired' ? 410 : 403,
-          verifiedSel.reason === 'expired' ? 'EXPIRED_FILE_SELECTION' : 'INVALID_FILE_SELECTION',
-        );
-      }
-      verifiedFileLinks.push({
-        field: link.field,
-        kind: verifiedSel.selection.kind,
-        targetRecordId: verifiedSel.selection.targetRecordId,
-        isArray: fieldCheck.isArray,
-        ...(verifiedSel.selection.name ? { name: verifiedSel.selection.name } : {}),
-        ...(verifiedSel.selection.mediaType ? { mediaType: verifiedSel.selection.mediaType } : {}),
-        ...(verifiedSel.selection.byteLength !== undefined ? { byteLength: verifiedSel.selection.byteLength } : {}),
-        ...(verifiedSel.selection.sha256 ? { sha256: verifiedSel.selection.sha256 } : {}),
-      });
-    }
-  }
-  // Item 10: Validate requested owner-approved file attachment fields against the target schema
+  // Validate requested owner-approved file attachment fields against the target schema
   // (no file bytes pass through MCP; the owner picks/uploads in Briand at approvalUrl).
   let validatedFileRequests: Array<CaptureFileRequest & { isArray: boolean }> | undefined;
   if (row.fileRequests?.length) {
-    const usedFields = new Set((verifiedFileLinks ?? []).map(l => l.field));
+    const usedFields = new Set<string>();
     validatedFileRequests = [];
     for (const reqItem of row.fileRequests) {
       const fieldCheck = schemaAllowsFileReference(targetSchema, reqItem.field);
@@ -345,9 +265,8 @@ export function validateRowFileAttachments(
     ({ isArray: _omit, ...rest }) => rest,
   );
   return {
-    verifiedFileLinks,
     cleanFileRequests,
-    withValidationFileStubs: createValidationFileStubs(verifiedFileLinks, validatedFileRequests),
+    withValidationFileStubs: createValidationFileStubs(validatedFileRequests),
   };
 }
 

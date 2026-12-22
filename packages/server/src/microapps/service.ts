@@ -1,14 +1,22 @@
-import type { AppArtifact } from '@briand/shared/app-artifacts';
-import type { AppModelVariant } from '@briand/shared/app-model-variants';
-import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
+import type { AppArtifact, RuntimeModuleBundle } from '@briand/shared/app-artifacts';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { findModule } from '@briand/shared/module-directory';
+import type { PersonalApp, PersonalAppBinding, PersonalAppVersion } from '@briand/shared/personal-apps';
+import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { withKeyedLock } from '../async-lock.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
+import { buildSourceZip } from '../microapp-artifacts.js';
 import { runAppBuild } from './build.js';
 import { runAppPublish } from './publish.js';
-import { runAppRefresh } from './refresh.js';
-import { hash, type MicroAppServiceOptions, type MicroAppStore, type MutateAppRecordOptions } from './types.js';
+import {
+  hash,
+  portableManifest,
+  type MicroAppServiceOptions,
+  type MicroAppStore,
+  type MutateAppRecordOptions,
+} from './types.js';
 import { appIdPattern } from './validation.js';
 
 export class MicroAppService {
@@ -18,7 +26,7 @@ export class MicroAppService {
     private readonly options: MicroAppServiceOptions = {},
   ) {}
 
-  /** Serialize final PersonalApp metadata mutations per owner + appId so interleaved builds, publishes, refreshes, and deletes never clobber newer state. */
+  /** Serialize final PersonalApp metadata mutations per owner + appId so interleaved builds, publishes, and deletes never clobber newer state. */
   withAppLock<T>(owner: string, appId: string, fn: () => Promise<T>): Promise<T> {
     return withKeyedLock(this.appLocks, `${owner}\n${appId}`, fn);
   }
@@ -98,15 +106,10 @@ export class MicroAppService {
         this.mutateAppRecord(owner, appId, operationId, context, merge, options),
       mutateAppRecordUnlocked: (owner, appId, operationId, context, merge, options) =>
         this.mutateAppRecordUnlocked(owner, appId, operationId, context, merge, options),
-      resolveVariant: id => this.resolveVariant(id),
       versions: (owner, appId) => this.versions(owner, appId),
       artifact: (owner, appId, versionId) => this.artifact(owner, appId, versionId),
       unpublish: (owner, appId, signal) => this.unpublish(owner, appId, signal),
     };
-  }
-
-  resolveVariant(id?: string): AppModelVariant | undefined {
-    return id ? this.options.appModelVariants?.find(variant => variant.id === id) : undefined;
   }
 
   /** Loads all app versions for this owner in a single DWN query, grouped by appId and sorted deterministically. */
@@ -140,6 +143,46 @@ export class MicroAppService {
     return artifact;
   }
 
+  /** Assembles a downloadable standalone source ZIP on demand from the saved DWN appVersion. */
+  async exportAppSourceZip(
+    ownerDid: string,
+    appId: string,
+    versionId: string,
+  ): Promise<{ filename: string; zip: Buffer } | undefined> {
+    if (!appIdPattern.test(appId)) return undefined;
+    const version = (await this.versions(ownerDid, appId)).find(item => item.versionId === versionId);
+    if (!version) return undefined;
+    const directory = await this.workspace.capture.directory(ownerDid);
+    const byUri = new Map(directory.map(item => [item.bundle.definition.module, item.bundle]));
+    const modules: RuntimeModuleBundle[] = [];
+    const addModule = (uri: string, snapshot?: PersonalAppBinding['schemaSnapshot']) => {
+      if (modules.some(bundle => bundle.definition.module === uri)) return;
+      const live = byUri.get(uri) ?? (uri === FILES_PROTOCOL_URI ? findModule('files')?.bundle : undefined);
+      const bundle: ProtocolBundle | undefined = snapshot
+        ? {
+            id: live?.id ?? uri.split('/').filter(Boolean).at(-2) ?? 'module',
+            label: live?.label ?? uri,
+            description: live?.description ?? '',
+            source: live?.source ?? 'catalog',
+            definition: snapshot.definition,
+            schemas: snapshot.schemas,
+          }
+        : live;
+      if (!bundle) return;
+      modules.push({ ...bundle, paths: protocolPaths(bundle) });
+      for (const dependency of Object.values(bundle.definition.uses ?? {})) addModule(dependency);
+    };
+    for (const binding of version.manifest.bindings) {
+      addModule(binding.module, binding.schemaSnapshot);
+    }
+    const zip = await buildSourceZip({
+      manifest: portableManifest(version.manifest),
+      modules,
+      source: version.source,
+    });
+    return { filename: `${version.appId}-${version.versionId}.zip`, zip };
+  }
+
   async unpublish(owner: string, appId: string, signal?: AbortSignal): Promise<void> {
     if (!appIdPattern.test(appId)) throw new JobExecutionError('APP_NOT_FOUND', 'App not found.', false);
     await this.options.publisher?.unpublish?.(owner, appId, signal);
@@ -155,9 +198,5 @@ export class MicroAppService {
 
   async publish(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
     return runAppPublish(this.asStore(), raw, context);
-  }
-
-  async refresh(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
-    return runAppRefresh(this.asStore(), raw, context);
   }
 }

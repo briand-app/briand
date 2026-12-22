@@ -1,10 +1,7 @@
-import { APP_MODEL_VARIANT_ID_PATTERN } from '@briand/shared/app-model-variants';
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
-import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import type { BackgroundJobStatus } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import { JobExecutionError } from '../background-job-runner.js';
-import type { InferenceResult } from '../inference.js';
 import { knownTimeZone } from '../record-repair.js';
 import {
   appRevisionAddClause,
@@ -14,8 +11,6 @@ import {
   isSelfAdviceQuestion,
   splitRequestClauses,
   stripSavePrefix,
-  WATCHLIST_MODULE,
-  watchlistCandidates,
 } from '../record-requests.js';
 import type { BackgroundChatInput } from './types.js';
 
@@ -61,11 +56,6 @@ export function validateBackgroundChat(value: unknown): BackgroundChatInput {
       (typeof value.conversationId !== 'string' || value.conversationId.length > 256))
   )
     throw new JobExecutionError('INVALID_CHAT', 'Provide a message and a stable conversation key.', false);
-  if (
-    value.appModelVariant !== undefined &&
-    (typeof value.appModelVariant !== 'string' || !APP_MODEL_VARIANT_ID_PATTERN.test(value.appModelVariant))
-  )
-    throw new JobExecutionError('INVALID_APP_VARIANT', 'Choose a supported app builder variant.', false);
   if (value.voiceMode !== undefined && typeof value.voiceMode !== 'boolean')
     throw new JobExecutionError('INVALID_CHAT', 'Voice mode must be a boolean.', false);
   if (value.quickCapture !== undefined && typeof value.quickCapture !== 'boolean')
@@ -74,8 +64,6 @@ export function validateBackgroundChat(value: unknown): BackgroundChatInput {
     throw new JobExecutionError('INVALID_CHAT', 'Voice dump flag must be a boolean.', false);
   if (value.planPreview !== undefined && !['auto', 'always', 'never'].includes(String(value.planPreview)))
     throw new JobExecutionError('INVALID_CHAT', 'Invalid plan preview mode.', false);
-  if (value.allowModuleAuthoring !== undefined && typeof value.allowModuleAuthoring !== 'boolean')
-    throw new JobExecutionError('INVALID_CHAT', 'Module authoring opt-in must be a boolean.', false);
   const attachments = sanitizeAttachmentRefs(value.attachments).map(
     ({ analysis: _analysis, pendingSync: _pending, ...ref }) => ref,
   );
@@ -88,12 +76,10 @@ export function validateBackgroundChat(value: unknown): BackgroundChatInput {
     ...(value.conversationId ? { conversationId: value.conversationId } : {}),
     ...(attachments.length ? { attachments } : {}),
     ...(timeZone ? { timeZone } : {}),
-    ...(value.appModelVariant ? { appModelVariant: value.appModelVariant } : {}),
     ...(value.voiceMode ? { voiceMode: true } : {}),
     ...(value.quickCapture ? { quickCapture: true } : {}),
     ...(value.voiceDump ? { voiceDump: true } : {}),
     ...(value.planPreview ? { planPreview: value.planPreview as BackgroundChatInput['planPreview'] } : {}),
-    ...(value.allowModuleAuthoring ? { allowModuleAuthoring: true } : {}),
   };
 }
 
@@ -186,7 +172,6 @@ export function requiresFreshRecordSaveForBuild(text: string, isRevision: boolea
     const action = stripSavePrefix(clause);
     if (!action) continue;
     if (EXPLICIT_RECORD_SAVE_VERB_RE.test(action)) return true;
-    if (watchlistCandidates(clause)) return true;
     if (appRevisionAddClause.test(action) || appViewCreateClause.test(action) || isAppFeatureAddition(action, text))
       continue;
     // Evaluate collection-targeted record additions (e.g. "Add the new conference to my calendar")
@@ -486,56 +471,4 @@ export function describeAppBuildStatusForResume(status: BackgroundJobStatus, err
       throw new Error(`Unhandled background job status: ${String(_exhaustive)}`);
     }
   }
-}
-
-export function workspaceAnswer(content: string): InferenceResult {
-  return {
-    content,
-    model: 'workspace',
-    reasoningDetails: [],
-    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-    subagents: [],
-    durationMs: 0,
-    generationIds: [],
-    finishReason: 'stop',
-    toolRuns: [],
-  };
-}
-
-export async function confirmedWatchlistAnswer(
-  symbols: string[],
-  result: unknown,
-  readRows: () => Promise<Array<Pick<BackgroundDataRecord, 'id' | 'data'>>>,
-): Promise<string | undefined> {
-  if (
-    !symbols.length ||
-    !isRecord(result) ||
-    !Array.isArray(result.records) ||
-    result.records.length !== symbols.length
-  )
-    return;
-  const receipts = result.records;
-  if (
-    !receipts.every(
-      record =>
-        isRecord(record) &&
-        record.module === WATCHLIST_MODULE &&
-        typeof record.recordId === 'string' &&
-        record.recordId &&
-        (record.status === 'saved' || record.status === 'duplicate'),
-    )
-  )
-    return;
-  const rows = new Map((await readRows()).map(row => [row.id, row.data.symbol]));
-  const confirmed = new Set(
-    receipts.map(record => {
-      const symbol = rows.get(record.recordId);
-      return typeof symbol === 'string' ? symbol.toUpperCase() : undefined;
-    }),
-  );
-  if (!symbols.every(symbol => confirmed.has(symbol))) return;
-  const items = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' }).format(symbols);
-  if (receipts.every(record => record.status === 'duplicate'))
-    return `${items} ${symbols.length === 1 ? 'is' : 'are'} already on your watchlist.`;
-  return `Your watchlist now includes ${items}.`;
 }

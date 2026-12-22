@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
+import { mockStandardApiRoutes } from './background-api-mock';
 
 const TASKS_URI = 'https://enbox.id/modules/tasks/v1';
 
@@ -48,152 +49,159 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
     },
   ];
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const req = route.request();
-      const parsed = new URL(req.url());
-      const path = parsed.pathname;
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({ authenticated: true, ownerDid: 'did:jwk:user', inferenceReady: true });
-      }
-      if (path === '/api/auth/session') {
-        return json({
-          authenticated: true,
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2027-01-01T00:00:00.000Z',
-          management: true,
-        });
-      }
-      if (path === '/api/background/session') {
-        return json({ ready: true, modules: [TASKS_URI] });
-      }
-      if (path === '/api/background/stream') {
-        return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': keepalive\n\n' });
-      }
-      if (path === '/api/background/jobs' && req.method() === 'GET') return json({ jobs: [] });
-      if (path === '/api/background/jobs' && req.method() === 'POST') {
-        const body = req.postDataJSON() as {
-          kind?: string;
-          input?: { operationId?: string };
-          requestId?: string;
-          idempotencyKey?: string;
-        };
-        if (body.kind === 'capture.undo' && body.input?.operationId === 'op-old-45') {
-          undoSubmittedKey = body.requestId ?? body.idempotencyKey;
-          undoSubmittedCount += 1;
-          undone = true;
-          return json({
+  await mockStandardApiRoutes(
+    page,
+    { conversation: [], message: [], memory: memories, run: [], trace: [], feedback: [], purge: [] },
+    {
+      connectors: { unreviewedProposals: [] },
+      onRoute: async ({ route, path, method, body, json }) => {
+        if (path === '/api/auth/session') {
+          await json({
+            authenticated: true,
+            ownerDid: 'did:jwk:user',
+            expiresAt: '2027-01-01T00:00:00.000Z',
+            management: true,
+          });
+          return true;
+        }
+        if (path === '/api/background/session') {
+          await json({ ready: true, modules: [TASKS_URI] });
+          return true;
+        }
+        if (path === '/api/background/stream') {
+          await route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': keepalive\n\n' });
+          return true;
+        }
+        if (path === '/api/background/jobs' && method === 'GET') {
+          await json({ jobs: [] });
+          return true;
+        }
+        if (path === '/api/background/jobs' && method === 'POST') {
+          const payload = body as {
+            kind?: string;
+            input?: { operationId?: string };
+            requestId?: string;
+            idempotencyKey?: string;
+          };
+          if (payload.kind === 'capture.undo' && payload.input?.operationId === 'op-old-45') {
+            undoSubmittedKey = payload.requestId ?? payload.idempotencyKey;
+            undoSubmittedCount += 1;
+            undone = true;
+            await json({
+              job: {
+                id: 'job-undo-45',
+                kind: 'capture.undo',
+                title: 'Undo captured save',
+                status: 'succeeded',
+                stage: 'completed',
+                attempts: 1,
+                maxAttempts: 3,
+                createdAt: '2026-12-18T12:00:00.000Z',
+                updatedAt: '2026-12-18T12:00:01.000Z',
+                nextAttemptAt: '2026-12-18T12:00:00.000Z',
+              },
+            });
+            return true;
+          }
+          await json({
             job: {
-              id: 'job-undo-45',
-              kind: 'capture.undo',
-              title: 'Undo captured save',
+              id: 'job-generic',
+              kind: payload.kind ?? 'capture.undo',
+              title: 'Job',
               status: 'succeeded',
               stage: 'completed',
               attempts: 1,
               maxAttempts: 3,
               createdAt: '2026-12-18T12:00:00.000Z',
-              updatedAt: '2026-12-18T12:00:01.000Z',
+              updatedAt: '2026-12-18T12:00:00.000Z',
               nextAttemptAt: '2026-12-18T12:00:00.000Z',
             },
           });
+          return true;
         }
-        return json({
-          job: {
-            id: 'job-generic',
-            kind: body.kind ?? 'capture.undo',
-            title: 'Job',
-            status: 'succeeded',
-            stage: 'completed',
-            attempts: 1,
-            maxAttempts: 3,
-            createdAt: '2026-12-18T12:00:00.000Z',
-            updatedAt: '2026-12-18T12:00:00.000Z',
-            nextAttemptAt: '2026-12-18T12:00:00.000Z',
-          },
-        });
-      }
-      if (path === '/api/background/reviews') return json({ reviews: [] });
-      if (path === '/api/background/policies') return json({ policies: [] });
-      if (path === '/api/background/receipts') return json({ receipts: recentReceipts });
-      if (path === '/api/background/receipts/op-old-45') {
-        return json({
-          receipt: {
-            id: 'receipt-old-45',
-            operationId: 'op-old-45',
-            operation: 'update',
-            module: TASKS_URI,
-            path: 'task',
-            recordId: 'task-45',
-            before: { title: 'Renew passport', state: 'todo' },
-            after: { title: 'Renew passport', state: 'done' },
-            evidence: { source: 'mcp', sourceId: 'src-45', excerpt: '' },
-            createdAt: '2026-11-01T09:00:00.000Z',
-            ...(undone ? { undoneAt: '2026-12-18T12:00:01.000Z' } : {}),
-          },
-          live: {
-            existsNow: true,
-            currentData: undone
-              ? { title: 'Renew passport', state: 'todo' }
-              : { title: 'Renew passport', state: 'done' },
-            changedSinceSave: false,
-            canUndo: !undone,
-          },
-        });
-      }
-      if (path === '/api/background/receipts/op-changed') {
-        return json({
-          receipt: {
-            id: 'receipt-changed',
-            operationId: 'op-changed',
-            operation: 'update',
-            module: TASKS_URI,
-            path: 'task',
-            recordId: 'task-changed',
-            before: { title: 'Submit taxes', state: 'todo' },
-            after: { title: 'Submit taxes', state: 'in_progress' },
-            evidence: { source: 'mcp', sourceId: 'src-ch', excerpt: '' },
-            createdAt: '2026-12-10T09:00:00.000Z',
-          },
-          live: {
-            existsNow: true,
-            currentData: { title: 'Submit taxes', state: 'done' },
-            changedSinceSave: true,
-            canUndo: false,
-            reason: 'This record was edited after this save, so undoing would overwrite later changes.',
-          },
-        });
-      }
-      if (path.startsWith('/api/background/receipts/')) {
-        return json({ error: 'Receipt not found.' }, 404);
-      }
-      if (path === '/api/background/memory/dream') {
-        return json({
-          schedule: null,
-          config: { enabled: false },
-          state: null,
-          activeJob: null,
-          journals: [],
-          backgroundConnected: false,
-        });
-      }
-      if (path === '/api/connectors') return json({ connectors: [], unreviewedProposals: [] });
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/wallet/connect') return json({ ok: true });
-      if (path === '/__dwn-test/records/conversation') return json({ records: [] });
-      if (path === '/__dwn-test/records/message') return json({ records: [] });
-      if (path === '/__dwn-test/records/memory') return json({ records: memories });
-      if (path === '/__dwn-test/records/run') return json({ records: [] });
-      if (path === '/__dwn-test/records/trace') return json({ records: [] });
-      if (path === '/__dwn-test/records/feedback') return json({ records: [] });
-      if (path === '/__dwn-test/records/purge') return json({ records: [] });
-      if (path === '/__dwn-test/conversations') return json({ conversations: [] });
-      if (path === '/__dwn-test/memories') return json({ memories });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      return json({ ok: true });
+        if (path === '/api/background/reviews') {
+          await json({ reviews: [] });
+          return true;
+        }
+        if (path === '/api/background/policies') {
+          await json({ policies: [] });
+          return true;
+        }
+        if (path === '/api/background/receipts') {
+          await json({ receipts: recentReceipts });
+          return true;
+        }
+        if (path === '/api/background/receipts/op-old-45') {
+          await json({
+            receipt: {
+              id: 'receipt-old-45',
+              operationId: 'op-old-45',
+              operation: 'update',
+              module: TASKS_URI,
+              path: 'task',
+              recordId: 'task-45',
+              before: { title: 'Renew passport', state: 'todo' },
+              after: { title: 'Renew passport', state: 'done' },
+              evidence: { source: 'mcp', sourceId: 'src-45', excerpt: '' },
+              createdAt: '2026-11-01T09:00:00.000Z',
+              ...(undone ? { undoneAt: '2026-12-18T12:00:01.000Z' } : {}),
+            },
+            live: {
+              existsNow: true,
+              currentData: undone
+                ? { title: 'Renew passport', state: 'todo' }
+                : { title: 'Renew passport', state: 'done' },
+              changedSinceSave: false,
+              canUndo: !undone,
+            },
+          });
+          return true;
+        }
+        if (path === '/api/background/receipts/op-changed') {
+          await json({
+            receipt: {
+              id: 'receipt-changed',
+              operationId: 'op-changed',
+              operation: 'update',
+              module: TASKS_URI,
+              path: 'task',
+              recordId: 'task-changed',
+              before: { title: 'Submit taxes', state: 'todo' },
+              after: { title: 'Submit taxes', state: 'in_progress' },
+              evidence: { source: 'mcp', sourceId: 'src-ch', excerpt: '' },
+              createdAt: '2026-12-10T09:00:00.000Z',
+            },
+            live: {
+              existsNow: true,
+              currentData: { title: 'Submit taxes', state: 'done' },
+              changedSinceSave: true,
+              canUndo: false,
+              reason: 'This record was edited after this save, so undoing would overwrite later changes.',
+            },
+          });
+          return true;
+        }
+        if (path.startsWith('/api/background/receipts/')) {
+          await json({ error: 'Receipt not found.' }, 404);
+          return true;
+        }
+        if (path === '/api/background/memory/dream') {
+          await json({
+            schedule: null,
+            config: { enabled: false },
+            state: null,
+            activeJob: null,
+            journals: [],
+            backgroundConnected: false,
+          });
+          return true;
+        }
+        if (path === '/__dwn-test/wallet/connect') {
+          await json({ ok: true });
+          return true;
+        }
+        return false;
+      },
     },
   );
 

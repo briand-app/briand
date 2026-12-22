@@ -5,7 +5,7 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import { InferenceAuth } from './inference-auth.js';
-import { TurnError } from './http-error.js';
+import { FixedWindowRateLimiter, TurnError } from './http-error.js';
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { isRecord as object } from '@briand/shared/record-schema';
 import type { UsageLedger } from './usage-ledger.js';
@@ -21,7 +21,7 @@ import { FleetLedger } from './fleet-ledger.js';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import type { MachineProvisioner } from './machine-provisioner.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
-import { mountRemoteMcpAndOAuthRoutes } from './mcp/remote-mcp-routes.js';
+import { mountRemoteMcpAndOAuthRoutes } from './mcp/routes/index.js';
 import type { MemorySemanticIndex } from './memory-embeddings.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 import { BackgroundWorkspace } from './background-workspace.js';
@@ -33,7 +33,6 @@ import { ChangeFeed } from './change-feed.js';
 import type { AppPublisher } from './microapps/index.js';
 import type { AppDataSources } from './app-data-sources.js';
 import { WorkspaceManagementVerifier } from './workspace-management.js';
-import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import { EntitlementError, EntitlementLedger } from './entitlement-ledger.js';
 import { BriandBlindTokenVerifier } from './blind-token-verifier.js';
 import { buildAccountOverview } from './account-overview.js';
@@ -52,9 +51,6 @@ export interface AppOptions {
   codeSandbox?: CodeSandboxRunner;
   usageLedger?: UsageLedger;
   semanticIndex?: MemorySemanticIndex;
-  vapidPublicKey?: string;
-  vapidPrivateKey?: string;
-  vapidSubject?: string;
   webPush?: WebPushService;
   attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>;
   imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>;
@@ -75,7 +71,6 @@ export interface AppOptions {
   dwnRpcClient?: EnboxRpc;
   appPublisher?: AppPublisher;
   dataSources?: AppDataSources;
-  appModelVariants?: readonly AppModelVariant[];
   entitlementLedger?: EntitlementLedger;
   blindTokenVerifier?: BriandBlindTokenVerifier;
   feedbackStore?: FeedbackStore;
@@ -118,9 +113,6 @@ export function createApp({
   codeSandbox,
   usageLedger,
   semanticIndex,
-  vapidPublicKey,
-  vapidPrivateKey,
-  vapidSubject,
   webPush: passedWebPush,
   attachmentAnalyzer,
   imageGenerator,
@@ -141,7 +133,6 @@ export function createApp({
   dwnRpcClient,
   appPublisher,
   dataSources,
-  appModelVariants,
   entitlementLedger,
   blindTokenVerifier,
   feedbackStore,
@@ -186,13 +177,13 @@ export function createApp({
     return total;
   };
   const activeInFlightCount = () => mapPendingCount(speechPending) + mapPendingCount(ttsPending);
-  const limits = new Map<string, { count: number; until: number }>();
+  const apiRateLimiter = new FixedWindowRateLimiter({ windowMs: 60_000 });
   const createOriginMatcher = (
     allowedOrigins: readonly string[],
-    previewOrigin: string,
-    previewHostRe: RegExp,
+    previewOrigin?: string,
+    previewHostRe?: RegExp,
   ): ((candidate: string) => boolean) => {
-    const allowPreview = allowedOrigins.includes(previewOrigin);
+    const allowPreview = Boolean(previewOrigin && previewHostRe && allowedOrigins.includes(previewOrigin));
     return (candidate: string): boolean => {
       let parsed: URL;
       try {
@@ -202,7 +193,7 @@ export function createApp({
       }
       if (parsed.origin !== candidate) return false;
       if (allowedOrigins.includes(candidate)) return true;
-      if (allowPreview && parsed.protocol === 'https:' && parsed.port === '' && previewHostRe.test(parsed.hostname))
+      if (allowPreview && parsed.protocol === 'https:' && parsed.port === '' && previewHostRe!.test(parsed.hostname))
         return true;
       if (!production && parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname))
         return true;
@@ -214,11 +205,7 @@ export function createApp({
     .map(item => item.trim())
     .filter(Boolean)
     .map(item => new URL(item).origin);
-  const isAllowedOrigin = createOriginMatcher(
-    configuredOrigins,
-    'https://enbox.pages.dev',
-    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.enbox\.pages\.dev$/i,
-  );
+  const isAllowedOrigin = createOriginMatcher(configuredOrigins);
   const configuredWalletOrigins = (
     walletOrigins && walletOrigins.length
       ? walletOrigins
@@ -293,9 +280,6 @@ export function createApp({
     new WebPushService({
       jobs: coordinator.jobs,
       vapidSecret,
-      vapidPublicKey,
-      vapidPrivateKey,
-      vapidSubject,
       siteOrigin,
     });
   const canRunRoutine = createCreditGate(MIN_ROUTINE_CREDITS_MICROS);
@@ -314,7 +298,6 @@ export function createApp({
     dataSources,
     requireSafety: production,
     dataSourceUrl: publicIssuerUrl ? `${publicIssuerUrl.replace(/\/+$/, '')}/api/app-data` : undefined,
-    appModelVariants,
     canRunDream,
     canRunRoutine,
   });
@@ -530,16 +513,14 @@ export function createApp({
     res.json({ ok: true });
   });
   app.use('/api', (req, _res, next) => {
-    const key = req.ip || 'unknown';
-    const now = Date.now();
-    if (limits.size >= 10000) for (const [k, v] of limits) if (v.until < now) limits.delete(k);
-    let limit = limits.get(key);
-    if (!limit || limit.until < now) {
-      if (!limit && limits.size >= 10000) return next(new TurnError(503, 'The inference service is busy.'));
-      limit = { count: 0, until: now + 60000 };
-      limits.set(key, limit);
+    const check = apiRateLimiter.check(req.ip || 'unknown', 600);
+    if (!check.allowed) {
+      return next(
+        check.overloaded
+          ? new TurnError(503, 'The inference service is busy.')
+          : new TurnError(429, 'Too many requests. Please wait a minute.'),
+      );
     }
-    if (++limit.count > 600) return next(new TurnError(429, 'Too many requests. Please wait a minute.'));
     next();
   });
   const checkLlmEntitlement = (ownerId: string | null | undefined, res: Response): boolean => {
@@ -757,7 +738,7 @@ export function createApp({
       }
     },
   );
-  const feedbackLimits = new Map<string, { count: number; until: number }>();
+  const feedbackRateLimiter = new FixedWindowRateLimiter({ windowMs: 3_600_000 });
   // Dedicated 10 MB JSON limit for owner-approved conversation + trace feedback bundles.
   app.post(
     '/api/feedback',
@@ -765,16 +746,10 @@ export function createApp({
       const owner = auth.account(req);
       if (!owner) return next(new TurnError(401, 'Verify this browser’s account before submitting feedback.'));
       if (!feedbackStore) return next(new TurnError(503, 'Feedback storage is not configured.'));
-      const now = Date.now();
-      for (const [key, entry] of feedbackLimits) if (entry.until <= now) feedbackLimits.delete(key);
-      let limit = feedbackLimits.get(owner);
-      if (!limit || limit.until <= now) {
-        if (feedbackLimits.size >= 10000) return next(new TurnError(503, 'Feedback service is busy.'));
-        limit = { count: 0, until: now + 3600000 };
-        feedbackLimits.set(owner, limit);
-      }
-      if (++limit.count > 20) {
-        res.setHeader('Retry-After', String(Math.max(1, Math.ceil((limit.until - now) / 1000))));
+      const check = feedbackRateLimiter.check(owner, 20);
+      if (!check.allowed) {
+        if (check.overloaded) return next(new TurnError(503, 'Feedback service is busy.'));
+        res.setHeader('Retry-After', String(check.retryAfterSeconds ?? 1));
         return next(new TurnError(429, 'Too many feedback submissions. Please wait before trying again.'));
       }
       res.locals.feedbackOwner = owner;
@@ -833,7 +808,6 @@ export function createApp({
       usageReady: !!usageLedger,
       model: inference?.model,
       ...(inference?.models ? { models: inference.models } : {}),
-      ...(appModelVariants?.length ? { appModelVariants } : {}),
       storage: 'personal-dwn',
       serverDwnAccess: false,
       gatewayDwnKeys: false,
@@ -899,19 +873,15 @@ export function createApp({
     auth.logout(req, res);
     res.json({ ok: true });
   });
-  const sourceLimits = new Map<string, { count: number; until: number }>();
+  const sourceRateLimiter = new FixedWindowRateLimiter({ windowMs: 60_000 });
   app.post('/api/app-data', async (req, res) => {
     if (!dataSources) throw new TurnError(503, 'External data-source access is unavailable.');
-    const now = Date.now(),
-      key = req.ip || 'unknown';
-    for (const [id, value] of sourceLimits) if (value.until < now) sourceLimits.delete(id);
-    let limit = sourceLimits.get(key);
-    if (!limit) {
-      if (sourceLimits.size >= 10000) throw new TurnError(503, 'External data is busy.');
-      limit = { count: 0, until: now + 60000 };
-      sourceLimits.set(key, limit);
+    const check = sourceRateLimiter.check(req.ip || 'unknown', 60);
+    if (!check.allowed) {
+      throw check.overloaded
+        ? new TurnError(503, 'External data is busy.')
+        : new TurnError(429, 'Please wait before refreshing external data again.');
     }
-    if (++limit.count > 60) throw new TurnError(429, 'Please wait before refreshing external data again.');
     exact(req.body, ['token', 'sourceId', 'parameters']);
     if (!object(req.body.parameters)) throw new TurnError(400, 'Provide source parameters.');
     res.json(
@@ -939,7 +909,6 @@ export function createApp({
     isAllowedOrigin,
     onStateDirty,
   });
-  stopChanges.push(mcpRegistry.staging.changes.add(owner => changes.notify(owner, 'connectors')));
   app.locals.mcpRegistry = mcpRegistry;
   // Explicit transition responses: no compatibility handler may resurrect DWN
   // access or accept another server delegation after the inference-only release.
@@ -1058,23 +1027,6 @@ export function createApp({
   if (adminRouter) {
     app.use('/api/admin', adminRouter);
   }
-  app.use(
-    [
-      '/api/auth/connect',
-      '/api/chat',
-      '/api/conversations',
-      '/api/memories',
-      '/api/protocols',
-      '/api/assistant/protocols',
-    ],
-    (_req, _res, next) =>
-      next(
-        new TurnError(
-          410,
-          'Data and wallet permissions now stay in your browser. Update the app to use the inference-only API.',
-        ),
-      ),
-  );
   app.use((req, _res, next) => {
     const p = req.path.toLowerCase();
     if (p === '/api' || p.startsWith('/api/')) return next(new TurnError(404, 'Endpoint not found.'));

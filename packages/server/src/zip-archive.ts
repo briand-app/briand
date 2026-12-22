@@ -1,38 +1,39 @@
-import { gunzipSync } from 'node:zlib';
-
 const crcTable = Array.from({ length: 256 }, (_, index) => {
   let crc = index;
   for (let bit = 0; bit < 8; bit++) crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
   return crc >>> 0;
 });
+
 function crc32(data: Uint8Array): number {
   let crc = 0xffffffff;
-  for (const value of data) crc = crcTable[(crc ^ value) & 255] ^ (crc >>> 8);
+  for (const value of data) crc = crcTable[(crc ^ value) & 255]! ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-/** Exports only bounded relative source files. No symlinks or traversal entries. */
-export function sourceArchiveZip(archive: string): Buffer {
-  const files = JSON.parse(
-    gunzipSync(Buffer.from(archive, 'base64'), { maxOutputLength: 5 * 1024 * 1024 }).toString('utf8'),
-  ) as Record<string, unknown>;
+/** Builds an uncompressed (STORE) ZIP archive from bounded relative paths. No symlinks or traversal entries. */
+export function buildStoredZip(files: Record<string, string | Uint8Array>): Buffer {
   const entries = Object.entries(files);
-  if (entries.length > 50) throw new Error('Source archive has too many files.');
-  const local: Buffer[] = [],
-    directory: Buffer[] = [];
+  if (entries.length > 100) throw new Error('ZIP archive has too many files.');
+  const local: Buffer[] = [];
+  const directory: Buffer[] = [];
   let offset = 0;
   for (const [path, content] of entries) {
+    const validContent = typeof content === 'string' || content instanceof Uint8Array;
     if (
       !/^[a-zA-Z0-9_./-]+$/.test(path) ||
       path.startsWith('/') ||
       path.split('/').some(segment => !segment || segment === '.' || segment === '..') ||
-      typeof content !== 'string' ||
-      Buffer.byteLength(content) > 3 * 1024 * 1024
-    )
-      throw new Error('Invalid source archive entry.');
-    const name = Buffer.from(path),
-      data = Buffer.from(content),
-      crc = crc32(data);
+      !validContent
+    ) {
+      throw new Error('Invalid ZIP archive entry.');
+    }
+    const name = Buffer.from(path, 'utf8');
+    const data =
+      typeof content === 'string'
+        ? Buffer.from(content, 'utf8')
+        : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+    if (data.length > 4 * 1024 * 1024) throw new Error('ZIP archive entry exceeds size limit.');
+    const crc = crc32(data);
     const header = Buffer.alloc(30);
     header.writeUInt32LE(0x04034b50);
     header.writeUInt16LE(20, 4);
@@ -57,8 +58,8 @@ export function sourceArchiveZip(archive: string): Buffer {
     directory.push(central, name);
     offset += header.length + name.length + data.length;
   }
-  const central = Buffer.concat(directory),
-    end = Buffer.alloc(22);
+  const central = Buffer.concat(directory);
+  const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50);
   end.writeUInt16LE(entries.length, 8);
   end.writeUInt16LE(entries.length, 10);

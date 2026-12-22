@@ -1,13 +1,12 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import type { BackgroundSchedule } from '@briand/shared/background-jobs';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   DEFAULT_MEMORY_DREAM_CONFIG,
   type MemoryDreamConfig,
   type MemoryDreamMode,
   type MemoryDreamState,
 } from '@briand/shared/memory';
-import { ASSISTANT_PROTOCOL_URI, BRIAND_PROTOCOL_URI } from '@briand/shared/protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import { reassembleTraceChunks, type MemoryDreamActionRecord, type MemoryDreamTrace } from '@briand/shared/traces';
 import type { JobExecutionContext } from '../background-job-runner.js';
@@ -135,9 +134,9 @@ export async function getDreamOverview(
     const [{ state }, traceRows, purgeRows, memoryRows] = await Promise.all([
       readDreamState(workspace, ownerDid),
       workspace.capture.records(ownerDid, BRIAND_PROTOCOL_URI, 'trace'),
-      workspace.capture.records(ownerDid, DATA_PROTOCOL_URI, 'purge').catch(() => [] as BackgroundDataRecord[]),
+      workspace.capture.records(ownerDid, BRIAND_PROTOCOL_URI, 'purge').catch(() => [] as BackgroundDataRecord[]),
       workspace.capture
-        .records(ownerDid, ASSISTANT_PROTOCOL_URI, 'memory')
+        .records(ownerDid, BRIAND_PROTOCOL_URI, 'memory')
         .catch(() => null as BackgroundDataRecord[] | null),
     ]);
     // Backfill default schedule for existing connected sessions that predate periodic dreaming

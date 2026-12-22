@@ -267,7 +267,6 @@ async function generateAppCodeAttempt(
       purpose: 'app-code',
       reasoningEffort,
       timeoutMs: Math.min(240_000, codeBudgetMs),
-      ...(ctx.variant ? { modelOverride: ctx.variant.appCode } : {}),
       system: isRepair
         ? buildAppRepairInstructions(codeCapabilities)
         : buildAppGenerationInstructions(codeCapabilities),

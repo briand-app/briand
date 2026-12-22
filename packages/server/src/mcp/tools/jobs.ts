@@ -1,6 +1,6 @@
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { detectCredentialLeak } from '@briand/shared/memory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import type { BackgroundWorkspace } from '../../background-workspace.js';
 import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
@@ -130,7 +130,7 @@ async function enrichMemoryProposeOutcome(
   try {
     const live = await workspace.data(ownerDid, {
       operation: 'query',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'memory',
       recordId: memoryId,
     });

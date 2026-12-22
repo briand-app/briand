@@ -90,9 +90,10 @@ export async function connectorModuleScopes(
   entry: ConnectorRegistrationEntry,
 ): Promise<Set<string>> {
   const allowed = new Set(entry.allowedProtocols);
-  const readScopes = ctx.options.background
-    ? ((await ctx.options.store.liveModuleScopes?.()) ?? []).filter(uri => allowed.has(uri))
-    : entry.allowedProtocols;
+  const readScopes =
+    ctx.options.background && typeof ctx.options.background.readConnectorRecords === 'function'
+      ? ((await ctx.options.store.liveModuleScopes?.()) ?? []).filter(uri => allowed.has(uri))
+      : entry.allowedProtocols;
   return new Set([...readScopes, ...Object.keys(entry.moduleAccess ?? {})]);
 }
 
@@ -100,7 +101,7 @@ export async function directoryBundles(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
 ): Promise<ProtocolBundle[]> {
-  if (!ctx.options.background) return ALL_SERVER_DIRECTORY_BUNDLES;
+  if (!ctx.options.background?.capture) return ALL_SERVER_DIRECTORY_BUNDLES;
   try {
     const directory = await ctx.options.background.capture.directory(entry.ownerDid);
     const granted = await connectorModuleScopes(ctx, entry);
@@ -240,7 +241,7 @@ export async function buildInitializeInstructions(
   const base = ENBOX_MCP_SERVER_INSTRUCTIONS;
   try {
     const entry = await ctx.attestCall(options.expectedGrantGeneration);
-    const timeoutMs = Math.max(50, Math.min(options.timeoutMs ?? 800, 2_000));
+    const timeoutMs = Math.max(50, Math.min(options.timeoutMs ?? 1_500, 2_000));
     let timer: NodeJS.Timeout | undefined;
     const timeoutPromise = new Promise<undefined>(resolve => {
       timer = setTimeout(() => resolve(undefined), timeoutMs);

@@ -1,10 +1,14 @@
-import { lookup } from 'node:dns/promises';
-import { request as httpsRequest } from 'node:https';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { AppDataSource, AppDataSourceResult } from '@briand/shared/app-data-sources';
-import { isBlockedEgressIp, type DnsLookupAllFn } from './egress-guard.js';
-import { isRecord } from '@briand/shared/record-schema';
 import { detectCredentialLeak } from '@briand/shared/memory';
+import { isRecord } from '@briand/shared/record-schema';
+import {
+  EgressGuardError,
+  openPinnedHttpRequest,
+  resolveSafeAddress,
+  type DnsLookupAllFn,
+  type DnsResolvedAddress,
+} from './egress-guard.js';
 
 export class AppSourceError extends Error {
   constructor(
@@ -84,7 +88,6 @@ export interface AppDataSourcesOptions {
  * receive a signed capability for those exact sources, never arbitrary URLs. */
 export class AppDataSources {
   private readonly secret: Buffer;
-  private readonly dns: DnsLookupAllFn;
   private readonly now: () => number;
   private readonly cache = new Map<string, { result: AppDataSourceResult; expiresAt: number }>();
   private readonly pending = new Map<string, Promise<AppDataSourceResult>>();
@@ -95,10 +98,6 @@ export class AppDataSources {
   constructor(private readonly options: AppDataSourcesOptions) {
     this.secret = Buffer.from(options.secret);
     if (this.secret.length < 32) throw new Error('App source capabilities require a stable secret.');
-    this.dns =
-      options.dnsLookup ??
-      (async hostname =>
-        (await lookup(hostname, { all: true })).map(item => ({ address: item.address, family: item.family as 4 | 6 })));
     this.now = options.now ?? Date.now;
   }
   private acquireSlot(signal?: AbortSignal): Promise<void> {
@@ -195,12 +194,18 @@ export class AppDataSources {
         }
         if (++this.windowRequests > 300)
           throw new AppSourceError('The external data request allowance is temporarily exhausted.', 429);
-        const addresses = await this.dns(url.hostname);
-        if (!addresses.length || addresses.some(address => isBlockedEgressIp(address.address)))
-          throw new AppSourceError('Private and local network destinations are not allowed.', 403);
+        let address: DnsResolvedAddress;
+        try {
+          address = await resolveSafeAddress(url, { dnsLookup: this.options.dnsLookup, signal });
+        } catch (error) {
+          if (signal?.aborted) throw new AppSourceError('The source request was cancelled.', 499);
+          if (error instanceof EgressGuardError && (error.code === 'EGRESS_BLOCKED' || error.code === 'DNS_UNRESOLVED'))
+            throw new AppSourceError('Private and local network destinations are not allowed.', 403);
+          throw error;
+        }
         const response = this.options.transport
           ? await this.options.transport(url, signal)
-          : await this.fetchPinned(url, addresses[0], signal);
+          : await this.fetchPinned(url, address, signal);
         if (Buffer.byteLength(response.body) > 262_144)
           throw new AppSourceError('The public data response is too large.', 502);
         let data: unknown = response.body;
@@ -233,26 +238,24 @@ export class AppDataSources {
   }
   private fetchPinned(
     url: URL,
-    address: { address: string; family: 4 | 6 },
+    address: DnsResolvedAddress,
     signal?: AbortSignal,
   ): Promise<{ body: string; contentType: string; corsDirect: boolean }> {
     return new Promise((resolve, reject) => {
-      signal?.throwIfAborted();
-      const request = httpsRequest(
+      if (signal?.aborted) {
+        reject(new AppSourceError('The source request was cancelled.', 499));
+        return;
+      }
+      const request = openPinnedHttpRequest(
+        url,
+        address,
         {
-          hostname: url.hostname,
-          port: 443,
-          path: url.pathname + url.search,
           method: 'GET',
-          servername: url.hostname,
+          timeoutMs: 15_000,
           headers: {
             Accept: 'application/json, text/plain, text/csv, application/rss+xml, application/xml;q=0.8',
             'User-Agent': 'briand-app-data/1.0',
             Origin: 'https://briand-probe.invalid',
-          },
-          lookup: (_host, options, callback) => {
-            if (typeof options === 'object' && options.all) (callback as any)(null, [address]);
-            else callback(null, address.address, address.family);
           },
         },
         response => {
@@ -291,23 +294,18 @@ export class AppDataSources {
           });
         },
       );
-      const timer = setTimeout(
-        () => request.destroy(new AppSourceError('The public data source timed out.', 504)),
-        15_000,
-      );
       const abort = () => request.destroy(new AppSourceError('The source request was cancelled.', 499));
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', abort);
-      };
+      const cleanup = () => signal?.removeEventListener('abort', abort);
       signal?.addEventListener('abort', abort, { once: true });
       request.on('error', error => {
         cleanup();
-        reject(
-          error instanceof AppSourceError
-            ? error
-            : new AppSourceError('The public data source could not be reached.', 502),
-        );
+        if (error instanceof AppSourceError) {
+          reject(error);
+        } else if (error instanceof EgressGuardError && error.code === 'TIMEOUT') {
+          reject(new AppSourceError('The public data source timed out.', 504));
+        } else {
+          reject(new AppSourceError('The public data source could not be reached.', 502));
+        }
       });
       request.end();
     });

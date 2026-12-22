@@ -14,6 +14,7 @@ import {
   User,
 } from 'lucide-react';
 import { Modal, errorText } from '../shared/ui';
+import { formatBytes } from '../format';
 import { browserData } from '../enbox-client';
 import {
   ALLOWED_PROFILE_IMAGE_TYPES,
@@ -39,12 +40,6 @@ export type ProfileWizardProps = {
   onClose(): void;
 };
 
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function initialsForName(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (!parts.length) return '';
@@ -60,6 +55,120 @@ function validateSelectedImage(file: File, maxBytes: number, label: string): str
     return `${label} must be smaller than ${Math.round(maxBytes / (1024 * 1024))} MB.`;
   }
   return null;
+}
+
+function useBlobUrl(blob: Blob | null | undefined): string | undefined {
+  const [url, setUrl] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (!blob) {
+      setUrl(undefined);
+      return;
+    }
+    const next = URL.createObjectURL(blob);
+    setUrl(next);
+    return () => URL.revokeObjectURL(next);
+  }, [blob]);
+  return url;
+}
+
+function ProfileImageDropzone({
+  variant,
+  ariaLabel,
+  title,
+  hint,
+  previewAlt,
+  inputLabel,
+  uploadLabel,
+  changeLabel,
+  defaultHint,
+  sizeLimitHint,
+  file,
+  previewUrl,
+  isDefaultPreview,
+  busy,
+  onSelect,
+  onClear,
+}: {
+  variant: 'avatar' | 'hero';
+  ariaLabel: string;
+  title: string;
+  hint: string;
+  previewAlt: string;
+  inputLabel: string;
+  uploadLabel: string;
+  changeLabel: string;
+  defaultHint: string;
+  sizeLimitHint: string;
+  file: File | null;
+  previewUrl?: string;
+  isDefaultPreview: boolean;
+  busy: boolean;
+  onSelect(file: File | undefined): void;
+  onClear(): void;
+}) {
+  const [dragging, setDragging] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  function handleDrop(event: DragEvent<HTMLElement>) {
+    event.preventDefault();
+    setDragging(false);
+    if (!busy) onSelect(event.dataTransfer.files?.[0]);
+  }
+
+  return (
+    <section
+      className={`profile-dropzone${dragging ? ' is-dragging' : ''}`}
+      aria-label={ariaLabel}
+      onDragOver={event => {
+        event.preventDefault();
+        if (!busy) setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={handleDrop}
+    >
+      <div className="profile-dropzone-head">
+        <strong>{title}</strong>
+        <span className="wizard-optional">{hint}</span>
+      </div>
+      <div className={`profile-dropzone-preview is-${variant}`}>
+        {previewUrl ? <img src={previewUrl} alt={previewAlt} /> : <ImagePlus size={22} aria-hidden="true" />}
+      </div>
+      <input
+        ref={inputRef}
+        className="sr-only"
+        type="file"
+        aria-label={inputLabel}
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        disabled={busy}
+        onChange={event => {
+          onSelect(event.target.files?.[0]);
+          event.target.value = '';
+        }}
+      />
+      <div className="profile-dropzone-actions">
+        <button
+          type="button"
+          className="button secondary small"
+          disabled={busy}
+          onClick={() => inputRef.current?.click()}
+        >
+          <Upload size={13} /> {previewUrl ? changeLabel : uploadLabel}
+        </button>
+        {file && (
+          <button type="button" className="text-button" disabled={busy} onClick={onClear}>
+            Undo
+          </button>
+        )}
+      </div>
+      <small className="profile-field-hint">
+        {file
+          ? `${file.name} (${formatBytes(file.size)})`
+          : isDefaultPreview && previewUrl
+            ? defaultHint
+            : sizeLimitHint}
+      </small>
+    </section>
+  );
 }
 
 export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved, onClose }: ProfileWizardProps) {
@@ -79,15 +188,11 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
   const [removedLinkIds, setRemovedLinkIds] = useState<string[]>([]);
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
   const [heroFile, setHeroFile] = useState<File | null>(null);
-  const [avatarDragging, setAvatarDragging] = useState(false);
-  const [heroDragging, setHeroDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   const bodyRef = useRef<HTMLDivElement>(null);
   const displayNameInputRef = useRef<HTMLInputElement>(null);
-  const avatarInputRef = useRef<HTMLInputElement>(null);
-  const heroInputRef = useRef<HTMLInputElement>(null);
   const submitting = useRef(false);
   const dirtyFieldsRef = useRef<Set<EditableField>>(new Set());
   const selectedPlaceholderOnceRef = useRef(false);
@@ -130,29 +235,8 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
     }
   }, [step, isOnboardingPlaceholder, displayName]);
 
-  const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    const blob = avatarFile ?? initialProfile?.avatarBlob;
-    if (!blob) {
-      setAvatarPreviewUrl(undefined);
-      return;
-    }
-    const url = URL.createObjectURL(blob);
-    setAvatarPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [avatarFile, initialProfile?.avatarBlob]);
-
-  const [heroPreviewUrl, setHeroPreviewUrl] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    const blob = heroFile ?? initialProfile?.heroBlob;
-    if (!blob) {
-      setHeroPreviewUrl(undefined);
-      return;
-    }
-    const url = URL.createObjectURL(blob);
-    setHeroPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [heroFile, initialProfile?.heroBlob]);
+  const avatarPreviewUrl = useBlobUrl(avatarFile ?? initialProfile?.avatarBlob);
+  const heroPreviewUrl = useBlobUrl(heroFile ?? initialProfile?.heroBlob);
 
   useEffect(() => {
     bodyRef.current?.scrollTo({ top: 0 });
@@ -182,36 +266,19 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
     setStep(next);
   }
 
-  function handleAvatarSelected(file: File | undefined) {
+  function handleImageSelected(kind: 'avatar' | 'hero', file: File | undefined) {
     if (!file) return;
-    const issue = validateSelectedImage(file, MAX_AVATAR_BYTES, 'Avatar image');
+    const issue =
+      kind === 'avatar'
+        ? validateSelectedImage(file, MAX_AVATAR_BYTES, 'Avatar image')
+        : validateSelectedImage(file, MAX_HERO_BYTES, 'Hero image');
     if (issue) {
       setError(issue);
       return;
     }
     setError('');
-    setAvatarFile(file);
-  }
-
-  function handleHeroSelected(file: File | undefined) {
-    if (!file) return;
-    const issue = validateSelectedImage(file, MAX_HERO_BYTES, 'Hero image');
-    if (issue) {
-      setError(issue);
-      return;
-    }
-    setError('');
-    setHeroFile(file);
-  }
-
-  function onDropImage(kind: 'avatar' | 'hero', event: DragEvent<HTMLElement>) {
-    event.preventDefault();
-    if (kind === 'avatar') setAvatarDragging(false);
-    else setHeroDragging(false);
-    if (busy) return;
-    const file = event.dataTransfer.files?.[0];
-    if (kind === 'avatar') handleAvatarSelected(file);
-    else handleHeroSelected(file);
+    if (kind === 'avatar') setAvatarFile(file);
+    else setHeroFile(file);
   }
 
   function addLinkRow() {
@@ -466,119 +533,42 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
           {step === 2 && (
             <div className="wizard-step-pane profile-step-pane">
               <div className="profile-upload-grid">
-                <section
-                  className={`profile-dropzone${avatarDragging ? ' is-dragging' : ''}`}
-                  aria-label="Avatar image"
-                  onDragOver={event => {
-                    event.preventDefault();
-                    if (!busy) setAvatarDragging(true);
-                  }}
-                  onDragLeave={() => setAvatarDragging(false)}
-                  onDrop={event => onDropImage('avatar', event)}
-                >
-                  <div className="profile-dropzone-head">
-                    <strong>Avatar photo</strong>
-                    <span className="wizard-optional">Optional · square image</span>
-                  </div>
-                  <div className="profile-dropzone-preview is-avatar">
-                    {avatarPreviewUrl ? (
-                      <img src={avatarPreviewUrl} alt="Selected avatar preview" />
-                    ) : (
-                      <ImagePlus size={22} aria-hidden="true" />
-                    )}
-                  </div>
-                  <input
-                    ref={avatarInputRef}
-                    className="sr-only"
-                    type="file"
-                    aria-label="Choose avatar image"
-                    accept="image/png,image/jpeg,image/webp,image/gif"
-                    disabled={busy}
-                    onChange={event => {
-                      handleAvatarSelected(event.target.files?.[0]);
-                      event.target.value = '';
-                    }}
-                  />
-                  <div className="profile-dropzone-actions">
-                    <button
-                      type="button"
-                      className="button secondary small"
-                      disabled={busy}
-                      onClick={() => avatarInputRef.current?.click()}
-                    >
-                      <Upload size={13} /> {avatarPreviewUrl ? 'Change photo' : 'Upload photo'}
-                    </button>
-                    {avatarFile && (
-                      <button type="button" className="text-button" disabled={busy} onClick={() => setAvatarFile(null)}>
-                        Undo
-                      </button>
-                    )}
-                  </div>
-                  <small className="profile-field-hint">
-                    {avatarFile
-                      ? `${avatarFile.name} (${formatFileSize(avatarFile.size)})`
-                      : isOnboardingPlaceholder && avatarPreviewUrl
-                        ? 'Default avatar from your wallet — upload a new one or keep this.'
-                        : 'PNG, JPEG, WebP, or GIF up to 12 MB.'}
-                  </small>
-                </section>
-
-                <section
-                  className={`profile-dropzone${heroDragging ? ' is-dragging' : ''}`}
-                  aria-label="Hero banner image"
-                  onDragOver={event => {
-                    event.preventDefault();
-                    if (!busy) setHeroDragging(true);
-                  }}
-                  onDragLeave={() => setHeroDragging(false)}
-                  onDrop={event => onDropImage('hero', event)}
-                >
-                  <div className="profile-dropzone-head">
-                    <strong>Hero banner</strong>
-                    <span className="wizard-optional">Optional · wide cover</span>
-                  </div>
-                  <div className="profile-dropzone-preview is-hero">
-                    {heroPreviewUrl ? (
-                      <img src={heroPreviewUrl} alt="Selected hero banner preview" />
-                    ) : (
-                      <ImagePlus size={22} aria-hidden="true" />
-                    )}
-                  </div>
-                  <input
-                    ref={heroInputRef}
-                    className="sr-only"
-                    type="file"
-                    aria-label="Choose hero banner image"
-                    accept="image/png,image/jpeg,image/webp,image/gif"
-                    disabled={busy}
-                    onChange={event => {
-                      handleHeroSelected(event.target.files?.[0]);
-                      event.target.value = '';
-                    }}
-                  />
-                  <div className="profile-dropzone-actions">
-                    <button
-                      type="button"
-                      className="button secondary small"
-                      disabled={busy}
-                      onClick={() => heroInputRef.current?.click()}
-                    >
-                      <Upload size={13} /> {heroPreviewUrl ? 'Change banner' : 'Upload banner'}
-                    </button>
-                    {heroFile && (
-                      <button type="button" className="text-button" disabled={busy} onClick={() => setHeroFile(null)}>
-                        Undo
-                      </button>
-                    )}
-                  </div>
-                  <small className="profile-field-hint">
-                    {heroFile
-                      ? `${heroFile.name} (${formatFileSize(heroFile.size)})`
-                      : isOnboardingPlaceholder && heroPreviewUrl
-                        ? 'Default banner from your wallet — upload a new one or keep this.'
-                        : 'PNG, JPEG, WebP, or GIF up to 24 MB.'}
-                  </small>
-                </section>
+                <ProfileImageDropzone
+                  variant="avatar"
+                  ariaLabel="Avatar image"
+                  title="Avatar photo"
+                  hint="Optional · square image"
+                  previewAlt="Selected avatar preview"
+                  inputLabel="Choose avatar image"
+                  uploadLabel="Upload photo"
+                  changeLabel="Change photo"
+                  defaultHint="Default avatar from your wallet — upload a new one or keep this."
+                  sizeLimitHint="PNG, JPEG, WebP, or GIF up to 12 MB."
+                  file={avatarFile}
+                  previewUrl={avatarPreviewUrl}
+                  isDefaultPreview={isOnboardingPlaceholder}
+                  busy={busy}
+                  onSelect={file => handleImageSelected('avatar', file)}
+                  onClear={() => setAvatarFile(null)}
+                />
+                <ProfileImageDropzone
+                  variant="hero"
+                  ariaLabel="Hero banner image"
+                  title="Hero banner"
+                  hint="Optional · wide cover"
+                  previewAlt="Selected hero banner preview"
+                  inputLabel="Choose hero banner image"
+                  uploadLabel="Upload banner"
+                  changeLabel="Change banner"
+                  defaultHint="Default banner from your wallet — upload a new one or keep this."
+                  sizeLimitHint="PNG, JPEG, WebP, or GIF up to 24 MB."
+                  file={heroFile}
+                  previewUrl={heroPreviewUrl}
+                  isDefaultPreview={isOnboardingPlaceholder}
+                  busy={busy}
+                  onSelect={file => handleImageSelected('hero', file)}
+                  onClear={() => setHeroFile(null)}
+                />
               </div>
             </div>
           )}

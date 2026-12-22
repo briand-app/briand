@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { IDBFactory } from 'fake-indexeddb';
-import { LocalMemoryIndex, extractIndexFacets, chunkIndexText, type IndexSource } from '@briand/web/memory-index';
+import { LocalMemoryIndex, chunkIndexText, type IndexSource } from '@briand/web/memory-index';
 import { applyBrowserIndexEvent, refreshBrowserIndex, type IndexDataDependencies } from '@briand/web/index-data';
 const protocol = 'https://example.test/protocols/contacts';
 const messageProtocol = 'https://briand.app/modules/briand/v1';
@@ -104,15 +104,9 @@ test('structured fields, normalized entities, dates and provenance support bound
     const email = await index.search('alex@example.com');
     assert.equal(email.hits[0].recordId, 'alex');
     assert.equal(email.hits[0].conversationId, 'origin-chat');
-    assert.deepEqual(email.hits[0].entities.emails, ['alex@example.com']);
-    assert.ok(email.hits[0].entities.phones.includes('+14155550100'));
-    assert.equal((await index.search('+1 415 555 0100')).hits[0].recordId, 'alex');
+    assert.equal((await index.search('415 555 0100')).hits[0].recordId, 'alex');
     assert.deepEqual(
       (await index.search('', { after: '2026-11-01', before: '2026-12-01' })).hits.map(hit => hit.recordId),
-      ['alex'],
-    );
-    assert.deepEqual(
-      (await index.search('', { field: { path: 'name', value: 'alex chen' } })).hits.map(hit => hit.recordId),
       ['alex'],
     );
     assert.equal((await index.search('do-not-index-this')).hits.length, 0);
@@ -158,7 +152,7 @@ test('assistant content can be excluded before ranking and oversized source cove
       ],
       { complete: true },
     );
-    const result = await index.search('Cedar', { includeAssistant: false, kinds: ['memory'], path: 'record' });
+    const result = await index.search('Cedar', { includeAssistant: false, kind: 'memory' });
     assert.deepEqual(
       result.hits.map(hit => hit.recordId),
       ['user'],
@@ -172,17 +166,14 @@ test('assistant content can be excluded before ranking and oversized source cove
   }
 });
 
-test('chunking and entity extraction are deterministic and do not manufacture names from prose', () => {
+test('chunking is deterministic and bounded', () => {
   const text = 'Long source paragraph. '.repeat(200);
   const chunks = chunkIndexText(text);
   assert.ok(chunks.length > 1);
   assert.ok(chunks.every(chunk => chunk.length <= 1600));
-  const facets = extractIndexFacets('My project is named Cedar. alex@example.com');
-  assert.deepEqual(facets.entities.projects, ['cedar']);
-  assert.deepEqual(facets.entities.names, []);
 });
 
-test('structured identity and organization stay together across chunk boundaries', async () => {
+test('structured identity and organization stay together across chunk boundaries without raw LLM prompt framing', async () => {
   const db = new IDBFactory();
   const index = await open(db);
   try {
@@ -201,7 +192,8 @@ test('structured identity and organization stay together across chunk boundaries
     assert.equal(hit.recordId, 'alex');
     assert.match(hit.text, /name: Alex Chen/);
     assert.match(hit.text, /organization: Cedar Research/);
-    assert.ok(hit.entities.phones.includes('+14155550100'));
+    assert.equal(hit.text.includes('Record fields from the same source:'), false);
+    assert.equal(hit.text.includes('Relevant source excerpt:'), false);
     assert.ok(hit.text.length <= 1500);
   } finally {
     index.close();
@@ -320,11 +312,6 @@ test('matching messages suppress their generated title card without deleting or 
       ['conversation-3'],
       'A separately edited title remains searchable.',
     );
-    assert.equal(
-      (await index.search('technology', { path: 'conversation' })).hits.length,
-      2,
-      'Explicit title-only searches remain possible.',
-    );
   } finally {
     index.close();
   }
@@ -427,8 +414,7 @@ test('bitemporal memory supersession and hiding evict stale chunks while keeping
     };
 
     // Initial index contains Seattle and Tea with complete coverage
-    const initial = await refreshBrowserIndex(index, 'did:jwk:alice', { dependencies: deps });
-    assert.equal(initial.completeMemory, true);
+    await refreshBrowserIndex(index, 'did:jwk:alice', { dependencies: deps });
     assert.equal((await index.search('Seattle')).hits.length, 1);
     assert.equal((await index.search('Seattle')).coverage.complete, true);
 
@@ -471,16 +457,16 @@ test('bitemporal memory supersession and hiding evict stale chunks while keeping
       effectiveUntil: '2026-11-09T12:00:00Z',
     });
     store.set('tea', { ...store.get('tea')!, status: 'hidden' });
-    const refreshed = await refreshBrowserIndex(index, 'did:jwk:alice', { dependencies: deps });
-    assert.equal(
-      refreshed.completeMemory,
-      true,
-      'Structural completeness must remain true when superseded/hidden memories are filtered.',
-    );
+    await refreshBrowserIndex(index, 'did:jwk:alice', { dependencies: deps });
     assert.equal((await index.search('Seattle')).hits.length, 0);
     assert.equal((await index.search('oolong')).hits.length, 0);
     const austinSearch = await index.search('Austin');
     assert.equal(austinSearch.hits[0]?.recordId, 'austin');
+    assert.equal(
+      austinSearch.coverage.scopes.find(scope => scope.scope === 'enbox:memory')?.complete,
+      true,
+      'Structural completeness must remain true when superseded/hidden memories are filtered.',
+    );
     assert.equal(austinSearch.coverage.complete, true);
   } finally {
     index.close();

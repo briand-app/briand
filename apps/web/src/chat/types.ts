@@ -13,7 +13,6 @@ export interface DraftAttachment extends PendingAttachment {
 export interface AppDraft {
   modules: readonly string[];
   appId?: string;
-  suggestionId?: string;
   initialRequest?: string;
   writeModules?: readonly string[];
   appName?: string;

@@ -1,5 +1,5 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { openWithHkdf, packHkdfEnvelope, sealWithHkdf, unpackHkdfEnvelope } from '../crypto-seal.js';
 import { openSecureSqliteDatabase } from '../sqlite.js';
 import type { PortableDid } from '@enbox/dids';
 import type { ModulePermissionRequest } from '@enbox/auth';
@@ -96,8 +96,9 @@ export interface WorkloadKeySealer {
 }
 
 const DEFAULT_DEV_MASTER_KEY = 'enbox-dev-only-oauth-master-key-32-bytes-minimum!!';
-const ISSUER_KEY_AAD = Buffer.from('oauth-issuer-ed25519-key:v1', 'utf8');
-const ENVELOPE_VERSION = 0x01;
+const ISSUER_KEY_INFO = 'enbox-oauth-issuer-ed25519-key:v1';
+const ISSUER_KEY_AAD = 'oauth-issuer-ed25519-key:v1';
+const ENVELOPE_MAGIC = Buffer.from([0x01]);
 
 export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   private readonly db: DatabaseSync;
@@ -178,13 +179,12 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     this.enclaveBridge = bridge;
   }
 
-  private deriveAesKey(ownerDid: string, entryId: string, grantGeneration: number, salt: Buffer): Buffer {
-    const info = Buffer.from(`enbox-wallet-oauth-sealer-v1\0${ownerDid}\0${entryId}\0${grantGeneration}`, 'utf8');
-    return Buffer.from(hkdfSync('sha256', this.masterKey, salt, info, 32));
+  private delegateInfo(ownerDid: string, entryId: string, grantGeneration: number): string {
+    return `enbox-wallet-oauth-sealer-v1\0${ownerDid}\0${entryId}\0${grantGeneration}`;
   }
 
-  private buildAad(ownerDid: string, entryId: string, grantGeneration: number): Buffer {
-    return Buffer.from(`${ownerDid}\0${entryId}\0${grantGeneration}`, 'utf8');
+  private buildAad(ownerDid: string, entryId: string, grantGeneration: number): string {
+    return `${ownerDid}\0${entryId}\0${grantGeneration}`;
   }
 
   async sealDelegate(payload: SealedDelegatePayload): Promise<void> {
@@ -243,16 +243,12 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
       }
     }
 
-    const salt = randomBytes(16);
-    const iv = randomBytes(12);
-    const key = this.deriveAesKey(normalized.ownerDid, normalized.entryId, normalized.grantGeneration, salt);
-    const cipher = createCipheriv('aes-256-gcm', key, iv);
-    cipher.setAAD(this.buildAad(normalized.ownerDid, normalized.entryId, normalized.grantGeneration));
     const plaintext = Buffer.from(JSON.stringify(normalized), 'utf8');
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
+    const { salt, iv, tag, ciphertext } = sealWithHkdf(this.masterKey, plaintext, {
+      info: this.delegateInfo(normalized.ownerDid, normalized.entryId, normalized.grantGeneration),
+      aad: this.buildAad(normalized.ownerDid, normalized.entryId, normalized.grantGeneration),
+    });
     plaintext.fill(0);
-    key.fill(0);
 
     this.upsertDelegateStmt.run(
       normalized.ownerDid,
@@ -281,17 +277,19 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     const generation = Number(row.grant_generation);
     if (generation !== expectedGrantGeneration) return undefined;
 
-    const salt = Buffer.from(String(row.salt_hex), 'hex');
-    const iv = Buffer.from(String(row.iv_hex), 'hex');
-    const tag = Buffer.from(String(row.tag_hex), 'hex');
-    const ciphertext = Buffer.from(String(row.ciphertext_hex), 'hex');
-    const key = this.deriveAesKey(ownerDid, entryId, generation, salt);
-
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(this.buildAad(ownerDid, entryId, generation));
-    decipher.setAuthTag(tag);
-    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    key.fill(0);
+    const decrypted = openWithHkdf(
+      this.masterKey,
+      {
+        salt: Buffer.from(String(row.salt_hex), 'hex'),
+        iv: Buffer.from(String(row.iv_hex), 'hex'),
+        tag: Buffer.from(String(row.tag_hex), 'hex'),
+        ciphertext: Buffer.from(String(row.ciphertext_hex), 'hex'),
+      },
+      {
+        info: this.delegateInfo(ownerDid, entryId, generation),
+        aad: this.buildAad(ownerDid, entryId, generation),
+      },
+    );
     return JSON.parse(decrypted.toString('utf8')) as SealedDelegatePayload;
   }
 
@@ -303,31 +301,20 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   }
 
   sealIssuerKey(payload: SealedIssuerSigningKeyPayload): Buffer {
-    const salt = randomBytes(16);
-    const iv = randomBytes(12);
-    const key = Buffer.from(hkdfSync('sha256', this.masterKey, salt, 'enbox-oauth-issuer-ed25519-key:v1', 32));
-    const cipher = createCipheriv('aes-256-gcm', key, iv);
-    cipher.setAAD(ISSUER_KEY_AAD);
-    const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return Buffer.concat([Buffer.from([ENVELOPE_VERSION]), salt, iv, tag, ciphertext]);
+    return packHkdfEnvelope(this.masterKey, Buffer.from(JSON.stringify(payload), 'utf8'), {
+      magic: ENVELOPE_MAGIC,
+      info: ISSUER_KEY_INFO,
+      aad: ISSUER_KEY_AAD,
+    });
   }
 
   unsealIssuerKey(sealed: Uint8Array): SealedIssuerSigningKeyPayload {
-    const bytes = Buffer.from(sealed);
-    if (bytes.byteLength < 1 + 16 + 12 + 16 + 2 || bytes[0] !== ENVELOPE_VERSION) {
-      throw new Error('Invalid sealed OAuth issuer signing key envelope.');
-    }
-    const salt = bytes.subarray(1, 17);
-    const iv = bytes.subarray(17, 29);
-    const tag = bytes.subarray(29, 45);
-    const ciphertext = bytes.subarray(45);
-    const key = Buffer.from(hkdfSync('sha256', this.masterKey, salt, 'enbox-oauth-issuer-ed25519-key:v1', 32));
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(ISSUER_KEY_AAD);
-    decipher.setAuthTag(tag);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const plaintext = unpackHkdfEnvelope(this.masterKey, sealed, {
+      magic: ENVELOPE_MAGIC,
+      info: ISSUER_KEY_INFO,
+      aad: ISSUER_KEY_AAD,
+      headerError: 'Invalid sealed OAuth issuer signing key envelope.',
+    });
     return JSON.parse(plaintext.toString('utf8')) as SealedIssuerSigningKeyPayload;
   }
 

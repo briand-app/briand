@@ -156,7 +156,6 @@ export interface WorkerLotLayout {
   workerDid: string;
   workDir: string;
   vaultDir: string;
-  cgroupPath: string;
 }
 
 export function resolveWorkerLotLayout(baseLotsDir: string, slotIndex: number, workerDid: string): WorkerLotLayout {
@@ -173,7 +172,6 @@ export function resolveWorkerLotLayout(baseLotsDir: string, slotIndex: number, w
     workerDid,
     workDir,
     vaultDir,
-    cgroupPath: `/lots/slot-${padded}`,
   };
 }
 
@@ -181,7 +179,7 @@ export function resolveWorkerLotLayout(baseLotsDir: string, slotIndex: number, w
 export function buildWorkerBwrapArgs(
   layout: WorkerLotLayout,
   command: readonly string[],
-  options: { ipcToken?: string; extraReadOnlyPaths?: readonly string[]; seccompFd?: number } = {},
+  options: { extraReadOnlyPaths?: readonly string[]; seccompFd?: number } = {},
 ): string[] {
   if (!command.length || command.some(arg => typeof arg !== 'string' || arg.includes('\u0000'))) {
     throw new WorkerSandboxSecurityError('Invalid sandbox command arguments.', 'INVALID_COMMAND', 400);
@@ -273,10 +271,6 @@ export function buildWorkerBwrapArgs(
     String(layout.slotIndex),
   );
 
-  if (options.ipcToken) {
-    args.push('--setenv', 'ENBOX_IPC_TOKEN', options.ipcToken);
-  }
-
   args.push('--', ...command);
   return args;
 }
@@ -359,7 +353,6 @@ export interface ExecuteWorkerLotCommandOptions {
   useBwrap?: UseBwrapMode;
   bwrapBinary?: string;
   stdin?: string | Buffer;
-  ipcToken?: string;
   extraReadOnlyPaths?: readonly string[];
   activeChildrenSink?: Set<ChildProcess>;
 }
@@ -402,7 +395,6 @@ export async function executeWorkerLotCommand(
   const executable = useBwrap ? bwrapBin : command[0];
   const args = useBwrap
     ? buildWorkerBwrapArgs(layout, command, {
-        ipcToken: options.ipcToken,
         extraReadOnlyPaths: options.extraReadOnlyPaths,
         seccompFd: seccompHostFd !== undefined ? 3 : undefined,
       })
@@ -414,7 +406,6 @@ export async function executeWorkerLotCommand(
     PATH: `/usr/local/bin:/usr/bin:/bin:${dirname(process.execPath)}`,
     ENBOX_WORKER_DID: layout.workerDid,
     ENBOX_SLOT_INDEX: String(layout.slotIndex),
-    ...(options.ipcToken ? { ENBOX_IPC_TOKEN: options.ipcToken } : {}),
   };
 
   return new Promise<SandboxExecutionResult>((resolvePromise, rejectPromise) => {

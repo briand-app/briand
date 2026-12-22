@@ -7,7 +7,7 @@ import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import type { InferenceProvider } from './inference.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';
-import { APP_REPAIR_INSTRUCTIONS, buildAppRepairInstructions, MicroAppService } from './microapps/index.js';
+import { buildAppRepairInstructions, MicroAppService } from './microapps/index.js';
 import {
   createMicroAppTestEnv,
   minimalAppSource,
@@ -17,7 +17,7 @@ import {
   until,
 } from './test-support/microapp-test-harness.js';
 
-test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUCTIONS and succeeds on self-healed rebuild', async () => {
+test('MicroAppService feeds APP_RUNTIME_INVALID failures into buildAppRepairInstructions and succeeds on self-healed rebuild', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
   let buildCalls = 0;
   let genCount = 0;
@@ -81,7 +81,7 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into APP_REPAIR_INSTRUC
       const payload = JSON.parse(input.prompt);
       seenGenPrompts.push(payload);
       if (genCount > 1) {
-        assert.equal(input.system, APP_REPAIR_INSTRUCTIONS);
+        assert.equal(input.system, buildAppRepairInstructions());
         seenRepairPrompts.push(payload);
       }
       return reply(

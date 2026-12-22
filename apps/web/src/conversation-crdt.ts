@@ -30,7 +30,7 @@ import {
 import { sha256Hex as hash } from '@briand/shared/capability-contract';
 import { browserData, BrowserDataClient, BrowserDataError } from './enbox-client';
 import { errorStatusOf as statusCode } from './error-text';
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 
 interface Anchor {
   id: string;
@@ -336,7 +336,7 @@ export class ConversationCrdtStore {
   }
   private async assertParent(owner: string, conversationId: string) {
     const api = await this.access(owner);
-    const typed = api.using(AssistantProtocol);
+    const typed = api.using(BriandProtocol);
     const local = await typed.records.read('conversation', conversationId);
     await this.fence(owner);
     let remote;

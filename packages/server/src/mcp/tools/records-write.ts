@@ -7,7 +7,6 @@ import { canonicalJson, isRecord, type ProtocolBundle, validRecordParent } from 
 import { BackgroundJobError } from '../../background-jobs.js';
 import { type CaptureInput, MAX_CAPTURE_CANDIDATES } from '../../capture/index.js';
 import { completeDateTimes, knownTimeZone } from '../../record-repair.js';
-import { watchlistCandidates } from '../../record-requests.js';
 import { validateImportedSchema } from '../../schema-validation.js';
 import { schemaProblems } from '../presentation.js';
 import { presentJobOutcome } from '../server/jobs.js';
@@ -127,7 +126,6 @@ async function buildUpdateCandidate(
       ...(attachments.cleanFileRequests?.length
         ? { requireReview: true, fileRequests: attachments.cleanFileRequests }
         : {}),
-      ...(attachments.verifiedFileLinks?.length ? { fileLinks: attachments.verifiedFileLinks } : {}),
       ...(parentContextId ? { parentContextId } : {}),
       data: row.removeFields?.length ? completed : completeDateTimes(row.data, target.schema, timeZone),
       excerpt: sourceText,
@@ -162,7 +160,6 @@ async function buildUpdateCandidate(
     recordId,
     requireReview: true,
     ...(attachments.cleanFileRequests?.length ? { fileRequests: attachments.cleanFileRequests } : {}),
-    ...(attachments.verifiedFileLinks?.length ? { fileLinks: attachments.verifiedFileLinks } : {}),
     ...(parentContextId ? { parentContextId } : {}),
     data: completedPatch,
     excerpt: sourceText,
@@ -254,7 +251,6 @@ async function buildExplicitParentCandidate(
     ...(attachments.cleanFileRequests?.length
       ? { requireReview: true, fileRequests: attachments.cleanFileRequests }
       : {}),
-    ...(attachments.verifiedFileLinks?.length ? { fileLinks: attachments.verifiedFileLinks } : {}),
     data: completedData,
     excerpt: sourceText,
     confidence,
@@ -265,7 +261,7 @@ async function buildExplicitParentCandidate(
 async function buildCreateCandidate(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
-  params: CandidateBuildBase & { tickerList: boolean; parentKeys: Map<string, string> },
+  params: CandidateBuildBase & { parentKeys: Map<string, string> },
 ): Promise<void> {
   const {
     row,
@@ -277,7 +273,6 @@ async function buildCreateCandidate(
     timeZone,
     confidence,
     ambiguous,
-    tickerList,
     problems,
     candidates,
   } = params;
@@ -299,8 +294,7 @@ async function buildCreateCandidate(
     target.path.includes('/') &&
     target.path !== 'watchlist/stock' &&
     Boolean(appPathParent(bundle, target.path));
-  const parentContextId =
-    tickerList || allowPlacementWithoutParent ? undefined : parentContext(target.path, row.parentContextId);
+  const parentContextId = allowPlacementWithoutParent ? undefined : parentContext(target.path, row.parentContextId);
   candidates.push({
     module: row.protocol,
     path: target.path,
@@ -308,7 +302,6 @@ async function buildCreateCandidate(
     ...(attachments.cleanFileRequests?.length
       ? { requireReview: true, fileRequests: attachments.cleanFileRequests }
       : {}),
-    ...(attachments.verifiedFileLinks?.length ? { fileLinks: attachments.verifiedFileLinks } : {}),
     data: completedData,
     excerpt: sourceText,
     confidence,
@@ -327,7 +320,6 @@ async function planRecordRowCandidate(
     timeZone?: string;
     confidence: number;
     ambiguous: boolean;
-    tickerList: boolean;
     parentKeys: Map<string, string>;
     problems: string[];
     candidates: CaptureCandidate[];
@@ -353,7 +345,7 @@ async function planRecordRowCandidate(
   const prefix =
     totalRows > 1 ? `Record ${index + 1} (${bundle.label} ${target.path})` : `${bundle.label} ${target.path}`;
   assertNotNotebookCollaborativeEdit(row, target.path);
-  const attachments = validateRowFileAttachments(ctx, entry, prefix, target.schema, row);
+  const attachments = validateRowFileAttachments(prefix, target.schema, row);
   if (row.operation === 'update' && row.recordId) {
     await buildUpdateCandidate(ctx, entry, { ...params, bundle, target, prefix, attachments });
   } else {
@@ -383,15 +375,6 @@ async function submitRecordRequest(
   if (detectCredentialLeak(JSON.stringify(rows)).leaked || detectCredentialLeak(sourceText).leaked) {
     throw new MemoryMcpError('Authentication secrets cannot be saved in module records.', 400, 'CREDENTIAL_BLOCKED');
   }
-  // A plain ticker list keeps chat's interpretation: it picks (or creates) the watchlist itself
-  // and its defaults never overwrite a holding, so no parent is required from the model.
-  const sameParent = rows.every(row => row.parentContextId === rows[0].parentContextId);
-  const sharedParentContextId =
-    sameParent && typeof rows[0]?.parentContextId === 'string' ? rows[0].parentContextId : undefined;
-  const allCreatesWithoutParent =
-    sameParent && rows.every(row => row.operation === 'create' && !row.parent && row.protocol === rows[0].protocol);
-  const tickers = allCreatesWithoutParent ? watchlistCandidates(sourceText, sharedParentContextId) : undefined;
-  const tickerList = Boolean(tickers?.length && tickers.every(row => row.module === rows[0].protocol));
   const problems: string[] = [];
   const candidates: CaptureCandidate[] = [];
   const parentKeys = new Map<string, string>();
@@ -407,7 +390,6 @@ async function submitRecordRequest(
       timeZone,
       confidence,
       ambiguous,
-      tickerList,
       parentKeys,
       problems,
       candidates,
@@ -426,13 +408,6 @@ async function submitRecordRequest(
   await ctx.screenProposalSafety(JSON.stringify(rows));
   if (sourceText.trim()) await ctx.screenProposalSafety(sourceText);
 
-  const planned = tickerList
-    ? tickers!.map(row =>
-        sharedParentContextId === undefined
-          ? row
-          : { ...row, parentContextId: parentContext(row.path, sharedParentContextId) },
-      )
-    : candidates;
   const key =
     typeof args.idempotencyKey === 'string' && args.idempotencyKey
       ? args.idempotencyKey
@@ -447,15 +422,15 @@ async function submitRecordRequest(
       text: sourceText,
       mcpRequestDigest,
       ...(timeZone ? { timeZone } : {}),
-      candidates: planned,
+      candidates,
     },
     ctx.backgroundKey(entry, key),
     ctx.origin(entry, effectiveScopes),
   );
-  const single = new Set(planned.map(row => row.module)).size === 1;
+  const single = new Set(candidates.map(row => row.module)).size === 1;
   return {
     ...presentJobOutcome(ctx, job),
-    ...(single ? { protocol: planned[0].module, path: planned[0].path } : {}),
+    ...(single ? { protocol: candidates[0].module, path: candidates[0].path } : {}),
   };
 }
 

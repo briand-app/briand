@@ -1,14 +1,14 @@
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { mkdtemp, mkdir, writeFile, rm, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { gunzipSync } from 'node:zlib';
-import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import { MicroAppArtifactStore } from '@briand/server/microapp-artifacts';
 import { WorkerSandboxManager } from '@briand/server/worker-sandbox';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
+
 const run = promisify(execFile);
 const root = await mkdtemp(join(tmpdir(), 'briand-export-smoke-'));
 try {
@@ -18,9 +18,9 @@ try {
     rootDir: join(root, 'artifacts'),
     sandbox: new WorkerSandboxManager({ lotsBaseDir: join(root, 'sandbox'), useBwrap: false }),
   });
-  const artifact = await store.build({
+  const sourceInput = {
     manifest: {
-      schemaVersion: 1,
+      schemaVersion: 1 as const,
       appId: 'app-export-smoke',
       name: 'Export smoke',
       description: 'A synthetic source export check.',
@@ -30,7 +30,7 @@ try {
           module: watchlistUri,
           fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
           paths: ['watchlist'],
-          permissions: ['read'],
+          permissions: ['read' as const],
         },
       ],
       dataSources: [],
@@ -40,11 +40,10 @@ try {
       tsx: `import React from 'react';import {useFeature,useStore} from '@enbox/react';import {AppStore} from './runtime';export default function App(){const app=useFeature(AppStore);const {records}=useStore(app.collection('${watchlistUri}','watchlist'));return <main><h1>Watchlist</h1>{records.map(item=><p key={item.record.id}>{String(item.value.name)}</p>)}</main>}`,
       css: 'body{font-family:system-ui;margin:0}main{padding:24px}',
     },
-  });
-  const files = JSON.parse(gunzipSync(Buffer.from(artifact.sourceArchive, 'base64')).toString('utf8')) as Record<
-    string,
-    string
-  >;
+  };
+  const zip = await store.buildSourceZip(sourceInput);
+  if (zip.readUInt32LE(0) !== 0x04034b50) throw new Error('Expected valid ZIP archive header.');
+  const files = await store.buildSourceFiles(sourceInput);
   const exported = join(root, 'exported');
   await mkdir(exported);
   for (const [name, data] of Object.entries(files)) {
@@ -59,7 +58,7 @@ try {
     maxBuffer: 2_000_000,
   });
   await run('npm', ['run', 'build'], { cwd: exported, timeout: 120_000, maxBuffer: 2_000_000 });
-  for (const file of ['index.html', 'host.js', 'sw.js', 'app.js', 'manifest.json', '_headers'])
+  for (const file of ['index.html', 'host.js', 'sw.js', 'app.js', 'manifest.json', 'icon.svg', '_headers'])
     if (!(await stat(join(exported, 'dist', file))).size) throw new Error(`Missing ${file}`);
   console.log('Source export passed: clean npm ci and standalone production build, without workspace node_modules.');
 } finally {

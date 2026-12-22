@@ -440,9 +440,7 @@ export default function DataDirectoryPanel({
                           <strong>
                             {module.label}
                             {nodePresent && (
-                              <em className={`installed-badge${accessible ? '' : ' is-locked'}`}>
-                                {accessible ? 'Installed' : 'Installed'}
-                              </em>
+                              <em className={`installed-badge${accessible ? '' : ' is-locked'}`}>Installed</em>
                             )}
                           </strong>
                           {moduleNote(module) ? (

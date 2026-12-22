@@ -7,15 +7,20 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
 import { MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { clearReviewFileLink, validateReviewUploadFile } from '../../../apps/web/src/review-file-utils.js';
 import { createApp } from './app.js';
 import { backupEncryptedStateDir, restoreEncryptedStateDir } from './cf-state-sync.js';
 import { InferenceAuth } from './inference-auth.js';
-import { PersistentMcpStagingStore } from './mcp/delegated-dwn-store.js';
-import { MCP_RESULT_META, MemoryMcpServer, type MemoryMcpDataStore } from './mcp/mcp-server.js';
+import { PersistentMcpStagingStore } from './mcp/stores/index.js';
+import { MCP_RESULT_META, MemoryMcpServer, type MemoryMcpDataStore } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import {
+  createMcpFixtureInference,
+  createStubBackgroundWorkspace,
+  postMcpRpc,
+} from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'pr3-search-fetch-master-key-32-bytes-ok!';
@@ -38,7 +43,7 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
     ownerDid: owner,
     clientId: 'pr3-search-client',
     displayName: 'PR3 Search Client',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI, ...reversed],
+    allowedProtocols: [BRIAND_PROTOCOL_URI, ...reversed],
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'module:read', 'session:read'],
   });
@@ -103,18 +108,7 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
       secure: false,
     }),
     oauthIssuer: issuer,
-    inference: {
-      model: 'fixture',
-      generate: async () => ({
-        content: '{}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
-      run: async () => {
-        throw new Error('unused');
-      },
-    },
+    inference: createMcpFixtureInference(),
   });
   const http = app.listen(0, '127.0.0.1');
   await new Promise<void>(r => http.once('listening', r));
@@ -123,28 +117,18 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
     // Route /mcp tools/call to slowMcp so the real JSON-RPC transport executes against our in-memory store.
     (app.locals.mcpRegistry as { getServerForConnector: () => Promise<MemoryMcpServer> }).getServerForConnector =
       async () => slowMcp;
-    const tok = await issuer.mintConnectorAccessToken({
+    const tok = await issuer.issueAccessToken({
       entry,
       resource: `${baseUrl}/mcp`,
       scope: 'memory:read module:read session:read',
     });
-    const rpcRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 7,
-        method: 'tools/call',
-        params: { name: 'search', arguments: { query: 'Tokyo' } },
-      }),
-    });
-    const body = (await rpcRes.json()) as {
+    const { body } = await postMcpRpc<{
       result: {
         content: Array<{ type: string; text: string }>;
         structuredContent: Record<string, unknown>;
         _meta?: { coverage: string };
       };
-    };
+    }>(baseUrl, tok.access_token, 'tools/call', { name: 'search', arguments: { query: 'Tokyo' } }, { id: 7 });
     assert.deepEqual(Object.keys(body.result.structuredContent), ['results']);
     assert.deepEqual(Object.keys(JSON.parse(body.result.content[0].text)), ['results']);
     assert.ok(
@@ -165,7 +149,7 @@ test('PR3a: message-preserving sess:v2: fetch up to 16,000 chars, legacy oversiz
     ownerDid: owner,
     clientId: 'pr3-sess-client',
     displayName: 'PR3 Sess Client',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
     allowedMemoryScopes: ['*'],
     grantedScopes: ['session:read'],
   });
@@ -182,7 +166,7 @@ test('PR3a: message-preserving sess:v2: fetch up to 16,000 chars, legacy oversiz
       content: `Filler message ${i + 2}`,
     })),
   ];
-  await store.upsertSession({
+  store.sessions.push({
     id: 'conv-12',
     title: 'Twelve Message Thread',
     summary: 'Long thread',
@@ -192,7 +176,7 @@ test('PR3a: message-preserving sess:v2: fetch up to 16,000 chars, legacy oversiz
 
   // Legacy oversized message (>16,000 chars) with needle past char 17,000
   const msgLegacy = `${'p'.repeat(17_500)}LEGACY_DEEP_MATCH${'q'.repeat(5_000)}`;
-  await store.upsertSession({
+  store.sessions.push({
     id: 'conv-legacy-big',
     title: 'Oversized Legacy Thread',
     summary: 'Oversized message',
@@ -284,7 +268,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       ownerDid: ownerA,
       clientId: 'client-a',
       displayName: 'Client A',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
+      allowedProtocols: [BRIAND_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['module:read'],
     });
@@ -292,7 +276,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       ownerDid: ownerA,
       clientId: 'client-a-second',
       displayName: 'Client A Second',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
+      allowedProtocols: [BRIAND_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['module:read'],
     });
@@ -300,7 +284,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       ownerDid: ownerB,
       clientId: 'client-b',
       displayName: 'Client B',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
+      allowedProtocols: [BRIAND_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['module:read'],
     });
@@ -448,7 +432,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
         ownerDid: ownerA,
         clientId: 'client-a',
         displayName: 'Client A',
-        allowedProtocols: [ASSISTANT_PROTOCOL_URI, shortUri, multibyteUri],
+        allowedProtocols: [BRIAND_PROTOCOL_URI, shortUri, multibyteUri],
         allowedMemoryScopes: ['*'],
         grantedScopes: ['module:read'],
       });
@@ -464,7 +448,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
         ownerDid: ownerA,
         clientId: 'client-a',
         displayName: 'Client A',
-        allowedProtocols: [ASSISTANT_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
+        allowedProtocols: [BRIAND_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
         allowedMemoryScopes: ['*'],
         grantedScopes: ['module:read'],
       });
@@ -508,7 +492,7 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
     ownerDid: owner,
     clientId: 'pr3-f9-client',
     displayName: 'PR3 F9 Client',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI, col],
+    allowedProtocols: [BRIAND_PROTOCOL_URI, col],
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'module:read', 'session:read'],
   });
@@ -619,7 +603,7 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
       ownerDid: owner,
       clientId: 'pr3-f9-full',
       displayName: 'PR3 F9 Full',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI, ...cols4],
+      allowedProtocols: [BRIAND_PROTOCOL_URI, ...cols4],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'module:read', 'session:read'],
     });
@@ -690,7 +674,7 @@ test('PR3a Finding #10: slow or throwing liveModuleScopes() stays bounded by sea
     ownerDid: owner,
     clientId: 'pr3-f10-client',
     displayName: 'PR3 F10 Client',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'module:read'],
   });
@@ -724,7 +708,7 @@ test('PR3a Finding #10: slow or throwing liveModuleScopes() stays bounded by sea
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
       store: makeStore(async () => {
         await new Promise(r => setTimeout(r, 250));
-        return [ASSISTANT_PROTOCOL_URI];
+        return [BRIAND_PROTOCOL_URI];
       }),
       background: fakeBackground,
       siteOrigin: 'https://briand.app',
@@ -768,14 +752,23 @@ test('PR3a Finding #11: ID-less conversation_sync messages and legacy ID-less se
     ownerDid: owner,
     clientId: 'pr3-f11-client',
     displayName: 'PR3 F11 Client',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
     allowedMemoryScopes: ['*'],
     grantedScopes: ['conversation:sync', 'session:read'],
   });
   const store = new InMemoryMcpStore();
+  const bg = createStubBackgroundWorkspace({
+    onSubmit: (_job, input, dup) => {
+      if (!dup) {
+        const session = (input as { session: Omit<(typeof store.sessions)[number], 'updatedAt'> }).session;
+        store.sessions.push({ ...session, updatedAt: new Date().toISOString() });
+      }
+    },
+  });
   const mcp = new MemoryMcpServer({
     ownerDid: owner,
     connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
+    background: bg.workspace,
     store,
     siteOrigin: 'https://briand.app',
   });
@@ -812,7 +805,7 @@ test('PR3a Finding #11: ID-less conversation_sync messages and legacy ID-less se
     assert.ok(f1.text.includes('ZEPPELIN_NEEDLE_ONE'));
 
     // 2. Legacy session with ID-less messages and no logicalId round-trips via idx:0 fallback
-    await store.upsertSession({
+    store.sessions.push({
       id: 'legacy-no-id',
       title: 'Legacy No-ID Thread',
       summary: 'Old thread',
@@ -841,6 +834,7 @@ test('PR3a Finding #11: ID-less conversation_sync messages and legacy ID-less se
     assert.equal(f2.metadata.messageId, undefined);
     assert.ok(f2.text.includes('DIRIGIBLE_IDX_ZERO'));
   } finally {
+    bg.close();
     issuer.close();
   }
 });

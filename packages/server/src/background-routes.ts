@@ -8,7 +8,6 @@ import type { ChangeFeed } from './change-feed.js';
 import type { InferenceAuth } from './inference-auth.js';
 import { TurnError } from './http-error.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
-import { sourceArchiveZip } from './zip-archive.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import type { WebPushService } from './web-push.js';
 import { ROUTINE_CADENCES, ROUTINE_KINDS } from '@briand/shared/routines';
@@ -219,69 +218,6 @@ export function createBackgroundRouter(options: {
       throw error;
     }
   });
-  router.get('/jobs/:id/module-proposal', (req, res) => {
-    res.json(workspace.getModuleProposal(owner(req), string(req.params.id, 'job ID')));
-  });
-  router.post('/jobs/:id/module-proposal/decide', async (req, res) => {
-    exact(req.body, [
-      'proposalId',
-      'revision',
-      'proposalHash',
-      'contractHash',
-      'action',
-      'draft',
-      'existingModuleUri',
-      'importedBundleHash',
-      'requestAccess',
-    ]);
-    const action = req.body.action;
-    if (
-      !['reserve_import', 'approve_imported', 'bump_version', 'edit', 'use_existing', 'cancel'].includes(String(action))
-    ) {
-      throw new TurnError(400, 'Choose a valid collection proposal decision.');
-    }
-    if (!Number.isInteger(req.body.revision) || req.body.revision < 1 || req.body.revision > 100) {
-      throw new TurnError(400, 'Invalid proposal revision.');
-    }
-    const proposalId = string(req.body.proposalId, 'proposal ID', 120);
-    const proposalHash = string(req.body.proposalHash, 'proposal hash', 128);
-    const contractHash = string(req.body.contractHash, 'contract hash', 128);
-    if (!/^[a-f0-9]{64}$/.test(proposalHash) || !/^[a-f0-9]{64}$/.test(contractHash)) {
-      throw new TurnError(400, 'Invalid proposal fingerprint.');
-    }
-    if (
-      req.body.existingModuleUri !== undefined &&
-      (typeof req.body.existingModuleUri !== 'string' || req.body.existingModuleUri.length > 2048)
-    ) {
-      throw new TurnError(400, 'Invalid existing collection URI.');
-    }
-    if (
-      req.body.importedBundleHash !== undefined &&
-      (typeof req.body.importedBundleHash !== 'string' || !/^[a-f0-9]{64}$/.test(req.body.importedBundleHash))
-    ) {
-      throw new TurnError(400, 'Invalid imported bundle hash.');
-    }
-    if (req.body.draft !== undefined) {
-      if (!isRecord(req.body.draft) || Buffer.byteLength(JSON.stringify(req.body.draft), 'utf8') > 131_072) {
-        throw new TurnError(400, 'Collection draft must be a bounded JSON object.');
-      }
-    }
-    if (req.body.requestAccess !== undefined && typeof req.body.requestAccess !== 'boolean') {
-      throw new TurnError(400, 'requestAccess must be a boolean.');
-    }
-    const job = await workspace.decideModuleProposal(owner(req), string(req.params.id, 'job ID'), {
-      proposalId,
-      revision: req.body.revision,
-      proposalHash,
-      contractHash,
-      action,
-      ...(req.body.draft !== undefined ? { draft: req.body.draft } : {}),
-      ...(req.body.existingModuleUri !== undefined ? { existingModuleUri: req.body.existingModuleUri } : {}),
-      ...(req.body.importedBundleHash !== undefined ? { importedBundleHash: req.body.importedBundleHash } : {}),
-      ...(req.body.requestAccess !== undefined ? { requestAccess: req.body.requestAccess } : {}),
-    });
-    res.status(200).json({ job });
-  });
   router.post('/directory/notify', (req, res) => {
     workspace.notifyDirectoryChanged(owner(req));
     res.json({ ok: true });
@@ -304,7 +240,7 @@ export function createBackgroundRouter(options: {
           /* Best-effort schedule backfill for existing sessions. */
         }
       }
-      res.json({ ...status, moduleAuthoring: workspace.moduleAuthoringMode });
+      res.json(status);
     } catch (error) {
       // A valid Briand login can have no worker copy yet. New clients represent
       // that setup state explicitly; preserve the older client's 401 contract.
@@ -314,7 +250,7 @@ export function createBackgroundRouter(options: {
           (error as { code?: string }).code ?? '',
         )
       ) {
-        res.json({ ready: false, modules: [], moduleAuthoring: workspace.moduleAuthoringMode });
+        res.json({ ready: false, modules: [] });
         return;
       }
       throw error;
@@ -463,23 +399,13 @@ export function createBackgroundRouter(options: {
       ),
     });
   });
-  router.post('/reviews/:id', async (req, res) => {
-    exact(req.body, ['verdict', 'data', 'requestId', 'recordId', 'parentContextId', 'fileLinks']);
-    const { requestId, ...decision } = req.body;
-    const [review] = await workspace.decideReviews(
-      owner(req),
-      [reviewDecision({ ...decision, reviewId: req.params.id })],
-      string(requestId, 'request ID', 160),
-    );
-    res.json({ review });
-  });
   router.get('/apps', async (req, res) => res.json(await workspace.apps(owner(req))));
   router.delete('/apps/:id', async (req, res) => {
     res.json(await workspace.deleteApp(owner(req), string(req.params.id, 'app ID')));
   });
   router.get('/apps/:id/versions', async (req, res) => {
     const versions = await workspace.microapps.versions(owner(req), string(req.params.id, 'app ID'));
-    res.json({ versions: versions.map(({ sourceArchive: _archive, source: _source, ...version }) => version) });
+    res.json({ versions: versions.map(({ source: _source, ...version }) => version) });
   });
   router.get('/apps/:id/versions/:version/artifact', async (req, res) => {
     const artifact = await workspace.microapps.artifact(
@@ -487,67 +413,22 @@ export function createBackgroundRouter(options: {
       string(req.params.id, 'app ID'),
       string(req.params.version, 'version ID'),
     );
-    const { sourceArchive: _source, ...response } = artifact;
     if (req.query.preview === '1') {
       // In-app previews render builder-captured screenshots and only need manifest.json
       // for external-service disclosure.
-      res.json({ ...response, files: response.files.filter(file => file.path === 'manifest.json') });
-    } else res.json(response);
+      res.json({ ...artifact, files: artifact.files.filter(file => file.path === 'manifest.json') });
+    } else res.json(artifact);
   });
   router.get('/apps/:id/versions/:version/source.zip', async (req, res) => {
-    const versions = await workspace.microapps.versions(owner(req), string(req.params.id, 'app ID'));
-    const version = versions.find(version => version.versionId === req.params.version);
-    if (!version) throw new TurnError(404, 'App version not found.');
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${version.appId}-${version.versionId}.zip"`);
-    res.send(sourceArchiveZip(version.sourceArchive));
-  });
-  router.post('/apps/:id/refresh-schedule', async (req, res) => {
-    exact(req.body, ['intervalMinutes', 'enabled']);
-    const appId = string(req.params.id, 'app ID');
-    const app = (await workspace.apps(owner(req))).apps.find(app => app.appId === appId);
-    if (!app) throw new TurnError(404, 'App not found.');
-    if (!app.manifest.dataSources.length) {
-      throw new TurnError(
-        400,
-        'This app reads current wallet records directly and has no cached public sources to refresh.',
-      );
-    }
-    if (
-      !Number.isInteger(req.body.intervalMinutes) ||
-      req.body.intervalMinutes < 5 ||
-      req.body.intervalMinutes > 10080 ||
-      typeof req.body.enabled !== 'boolean'
-    )
-      throw new TurnError(400, 'Choose a refresh interval between five minutes and one week.');
-    const schedule = workspace.coordinator.jobs.upsertSchedule({
-      ownerDid: owner(req),
-      id: workspace.appRefreshScheduleId(owner(req), appId),
-      kind: 'apps.refresh',
-      title: `Refresh ${app.name}`,
-      input: { appId },
-      intervalMs: req.body.intervalMinutes * 60_000,
-      enabled: req.body.enabled,
-    });
-    res.json({ schedule });
-  });
-  router.get('/apps/:id/refresh-schedule', async (req, res) => {
-    const appId = string(req.params.id, 'app ID');
-    res.json({ schedule: workspace.appRefreshSchedule(owner(req), appId) });
-  });
-  router.post('/suggestions/:id/dismiss', async (req, res) => {
-    exact(req.body, ['requestId']);
-    await workspace.dismissSuggestion(
+    const exported = await workspace.microapps.exportAppSourceZip(
       owner(req),
-      string(req.params.id, 'suggestion ID'),
-      string(req.body.requestId, 'request ID', 160),
+      string(req.params.id, 'app ID'),
+      string(req.params.version, 'version ID'),
     );
-    res.json({ ok: true });
-  });
-  router.get('/schedules', (req, res) => res.json({ schedules: workspace.coordinator.jobs.listSchedules(owner(req)) }));
-  router.delete('/schedules/:id', (req, res) => {
-    workspace.coordinator.jobs.deleteSchedule(owner(req), string(req.params.id, 'schedule ID'));
-    res.json({ ok: true });
+    if (!exported) throw new TurnError(404, 'App version not found.');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.send(exported.zip);
   });
   router.get('/memory/dream', async (req, res) => {
     res.json(await workspace.memoryDream.getOverview(owner(req)));

@@ -12,18 +12,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
-import {
-  normalizeMemoryRecord,
-  recallMemoriesDetailed,
-  sanitizeMemoryEntities,
-  type MemoryRecord,
-} from '@briand/shared/memory';
 import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import { computeNextRoutineRunMs } from '@briand/shared/routines';
 import { MemorySemanticIndex } from './memory-embeddings.js';
-import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { buildVapidAuthorizationHeader, encryptWebPushPayload, resolveVapidKeys, WebPushService } from './web-push.js';
 import { BackgroundJobLedger } from './background-jobs.js';
@@ -96,33 +90,6 @@ test('#2: summarizeRecordForEmbedding, fuseRecordRankings, rankItems, and entity
     data: { title: 'Creds', body: 'sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456' },
   });
   assert.equal(leakedSummary, '');
-
-  // Entity sanitization and recall boost
-  assert.deepEqual(
-    sanitizeMemoryEntities(['Person:Sarah', '  place:Miami  ', 'person:sarah', 'sk-proj-1234567890abcdefghijklmnop']),
-    ['person:sarah', 'place:miami'],
-  );
-  const memories: MemoryRecord[] = [
-    normalizeMemoryRecord({
-      id: 'm-sarah',
-      content: 'Prefers Friday catch-ups at quiet cafes.',
-      category: 'fact',
-      kind: 'fact',
-      status: 'confirmed',
-      entities: ['person:sarah', 'place:miami'],
-      updatedAt: '2026-12-01T00:00:00Z',
-    }),
-    normalizeMemoryRecord({
-      id: 'm-other',
-      content: 'Likes sailing on weekends.',
-      category: 'fact',
-      kind: 'fact',
-      status: 'confirmed',
-      updatedAt: '2026-12-01T00:00:00Z',
-    }),
-  ];
-  const recalled = recallMemoriesDetailed('Prep for Sarah', memories, 5, { nowIso: '2026-12-21T16:00:00Z' });
-  assert.equal(recalled.memories[0]?.id, 'm-sarah');
 
   // RRF blending
   const rows = [
@@ -207,7 +174,7 @@ test('#2: MCP record_search enforces temporal bounds over semantic hits and unif
   const entry = await createDefaultLocalConnectorEntry({
     ownerDid,
     clientId: 'sem-mcp-client',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI, EVENTS_URI, BOOKMARKS_URI, FILES_PROTOCOL_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI, EVENTS_URI, BOOKMARKS_URI, FILES_PROTOCOL_URI],
   });
   const store = new InMemoryMcpStore({
     moduleRecords: [
@@ -803,7 +770,7 @@ test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB coll
     listingChanges: { emit() {} },
     capture: {
       records: async (_owner: string, module: string, path: string) => {
-        if (module === ASSISTANT_PROTOCOL_URI && path === 'memory') return memoryRows;
+        if (module === BRIAND_PROTOCOL_URI && path === 'memory') return memoryRows;
         if (module === EVENTS_URI && path === 'event') return eventRows;
         return [];
       },

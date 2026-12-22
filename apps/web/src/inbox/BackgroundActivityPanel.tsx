@@ -3,15 +3,11 @@ import { ArrowLeft, Check, Clock, ExternalLink, Flag, LoaderCircle, RefreshCw, S
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobStatus } from '@briand/shared/background-jobs';
 import { ApiError, type Memory } from '../api';
-import type { ServerStagedConnectorProposal } from '../approval-service';
 import { backgroundApi, browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { verifiedDomainLabel } from '../connectors/connector-helpers';
 import { useBackgroundJobs } from '../use-background-jobs';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
-import { ModuleProposalCard } from '../data/ModuleProposalCard';
 import TurnPlanCard, { jobPlanPreview } from '../chat/TurnPlanCard';
-import { jobModuleProposal } from '@briand/shared/module-proposal';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
 import { AppBuildCard } from '../apps/ContextApp';
 import { BriandMark } from '../shared/BriandMark';
@@ -33,12 +29,46 @@ interface ReceiptDetailResponse {
   };
 }
 
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
 function summarizeRecordFields(value: Record<string, unknown> | null | undefined): Array<[string, string]> {
   if (!value || typeof value !== 'object') return [];
   return Object.entries(value)
     .filter(([, v]) => v !== undefined)
     .slice(0, 14)
     .map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]);
+}
+
+function receiptSummary(receipt: CaptureReceipt) {
+  const isDelete = receipt.operation === 'delete' || receipt.after === null;
+  const display = isObject(receipt.after) ? receipt.after : isObject(receipt.before) ? receipt.before : undefined;
+  return {
+    isDelete,
+    title: display
+      ? String(display.title ?? display.name ?? display.symbol ?? display.label ?? 'Saved item')
+      : 'Saved item',
+    statusLabel: receipt.undoneAt ? 'Undone' : isDelete ? 'Removed' : receipt.before ? 'Updated' : 'Saved',
+  };
+}
+
+function ReceiptFieldSection({ heading, data, emptyText }: { heading: string; data: unknown; emptyText: string }) {
+  return (
+    <div>
+      <strong>{heading}</strong>
+      {isObject(data) ? (
+        <ul>
+          {summarizeRecordFields(data).map(([k, v]) => (
+            <li key={k}>
+              <code>{k}</code>: {v}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="field-hint">{emptyText}</p>
+      )}
+    </div>
+  );
 }
 
 const labels: Record<BackgroundJobStatus, string> = {
@@ -51,8 +81,6 @@ const labels: Record<BackgroundJobStatus, string> = {
   failed: 'Needs attention',
   cancelled: 'Cancelled',
 };
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const stageLabel = (stage: string) => stage.replace(/[_.-]/g, ' ').replace(/^./, char => char.toUpperCase());
 export default function BackgroundActivityPanel({
   initializing = false,
@@ -67,9 +95,6 @@ export default function BackgroundActivityPanel({
   memories = [],
   onConfirmMemory,
   onDismissMemory,
-  connectorProposals = [],
-  onConfirmConnectorProposal,
-  onDismissConnectorProposal,
   jobId,
   receiptId,
 }: {
@@ -85,10 +110,6 @@ export default function BackgroundActivityPanel({
   /** Suggested memories awaiting a decision. */ memories?: Memory[];
   onConfirmMemory?(memory: Memory): Promise<void>;
   onDismissMemory?(memory: Memory): Promise<void>;
-  /** Server-staged memory proposals from connected MCP tools (`memory:propose`). */
-  connectorProposals?: ServerStagedConnectorProposal[];
-  onConfirmConnectorProposal?(proposal: ServerStagedConnectorProposal): Promise<void>;
-  onDismissConnectorProposal?(proposal: ServerStagedConnectorProposal): Promise<void>;
   jobId?: string;
   receiptId?: string;
 }) {
@@ -201,7 +222,7 @@ export default function BackgroundActivityPanel({
     !reviews.some(review => review.jobId === job.id);
   const actionable = jobId ? [] : jobs.filter(waiting);
   const isPlumbingJob = (job: BackgroundJob) =>
-    ['assistant.turn', 'capture.records', 'apps.suggest', 'memory.dream'].includes(job.kind) &&
+    ['assistant.turn', 'capture.records', 'memory.dream'].includes(job.kind) &&
     (job.status === 'succeeded' || job.status === 'cancelled');
   const recentAll = jobId
     ? jobs
@@ -219,8 +240,6 @@ export default function BackgroundActivityPanel({
       return <AppBuildCard key={job.id} owner={ownerDid} jobId={job.id} jobs={jobs} reload={reload} />;
     }
     if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} onChange={reload} />;
-    if (job.status === 'waiting_review' && jobModuleProposal(job))
-      return <ModuleProposalCard key={job.id} job={job} onChange={reload} />;
     if (jobPlanPreview(job)) return <TurnPlanCard key={job.id} job={job} onChanged={reload} />;
     if (jobId && ['queued', 'running', 'succeeded', 'cancelled'].includes(job.status)) {
       const complete = job.status === 'succeeded';
@@ -358,11 +377,7 @@ export default function BackgroundActivityPanel({
     const detail = receiptDetail;
     const rec = detail?.receipt;
     const live = detail?.live;
-    const isDelete = rec ? rec.operation === 'delete' || rec.after === null : false;
-    const display = rec && (isObject(rec.after) ? rec.after : isObject(rec.before) ? rec.before : undefined);
-    const title = display
-      ? String(display.title ?? display.name ?? display.symbol ?? display.label ?? 'Saved item')
-      : 'Saved item';
+    const summary = rec ? receiptSummary(rec) : null;
     return (
       <section className="background-page" aria-label="Save receipt">
         <header className="background-heading">
@@ -395,13 +410,11 @@ export default function BackgroundActivityPanel({
             </button>
           </div>
         )}
-        {rec && live && (
+        {rec && live && summary && (
           <article className="capture-review-card" data-testid="receipt-detail">
             <div>
-              <span className="background-status">
-                {rec.undoneAt ? 'Undone' : isDelete ? 'Removed' : rec.before ? 'Updated' : 'Saved'}
-              </span>
-              <h2>{title}</h2>
+              <span className="background-status">{summary.statusLabel}</span>
+              <h2>{summary.title}</h2>
               <p className="field-hint">
                 {new Date(rec.createdAt).toLocaleString()}
                 {rec.undoneAt ? ` · Undone ${new Date(rec.undoneAt).toLocaleString()}` : ''}
@@ -411,48 +424,17 @@ export default function BackgroundActivityPanel({
                 data-testid="receipt-comparison"
                 style={{ display: 'grid', gap: '0.75rem', marginTop: '0.75rem' }}
               >
-                <div>
-                  <strong>Before this save</strong>
-                  {isObject(rec.before) ? (
-                    <ul>
-                      {summarizeRecordFields(rec.before).map(([k, v]) => (
-                        <li key={k}>
-                          <code>{k}</code>: {v}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="field-hint">New record (did not exist before).</p>
-                  )}
-                </div>
-                <div>
-                  <strong>Saved values</strong>
-                  {isObject(rec.after) ? (
-                    <ul>
-                      {summarizeRecordFields(rec.after).map(([k, v]) => (
-                        <li key={k}>
-                          <code>{k}</code>: {v}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="field-hint">Record was removed.</p>
-                  )}
-                </div>
-                <div>
-                  <strong>Current live record</strong>
-                  {live.existsNow && isObject(live.currentData) ? (
-                    <ul>
-                      {summarizeRecordFields(live.currentData).map(([k, v]) => (
-                        <li key={k}>
-                          <code>{k}</code>: {v}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="field-hint">Not currently present in this collection.</p>
-                  )}
-                </div>
+                <ReceiptFieldSection
+                  heading="Before this save"
+                  data={rec.before}
+                  emptyText="New record (did not exist before)."
+                />
+                <ReceiptFieldSection heading="Saved values" data={rec.after} emptyText="Record was removed." />
+                <ReceiptFieldSection
+                  heading="Current live record"
+                  data={live.existsNow ? live.currentData : undefined}
+                  emptyText="Not currently present in this collection."
+                />
               </div>
               {live.changedSinceSave && !rec.undoneAt && (
                 <p className="inline-warning" role="status" data-testid="receipt-changed-warning">
@@ -483,7 +465,7 @@ export default function BackgroundActivityPanel({
                   }
                 >
                   {busy === rec.operationId ? <LoaderCircle size={14} className="spin" /> : null}
-                  {isDelete ? 'Confirm restore' : 'Confirm undo'}
+                  {summary.isDelete ? 'Confirm restore' : 'Confirm undo'}
                 </button>
               )}
               <button className="button secondary" onClick={onBack}>
@@ -503,7 +485,7 @@ export default function BackgroundActivityPanel({
     !actionable.length &&
     !recentVisible.length &&
     !jobError &&
-    (!!jobId || (!reviews.length && !memories.length && !connectorProposals.length));
+    (!!jobId || (!reviews.length && !memories.length));
   return (
     <section className="background-page" aria-label="Background activity">
       <header className="background-heading">
@@ -566,58 +548,12 @@ export default function BackgroundActivityPanel({
               <p>{jobId ? 'Loading request…' : 'Loading your inbox…'}</p>
             </div>
           )}
-          {(reviews.length > 0 || (!jobId && (memories.length > 0 || connectorProposals.length > 0))) && (
+          {(reviews.length > 0 || (!jobId && memories.length > 0)) && (
             <section className="review-section">
               <h2>Needs your review</h2>
               {reviewRequests(reviews).map(group => (
                 <ReviewRequest key={group[0].jobId} reviews={group} onDecided={decided} />
               ))}
-              {!jobId &&
-                connectorProposals.map(proposal => {
-                  const domain = verifiedDomainLabel(proposal.memory.provenance?.verifiedOrigin);
-                  const toolName =
-                    proposal.memory.provenance?.displayName || proposal.memory.provenance?.clientId || 'Connected tool';
-                  return (
-                    <article
-                      className="capture-review-card"
-                      key={proposal.proposalId}
-                      data-testid={`inbox-connector-proposal-${proposal.proposalId}`}
-                    >
-                      <div>
-                        <span className="background-status">
-                          {domain
-                            ? `Suggested memory · ${toolName} (${domain})`
-                            : `Suggested memory · ${toolName} (unverified)`}
-                        </span>
-                        <p>{proposal.memory.content}</p>
-                      </div>
-                      <div className="review-actions">
-                        <button
-                          className="button primary"
-                          disabled={!!busy}
-                          onClick={() =>
-                            void act(proposal.proposalId, async () => {
-                              await onConfirmConnectorProposal?.(proposal);
-                            })
-                          }
-                        >
-                          Confirm
-                        </button>
-                        <button
-                          className="button secondary"
-                          disabled={!!busy}
-                          onClick={() =>
-                            void act(proposal.proposalId, async () => {
-                              await onDismissConnectorProposal?.(proposal);
-                            })
-                          }
-                        >
-                          Dismiss
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
               {!jobId &&
                 memories.map(memory => (
                   <article className="capture-review-card" key={memory.id}>
@@ -678,23 +614,13 @@ export default function BackgroundActivityPanel({
               <summary>Recently saved ({receipts.slice(0, 30).length})</summary>
               <div className="background-job-list">
                 {receipts.slice(0, 30).map(receipt => {
-                  const isDelete = receipt.operation === 'delete' || receipt.after === null;
-                  const display = isObject(receipt.after)
-                    ? receipt.after
-                    : isObject(receipt.before)
-                      ? receipt.before
-                      : undefined;
+                  const { isDelete, title, statusLabel } = receiptSummary(receipt);
                   return (
                     <article className="background-job" key={receipt.operationId}>
                       <div className="job-description">
-                        <h3>
-                          {display
-                            ? String(display.title ?? display.name ?? display.symbol ?? display.label ?? 'Saved item')
-                            : 'Saved item'}
-                        </h3>
+                        <h3>{title}</h3>
                         <p>
-                          {receipt.undoneAt ? 'Undone' : isDelete ? 'Removed' : receipt.before ? 'Updated' : 'Saved'} ·{' '}
-                          {new Date(receipt.createdAt).toLocaleString()}
+                          {statusLabel} · {new Date(receipt.createdAt).toLocaleString()}
                         </p>
                       </div>
                       {!receipt.undoneAt && (

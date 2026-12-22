@@ -2,7 +2,7 @@
  * Shared Unicode-aware token-AND search matching used across background records,
  * delegated DWN record scans, session search, and MCP search projections.
  */
-export function tokenizeSearchQuery(query: string): string[] {
+function tokenizeSearchQuery(query: string): string[] {
   const trimmed = String(query ?? '')
     .trim()
     .toLowerCase();

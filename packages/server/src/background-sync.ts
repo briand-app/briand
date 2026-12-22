@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import { normalizeMemoryRecord } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
-import type { McpSessionRecord } from './mcp/mcp-server.js';
+import { suppressedDigestsFromPurgeRows } from './memory.js';
+import type { McpSessionRecord } from './mcp/server/index.js';
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 export class BackgroundSyncService {
@@ -49,12 +49,7 @@ export class BackgroundSyncService {
         if (this.workspace.coordinator.jobs.isForgottenSource(owner, convRef)) {
           return { result: { status: 'source-forgotten' } };
         }
-        const conversations = await this.workspace.capture.records(
-          owner,
-          ASSISTANT_PROTOCOL_URI,
-          'conversation',
-          context,
-        );
+        const conversations = await this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'conversation', context);
         const actor = context.lease.job.origin?.actorId;
         const matched = conversations.find(
           c =>
@@ -62,15 +57,8 @@ export class BackgroundSyncService {
             (c.data.externalId === convRef && (!c.data.externalActorId || !actor || c.data.externalActorId === actor)),
         );
         if (matched) {
-          const purges = await this.workspace.capture.records(owner, DATA_PROTOCOL_URI, 'purge', context);
-          const suppressed = new Set(
-            purges
-              .flatMap(r => [
-                r.data.targetDigest,
-                ...(Array.isArray(r.data.cascadedDigests) ? r.data.cascadedDigests : []),
-              ])
-              .filter((v): v is string => typeof v === 'string'),
-          );
+          const purges = await this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context);
+          const suppressed = suppressedDigestsFromPurgeRows(purges);
           if (suppressed.has(await purgeTargetDigest('conversation', matched.id))) {
             return { result: { status: 'source-forgotten' } };
           }
@@ -108,7 +96,7 @@ export class BackgroundSyncService {
       owner,
       {
         operation: 'commit',
-        module: ASSISTANT_PROTOCOL_URI,
+        module: BRIAND_PROTOCOL_URI,
         path: 'memory',
         operationId: `${context.lease.job.id}:memory`,
         data,
@@ -171,7 +159,7 @@ export class BackgroundSyncService {
     if (!checkpoint.conversationId) {
       const allConversations = await this.workspace.capture.records(
         owner,
-        ASSISTANT_PROTOCOL_URI,
+        BRIAND_PROTOCOL_URI,
         'conversation',
         context,
       );
@@ -196,7 +184,7 @@ export class BackgroundSyncService {
           owner,
           {
             operation: 'commit',
-            module: ASSISTANT_PROTOCOL_URI,
+            module: BRIAND_PROTOCOL_URI,
             path: 'conversation',
             operationId: `external-conversation:${key}`,
             data: {
@@ -219,23 +207,16 @@ export class BackgroundSyncService {
     }
     const parent = await this.workspace.data(
       owner,
-      { operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', recordId: checkpoint.conversationId },
+      { operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'conversation', recordId: checkpoint.conversationId },
       context,
     );
-    const purges = await this.workspace.capture.records(owner, DATA_PROTOCOL_URI, 'purge', context);
-    const suppressed = new Set(
-      purges
-        .flatMap(record => [
-          record.data.targetDigest,
-          ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : []),
-        ])
-        .filter((value): value is string => typeof value === 'string'),
-    );
+    const purges = await this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context);
+    const suppressed = suppressedDigestsFromPurgeRows(purges);
     if (!parent.records?.length || suppressed.has(await purgeTargetDigest('conversation', checkpoint.conversationId)))
       return {
         result: { status: 'source-forgotten', addedMessages: 0, acceptedCount: 0, duplicateCount: 0, omittedCount },
       };
-    const existing = (await this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message', context)).filter(
+    const existing = (await this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'message', context)).filter(
       record => record.data.conversationId === checkpoint.conversationId,
     );
     const seenLogicalIds = new Set<string>();
@@ -279,7 +260,7 @@ export class BackgroundSyncService {
           owner,
           {
             operation: 'commit',
-            module: ASSISTANT_PROTOCOL_URI,
+            module: BRIAND_PROTOCOL_URI,
             path: 'message',
             operationId,
             data,

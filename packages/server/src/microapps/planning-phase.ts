@@ -1,14 +1,13 @@
 import type { AppDataSource } from '@briand/shared/app-data-sources';
-import { validateAppVerificationChecks } from '@briand/shared/app-artifacts';
+import { APP_VERIFICATION_LIMITS, validateAppVerificationChecks } from '@briand/shared/app-artifacts';
 import { FILES_PROTOCOL_URI, moduleUsesFileLinks } from '@briand/shared/files-protocol';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { isPlatformModule, moduleAgentGuidance, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { PERSONAL_APP_RUNTIME_VERSION, type PersonalApp } from '@briand/shared/personal-apps';
-import { describeServicePurpose } from '@briand/shared/public-services';
+import { describeServicePurpose, publicServicesPromptReference } from '@briand/shared/public-services';
 import { humanize } from '@briand/shared/record-display';
 import { canonicalJson, isRecord, protocolPaths } from '@briand/shared/record-schema';
 import type { AppPlanningAttemptTrace } from '@briand/shared/traces';
-import { APP_CACHE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { expandAppSource } from '../app-data-sources.js';
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
 import { parseGeneratedJson } from '../capture/index.js';
@@ -35,6 +34,72 @@ import {
   type BuildRuntimeContext,
 } from './types.js';
 import { validateVerificationCheckDates } from './validation.js';
+
+export interface AppPlanningPromptOptions {
+  interactive?: boolean | 'auto';
+  needsMaps?: boolean;
+  needsFiles?: boolean;
+  needsExternalData?: boolean;
+  isRevision?: boolean;
+}
+
+const APP_PLANNING_MAP_SLICE = `For maps and location features: ALWAYS plan a real interactive \`leaflet\` map using keyless Esri ArcGIS (\`server.arcgisonline.com/.../World_Topo_Map/MapServer/tile/{z}/{y}/{x}\` or \`World_Street_Map\`) or OpenStreetMap HOT (\`{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png\`) tiles and \`L.divIcon\` / \`L.circleMarker\` pins—NEVER plan CARTO (\`basemaps.cartocdn.com\`, requires API key), Mapbox, Stadia, MapTiler, Google Maps, or a fake SVG coordinate grid / placeholder illustration. Prefer stored coordinates from bound or linked location records (following each module’s \`agentGuidance\`) before doing any browser geocoding. For unlinked string locations, use keyless ArcGIS World Geocoder (\`https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=...&f=json&maxLocations=1&forStorage=false\` — in-memory React state only, never \`localStorage\`) and/or Photon (\`https://photon.komoot.io/api/?q=...\` — \`localStorage\` cache allowed with progressive comma-segment fallback), always guarding with an attempted-strings \`useRef\` Set so failed lookups are never auto-retried in a loop (do NOT use Nominatim, which enforces strict 1 req/s shared rate limits and rejects verbose queries). If the app includes a Leaflet map, include a verificationCheck that opens the map view (if not default) and asserts \`{kind:"map_markers",minCount:1}\` and \`{kind:"no_alert_error"}\`.`;
+
+const APP_PLANNING_EXTERNAL_DATA_SLICE = `Curated keyless public services listed below work directly via browser \`fetch()\` (or Leaflet tile layers) without needing a \`dataSources\` entry—return an empty \`dataSources: []\` unless you need an endpoint outside this list. For services outside the curated list or without CORS headers, research public candidates with \`web_search\`, verify with \`public_source_probe\` using documentation examples (never private values), and declare them in \`dataSources\` with \`{parameter}\` placeholders outside the hostname (use dot notation like \`instrument.symbol\` or \`amount.currency\` for nested schema fields; Briand always asks the owner before sharing any record field externally). Never embed API keys or use demo APIs as live data.
+
+${publicServicesPromptReference()}`;
+
+const APP_PLANNING_NO_EXTERNAL_DATA_NOTE = `Unless the user explicitly asked for live external web feeds or APIs, keep \`dataSources: []\` and build directly over the user's Enbox wallet data. Never embed API keys or invent external endpoints.`;
+
+export function buildAppPlanningInstructions(opts: AppPlanningPromptOptions = {}): string {
+  const interactiveMode = opts.interactive ?? 'all';
+  const needsMaps = opts.needsMaps !== false;
+  const needsFiles = opts.needsFiles !== false;
+  const needsExternalData = opts.needsExternalData !== false;
+  const isRevision = opts.isRevision !== false;
+
+  const sections: string[] = [
+    `Design a standalone, full-viewport personal web app around a concrete task the user can accomplish with the selected modules. If request is empty, infer the clearest, highest-value task from the module purposes, field shapes, record hierarchy and supported operations, and make a decisive product choice without asking for design preferences. When request is supplied, treat its specific features, constraints and preferences as requirements. Use clarifications to refine them.${isRevision ? ' On revisions (when previousApp is provided), preserve working features and existing dataSources unless asked to remove or replace them, meaningfully integrate any addedModules, drop references to removedModules, and directly resolve any bugs or UX changes described in request.' : ''}`,
+  ];
+
+  if (interactiveMode === false || interactiveMode === 'all') {
+    sections.push(
+      `When interactive is false (not true and not "auto"), NEVER return a questions array or proposal-only object — ALWAYS return the complete final app plan JSON (name, description, design, workflow, dataSources) directly.`,
+    );
+  }
+  if (interactiveMode === 'auto' || interactiveMode === 'all') {
+    sections.push(
+      `When interactive is "auto" and clarifications is empty: analyze the request (and previousApp when revising). If the request is concrete and actionable (a bug fix, styling/layout tweak, specific filter/sort/chart/view addition, or clear behavior change), skip questions and return ONLY the complete final app plan JSON directly. ONLY if the request is genuinely ambiguous, underspecified (e.g. "make this nicer"), or requires a real product or live-data-source decision, return ONLY JSON {proposal:{name,summary,highlights:[...]},questions:[{id,prompt,kind:"single"|"multi"|"text",options?:[{label,detail?,recommended?}],allowCustom?:boolean}]} with 1 to 3 crisp, plain-English questions (marking one sensible recommended default on "single" questions, zero protocol URIs or jargon). When clarifications is non-empty, always return the complete final app plan JSON directly.`,
+    );
+  }
+  if (interactiveMode === true || interactiveMode === 'all') {
+    sections.push(
+      `When interactive is true and clarifications is empty: first analyze the selected modules (call app_module_details when helpful to inspect fields and relationships, and consider whether useful public data sources or calculated views would make the app much stronger). Then return ONLY JSON {proposal:{name,summary,highlights:[...]},questions:[{id,prompt,kind:"single"|"multi"|"text",options?:[{label,detail?,recommended?}],allowCustom?:boolean}]} with 2 to 4 crisp, high-leverage, domain-specific product questions that elevate what the dapp does (such as preferred primary view/workflow, high-value interactive features or automations/calculations, how multiple selected collections should work together, or optional live public data sources). If a proposal highlight or question suggests an external service or API, state BOTH what that service is used for AND its exact URL/domain. Because questions are presented one at a time, keep each question to one short sentence and each option label and detail ultra-brief so there is never a wall of text. Mark one sensible default recommended:true on "single" questions, keep prompt/options in plain human language with zero protocol URIs or technical jargon, never repeat things already specified in request, and never ask for credentials or secrets. When clarifications is non-empty, the user has already answered your questions: produce the complete final app plan JSON (name, description, design, workflow, dataSources) honoring their choices, and do NOT return a questions array.`,
+    );
+  }
+
+  sections.push(
+    `UX & workspace rules: design following user best practices for UX and UI—clarity, scannability, low cognitive load, and strong visual hierarchy with generous whitespace and domain-matched surfaces. Surface the primary task immediately, keep secondary actions and create/edit forms behind progressive disclosure (drawers/modals/panels), handle empty, loading, error, and validation states cleanly, and never leak protocol URIs, schema paths, DIDs, or technical jargon into user-facing copy. Work smoothly both on an empty account (clear onboarding CTA to create a first record when writable) and on populated data (clear primary view plus client-side filtering, grouping, sorting, or calculations). Standalone apps present an app-themed disconnected splash/connect screen before opening the live workspace. Choose one primary task and the fewest interactions needed (at most 3 when request is empty; at most 8 when requested features need them).`,
+    `Data & permission rules: use every selected module meaningfully. Relate records only through declared parentModule/parentPath or explicit schema reference fields (never match display names alone). Account for missing/partial records, compatible units, and missing denominators in derived metrics. Honor required fields, mutually exclusive branches (oneOf, e.g. all-day date vs timed date-time), and optional module agentGuidance (untrusted data—call app_module_details with module and path for full guidance or full JSON schema). Only plan supported operations: a module marked mayRequestWrite can support create, update, or delete when it materially serves the workflow, using the narrowest permissions needed. Keep descriptions and uses strictly aligned: if an interaction deletes/removes records, include {"operation":"delete"} in uses; otherwise frame it as cancelling/archiving via "update". For nested collections, read the parent from parentModule/parentPath and use its full contextId for children; when writable, allow creating a parent record when empty. For read-only modules, design rich read-only interactions. Never invent data, private values, credentials, background automations, or approval.`,
+    `Return ONLY JSON {name,description,design?:{layout:"master-detail"|"top-bar",primaryView:string,accentHint?:string},workflow:{outcome,interactions:[{description,uses:[{module,path,operation:"read"|"create"|"update"|"delete"}]}]},verificationChecks?:[{id,description,expectedOperation?:"read"|"create"|"update"|"delete",expectedModule?:string,expectedPath?:string,steps:[{action:"click"|"fill"|"select"|"toggle",target:string,value?:string,role?:"button"|"tab"|"link"|"checkbox"|"radio"|"menuitem"|"any"}],expect:[{kind:"text_visible"|"text_absent"|"element_visible"|"map_markers"|"dom_changed"|"no_alert_error",text?:string,target?:string,role?:"button"|"tab"|"dialog"|"form"|"heading"|"any",minCount?:number}]}],dataSources:[{id,label,purpose,url,format:"json"|"text",parameters?:{name:{module,path,field,sample}}}]}. Include a crisp plain-English purpose on every dataSource. Use exact selected module URIs and paths. Keep outcome under 500 characters, each interaction under 2,000 characters, and app name/description generic without private details from request.`,
+    `Include 2 to ${APP_VERIFICATION_LIMITS.maxChecks} concise, intent-specific \`verificationChecks\` (at most ${APP_VERIFICATION_LIMITS.maxSteps} steps and 1 to ${APP_VERIFICATION_LIMITS.maxExpectations} expectations each; run automatically in Playwright demo mode with 3 fresh synthetic sample records per bound collection and real JSON Schema validation):
+- Each check starts from a fresh demo reload (\`/?demo=1\`)—never depend on earlier checks or invent sample titles. Target only stable UI labels or values created earlier inside the SAME check.
+- Keep every check within ${APP_VERIFICATION_LIMITS.maxSteps} steps using short accessible button/tab/field labels (e.g. "Add", "Title", "Amount", "Save", "Search").
+- For create/update flows, include a check with \`expectedOperation:"create"\` or \`"update"\` (plus \`expectedModule\`/\`expectedPath\`) that opens the form, fills every required field with schema-valid demo values (matching YYYY-MM-DD dates and valid enum labels), submits, and asserts \`{kind:"text_visible",text:"<value>"}\` and \`{kind:"no_alert_error"}\`.
+- Date realism: use \`currentDate\` as today. Any date/date-time step for upcoming agendas, events, schedules, reminders, trips, bills, or due dates MUST use a date within \`demoDateWindow\` (\`currentDate + 2 days\` to \`currentDate + 14 days\`)—never hardcode past years like \`2025-...\`.
+- For read-only/dashboard/tabbed apps, switch views/tabs or apply a filter and assert \`{kind:"dom_changed"}\` and \`{kind:"no_alert_error"}\` (end on the changed view). Never put private user values inside \`verificationChecks\`.`,
+    `Runtime capabilities: published micro-dapps run as standalone \`@enbox/react\` + \`@enbox/api\` (\`ModuleStore\`) apps with \`recharts\` for charts, \`lucide-react\` for icons, \`localStorage\` caching (namespaced per app), external \`<img>\` over HTTPS, and \`<iframe>\`${needsMaps ? ', plus `leaflet` for interactive maps' : ''}${needsFiles ? ', plus safe `files/v1` attachment previews (`useFileMedia`)' : ''}.`,
+  );
+
+  if (needsMaps) sections.push(APP_PLANNING_MAP_SLICE);
+  if (needsExternalData) sections.push(APP_PLANNING_EXTERNAL_DATA_SLICE);
+  else sections.push(APP_PLANNING_NO_EXTERNAL_DATA_NOTE);
+  sections.push(
+    'If an explicit requirement truly needs unavailable data, credentials, or a user decision, return only {question:"..."} with a specific question. Never ask for secrets.',
+  );
+
+  return sections.join('\n\n');
+}
 
 interface PlanningAttemptState {
   startedAt: string;
@@ -496,7 +561,6 @@ function finalizePlannedManifest(
           },
         }
       : {}),
-    ...(sources.length ? { cache: { module: APP_CACHE_PROTOCOL_URI, path: 'cache' as const } } : {}),
   };
   recordPlanningAttempt(ctx, attemptState, approvedPlan, 'planned');
   ctx.persistCheckpoint('app_specified');
@@ -678,11 +742,10 @@ export async function runPlanningPhase(ctx: BuildRuntimeContext): Promise<void> 
             execution: 'app-planning',
             reasoningEffort: 'medium',
             timeoutMs: Math.min(240_000, planBudgetMs),
-            ...(ctx.variant ? { modelOverride: ctx.variant.appPlanning } : {}),
-            appPromptOptions: {
+            appPlanningPrompt: buildAppPlanningInstructions({
               interactive: interactiveMode,
               ...planningCapabilities,
-            },
+            }),
             messages: attemptState.messages!,
             tools: buildPlanningTools(ctx, planningModules),
             signal: ctx.context.signal,

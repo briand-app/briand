@@ -5,8 +5,7 @@ import {
   scrubSecretFields,
   type MemoryRecord,
 } from '@briand/shared/memory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { captureReadablePaths, findModule, isPlatformModule } from '@briand/shared/module-directory';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { isRecord } from '@briand/shared/record-schema';
@@ -320,7 +319,7 @@ export class RoutineService {
 
       context.checkpoint('gathering_context', { routineId: routine.id });
       const nowIso = new Date(this.now()).toISOString();
-      let memoriesForPrompt: Array<{ id: string; content: string; kind?: string; entities?: string[] }> = [];
+      let memoriesForPrompt: Array<{ id: string; content: string; kind?: string }> = [];
       const collectionSnapshots: Array<{
         module: string;
         label: string;
@@ -331,10 +330,10 @@ export class RoutineService {
       try {
         const [memoryRows, purgeRows] = await Promise.all([
           this.workspace.capture
-            .records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context)
+            .records(owner, BRIAND_PROTOCOL_URI, 'memory', context)
             .catch(() => [] as BackgroundDataRecord[]),
           this.workspace.capture
-            .records(owner, DATA_PROTOCOL_URI, 'purge', context)
+            .records(owner, BRIAND_PROTOCOL_URI, 'purge', context)
             .catch(() => [] as BackgroundDataRecord[]),
         ]);
         const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
@@ -363,7 +362,6 @@ export class RoutineService {
           id: m.id,
           content: m.content,
           kind: m.kind,
-          ...(m.entities?.length ? { entities: m.entities } : {}),
         }));
 
         // Read up to MAX_ROUTINE_MODULES authorized collections within a bounded context budget.

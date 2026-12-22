@@ -3,7 +3,6 @@ import { isPlatformModule } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import type { Memory } from '../api.js';
 import { copyTextToClipboard, formatHost, formatProtocolLabel } from '../format';
-import type { ServerStagedConnectorProposal } from '../approval-service';
 
 export { copyTextToClipboard, formatProtocolLabel };
 
@@ -44,7 +43,6 @@ export interface ConnectorsApiResponse {
   connections?: Record<string, ConnectorConnectionBundle>;
   impacts?: Record<string, ConnectorReplacementImpact>;
   unreviewedProposals?: Memory[];
-  serverProposals?: ServerStagedConnectorProposal[];
 }
 
 export interface WalletEnrollSymbol {

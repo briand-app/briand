@@ -5,77 +5,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
+import { EnboxUserAgent } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
-import {
-  ConnectProvider,
-  createConnectVerificationHandshake,
-  parseWalletConnectUri,
-  postRelayHandshake,
-} from '@enbox/connect';
 import { Enbox } from '@enbox/api';
-import { AssistantProtocol, ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { createApp } from './app.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { InferenceAuth } from './inference-auth.js';
-import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { MemoryMcpServer } from './mcp/server/index.js';
 import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
-import { createStubInference, generateResult } from './test-support/background-workspace-harness.js';
 import { mintBrowserToken, startHttpServer } from './test-support/http-test-harness.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import {
+  approveWalletConnectRelay,
+  createMcpFixtureInference,
+  createStubBackgroundWorkspace,
+  postMcpRpc,
+} from './test-support/mcp-http-harness.js';
 import { MCP_TOOL_INPUT_SCHEMAS, validateMcpToolArguments } from './mcp/tool-contracts.js';
 import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { WalletTransactionStore } from './wallet-oauth/wallet-transactions.js';
 
 const TEST_MASTER_KEY = 'pr1-acceptance-master-key-minimum-32-bytes!!';
-
-async function approveWalletTransaction(
-  walletUri: string,
-  harness: PlatformAgentTestHarness,
-  ownerDid: Awaited<ReturnType<PlatformAgentTestHarness['createIdentity']>>['did'],
-): Promise<void> {
-  const parsedUri = parseWalletConnectUri(walletUri);
-  assert.ok(parsedUri);
-  const requestRes = await fetch(parsedUri.requestUri);
-  assert.equal(requestRes.status, 200);
-  const requestJwe = await requestRes.text();
-  const openedReq = await ConnectProvider.openRequest({
-    jwe: requestJwe,
-    decryption: { mode: 'dir', requestKey: parsedUri.encryptionKey },
-  });
-  assert.equal(openedReq.reply.mode, 'direct_post');
-  const handshake = await createConnectVerificationHandshake({
-    request: openedReq,
-    requestJwe,
-  });
-  await postRelayHandshake({
-    callbackUrl: openedReq.reply.callbackUrl,
-    state: openedReq.state,
-    walletEpk: handshake.walletEpk,
-  });
-  const approvalResult = await executeConnectApproval({
-    agent: harness.agent,
-    providerDid: ownerDid.uri,
-    request: openedReq,
-    transport: 'relay',
-    verifiedRequesterOrigin: 'https://enbox.id',
-  });
-  const { responseSigner, ...connectApproval } = approvalResult;
-  const sealedApproval = await ConnectProvider.sealApprovedResponse({
-    request: openedReq,
-    providerDid: ownerDid.uri,
-    approval: connectApproval,
-    signer: responseSigner,
-    handshakeKey: handshake.walletEpk,
-  });
-  const cbRes = await fetch(openedReq.reply.callbackUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ state: openedReq.state, id_token: sealedApproval }).toString(),
-  });
-  assert.equal(cbRes.status, 201);
-}
 
 test('PR1: wallet_transactions SQLite migration preserves wallet_transport_indexes FK and accepts wallet_verified_pending_consent', () => {
   const dir = mkdtempSync(join(tmpdir(), 'briand-pr1-mig-'));
@@ -153,7 +105,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
   const alice = await h.createIdentity({ name: 'Alice', publish: false, testDwnUrls: ['https://dwn.example.test'] });
   const bob = await h.createIdentity({ name: 'Bob', publish: false, testDwnUrls: ['https://dwn.example.test'] });
   const aliceEnbox = new Enbox({ agent: h.agent, connectedDid: alice.did.uri });
-  await aliceEnbox.using(AssistantProtocol).configure();
+  await aliceEnbox.using(BriandProtocol).configure();
 
   let oauthIssuer = new OAuthIssuer({
     dbPath,
@@ -170,13 +122,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
         secure: false,
       }),
       oauthIssuer: issuer,
-      inference: createStubInference({
-        model: 'fixture',
-        generate: async () => generateResult('{}'),
-        run: async () => {
-          throw new Error('unused');
-        },
-      }),
+      inference: createMcpFixtureInference(),
     });
     return app;
   };
@@ -244,7 +190,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       ownerDid: alice.did.uri,
       clientId: client.clientId,
       displayName: client.displayName,
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['fact', 'preference'],
       grantedScopes: ['memory:read', 'module:read'],
     });
@@ -260,7 +206,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     };
 
     const upg1 = await startUpgrade('memory:propose apps:manage');
-    await approveWalletTransaction(upg1.wallet_uri, h, alice.did);
+    await approveWalletConnectRelay(upg1.wallet_uri, h, alice.did.uri);
 
     // Unauthenticated status poll stays generic
     const anonStatus1 = (await (
@@ -384,7 +330,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
 
     // 3. Declined upgrade leaves prior grant untouched
     const upg2 = await startUpgrade('apps:publish');
-    await approveWalletTransaction(upg2.wallet_uri, h, alice.did);
+    await approveWalletConnectRelay(upg2.wallet_uri, h, alice.did.uri);
     const v2 = await fetch(`${baseUrl}/oauth/authorize/${upg2.transaction_id}/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -405,7 +351,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
 
     // 4. HTML POST /verify renders Step 2 confirmation page with allowed + new · requested tags and NO auto-submit script
     const upg3 = await startUpgrade('apps:publish');
-    await approveWalletTransaction(upg3.wallet_uri, h, alice.did);
+    await approveWalletConnectRelay(upg3.wallet_uri, h, alice.did.uri);
     const genBeforeHtml = oauthIssuer.connectController.getConnectorByClient(
       alice.did.uri,
       client.clientId,
@@ -460,7 +406,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
     // 6. Finding #1: Empty HTML form, offline-only HTML form, and memory scope with zero memory kinds all fail 400
     // leaving grant generation and pending confirmation intact; module:read with zero memory kinds succeeds (Option A).
     const upg4 = await startUpgrade('module:read');
-    await approveWalletTransaction(upg4.wallet_uri, h, alice.did);
+    await approveWalletConnectRelay(upg4.wallet_uri, h, alice.did.uri);
     const v4 = await fetch(`${baseUrl}/oauth/authorize/${upg4.transaction_id}/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -547,12 +493,12 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       displayName: 'Test Upgrade Client',
       mode: 'upgrade',
       explicitMemoryScopes: true,
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['fact', 'preference'],
       grantedScopes: ['memory:read', 'module:read'],
     });
     const upg5 = await startUpgrade('memory:propose');
-    await approveWalletTransaction(upg5.wallet_uri, h, alice.did);
+    await approveWalletConnectRelay(upg5.wallet_uri, h, alice.did.uri);
     // Scope-only edit: unchecked memory:read, checked session:read; memory group untouched
     const scopeOnlyRes = await fetch(`${baseUrl}/oauth/authorize/${upg5.transaction_id}/verify`, {
       method: 'POST',
@@ -579,7 +525,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
 
     // Memory-only edit on a fresh upgrade leaves existing + requested scopes untouched
     const upg6 = await startUpgrade('apps:manage');
-    await approveWalletTransaction(upg6.wallet_uri, h, alice.did);
+    await approveWalletConnectRelay(upg6.wallet_uri, h, alice.did.uri);
     const memOnlyRes = await fetch(`${baseUrl}/oauth/authorize/${upg6.transaction_id}/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -608,7 +554,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       displayName: 'Test Upgrade Client',
       mode: 'upgrade',
       explicitMemoryScopes: true,
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: [],
       grantedScopes: ['module:read'],
     });
@@ -633,7 +579,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       { headers: { Authorization: `Bearer ${aliceToken2}` } },
     );
     const emptyWalletTx = (await emptyWalletRes.json()) as { transaction_id: string; wallet_uri: string };
-    await approveWalletTransaction(emptyWalletTx.wallet_uri, h, alice.did);
+    await approveWalletConnectRelay(emptyWalletTx.wallet_uri, h, alice.did.uri);
     const uneditedRes = await fetch(`${baseUrl}/oauth/authorize/${emptyWalletTx.transaction_id}/verify`, {
       method: 'POST',
       headers: {
@@ -673,7 +619,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       { headers: { Authorization: `Bearer ${aliceToken2}` } },
     );
     const memReqTx = (await memReqWalletRes.json()) as { transaction_id: string; wallet_uri: string };
-    await approveWalletTransaction(memReqTx.wallet_uri, h, alice.did);
+    await approveWalletConnectRelay(memReqTx.wallet_uri, h, alice.did.uri);
     const memReqFailRes = await fetch(`${baseUrl}/oauth/authorize/${memReqTx.transaction_id}/verify`, {
       method: 'POST',
       headers: {
@@ -898,13 +844,7 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
     origin: 'http://127.0.0.1:5173',
     auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
     oauthIssuer: issuer,
-    inference: createStubInference({
-      model: 'fixture',
-      generate: async () => generateResult('{}'),
-      run: async () => {
-        throw new Error('unused');
-      },
-    }),
+    inference: createMcpFixtureInference(),
   });
   const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
 
@@ -913,35 +853,30 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
       ownerDid: owner,
       clientId: 'pr1-proposal-client',
       displayName: 'PR1 Proposal Client',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'memory:propose'],
     });
-    const tok = await issuer.mintConnectorAccessToken({
+    const tok = await issuer.issueAccessToken({
       entry,
       resource: `${baseUrl}/mcp`,
       scope: 'memory:read memory:propose',
     });
 
     // Key-only rejected across MCP JSON-RPC, compat dispatch, and REST/OpenAPI
-    const rpcRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: { name: 'memory_propose', arguments: { idempotencyKey: 'k-only' } },
-      }),
-    });
-    const rpcBody = (await rpcRes.json()) as { result: { isError: boolean; structuredContent: { error: string } } };
-    assert.equal(rpcBody.result.isError, true);
-    assert.equal(rpcBody.result.structuredContent.error, 'INVALID_ARGUMENTS');
+    const rpcRes = await postMcpRpc<{ result: { isError: boolean; structuredContent: { error: string } } }>(
+      baseUrl,
+      tok.access_token,
+      'tools/call',
+      { name: 'memory_propose', arguments: { idempotencyKey: 'k-only' } },
+    );
+    assert.equal(rpcRes.body.result.isError, true);
+    assert.equal(rpcRes.body.result.structuredContent.error, 'INVALID_ARGUMENTS');
 
     // Legacy non-RPC { tool, arguments } dispatch is retired (400 invalid_request)
     const compatRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${tok.access_token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ tool: 'memory_propose', arguments: { idempotencyKey: 'k-only' } }),
     });
     assert.equal(compatRes.status, 400);
@@ -949,18 +884,19 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
 
     const restRes = await fetch(`${baseUrl}/mcp/tools/memory_propose`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${tok.access_token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ idempotencyKey: 'k-only' }),
     });
     assert.equal(restRes.status, 400);
     assert.equal(((await restRes.json()) as { error: string }).error, 'INVALID_ARGUMENTS');
 
     // 2. Direct MemoryMcpServer test: 240-char caller key with 20 items & retry + per-item key regrouping & conflicts
-    const store = new InMemoryMcpStore();
+    const bg = createStubBackgroundWorkspace();
     const mcp = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-      store,
+      background: bg.workspace,
+      store: new InMemoryMcpStore(),
     });
     const maxKey = 'k'.repeat(240);
     const items20 = Array.from({ length: 20 }, (_, i) => ({
@@ -976,7 +912,7 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
       stagedCount: number;
     };
     assert.equal(retry20.stagedCount, 20);
-    assert.equal(store.memories.length, 20);
+    assert.equal(bg.ledger.list(owner).length, 20);
 
     // Explicit per-item keys deduplicate across changed batch keys, order, and batch boundaries
     const itemA = {
@@ -992,10 +928,10 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
       category: 'fact',
     };
     await mcp.callTool('memory_propose', { idempotencyKey: 'batch-1', items: [itemA, itemB] });
-    assert.equal(store.memories.length, 22);
+    assert.equal(bg.ledger.list(owner).length, 22);
     await mcp.callTool('memory_propose', { idempotencyKey: 'batch-2', items: [itemB] });
     await mcp.callTool('memory_propose', { idempotencyKey: 'batch-3', items: [itemA] });
-    assert.equal(store.memories.length, 22, 'regrouped and reordered explicit item keys stage once');
+    assert.equal(bg.ledger.list(owner).length, 22, 'regrouped and reordered explicit item keys stage once');
 
     // Reusing an item key with changed content conflicts
     await assert.rejects(
@@ -1015,56 +951,62 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
         (err as { status?: number; code?: string }).status === 409 &&
         (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
     );
+    bg.close();
 
     // Finding #6: mixed implicit/explicit intra-batch key collision fails atomically with zero writes
-    const cleanStore = new InMemoryMcpStore();
+    const cleanBg = createStubBackgroundWorkspace();
     const cleanMcp = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-      store: cleanStore,
+      background: cleanBg.workspace,
+      store: new InMemoryMcpStore(),
     });
-    await assert.rejects(
-      () =>
-        cleanMcp.callTool('memory_propose', {
-          idempotencyKey: 'batchA',
-          items: [
-            { content: 'First implicit item content.', kind: 'fact', category: 'fact' },
-            {
-              idempotencyKey: 'batchA:0',
-              content: 'Second conflicting explicit item.',
-              kind: 'fact',
-              category: 'fact',
-            },
-          ],
-        }),
-      (err: unknown) =>
-        (err as { status?: number; code?: string }).status === 409 &&
-        (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
-    );
-    assert.equal(cleanStore.memories.length, 0, 'mixed batchA:0 collision must stage zero memories');
+    try {
+      await assert.rejects(
+        () =>
+          cleanMcp.callTool('memory_propose', {
+            idempotencyKey: 'batchA',
+            items: [
+              { content: 'First implicit item content.', kind: 'fact', category: 'fact' },
+              {
+                idempotencyKey: 'batchA:0',
+                content: 'Second conflicting explicit item.',
+                kind: 'fact',
+                category: 'fact',
+              },
+            ],
+          }),
+        (err: unknown) =>
+          (err as { status?: number; code?: string }).status === 409 &&
+          (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
+      );
+      assert.equal(cleanBg.ledger.list(owner).length, 0, 'mixed batchA:0 collision must stage zero memories');
 
-    // Overflow hashed key collision with 240-char batch key also fails atomically with zero writes
-    const longBatchKey = 'x'.repeat(240);
-    const overflowHashKey = `mi:${createHash('sha256').update(`${longBatchKey}\0${0}`).digest('hex')}`;
-    await assert.rejects(
-      () =>
-        cleanMcp.callTool('memory_propose', {
-          idempotencyKey: longBatchKey,
-          items: [
-            { content: 'Implicit overflow item zero.', kind: 'fact', category: 'fact' },
-            {
-              idempotencyKey: overflowHashKey,
-              content: 'Conflicting explicit overflow item.',
-              kind: 'fact',
-              category: 'fact',
-            },
-          ],
-        }),
-      (err: unknown) =>
-        (err as { status?: number; code?: string }).status === 409 &&
-        (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
-    );
-    assert.equal(cleanStore.memories.length, 0, 'overflow mi:<sha256> collision must stage zero memories');
+      // Overflow hashed key collision with 240-char batch key also fails atomically with zero writes
+      const longBatchKey = 'x'.repeat(240);
+      const overflowHashKey = `mi:${createHash('sha256').update(`${longBatchKey}\0${0}`).digest('hex')}`;
+      await assert.rejects(
+        () =>
+          cleanMcp.callTool('memory_propose', {
+            idempotencyKey: longBatchKey,
+            items: [
+              { content: 'Implicit overflow item zero.', kind: 'fact', category: 'fact' },
+              {
+                idempotencyKey: overflowHashKey,
+                content: 'Conflicting explicit overflow item.',
+                kind: 'fact',
+                category: 'fact',
+              },
+            ],
+          }),
+        (err: unknown) =>
+          (err as { status?: number; code?: string }).status === 409 &&
+          (err as { code?: string }).code === 'IDEMPOTENCY_CONFLICT',
+      );
+      assert.equal(cleanBg.ledger.list(owner).length, 0, 'overflow mi:<sha256> collision must stage zero memories');
+    } finally {
+      cleanBg.close();
+    }
   } finally {
     http.closeAllConnections();
     await closeServer();

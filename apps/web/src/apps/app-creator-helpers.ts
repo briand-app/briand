@@ -121,7 +121,6 @@ export function buildAppJobInput(params: {
   externalData: string;
   publish: boolean;
   interactive: boolean | 'auto';
-  selectedVariant?: string;
   context?: AppJobContext;
 }) {
   const modules = [...params.selected].sort();
@@ -162,9 +161,7 @@ export function buildAppJobInput(params: {
     interactive: params.interactive,
     ...(writeModules !== undefined ? { writeModules } : {}),
     ...(revisionAccess ? { revisionAccess } : {}),
-    ...(params.selectedVariant ? { modelVariant: params.selectedVariant } : {}),
     ...(params.draft.appId ? { appId: params.draft.appId } : {}),
-    ...(params.draft.suggestionId ? { suggestionId: params.draft.suggestionId } : {}),
     ...(params.context ? { context: params.context } : {}),
   };
 }

@@ -1,5 +1,4 @@
 import {
-  hasCompleteAppVerification,
   sameCheckIdSet,
   sanitizeAppVerificationSummary,
   type AppArtifact,
@@ -7,7 +6,7 @@ import {
 } from '@briand/shared/app-artifacts';
 import type { AppCodeAttemptTrace } from '@briand/shared/traces';
 import { JobExecutionError } from '../background-job-runner.js';
-import { MicroAppBuildError } from '../microapp-artifacts.js';
+import { assertArtifactVerification, MicroAppBuildError } from '../microapp-artifacts.js';
 import {
   MAX_SOURCE_REPAIRS,
   extractRequiredWrites,
@@ -158,34 +157,12 @@ export async function buildAndVerifyArtifact(
         }
         throw verifyErr;
       }
-      const builtVerification = sanitizeAppVerificationSummary(built.verification);
-      if (!builtVerification) {
-        throw new MicroAppBuildError(
-          'App verification did not return a verification summary.',
-          'APP_VERIFIER_UNAVAILABLE',
-          503,
-        );
-      }
-      if (builtVerification.status === 'unavailable' || builtVerification.timedOut) {
-        throw new MicroAppBuildError(
-          builtVerification.infrastructureError?.message || 'App verification did not complete.',
-          builtVerification.infrastructureError?.code ||
-            (builtVerification.timedOut ? 'APP_VERIFICATION_TIMEOUT' : 'APP_VERIFIER_UNAVAILABLE'),
-          builtVerification.timedOut ? 504 : 503,
-          builtVerification,
-        );
-      }
-      if (
-        builtVerification.status === 'verified' &&
-        !hasCompleteAppVerification(builtVerification, expectedCheckIds, { requireWalletUi: true })
-      ) {
-        throw new MicroAppBuildError(
-          'App verification returned an incomplete or mismatched verification report.',
-          'APP_VERIFIER_UNAVAILABLE',
-          503,
-          builtVerification,
-        );
-      }
+      const builtVerification = assertArtifactVerification(built.verification, expectedCheckIds, {
+        requireWalletUi: true,
+        allowSkipped: true,
+        rejectFailedStatus: false,
+        sourceLabel: 'App',
+      });
       return { ...built, verification: builtVerification };
     } catch (infraErr) {
       const infraErrCode =

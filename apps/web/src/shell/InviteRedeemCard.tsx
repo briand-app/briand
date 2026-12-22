@@ -1,12 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Check, ExternalLink, LoaderCircle, Lock, Ticket, X } from 'lucide-react';
-import { api, type AccountEntitlementOverview, type RedeemEntitlementsResponse } from '../api';
-import { browserData } from '../enbox-client';
-import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
+import type { AccountEntitlementOverview } from '../api';
 import {
   DEFAULT_MINT_URL,
-  PendingCreditsAmbiguousError,
-  PendingCreditsExpiredError,
   clearUnresolvedPendingBriandTokens,
   computePendingBriandBatchId,
   getPendingBriandBatchId,
@@ -16,7 +12,6 @@ import {
   getSavedMintChangeCredits,
   getSavedMintChangeStorageKey,
   planBriandAllocation,
-  previewMintInvite,
   redeemInviteForBriand,
   retryPendingBriandTokens,
   setPendingInviteCode,
@@ -27,6 +22,12 @@ import {
 } from '../mint-client';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { errorText } from '../shared/ui';
+import {
+  classifyPendingCreditsError,
+  formatBriandPackSummary,
+  redeemBlindTokensOnGateway,
+  verifyMintInviteCode,
+} from './useOnboardingInvite';
 
 export interface InviteRedeemCardProps {
   ownerDid: string;
@@ -39,10 +40,7 @@ export interface InviteRedeemCardProps {
 }
 
 function formatAllocationSummary(plan: ReturnType<typeof planBriandAllocation>): string {
-  const parts: string[] = [];
-  if (plan.vmDaysAdded > 0) parts.push(`${plan.vmDaysAdded}-day Workspace Pass`);
-  if (plan.llmUsdAdded > 0) parts.push(`$${plan.llmUsdAdded.toFixed(2)} AI credits`);
-  return parts.length > 0 ? parts.join(' + ') : 'No Briand pack selected';
+  return formatBriandPackSummary(plan.vmDaysAdded, plan.llmUsdAdded) || 'No Briand pack selected';
 }
 
 export function InviteRedeemCard({
@@ -116,15 +114,7 @@ export function InviteRedeemCard({
   }, [ownerDid, pendingBatchId, syncLocalTokenState]);
 
   const redeemOnGateway = useCallback(
-    async (blindTokens: readonly BlindToken[]): Promise<RedeemEntitlementsResponse> => {
-      const enbox = await browserData.localAccess(ownerDid);
-      retrySignInNow();
-      await ensureInferenceSession(enbox);
-      return api<RedeemEntitlementsResponse>('/entitlements/redeem', {
-        method: 'POST',
-        body: JSON.stringify({ blindTokens }),
-      });
-    },
+    (blindTokens: readonly BlindToken[]) => redeemBlindTokensOnGateway(ownerDid, blindTokens),
     [ownerDid],
   );
 
@@ -140,21 +130,16 @@ export function InviteRedeemCard({
       setError('');
       setSuccessNote('');
       try {
-        const res = await previewMintInvite(trimmed, { mintUrl: activeMintUrl });
+        const res = await verifyMintInviteCode(trimmed, { mintUrl: activeMintUrl });
         if (seq !== checkSeqRef.current) return;
-        if (!res.valid || res.remainingUses <= 0) {
+        if (!res.ok) {
           setPreview(null);
           setCheckedCode('');
-          setError('That invite code is invalid, already used, or expired.');
+          setError(res.error);
           return;
         }
-        setPreview(res);
-        setCheckedCode(trimmed);
-      } catch (err) {
-        if (seq !== checkSeqRef.current) return;
-        setPreview(null);
-        setCheckedCode('');
-        setError(errorText(err));
+        setPreview(res.preview);
+        setCheckedCode(res.code);
       } finally {
         if (seq === checkSeqRef.current) setChecking(false);
       }
@@ -178,6 +163,18 @@ export function InviteRedeemCard({
   );
   const llmOnlyPlan = useMemo(() => planBriandAllocation(totalAvailableCredits, 'llm_only'), [totalAvailableCredits]);
   const activePlan = mode === 'llm_only' ? llmOnlyPlan : starterPlan;
+
+  const handlePendingCreditsFailure = useCallback(
+    (err: unknown, activeOwner: string) => {
+      const synced = syncLocalTokenState(activeOwner);
+      const classified = classifyPendingCreditsError(err, synced.batchId);
+      setResolvableBatch(
+        classified.reason && classified.batchId ? { batchId: classified.batchId, reason: classified.reason } : null,
+      );
+      setError(classified.message);
+    },
+    [syncLocalTokenState],
+  );
 
   async function applyInvite(event: FormEvent) {
     event.preventDefault();
@@ -204,16 +201,16 @@ export function InviteRedeemCard({
       // invalid/small codes surface clear feedback before exchanging.
       let claimedCode = trimmed;
       if (trimmed && (!preview || checkedCode !== trimmed)) {
-        const res = await previewMintInvite(trimmed, { mintUrl: activeMintUrl });
+        const checked = await verifyMintInviteCode(trimmed, { mintUrl: activeMintUrl });
         if (ownerDidRef.current !== activeOwner) return;
-        if (!res.valid || res.remainingUses <= 0) {
-          setError('That invite code is invalid, already used, or expired.');
+        if (!checked.ok) {
+          setError(checked.error);
           return;
         }
-        setPreview(res);
-        setCheckedCode(trimmed);
-        if (res.credits + savedChangeCredits >= 4 && !compact) {
-          claimedCode = trimmed;
+        setPreview(checked.preview);
+        setCheckedCode(checked.code);
+        if (checked.preview.credits + savedChangeCredits >= 4 && !compact) {
+          claimedCode = checked.code;
         }
       }
 
@@ -245,11 +242,8 @@ export function InviteRedeemCard({
       }
 
       if (result.applied) {
-        const addedParts: string[] = [];
-        if (result.vmDaysAdded > 0) addedParts.push(`${result.vmDaysAdded}-day Workspace Pass`);
-        if (result.llmUsdAdded > 0) addedParts.push(`$${result.llmUsdAdded.toFixed(2)} AI credits`);
         setSuccessNote(
-          `Added ${addedParts.join(' and ')} to your Briand account.${result.changeCredits > 0 ? ` ${result.changeCredits} credit(s) saved for later.` : ''}`,
+          `Added ${formatBriandPackSummary(result.vmDaysAdded, result.llmUsdAdded, ' and ')} to your Briand account.${result.changeCredits > 0 ? ` ${result.changeCredits} credit(s) saved for later.` : ''}`,
         );
         onRedeemed(result);
       } else {
@@ -259,18 +253,7 @@ export function InviteRedeemCard({
       }
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      const synced = syncLocalTokenState(activeOwner);
-      if (err instanceof PendingCreditsAmbiguousError) {
-        const batchId = err.batchId || synced.batchId;
-        setResolvableBatch(batchId ? { batchId, reason: 'ambiguous' } : null);
-        setError(err.message);
-      } else if (err instanceof PendingCreditsExpiredError) {
-        const batchId = err.batchId || synced.batchId;
-        setResolvableBatch(batchId ? { batchId, reason: 'expired' } : null);
-        setError(err.message);
-      } else {
-        setError(errorText(err));
-      }
+      handlePendingCreditsFailure(err, activeOwner);
     } finally {
       inFlightRef.current = false;
       setApplying(false);
@@ -290,28 +273,17 @@ export function InviteRedeemCard({
       if (ownerDidRef.current !== activeOwner) return;
       syncLocalTokenState(activeOwner);
       if (response) {
-        const parts: string[] = [];
-        if (response.redeemed.addedVmDays > 0) parts.push(`${response.redeemed.addedVmDays}-day Workspace Pass`);
-        if (response.redeemed.addedLlmMicros > 0) {
-          parts.push(`$${(response.redeemed.addedLlmMicros / 1_000_000).toFixed(2)} AI credits`);
-        }
-        setSuccessNote(`Applied ${parts.join(' and ') || 'pending credits'} to your Briand account.`);
+        const summary = formatBriandPackSummary(
+          response.redeemed.addedVmDays,
+          response.redeemed.addedLlmMicros / 1_000_000,
+          ' and ',
+        );
+        setSuccessNote(`Applied ${summary || 'pending credits'} to your Briand account.`);
         onRedeemed({ status: response.status });
       }
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      const synced = syncLocalTokenState(activeOwner);
-      if (err instanceof PendingCreditsAmbiguousError) {
-        const batchId = err.batchId || synced.batchId;
-        setResolvableBatch(batchId ? { batchId, reason: 'ambiguous' } : null);
-        setError(err.message);
-      } else if (err instanceof PendingCreditsExpiredError) {
-        const batchId = err.batchId || synced.batchId;
-        setResolvableBatch(batchId ? { batchId, reason: 'expired' } : null);
-        setError(err.message);
-      } else {
-        setError(errorText(err));
-      }
+      handlePendingCreditsFailure(err, activeOwner);
     } finally {
       inFlightRef.current = false;
       setApplying(false);

@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi } from './background-api-mock';
+import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
 
 const date = '2026-11-05T10:00:00.000Z';
 
@@ -33,92 +33,59 @@ async function mockApi(
     ],
   };
   const requests: { path: string; method: string; body: any }[] = [];
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request(),
-        path = new URL(request.url()).pathname,
-        method = request.method();
-      const body = request.postDataJSON();
-      requests.push({ path, method, body });
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-      if (options.serverOffline && path.startsWith('/api/')) return json({ error: 'Inference is offline.' }, 503);
-      if (/^\/api\/(conversations|memories|protocols|chat|auth\/connect)/.test(path))
-        return json({ error: 'Wallet and data access belong in this browser.' }, 500);
-      if (path === '/api/status')
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          model: 'test/provider-model',
-          serverDwnAccess: false,
-        });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
-      if (path === '/api/auth/logout' || path === '/__dwn-test/wallet/connect' || path === '/__dwn-test/wallet/renew')
-        return json({ ok: true });
-      if (path === '/__dwn-test/sync') return json({ remaining: options.pendingSync ? 1 : 0 });
-      const durable = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (durable) {
-        const [, type, id] = durable;
-        const collection = records[type];
-        if (!collection) return json({ error: 'Unknown record type' }, 404);
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const record = { ...body.data, id: type + '-' + (collection.length + 1) };
-          collection.push(record);
-          return json({ record }, 201);
-        }
-        if (method === 'PATCH') {
-          const record = collection.find(item => item.id === id);
-          if (!record) return json({ error: 'Unknown record' }, 404);
-          Object.assign(record, body.changes);
-          return json({ record });
-        }
-        if (method === 'DELETE' && id) {
-          const idx = collection.findIndex(item => item.id === id);
-          if (idx < 0) return json({ error: 'Unknown record' }, 404);
-          collection.splice(idx, 1);
-          return json({ ok: true });
-        }
+  await mockStandardApiRoutes(page, records, {
+    requests,
+    status: { model: 'test/provider-model', serverDwnAccess: false },
+    onRoute: async ({ route, path, method, body, json }) => {
+      if (options.serverOffline && path.startsWith('/api/')) {
+        await json({ error: 'Inference is offline.' }, 503);
+        return true;
       }
-      if (path === '/__dwn-test/conversations' && method === 'GET')
-        return json({ conversations: records.conversation });
+      if (/^\/api\/(conversations|memories|protocols|chat|auth\/connect)/.test(path)) {
+        await json({ error: 'Wallet and data access belong in this browser.' }, 500);
+        return true;
+      }
+      if (path === '/api/auth/logout' || path === '/__dwn-test/wallet/connect' || path === '/__dwn-test/wallet/renew') {
+        await json({ ok: true });
+        return true;
+      }
+      if (path === '/__dwn-test/sync') {
+        await json({ remaining: options.pendingSync ? 1 : 0 });
+        return true;
+      }
       if (/^\/__dwn-test\/conversations\/[^/]+$/.test(path) && method === 'PATCH') {
         const conversation = records.conversation.find(item => item.id === path.split('/').pop());
         conversation.title = body.title;
-        return json({ conversation });
+        await json({ conversation });
+        return true;
       }
       if (/^\/__dwn-test\/conversations\/[^/]+$/.test(path) && method === 'DELETE') {
         const id = path.split('/').pop();
         records.conversation = records.conversation.filter(item => item.id !== id);
         records.message = records.message.filter(item => item.conversationId !== id);
         records.run = records.run.filter(item => item.conversationId !== id);
-        return json({ ok: true });
+        await json({ ok: true });
+        return true;
       }
-      const conversationData = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (conversationData) {
-        const [, id, type] = conversationData;
-        return json({
-          [type]: records[type === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
-        });
-      }
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
       if (path === '/__dwn-test/memories/memory-1' && method === 'PATCH') {
         records.memory[0].content = body.content;
-        return json({ memory: records.memory[0] });
+        await json({ memory: records.memory[0] });
+        return true;
       }
       if (path === '/__dwn-test/memories/memory-1' && method === 'DELETE') {
         records.memory = [];
-        return json({ ok: true });
+        await json({ ok: true });
+        return true;
       }
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      if (path === '/api/inference/memory')
-        return json({ content: '{"memories":[]}', usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
+      if (path === '/api/inference/memory') {
+        await json({ content: '{"memories":[]}', usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
+        return true;
+      }
       if (path === '/api/inference') {
-        if (options.chatError) return json({ error: 'The inference service is temporarily unavailable.' }, 503);
+        if (options.chatError) {
+          await json({ error: 'The inference service is temporarily unavailable.' }, 503);
+          return true;
+        }
         const content = 'Let’s make a **clear plan**.\n\n1. Start with your goal.\n2. Choose one next step.';
         const reasoning = 'A short provider reasoning trace.';
         const subagents = body.coordinate
@@ -160,14 +127,18 @@ async function mockApi(
           { type: 'delta', content: content.slice(25) },
           { type: 'done', result },
         ];
-        return route.fulfill({
+        await route.fulfill({
           contentType: 'application/x-ndjson',
           body: events.map(event => JSON.stringify(event)).join('\n') + '\n',
         });
+        return true;
       }
-      return json({ error: `Unmocked endpoint: ${method} ${path}` }, 404);
+      return false;
     },
-  );
+    onUnmatched: async ({ method, path, json }) => {
+      await json({ error: `Unmocked endpoint: ${method} ${path}` }, 404);
+    },
+  });
   if (!options.serverOffline)
     await mockBackgroundApi(page, records, {
       requests,
@@ -752,36 +723,19 @@ export const browserAttachments = {
     schemas: {},
   };
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request(),
-        path = new URL(request.url()).pathname;
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-      if (path === '/api/status')
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          model: 'test/provider-model',
-          serverDwnAccess: false,
-        });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      const convData = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (convData) {
-        const [, id, kind] = convData;
-        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(r => r.conversationId === id) });
+  await mockStandardApiRoutes(page, records, {
+    status: { model: 'test/provider-model', serverDwnAccess: false },
+    onRoute: async ({ path, json }) => {
+      if (path === '/__dwn-test/protocols') {
+        await json({ protocols: [idDetail] });
+        return true;
       }
-      if (path === '/__dwn-test/protocols') return json({ protocols: [idDetail] });
-      if (path === '/__dwn-test/protocols/identity-documents') return json({ protocol: idDetail });
+      if (path === '/__dwn-test/protocols/identity-documents') {
+        await json({ protocol: idDetail });
+        return true;
+      }
       if (path === '/__dwn-test/protocols/identity-documents/records') {
-        return json({
+        await json({
           records: [
             {
               id: 'doc-rec-1',
@@ -801,10 +755,14 @@ export const browserAttachments = {
             },
           ],
         });
+        return true;
       }
-      return route.fallback();
+      return false;
     },
-  );
+    onUnmatched: async ({ route }) => {
+      await route.fallback();
+    },
+  });
 
   await mockBackgroundApi(page, records, {
     requests,
@@ -898,38 +856,27 @@ export const browserAttachments = {
     schemas: {},
   };
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request(),
-        path = new URL(request.url()).pathname;
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-      if (path === '/api/status')
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          model: 'test/provider-model',
-          serverDwnAccess: false,
-        });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/wallet/connect') return json({ ok: true });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [taskDetail] });
-      if (path === '/__dwn-test/protocols/tasks') return json({ protocol: taskDetail });
-      const convData = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (convData) {
-        const [, id, kind] = convData;
-        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(r => r.conversationId === id) });
+  await mockStandardApiRoutes(page, records, {
+    status: { model: 'test/provider-model', serverDwnAccess: false },
+    onRoute: async ({ path, json }) => {
+      if (path === '/__dwn-test/wallet/connect') {
+        await json({ ok: true });
+        return true;
       }
-      return route.fallback();
+      if (path === '/__dwn-test/protocols') {
+        await json({ protocols: [taskDetail] });
+        return true;
+      }
+      if (path === '/__dwn-test/protocols/tasks') {
+        await json({ protocol: taskDetail });
+        return true;
+      }
+      return false;
     },
-  );
+    onUnmatched: async ({ route }) => {
+      await route.fallback();
+    },
+  });
 
   await page.route(
     url => url.pathname.startsWith('/api/background/'),
@@ -1049,33 +996,23 @@ test('shows Delete review card without Edit and Deleted receipt with Restore rec
     schemas: {},
   };
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request(),
-        path = new URL(request.url()).pathname,
-        method = request.method();
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-      if (path === '/api/status')
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          model: 'test/provider-model',
-          serverDwnAccess: false,
-        });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [taskDetail] });
-      if (path === '/__dwn-test/protocols/tasks') return json({ protocol: taskDetail });
-      if (path === '/api/background/session') return json({ ready: true, modules: [tasksModule] });
+  await mockStandardApiRoutes(page, records, {
+    status: { model: 'test/provider-model', serverDwnAccess: false },
+    onRoute: async ({ path, method, json }) => {
+      if (path === '/__dwn-test/protocols') {
+        await json({ protocols: [taskDetail] });
+        return true;
+      }
+      if (path === '/__dwn-test/protocols/tasks') {
+        await json({ protocol: taskDetail });
+        return true;
+      }
+      if (path === '/api/background/session') {
+        await json({ ready: true, modules: [tasksModule] });
+        return true;
+      }
       if (path === '/api/background/jobs' && method === 'GET') {
-        return json({
+        await json({
           jobs: [
             {
               id: 'job-del-1',
@@ -1092,9 +1029,10 @@ test('shows Delete review card without Edit and Deleted receipt with Restore rec
             },
           ],
         });
+        return true;
       }
       if (path === '/api/background/reviews' && method === 'GET') {
-        return json({
+        await json({
           reviews: [
             {
               id: 'rev-del-rec-1',
@@ -1117,9 +1055,10 @@ test('shows Delete review card without Edit and Deleted receipt with Restore rec
             },
           ],
         });
+        return true;
       }
       if (path === '/api/background/receipts') {
-        return json({
+        await json({
           receipts: [
             {
               schemaVersion: 1,
@@ -1135,12 +1074,22 @@ test('shows Delete review card without Edit and Deleted receipt with Restore rec
             },
           ],
         });
+        return true;
       }
-      if (path === '/api/background/apps') return json({ apps: [], suggestions: [] });
-      if (path === '/api/background/events') return json({ events: [], cursor: 0 });
-      return json({ error: `Unmocked ${method} ${path}` }, 404);
+      if (path === '/api/background/apps') {
+        await json({ apps: [] });
+        return true;
+      }
+      if (path === '/api/background/events') {
+        await json({ events: [], cursor: 0 });
+        return true;
+      }
+      return false;
     },
-  );
+    onUnmatched: async ({ method, path, json }) => {
+      await json({ error: `Unmocked ${method} ${path}` }, 404);
+    },
+  });
 
   await page.goto('/?view=activity');
   const deleteCard = page.locator('article.review-request');

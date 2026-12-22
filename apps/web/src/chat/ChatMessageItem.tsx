@@ -309,7 +309,6 @@ export function ChatMessageItem({ app, message: raw }: { app: WorkspaceAppState;
                 draft: {
                   modules: idea.modules,
                   initialRequest: idea.initialRequest,
-                  ...(idea.suggestionId ? { suggestionId: idea.suggestionId } : {}),
                 },
               });
             }}

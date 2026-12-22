@@ -4,7 +4,6 @@ import type { ChatTurnContext } from '../types.js';
 import { buildAppTools } from './apps.js';
 import { buildCodeSandboxTools } from './code-sandbox.js';
 import { buildMediaTools } from './media.js';
-import { buildModuleAuthoringTools } from './module-authoring.js';
 import { buildNotebookTools } from './notebook.js';
 import { buildRecordReadTools } from './records-read.js';
 import { buildRecordWriteTools } from './records-write.js';
@@ -20,7 +19,6 @@ export function buildChatTools(ctx: ChatTurnContext): InferenceTool[] {
     ...buildAppTools(ctx),
     ...buildCodeSandboxTools(ctx),
     ...buildMediaTools(ctx),
-    ...buildModuleAuthoringTools(ctx),
     ...(ctx.options.webFetchTool ? [ctx.options.webFetchTool()] : []),
     ...(ctx.options.searchTools?.() ?? []),
   ];
@@ -39,8 +37,6 @@ export function chatToolLabel(
   switch (toolRun.name) {
     case 'module_directory':
       return 'Checking your collections';
-    case 'module_propose':
-      return 'Designing private collection';
     case 'module_records':
       return collectionLabel ? `Checking ${collectionLabel}` : 'Reading your records';
     case 'records_save':
@@ -81,8 +77,6 @@ export function chatToolLabel(
       return 'Reading web page';
     case 'web_search':
       return 'Searching the web';
-    case 'delegate_task':
-      return 'Running analysis';
     default:
       return 'Running tool';
   }

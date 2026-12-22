@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, clearInferenceSessionToken, synthesizeSpeech, transcribeSpeech } from '../api';
 import { browserBackground } from '../background-client';
 import type { ChatSendFn } from '../chat/types';
@@ -10,13 +10,12 @@ import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import type { CapturedVoiceAudio } from '../voice-capture';
 import { useVoiceDictation } from './VoiceDictation';
 import {
-  getStoredVoiceId,
   primeSpeechAudio,
   setStoredVoiceId,
   SpeechPlayer,
   type SpeechPlayerState,
   splitSpeechChunks,
-  subscribeVoicePreference,
+  useStoredVoiceId,
 } from '../voice-speech';
 
 interface SavedSelection {
@@ -86,7 +85,7 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
   const sendRef = useRef<ChatSendFn>(send);
   sendRef.current = send;
 
-  const preferredVoiceId = useSyncExternalStore(subscribeVoicePreference, getStoredVoiceId, () => '');
+  const preferredVoiceId = useStoredVoiceId();
   const activeTtsVoice = useMemo(() => {
     const available = status?.ttsVoices ?? [];
     if (preferredVoiceId && (!available.length || available.some(v => v.id === preferredVoiceId))) {

@@ -5,7 +5,7 @@ import { findModule } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { isRecord } from '@briand/shared/record-schema';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
+import { APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { JobExecutionError, JobWaitError, type JobExecutionContext } from '../background-job-runner.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { BackgroundJobError } from '../jobs/index.js';
@@ -54,9 +54,7 @@ export async function executeWorkspaceData(
     if (
       origin?.channel === 'mcp' &&
       domainModule &&
-      ['capture.records', 'records.read', 'module.access', 'apps.suggest', 'apps.build', 'apps.refresh'].includes(
-        context!.lease.job.kind,
-      )
+      ['capture.records', 'records.read', 'module.access', 'apps.build'].includes(context!.lease.job.kind)
     ) {
       host.requireConnectorAccess(owner, origin, domainModule, access === 'read' ? 'read' : 'write');
     }
@@ -79,9 +77,7 @@ export async function executeWorkspaceData(
     if (error instanceof EntitlementError) throw error;
     if (context && effectiveModule && [401, 403].includes((error as { status?: number }).status ?? 0)) {
       let module = effectiveModule;
-      const appStorage =
-        (effectiveModule === APPS_PROTOCOL_URI || effectiveModule === APP_CACHE_PROTOCOL_URI) &&
-        context.lease.job.kind.startsWith('apps.');
+      const appStorage = effectiveModule === APPS_PROTOCOL_URI && context.lease.job.kind.startsWith('apps.');
       if (origin?.channel === 'mcp' && !domainModule && !appStorage) {
         const input = context.lease.input;
         const target =
@@ -223,10 +219,7 @@ export async function authorizeWorkspaceJob(
   const { job } = waiting();
   const origin = job.origin;
   if (origin?.channel === 'mcp') {
-    const appStorage =
-      job.kind.startsWith('apps.') &&
-      modules.length === 1 &&
-      (modules[0] === APPS_PROTOCOL_URI || modules[0] === APP_CACHE_PROTOCOL_URI);
+    const appStorage = job.kind.startsWith('apps.') && modules.length === 1 && modules[0] === APPS_PROTOCOL_URI;
     if (access === 'delete' || (!appStorage && modules.some(isReservedModule)))
       throw new BackgroundJobError('This connector cannot request that permission.', 'INVALID_PERMISSION', 403);
     host.connector(owner, origin, modules[0]);

@@ -4,7 +4,7 @@ import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { findModule } from '@briand/shared/module-directory';
-import { BriandProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
@@ -114,7 +114,6 @@ export interface WorkspaceTestEnvOptions {
   prefix?: string;
   secret?: string;
   startWithoutStock?: boolean;
-  canonicalStock?: boolean;
   approveModules?: string[];
   now?: () => number;
   pollMs?: number;
@@ -139,7 +138,6 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
   const secret = options.secret ?? `${prefix}-test-encryption-secret-at-least-32-bytes`;
   const f = await createBackgroundDwnHarness({
     startWithoutStock: options.startWithoutStock,
-    canonicalStock: options.canonicalStock,
   });
   const owner = f.owner.did.uri;
   for (const id of options.approveModules ?? []) {

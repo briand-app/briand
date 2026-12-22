@@ -9,7 +9,7 @@ import {
   type MemoryDreamMode,
   type MemoryRecord,
 } from '@briand/shared/memory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import type { MemoryDreamActionRecord } from '@briand/shared/traces';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
@@ -84,7 +84,7 @@ class DreamMemoryLedgerImpl implements DreamMemoryLedger {
       this.owner,
       {
         operation: 'commit',
-        module: ASSISTANT_PROTOCOL_URI,
+        module: BRIAND_PROTOCOL_URI,
         path: 'memory',
         operationId,
         data: record as unknown as Record<string, unknown>,
@@ -107,7 +107,7 @@ class DreamMemoryLedgerImpl implements DreamMemoryLedger {
     this.activeById.set(committed.recordId, createdRecord);
     this.memoryRowById.set(committed.recordId, {
       id: committed.recordId,
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'memory',
       data: record as unknown as Record<string, unknown>,
       dataCid: committed.dataCid ?? '',
@@ -271,7 +271,7 @@ export class MemoryDreamService {
       ledger,
     };
 
-    // ─── Deterministic Pre-Pass + Pass A + Pass B/C + Phase 3 ───
+    // ─── Deterministic Pre-Pass + Pass A + Pass B + Phase 3 ───
     await archiveExpiredMemories(dream);
     const passA = await runPassASynthesis(dream, inputs);
     const passB = await runPassBReconciliation(dream, inputs.structuredSummaries);
@@ -282,8 +282,6 @@ export class MemoryDreamService {
       inputs,
       {
         scheduleCfg,
-        probesRun: passB.probesRun,
-        probesMissed: passB.probesMissed,
         skippedBlockedConversations: passA.skippedBlockedConversations,
         modelUsed: passA.modelUsed ?? passB.modelUsed,
         usage: mergeUsage(passA.usage, passB.usage),

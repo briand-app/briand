@@ -1,5 +1,5 @@
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   captureDescriptors,
   hasSensitiveFields,
@@ -8,7 +8,7 @@ import {
 } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import { canonicalJson, isRecord, validRecordParent } from '@briand/shared/record-schema';
+import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { CaptureTrace } from '@briand/shared/traces';
 import {
   WORKSPACE_PROTOCOL_URI,
@@ -23,8 +23,8 @@ import {
   type JobOutcome,
 } from '../background-job-runner.js';
 import { errorOrigin } from '../error-origin.js';
+import { suppressedDigestsFromPurgeRows } from '../memory.js';
 import { completeDateTimes } from '../record-repair.js';
-import { WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, watchlistCandidates } from '../record-requests.js';
 import { validateImportedSchema } from '../schema-validation.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
 import { withUsageScope } from '../usage-meter.js';
@@ -34,7 +34,7 @@ import { processSaveCandidate } from './candidate-save.js';
 import { extractCandidates } from './extract.js';
 import { buildExecutionLanes, orderParentCandidates, runLanesWithRetry } from './lanes.js';
 import { isExcerptSupported } from './parsing.js';
-import { createSyntheticWatchlistRoot, placeNested } from './placement.js';
+import { placeNested } from './placement.js';
 import {
   ACCESS_RANK,
   extractPermissionRequest,
@@ -59,15 +59,8 @@ async function isSourceSuppressed(
   options: CaptureRunOptions,
   context: JobExecutionContext,
 ): Promise<boolean> {
-  const purgeRows = options.prefetched?.purgeRows ?? (await host.records(owner, DATA_PROTOCOL_URI, 'purge', context));
-  const suppressed = new Set(
-    purgeRows
-      .flatMap(record => [
-        record.data.targetDigest,
-        ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : []),
-      ])
-      .filter((value): value is string => typeof value === 'string'),
-  );
+  const purgeRows = options.prefetched?.purgeRows ?? (await host.records(owner, BRIAND_PROTOCOL_URI, 'purge', context));
+  const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
   return Boolean(
     (input.conversationId && suppressed.has(await purgeTargetDigest('conversation', input.conversationId))) ||
       (input.messageId && suppressed.has(await purgeTargetDigest('message', input.messageId))),
@@ -88,56 +81,8 @@ async function prepareCheckpointCandidates(
     const candidates = await extractCandidates(host, input, directory, context, state.traceMeta);
     const checkpoint: CaptureCheckpoint = { candidates, results: [], resolved: {}, trace: state.traceMeta };
     state.checkpoint = checkpoint;
-    // Explicit ticker lists may arrive from MCP before its wallet has a watchlist.
-    // Pin the root choice in this job before writing any stocks.
-    if (
-      options.directRequest &&
-      input.source === 'mcp' &&
-      watchlistCandidates(input.text) &&
-      checkpoint.candidates.length &&
-      checkpoint.candidates.every(
-        candidate =>
-          candidate.module === WATCHLIST_MODULE &&
-          candidate.path === WATCHLIST_STOCK_PATH &&
-          !candidate.parentContextId,
-      )
-    ) {
-      const policy = (await host.policies(owner, context)).find(item => item.module === WATCHLIST_MODULE);
-      if (policy?.mode !== 'disabled') {
-        await host.options.data(
-          owner,
-          { operation: 'check-access', module: WATCHLIST_MODULE, access: 'write' },
-          context,
-        );
-        const roots = await host.records(owner, WATCHLIST_MODULE, 'watchlist', context);
-        if (roots.length > 1)
-          throw new JobExecutionError(
-            'WATCHLIST_PARENT_REQUIRED',
-            'Choose a watchlist with record_search, then submit the symbols with its parentContextId and a new request ID.',
-            false,
-          );
-        if (roots.length) {
-          const parent = roots[0].contextId;
-          if (!validRecordParent(WATCHLIST_STOCK_PATH, parent))
-            throw new JobExecutionError('INVALID_PARENT', 'The watchlist has no usable record context.', false);
-          for (const candidate of checkpoint.candidates) candidate.parentContextId = parent;
-        } else {
-          const root = createSyntheticWatchlistRoot(input);
-          checkpoint.watchlistRootCandidateId = root.id;
-          checkpoint.candidates.unshift(root);
-        }
-      }
-    }
-    const watchlistRootIndex = input.candidates?.findIndex(candidate => candidate.key === 'watchlist-root') ?? -1;
-    if (watchlistRootIndex >= 0) checkpoint.watchlistRootCandidateId = checkpoint.candidates[watchlistRootIndex]?.id;
     const hasUnplacedNested = checkpoint.candidates.some(candidate => {
       if (candidate.parentContextId || candidate.parentCandidateId) return false;
-      if (
-        candidate.module === WATCHLIST_MODULE &&
-        candidate.path === WATCHLIST_STOCK_PATH &&
-        checkpoint.watchlistRootCandidateId
-      )
-        return false;
       const item = directory.find(entry => entry.bundle.definition.module === candidate.module);
       return Boolean(item && appPathParent(item.bundle, candidate.path));
     });
@@ -622,32 +567,9 @@ export async function runCapture(
       );
       throwAggregatedWaits(directory, exec.permissionModules, exec.reviewWaits);
 
-      const records = activeCheckpoint.results.filter(
-        result => result.candidateId !== activeCheckpoint.watchlistRootCandidateId,
-      );
-      const modules = [
-        ...new Set(
-          records
-            .filter(result => result.status === 'saved' || result.status === 'duplicate')
-            .map(result => result.module),
-        ),
-      ];
+      const records = activeCheckpoint.results;
       await persistCaptureTrace('completed', { outcomes: records });
-      return {
-        result: { records },
-        ...(modules.length
-          ? {
-              followups: [
-                {
-                  kind: 'apps.suggest' as const,
-                  title: 'Find useful apps for your data',
-                  input: { modules },
-                  idempotencyKey: `suggest:${context.lease.job.id}`,
-                },
-              ],
-            }
-          : {}),
-      };
+      return { result: { records } };
     } catch (error) {
       await persistCaptureErrorTrace(persistCaptureTrace, context, state, error);
       throw error;

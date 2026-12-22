@@ -36,9 +36,9 @@ export function mountRemoteMcpAndOAuthRoutes(
   const http = createMcpHttpContext(options);
   mountOAuthRoutes(app, options, http);
 
-  const dispatchMcpRequest = createMcpRequestDispatcher({ options, oauthIssuer, registry, http });
+  const dispatchMcpRequest = createMcpRequestDispatcher({ oauthIssuer, registry, http });
   mountMcpEndpoints(app, { options, oauthIssuer, registry, http, dispatchMcpRequest });
-  mountConnectorApiRoutes(app, { options, auth, oauthIssuer, registry });
+  mountConnectorApiRoutes(app, { options, auth, oauthIssuer });
 
   return registry;
 }

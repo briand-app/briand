@@ -1,26 +1,17 @@
 import { DEFAULT_DWN_ENDPOINTS, resolveOwnerDwnEndpoints } from '../dwn-endpoints.js';
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  createHmac,
-  hkdfSync,
-  randomBytes,
-  timingSafeEqual,
-} from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { deriveHkdfKey, packKeyedEnvelope, unpackKeyedEnvelope } from '../crypto-seal.js';
 import { openSecureSqliteDatabase, secureSqliteFiles } from '../sqlite.js';
 export { openSecureSqliteDatabase, secureSqliteFiles };
 import { ensureDelegateX25519PrivateKey } from '@enbox/agent';
 import {
-  assertConnectAuthenticationRequest,
   assertConnectPermissionRequests,
   assertConnectRequestAuthentication,
   assertX25519PublicJwk,
   buildWalletConnectUri,
   connectAuthenticationRequestDigest,
   deriveConnectVerificationSymbols,
-  openAuthenticationResponse,
   openResponse,
   randomToken,
   sealRequest,
@@ -54,24 +45,23 @@ import { ProfileDefinition } from '@enbox/modules';
 import { PROFILE_PROTOCOL_URI, stripModuleAgentGuidance } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { canonicalJson as sharedCanonicalJson } from '@briand/shared/record-schema';
-import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 
-export const CONNECT_VERIFICATION_ATTEMPTS = 5;
-const CIPHER_VERSION = 0x01;
+const CONNECT_VERIFICATION_ATTEMPTS = 5;
+const CIPHER_VERSION_PREFIX = Buffer.from([0x01]);
 const DEFAULT_TTL_MS = 10 * 60 * 1000;
 const MAX_TTL_MS = 30 * 60 * 1000;
 const MAX_COMPACT_RESPONSE_CHARS = 65_536;
 const CONNECT_TOKEN_RE = /^[A-Za-z0-9_-]{22,128}$/u;
 const SUPPORTED_DID_METHODS = ['did:dht', 'did:jwk'] as const;
 
-export type WalletConnectMode = 'authenticate' | 'delegate-read';
+export type WalletConnectMode = 'delegate-read';
 
 export type WalletTransactionStatus =
   | 'awaiting_wallet'
   | 'callback_received'
   | 'wallet_verified_pending_consent'
-  | 'claimed'
   | 'completed'
   | 'cancelled'
   | 'expired'
@@ -151,11 +141,6 @@ interface EncryptedTransactionPayload {
     responseJwe?: string;
     connectUri?: string;
   };
-  claim?: {
-    tokenSha256Hex: string;
-    proofExpiresAt: number;
-    verifiedSession: VerifiedWalletSession;
-  };
   verifiedCallback?: {
     ownerDid: string;
     proofExpiresAt: number;
@@ -206,10 +191,6 @@ function normalizeOAuthBinding(input: CanonicalOAuthBinding): CanonicalOAuthBind
   };
 }
 
-function hashClaimToken(claimToken: string): Buffer {
-  return createHash('sha256').update(`enbox:wallet-claim-token:v1\0${claimToken}`, 'utf8').digest();
-}
-
 function hashUpgradeConfirmToken(
   transactionId: string,
   ownerDid: string,
@@ -244,13 +225,13 @@ export function buildReadOnlyConnectPermissionRequests(
   extraDefinitions: readonly ModuleDefinition[] = [],
 ): { permissionRequests: ConnectPermissionRequest[]; scopeProtocols: string[] } {
   const byModuleUri = new Map<string, ModuleDefinition>();
-  byModuleUri.set(ASSISTANT_PROTOCOL_URI, AssistantProtocol.definition);
+  byModuleUri.set(BRIAND_PROTOCOL_URI, BriandProtocol.definition);
   byModuleUri.set(PROFILE_PROTOCOL_URI, ProfileDefinition as unknown as ModuleDefinition);
 
   const requested = new Set(requestedProtocols);
   const available = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle.definition]));
   for (const extra of extraDefinitions) if (!available.has(extra.module)) available.set(extra.module, extra);
-  const direct = new Set([ASSISTANT_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
+  const direct = new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
   const visit = (definition: ModuleDefinition, visiting = new Set<string>()) => {
     if (visiting.has(definition.module)) throw new Error('Cyclic module dependency.');
     if (byModuleUri.has(definition.module)) return;
@@ -348,12 +329,8 @@ export class WalletTransactionStore {
         didResolvers: [options.didDhtNetwork ? createDidDhtMethod(options.didDhtNetwork) : DidDht, DidJwk],
       });
 
-    this.payloadKey = Buffer.from(
-      hkdfSync('sha256', keyBytes, 'enbox-wallet-oauth-storage-v1', `${this.authAudience}\0payload`, 32),
-    );
-    this.indexKey = Buffer.from(
-      hkdfSync('sha256', keyBytes, 'enbox-wallet-oauth-storage-v1', `${this.authAudience}\0indexes`, 32),
-    );
+    this.payloadKey = deriveHkdfKey(keyBytes, 'enbox-wallet-oauth-storage-v1', `${this.authAudience}\0payload`, 32);
+    this.indexKey = deriveHkdfKey(keyBytes, 'enbox-wallet-oauth-storage-v1', `${this.authAudience}\0indexes`, 32);
 
     if (options.db) {
       this.db = options.db;
@@ -368,13 +345,12 @@ export class WalletTransactionStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS wallet_transactions (
         transaction_id TEXT PRIMARY KEY,
-        mode TEXT NOT NULL CHECK (mode IN ('authenticate', 'delegate-read')),
+        mode TEXT NOT NULL CHECK (mode IN ('delegate-read')),
         status TEXT NOT NULL CHECK (
           status IN (
             'awaiting_wallet',
             'callback_received',
             'wallet_verified_pending_consent',
-            'claimed',
             'completed',
             'cancelled',
             'expired',
@@ -422,13 +398,12 @@ export class WalletTransactionStore {
       this.db.exec(`
         CREATE TABLE wallet_transactions_new (
           transaction_id TEXT PRIMARY KEY,
-          mode TEXT NOT NULL CHECK (mode IN ('authenticate', 'delegate-read')),
+          mode TEXT NOT NULL CHECK (mode IN ('delegate-read')),
           status TEXT NOT NULL CHECK (
             status IN (
               'awaiting_wallet',
               'callback_received',
               'wallet_verified_pending_consent',
-              'claimed',
               'completed',
               'cancelled',
               'expired',
@@ -482,28 +457,25 @@ export class WalletTransactionStore {
   }
 
   private encryptPayload(transactionId: string, payload: EncryptedTransactionPayload): Buffer {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.payloadKey, iv);
-    cipher.setAAD(this.buildPayloadAad(transactionId));
-    const plaintext = Buffer.from(canonicalJson(payload), 'utf8');
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return Buffer.concat([Buffer.from([CIPHER_VERSION]), iv, tag, ciphertext]);
+    return packKeyedEnvelope(
+      this.payloadKey,
+      Buffer.from(canonicalJson(payload), 'utf8'),
+      this.buildPayloadAad(transactionId),
+      CIPHER_VERSION_PREFIX,
+    );
   }
 
   private decryptPayload(transactionId: string, encoded: Uint8Array | null): EncryptedTransactionPayload {
-    if (!encoded || encoded.byteLength < 1 + 12 + 16 + 2 || encoded[0] !== CIPHER_VERSION) {
+    if (!encoded || encoded.byteLength < 1 + 12 + 16 + 2 || encoded[0] !== CIPHER_VERSION_PREFIX[0]) {
       throw new WalletConnectError('integrity-failed', 500, 'Encrypted transaction payload is missing or corrupted.');
     }
     try {
-      const bytes = Buffer.from(encoded);
-      const iv = bytes.subarray(1, 13);
-      const tag = bytes.subarray(13, 29);
-      const ciphertext = bytes.subarray(29);
-      const decipher = createDecipheriv('aes-256-gcm', this.payloadKey, iv);
-      decipher.setAAD(this.buildPayloadAad(transactionId));
-      decipher.setAuthTag(tag);
-      const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      const plaintext = unpackKeyedEnvelope(
+        this.payloadKey,
+        encoded,
+        this.buildPayloadAad(transactionId),
+        CIPHER_VERSION_PREFIX,
+      );
       const parsed = JSON.parse(plaintext.toString('utf8')) as EncryptedTransactionPayload;
       if (parsed.transactionId !== transactionId) {
         throw new Error('Transaction ID mismatch');
@@ -537,7 +509,7 @@ export class WalletTransactionStore {
       const staleRows = this.db
         .prepare(
           `SELECT transaction_id FROM wallet_transactions
-           WHERE status IN ('awaiting_wallet', 'callback_received', 'wallet_verified_pending_consent', 'claimed')
+           WHERE status IN ('awaiting_wallet', 'callback_received', 'wallet_verified_pending_consent')
              AND expires_at <= ?`,
         )
         .all(decisionTime) as Array<{ transaction_id: string }>;
@@ -564,7 +536,7 @@ export class WalletTransactionStore {
           `UPDATE wallet_transactions
            SET status = 'expired', encrypted_payload = NULL, updated_at = ?
            WHERE transaction_id = ?
-             AND status IN ('awaiting_wallet', 'callback_received', 'wallet_verified_pending_consent', 'claimed')`,
+             AND status IN ('awaiting_wallet', 'callback_received', 'wallet_verified_pending_consent')`,
         );
         for (const txId of expiredIds) {
           expireStmt.run(decisionTime, txId);
@@ -655,18 +627,15 @@ export class WalletTransactionStore {
     const authorizeUrl = `${base}/wallet/connect/authorize/${authorizeHandle}.jwt`;
     const completeUrl = `${base}/wallet/connect/complete/${state}`;
 
-    let permissionRequests: ConnectPermissionRequest[] = [];
-    let scopeProtocols: string[] = [];
-    if (input.mode === 'delegate-read') {
-      const built = buildReadOnlyConnectPermissionRequests(input.scopeProtocols, input.extraDefinitions);
-      permissionRequests = built.permissionRequests;
-      scopeProtocols = built.scopeProtocols;
-    }
+    const { permissionRequests, scopeProtocols } = buildReadOnlyConnectPermissionRequests(
+      input.scopeProtocols,
+      input.extraDefinitions,
+    );
 
     const request: ConnectRequest = {
       clientDid: signer.uri,
       appName: (input.appName || input.connectorMeta?.displayName || this.appName).slice(0, 256),
-      requestType: input.mode === 'authenticate' ? 'authenticate' : 'connect',
+      requestType: 'connect',
       authentication: {
         version: 1,
         audience: this.authAudience,
@@ -684,12 +653,8 @@ export class WalletTransactionStore {
       ...(input.expectedOwnerDid ? { expectedProviderDid: input.expectedOwnerDid } : {}),
     };
 
-    if (input.mode === 'authenticate') {
-      assertConnectAuthenticationRequest(request);
-    } else {
-      assertConnectRequestAuthentication(request);
-      assertConnectPermissionRequests(request.permissionRequests);
-    }
+    assertConnectRequestAuthentication(request);
+    assertConnectPermissionRequests(request.permissionRequests);
 
     const requestDigest = await connectAuthenticationRequestDigest(request);
     const requestJwe = await sealRequest({
@@ -1104,12 +1069,8 @@ export class WalletTransactionStore {
       state: randomBytes(24).toString('base64url'),
       reply: { mode: 'post_message' },
     };
-    if (snapshot.mode === 'authenticate') {
-      assertConnectAuthenticationRequest(popupRequest);
-    } else {
-      assertConnectRequestAuthentication(popupRequest);
-      assertConnectPermissionRequests(popupRequest.permissionRequests);
-    }
+    assertConnectRequestAuthentication(popupRequest);
+    assertConnectPermissionRequests(popupRequest.permissionRequests);
     const popupRequestDigest = await connectAuthenticationRequestDigest(popupRequest);
     const jwe = await sealRequest({
       request: popupRequest,
@@ -1173,12 +1134,7 @@ export class WalletTransactionStore {
       const existingResponseHash =
         typeof row.callback_response_hash === 'string' ? row.callback_response_hash : undefined;
       if (existingResponseHash !== undefined) {
-        if (
-          status === 'completed' ||
-          status === 'failed' ||
-          status === 'claimed' ||
-          status === 'wallet_verified_pending_consent'
-        ) {
+        if (status === 'completed' || status === 'failed' || status === 'wallet_verified_pending_consent') {
           throw new WalletConnectError('request-unavailable', 410, 'Transaction is already terminal.');
         }
         const expectedBuf = Buffer.from(existingResponseHash, 'hex');
@@ -1274,12 +1230,7 @@ export class WalletTransactionStore {
         typeof row.callback_response_hash === 'string' ? row.callback_response_hash : undefined;
 
       if (existingResponseHash !== undefined) {
-        if (
-          status === 'completed' ||
-          status === 'failed' ||
-          status === 'claimed' ||
-          status === 'wallet_verified_pending_consent'
-        ) {
+        if (status === 'completed' || status === 'failed' || status === 'wallet_verified_pending_consent') {
           throw new WalletConnectError('request-unavailable', 410, 'Transaction is already terminal.');
         }
         const expectedBuf = Buffer.from(existingResponseHash, 'hex');
@@ -1407,8 +1358,7 @@ export class WalletTransactionStore {
       if (
         (status === 'awaiting_wallet' ||
           status === 'callback_received' ||
-          status === 'wallet_verified_pending_consent' ||
-          status === 'claimed') &&
+          status === 'wallet_verified_pending_consent') &&
         expiresAt <= decisionTime
       ) {
         markExpired(transactionId);
@@ -1437,10 +1387,7 @@ export class WalletTransactionStore {
         mode: meta.mode,
         status,
         hasWalletResponse:
-          status === 'callback_received' ||
-          status === 'wallet_verified_pending_consent' ||
-          status === 'claimed' ||
-          status === 'completed',
+          status === 'callback_received' || status === 'wallet_verified_pending_consent' || status === 'completed',
         ...(verificationSymbols ? { verificationSymbols } : {}),
         attemptsUsed,
         attemptsRemaining: Math.max(0, CONNECT_VERIFICATION_ATTEMPTS - attemptsUsed),
@@ -1661,35 +1608,6 @@ export class WalletTransactionStore {
         ...(walletEpk ? { handshakeKey: walletEpk } : {}),
         ...(payload.expectedOwnerDid ? { providerDid: payload.expectedOwnerDid } : {}),
       };
-      if (payload.mode === 'authenticate') {
-        const authRes = await openAuthenticationResponse({
-          jwe: responseJwe,
-          recipientPrivateKey: responsePrivateKey,
-          expected,
-        });
-        const verifiedProof = await verifyOwnerAuthenticationProof({
-          proof: authRes.authenticationProof,
-          request: activeRequest,
-          providerDid: authRes.providerDid,
-          expected: {
-            audience: payload.audience,
-            challenge: payload.challenge,
-          },
-          resolver: this.didResolver,
-        });
-        const dwnEndpoints = await this.resolveOwnerDwnEndpoints(verifiedProof.subject);
-        return {
-          verifiedProof,
-          verifiedSession: {
-            mode: 'authenticate',
-            ownerDid: verifiedProof.subject,
-            providerDid: authRes.providerDid,
-            authenticatedAt: verifiedProof.issuedAt,
-            dwnEndpoints,
-            scopeProtocols: [],
-          },
-        };
-      }
       const connectRes = await openResponse({
         jwe: responseJwe,
         recipientPrivateKey: responsePrivateKey,
@@ -2098,48 +2016,6 @@ export class WalletTransactionStore {
     });
   }
 
-  /**
-   * Reserves an attempt, opens the handshake-bound wallet response, verifies the owner
-   * cryptographic proof (and read-only DWN grants in `delegate-read` mode), and issues
-   * a keyed `claimToken`.
-   */
-  async verifyAndClaim(input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding }): Promise<{
-    claimToken: string;
-    session: VerifiedWalletSession;
-    oauthBinding?: CanonicalOAuthBinding;
-    connectorMeta?: ConnectorEnrollmentMeta;
-  }> {
-    return this.verifyCallbackAndTransition(input, {
-      notActiveMessage: 'Transaction already claimed or cancelled.',
-      onVerified: ({ decisionTime, payload, verifiedProof, verifiedSession }) => {
-        const claimToken = randomBytes(32).toString('base64url');
-        const claimedPayload: EncryptedTransactionPayload = {
-          ...payload,
-          secrets: undefined,
-          claim: {
-            tokenSha256Hex: hashClaimToken(claimToken).toString('hex'),
-            proofExpiresAt: verifiedProof.expiresAt,
-            verifiedSession,
-          },
-        };
-        this.db
-          .prepare(
-            `UPDATE wallet_transactions
-             SET status = 'claimed', encrypted_payload = ?, updated_at = ?
-             WHERE transaction_id = ?`,
-          )
-          .run(this.encryptPayload(input.transactionId, claimedPayload), decisionTime, input.transactionId);
-
-        return {
-          claimToken,
-          session: verifiedSession,
-          ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
-          ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
-        };
-      },
-    });
-  }
-
   /** Binds the owner's consent selection (OAuth scopes + memory kinds) onto a pending wallet transaction. */
   setOwnerConsent(transactionId: string, selection: WalletOwnerConsentSelection): void {
     this.runTransaction((decisionTime, markExpired) => {
@@ -2162,64 +2038,6 @@ export class WalletTransactionStore {
       this.db
         .prepare(`UPDATE wallet_transactions SET encrypted_payload = ?, updated_at = ? WHERE transaction_id = ?`)
         .run(this.encryptPayload(transactionId, nextPayload), decisionTime, transactionId);
-    });
-  }
-
-  /**
-   * Atomically verifies `claimToken` (`timingSafeEqual` on SHA-256 hashes) + canonical OAuth binding,
-   * marks `status = 'completed'`, purges `encrypted_payload = NULL`, and returns the verified session.
-   */
-  completeClaimedTransaction(input: {
-    transactionId: string;
-    claimToken: string;
-    expectedOAuthBinding?: CanonicalOAuthBinding;
-  }): {
-    session: VerifiedWalletSession;
-    oauthBinding?: CanonicalOAuthBinding;
-    connectorMeta?: ConnectorEnrollmentMeta;
-    ownerConsent?: WalletOwnerConsentSelection;
-  } {
-    if (typeof input.claimToken !== 'string' || input.claimToken.length < 16 || input.claimToken.length > 256) {
-      throw new WalletConnectError('claim-mismatch', 401, 'Invalid claimToken.');
-    }
-    const suppliedHash = hashClaimToken(input.claimToken);
-
-    return this.runTransaction((decisionTime, markExpired) => {
-      const { row, status } = this.loadActiveTx(input.transactionId, decisionTime, markExpired);
-      if (status !== 'claimed') {
-        throw new WalletConnectError('transaction-not-claimed', 409, 'Wallet transaction is not in claimed state.');
-      }
-      this.assertOAuthBinding(row, input.expectedOAuthBinding, 'OAuth binding mismatch.');
-
-      const payload = this.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
-      if (!payload.claim) {
-        throw new WalletConnectError('integrity-failed', 500, 'Missing claim record.');
-      }
-
-      const expectedHash = Buffer.from(payload.claim.tokenSha256Hex, 'hex');
-      if (expectedHash.byteLength !== suppliedHash.byteLength || !timingSafeEqual(expectedHash, suppliedHash)) {
-        throw new WalletConnectError('claim-mismatch', 401, 'Invalid claimToken for transaction.');
-      }
-
-      if (payload.claim.proofExpiresAt * 1000 <= decisionTime) {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('proof-expired', 410, 'Owner proof expired before completion.');
-      }
-
-      this.db
-        .prepare(
-          `UPDATE wallet_transactions
-           SET status = 'completed', completed_at = ?, encrypted_payload = NULL, updated_at = ?
-           WHERE transaction_id = ?`,
-        )
-        .run(decisionTime, decisionTime, input.transactionId);
-
-      return {
-        session: payload.claim.verifiedSession,
-        ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
-        ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
-        ...(payload.ownerConsent ? { ownerConsent: payload.ownerConsent } : {}),
-      };
     });
   }
 

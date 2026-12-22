@@ -9,6 +9,22 @@ export function isValidCalendarDate(year: number, month: number, day: number): b
   const check = new Date(Date.UTC(year, month - 1, day));
   return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
 }
+
+/** Formats a local `YYYY-MM-DDTHH:MM[:SS]` datetime string with the host's numeric UTC offset. */
+export function localOffsetIso(localDateTime: string): string {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?$/.exec(localDateTime.trim());
+  if (!match) return localDateTime;
+  const [, day, hm, sec] = match;
+  const base = `${day}T${hm}:${sec ?? '00'}`;
+  const parsed = new Date(base);
+  if (Number.isNaN(parsed.getTime())) return localDateTime;
+  const offsetMin = -parsed.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMin);
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  return `${base}${sign}${hh}:${mm}`;
+}
 const TEMPORAL_DATA_KEYS = [
   'startsAt',
   'startDate',

@@ -309,11 +309,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
         memories,
         attachments,
         tools,
-        beforeAgent: async (task, context) => {
-          if (!(await state.check('tool', { name: 'delegate_task', arguments: task }, intent, context.signal)))
-            throw new InferenceToolError('This specialist task was blocked by the hosted policy.');
-          await input.beforeAgent?.(task, context);
-        },
         onEvent: event => {
           // No unreviewed text, reasoning, action payload, or tool result crosses to
           // the browser. Progress contains only application-selected status labels.

@@ -1,4 +1,4 @@
-export type SchemaNode = {
+type SchemaNode = {
   $ref?: string;
   $comment?: string;
   type?: string | string[];
@@ -17,9 +17,9 @@ export type SchemaNode = {
   allOf?: SchemaNode[];
 };
 
-export type SchemaMap = Record<string, SchemaNode>;
+type SchemaMap = Record<string, SchemaNode>;
 
-export interface BriandTypedRef {
+interface BriandTypedRef {
   field: string;
   targetType: string;
   targetField: string;
@@ -29,7 +29,7 @@ export interface BriandTypedRef {
 const BRIAND_REF_COMMENT_RE = /^briand-ref:([a-z][a-zA-Z0-9]{0,47})\.([a-z][a-zA-Z0-9]{0,63})$/;
 
 /** Resolve local `#/definitions/...`, `#/$defs/...`, and external bundled `$ref` pointers safely without cycles. */
-export function resolveSchemaNode(
+function resolveSchemaNode(
   node: SchemaNode | undefined,
   rootSchema?: SchemaNode,
   schemas?: SchemaMap,
@@ -160,7 +160,7 @@ function buildDefaultUserStatementSource(
   return out;
 }
 
-export function localOffsetIso(localDateTime: string): string {
+function localOffsetIso(localDateTime: string): string {
   const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?$/.exec(localDateTime.trim());
   if (!match) return localDateTime;
   const [, day, hm, sec] = match;
@@ -175,7 +175,7 @@ export function localOffsetIso(localDateTime: string): string {
   return `${base}${sign}${hh}:${mm}`;
 }
 
-export function normalizeValue(
+function normalizeValue(
   value: unknown,
   schema: SchemaNode | undefined,
   depth = 0,
@@ -449,7 +449,7 @@ export function prepareForwardCompatiblePatch(
 }
 
 /** Extract compiled `briand-ref:<targetType>.<targetField>` constraints from a custom module JSON schema. */
-export function extractBriandRefs(
+function extractBriandRefs(
   schema?: Record<string, unknown>,
   schemas?: Record<string, Record<string, unknown>>,
 ): BriandTypedRef[] {

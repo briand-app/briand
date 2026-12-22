@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -10,6 +10,7 @@ import {
   ThumbsUp,
 } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
+import { sha256Hex } from '@briand/shared/capability-contract';
 import type {
   FeedbackFailureContext,
   FeedbackIncludedSections,
@@ -20,7 +21,7 @@ import { submitFeedback, type Conversation, type Message } from '../api';
 import { browserData } from '../enbox-client';
 import { formatBytes } from '../format';
 import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
-import { assembleConversationBundle, type AssembledConversationBundle } from '../trace-bundle';
+import { buildConversationBundle, fetchConversationBundleData, type ConversationBundleSources } from '../trace-bundle';
 import { Modal, errorText } from '../shared/ui';
 
 const EMPTY_MESSAGES: Message[] = [];
@@ -63,65 +64,65 @@ export default function FeedbackDialog({
     apps: true,
     memoriesAndReceipts: true,
   });
-  const [assembled, setAssembled] = useState<AssembledConversationBundle | null>(null);
+  const [sources, setSources] = useState<ConversationBundleSources | null>(null);
   const [loadingBundle, setLoadingBundle] = useState(true);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [receipt, setReceipt] = useState<(FeedbackRecord & { id?: string }) | null>(null);
+  const [feedbackMeta] = useState(() => ({
+    feedbackId: `fb-${crypto.randomUUID()}`,
+    submittedAt: new Date().toISOString(),
+  }));
 
   const conversationKey = conversation?.id || (failure?.jobId ? `job:${failure.jobId}` : 'global');
+  const fetchSnapshotRef = useRef({ conversation, messages, jobs, failure });
+  fetchSnapshotRef.current = { conversation, messages, jobs, failure };
 
+  // Fetch DWN sources ONCE when the dialog opens (never on note keystrokes or checkbox toggles).
   useEffect(() => {
     let cancelled = false;
-    const timer = window.setTimeout(
-      () => {
-        setLoadingBundle(true);
-        void assembleConversationBundle({
-          owner,
-          conversation,
-          messages,
-          jobs,
-          briandVersion,
-          rating,
-          note,
-          targetMessageId,
-          targetTraceId,
-          failure,
-          includedSections: sections,
-        })
-          .then(result => {
-            if (!cancelled) {
-              setAssembled(result);
-              setLoadingBundle(false);
-            }
-          })
-          .catch(err => {
-            if (!cancelled) {
-              setError(errorText(err));
-              setLoadingBundle(false);
-            }
-          });
-      },
-      note ? 120 : 0,
-    );
+    setLoadingBundle(true);
+    const snap = fetchSnapshotRef.current;
+    void fetchConversationBundleData({
+      owner,
+      conversation: snap.conversation,
+      messages: snap.messages,
+      jobs: snap.jobs,
+      targetTraceId,
+      failure: snap.failure,
+    })
+      .then(result => {
+        if (!cancelled) {
+          setSources(result);
+          setLoadingBundle(false);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) {
+          setError(errorText(err));
+          setLoadingBundle(false);
+        }
+      });
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
     };
-  }, [
-    owner,
-    conversation,
-    messages,
-    jobs,
-    briandVersion,
-    rating,
-    note,
-    targetMessageId,
-    targetTraceId,
-    failure,
-    sections,
-  ]);
+  }, [owner, conversation?.id, targetTraceId, failure?.jobId]);
+
+  const assembled = useMemo(() => {
+    if (!sources) return null;
+    return buildConversationBundle(sources, {
+      briandVersion,
+      rating,
+      note,
+      targetMessageId,
+      targetTraceId,
+      failure,
+      includedSections: sections,
+      feedbackId: feedbackMeta.feedbackId,
+      submittedAt: feedbackMeta.submittedAt,
+    });
+  }, [sources, briandVersion, rating, note, targetMessageId, targetTraceId, failure, sections, feedbackMeta]);
 
   const toggleSection = (key: keyof FeedbackIncludedSections) => {
     setSections(prev => ({ ...prev, [key]: !prev[key] }));
@@ -151,6 +152,7 @@ export default function FeedbackDialog({
     try {
       retrySignInNow();
       await ensureInferenceSession(await browserData.localAccess(owner));
+      const digest = await sha256Hex(assembled.json);
       const response = await submitFeedback(assembled.bundle);
       const record: FeedbackRecord = {
         schemaVersion: 1,
@@ -163,7 +165,7 @@ export default function FeedbackDialog({
         ...(note.trim() ? { note: note.trim().slice(0, 4000) } : {}),
         includedSections: sections,
         summary: assembled.bundle.summary,
-        bundleDigest: assembled.digest,
+        bundleDigest: digest,
         bytes: response.bytes ?? assembled.bytes,
         createdAt: response.createdAt || assembled.bundle.submittedAt,
       };

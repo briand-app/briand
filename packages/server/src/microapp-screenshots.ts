@@ -12,18 +12,23 @@ import {
   type AppRuntimeCheckResult,
   type AppVerificationSummary,
 } from '@briand/shared/app-artifacts';
-import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
-import { collectWorkspaceSnapshot, extractFixtureDisplayTokens, runAppIntentChecks } from './microapp-intent-checks.js';
+import { SAMPLE_DEMO_GEO_POINTS, utcDateString } from './microapp-fixtures.js';
+import {
+  collectWorkspaceSnapshot,
+  extractFixtureDisplayTokens,
+  isPlaywrightTimeoutError,
+  runAppIntentChecks,
+} from './microapp-intent-checks.js';
 
-export const MAX_PREVIEW_SCREENSHOTS = 6;
-export const MAX_PREVIEW_BYTES_EACH = 400_000;
-export const MAX_PREVIEW_BYTES_TOTAL = 2_400_000;
+const MAX_PREVIEW_SCREENSHOTS = 6;
+const MAX_PREVIEW_BYTES_EACH = 400_000;
+const MAX_PREVIEW_BYTES_TOTAL = 2_400_000;
 
 export const DESKTOP_VIEWPORT = { width: 1280, height: 800 } as const;
 export const MOBILE_VIEWPORT = { width: 390, height: 844 } as const;
 
-export type AppRuntimeIssueCode =
+type AppRuntimeIssueCode =
   | 'PAGE_ERROR'
   | 'CONSOLE_ERROR'
   | 'BLANK_RENDER'
@@ -41,7 +46,7 @@ export interface AppRuntimeIssue {
   message: string;
 }
 
-export interface AppPreviewCaptureReport {
+interface AppPreviewCaptureReport {
   previews: AppPreviewScreenshot[];
   issues: AppRuntimeIssue[];
   checks: AppRuntimeCheckResult[];
@@ -147,62 +152,12 @@ const OFFLINE_TILE_SVG = [
   '</svg>',
 ].join('');
 
-const DEMO_GEO_POINTS = [
-  {
-    lon: -80.1918,
-    lat: 25.7743,
-    name: 'Downtown Arts District',
-    city: 'Miami',
-    state: 'Florida',
-    country: 'United States',
-  },
-  {
-    lon: -80.1335,
-    lat: 25.7955,
-    name: 'Waterfront Pavilion',
-    city: 'Miami Beach',
-    state: 'Florida',
-    country: 'United States',
-  },
-  {
-    lon: -80.1993,
-    lat: 25.8011,
-    name: 'Wynwood Walls Plaza',
-    city: 'Miami',
-    state: 'Florida',
-    country: 'United States',
-  },
-  {
-    lon: -80.1929,
-    lat: 25.8132,
-    name: 'Design District Gallery',
-    city: 'Miami',
-    state: 'Florida',
-    country: 'United States',
-  },
-  {
-    lon: -80.2374,
-    lat: 25.7271,
-    name: 'Bayfront Terrace',
-    city: 'Coconut Grove',
-    state: 'Florida',
-    country: 'United States',
-  },
-] as const;
-
 function pickDemoGeoPoints(query: string) {
   const digest = createHash('sha256')
     .update(query.trim().toLowerCase() || 'default')
     .digest();
-  const offset = digest[0]! % DEMO_GEO_POINTS.length;
-  return Array.from({ length: 3 }, (_, i) => DEMO_GEO_POINTS[(offset + i) % DEMO_GEO_POINTS.length]!);
-}
-
-function demoUtcDate(dayOffset: number): string {
-  const now = new Date();
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + dayOffset))
-    .toISOString()
-    .slice(0, 10);
+  const offset = digest[0]! % SAMPLE_DEMO_GEO_POINTS.length;
+  return Array.from({ length: 3 }, (_, i) => SAMPLE_DEMO_GEO_POINTS[(offset + i) % SAMPLE_DEMO_GEO_POINTS.length]!);
 }
 
 function buildDemoWeatherJson() {
@@ -212,7 +167,7 @@ function buildDemoWeatherJson() {
     timezone: 'America/New_York',
     current: { temperature_2m: 25.2, weather_code: 1, wind_speed_10m: 9.2 },
     daily: {
-      time: Array.from({ length: 7 }, (_, i) => demoUtcDate(i)),
+      time: Array.from({ length: 7 }, (_, i) => utcDateString(i)),
       temperature_2m_max: [27.4, 28.1, 26.8, 27.0, 26.5, 27.9, 28.3],
       temperature_2m_min: [19.9, 20.3, 19.1, 19.5, 19.2, 20.0, 20.4],
       weather_code: [1, 2, 0, 1, 2, 1, 0],
@@ -224,7 +179,7 @@ function buildDemoFxJson() {
   return {
     amount: 1,
     base: 'USD',
-    date: demoUtcDate(0),
+    date: utcDateString(0),
     rates: { EUR: 0.92, GBP: 0.79, JPY: 152.4, CAD: 1.39 },
   };
 }
@@ -567,88 +522,6 @@ async function attachOfflineRoutes(
   );
 }
 
-async function inspectDomHealth(
-  page: Page,
-  options: { checkMobileOverflow?: boolean; allowWelcome?: boolean } = {},
-): Promise<{
-  blank: boolean;
-  runtimeError?: string;
-  collapsedMaps: Array<{ width: number; height: number }>;
-  mobileOverflowPx: number;
-  scrollWidth: number;
-  innerWidth: number;
-  hasVisibleButton: boolean;
-}> {
-  return page.evaluate(
-    ({ checkOverflow, allowWelcome }) => {
-      const dot = document.getElementById('runtime-dot');
-      const welcomeStatus = document.getElementById('runtime-welcome-status');
-      const isRuntimeError = dot?.dataset.state === 'error' || welcomeStatus?.dataset.tone === 'error';
-      const rawRuntimeError = isRuntimeError
-        ? (
-            document.getElementById('runtime-status')?.textContent ||
-            document.getElementById('runtime-dock-status')?.textContent ||
-            document.querySelector('#app [role="alert"]')?.textContent ||
-            'The app could not render.'
-          )
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 400)
-        : undefined;
-
-      const app = document.getElementById('app');
-      const welcome = document.getElementById('runtime-welcome');
-      const visibleRoot = app && !app.hidden ? app : allowWelcome && welcome && !welcome.hidden ? welcome : null;
-
-      let blank = true;
-      let hasVisibleButton = false;
-      if (visibleRoot) {
-        const rect = visibleRoot.getBoundingClientRect();
-        const textLen = (visibleRoot.innerText || visibleRoot.textContent || '').trim().length;
-        const mediaCount = visibleRoot.querySelectorAll('svg, canvas, img, .leaflet-container').length;
-        blank = rect.height < 24 || (textLen === 0 && mediaCount === 0);
-
-        for (const btn of Array.from(visibleRoot.querySelectorAll<HTMLElement>('button, [role="button"]'))) {
-          if (btn.closest('#runtime-dock') || btn.closest('[hidden]')) continue;
-          const style = getComputedStyle(btn);
-          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-          const bRect = btn.getBoundingClientRect();
-          if (bRect.width >= 16 && bRect.height >= 16) {
-            hasVisibleButton = true;
-            break;
-          }
-        }
-      }
-
-      const collapsedMaps: Array<{ width: number; height: number }> = [];
-      for (const mapEl of Array.from(document.querySelectorAll<HTMLElement>('.leaflet-container'))) {
-        if (mapEl.closest('[hidden]')) continue;
-        const style = getComputedStyle(mapEl);
-        if (style.display === 'none' || style.visibility === 'hidden') continue;
-        const mRect = mapEl.getBoundingClientRect();
-        if (mRect.width < 80 || mRect.height < 80) {
-          collapsedMaps.push({ width: Math.round(mRect.width), height: Math.round(mRect.height) });
-        }
-      }
-
-      const scrollWidth = Math.round(document.documentElement.scrollWidth);
-      const innerWidth = Math.round(window.innerWidth);
-      const mobileOverflowPx = checkOverflow ? Math.max(0, scrollWidth - innerWidth) : 0;
-
-      return {
-        blank,
-        ...(rawRuntimeError ? { runtimeError: rawRuntimeError } : {}),
-        collapsedMaps,
-        mobileOverflowPx,
-        scrollWidth,
-        innerWidth,
-        hasVisibleButton,
-      };
-    },
-    { checkOverflow: Boolean(options.checkMobileOverflow), allowWelcome: Boolean(options.allowWelcome) },
-  );
-}
-
 async function waitForAppSettled(page: Page, settleMs = 550): Promise<void> {
   await page
     .waitForFunction(
@@ -670,7 +543,6 @@ async function waitForAppSettled(page: Page, settleMs = 550): Promise<void> {
 export async function captureAppPreviewsWithReport(
   distDir: string,
   options?: {
-    manifest?: PersonalAppManifest;
     requireWalletUi?: boolean;
     verificationChecks?: readonly AppRuntimeCheck[];
     timeoutMs?: number;
@@ -924,8 +796,10 @@ export async function captureAppPreviewsWithReport(
     if (timedOut) return buildReport();
 
     const renderedWorkspaceTexts: string[] = [];
-    const inspectMapMarkers = async (viewLabel: string) => {
-      const snap = await collectWorkspaceSnapshot(page).catch(() => undefined);
+    const inspectMapMarkers = async (
+      viewLabel: string,
+      snap: Awaited<ReturnType<typeof collectWorkspaceSnapshot>> | undefined,
+    ) => {
       if (!snap) return;
       if (snap.text) renderedWorkspaceTexts.push(snap.text);
       if (snap.nonCollapsedMaps > 0 && snap.markerCount === 0 && demoRecordCount > 0 && !timedOut) {
@@ -942,7 +816,7 @@ export async function captureAppPreviewsWithReport(
       }
     };
 
-    const desktopHealth = await inspectDomHealth(page).catch(() => undefined);
+    const desktopHealth = await collectWorkspaceSnapshot(page).catch(() => undefined);
     if (desktopHealth?.runtimeError) {
       addIssue({
         severity: 'error',
@@ -954,7 +828,7 @@ export async function captureAppPreviewsWithReport(
         severity: 'error',
         code: 'BLANK_RENDER',
         message:
-          'App rendered blank in desktop demo mode (/?demo=1). Ensure your default export mounts visible workspace content when wallet.demo is true.',
+          'App rendered blank in desktop demo mode (/?demo=1). Ensure your default export mounts visible workspace content when connection.isConnected is true (useEnboxConnection() is connected in demo mode).',
       });
     }
     for (const collapsed of desktopHealth?.collapsedMaps ?? []) {
@@ -965,7 +839,7 @@ export async function captureAppPreviewsWithReport(
       });
     }
     if (!desktopHealth?.runtimeError && !desktopHealth?.blank) {
-      await inspectMapMarkers('desktop overview');
+      await inspectMapMarkers('desktop overview', desktopHealth);
     }
 
     // 1. Desktop overview (sample data).
@@ -986,7 +860,7 @@ export async function captureAppPreviewsWithReport(
     if (!skipScreenshots && shots.length < maxScreenshots && !timedOut) {
       await page.setViewportSize(MOBILE_VIEWPORT).catch(() => {});
       await page.waitForTimeout(300);
-      const mobileHealth = await inspectDomHealth(page, { checkMobileOverflow: true }).catch(() => undefined);
+      const mobileHealth = await collectWorkspaceSnapshot(page, { checkMobileOverflow: true }).catch(() => undefined);
       if (mobileHealth?.runtimeError) {
         addIssue({
           severity: 'error',
@@ -1028,7 +902,7 @@ export async function captureAppPreviewsWithReport(
       seenLabels.add(next.label.toLowerCase());
       await page.mouse.click(next.x, next.y).catch(() => {});
       await page.waitForTimeout(450);
-      const tabHealth = await inspectDomHealth(page).catch(() => undefined);
+      const tabHealth = await collectWorkspaceSnapshot(page).catch(() => undefined);
       if (tabHealth?.runtimeError) {
         addIssue({
           severity: 'error',
@@ -1044,7 +918,7 @@ export async function captureAppPreviewsWithReport(
         });
       }
       if (!tabHealth?.runtimeError && !tabHealth?.blank) {
-        await inspectMapMarkers(`"${next.label}" view`);
+        await inspectMapMarkers(`"${next.label}" view`, tabHealth);
       }
       const captured = await takeShot(
         page,
@@ -1070,7 +944,7 @@ export async function captureAppPreviewsWithReport(
             .map(t => `"${t}"`)
             .join(
               ', ',
-            )}) on desktop overview or secondary views. Ensure useRecords()/useChildRecords() results display immediately on first load without hidden default date/status filters or mismatched schema field names.`,
+            )}) on desktop overview or secondary views. Ensure useStore(app.collection(...)) / useStore(app.children(...)) results from useFeature(AppStore) display immediately on first load without hidden default date/status filters or mismatched schema field names.`,
         });
       }
     }
@@ -1129,7 +1003,7 @@ export async function captureAppPreviewsWithReport(
         await waitForAppSettled(page, skipScreenshots ? 150 : 450);
         if (!timedOut) {
           if (options?.requireWalletUi) {
-            const splashHealth = await inspectDomHealth(page, { allowWelcome: true }).catch(() => undefined);
+            const splashHealth = await collectWorkspaceSnapshot(page, { allowWelcome: true }).catch(() => undefined);
             if (splashHealth?.runtimeError) {
               addIssue({
                 severity: 'error',
@@ -1141,7 +1015,7 @@ export async function captureAppPreviewsWithReport(
                 severity: 'error',
                 code: 'BROKEN_SPLASH',
                 message:
-                  'Disconnected connect screen (/?demo=1&splash=1) rendered without a visible Connect button. Render an app-themed splash screen with a visible button calling wallet.connect() when !wallet.connected && !wallet.demo.',
+                  'Disconnected connect screen (/?demo=1&splash=1) rendered without a visible Connect button. Render an app-themed splash screen with a visible button calling connection.connect() when !connection.isConnected (from useEnboxConnection()).',
               });
             }
             if (splashHealth) connectViewCompleted = true;
@@ -1151,9 +1025,7 @@ export async function captureAppPreviewsWithReport(
           }
         }
       } catch (error) {
-        const isTimeoutErr =
-          timedOut ||
-          (error instanceof Error && (error.name === 'TimeoutError' || /timeout \d+ms exceeded/i.test(error.message)));
+        const isTimeoutErr = timedOut || isPlaywrightTimeoutError(error);
         if (isTimeoutErr) timedOut = true;
         if (requireConnectView || isTimeoutErr) {
           const msg = error instanceof Error ? error.message.split('\n')[0] : 'Connect screen verification failed.';
@@ -1189,9 +1061,7 @@ export async function captureAppPreviewsWithReport(
     return buildReport();
   } catch (error) {
     const rawMsg = error instanceof Error ? error.message.split('\n')[0] : String(error);
-    const isTimeoutErr =
-      timedOut ||
-      (error instanceof Error && (error.name === 'TimeoutError' || /timeout \d+ms exceeded/i.test(error.message)));
+    const isTimeoutErr = timedOut || isPlaywrightTimeoutError(error);
     if (isTimeoutErr) timedOut = true;
     infrastructureError ??= {
       code: timedOut ? 'APP_VERIFICATION_TIMEOUT' : 'APP_VERIFIER_UNAVAILABLE',

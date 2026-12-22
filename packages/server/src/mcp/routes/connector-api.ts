@@ -1,11 +1,10 @@
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   type ConnectorMemoryScope,
   type ConnectorRegistrationEntry,
   connectorLineageGeneration,
   DEFAULT_CONNECTOR_MEMORY_SCOPES,
 } from '@briand/shared/capability-contract';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import express, { type Request, type Router } from 'express';
 import { TurnError } from '../../http-error.js';
@@ -14,34 +13,13 @@ import { MINIMAL_INITIAL_OAUTH_SCOPES, OAuthEnrollmentError } from '../../wallet
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { buildPublicOAuthSetupBundle } from './bundles.js';
-import type {
-  ConnectorConnectionBundle,
-  ConnectorReplacementImpact,
-  RemoteMcpBridgeRegistry,
-  RemoteMcpRouterOptions,
-} from './registry.js';
+import type { ConnectorConnectionBundle, ConnectorReplacementImpact, RemoteMcpRouterOptions } from './registry.js';
 import { parseScopeListInput, resolveSafeBaseUrl } from './shared.js';
 
 interface ConnectorApiDeps {
   options: RemoteMcpRouterOptions;
   auth: InferenceAuth;
   oauthIssuer: OAuthIssuer;
-  registry: RemoteMcpBridgeRegistry;
-}
-
-function parseVerdictBody(body: Record<string, unknown>): {
-  verdict: 'confirmed' | 'dismissed';
-  committedRecordId: string | undefined;
-} {
-  const verdict = body.verdict === 'confirmed' || body.verdict === 'dismissed' ? body.verdict : undefined;
-  if (!verdict) {
-    throw new TurnError(400, 'verdict must be "confirmed" or "dismissed".');
-  }
-  const committedRecordId =
-    typeof body.committedRecordId === 'string' && body.committedRecordId.trim()
-      ? body.committedRecordId.trim()
-      : undefined;
-  return { verdict, committedRecordId };
 }
 
 async function buildConnectionsAndImpacts(
@@ -158,10 +136,8 @@ function registerEnrollmentRoutes(
       const body = (req.body || {}) as Record<string, unknown>;
       const requestedProtocols = Array.isArray(body.allowedProtocols)
         ? body.allowedProtocols.map(String)
-        : [ASSISTANT_PROTOCOL_URI];
-      const forbidden = requestedProtocols.find(
-        uri => isReservedModule(uri) && uri !== ASSISTANT_PROTOCOL_URI && uri !== DATA_PROTOCOL_URI,
-      );
+        : [BRIAND_PROTOCOL_URI];
+      const forbidden = requestedProtocols.find(uri => isReservedModule(uri) && uri !== BRIAND_PROTOCOL_URI);
       if (forbidden) {
         throw new TurnError(400, 'Forbidden reserved module in allowedProtocols.');
       }
@@ -269,13 +245,13 @@ function registerEnrollmentRoutes(
       const body = (req.body || {}) as Record<string, unknown>;
       const transactionId = String(body.transactionId || '').trim();
 
-      const claimed = await oauthIssuer.walletTransactions.verifyAndClaim({ transactionId });
-      if (claimed.session.ownerDid !== ownerDid) {
+      const verified = await oauthIssuer.walletTransactions.verifyWalletCallbackOnce({ transactionId });
+      if (verified.ownerDid !== ownerDid) {
         throw new TurnError(403, 'Wallet approval DID does not match the connected browser account.');
       }
-      const completed = oauthIssuer.walletTransactions.completeClaimedTransaction({
+      const completed = oauthIssuer.walletTransactions.consumeVerifiedTransaction({
         transactionId,
-        claimToken: claimed.claimToken,
+        requireConfirmation: false,
       });
 
       const meta = completed.connectorMeta;
@@ -289,10 +265,10 @@ function registerEnrollmentRoutes(
         clientId,
         displayName,
         mode: 'replace',
-        allowedProtocols: session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI],
+        allowedProtocols: session.scopeProtocols.length > 0 ? session.scopeProtocols : [BRIAND_PROTOCOL_URI],
         allowedMemoryScopes: meta?.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
         grantedScopes: meta?.approvedScopes ?? [...MINIMAL_INITIAL_OAUTH_SCOPES],
-        delegatedGrant: { protocol: ASSISTANT_PROTOCOL_URI, scope: 'wallet-connect-delegated' },
+        delegatedGrant: { protocol: BRIAND_PROTOCOL_URI, scope: 'wallet-connect-delegated' },
         providerDid: session.providerDid,
         delegatePortableDid: session.delegatePortableDid,
         delegateGrants: session.delegateGrants,
@@ -322,20 +298,7 @@ function registerEnrollmentRoutes(
 }
 
 function registerConnectorManagementRoutes(router: Router, deps: ConnectorApiDeps): void {
-  const { options, auth, oauthIssuer, registry } = deps;
-
-  router.post('/proposals/:proposalId/verdict', async (req, res, next) => {
-    try {
-      const ownerDid = await auth.requireManagement(req, { fresh: true });
-      const proposalId = String(req.params.proposalId || '');
-      const { verdict, committedRecordId } = parseVerdictBody((req.body || {}) as Record<string, unknown>);
-      const updated = registry.staging.applyProposalVerdict({ ownerDid, proposalId, verdict, committedRecordId });
-      if (!updated) throw new TurnError(404, 'Staged memory proposal not found.');
-      res.json({ proposal: updated });
-    } catch (err) {
-      next(err);
-    }
-  });
+  const { options, auth, oauthIssuer } = deps;
 
   router.post('/:entryId/modules/grant', async (req, res, next) => {
     try {
@@ -399,7 +362,7 @@ function registerConnectorManagementRoutes(router: Router, deps: ConnectorApiDep
 }
 
 export function mountConnectorApiRoutes(app: express.Express, deps: ConnectorApiDeps): void {
-  const { options, auth, oauthIssuer, registry } = deps;
+  const { options, auth, oauthIssuer } = deps;
   const connectorApiRouter = express.Router();
 
   const requireBrowserAccount = (req: Request): string => {
@@ -419,14 +382,11 @@ export function mountConnectorApiRoutes(app: express.Express, deps: ConnectorApi
       const publicSetup = buildPublicOAuthSetupBundle(baseUrl);
       // Credential-free OAuth setup bundle: never mint bearer tokens during listing or UI refresh.
       const { connections, impacts } = await buildConnectionsAndImpacts(options, ownerDid, connectors, publicSetup);
-      const serverProposals = registry.staging.listProposalsForOwner(ownerDid, { status: 'pending' });
       res.json({
         connectors,
         setup: publicSetup,
         connections,
         impacts,
-        unreviewedProposals: serverProposals.map(p => p.memory),
-        serverProposals,
         backgroundSync: Boolean(options.background),
       });
     } catch (err) {

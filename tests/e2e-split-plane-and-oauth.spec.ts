@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { mockBrowserData } from './browser-data-mock';
+import { mockStandardApiRoutes } from './background-api-mock';
 
 const ts = '2026-11-11T12:00:00.000Z';
 
@@ -10,9 +11,7 @@ async function openNavigation(page: Page) {
   if (await menu.isVisible()) await menu.click();
 }
 
-test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enrolls a tool via Enbox Wallet PIN', async ({
-  page,
-}) => {
+test('ConnectorPanel enrolls a tool via Enbox Wallet fragment URI and SAS verification symbols', async ({ page }) => {
   await mockBrowserData(page, { connected: true, bitemporal: true });
 
   const records: Record<string, any[]> = {
@@ -32,7 +31,7 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enroll
       clientId: 'cimd-claude.ai-11223344',
       displayName: 'Claude',
       verifiedOrigin: 'https://claude.ai',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI, 'https://enbox.id/protocols/home-inventory/v1'],
+      allowedProtocols: [BRIAND_PROTOCOL_URI, 'https://enbox.id/protocols/home-inventory/v1'],
       allowedMemoryScopes: ['decision', 'preference', 'fact'],
       grantGeneration: 1,
       defaultTtlSeconds: 300,
@@ -41,126 +40,18 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enroll
     },
   ];
 
-  const serverProposals: any[] = [
-    {
-      proposalId: 'srv-prop-confirm-1',
-      status: 'pending',
-      memory: {
-        id: 'mem-staged-confirm-1',
-        content: 'Adopt per-user containers with bubblewrap isolation for workspace execution.',
-        category: 'decision',
-        kind: 'decision',
-        status: 'unreviewed',
-        originClass: 'agent',
-        provenance: {
-          spiffeId: 'spiffe://enbox.id/owner/abc123/connector/cimd-claude.ai-11223344',
-          workloadKind: 'connector',
-          originClass: 'agent',
-          clientId: 'cimd-claude.ai-11223344',
-          displayName: 'Claude',
-          verifiedOrigin: 'https://claude.ai',
-          taintLabels: ['untrusted-external'],
-          recordedAt: ts,
-        },
-        createdAt: ts,
-        updatedAt: ts,
-      },
-    },
-    {
-      proposalId: 'srv-prop-dismiss-2',
-      status: 'pending',
-      memory: {
-        id: 'mem-staged-dismiss-2',
-        content: 'Store plaintext private keys in shared gateway memory.',
-        category: 'decision',
-        kind: 'decision',
-        status: 'unreviewed',
-        originClass: 'agent',
-        provenance: {
-          spiffeId: 'spiffe://enbox.id/owner/abc123/connector/cimd-claude.ai-11223344',
-          workloadKind: 'connector',
-          originClass: 'agent',
-          clientId: 'cimd-claude.ai-11223344',
-          displayName: 'Claude',
-          verifiedOrigin: 'https://claude.ai',
-          taintLabels: ['untrusted-external'],
-          recordedAt: ts,
-        },
-        createdAt: ts,
-        updatedAt: ts,
-      },
-    },
-  ];
-
-  const proposalVerdicts: Array<{ proposalId: string; verdict: string; committedRecordId?: string }> = [];
   const enrollEvents: Array<{ step: string; payload: any }> = [];
   let enrollStatusCalls = 0;
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const req = route.request();
-      const path = new URL(req.url()).pathname;
-      const method = req.method();
-      const body = req.postDataJSON();
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-        });
-      }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      const durable = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (durable) {
-        const [, type, id] = durable;
-        const collection = (records[type] ??= []);
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const rec = { ...body.data, id: `dwn-${type}-${collection.length + 1}` };
-          collection.push(rec);
-          return json({ record: rec }, 201);
-        }
-        if (method === 'PATCH') {
-          const rec = collection.find(item => item.id === id);
-          if (rec) Object.assign(rec, body.changes);
-          return json({ record: rec });
-        }
-      }
-      if (path === '/__dwn-test/conversations' && method === 'GET') {
-        return json({ conversations: records.conversation });
-      }
-      if (path === '/__dwn-test/memories' && method === 'GET') {
-        return json({ memories: records.memory });
-      }
-      if (path === '/__dwn-test/protocols' && method === 'GET') {
-        return json({ protocols: [] });
-      }
-
+  await mockStandardApiRoutes(page, records, {
+    onRoute: async ({ path, method, body, json }) => {
       if (path === '/api/connectors' && method === 'GET') {
-        return json({
-          connectors,
-          serverProposals,
-        });
+        await json({ connectors });
+        return true;
       }
-
-      const propVerdictMatch = /^\/api\/connectors\/proposals\/([^/]+)\/verdict$/.exec(path);
-      if (propVerdictMatch && method === 'POST') {
-        const proposalId = decodeURIComponent(propVerdictMatch[1]);
-        proposalVerdicts.push({ proposalId, ...body });
-        const target = serverProposals.find(p => p.proposalId === proposalId);
-        if (target) target.status = body.verdict;
-        return json({ proposal: target });
-      }
-
       if (path === '/api/connectors/enroll/start' && method === 'POST') {
         enrollEvents.push({ step: 'start', payload: body });
-        return json(
+        await json(
           {
             transactionId: 'tx-wallet-enroll-1',
             walletUri:
@@ -170,11 +61,11 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enroll
           },
           201,
         );
+        return true;
       }
-
       if (path === '/api/connectors/enroll/tx-wallet-enroll-1/status' && method === 'GET') {
         enrollStatusCalls += 1;
-        return json({
+        await json({
           transactionId: 'tx-wallet-enroll-1',
           status: enrollStatusCalls >= 2 ? 'callback_received' : 'awaiting_wallet',
           hasWalletResponse: enrollStatusCalls >= 2,
@@ -185,12 +76,13 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enroll
           ],
           expiresAt: '2099-01-01T00:00:00Z',
         });
+        return true;
       }
-
       if (path === '/api/connectors/enroll/verify' && method === 'POST') {
         enrollEvents.push({ step: 'verify', payload: body });
         if (body.transactionId !== 'tx-wallet-enroll-1') {
-          return json({ error: 'Unknown wallet transaction.' }, 404);
+          await json({ error: 'Unknown wallet transaction.' }, 404);
+          return true;
         }
         const enrolled = {
           entryId: 'conn-codex-cli',
@@ -199,7 +91,7 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enroll
           spiffeId: 'spiffe://enbox.id/owner/abc123/connector/codex-cli',
           clientId: 'codex-cli',
           displayName: 'Codex CLI',
-          allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+          allowedProtocols: [BRIAND_PROTOCOL_URI],
           allowedMemoryScopes: ['decision', 'preference', 'fact', 'session'],
           grantGeneration: 1,
           defaultTtlSeconds: 300,
@@ -207,12 +99,15 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enroll
           updatedAt: ts,
         };
         connectors.unshift(enrolled);
-        return json({ connector: enrolled });
+        await json({ connector: enrolled });
+        return true;
       }
-
-      return json({ error: `Unmocked: ${method} ${path}` }, 404);
+      return false;
     },
-  );
+    onUnmatched: async ({ method, path, json }) => {
+      await json({ error: `Unmocked: ${method} ${path}` }, 404);
+    },
+  });
 
   await page.goto('/');
   await openNavigation(page);
@@ -221,42 +116,7 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enroll
   const panel = page.getByRole('region', { name: 'Connected tools' });
   await expect(panel).toBeVisible();
 
-  // 1. Confirm first server-staged MCP proposal -> commits to browser DWN + records confirmed verdict
-  const confirmCard = panel.getByTestId('suggestion-card-mem-staged-confirm-1');
-  await expect(confirmCard).toContainText(
-    'Adopt per-user containers with bubblewrap isolation for workspace execution.',
-  );
-  await confirmCard.getByRole('button', { name: 'Confirm' }).click();
-  await expect(confirmCard).toHaveCount(0);
-
-  expect(records.memory).toHaveLength(1);
-  expect(records.memory[0].content).toBe(
-    'Adopt per-user containers with bubblewrap isolation for workspace execution.',
-  );
-  expect(records.memory[0].status).toBe('confirmed');
-  expect(records.memory[0].originClass).toBe('agent');
-  expect(proposalVerdicts).toEqual([
-    {
-      proposalId: 'srv-prop-confirm-1',
-      verdict: 'confirmed',
-      committedRecordId: 'dwn-memory-1',
-    },
-  ]);
-
-  // 2. Dismiss second server-staged MCP proposal -> never writes to browser DWN
-  const dismissCard = panel.getByTestId('suggestion-card-mem-staged-dismiss-2');
-  await expect(dismissCard).toContainText('Store plaintext private keys in shared gateway memory.');
-  await dismissCard.getByRole('button', { name: 'Dismiss' }).click();
-  await expect(dismissCard).toHaveCount(0);
-
-  expect(records.memory).toHaveLength(1);
-  expect(proposalVerdicts).toHaveLength(2);
-  expect(proposalVerdicts[1]).toEqual({
-    proposalId: 'srv-prop-dismiss-2',
-    verdict: 'dismissed',
-  });
-
-  // 3. Enroll a new external tool via Enbox Wallet fragment URI + SAS 3-symbol verification
+  // Enroll a new external tool via Enbox Wallet fragment URI + SAS 3-symbol verification
   await panel.getByRole('button', { name: 'Approve new tool with Enbox Wallet' }).click();
   await panel.getByLabel('Tool client ID').fill('codex-cli');
   await panel.getByLabel('Tool display name').fill('Codex CLI');
@@ -284,16 +144,18 @@ test('ConnectorPanel confirms & dismisses server-staged MCP proposals and enroll
   ]);
 });
 
-test('Inbox surfaces active MCP staged memory proposals directly in Needs your review and clears the badge on confirm/dismiss', async ({
+test('Inbox surfaces browser-synced unreviewed memories in Needs your review and clears them on confirm/dismiss', async ({
   page,
 }) => {
   await mockBrowserData(page, { connected: true, bitemporal: true });
 
-  const serverProposals: any[] = [
-    {
-      proposalId: 'conn-prop-1',
-      status: 'pending',
-      memory: {
+  const records: Record<string, any[]> = {
+    conversation: [],
+    message: [],
+    run: [],
+    purge: [],
+    memory: [
+      {
         id: 'mem-conn-1',
         content: 'Standardize API pagination cursors on opaque base64url tokens.',
         category: 'decision',
@@ -311,11 +173,7 @@ test('Inbox surfaces active MCP staged memory proposals directly in Needs your r
         createdAt: ts,
         updatedAt: ts,
       },
-    },
-    {
-      proposalId: 'conn-prop-2',
-      status: 'pending',
-      memory: {
+      {
         id: 'mem-conn-2',
         content: 'Discard unverified note from untrusted tool.',
         category: 'fact',
@@ -332,81 +190,41 @@ test('Inbox surfaces active MCP staged memory proposals directly in Needs your r
         createdAt: ts,
         updatedAt: ts,
       },
-    },
-  ];
-
-  const records: Record<string, any[]> = {
-    conversation: [],
-    message: [],
-    run: [],
-    purge: [],
-    memory: [],
+    ],
   };
-  const proposalVerdicts: Array<{ proposalId: string; verdict: string; committedRecordId?: string }> = [];
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const req = route.request();
-      const path = new URL(req.url()).pathname;
-      const method = req.method();
-      const body = req.postDataJSON();
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-        });
+  await mockStandardApiRoutes(page, records, {
+    onRoute: async ({ path, json }) => {
+      if (path === '/api/background/session') {
+        await json({ ready: true, modules: [] });
+        return true;
       }
-      if (path === '/api/background/session') return json({ ready: true, modules: [] });
-      if (path === '/api/background/jobs') return json({ jobs: [] });
-      if (path === '/api/background/reviews') return json({ reviews: [] });
-      if (path === '/api/background/receipts') return json({ receipts: [] });
-      if (path === '/api/background/briefings') return json({ briefings: [], unreadCount: 0 });
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      const durable = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (durable) {
-        const [, type, id] = durable;
-        const collection = (records[type] ??= []);
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const rec = { ...body.data, id: `dwn-${type}-${collection.length + 1}` };
-          collection.push(rec);
-          return json({ record: rec }, 201);
-        }
-        if (method === 'PATCH') {
-          const rec = collection.find(item => item.id === id);
-          if (rec) Object.assign(rec, body.changes);
-          return json({ record: rec });
-        }
+      if (path === '/api/background/jobs') {
+        await json({ jobs: [] });
+        return true;
       }
-      if (path === '/__dwn-test/conversations') return json({ conversations: [] });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      if (path === '/api/connectors' && method === 'GET') {
-        return json({ connectors: [], serverProposals });
+      if (path === '/api/background/reviews') {
+        await json({ reviews: [] });
+        return true;
       }
-      const connVerdict = /^\/api\/connectors\/proposals\/([^/]+)\/verdict$/.exec(path);
-      if (connVerdict && method === 'POST') {
-        const propId = decodeURIComponent(connVerdict[1]);
-        proposalVerdicts.push({ proposalId: propId, ...body });
-        const found = serverProposals.find(p => p.proposalId === propId);
-        if (found) found.status = body.verdict;
-        return json({ proposal: found });
+      if (path === '/api/background/receipts') {
+        await json({ receipts: [] });
+        return true;
       }
-      return json({ error: `Unmocked: ${method} ${path}` }, 404);
+      if (path === '/api/background/briefings') {
+        await json({ briefings: [], unreadCount: 0 });
+        return true;
+      }
+      return false;
     },
-  );
+    onUnmatched: async ({ method, path, json }) => {
+      await json({ error: `Unmocked: ${method} ${path}` }, 404);
+    },
+  });
 
   await page.goto('/');
   await openNavigation(page);
 
-  await expect(page.getByTestId('sidebar-inbox-count')).toHaveText('2');
   await page
     .locator('.sidebar')
     .getByRole('button', { name: /^Inbox/ })
@@ -416,23 +234,21 @@ test('Inbox surfaces active MCP staged memory proposals directly in Needs your r
   await expect(inbox).toBeVisible();
   await expect(inbox.getByRole('heading', { name: 'Needs your review' })).toBeVisible();
 
-  const confirmCard = inbox.getByTestId('inbox-connector-proposal-conn-prop-1');
-  await expect(confirmCard).toContainText('Claude (claude.ai)');
-  await expect(confirmCard).toContainText('Standardize API pagination cursors on opaque base64url tokens.');
+  const confirmCard = inbox.locator('article.capture-review-card', {
+    hasText: 'Standardize API pagination cursors on opaque base64url tokens.',
+  });
+  await expect(confirmCard).toBeVisible();
   await confirmCard.getByRole('button', { name: 'Confirm' }).click();
   await expect(confirmCard).toHaveCount(0);
-  expect(records.memory).toHaveLength(1);
-  expect(records.memory[0].content).toBe('Standardize API pagination cursors on opaque base64url tokens.');
+  expect(records.memory.find(m => m.id === 'mem-conn-1')?.status).toBe('confirmed');
 
-  const dismissCard = inbox.getByTestId('inbox-connector-proposal-conn-prop-2');
-  await expect(dismissCard).toContainText('Custom Tool (unverified)');
+  const dismissCard = inbox.locator('article.capture-review-card', {
+    hasText: 'Discard unverified note from untrusted tool.',
+  });
+  await expect(dismissCard).toBeVisible();
   await dismissCard.getByRole('button', { name: 'Dismiss' }).click();
   await expect(dismissCard).toHaveCount(0);
+  expect(records.memory.find(m => m.id === 'mem-conn-2')?.status).toBe('hidden');
 
-  expect(proposalVerdicts).toEqual([
-    { proposalId: 'conn-prop-1', verdict: 'confirmed', committedRecordId: 'dwn-memory-1' },
-    { proposalId: 'conn-prop-2', verdict: 'dismissed' },
-  ]);
-  await expect(page.getByTestId('sidebar-inbox-count')).toHaveCount(0);
   await expect(inbox).toContainText('You’re all caught up.');
 });

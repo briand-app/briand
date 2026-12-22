@@ -1,6 +1,6 @@
 import { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
-import { DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol';
+import { BriandProtocol, type BrowserMetadata } from '@briand/shared/briand-protocol';
 import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import {
   compareRecordsByTemporalSort,
@@ -21,10 +21,7 @@ import {
   type McpModuleRecordPageState,
 } from '../server/types.js';
 
-function unwrapCatalogRecordData(bundle: ProtocolBundle, raw: unknown): Record<string, unknown> {
-  if (bundle.storage === 'broker-catalog-v1' && isRecord(raw) && raw.schemaVersion === 1 && isRecord(raw.data)) {
-    return raw.data as Record<string, unknown>;
-  }
+function unwrapCatalogRecordData(raw: unknown): Record<string, unknown> {
   return isRecord(raw) ? (raw as Record<string, unknown>) : { value: raw };
 }
 
@@ -56,7 +53,7 @@ export async function resolveCatalogBundleFromEnbox(
   if (!allowDataCatalog) return undefined;
 
   try {
-    const page = await enbox.using(DataProtocol).records.query('catalog', {
+    const page = await enbox.using(BriandProtocol).records.query('catalog', {
       from: enbox.connectedDid,
       pagination: { limit: 50 },
     });
@@ -176,14 +173,13 @@ export async function queryModuleRecordByIdFromEnbox(
     ...(rec.dataCid ? { dataCid: rec.dataCid } : {}),
     ...(rec.contextId ? { contextId: rec.contextId } : {}),
     ...(derivedParent ? { parentContextId: derivedParent } : {}),
-    data: unwrapCatalogRecordData(bundle, raw),
+    data: unwrapCatalogRecordData(raw),
     updatedAt: rec.timestamp || rec.dateCreated,
   };
 }
 
 async function projectDelegatedModuleRecord(
   enbox: Enbox,
-  bundle: ProtocolBundle,
   protocol: string,
   canonicalPath: string,
   rec: {
@@ -220,7 +216,7 @@ async function projectDelegatedModuleRecord(
     ...(dataCid ? { dataCid } : {}),
     ...(rec.contextId ? { contextId: rec.contextId } : {}),
     ...(rec.parentId && rec.contextId ? { parentContextId: rec.contextId.split('/').slice(0, -1).join('/') } : {}),
-    data: unwrapCatalogRecordData(bundle, raw),
+    data: unwrapCatalogRecordData(raw),
     updatedAt: rec.timestamp || rec.dateCreated,
   };
 }
@@ -247,7 +243,6 @@ function selectModuleQueryPaths(
 
 async function queryModulePathPage(
   enbox: Enbox,
-  bundle: ProtocolBundle,
   input: {
     protocol: string;
     canonicalPath: string;
@@ -285,7 +280,7 @@ async function queryModulePathPage(
   let scanned = 0;
   for (const rec of page.records ?? []) {
     scanned++;
-    const item = await projectDelegatedModuleRecord(enbox, bundle, protocol, canonicalPath, rec);
+    const item = await projectDelegatedModuleRecord(enbox, protocol, canonicalPath, rec);
     // Apply the same scrubbed projection before matching/counting.
     const scrubbed = toMcpRecordDto(item);
     const isMatch = !query || matchesSearchQuery(query, [JSON.stringify(scrubbed.data)]);
@@ -383,7 +378,7 @@ export async function queryModuleRecordsPageFromEnbox(
     if (pathIndex > initialPathIndex) {
       await assertDelegateModuleReadGrants(enbox, protocol, pathDesc.path);
     }
-    const page = await queryModulePathPage(enbox, bundle, {
+    const page = await queryModulePathPage(enbox, {
       protocol,
       canonicalPath: pathDesc.path,
       schemaUri: pathDesc.schemaUri,
@@ -433,32 +428,4 @@ export async function queryModuleRecordsPageFromEnbox(
         }
       : {}),
   };
-}
-
-export async function queryModuleRecordsFromEnbox(
-  enbox: Enbox,
-  protocol: string,
-  path: string,
-  allowDataCatalog: boolean,
-  maxRecords = 500,
-  parentContextId?: string,
-): Promise<McpModuleRecord[]> {
-  const items: McpModuleRecord[] = [];
-  let state: McpModuleRecordPageState | undefined;
-  let pages = 0;
-  do {
-    const page = await queryModuleRecordsPageFromEnbox(enbox, {
-      protocol,
-      path,
-      allowDataCatalog,
-      parentContextId,
-      limit: Math.min(50, Math.max(1, maxRecords - items.length)),
-      state,
-      maxScanRows: 500,
-    });
-    items.push(...page.records);
-    state = page.nextState;
-    pages++;
-  } while (state && items.length < maxRecords && pages < 20);
-  return items.slice(0, maxRecords);
 }

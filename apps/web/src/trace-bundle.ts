@@ -88,17 +88,16 @@ export async function collectConversationTraces(
   jobs: readonly BackgroundJob[] = [],
   extraTraceIds: readonly string[] = [],
 ): Promise<AnyTraceRecord[]> {
-  const [convRuns, globalTraces] = await Promise.all([
-    conversationId
-      ? (browserData.runs(conversationId, owner).catch(() => []) as Promise<AnyTraceRecord[]>)
-      : Promise.resolve([] as AnyTraceRecord[]),
+  // `allTraces` already reads every `'trace'` record once; only fall back to `runs`
+  // when a test/minimal client does not expose `allTraces`.
+  const allRaw =
     typeof browserData.allTraces === 'function'
-      ? browserData.allTraces(owner).catch(() => [] as AnyTraceRecord[])
-      : Promise.resolve([] as AnyTraceRecord[]),
-  ]);
+      ? await browserData.allTraces(owner).catch(() => [] as AnyTraceRecord[])
+      : conversationId
+        ? ((await browserData.runs(conversationId, owner).catch(() => [])) as AnyTraceRecord[])
+        : [];
   const merged = new Map<string, AnyTraceRecord>();
-  for (const r of Array.isArray(convRuns) ? convRuns : []) merged.set(r.traceId || r.id || `${merged.size}`, r);
-  for (const t of Array.isArray(globalTraces) ? globalTraces : []) merged.set(t.traceId || t.id || `${merged.size}`, t);
+  for (const t of Array.isArray(allRaw) ? allRaw : []) merged.set(t.traceId || t.id || `${merged.size}`, t);
   const all = [...merged.values()];
 
   const messageIds = new Set(messages.map(m => m.id));
@@ -129,22 +128,28 @@ export async function collectConversationTraces(
     }
   }
 
+  const traceMatches = (trace: AnyTraceRecord): boolean => {
+    const traceId = trace.traceId || trace.id || '';
+    const parentJobId = 'parentJobId' in trace ? trace.parentJobId : undefined;
+    const appId = 'appId' in trace ? trace.appId : undefined;
+    const traceMessageId =
+      ('messageId' in trace ? trace.messageId : undefined) ??
+      ('userMessageId' in trace ? trace.userMessageId : undefined);
+    return (
+      Boolean(conversationId && trace.conversationId === conversationId) ||
+      (traceId !== '' && linkedTraceIds.has(traceId)) ||
+      (typeof parentJobId === 'string' && linkedTraceIds.has(parentJobId)) ||
+      (typeof traceMessageId === 'string' && messageIds.has(traceMessageId)) ||
+      (typeof appId === 'string' && linkedAppIds.has(appId))
+    );
+  };
+
   for (let pass = 0; pass < 4; pass++) {
     let changed = false;
     for (const trace of all) {
+      if (!traceMatches(trace)) continue;
       const traceId = trace.traceId || trace.id || '';
-      const parentJobId = 'parentJobId' in trace ? trace.parentJobId : undefined;
       const appId = 'appId' in trace ? trace.appId : undefined;
-      const traceMessageId =
-        ('messageId' in trace ? trace.messageId : undefined) ??
-        ('userMessageId' in trace ? trace.userMessageId : undefined);
-      const matches =
-        Boolean(conversationId && trace.conversationId === conversationId) ||
-        (traceId !== '' && linkedTraceIds.has(traceId)) ||
-        (typeof parentJobId === 'string' && linkedTraceIds.has(parentJobId)) ||
-        (typeof traceMessageId === 'string' && messageIds.has(traceMessageId)) ||
-        (typeof appId === 'string' && linkedAppIds.has(appId));
-      if (!matches) continue;
       if (traceId && !linkedTraceIds.has(traceId)) {
         linkedTraceIds.add(traceId);
         changed = true;
@@ -171,19 +176,8 @@ export async function collectConversationTraces(
 
   const seen = new Map<string, AnyTraceRecord>();
   for (const trace of all) {
+    if (!traceMatches(trace)) continue;
     const key = trace.traceId || trace.id || '';
-    const parentJobId = 'parentJobId' in trace ? trace.parentJobId : undefined;
-    const appId = 'appId' in trace ? trace.appId : undefined;
-    const traceMessageId =
-      ('messageId' in trace ? trace.messageId : undefined) ??
-      ('userMessageId' in trace ? trace.userMessageId : undefined);
-    const matches =
-      Boolean(conversationId && trace.conversationId === conversationId) ||
-      (key !== '' && linkedTraceIds.has(key)) ||
-      (typeof parentJobId === 'string' && linkedTraceIds.has(parentJobId)) ||
-      (typeof traceMessageId === 'string' && messageIds.has(traceMessageId)) ||
-      (typeof appId === 'string' && linkedAppIds.has(appId));
-    if (!matches) continue;
     const dedupKey = key || `${trace.kind}:${trace.createdAt}:${seen.size}`;
     seen.set(dedupKey, trace);
   }
@@ -195,32 +189,41 @@ export async function collectConversationTraces(
   );
 }
 
-export interface AssembledConversationBundle {
+export interface ConversationBundleSources {
+  owner: string;
+  conversation?: Conversation;
+  safeMessages: Array<Record<string, unknown>>;
+  traces: AnyTraceRecord[];
+  linkedJobs: BackgroundJob[];
+  linkedApps: Array<Record<string, unknown>>;
+  linkedAppVersions: Array<Record<string, unknown>>;
+  linkedMemories: Memory[];
+  linkedReviews: Array<Record<string, unknown>>;
+  linkedReceipts: Array<Record<string, unknown>>;
+}
+
+export interface SerializedConversationBundle {
   bundle: SharedFeedbackBundle;
   json: string;
   bytes: number;
+}
+
+export interface AssembledConversationBundle extends SerializedConversationBundle {
   digest: string;
 }
 
-export async function assembleConversationBundle(params: {
+/** Fetches all DWN data needed for a feedback bundle once when the dialog opens. */
+export async function fetchConversationBundleData(params: {
   owner: string;
   conversation?: Conversation;
   messages?: Message[];
   jobs: BackgroundJob[];
-  briandVersion?: string;
-  rating: FeedbackRating;
-  note?: string;
-  targetMessageId?: string;
   targetTraceId?: string;
   failure?: FeedbackFailureContext;
-  includedSections: FeedbackIncludedSections;
-  feedbackId?: string;
-}): Promise<AssembledConversationBundle> {
-  const { owner, conversation, jobs, includedSections } = params;
+}): Promise<ConversationBundleSources> {
+  const { owner, conversation, jobs } = params;
   const messages = params.messages ?? [];
   const conversationId = conversation?.id;
-  const feedbackId = params.feedbackId ?? `fb-${crypto.randomUUID()}`;
-  const submittedAt = new Date().toISOString();
   const extraTraceIds = [params.targetTraceId, params.failure?.jobId].filter((id): id is string => Boolean(id));
   const safeList = async <T extends Record<string, unknown>>(path: 'app' | 'appVersion' | 'review' | 'receipt') =>
     typeof browserData.listBriandPath === 'function' ? browserData.listBriandPath<T>(path, owner).catch(() => []) : [];
@@ -334,22 +337,53 @@ export async function assembleConversationBundle(params: {
       return false;
     });
 
-  const safeMessages = messages.map(sanitizeMessageForBundle);
+  return {
+    owner,
+    conversation,
+    safeMessages: messages.map(sanitizeMessageForBundle),
+    traces,
+    linkedJobs,
+    linkedApps,
+    linkedAppVersions,
+    linkedMemories,
+    linkedReviews,
+    linkedReceipts,
+  };
+}
+
+/** Pure client-side filtering & serialization from pre-fetched DWN sources (zero I/O). */
+export function buildConversationBundle(
+  sources: ConversationBundleSources,
+  params: {
+    briandVersion?: string;
+    rating: FeedbackRating;
+    note?: string;
+    targetMessageId?: string;
+    targetTraceId?: string;
+    failure?: FeedbackFailureContext;
+    includedSections: FeedbackIncludedSections;
+    feedbackId?: string;
+    submittedAt?: string;
+  },
+): SerializedConversationBundle {
+  const { includedSections } = params;
+  const feedbackId = params.feedbackId ?? `fb-${crypto.randomUUID()}`;
+  const submittedAt = params.submittedAt ?? new Date().toISOString();
   const trimmedNote = params.note?.trim();
 
   const summary: FeedbackBundleSummary = {
     conversationTitle:
-      conversation?.title ||
+      sources.conversation?.title ||
       params.failure?.title ||
       (params.failure?.jobKind ? `Failed ${params.failure.jobKind}` : 'Issue report'),
-    messageCount: includedSections.messages ? safeMessages.length : 0,
-    traceCount: includedSections.traces ? traces.length : 0,
-    appCount: includedSections.apps ? linkedApps.length : 0,
-    appVersionCount: includedSections.apps ? linkedAppVersions.length : 0,
-    memoryCount: includedSections.memoriesAndReceipts ? linkedMemories.length : 0,
-    reviewCount: includedSections.memoriesAndReceipts ? linkedReviews.length : 0,
-    receiptCount: includedSections.memoriesAndReceipts ? linkedReceipts.length : 0,
-    jobCount: includedSections.traces ? linkedJobs.length : 0,
+    messageCount: includedSections.messages ? sources.safeMessages.length : 0,
+    traceCount: includedSections.traces ? sources.traces.length : 0,
+    appCount: includedSections.apps ? sources.linkedApps.length : 0,
+    appVersionCount: includedSections.apps ? sources.linkedAppVersions.length : 0,
+    memoryCount: includedSections.memoriesAndReceipts ? sources.linkedMemories.length : 0,
+    reviewCount: includedSections.memoriesAndReceipts ? sources.linkedReviews.length : 0,
+    receiptCount: includedSections.memoriesAndReceipts ? sources.linkedReceipts.length : 0,
+    jobCount: includedSections.traces ? sources.linkedJobs.length : 0,
     approxBytes: 0,
   };
 
@@ -358,7 +392,7 @@ export async function assembleConversationBundle(params: {
     feedbackId,
     submittedAt,
     ...(params.briandVersion ? { briandVersion: params.briandVersion } : {}),
-    ownerDid: owner,
+    ownerDid: sources.owner,
     rating: params.rating,
     ...(trimmedNote ? { note: trimmedNote.slice(0, 4000) } : {}),
     ...(params.targetMessageId ? { targetMessageId: params.targetMessageId } : {}),
@@ -368,27 +402,27 @@ export async function assembleConversationBundle(params: {
     summary,
     ...(includedSections.messages
       ? {
-          ...(conversation ? { conversation: conversation as unknown as Record<string, unknown> } : {}),
-          messages: safeMessages,
+          ...(sources.conversation ? { conversation: sources.conversation as unknown as Record<string, unknown> } : {}),
+          messages: sources.safeMessages,
         }
       : {}),
     ...(includedSections.traces
       ? {
-          traces,
-          jobs: linkedJobs as unknown as Array<Record<string, unknown>>,
+          traces: sources.traces,
+          jobs: sources.linkedJobs as unknown as Array<Record<string, unknown>>,
         }
       : {}),
     ...(includedSections.apps
       ? {
-          apps: linkedApps,
-          appVersions: linkedAppVersions,
+          apps: sources.linkedApps,
+          appVersions: sources.linkedAppVersions,
         }
       : {}),
     ...(includedSections.memoriesAndReceipts
       ? {
-          memories: linkedMemories as unknown as Array<Record<string, unknown>>,
-          reviews: linkedReviews,
-          receipts: linkedReceipts,
+          memories: sources.linkedMemories as unknown as Array<Record<string, unknown>>,
+          reviews: sources.linkedReviews,
+          receipts: sources.linkedReceipts,
         }
       : {}),
   };
@@ -397,6 +431,25 @@ export async function assembleConversationBundle(params: {
   bundle.summary.approxBytes = compactBytes;
   const json = JSON.stringify(bundle, null, 2);
   const bytes = compactBytes + String(compactBytes).length - 1;
-  const digest = await sha256Hex(json);
-  return { bundle, json, bytes, digest };
+  return { bundle, json, bytes };
+}
+
+export async function assembleConversationBundle(params: {
+  owner: string;
+  conversation?: Conversation;
+  messages?: Message[];
+  jobs: BackgroundJob[];
+  briandVersion?: string;
+  rating: FeedbackRating;
+  note?: string;
+  targetMessageId?: string;
+  targetTraceId?: string;
+  failure?: FeedbackFailureContext;
+  includedSections: FeedbackIncludedSections;
+  feedbackId?: string;
+}): Promise<AssembledConversationBundle> {
+  const sources = await fetchConversationBundleData(params);
+  const built = buildConversationBundle(sources, params);
+  const digest = await sha256Hex(built.json);
+  return { ...built, digest };
 }

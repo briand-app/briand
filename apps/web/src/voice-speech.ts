@@ -1,7 +1,9 @@
+import { stripDsmlMarkup } from '@briand/shared/dsml';
+import { createExternalStore, readLocalStorage, writeLocalStorage } from './flag-store';
 import { getAudioContextConstructor } from './voice-capture';
 
 const VOICE_PREF_KEY = 'briand:tts-voice:v1';
-const voiceListeners = new Set<() => void>();
+const voicePreferenceStore = createExternalStore(() => readLocalStorage(VOICE_PREF_KEY).trim());
 let primedAudioContext: AudioContext | undefined;
 
 /** Call synchronously inside a user tap/click before opening Voice Mode so iOS
@@ -33,37 +35,20 @@ function takePrimedAudioContext(): AudioContext | undefined {
   return ctx;
 }
 
-export function getStoredVoiceId(): string {
-  try {
-    return localStorage.getItem(VOICE_PREF_KEY)?.trim() || '';
-  } catch {
-    return '';
-  }
+export function useStoredVoiceId(): string {
+  return voicePreferenceStore.useStore();
 }
 
 export function setStoredVoiceId(voiceId: string): void {
   const cleaned = voiceId.trim();
-  try {
-    if (cleaned) localStorage.setItem(VOICE_PREF_KEY, cleaned);
-    else localStorage.removeItem(VOICE_PREF_KEY);
-  } catch {}
-  for (const listener of voiceListeners) listener();
-}
-
-export function subscribeVoicePreference(listener: () => void): () => void {
-  voiceListeners.add(listener);
-  return () => {
-    voiceListeners.delete(listener);
-  };
+  writeLocalStorage(VOICE_PREF_KEY, cleaned || null);
+  voicePreferenceStore.notify();
 }
 
 /** Converts assistant Markdown replies into clean natural text suitable for TTS. */
 export function markdownToSpeechText(raw: string, options?: { fallbackForCodeOnly?: boolean }): string {
   if (!raw || !raw.trim()) return '';
-  let text = raw
-    // Strip any leaked DeepSeek tool-call markup
-    .replace(/<[|｜]DSML[|｜][^>]*>[\s\S]*?<\/[|｜]DSML[|｜][^>]*>/gi, ' ')
-    .replace(/<[|｜]DSML[|｜][^>]*>/gi, ' ');
+  let text = stripDsmlMarkup(raw);
 
   const hadCodeBlock = /```[\s\S]*?```/.test(text);
   text = text

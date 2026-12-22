@@ -3,7 +3,7 @@ import test from 'node:test';
 import { DwnPermissionGrant } from '@enbox/agent';
 import { PermissionsModule, DwnInterfaceName, DwnMethodName } from '@enbox/dwn-sdk-js';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { InferenceAuth } from './inference-auth.js';
 import { createApp } from './app.js';
@@ -45,7 +45,7 @@ test('control APIs require explicit broad workspace-write authority and recheck 
       encodedData: message.encodedData,
     });
     const management = publicGrant(choose(WORKSPACE_PROTOCOL_URI, 'Write'));
-    const read = publicGrant(choose(ASSISTANT_PROTOCOL_URI, 'Read'));
+    const read = publicGrant(choose(BRIAND_PROTOCOL_URI, 'Read'));
     const login = async (grant: unknown) => {
       const challenge = await (
         await fetch(base + '/api/auth/challenge', {

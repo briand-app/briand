@@ -32,7 +32,6 @@ const steps: Record<string, string> = {
   interrupted: 'Resuming',
   publishing: 'Publishing',
   published: 'Publishing',
-  refreshing_sources: 'Refreshing its data',
 };
 
 export function jobStep(job: Pick<BackgroundJob, 'status' | 'stage' | 'progress'> | undefined): string | undefined {
@@ -317,9 +316,6 @@ const turnSteps: Record<string, string> = {
   plan_preview: 'Waiting for plan review',
   plan_approved: 'Starting plan',
   applying_steering: 'Applying your guidance',
-  module_proposal_prepared: 'Preparing collection proposal',
-  verifying_private_module: 'Checking your new collection',
-  module_proposal_resumed: 'Preparing initial records',
   app_queued: 'Starting app',
   publication_queued: 'Starting app',
   answering: 'Thinking',

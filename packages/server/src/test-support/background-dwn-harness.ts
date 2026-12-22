@@ -16,13 +16,13 @@ import type {
   ServerInfo,
 } from '@enbox/dwn-clients';
 import { DataStream, type GenericMessage, type ReplicationApplyResult } from '@enbox/dwn-sdk-js';
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { typedProtocol } from '../protocols.js';
-import { DelegatedDwnSessionPool } from '../mcp/delegated-dwn-store.js';
-import { createDefaultLocalConnectorEntry } from '../mcp/mcp-server.js';
+import { DelegatedDwnSessionPool } from '../mcp/stores/index.js';
+import { createDefaultLocalConnectorEntry } from '../mcp/server/index.js';
 
 export const CANONICAL_STOCKS_PROTOCOL_URI = 'https://enbox.id/modules/stock-watchlists/v1';
 
@@ -92,9 +92,7 @@ export function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxR
 
 /** A real DWN, real wallet approval and real SDK crypto, with only HTTP replaced
  * by in-process delivery. Useful for testing persistence rather than fake IDs. */
-export async function createBackgroundDwnHarness(
-  options: { startWithoutStock?: boolean; canonicalStock?: boolean } = {},
-) {
+export async function createBackgroundDwnHarness(options: { startWithoutStock?: boolean } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'enbox-background-dwn-'));
   const harness = await PlatformAgentTestHarness.setup({
     agentClass: EnboxUserAgent,
@@ -159,7 +157,7 @@ export async function createBackgroundDwnHarness(
     testDwnUrls: [endpoint],
   });
   const stockBundle = PROTOCOL_CATALOG.find(bundle => bundle.id === 'stock-watchlists')!;
-  const baseModules = [{ module: AssistantProtocol, permissions: ['read', 'write'] as const }];
+  const baseModules = [{ module: BriandProtocol, permissions: ['read', 'write'] as const }];
   const requestedModules = [
     ...baseModules,
     ...(!options.startWithoutStock

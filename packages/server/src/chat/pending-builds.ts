@@ -25,9 +25,9 @@ type SettledBuildSavesVerdict =
   | { outcome: 'skipped_dismissed' }
   | { outcome: 'blocked_missing_modules'; missingModules: string[]; failureReason: string };
 
-/** Returns all turn save entries except internal initial ingestion saves for module proposals. */
+/** Returns all turn save entries. */
 export function getNonProposalSaveEntries(state: Pick<ChatCheckpoint, 'saves'>): Array<[string, ChatSaveEntry]> {
-  return Object.entries(state.saves ?? {}).filter(([key]) => !key.startsWith('proposal-initial:'));
+  return Object.entries(state.saves ?? {});
 }
 
 /** Collects every distinct module URI referenced by a save entry's candidates or outcome records. */
@@ -186,12 +186,6 @@ export async function submitAppBuildIntent(
     return { status: 'blocked_missing_modules', message: selectionIssue };
   }
   ctx.context.assertActive();
-  const activeVariant =
-    intent.modelVariant && ctx.workspace.microapps.resolveVariant(intent.modelVariant)
-      ? intent.modelVariant
-      : ctx.input.appModelVariant && ctx.workspace.microapps.resolveVariant(ctx.input.appModelVariant)
-        ? ctx.input.appModelVariant
-        : undefined;
   const publishAllowed = intent.publish === true && requestedPublication(ctx.input.text);
   try {
     const job = ctx.workspace.submit(
@@ -202,7 +196,6 @@ export async function submitAppBuildIntent(
         modules,
         ...(intent.writeModules !== undefined ? { writeModules: intent.writeModules } : {}),
         ...(intent.appId ? { appId: intent.appId } : {}),
-        ...(activeVariant ? { modelVariant: activeVariant } : {}),
         publish: publishAllowed,
         context: {
           conversationId: ctx.state.conversation!.id,

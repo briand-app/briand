@@ -24,7 +24,7 @@ export async function mockStandardApiRoutes(
   options: {
     status?: Record<string, unknown>;
     connectors?: Record<string, unknown>;
-    requests?: Array<{ path: string; method: string; body: any }>;
+    requests?: Array<{ path: string; method: string; body: any; url?: string }>;
     onRoute?: (ctx: MockRouteContext) => Promise<boolean | void>;
     onUnmatched?: (ctx: MockRouteContext) => Promise<void>;
   } = {},
@@ -37,7 +37,7 @@ export async function mockStandardApiRoutes(
       const path = url.pathname;
       const method = request.method();
       const body = request.postData() ? request.postDataJSON() : undefined;
-      options.requests?.push({ path, method, body });
+      options.requests?.push({ path, method, body, url: request.url() });
       const json = (value: unknown, status = 200) =>
         route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
       const ctx: MockRouteContext = { route, url, path, method, body, json };
@@ -60,7 +60,6 @@ export async function mockStandardApiRoutes(
       if (path === '/api/connectors') {
         return json({
           connectors: [],
-          serverProposals: [],
           ...options.connectors,
         });
       }
@@ -89,8 +88,15 @@ export async function mockStandardApiRoutes(
         }
         if (method === 'PATCH') {
           const target = collection.find(item => item.id === id);
-          if (target) Object.assign(target, body?.changes ?? {});
+          if (!target) return json({ error: 'Unknown record type' }, 404);
+          Object.assign(target, body?.changes ?? {});
           return json({ record: target });
+        }
+        if (method === 'DELETE' && id) {
+          const idx = collection.findIndex(item => item.id === id);
+          if (idx < 0) return json({ error: 'Unknown record type' }, 404);
+          collection.splice(idx, 1);
+          return json({ ok: true });
         }
       }
 
@@ -173,7 +179,7 @@ export async function mockBackgroundApi(
       if (path.endsWith('/reviews')) return json({ reviews: [] });
       if (path.endsWith('/receipts')) return json({ receipts: [] });
       if (path.endsWith('/policies')) return json({ policies: [] });
-      if (path.endsWith('/apps')) return json({ apps: [], suggestions: [] });
+      if (path.endsWith('/apps')) return json({ apps: [] });
       if (path.endsWith('/jobs') && method === 'GET') return json({ jobs });
       if (path.endsWith('/jobs') && method === 'POST') {
         const id = `job-${jobs.length + 1}`,

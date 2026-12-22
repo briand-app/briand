@@ -1,8 +1,4 @@
-export {
-  PersistentMcpStagingStore,
-  type StagedMemoryProposal,
-  type StagedVerdictStatus,
-} from './staging-store.js';
+export { PersistentMcpStagingStore } from './staging-store.js';
 
 export {
   DelegatedDwnSessionPool,
@@ -19,7 +15,6 @@ export {
 export {
   hasCurrentModuleGrants,
   queryModuleRecordByIdFromEnbox,
-  queryModuleRecordsFromEnbox,
   queryModuleRecordsPageFromEnbox,
   resolveCatalogBundleFromEnbox,
 } from './enbox-module-queries.js';

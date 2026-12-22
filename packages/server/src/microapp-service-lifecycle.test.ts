@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import test from 'node:test';
 import { hasCompleteAppVerification } from '@briand/shared/app-artifacts';
 import { findModule } from '@briand/shared/module-directory';
 import type { PersonalApp } from '@briand/shared/personal-apps';
-import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import express from 'express';
 import { AppDataSources } from './app-data-sources.js';
 import { createBackgroundRouter } from './background-routes.js';
 import type { InferenceProvider } from './inference.js';
 import type { InferenceAuth } from './inference-auth.js';
-import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { MemoryMcpServer } from './mcp/server/index.js';
 import { validateAppBuild } from './microapps/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
@@ -24,12 +23,10 @@ import {
   until,
 } from './test-support/microapp-test-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
-import { sourceArchiveZip } from './zip-archive.js';
 
 test('the agent builds and publishes from schemas, keeps private values out of artifacts, and resumes a necessary app question', async () => {
   const env = await createMicroAppTestEnv({
     prefix: 'apps',
-    canonicalStock: true,
     secret: 'app-service-test-secret-minimum-32-bytes',
     executeBackgroundData: async (reqOwner, op, opts, fallback) => {
       assert.equal(reqOwner, env.owner);
@@ -383,18 +380,12 @@ test('the agent builds and publishes from schemas, keeps private values out of a
     );
     const versions = await workspace.microapps.versions(owner, app.appId);
     assert.equal(versions.length, 1);
-    assert.equal(sourceArchiveZip(versions[0].sourceArchive).readUInt32LE(0), 0x04034b50);
+    const exported = await workspace.microapps.exportAppSourceZip(owner, app.appId, versions[0]!.versionId);
+    assert.ok(exported);
+    assert.equal(exported.filename, `${app.appId}-${versions[0]!.versionId}.zip`);
+    assert.equal(exported.zip.readUInt32LE(0), 0x04034b50);
+    assert.equal(await workspace.microapps.exportAppSourceZip(owner, app.appId, `v-${'0'.repeat(40)}`), undefined);
     assert.equal((await workspace.apps(owner)).apps[0].status, 'published');
-    await env.f.approveModule(internalWorkspaceBundle(APP_CACHE_PROTOCOL_URI)!, true);
-    const refresh = workspace.submit(owner, 'apps.refresh', { appId: app.appId }, 'refresh-public-source');
-    await until(env.ledger, owner, refresh.id, 'succeeded');
-    const cached = await workspace.capture.records(owner, APP_CACHE_PROTOCOL_URI, 'cache');
-    assert.equal(cached.length, 1);
-    assert.deepEqual(cached[0].data.data, { items: [{ title: 'Public release' }] });
-    assert.equal(cached[0].data.appId, app.appId);
-    assert.equal(app.manifest.cache.path, 'cache');
-    const remoteCache = await env.f.ownerEnbox.dwn.records.read({ filter: { recordId: cached[0].id } });
-    assert.ok(remoteCache.record?.encryption);
     const context = { module: TASKS_PROTOCOL_URI, messageId: 'saved-task-message' };
     const tasks = workspace.submit(
       owner,
@@ -461,7 +452,6 @@ test('the agent builds and publishes from schemas, keeps private values out of a
 test('an app asks once before sharing any record field with an external service and keeps the approved plan', async () => {
   const env = await createMicroAppTestEnv({
     prefix: 'consent',
-    canonicalStock: true,
     artifacts: false,
     secret: 'app-service-test-secret-minimum-32-bytes',
   });
@@ -576,12 +566,11 @@ test('an app asks once before sharing any record field with an external service 
   }
 });
 
-test('deleteApp requires wallet delete access, unpublishes the app, cancels jobs/schedules, cleans DWN + artifacts, and keeps user data intact', async () => {
+test('deleteApp requires wallet delete access, unpublishes the app, cancels active jobs, cleans DWN + artifacts, and keeps user data intact', async () => {
   let deletedArtifactAppId: string | undefined;
   const env = await createMicroAppTestEnv({
     prefix: 'del',
-    canonicalStock: true,
-    deleteAccess: { includeAppCache: true, grantImmediately: false, appName: 'Delete app access' },
+    deleteAccess: { grantImmediately: false, appName: 'Delete app access' },
     secret: 'app-delete-test-secret-minimum-32-bytes',
     deleteAppArtifact: async (_owner, appId, artifacts) => {
       deletedArtifactAppId = appId;
@@ -664,33 +653,14 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels jobs
     const slug = new URL(app.publishedUrl!).hostname.replace(/\.on\.briand\.app$/, '');
     assert.equal(mockR2.releases.has(slug), true);
 
-    // Seed a cache record, an active future job, and a refresh schedule tied to this appId.
-    await env.f.approveModule(internalWorkspaceBundle(APP_CACHE_PROTOCOL_URI)!, true);
-    await workspace.capture.upsertModule(
-      owner,
-      APP_CACHE_PROTOCOL_URI,
-      'cache',
-      `${app.appId}:src:k`,
-      { appId: app.appId, sourceId: 'src', data: { ok: 1 } },
-      'seed-cache',
-    );
-    const pendingRefresh = env.ledger.enqueue({
+    // Seed an active future publish job tied to this appId.
+    const pendingPublish = env.ledger.enqueue({
       ownerDid: owner,
-      kind: 'apps.refresh',
-      title: 'Refresh pending',
-      input: { appId: app.appId },
-      idempotencyKey: 'pending-refresh-del',
+      kind: 'apps.publish',
+      title: 'Publish pending',
+      input: { appId: app.appId, versionId: app.currentVersion! },
+      idempotencyKey: 'pending-publish-del',
       availableAt: Date.now() + 3_600_000,
-    });
-    const scheduleId = `refresh-${createHash('sha256').update(`${owner}\0${app.appId}`).digest('hex').slice(0, 32)}`;
-    env.ledger.upsertSchedule({
-      ownerDid: owner,
-      id: scheduleId,
-      kind: 'apps.refresh',
-      title: `Refresh ${app.name}`,
-      input: { appId: app.appId },
-      intervalMs: 3_600_000,
-      enabled: true,
     });
 
     // 1) Without RecordsDelete on APPS_PROTOCOL_URI, deletion stops BEFORE unpublishing.
@@ -698,7 +668,7 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels jobs
     assert.equal(mockR2.releases.has(slug), true, 'Hosted release stays live if delete permission is missing');
     assert.equal((await workspace.apps(owner)).apps.length, 1);
 
-    // 2) Grant delete permission on PersonalAppsProtocol and delete via HTTP DELETE endpoint.
+    // 2) Grant delete permission on BriandProtocol and delete via HTTP DELETE endpoint.
     await env.grantDelete();
 
     const beforeEvents = appEvents;
@@ -710,17 +680,11 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels jobs
 
     // Verify all layers cleaned up cleanly.
     assert.equal(mockR2.releases.has(slug), false, 'Published R2 release was removed');
-    assert.equal(env.ledger.get(owner, pendingRefresh.id).status, 'cancelled', 'Active app jobs cancelled');
-    assert.equal(env.ledger.listSchedules(owner).length, 0, 'Refresh schedule removed');
+    assert.equal(env.ledger.get(owner, pendingPublish.id).status, 'cancelled', 'Active app jobs cancelled');
     assert.equal(deletedArtifactAppId, app.appId);
     await assert.rejects(env.artifacts!.read(app.appId, app.currentVersion!), /not found/i);
     assert.equal((await workspace.apps(owner)).apps.length, 0, 'App removed from DWN listing');
     assert.equal((await workspace.microapps.versions(owner, app.appId)).length, 0, 'Versions removed from DWN');
-    assert.equal(
-      (await workspace.capture.records(owner, APP_CACHE_PROTOCOL_URI, 'cache')).length,
-      0,
-      'Cache removed from DWN',
-    );
     assert.ok(appEvents > beforeEvents, 'Listing change listener notified');
 
     // Underlying Enbox data (stocks watchlist) remains completely untouched!
@@ -884,7 +848,6 @@ test('MicroAppService serializes final PersonalApp metadata mutations and retrie
 test('deleteApp cancels in-progress initial build, revision build, and in-flight publish without recreating apps or leaving active host releases after ledger reopen', async () => {
   const env = await createMicroAppTestEnv({
     prefix: 'delete-race',
-    canonicalStock: true,
     deleteAccess: { grantImmediately: true, appName: 'Delete app race test' },
     capturePreviews: false,
     secret: 'delete-race-secret-min-32-bytes!!',
@@ -1284,7 +1247,6 @@ test('cancelling v2 publish with transient DWN read failure keeps live v1 online
   let failPublishedVersionOnceForJob: string | null = null;
   const env = await createMicroAppTestEnv({
     prefix: 'pub-lifecycle',
-    canonicalStock: true,
     capturePreviews: false,
     secret: 'pub-lifecycle-secret-min-32-bytes',
     executeBackgroundData: async (_owner, op, opts, fallback) => {
@@ -1464,7 +1426,6 @@ test('cancelling v2 publish with transient DWN read failure keeps live v1 online
 test('Step 8 (Topics 7, 10, 14, Items 4 & 5): auto-attaches files/v1, grants delete permission, keeps cross-module parent writable, and omits proxy for corsDirect sources', async () => {
   const env = await createMicroAppTestEnv({
     prefix: 'step8',
-    canonicalStock: false,
     capturePreviews: false,
     secret: 'step8-features-secret-min-32-bytes',
   });

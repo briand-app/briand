@@ -9,9 +9,7 @@ import {
   type ConnectorMemoryScope,
   type ConnectorRegistrationEntry,
 } from '@briand/shared/capability-contract';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { isReservedModule } from '@briand/shared/reserved-modules';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   DEFAULT_OAUTH_SCOPES,
   matchesRegisteredRedirectUri,
@@ -200,7 +198,6 @@ export class OAuthIssuer {
     this.connectController = new WalletConnectController({
       db: this.db,
       sealer: this.sealer,
-      pinWrappingKey: derivedMasterKeyBytes,
       now: this.now,
       fetchImpl: options.fetchImpl,
       fetchFn: options.fetchFn,
@@ -584,110 +581,6 @@ export class OAuthIssuer {
   }
 
   /**
-   * Issues an OAuth 2.1 authorization code directly from a verified pre-signed
-   * `/mcp/c/:connectorToken` URL so that if a user selects "Sign in now" in Claude
-   * on a pre-signed connector URL, the OAuth handshake completes in 0 clicks.
-   */
-  async issuePreSignedConnectorAuthCode(input: {
-    connectorToken: string;
-    expectedBaseResource: string;
-    clientId: string;
-    redirectUri: string;
-    codeChallenge: string;
-    resource: string;
-    requestedScopes: string[];
-  }): Promise<{
-    code: string;
-    redirectUri: string;
-    ownerDid: string;
-    connectorEntry: ConnectorRegistrationEntry;
-  }> {
-    const { claims, connectorEntry } = await this.verifyAccessToken(input.connectorToken, input.expectedBaseResource);
-    const tokenScopes = new Set(
-      String(claims.scope || '')
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-    const entryScopes = connectorEntry.grantedScopes ? new Set(connectorEntry.grantedScopes) : undefined;
-    const grantedDataScopes = input.requestedScopes.filter(
-      scope => scope !== 'offline_access' && tokenScopes.has(scope) && (!entryScopes || entryScopes.has(scope)),
-    );
-    if (!grantedDataScopes.length) {
-      throw new OAuthEnrollmentError(
-        'Requested scopes exceed this connector token’s granted scopes.',
-        403,
-        'invalid_scope',
-      );
-    }
-    const allowOffline =
-      input.requestedScopes.includes('offline_access') && (!entryScopes || entryScopes.has('offline_access'));
-    const effectiveScopes = allowOffline ? [...grantedDataScopes, 'offline_access'] : grantedDataScopes;
-    const code = this.issueAuthCodeRecord({
-      transactionId: `presigned-${connectorEntry.entryId}`,
-      ownerDid: connectorEntry.ownerDid,
-      connectorEntry,
-      clientId: input.clientId,
-      redirectUri: input.redirectUri,
-      codeChallenge: input.codeChallenge,
-      resource: input.resource,
-      requestedScopes: effectiveScopes,
-    });
-
-    return {
-      code,
-      redirectUri: input.redirectUri,
-      ownerDid: connectorEntry.ownerDid,
-      connectorEntry,
-    };
-  }
-
-  async approveEnrollmentAndIssueCode(input: {
-    transactionId: string;
-    pin: string;
-    ownerDid: string;
-    allowedProtocols?: string[];
-    allowedMemoryScopes?: ConnectorMemoryScope[];
-    approvedScopes?: string[];
-    delegatedGrant?: Record<string, unknown>;
-  }): Promise<{
-    code: string;
-    redirectUri: string;
-    state?: string;
-    connectorEntry: ConnectorRegistrationEntry;
-  }> {
-    const existingTx = this.connectController.getTransaction(input.transactionId);
-    const effectiveScopes = resolveOwnerApprovedOAuthScopes({
-      requestedScopes: existingTx?.requestedScopes ?? MINIMAL_INITIAL_OAUTH_SCOPES,
-      ownerSelectedScopes: input.approvedScopes,
-    });
-    const { transaction, connectorEntry } = await this.connectController.approveEnrollmentTransaction({
-      ...input,
-      grantedScopes: effectiveScopes,
-    });
-    const code = this.issueAuthCodeRecord({
-      transactionId: transaction.transactionId,
-      ownerDid: input.ownerDid,
-      connectorEntry,
-      redirectUri: transaction.redirectUri,
-      codeChallenge: transaction.codeChallenge,
-      resource: transaction.resource,
-      requestedScopes: effectiveScopes,
-    });
-
-    return {
-      code,
-      redirectUri: transaction.redirectUri,
-      ...(transaction.state ? { state: transaction.state } : {}),
-      connectorEntry,
-    };
-  }
-
-  /**
-   * Completes a verified `@enbox/connect` `delegate-read` transaction (`verifyAndClaim` +
-   * `completeClaimedTransaction`), seals the delegated DWN session with `WorkloadSealer`,
-   * and issues a single-use OAuth 2.1 authorization code.
-   */
-  /**
    * Step 1 of split wallet verification: cryptographically verifies the wallet callback once,
    * transitions the transaction to `wallet_verified_pending_consent`, and checks whether this
    * connection is an upgrade of an existing active connector — without mutating grants or
@@ -804,7 +697,7 @@ export class OAuthIssuer {
       createdAt: nowIso,
     };
 
-    const allowedProtocols = session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI];
+    const allowedProtocols = session.scopeProtocols.length > 0 ? session.scopeProtocols : [BRIAND_PROTOCOL_URI];
 
     const ownerSelectedScopes =
       input.approvedScopes ?? completed.ownerConsent?.approvedScopes ?? completed.connectorMeta?.approvedScopes;
@@ -844,7 +737,7 @@ export class OAuthIssuer {
             completed.connectorMeta?.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES]),
       grantedScopes: effectiveScopes,
       delegatedGrant: {
-        protocol: ASSISTANT_PROTOCOL_URI,
+        protocol: BRIAND_PROTOCOL_URI,
         scope: 'wallet-connect-delegated',
       },
       providerDid: session.providerDid,
@@ -876,101 +769,6 @@ export class OAuthIssuer {
     };
   }
 
-  /**
-   * Approves an enrollment transaction via a verified `@enbox/connect` `claimToken`
-   * bound to `walletTransactionId`.
-   */
-  async approveEnrollmentWithClaimToken(input: {
-    enrollmentTransactionId: string;
-    walletTransactionId: string;
-    claimToken: string;
-    allowedProtocols?: string[];
-    allowedMemoryScopes?: ConnectorMemoryScope[];
-    approvedScopes?: string[];
-  }): Promise<{
-    code: string;
-    redirectUri: string;
-    state?: string;
-    ownerDid: string;
-    connectorEntry: ConnectorRegistrationEntry;
-  }> {
-    const enrollmentTx = this.connectController.getTransaction(input.enrollmentTransactionId);
-    if (!enrollmentTx) {
-      throw new OAuthEnrollmentError('Enrollment transaction not found.', 404, 'invalid_transaction');
-    }
-    const completed = this.walletTransactions.completeClaimedTransaction({
-      transactionId: input.walletTransactionId,
-      claimToken: input.claimToken,
-    });
-    if (completed.oauthBinding && completed.oauthBinding.clientId !== enrollmentTx.clientId) {
-      throw new OAuthEnrollmentError(
-        'Wallet transaction client_id does not match enrollment transaction.',
-        400,
-        'binding_mismatch',
-      );
-    }
-    const session = completed.session;
-    const nowIso = new Date(this.now()).toISOString();
-    const delegatedSession: SealedDelegatedSessionPayload = {
-      ownerDid: session.ownerDid,
-      providerDid: session.providerDid,
-      delegatePortableDid: session.delegatePortableDid,
-      delegateGrants: session.delegateGrants,
-      sessionRevocations: session.sessionRevocations,
-      dwnEndpoints: session.dwnEndpoints,
-      scopeProtocols: session.scopeProtocols,
-      createdAt: nowIso,
-    };
-
-    const allowedCandidate = (
-      input.allowedProtocols ?? (session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI])
-    ).filter(uri => !isReservedModule(uri) || uri === ASSISTANT_PROTOCOL_URI || uri === DATA_PROTOCOL_URI);
-    const boundedProtocols =
-      input.allowedProtocols && session.scopeProtocols.length > 0
-        ? allowedCandidate.filter(uri => session.scopeProtocols.includes(uri))
-        : allowedCandidate;
-
-    const ownerSelectedScopes =
-      input.approvedScopes ?? completed.ownerConsent?.approvedScopes ?? completed.connectorMeta?.approvedScopes;
-    const effectiveScopes = resolveOwnerApprovedOAuthScopes({
-      requestedScopes: enrollmentTx.requestedScopes,
-      ownerSelectedScopes,
-    });
-
-    const { transaction, connectorEntry } = await this.connectController.approveEnrollmentWithVerifiedWalletClaim({
-      transactionId: input.enrollmentTransactionId,
-      ownerDid: session.ownerDid,
-      allowedProtocols: boundedProtocols,
-      allowedMemoryScopes: completed.ownerConsent?.allowedMemoryScopes ?? input.allowedMemoryScopes,
-      grantedScopes: effectiveScopes,
-      providerDid: session.providerDid,
-      delegatePortableDid: session.delegatePortableDid,
-      delegateGrants: session.delegateGrants,
-      sessionRevocations: session.sessionRevocations,
-      dwnEndpoints: session.dwnEndpoints,
-      scopeProtocols: session.scopeProtocols,
-      delegatedSession,
-    });
-
-    const code = this.issueAuthCodeRecord({
-      transactionId: transaction.transactionId,
-      ownerDid: session.ownerDid,
-      connectorEntry,
-      redirectUri: transaction.redirectUri,
-      codeChallenge: transaction.codeChallenge,
-      resource: transaction.resource,
-      requestedScopes: effectiveScopes,
-    });
-
-    return {
-      code,
-      redirectUri: transaction.redirectUri,
-      ...(transaction.state ? { state: transaction.state } : {}),
-      ownerDid: session.ownerDid,
-      connectorEntry,
-    };
-  }
-
   private async signAccessToken(claims: OAuthAccessTokenClaims): Promise<string> {
     const { kid, privateKey } = await this.getIssuerKeys();
     const header = toBase64Url(Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'at+jwt', kid })));
@@ -992,45 +790,21 @@ export class OAuthIssuer {
     }
   }
 
-  async mintConnectorAccessToken(input: {
+  /** Mints a standard short-lived access + refresh token pair for an active connector entry. */
+  async issueAccessToken(input: {
     entry: ConnectorRegistrationEntry;
     resource: string;
     scope?: string;
-    ttlSeconds?: number;
-  }): Promise<{
-    accessToken: string;
-    expiresIn: number;
-    expiresAt: string;
-    scope: string;
-    resource: string;
-  }> {
-    const nowMs = this.now();
-    const nowSec = Math.floor(nowMs / 1000);
-    const expiresIn = Math.max(60, Math.min(input.ttlSeconds ?? 90 * 86_400, 365 * 86_400));
-    const entryScopes = input.entry.grantedScopes?.length ? input.entry.grantedScopes : undefined;
-    const scope = input.scope ? input.scope : entryScopes ? entryScopes.join(' ') : DEFAULT_OAUTH_SCOPES.join(' ');
-    const claims: OAuthAccessTokenClaims = {
-      iss: this.issuerUrl,
-      sub: input.entry.ownerDid,
-      aud: input.resource,
-      client_id: input.entry.clientId,
-      entry_id: input.entry.entryId,
-      spiffe_id: input.entry.spiffeId,
-      grant_generation: input.entry.grantGeneration,
-      grant_family_id: `gf-direct-${input.entry.entryId}-g${input.entry.grantGeneration}`,
-      scope,
-      iat: nowSec,
-      exp: nowSec + expiresIn,
-      jti: `at-${randomUUID()}`,
-    };
-    const accessToken = await this.signAccessToken(claims);
-    return {
-      accessToken,
-      expiresIn,
-      expiresAt: new Date((nowSec + expiresIn) * 1000).toISOString(),
-      scope,
+  }): Promise<TokenResponse> {
+    const scope =
+      input.scope ?? (input.entry.grantedScopes?.length ? input.entry.grantedScopes : DEFAULT_OAUTH_SCOPES).join(' ');
+    return this.mintTokenPair({
+      ownerDid: input.entry.ownerDid,
+      entry: input.entry,
       resource: input.resource,
-    };
+      scope,
+      grantFamilyId: `gf-${randomUUID()}`,
+    });
   }
 
   private async mintTokenPair(input: {
@@ -1166,11 +940,7 @@ export class OAuthIssuer {
         const normalizeRes = (r: string) => r.trim().replace(/\/+$/, '');
         const storedResource = normalizeRes(String(row.resource));
         const suppliedResource = normalizeRes(input.resource);
-        const resourceMatches =
-          !suppliedResource ||
-          suppliedResource === storedResource ||
-          storedResource.startsWith(`${suppliedResource}/c/`) ||
-          suppliedResource.startsWith(`${storedResource}/c/`);
+        const resourceMatches = !suppliedResource || suppliedResource === storedResource;
 
         if (!clientMatches || !redirectMatches || !resourceMatches) {
           return {
@@ -1330,11 +1100,7 @@ export class OAuthIssuer {
         const normalizeRes = (r: string) => r.trim().replace(/\/+$/, '');
         const storedResource = normalizeRes(String(row.resource));
         const suppliedResource = normalizeRes(input.resource);
-        const resourceMatches =
-          !suppliedResource ||
-          suppliedResource === storedResource ||
-          storedResource.startsWith(`${suppliedResource}/c/`) ||
-          suppliedResource.startsWith(`${storedResource}/c/`);
+        const resourceMatches = !suppliedResource || suppliedResource === storedResource;
 
         if (!clientMatches || !resourceMatches) {
           return {
@@ -1520,11 +1286,7 @@ export class OAuthIssuer {
       const normAud = String(claims.aud || '')
         .trim()
         .replace(/\/+$/, '');
-      if (
-        normAud !== normExpected &&
-        !normAud.startsWith(`${normExpected}/c/`) &&
-        !normExpected.startsWith(`${normAud}/c/`)
-      ) {
+      if (normAud !== normExpected) {
         throw new OAuthEnrollmentError(
           'Access token resource audience does not match this endpoint.',
           401,

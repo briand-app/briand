@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTestAppServer, mintBrowserToken, pkceChallenge } from './test-support/http-test-harness.js';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import type { buildPublicOpenApiSpec } from './mcp/routes/index.js';
 import { CANONICAL_MCP_TOOL_NAMES } from './mcp/tool-contracts.js';
-import type { buildPublicOpenApiSpec } from './mcp/remote-mcp-routes.js';
+import { createTestAppServer, mintBrowserToken } from './test-support/http-test-harness.js';
+import { postMcpRpc } from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/refresh/revoke, and cross-transport MCP/REST parity', async () => {
@@ -76,62 +78,25 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
     assert.equal(unauth.status, 401);
     assert.match(unauth.headers.get('www-authenticate') ?? '', /resource_metadata=/);
 
-    // 3. Issue a real OAuth 2.1 access + refresh token via DCR + PKCE authorization_code flow
+    // 3. Issue a real OAuth 2.1 access + refresh token for an enrolled client
     const { ownerDid: aliceDid, token: mgmtToken } = await mintBrowserToken(baseUrl, { origin });
-
-    const dcr = (await (
-      await fetch(`${baseUrl}/oauth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ client_name: 'OpenAPI Action Client', redirect_uris: ['http://127.0.0.1:9933/cb'] }),
-      })
-    ).json()) as { client_id: string };
-    const verifier = `pkce-openapi-${'b'.repeat(40)}`;
-    const tx = (await (
-      await fetch(`${baseUrl}/oauth/authorize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: dcr.client_id,
-          redirect_uri: 'http://127.0.0.1:9933/cb',
-          code_challenge: pkceChallenge(verifier),
-          code_challenge_method: 'S256',
-          resource: `${baseUrl}/mcp`,
-          scope: 'memory:read memory:propose module:read offline_access',
-        }),
-      })
-    ).json()) as { transaction_id: string };
-    const pinObj = (await (
-      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
-      })
-    ).json()) as { pin: string };
-    const approved = (await (
-      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
-        method: 'POST',
-        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          pin: pinObj.pin,
-          owner_did: aliceDid,
-          approved_scopes: ['memory:read', 'memory:propose', 'module:read', 'offline_access'],
-          allowed_memory_scopes: ['fact', 'preference', 'decision', 'constraint'],
-        }),
-      })
-    ).json()) as { code: string; entry_id: string };
-    const tokRes = await fetch(`${baseUrl}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'authorization_code',
-        code: approved.code,
-        client_id: dcr.client_id,
-        redirect_uri: 'http://127.0.0.1:9933/cb',
-        code_verifier: verifier,
-        resource: `${baseUrl}/mcp`,
-      }),
+    const dcrClient = oauthIssuer.connectController.registerDcrClient({
+      client_name: 'OpenAPI Action Client',
+      redirect_uris: ['http://127.0.0.1:9933/cb'],
     });
-    assert.equal(tokRes.status, 200);
-    const issued = (await tokRes.json()) as { access_token: string; refresh_token: string };
+    const entry = await oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: aliceDid,
+      clientId: dcrClient.clientId,
+      displayName: 'OpenAPI Action Client',
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
+      allowedMemoryScopes: ['fact', 'preference', 'decision', 'constraint'],
+      grantedScopes: ['memory:read', 'memory:propose', 'module:read', 'offline_access'],
+    });
+    const issued = await oauthIssuer.issueAccessToken({
+      entry,
+      resource: `${baseUrl}/mcp`,
+      scope: 'memory:read memory:propose module:read offline_access',
+    });
 
     // Retired alias on public REST route returns 404
     const retiredCall = await fetch(`${baseUrl}/mcp/tools/session_checkpoint`, {
@@ -161,26 +126,19 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
       content: 'Prefer dark roast espresso for morning coffee.',
       kind: 'preference',
     };
-    const mcpCallRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${issued.access_token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: { name: 'memory_propose', arguments: payload },
-      }),
-    });
-    assert.equal(mcpCallRes.status, 200);
-    const mcpJson = (await mcpCallRes.json()) as { result: { structuredContent: { jobId: string; status: string } } };
-    assert.ok(
-      typeof mcpJson.result.structuredContent.jobId === 'string' && mcpJson.result.structuredContent.jobId.length > 0,
+    const mcpCall = await postMcpRpc<{ result: { structuredContent: { jobId: string; status: string } } }>(
+      baseUrl,
+      issued.access_token,
+      'tools/call',
+      { name: 'memory_propose', arguments: payload },
+      { headers: { Accept: 'application/json' } },
     );
-    const createdJobId = mcpJson.result.structuredContent.jobId;
+    assert.equal(mcpCall.status, 200);
+    assert.ok(
+      typeof mcpCall.body.result.structuredContent.jobId === 'string' &&
+        mcpCall.body.result.structuredContent.jobId.length > 0,
+    );
+    const createdJobId = mcpCall.body.result.structuredContent.jobId;
 
     // Replay the EXACT SAME payload via REST /mcp/tools/memory_propose
     const restReplayRes = await fetch(`${baseUrl}/mcp/tools/memory_propose`, {
@@ -234,7 +192,7 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
       body: JSON.stringify({
         grant_type: 'refresh_token',
         refresh_token: issued.refresh_token,
-        client_id: dcr.client_id,
+        client_id: dcrClient.clientId,
         resource: `${baseUrl}/mcp`,
       }),
     });
@@ -242,7 +200,7 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
     const refreshed = (await refreshRes.json()) as { access_token: string };
     assert.ok(refreshed.access_token);
 
-    const revokeRes = await fetch(`${baseUrl}/api/connectors/${encodeURIComponent(approved.entry_id)}/revoke`, {
+    const revokeRes = await fetch(`${baseUrl}/api/connectors/${encodeURIComponent(entry.entryId)}/revoke`, {
       method: 'POST',
       headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
     });

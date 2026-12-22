@@ -10,7 +10,6 @@
     "./*": "./src/*.ts"
   },
   "dependencies": {
-    "@briand/microapp-runtime": "workspace:*",
     "@briand/shared": "workspace:*",
     "@cloudflare/blindrsa-ts": "^0.4.6",
     "@enbox/agent": "0.8.59",

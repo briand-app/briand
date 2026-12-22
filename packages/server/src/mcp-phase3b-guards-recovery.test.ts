@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ASSISTANT_PROTOCOL_URI, BRIAND_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { computeMemoryRevisionFingerprint, type MemoryRecord } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { MemoryMcpServer, createDefaultLocalConnectorEntry, type MemoryMcpDataStore } from './mcp/mcp-server.js';
+import { MemoryMcpServer, createDefaultLocalConnectorEntry, type MemoryMcpDataStore } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createStubBackgroundWorkspace } from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
@@ -51,7 +52,7 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
     ownerDid: owner,
     clientId: 'p3b-client',
     displayName: 'Phase 3b Client',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
     allowedMemoryScopes: ['*'],
   });
   const versionSecret = 'durable-gateway-version-secret-32-bytes';
@@ -410,249 +411,258 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
     listMemoriesWithCoverage: async () => ({ memories: structuredClone(memories), complete: memComplete }),
     listPurgedDigests: async () => new Set(purged),
     listPurgedDigestsWithCoverage: async () => ({ digests: new Set(purged), complete: purgeComplete, dataAuthorized }),
-    createMemory: async record => {
+  };
+
+  const bg = createStubBackgroundWorkspace({
+    onSubmit: (_job, input, deduplicated) => {
+      if (deduplicated) return;
+      const record = (input as { memory: Omit<MemoryRecord, 'id'> }).memory;
       const created: MemoryRecord = { ...record, id: `staged-${staged.length + 1}` };
       staged.push(created);
       memories.push(created);
-      return created;
     },
-  };
+  });
 
   const mcp = new MemoryMcpServer({
     ownerDid,
     connectorEntry: entry,
+    background: bg.workspace,
     store,
     siteOrigin: 'https://briand.example',
     versionSecret: 'p16-version-secret-32-bytes-long',
   });
+  try {
+    // 1. Complete coverage -> memory_recall returns mv1_ expectedVersion
+    const recall1 = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
+      coverage: string;
+      memories: Array<{ id: string; expectedVersion?: string }>;
+    };
+    assert.equal(recall1.coverage, 'complete');
+    const recalledA = recall1.memories.find(m => m.id === 'mem-a')!;
+    assert.ok(
+      recalledA.expectedVersion?.startsWith('mv1_'),
+      'issues opaque mv1_ expectedVersion when coverage is complete',
+    );
+    const vA1 = recalledA.expectedVersion!;
 
-  // 1. Complete coverage -> memory_recall returns mv1_ expectedVersion
-  const recall1 = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
-    coverage: string;
-    memories: Array<{ id: string; expectedVersion?: string }>;
-  };
-  assert.equal(recall1.coverage, 'complete');
-  const recalledA = recall1.memories.find(m => m.id === 'mem-a')!;
-  assert.ok(
-    recalledA.expectedVersion?.startsWith('mv1_'),
-    'issues opaque mv1_ expectedVersion when coverage is complete',
-  );
-  const vA1 = recalledA.expectedVersion!;
+    // 2. Partial coverage / unauthorized Data permission -> withholds expectedVersion & reports partial
+    dataAuthorized = false;
+    const partialRecall = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
+      coverage: string;
+      memories: Array<{ id: string; expectedVersion?: string }>;
+    };
+    assert.equal(partialRecall.coverage, 'partial');
+    assert.equal(
+      partialRecall.memories.find(m => m.id === 'mem-a')?.expectedVersion,
+      undefined,
+      'withholds handle when suppression coverage is unauthorized',
+    );
+    dataAuthorized = true;
+    memComplete = false;
+    const partialMemRecall = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
+      coverage: string;
+      memories: Array<{ id: string; expectedVersion?: string }>;
+    };
+    assert.equal(partialMemRecall.coverage, 'partial');
+    assert.equal(partialMemRecall.memories[0]?.expectedVersion, undefined);
+    memComplete = true;
 
-  // 2. Partial coverage / unauthorized Data permission -> withholds expectedVersion & reports partial
-  dataAuthorized = false;
-  const partialRecall = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
-    coverage: string;
-    memories: Array<{ id: string; expectedVersion?: string }>;
-  };
-  assert.equal(partialRecall.coverage, 'partial');
-  assert.equal(
-    partialRecall.memories.find(m => m.id === 'mem-a')?.expectedVersion,
-    undefined,
-    'withholds handle when suppression coverage is unauthorized',
-  );
-  dataAuthorized = true;
-  memComplete = false;
-  const partialMemRecall = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
-    coverage: string;
-    memories: Array<{ id: string; expectedVersion?: string }>;
-  };
-  assert.equal(partialMemRecall.coverage, 'partial');
-  assert.equal(partialMemRecall.memories[0]?.expectedVersion, undefined);
-  memComplete = true;
+    // 3. Dream merge after recall invalidates stale handle even if old text is unchanged!
+    const beforeMergeFp = await computeMemoryRevisionFingerprint('mem-a', memories);
+    assert.ok(beforeMergeFp?.bounded);
+    memories = [
+      ...memories,
+      {
+        id: 'mem-merged',
+        content: 'User prefers dark roast espresso in the morning and uses Aeropress on travel days.',
+        category: 'preference',
+        kind: 'preference',
+        slotKey: 'coffee-roast',
+        status: 'confirmed',
+        originClass: 'user',
+        supersedesId: 'mem-a',
+        mergedFromIds: ['mem-a', 'mem-b'],
+        evidence: [{ conversationId: 'conv-old-1' }, { conversationId: 'conv-old-2' }],
+        updatedAt: '2026-12-02T10:00:00.000Z',
+      },
+    ];
+    await assert.rejects(
+      () =>
+        mcp.callTool('memory_propose', {
+          idempotencyKey: 'p16-stale-after-merge',
+          content: 'User switched to medium roast espresso.',
+          kind: 'preference',
+          slotKey: 'coffee-roast',
+          supersedesId: 'mem-a',
+          expectedVersion: vA1,
+        }),
+      (err: unknown) =>
+        (err as { code?: string; status?: number }).code === 'STALE_MEMORY_VERSION' &&
+        (err as { status?: number }).status === 409,
+    );
+    assert.equal(staged.length, 0, 'stale correction was not staged');
 
-  // 3. Dream merge after recall invalidates stale handle even if old text is unchanged!
-  const beforeMergeFp = await computeMemoryRevisionFingerprint('mem-a', memories);
-  assert.ok(beforeMergeFp?.bounded);
-  memories = [
-    ...memories,
-    {
-      id: 'mem-merged',
-      content: 'User prefers dark roast espresso in the morning and uses Aeropress on travel days.',
-      category: 'preference',
+    // 4. Restore after recall: restoring mem-a (adding a restoration edge / timestamp bump) ALSO invalidates vA1 even if text matches!
+    memories = [
+      {
+        ...memories[0],
+        updatedAt: '2026-12-03T10:00:00.000Z', // restored!
+      },
+      memories[1],
+    ];
+    await assert.rejects(
+      () =>
+        mcp.callTool('memory_propose', {
+          idempotencyKey: 'p16-stale-after-restore',
+          content: 'User switched to light roast espresso.',
+          kind: 'preference',
+          slotKey: 'coffee-roast',
+          supersedesId: 'mem-a',
+          expectedVersion: vA1,
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'STALE_MEMORY_VERSION',
+    );
+
+    // 5. Batch memory_propose: a stale item prevents ANY partial staging of its batch
+    await assert.rejects(
+      () =>
+        mcp.callTool('memory_propose', {
+          idempotencyKey: 'p16-batch-atomic',
+          items: [
+            { content: 'Fresh unrelated fact that must NOT partially stage.', kind: 'fact' },
+            {
+              content: 'Stale correction in item 2.',
+              kind: 'preference',
+              slotKey: 'coffee-roast',
+              supersedesId: 'mem-a',
+              expectedVersion: vA1,
+            },
+          ],
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'STALE_MEMORY_VERSION',
+    );
+    assert.equal(staged.length, 0, 'stale item in batch prevented partial staging');
+
+    // 6. Fresh recall gets new valid handle -> proposal succeeds and stores durable reviewedPredecessorVersion
+    const recall2 = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
+      memories: Array<{ id: string; expectedVersion: string }>;
+    };
+    const vA2 = recall2.memories.find(m => m.id === 'mem-a')!.expectedVersion;
+    await mcp.callTool('memory_propose', {
+      idempotencyKey: 'p16-valid-correction',
+      content: 'User now prefers light roast espresso.',
       kind: 'preference',
       slotKey: 'coffee-roast',
-      status: 'confirmed',
-      originClass: 'user',
       supersedesId: 'mem-a',
-      mergedFromIds: ['mem-a', 'mem-b'],
-      evidence: [{ conversationId: 'conv-old-1' }, { conversationId: 'conv-old-2' }],
-      updatedAt: '2026-12-02T10:00:00.000Z',
-    },
-  ];
-  await assert.rejects(
-    () =>
-      mcp.callTool('memory_propose', {
-        idempotencyKey: 'p16-stale-after-merge',
-        content: 'User switched to medium roast espresso.',
-        kind: 'preference',
-        slotKey: 'coffee-roast',
-        supersedesId: 'mem-a',
-        expectedVersion: vA1,
-      }),
-    (err: unknown) =>
-      (err as { code?: string; status?: number }).code === 'STALE_MEMORY_VERSION' &&
-      (err as { status?: number }).status === 409,
-  );
-  assert.equal(staged.length, 0, 'stale correction was not staged');
+      expectedVersion: vA2,
+      evidence: [{ conversationId: 'conv-new-correction' }],
+    });
+    const proposedMemory = staged[staged.length - 1]!;
+    assert.ok(proposedMemory.reviewedPredecessorVersion, 'persists durable reviewedPredecessorVersion');
 
-  // 4. Restore after recall: restoring mem-a (adding a restoration edge / timestamp bump) ALSO invalidates vA1 even if text matches!
-  memories = [
-    {
-      ...memories[0],
-      updatedAt: '2026-12-03T10:00:00.000Z', // restored!
-    },
-    memories[1],
-  ];
-  await assert.rejects(
-    () =>
-      mcp.callTool('memory_propose', {
-        idempotencyKey: 'p16-stale-after-restore',
-        content: 'User switched to light roast espresso.',
-        kind: 'preference',
-        slotKey: 'coffee-roast',
-        supersedesId: 'mem-a',
-        expectedVersion: vA1,
-      }),
-    (err: unknown) => (err as { code?: string }).code === 'STALE_MEMORY_VERSION',
-  );
+    // 7. Forget: forgetting mem-a / conv-old-1 removes mem-a from recall while preserving independently supported correction!
+    // Confirm the independently supported correction first
+    const storedCorrection = memories.find(m => m.id === proposedMemory.id)!;
+    storedCorrection.status = 'confirmed';
+    purged.add(await purgeTargetDigest('conversation', 'conv-old-1'));
+    purged.add(await purgeTargetDigest('memory', 'mem-a'));
 
-  // 5. Batch memory_propose: a stale item prevents ANY partial staging of its batch
-  await assert.rejects(
-    () =>
-      mcp.callTool('memory_propose', {
-        idempotencyKey: 'p16-batch-atomic',
-        items: [
-          { content: 'Fresh unrelated fact that must NOT partially stage.', kind: 'fact' },
+    const recallAfterForget = (await mcp.callTool('memory_recall', { query: 'espresso', mode: 'history' })) as {
+      memories: Array<{ id: string; content: string }>;
+    };
+    assert.equal(
+      recallAfterForget.memories.some(m => m.id === 'mem-a'),
+      false,
+      'forgotten memory disappears from recall',
+    );
+    assert.equal(
+      recallAfterForget.memories.some(m => m.id === proposedMemory.id),
+      true,
+      'independently supported correction remains',
+    );
+
+    // Verify Dream Journal filtering hides actions matching either memoryId OR supersededMemoryIds
+    const dreamLedger = new BackgroundJobLedger({ path: ':memory:', secret: 'p16-dream-secret-32-bytes-long-abc' });
+    const journalRow = {
+      id: 'journal-1',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'trace',
+      dataCid: 'cid-j1',
+      createdAt: '2026-12-03T11:00:00.000Z',
+      updatedAt: '2026-12-03T11:00:00.000Z',
+      data: {
+        kind: 'memory.dream',
+        traceId: 'dream-1',
+        createdAt: '2026-12-03T11:00:00.000Z',
+        trigger: 'manual',
+        conversationsScanned: 1,
+        memoriesScanned: 2,
+        recordsScanned: 0,
+        probesRun: 0,
+        summary: 'Consolidated coffee preferences.',
+        actions: [
           {
-            content: 'Stale correction in item 2.',
-            kind: 'preference',
-            slotKey: 'coffee-roast',
-            supersedesId: 'mem-a',
-            expectedVersion: vA1,
+            type: 'merged',
+            applied: true,
+            memoryId: 'mem-other',
+            supersededMemoryIds: ['mem-a'],
+            reason: 'Merged old note',
+          },
+          { type: 'archived', applied: true, memoryId: 'mem-a', reason: 'Archived forgotten note' },
+          {
+            type: 'added',
+            applied: true,
+            memoryId: proposedMemory.id,
+            content: 'Light roast',
+            reason: 'Kept independent note',
           },
         ],
-      }),
-    (err: unknown) => (err as { code?: string }).code === 'STALE_MEMORY_VERSION',
-  );
-  assert.equal(staged.length, 0, 'stale item in batch prevented partial staging');
-
-  // 6. Fresh recall gets new valid handle -> proposal succeeds and stores durable reviewedPredecessorVersion
-  const recall2 = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
-    memories: Array<{ id: string; expectedVersion: string }>;
-  };
-  const vA2 = recall2.memories.find(m => m.id === 'mem-a')!.expectedVersion;
-  const proposed = (await mcp.callTool('memory_propose', {
-    idempotencyKey: 'p16-valid-correction',
-    content: 'User now prefers light roast espresso.',
-    kind: 'preference',
-    slotKey: 'coffee-roast',
-    supersedesId: 'mem-a',
-    expectedVersion: vA2,
-    evidence: [{ conversationId: 'conv-new-correction' }],
-  })) as { memory: MemoryRecord };
-  assert.ok(proposed.memory.reviewedPredecessorVersion, 'persists durable reviewedPredecessorVersion');
-
-  // 7. Forget: forgetting mem-a / conv-old-1 removes mem-a from recall while preserving independently supported correction!
-  // Confirm the independently supported correction first
-  const storedCorrection = memories.find(m => m.id === proposed.memory.id)!;
-  storedCorrection.status = 'confirmed';
-  purged.add(await purgeTargetDigest('conversation', 'conv-old-1'));
-  purged.add(await purgeTargetDigest('memory', 'mem-a'));
-
-  const recallAfterForget = (await mcp.callTool('memory_recall', { query: 'espresso', mode: 'history' })) as {
-    memories: Array<{ id: string; content: string }>;
-  };
-  assert.equal(
-    recallAfterForget.memories.some(m => m.id === 'mem-a'),
-    false,
-    'forgotten memory disappears from recall',
-  );
-  assert.equal(
-    recallAfterForget.memories.some(m => m.id === proposed.memory.id),
-    true,
-    'independently supported correction remains',
-  );
-
-  // Verify Dream Journal filtering hides actions matching either memoryId OR supersededMemoryIds
-  const dreamLedger = new BackgroundJobLedger({ path: ':memory:', secret: 'p16-dream-secret-32-bytes-long-abc' });
-  const journalRow = {
-    id: 'journal-1',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'trace',
-    dataCid: 'cid-j1',
-    createdAt: '2026-12-03T11:00:00.000Z',
-    updatedAt: '2026-12-03T11:00:00.000Z',
-    data: {
-      kind: 'memory.dream',
-      traceId: 'dream-1',
-      createdAt: '2026-12-03T11:00:00.000Z',
-      trigger: 'manual',
-      conversationsScanned: 1,
-      memoriesScanned: 2,
-      recordsScanned: 0,
-      probesRun: 0,
-      summary: 'Consolidated coffee preferences.',
-      actions: [
-        {
-          type: 'merged',
-          applied: true,
-          memoryId: 'mem-other',
-          supersededMemoryIds: ['mem-a'],
-          reason: 'Merged old note',
-        },
-        { type: 'archived', applied: true, memoryId: 'mem-a', reason: 'Archived forgotten note' },
-        {
-          type: 'added',
-          applied: true,
-          memoryId: proposed.memory.id,
-          content: 'Light roast',
-          reason: 'Kept independent note',
-        },
-      ],
-    },
-  };
-  const dreamService = new MemoryDreamService({
-    coordinator: { jobs: dreamLedger },
-    data: async () => ({ records: [] }),
-    capture: {
-      records: async (_owner: string, mod: string, p: string) => {
-        if (mod === BRIAND_PROTOCOL_URI && p === 'trace') return [journalRow];
-        if (mod === ASSISTANT_PROTOCOL_URI && p === 'memory') {
-          return [
-            {
-              id: 'mem-other',
-              module: ASSISTANT_PROTOCOL_URI,
-              path: 'memory',
-              dataCid: 'cid-o',
-              createdAt: '2026-12-01T00:00:00Z',
-              updatedAt: '2026-12-01T00:00:00Z',
-              data: { status: 'confirmed', content: 'Other' },
-            },
-            {
-              id: proposed.memory.id,
-              module: ASSISTANT_PROTOCOL_URI,
-              path: 'memory',
-              dataCid: 'cid-p',
-              createdAt: '2026-12-03T00:00:00Z',
-              updatedAt: '2026-12-03T00:00:00Z',
-              data: { status: 'confirmed', content: proposed.memory.content },
-            },
-          ];
-        }
-        return [];
       },
-    },
-  } as unknown as BackgroundWorkspace);
-  dreamLedger.forgetSources(ownerDid, ['mem-a']);
-  const overview = await dreamService.getOverview(ownerDid);
-  dreamLedger.close();
-  assert.equal(overview.journals.length, 1);
-  assert.deepEqual(
-    overview.journals[0].actions.map(a => a.memoryId),
-    [proposed.memory.id],
-    'Dream journal filters both memoryId and supersededMemoryIds',
-  );
+    };
+    const dreamService = new MemoryDreamService({
+      coordinator: { jobs: dreamLedger },
+      data: async () => ({ records: [] }),
+      capture: {
+        records: async (_owner: string, mod: string, p: string) => {
+          if (mod === BRIAND_PROTOCOL_URI && p === 'trace') return [journalRow];
+          if (mod === BRIAND_PROTOCOL_URI && p === 'memory') {
+            return [
+              {
+                id: 'mem-other',
+                module: BRIAND_PROTOCOL_URI,
+                path: 'memory',
+                dataCid: 'cid-o',
+                createdAt: '2026-12-01T00:00:00Z',
+                updatedAt: '2026-12-01T00:00:00Z',
+                data: { status: 'confirmed', content: 'Other' },
+              },
+              {
+                id: proposedMemory.id,
+                module: BRIAND_PROTOCOL_URI,
+                path: 'memory',
+                dataCid: 'cid-p',
+                createdAt: '2026-12-03T00:00:00Z',
+                updatedAt: '2026-12-03T00:00:00Z',
+                data: { status: 'confirmed', content: proposedMemory.content },
+              },
+            ];
+          }
+          return [];
+        },
+      },
+    } as unknown as BackgroundWorkspace);
+    dreamLedger.forgetSources(ownerDid, ['mem-a']);
+    const overview = await dreamService.getOverview(ownerDid);
+    dreamLedger.close();
+    assert.equal(overview.journals.length, 1);
+    assert.deepEqual(
+      overview.journals[0].actions.map(a => a.memoryId),
+      [proposedMemory.id],
+      'Dream journal filters both memoryId and supersededMemoryIds',
+    );
+  } finally {
+    bg.close();
+  }
 });
 
 test('Plan 13: transactional job_respond retry (single budget, replay rejection on later failure, waiting guard, scope/registration isolation, event-driven wait)', async () => {
@@ -685,7 +695,7 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
     ownerDid: owner,
     clientId: 'p13-client-a',
     displayName: 'Client A',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
     allowedMemoryScopes: ['*'],
     grantedScopes: ['module:prepare', 'module:read'],
   });
@@ -693,7 +703,7 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
     ownerDid: owner,
     clientId: 'p13-client-b',
     displayName: 'Client B',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
     allowedMemoryScopes: ['*'],
     grantedScopes: ['module:prepare', 'module:read'],
   });

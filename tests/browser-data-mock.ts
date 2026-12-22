@@ -170,7 +170,7 @@ export const browserProtocols={
  appModules:async()=>(await q('/protocols')).protocols.map(({protocol,label,description,parentOptions,authorized})=>({protocol,label,...(description?{description}:{}),...(parentOptions?{parentOptions}:{}),...(authorized!==undefined?{authorized}:{})})),
  list:async()=>(await q('/protocols')).protocols,describe:async id=>(await q('/protocols/'+id)).protocol,bundle:async id=>(await q('/protocols/'+id)).protocol,
  import:async input=>(await q('/protocols/import',input)).protocol,authorize:async id=>q('/protocols/'+id+'/authorize',{}),
- records:async(id,query)=>q('/protocols/'+id+'/records?'+new URLSearchParams(query)),prepare:async(id,input)=>({valid:true,issues:[],protocolId:id,path:input.path,data:input.data,metadata:{},immutable:false,encrypted:true}),save:async(id,input)=>q('/protocols/'+id+'/records',input)
+ records:async(id,query)=>q('/protocols/'+id+'/records?'+new URLSearchParams(query))
 };
 `,
     }),

@@ -10,7 +10,6 @@ import {
   requiredScopeHeaderValue,
   scopeAllowsRequirement,
 } from '../mcp-prompts.js';
-import { type McpTaskView, projectJobToMcpTask } from '../mcp-tasks.js';
 import {
   neutralReceiptLabel,
   receiptActivityUrl,
@@ -34,8 +33,6 @@ export function requiredScopeForJob(job: BackgroundJob): McpScopeRequirement | u
     case 'module.access':
       return 'module:prepare';
     case 'apps.build':
-      return 'apps:manage';
-    case 'apps.suggest':
       return 'apps:manage';
     case 'apps.publish':
       return { allOf: ['apps:manage', 'apps:publish'] };
@@ -426,14 +423,6 @@ export function presentJobOutcome(
       ...(typeof jobResult.versionId === 'string' ? { versionId: jobResult.versionId } : {}),
     };
   }
-  if (
-    visible.kind === 'apps.suggest' &&
-    visible.status === 'succeeded' &&
-    jobResult &&
-    Array.isArray(jobResult.suggestions)
-  ) {
-    return { ...base, suggestions: jobResult.suggestions };
-  }
   if (visible.status === 'failed' && visible.error) {
     const retryable = visible.error.retryable === true;
     return {
@@ -498,118 +487,4 @@ export function getJobForConnector(
     }
   }
   return job;
-}
-
-function requireTaskId(taskId: string): string {
-  const cleanId = taskId.trim();
-  if (!cleanId || cleanId.length > 200) {
-    throw new MemoryMcpError('Provide a valid taskId.', 400, 'INVALID_TASK_ID');
-  }
-  return cleanId;
-}
-
-/** SEP-2663 `tasks/get`: projects a connector-owned BackgroundJob into an MCP Task. */
-export async function getTask(
-  ctx: McpServerContext,
-  taskId: string,
-  options: { expectedGrantGeneration?: number; grantedScopes?: readonly string[] } = {},
-): Promise<McpTaskView> {
-  const cleanId = requireTaskId(taskId);
-  const entry = await ctx.attestCall(options.expectedGrantGeneration);
-  ctx.checkReadRateLimit(entry);
-  const effectiveScopes = ctx.resolveEffectiveScopes(entry, options.grantedScopes);
-  const job = getJobForConnector(ctx, entry, cleanId, effectiveScopes, 'job_status');
-  const presented = presentJobOutcome(ctx, job);
-  return projectJobToMcpTask(job, presented, { uiCard: true });
-}
-
-/** SEP-2663 `tasks/update`: delivers builder clarification answers or cooperative cancels; never approves owner-only wallet decisions. */
-export async function updateTask(
-  ctx: McpServerContext,
-  taskId: string,
-  inputResponses: Record<string, unknown>,
-  options: {
-    expectedGrantGeneration?: number;
-    grantedScopes?: readonly string[];
-    expectedRound?: number;
-    expectedQuestion?: string;
-  } = {},
-): Promise<Record<string, never>> {
-  const cleanId = requireTaskId(taskId);
-  const entry = await ctx.attestCall(options.expectedGrantGeneration);
-  const effectiveScopes = ctx.resolveEffectiveScopes(entry, options.grantedScopes);
-  const job = getJobForConnector(ctx, entry, cleanId, effectiveScopes, 'job_respond');
-
-  const answerRaw = inputResponses.answer;
-  if (answerRaw !== undefined) {
-    if (isRecord(answerRaw) && answerRaw.action === 'cancel') {
-      await cancelTask(ctx, cleanId, options);
-      return {};
-    }
-    if (isRecord(answerRaw) && answerRaw.action === 'decline') {
-      return {};
-    }
-    if (
-      job.status !== 'waiting_review' ||
-      (isRecord(job.result) &&
-        (Array.isArray(job.result.sharingApprovals) ||
-          isRecord(job.result.moduleProposal) ||
-          Array.isArray(job.result.reviewIds)))
-    ) {
-      throw new MemoryMcpError('This pending decision must be completed in Briand.', 403, 'OWNER_REVIEW_REQUIRED');
-    }
-    const answerText =
-      typeof answerRaw === 'string'
-        ? answerRaw.trim()
-        : isRecord(answerRaw) && isRecord(answerRaw.content) && typeof answerRaw.content.answer === 'string'
-          ? answerRaw.content.answer.trim()
-          : isRecord(answerRaw) && typeof answerRaw.answer === 'string'
-            ? answerRaw.answer.trim()
-            : '';
-    if (!answerText) {
-      throw new MemoryMcpError('Provide a non-empty answer in inputResponses.answer.', 400, 'INVALID_ARGUMENTS');
-    }
-    const liveRound =
-      isRecord(job.result) && typeof job.result.questionRound === 'number' && Number.isInteger(job.result.questionRound)
-        ? job.result.questionRound
-        : undefined;
-    const expectedRound = options.expectedRound ?? liveRound;
-    await ctx.callTool(
-      'job_respond',
-      {
-        jobId: cleanId,
-        action: 'answer',
-        answer: answerText,
-        ...(expectedRound !== undefined ? { expectedRound } : {}),
-        ...(options.expectedQuestion ? { expectedQuestion: options.expectedQuestion } : {}),
-      },
-      options,
-    );
-    return {};
-  }
-
-  const approveRaw = inputResponses.approve;
-  if (isRecord(approveRaw) && approveRaw.action === 'cancel') {
-    await cancelTask(ctx, cleanId, options);
-    return {};
-  }
-  // Owner-only wallet, review, sharing, and module approvals always occur out-of-band in Briand.
-  return {};
-}
-
-/** SEP-2663 `tasks/cancel`: cooperative cancellation (idempotent for already-terminal tasks). */
-export async function cancelTask(
-  ctx: McpServerContext,
-  taskId: string,
-  options: { expectedGrantGeneration?: number; grantedScopes?: readonly string[] } = {},
-): Promise<Record<string, never>> {
-  const cleanId = requireTaskId(taskId);
-  const entry = await ctx.attestCall(options.expectedGrantGeneration);
-  const effectiveScopes = ctx.resolveEffectiveScopes(entry, options.grantedScopes);
-  const job = getJobForConnector(ctx, entry, cleanId, effectiveScopes, 'job_respond');
-  if (['succeeded', 'failed', 'cancelled'].includes(job.status)) {
-    return {};
-  }
-  await ctx.callTool('job_respond', { jobId: cleanId, action: 'cancel' }, options);
-  return {};
 }

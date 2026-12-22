@@ -997,7 +997,6 @@ test('the Enbox worker controls the first wallet page, handles DRLs and caches o
       'modules.json',
       'fixtures.json',
       'styles.css',
-      'icon-192.png',
       'icon.svg',
     ]
       .map(file => origin + file)

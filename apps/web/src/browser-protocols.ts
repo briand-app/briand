@@ -2,13 +2,11 @@ import type { Enbox, Record as DwnRecord } from '@enbox/api';
 import { DwnInterface } from '@enbox/agent';
 import { sha256Hex as browserHash } from '@briand/shared/capability-contract';
 import { updateRemoteRecord } from '@briand/shared/remote-records';
-import { authoredModuleDefinitionsEqual, DateSort, ModulesQuery, Time, type ModuleDefinition } from '@enbox/dwn-sdk-js';
-import { DataProtocol, type BrowserMetadata } from '@briand/shared/data-protocol';
+import { authoredModuleDefinitionsEqual, DateSort, ModulesQuery, type ModuleDefinition } from '@enbox/dwn-sdk-js';
+import { BriandProtocol, type BrowserMetadata } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   MAX_DIRECTORY_MODULES,
-  PREFERENCES_PROTOCOL_URI,
-  PROFILE_PROTOCOL_URI,
   moduleDescription,
   moduleDirectory,
   moduleTitle,
@@ -22,17 +20,14 @@ import { createTypedProtocol, findDirectoryBundle, iterateRecordPage } from '@br
 import {
   canonicalJson as browserCanonical,
   isRecord as isObject,
-  orderBySchema as ordered,
   protocolPaths,
   type FieldIssue,
   type JsonSchema,
   type ModuleAccess,
-  type PreparedRecord,
   type ProtocolBundle,
   type ProtocolDetail,
   type ProtocolPathDescriptor,
   type ProtocolRecord,
-  type ProtocolRecordInput,
   type ProtocolSummary,
 } from '@briand/shared/record-schema';
 import { validateBrowserSchema, type SchemaValidator } from './browser-schema-validation';
@@ -68,31 +63,63 @@ function bounded(value: unknown, label: string, max = 131072) {
   };
   inspect(value, 0);
 }
-export async function encodeBrowserRecord(
-  bundle: ProtocolBundle,
-  path: ProtocolPathDescriptor,
-  data: unknown,
-  key: string,
-) {
-  if (bundle.storage !== 'broker-catalog-v1') return data;
-  const normalized = ordered(path.schema, data);
-  return {
-    schemaVersion: 1,
-    importId: (await browserHash(key)).slice(0, 32),
-    inputDigest: await browserHash(bundle.id + '\0' + JSON.stringify(normalized)),
-    data: normalized,
-  };
-}
-async function inner(bundle: ProtocolBundle, path: ProtocolPathDescriptor, value: any): Promise<unknown> {
-  if (bundle.storage !== 'broker-catalog-v1') return value;
-  if (
-    !isObject(value) ||
-    value.schemaVersion !== 1 ||
-    !/^[a-f0-9]{32}$/.test(value.importId) ||
-    value.inputDigest !== (await browserHash(bundle.id + '\0' + JSON.stringify(ordered(path.schema, value.data))))
-  )
-    throw new BrowserProtocolError('The stored catalog envelope is invalid.');
-  return value.data;
+export const ACCESS_PERMISSIONS: Record<ModuleAccess, readonly ModuleAccess[]> = {
+  read: ['read'],
+  write: ['read', 'write'],
+  delete: ['read', 'write', 'delete'],
+};
+
+const DELEGATED_RECORD_METHODS: Record<ModuleAccess, readonly DwnInterface[]> = {
+  read: [DwnInterface.RecordsRead, DwnInterface.RecordsQuery],
+  write: [DwnInterface.RecordsWrite],
+  delete: [DwnInterface.RecordsDelete],
+};
+
+/**
+ * Checks whether `api`'s delegate holds (optionally unrevoked) permissions for the
+ * given DWN record operations on `module`.
+ */
+export async function hasDelegatedModuleGrants(
+  api: Enbox,
+  module: string,
+  permissions: readonly ModuleAccess[],
+  options: { revocation?: 'none' | 'local' | 'remote'; onUnexpectedError?: (error: unknown) => never } = {},
+): Promise<boolean> {
+  if (!api.delegateDid) return true;
+  const revocation = options.revocation ?? 'none';
+  try {
+    const checked = new Set<string>();
+    for (const permission of permissions) {
+      for (const messageType of DELEGATED_RECORD_METHODS[permission]) {
+        const { grant } = await api.agent.permissions.getPermissionForRequest({
+          connectedDid: api.connectedDid,
+          delegateDid: api.delegateDid,
+          delegate: true,
+          messageType,
+          module,
+        });
+        if (revocation !== 'none' && !checked.has(grant.id)) {
+          if (
+            await api.agent.permissions.isGrantRevoked({
+              author: api.delegateDid,
+              target: api.connectedDid,
+              grantRecordId: grant.id,
+              remote: revocation === 'remote',
+            })
+          ) {
+            return false;
+          }
+          checked.add(grant.id);
+        }
+      }
+    }
+    return true;
+  } catch (error) {
+    if (options.onUnexpectedError && !(error instanceof Error && error.name === 'PermissionGrantNotFoundError')) {
+      options.onUnexpectedError(error);
+    }
+    return false;
+  }
 }
 
 /** Browser-native codec factory. Never imports server code or Node crypto. */
@@ -115,20 +142,9 @@ export interface BrowserProtocolOptions {
   approvedProtocols?(): Promise<string[]>;
   authorizeProtocol(bundle: ProtocolBundle, access?: ModuleAccess): Promise<void>;
   isAuthorized?(protocolUri: string, access?: ModuleAccess): Promise<boolean>;
-  onRecordChanged?(event: { owner: string; protocol: string; record: ProtocolRecord }): Promise<void> | void;
   /** Test seam; the normal browser uses a bounded disposable validation Worker. */
   validateSchema?: SchemaValidator;
 }
-type Receipt = {
-  digest: string;
-  state: 'submitted' | 'committed' | 'rejected';
-  timestamp: string;
-  recordId?: string;
-  path: string;
-};
-export type BrowserSaveResult =
-  | { committed: true; record: ProtocolRecord }
-  | { committed: false; status: 'pending'; message: string; idempotencyKey: string };
 type RecordQuery = {
   path: string;
   limit?: number;
@@ -171,36 +187,7 @@ export class BrowserProtocolService {
   }
   private async authorized(api: Enbox, uri: string, access: ModuleAccess = 'read') {
     if (this.options.isAuthorized) return this.options.isAuthorized(uri, access);
-    if (!api.delegateDid) return true;
-    try {
-      const methods = [DwnInterface.RecordsRead, DwnInterface.RecordsQuery];
-      if (access !== 'read') methods.push(DwnInterface.RecordsWrite);
-      if (access === 'delete') methods.push(DwnInterface.RecordsDelete);
-      const checked = new Set<string>();
-      for (const messageType of methods) {
-        const { grant } = await api.agent.permissions.getPermissionForRequest({
-          connectedDid: api.connectedDid,
-          delegateDid: api.delegateDid,
-          delegate: true,
-          messageType,
-          module: uri,
-        });
-        if (
-          !checked.has(grant.id) &&
-          (await api.agent.permissions.isGrantRevoked({
-            author: api.delegateDid,
-            target: api.connectedDid,
-            grantRecordId: grant.id,
-            remote: true,
-          }))
-        )
-          return false;
-        checked.add(grant.id);
-      }
-      return true;
-    } catch {
-      return false;
-    }
+    return hasDelegatedModuleGrants(api, uri, ACCESS_PERMISSIONS[access], { revocation: 'remote' });
   }
   private async access(uri?: string, expected?: Enbox, access: ModuleAccess = 'read') {
     const api = await this.options.getEnbox();
@@ -218,91 +205,87 @@ export class BrowserProtocolService {
       browserCanonical(a.capture ?? null) === browserCanonical(b.capture ?? null)
     );
   }
-  private async metadata<T>(kind: 'catalog' | 'opReceipt', key: string, expected?: Enbox) {
-    const api = await this.access(DataProtocol.definition.module, expected);
+  private async readCatalogMetadata(key: string, expected?: Enbox) {
+    const api = await this.access(BriandProtocol.definition.module, expected);
     const hashed = await browserHash(key);
-    const page = await api.using(DataProtocol).records.query(kind, {
+    const page = await api.using(BriandProtocol).records.query('catalog', {
       from: api.connectedDid,
       filter: { tags: { key: hashed } },
-      pagination: { limit: kind === 'catalog' ? 20 : 2 },
+      pagination: { limit: 20 },
     });
     if (page.records.length > 1) {
-      if (kind === 'catalog') {
-        const loaded: Array<{ record: (typeof page.records)[number]; data: BrowserMetadata; bundle: ProtocolBundle }> =
-          [];
-        for (const rec of page.records) {
-          const data = await rec.value();
-          if (data.key !== hashed) throw new BrowserProtocolError('The stored operation metadata is inconsistent.');
-          const bundle = data.value as ProtocolBundle;
-          if (!bundle || !isObject(bundle.definition) || !isObject(bundle.schemas)) {
-            throw new BrowserProtocolError(
-              'This operation has conflicting metadata. Refresh and reconcile before continuing.',
-              409,
-            );
-          }
-          loaded.push({ record: rec, data, bundle });
-        }
-        const baseline = loaded[0].bundle;
-        if (!loaded.every(entry => this.sameCatalogContract(baseline, entry.bundle))) {
+      const loaded: Array<{ record: (typeof page.records)[number]; data: BrowserMetadata; bundle: ProtocolBundle }> =
+        [];
+      for (const rec of page.records) {
+        const data = await rec.value();
+        if (data.key !== hashed) throw new BrowserProtocolError('The stored operation metadata is inconsistent.');
+        const bundle = data.value as ProtocolBundle;
+        if (!bundle || !isObject(bundle.definition) || !isObject(bundle.schemas)) {
           throw new BrowserProtocolError(
             'This operation has conflicting metadata. Refresh and reconcile before continuing.',
             409,
           );
         }
-        // Deterministic tie-break across concurrent tabs/importers: keep the canonical earliest record
-        // and prune identical-contract duplicates so only ONE physical catalog entry remains.
-        loaded.sort(
-          (a, b) =>
-            String((a.record as { dateCreated?: string }).dateCreated ?? '').localeCompare(
-              String((b.record as { dateCreated?: string }).dateCreated ?? ''),
-            ) || a.record.id.localeCompare(b.record.id),
-        );
-        const [winner, ...duplicates] = loaded;
-        for (const dup of duplicates) {
-          await api.dwn.records.delete({ from: api.connectedDid, recordId: dup.record.id }).catch(() => {});
-        }
-        return { record: winner.record, value: winner.data.value as T };
+        loaded.push({ record: rec, data, bundle });
       }
-      throw new BrowserProtocolError(
-        'This operation has conflicting metadata. Refresh and reconcile before continuing.',
-        409,
+      const baseline = loaded[0]!.bundle;
+      if (!loaded.every(entry => this.sameCatalogContract(baseline, entry.bundle))) {
+        throw new BrowserProtocolError(
+          'This operation has conflicting metadata. Refresh and reconcile before continuing.',
+          409,
+        );
+      }
+      // Deterministic tie-break across concurrent tabs/importers: keep the canonical earliest record
+      // and prune identical-contract duplicates so only ONE physical catalog entry remains.
+      loaded.sort(
+        (a, b) =>
+          String((a.record as { dateCreated?: string }).dateCreated ?? '').localeCompare(
+            String((b.record as { dateCreated?: string }).dateCreated ?? ''),
+          ) || a.record.id.localeCompare(b.record.id),
       );
+      const [winner, ...duplicates] = loaded;
+      for (const dup of duplicates) {
+        await api.dwn.records.delete({ from: api.connectedDid, recordId: dup.record.id }).catch(() => {});
+      }
+      return { record: winner!.record, value: winner!.data.value as ProtocolBundle };
     }
     const record = page.records[0];
     if (!record) return undefined;
     const data = await record.value();
     if (data.key !== hashed) throw new BrowserProtocolError('The stored operation metadata is inconsistent.');
-    return { record, value: data.value as T };
+    return { record, value: data.value as ProtocolBundle };
   }
-  private async putMetadata(kind: 'catalog' | 'opReceipt', key: string, value: unknown, expected?: Enbox) {
-    const api = await this.access(DataProtocol.definition.module, expected);
-    const existing = await this.metadata(kind, key, api);
+  private async putCatalogMetadata(key: string, value: ProtocolBundle, expected?: Enbox) {
+    const api = await this.access(BriandProtocol.definition.module, expected);
+    const existing = await this.readCatalogMetadata(key, api);
     const hashed = await browserHash(key);
     const data: BrowserMetadata = { key: hashed, value, updatedAt: new Date().toISOString() };
-    bounded(data, 'Operation metadata', kind === 'catalog' ? 262144 : 65536);
+    bounded(data, 'Operation metadata', 262144);
     if (existing)
       await updateRemoteRecord(api, existing.record, new Blob([JSON.stringify(data)], { type: 'application/json' }));
-    else await api.using(DataProtocol).records.create(kind, { from: api.connectedDid, data, tags: { key: hashed } });
-    let confirmed = await this.metadata(kind, key, api);
+    else
+      await api
+        .using(BriandProtocol)
+        .records.create('catalog', { from: api.connectedDid, data, tags: { key: hashed } });
+    let confirmed = await this.readCatalogMetadata(key, api);
     if (
-      kind === 'catalog' &&
       confirmed &&
       browserCanonical(confirmed.value) !== browserCanonical(value) &&
       isObject(confirmed.value) &&
       isObject(value) &&
-      this.sameCatalogContract(confirmed.value as unknown as ProtocolBundle, value as unknown as ProtocolBundle)
+      this.sameCatalogContract(confirmed.value, value)
     ) {
       await updateRemoteRecord(api, confirmed.record, new Blob([JSON.stringify(data)], { type: 'application/json' }));
-      confirmed = await this.metadata(kind, key, api);
+      confirmed = await this.readCatalogMetadata(key, api);
     }
     if (!confirmed || browserCanonical(confirmed.value) !== browserCanonical(value))
       throw new BrowserProtocolError('The DWN did not confirm operation metadata. Retry before saving.', 503);
   }
   private async imports(expected?: Enbox): Promise<ProtocolBundle[]> {
-    const api = await this.access(DataProtocol.definition.module, expected);
+    const api = await this.access(BriandProtocol.definition.module, expected);
     const all: ProtocolBundle[] = [];
     const page = await api
-      .using(DataProtocol)
+      .using(BriandProtocol)
       .records.query('catalog', { from: api.connectedDid, pagination: { limit: 50 } });
     for await (const record of iterateRecordPage(page)) {
       const stored = await record.value();
@@ -560,7 +543,7 @@ export class BrowserProtocolService {
     bounded(input, 'Protocol bundle');
     if (isReservedModule(input.definition.module))
       throw new BrowserProtocolError('This module is managed by the workspace and cannot be imported.');
-    const api = await this.access(DataProtocol.definition.module);
+    const api = await this.access(BriandProtocol.definition.module);
     const authored = structuredClone(input.definition);
     const rejectTenantKeys = (node: unknown) => {
       if (!node || typeof node !== 'object') return;
@@ -631,7 +614,7 @@ export class BrowserProtocolService {
     }
     const lockName = `briand:catalog-import:${api.connectedDid}:${await browserHash(definition.module)}`;
     return withBrowserLock(lockName, async () => {
-      await this.access(DataProtocol.definition.module, api);
+      await this.access(BriandProtocol.definition.module, api);
       const all = [...PROTOCOL_CATALOG, ...(await this.imports(api))];
       const existing = all.find(item => item.definition.module === definition.module);
       if (existing) {
@@ -665,13 +648,13 @@ export class BrowserProtocolService {
           if (bundle.workflow === undefined) delete updated.workflow;
           if (!bundle.capture) delete updated.capture;
           if (browserCanonical(existing) !== browserCanonical(updated))
-            await this.putMetadata('catalog', 'import:' + definition.module, updated, api);
+            await this.putCatalogMetadata('import:' + definition.module, updated, api);
         }
         return this.describe(existing.id);
       }
       if (all.filter(item => item.source === 'imported').length >= MAX_DIRECTORY_MODULES)
         throw new BrowserProtocolError(`This workspace already contains ${MAX_DIRECTORY_MODULES} imported modules.`);
-      await this.putMetadata('catalog', 'import:' + definition.module, bundle, api);
+      await this.putCatalogMetadata('import:' + definition.module, bundle, api);
       return this.describe(bundle.id);
     });
   }
@@ -680,91 +663,12 @@ export class BrowserProtocolService {
     if (!descriptor) throw new BrowserProtocolError('Choose a record path declared by the protocol.');
     return descriptor;
   }
-  async prepare(id: string, input: ProtocolRecordInput): Promise<PreparedRecord> {
-    const bundle = await this.bundle(id);
-    const path = this.path(bundle, input.path);
-    const issues: FieldIssue[] = [];
-    if (!path.supported) issues.push({ path: '/path', message: path.reason! });
-    const format = input.dataFormat ?? path.dataFormats.find(item => ['application/json', 'text/plain'].includes(item));
-    if (!format || !path.dataFormats.includes(format))
-      issues.push({ path: '/dataFormat', message: 'Choose a format allowed by the protocol.' });
-    if (format === 'text/plain' && typeof input.data !== 'string')
-      issues.push({ path: '/data', message: 'Plain-text records require text.' });
-    try {
-      bounded(input.data, 'Record data');
-    } catch (error) {
-      issues.push({ path: '/data', message: (error as Error).message });
-    }
-    issues.push(...(await this.errors(path.schema, input.data, bundle.schemas, '/data')));
-    if (path.parentPath && !input.parentContextId && !input.recordId)
-      issues.push({ path: '/parentContextId', message: 'Choose the existing parent record for this nested record.' });
-    if (!path.parentPath && input.parentContextId)
-      issues.push({ path: '/parentContextId', message: 'A root record cannot have a parent.' });
-    if (
-      input.parentContextId &&
-      (typeof input.parentContextId !== 'string' ||
-        input.parentContextId.length > 600 ||
-        !/^[a-zA-Z0-9]+(?:\/[a-zA-Z0-9]+)*$/.test(input.parentContextId))
-    )
-      issues.push({ path: '/parentContextId', message: 'Choose a valid Enbox parent context.' });
-    if (input.recordId && (typeof input.recordId !== 'string' || input.recordId.length > 200))
-      issues.push({ path: '/recordId', message: 'Invalid record ID.' });
-    if (path.role && !input.recipient)
-      issues.push({ path: '/recipient', message: 'A role assignment requires a recipient DID.' });
-    if (
-      input.recipient &&
-      (typeof input.recipient !== 'string' ||
-        input.recipient.length > 2048 ||
-        !/^did:[a-z0-9]+:.+/.test(input.recipient))
-    )
-      issues.push({ path: '/recipient', message: 'Enter a recipient DID.' });
-    if (input.protocolRole && !path.roles.includes(input.protocolRole))
-      issues.push({ path: '/protocolRole', message: 'This role is not declared by the path.' });
-    if (input.recordId && path.immutable) issues.push({ path: '/recordId', message: 'This record path is immutable.' });
-    issues.push(...(await this.errors(path.tagsSchema, input.tags ?? {}, {}, '/tags')));
-    if (input.tags && !isObject(input.tags)) issues.push({ path: '/tags', message: 'Tags must be an object.' });
-    if (
-      bundle.id === 'appointment_v1' &&
-      isObject(input.data) &&
-      input.data.endAt &&
-      Date.parse(input.data.endAt) < Date.parse(input.data.startAt)
-    )
-      issues.push({ path: '/data/endAt', message: 'End time cannot precede start time.' });
-    const encoded = await encodeBrowserRecord(bundle, path, input.data, input.idempotencyKey || 'preview');
-    const size = byteLength(
-      format === 'text/plain' && typeof input.data === 'string' ? input.data : (JSON.stringify(encoded) ?? ''),
-    );
-    const maximum = Math.min((path.rules.$size as any)?.max ?? 131072, bundle.storage ? 16384 : 131072);
-    const minimum = (path.rules.$size as any)?.min ?? 0;
-    if (size < minimum || size > maximum)
-      issues.push({ path: '/data', message: `Encoded record must contain ${minimum}–${maximum} bytes.` });
-    if (bundle.storage && byteLength(JSON.stringify(input.data) ?? '') > 14336)
-      issues.push({ path: '/data', message: 'Catalog data must fit within 14,336 bytes.' });
-    return {
-      valid: issues.length === 0,
-      issues,
-      protocolId: id,
-      path: input.path,
-      data: input.data,
-      metadata: {
-        recordId: input.recordId,
-        parentContextId: input.parentContextId,
-        recipient: input.recipient,
-        protocolRole: input.protocolRole,
-        tags: input.tags,
-        dataFormat: format,
-      },
-      immutable: path.immutable,
-      encrypted: path.encrypted,
-    };
-  }
   private async dto(
     bundle: ProtocolBundle,
     path: ProtocolPathDescriptor,
     record: DwnRecord<any>,
   ): Promise<ProtocolRecord> {
-    const raw = record.dataFormat === 'text/plain' ? await record.data.text() : await record.data.json();
-    const data = await inner(bundle, path, raw);
+    const data = record.dataFormat === 'text/plain' ? await record.data.text() : await record.data.json();
     const issues = await this.errors(path.schema, data, bundle.schemas);
     if (issues.length)
       throw new BrowserProtocolError('The stored record does not match its declared schema.', 400, issues);
@@ -787,33 +691,7 @@ export class BrowserProtocolService {
     };
   }
   private async localAuthorized(api: Enbox, uri: string): Promise<boolean> {
-    if (!api.delegateDid) return true;
-    try {
-      const checked = new Set<string>();
-      for (const messageType of [DwnInterface.RecordsRead, DwnInterface.RecordsQuery]) {
-        const { grant } = await api.agent.permissions.getPermissionForRequest({
-          connectedDid: api.connectedDid,
-          delegateDid: api.delegateDid,
-          delegate: true,
-          messageType,
-          module: uri,
-        });
-        if (
-          !checked.has(grant.id) &&
-          (await api.agent.permissions.isGrantRevoked({
-            author: api.delegateDid,
-            target: api.connectedDid,
-            grantRecordId: grant.id,
-            remote: false,
-          }))
-        )
-          return false;
-        checked.add(grant.id);
-      }
-      return true;
-    } catch {
-      return false;
-    }
+    return hasDelegatedModuleGrants(api, uri, ['read'], { revocation: 'local' });
   }
   async records(id: string, input: RecordQuery) {
     const bundle = await this.bundle(id);
@@ -917,229 +795,6 @@ export class BrowserProtocolService {
       const localApi = await this.options.getLocalEnbox();
       if (!(await this.localAuthorized(localApi, bundle.definition.module))) throw error;
       return readFrom(localApi, true);
-    }
-  }
-  async save(id: string, input: ProtocolRecordInput): Promise<BrowserSaveResult> {
-    const api = await this.options.getEnbox();
-    const key = api.connectedDid + ':' + (input.idempotencyKey || 'missing');
-    return withBrowserLock('enbox-record:' + key, () => this.saveOnce(id, input, api));
-  }
-  private async saveOnce(id: string, input: ProtocolRecordInput, expected: Enbox): Promise<BrowserSaveResult> {
-    const api = await this.access(undefined, expected);
-    const preview = await this.prepare(id, input);
-    if (!preview.valid) throw new BrowserProtocolError('Correct the highlighted record fields.', 400, preview.issues);
-    if (typeof input.idempotencyKey !== 'string' || !/^[a-zA-Z0-9_-]{16,128}$/.test(input.idempotencyKey))
-      throw new BrowserProtocolError('A stable idempotency key is required.');
-    const bundle = await this.bundle(id, api);
-    const path = this.path(bundle, input.path);
-    await this.access(bundle.definition.module, api, 'write');
-    const committed = async (record: ProtocolRecord): Promise<BrowserSaveResult> => {
-      // Search is a rebuildable cache. A cache failure must not turn an
-      // already-confirmed DWN write into a retry that could duplicate it.
-      try {
-        await this.options.onRecordChanged?.({ owner: api.connectedDid, protocol: bundle.definition.module, record });
-      } catch {}
-      return { committed: true, record };
-    };
-    const typed = api.using(
-      browserTypedProtocol(bundle, { path: input.path, dataFormat: preview.metadata.dataFormat }),
-    );
-    const digest = await browserHash(browserCanonical({ id, ...input, idempotencyKey: undefined }));
-    const receiptKey = 'write:' + input.idempotencyKey;
-    let receipt = (await this.metadata<Receipt>('opReceipt', receiptKey, api))?.value;
-    if (receipt?.state === 'rejected') receipt = undefined;
-    if (receipt && receipt.digest !== digest)
-      throw new BrowserProtocolError('This save key belongs to a different draft.', 409);
-    const pending = (): BrowserSaveResult => ({
-      committed: false,
-      status: 'pending',
-      idempotencyKey: input.idempotencyKey!,
-      message:
-        'The remote write is not confirmed. Retry this same draft to reconcile it without creating another record.',
-    });
-    const match = async (record: DwnRecord<any>) => {
-      const dto = await this.dto(bundle, path, record);
-      if (
-        browserCanonical(dto.data) !== browserCanonical(bundle.storage ? ordered(path.schema, input.data) : input.data)
-      )
-        return undefined;
-      if (input.tags !== undefined && browserCanonical(dto.tags ?? {}) !== browserCanonical(input.tags))
-        return undefined;
-      if (input.recipient !== undefined && dto.recipient !== input.recipient) return undefined;
-      if (input.parentContextId !== undefined && dto.parentContextId !== input.parentContextId) return undefined;
-      if (preview.metadata.dataFormat !== dto.dataFormat) return undefined;
-      return dto;
-    };
-    if (receipt) {
-      if (receipt.recordId) {
-        const found = await (typed.records.read as any)(path.path, {
-          from: api.connectedDid,
-          filter: { recordId: receipt.recordId },
-          moduleRole: input.protocolRole,
-          within: input.parentContextId,
-        });
-        if (found) {
-          const record = await match(found);
-          if (record) return committed(record);
-        }
-      } else {
-        const page = await (typed.records.query as any)(path.path, {
-          from: api.connectedDid,
-          filter: {
-            dateCreated: {
-              from: receipt.timestamp,
-              to: new Date(Date.parse(receipt.timestamp) + 1).toISOString().replace('Z', '000Z'),
-            },
-          },
-          pagination: { limit: 2 },
-          moduleRole: input.protocolRole,
-          within: input.parentContextId,
-        });
-        const matches: ProtocolRecord[] = [];
-        for (const record of page.records)
-          if (record.dateCreated === receipt.timestamp) {
-            const found = await match(record);
-            if (found) matches.push(found);
-          }
-        if (matches.length === 1) {
-          await this.putMetadata(
-            'opReceipt',
-            receiptKey,
-            { ...receipt, state: 'committed', recordId: matches[0].id },
-            api,
-          );
-          return committed(matches[0]);
-        }
-      }
-      return pending();
-    }
-    if (!input.recordId && path.parentPath && input.parentContextId) {
-      const segments = input.parentContextId.split('/');
-      const parent = await (typed.records.read as any)(path.parentPath, {
-        from: api.connectedDid,
-        filter: { recordId: segments.at(-1) },
-        ...(segments.length > 1 ? { within: segments.slice(0, -1).join('/') } : {}),
-      });
-      if (!parent || parent.contextId !== input.parentContextId)
-        throw new BrowserProtocolError('Choose a parent record at the required protocol path.', 400, [
-          { path: '/parentContextId', message: 'The parent record was not found.' },
-        ]);
-    }
-    let existing: any;
-    const isProfileOrPrefsSingleton =
-      (path.rules.$recordLimit as any)?.max === 1 &&
-      (bundle.definition.module === PROFILE_PROTOCOL_URI || bundle.definition.module === PREFERENCES_PROTOCOL_URI);
-    if (isProfileOrPrefsSingleton) {
-      const singletonPage = await (typed.records.query as any)(path.path, {
-        from: api.connectedDid,
-        within: input.parentContextId,
-        pagination: { limit: 1 },
-      });
-      if (singletonPage.records.length) {
-        existing = singletonPage.records[0];
-      }
-    } else if (!input.recordId && (path.rules.$recordLimit as any)?.max === 1) {
-      const singletonPage = await (typed.records.query as any)(path.path, {
-        from: api.connectedDid,
-        within: input.parentContextId,
-        pagination: { limit: 1 },
-      });
-      if (singletonPage.records.length) {
-        throw new BrowserProtocolError('This path allows one visible record per parent. Edit the existing record.');
-      }
-    }
-    if (!existing && input.recordId) {
-      existing = await (typed.records.read as any)(path.path, {
-        from: api.connectedDid,
-        filter: { recordId: input.recordId },
-        moduleRole: input.protocolRole,
-        within: input.parentContextId,
-      });
-      if (!existing) throw new BrowserProtocolError('Record not found.', 404);
-    }
-    if (existing) {
-      if (input.parentContextId && input.parentContextId !== existing.contextId?.split('/').slice(0, -1).join('/'))
-        throw new BrowserProtocolError('The record parent cannot change.');
-      if (input.recipient && input.recipient !== existing.recipient)
-        throw new BrowserProtocolError('The record recipient cannot change.');
-      if (preview.metadata.dataFormat !== existing.dataFormat)
-        throw new BrowserProtocolError('The record data format cannot change.');
-    }
-    receipt = {
-      digest,
-      timestamp: Time.getCurrentTimestamp(),
-      path: input.path,
-      state: 'submitted',
-      recordId: existing?.id || input.recordId,
-    };
-    await this.putMetadata('opReceipt', receiptKey, receipt, api);
-    try {
-      await this.access(bundle.definition.module, api);
-      const data = await encodeBrowserRecord(bundle, path, input.data, input.idempotencyKey);
-      const shouldPublish = bundle.definition.module === PROFILE_PROTOCOL_URI && path.path === 'profile';
-      const saved = existing
-        ? await updateRemoteRecord(
-            api,
-            existing,
-            new Blob([preview.metadata.dataFormat === 'text/plain' ? (data as string) : JSON.stringify(data)], {
-              type: preview.metadata.dataFormat,
-            }),
-            { tags: input.tags, protocolRole: input.protocolRole, ...(shouldPublish ? { published: true } : {}) },
-          )
-        : await (typed.records.create as any)(path.path, {
-            from: api.connectedDid,
-            data,
-            dateCreated: receipt.timestamp,
-            messageTimestamp: receipt.timestamp,
-            ...(shouldPublish ? { published: true } : {}),
-            parentContextId: input.parentContextId,
-            recipient: input.recipient,
-            tags: input.tags,
-            moduleRole: input.protocolRole,
-          });
-      if (isProfileOrPrefsSingleton && input.recordId && existing && input.recordId !== existing.id) {
-        await api.dwn.records.delete({ from: api.connectedDid, recordId: input.recordId }).catch(() => {});
-      }
-      receipt.recordId = saved.id;
-      await this.putMetadata('opReceipt', receiptKey, receipt, api);
-      const confirmed = await (typed.records.read as any)(path.path, {
-        from: api.connectedDid,
-        filter: { recordId: saved.id },
-        moduleRole: input.protocolRole,
-        within: input.parentContextId,
-      });
-      const record = confirmed ? await match(confirmed) : undefined;
-      if (!record) return pending();
-      await this.putMetadata('opReceipt', receiptKey, { ...receipt, state: 'committed' }, api);
-      return committed(record);
-    } catch (error) {
-      const status = Number((error as any).status?.code ?? (error as any).status);
-      if (status === 413) {
-        await this.putMetadata('opReceipt', receiptKey, { ...receipt, state: 'rejected' }, api);
-        throw new BrowserProtocolError(
-          'This record is too large to save to your Enbox Node.',
-          413,
-          [],
-          'DWN_PAYLOAD_TOO_LARGE',
-        );
-      }
-      if (status === 507 || status === 402) {
-        await this.putMetadata('opReceipt', receiptKey, { ...receipt, state: 'rejected' }, api);
-        throw new BrowserProtocolError(
-          'Your Enbox Node storage is full. Add more storage in Enbox Wallet and retry.',
-          status,
-          [],
-          'DWN_STORAGE_FULL',
-        );
-      }
-      if (status >= 400 && status < 500) {
-        await this.putMetadata('opReceipt', receiptKey, { ...receipt, state: 'rejected' }, api);
-        throw new BrowserProtocolError(
-          'Your Enbox Node rejected this save. Check your wallet access and the record fields.',
-          status,
-        );
-      }
-      return pending();
     }
   }
 }

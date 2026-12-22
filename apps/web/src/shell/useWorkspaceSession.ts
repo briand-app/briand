@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { api, type Status } from '../api';
-import { setServerAppModelVariants } from '../app-ab';
 import { browserBackground, describeBackgroundStage, useBackgroundConnection } from '../background-client';
 import { serviceWorkerUpdates } from '../browser-startup';
 import { browserData, browserProtocols } from '../enbox-client';
 import { errorCodeOf, errorText, isConnectCancelledError } from '../error-text';
-import { attachBrowserIndexUpdates, refreshBrowserIndex, restrictBrowserIndex } from '../index-data';
+import { restrictBrowserIndex } from '../index-data';
 import { retrySignInNow } from '../inference-auth';
-import { LocalMemoryIndex } from '../memory-index';
 import { hasUnresolvedOnboardingHandoff } from '../mint-client';
 import {
   browserProfile,
@@ -41,7 +39,6 @@ function useBlobObjectUrl(blob: Blob | undefined): string | undefined {
 export interface WorkspaceSessionBridge {
   onProtocolCatalogChanged: () => void;
   onRefreshData: () => Promise<void>;
-  onRefreshInboxBadge: () => Promise<void>;
   onRestrictIndex: () => void;
   hasDraftAttachments: () => boolean;
   onClearForNewAccount: () => void;
@@ -89,7 +86,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
 
   const refreshStatus = useCallback(async () => {
     const s = await api<Status>('/status');
-    setServerAppModelVariants(s.appModelVariants ?? []);
     setServerStatus(s);
     return s;
   }, []);
@@ -284,17 +280,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
         if (s.error) setError(s.error);
       })
       .catch(e => setError(errorText(e)));
-    const refreshOnVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        const owner = browserData.getSnapshot().did;
-        if (owner) {
-          void bridgeRef.current?.onRefreshInboxBadge();
-        }
-      }
-    };
-    document.addEventListener('visibilitychange', refreshOnVisibility);
-    return () => document.removeEventListener('visibilitychange', refreshOnVisibility);
-  }, [refreshStatus, ensureConnectedSetup, bridgeRef]);
+  }, [refreshStatus, ensureConnectedSetup]);
 
   useEffect(() => {
     const previous = activeOwner.current;
@@ -332,29 +318,15 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
       return;
     }
     if (browser.phase !== 'connected') return;
-    const stop = attachBrowserIndexUpdates(owner);
-    const abort = new AbortController();
-    let opened: LocalMemoryIndex | undefined;
-    void LocalMemoryIndex.open(owner)
-      .then(async index => {
-        opened = index;
-        if (abort.signal.aborted) return;
-        await refreshBrowserIndex(index, owner, { signal: abort.signal, background: true });
-      })
-      .catch(() => {})
-      .finally(() => opened?.close());
     const retry = () => {
       void browserData.flushPending(owner).catch(() => {});
     };
     retry();
     window.addEventListener('online', retry);
     return () => {
-      abort.abort();
-      stop();
-      opened?.close();
       window.removeEventListener('online', retry);
     };
-  }, [browser.did, browser.phase, browser.connection, protocolRevision, bridgeRef]);
+  }, [browser.did, browser.phase, browser.connection, bridgeRef]);
 
   const startConnection = useCallback(
     async (protocolId?: string, intent?: OnboardingConnectIntent) => {
@@ -392,7 +364,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
           try {
             connected =
               !previousDid && bridgeRef.current?.hasDraftAttachments()
-                ? await browserData.connect([internalWorkspaceBundle(ATTACHMENT_PROTOCOL_URI)!], false, 'delete')
+                ? await browserData.connect([internalWorkspaceBundle(BRIAND_PROTOCOL_URI)!], false, 'delete')
                 : await browserData.connect();
           } finally {
             if (preparedHandoffToken) setStarterHandoffToken(undefined);

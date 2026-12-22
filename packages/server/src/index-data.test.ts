@@ -8,7 +8,7 @@ import {
   applyBrowserIndexEvent,
   type IndexDataDependencies,
 } from '@briand/web/index-data';
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { SessionDocument, projectSessionMessages, type SessionMessageLike } from '@briand/shared/session-crdt';
 import {
@@ -100,15 +100,15 @@ test('browser indexing pages granted DWN paths and retains provenance without in
     return original(id, input);
   };
   try {
-    const result = await refreshBrowserIndex(index, owner, { dependencies: deps });
-    assert.equal(result.completeMemory, true);
-    assert.equal(result.completeMessages, true);
+    await refreshBrowserIndex(index, owner, { dependencies: deps });
     assert.deepEqual(calls, ['first', 'page-two']);
     assert.equal((await index.search('Alex')).hits[0].recordId, 'alex');
     assert.equal((await index.search('workshop')).hits[0].conversationId, 'chat');
     assert.equal((await index.search('PRIVATE RAW TRACE')).hits.length, 0);
     assert.equal((await index.search('configured', { includeAssistant: false })).hits.length, 0);
     const all = await index.search('');
+    assert.equal(all.coverage.scopes.find(scope => scope.scope === 'enbox:memory')?.complete, true);
+    assert.equal(all.coverage.scopes.find(scope => scope.scope === 'enbox:message')?.complete, true);
     assert.equal(all.coverage.indexedSources, 6);
     assert.equal(all.coverage.complete, false);
     assert.equal(all.coverage.scopes.find(scope => scope.scope.endsWith(':photo'))?.status, 'unsupported');
@@ -232,7 +232,7 @@ test('attachment observations remain external message evidence without indexing 
   assert.equal(JSON.stringify(entry).includes('attacker.example'), false);
 });
 
-const baseProtocol = AssistantProtocol.definition.module;
+const baseProtocol = BriandProtocol.definition.module;
 function chatFixture() {
   const conversations = [
     { id: 'chat-a', title: 'Original title' },
@@ -355,11 +355,7 @@ test('refresh uses one read-only CRDT projection per conversation and removes al
     await index.upsertSources([assistantIndexSource('message', fixture.messages[1])]);
     fixture.docs.get('chat-a')!.rename('Merged iris title');
     fixture.deps.readCompleteness = type => type !== 'message';
-    const result = await refreshBrowserIndex(index, owner, { dependencies: fixture.deps });
-    assert.equal(
-      result.messages.some(message => message.id === 'message-alias'),
-      false,
-    );
+    await refreshBrowserIndex(index, owner, { dependencies: fixture.deps });
     assert.equal((await index.search('beta')).hits.length, 0);
     assert.equal((await index.search('iris')).hits[0].recordId, 'chat-a');
     for (const type of ['memory', 'message', 'conversation', 'trace', 'feedback'])
@@ -398,8 +394,8 @@ test('known conversation deletion purges cached title/message/run on failed read
       return original(type, expected);
     };
     fixture.deps.readCompleteness = type => type === 'memory';
-    const result = await refreshBrowserIndex(index, owner, { dependencies: fixture.deps });
-    assert.equal(result.completeMessages, false);
+    await refreshBrowserIndex(index, owner, { dependencies: fixture.deps });
+    assert.equal((await index.search('')).coverage.scopes.find(s => s.scope === 'enbox:message')?.complete, false);
     assert.equal((await index.search('alpha')).hits.length, 0);
     assert.equal((await index.search('marigold')).hits.length, 0);
     assert.equal(
@@ -435,8 +431,7 @@ test('logical message tombstones suppress matching physical rows and runs, witho
     fixture.deps.list = async (type, expected) =>
       type === 'message' ? fixture.messages.slice(0, 2) : original(type, expected);
     fixture.deps.readCompleteness = type => type !== 'message';
-    const result = await refreshBrowserIndex(index, owner, { dependencies: fixture.deps });
-    assert.equal(result.messages.length, 0);
+    await refreshBrowserIndex(index, owner, { dependencies: fixture.deps });
     assert.equal((await index.search('alpha')).hits.length, 0);
     assert.equal((await index.search('beta')).hits.length, 0);
     assert.equal(
@@ -468,8 +463,8 @@ test('failed CRDT projection retains cached rows and marks coverage partial rath
       if (conversation.id === 'chat-a') throw new Error('CRDT read failed');
       return project(expected, conversation, messages);
     };
-    const result = await refreshBrowserIndex(index, owner, { dependencies: fixture.deps });
-    assert.equal(result.completeMessages, false);
+    await refreshBrowserIndex(index, owner, { dependencies: fixture.deps });
+    assert.equal((await index.search('')).coverage.scopes.find(s => s.scope === 'enbox:message')?.complete, false);
     assert.equal((await index.search('Unverified')).hits.length, 0);
     assert.equal((await index.search('alpha')).hits[0].recordId, 'message-a');
     assert.equal((await index.search('fern')).hits[0].recordId, 'message-other');
@@ -606,11 +601,7 @@ test('conversation purge tombstones suppress derived memories and records via so
     assert.equal((await index.search('Dahlia')).hits[0]?.recordId, 'rec-purged');
 
     purgedSet.add(purgedConvDigest);
-    const refreshed = await refreshBrowserIndex(index, owner, { dependencies: deps });
-    assert.deepEqual(
-      refreshed.memories.map(m => m.id),
-      ['mem-surviving'],
-    );
+    await refreshBrowserIndex(index, owner, { dependencies: deps });
     assert.equal((await index.search('hibiscus')).hits.length, 0);
     assert.equal((await index.search('lavender')).hits.length, 0);
     assert.equal((await index.search('chamomile')).hits.length, 0);

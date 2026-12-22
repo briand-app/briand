@@ -8,8 +8,6 @@ import type { DreamContext, DreamGatheredInputs } from './types.js';
 
 interface DreamFinalizeMetrics {
   scheduleCfg: MemoryDreamConfig;
-  probesRun: number;
-  probesMissed: number;
   skippedBlockedConversations: number;
   modelUsed?: string;
   usage?: TraceUsage;
@@ -47,8 +45,6 @@ export async function finalizeDreamRun(
     conversationsScanned: selectedConversations.length,
     memoriesScanned: visibleMemories.length,
     recordsScanned: structuredSummaries.length,
-    probesRun: metrics.probesRun,
-    probesMissed: metrics.probesMissed,
     ...(metrics.skippedBlockedConversations > 0
       ? { skippedBlockedConversations: metrics.skippedBlockedConversations }
       : {}),
@@ -110,8 +106,6 @@ export async function finalizeDreamRun(
       conversationsScanned: selectedConversations.length,
       memoriesScanned: visibleMemories.length,
       recordsScanned: structuredSummaries.length,
-      probesRun: metrics.probesRun,
-      probesMissed: metrics.probesMissed,
       appliedCount,
       reviewCount,
       summary,

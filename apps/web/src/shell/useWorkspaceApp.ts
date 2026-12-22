@@ -42,7 +42,6 @@ export function useWorkspaceApp() {
   sessionBridgeRef.current = {
     onProtocolCatalogChanged: data.bumpProtocolRevision,
     onRefreshData: data.refreshData,
-    onRefreshInboxBadge: data.refreshInboxBadge,
     onRestrictIndex: () => nav.setDetailsOpen(false),
     hasDraftAttachments: () => attachments.draftAttachments.length > 0,
     onClearForNewAccount: () => {

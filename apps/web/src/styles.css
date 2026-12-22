@@ -9,7 +9,6 @@
   --font: 'DM Sans Variable', system-ui, -apple-system, 'Segoe UI', sans-serif;
   /* Titles, the wordmark and the welcome use Fraunces with its soft, rounded axis. */
   --font-display: 'Fraunces Variable', Georgia, 'Times New Roman', serif;
-  --serif: var(--font-display);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   /* Surfaces: warm paper behind crisp white cards */
@@ -268,12 +267,12 @@ code { font-family: var(--mono); font-size: .88em; }
 .icon-button.subtle { width: 28px; height: 28px; }
 
 /* ---------- Form controls ---------- */
-.input, .field input, .field select, .field textarea,
+.field input, .field select, .field textarea,
 .page input[type=search], .page input[type=text], .page input[type=date], .page input:not([type]), .page select, .page textarea {
   width: 100%; min-width: 0; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 10px;
   background: var(--surface); color: var(--ink); font-size: 14px; transition: border-color .15s, box-shadow .15s;
 }
-.input:focus, .field input:focus, .field select:focus, .field textarea:focus,
+.field input:focus, .field select:focus, .field textarea:focus,
 .page input[type=search]:focus, .page input[type=text]:focus, .page input[type=date]:focus, .page input:not([type]):focus, .page select:focus, .page textarea:focus {
   outline: none; border-color: var(--accent-bright); box-shadow: 0 0 0 4px rgba(var(--accent-shadow), .14);
 }
@@ -1153,7 +1152,7 @@ code { font-family: var(--mono); font-size: .88em; }
   .mobile-workspace-nav[inert] { opacity: .45; pointer-events: none; }
   .icon-button { min-width: 40px; min-height: 40px; }
   .button.small { min-height: 36px; }
-  .input, .field input, .field select, .field textarea,
+  .field input, .field select, .field textarea,
   .page input[type=search], .page input[type=text], .page input[type=date], .page input:not([type]), .page select, .page textarea,
   .invite-input-row input, .sidebar-filter input, .module-search input,
   .edit-form input, .edit-form textarea, .inline-prompt-editor textarea { font-size: 16px; }
@@ -1453,6 +1452,18 @@ code { font-family: var(--mono); font-size: .88em; }
   background: var(--accent-softer);
   border-radius: 12px;
 }
+
+.verify-symbols {
+  display: grid; grid-template-columns: repeat(3, minmax(84px, 1fr)); gap: 10px;
+  list-style: none; margin: 4px 0; padding: 0; width: 100%; max-width: 320px;
+}
+.verify-symbol {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  padding: 12px 8px; border-radius: 14px;
+  background: var(--surface-2); border: 1px solid var(--line-strong);
+}
+.verify-emoji { font-size: 28px; line-height: 1.1; }
+.verify-label { font-size: 12.5px; font-weight: 650; color: var(--ink); }
 
 @media (max-width: 760px) {
   .offline-banner, .app-update-banner { padding: 10px 14px; font-size: 13px; }

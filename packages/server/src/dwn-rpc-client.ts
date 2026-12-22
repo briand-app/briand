@@ -1,9 +1,4 @@
-import { lookup } from 'node:dns/promises';
-import { request as httpsRequest } from 'node:https';
-import { request as httpRequest } from 'node:http';
-import { isIP } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { Readable, Transform } from 'node:stream';
 import { DwnPacers, type DwnPace } from '@briand/shared/dwn-pacing';
 import { DwnSockets, SocketUnavailable } from './dwn-socket.js';
 import {
@@ -22,10 +17,17 @@ import {
   type ServerInfo,
 } from '@enbox/dwn-clients';
 import type { ReplicationApplyResult } from '@enbox/dwn-sdk-js';
-import { isBlockedEgressIp, type DnsLookupAllFn } from './egress-guard.js';
+import {
+  defaultDnsLookupAll,
+  EgressGuardError,
+  pinnedHttpsRequest,
+  resolveSafeAddress,
+  type DnsLookupAllFn,
+  type DnsResolvedAddress,
+} from './egress-guard.js';
 import { DwnEndpointError, normalizeDwnEndpoint } from './dwn-endpoints.js';
 
-type Address = { address: string; family: 4 | 6 };
+type Address = DnsResolvedAddress;
 export interface PublicDwnRpcOptions {
   allowLoopback?: boolean;
   dnsLookup?: DnsLookupAllFn;
@@ -177,13 +179,7 @@ export class PublicDwnRpcClient implements EnboxRpc {
         : (options.sockets ?? sharedSockets);
     // What a DWN said about sockets is the same for every client in the process that reaches it over the network.
     this.socketSupport = this.sockets === sharedSockets ? sharedSocketSupport : new Map();
-    this.dns =
-      options.dnsLookup ??
-      (async hostname =>
-        (await lookup(hostname, { all: true })).map(value => ({
-          address: value.address,
-          family: value.family as 4 | 6,
-        })));
+    this.dns = options.dnsLookup ?? defaultDnsLookupAll;
   }
   setDwnEndpointBearerToken(endpoint: string, token: string): void {
     this.tokens.set(normalizeDwnEndpoint(endpoint, this.options.allowLoopback), token);
@@ -202,28 +198,25 @@ export class PublicDwnRpcClient implements EnboxRpc {
    * then used as given by HTTP and sockets alike, so that a second lookup cannot lead somewhere the check refused.
    */
   private async locate(url: URL, signal: AbortSignal): Promise<Address> {
-    signal.throwIfAborted();
-    const hostname = url.hostname.replace(/^\[|\]$/g, '');
-    const family = isIP(hostname);
-    const addresses = family
-      ? [{ address: hostname, family: family as 4 | 6 }]
-      : await Promise.race([
-          this.dns(hostname),
-          new Promise<never>((_, reject) =>
-            signal.addEventListener('abort', () => reject(new Error('DWN address lookup timed out.')), { once: true }),
-          ),
-        ]);
-    const loopback = this.options.allowLoopback === true && ['localhost', '127.0.0.1', '::1'].includes(hostname);
-    if (
-      !addresses.length ||
-      addresses.some(value => isBlockedEgressIp(value.address, loopback) && !(loopback && value.address === '::1'))
-    ) {
-      throw new DwnEndpointError(
-        'Cloud workers cannot connect to private, local or reserved network addresses.',
-        'DWN_NETWORK_ADDRESS_BLOCKED',
-      );
+    try {
+      return await resolveSafeAddress(url, {
+        allowLoopback: this.options.allowLoopback === true,
+        loopbackHostsOnly: true,
+        allowIpv6Loopback: true,
+        allowHttp: this.options.allowLoopback === true,
+        dnsLookup: this.dns,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof EgressGuardError) {
+        throw new DwnEndpointError(
+          'Cloud workers cannot connect to private, local or reserved network addresses.',
+          'DWN_NETWORK_ADDRESS_BLOCKED',
+        );
+      }
+      if (signal.aborted) throw new Error('DWN address lookup timed out.');
+      throw error;
     }
-    return addresses[0];
   }
 
   private async fetch(endpoint: string, init: RequestInit, timeoutMs = 30000, info = false): Promise<Response> {
@@ -246,7 +239,13 @@ export class PublicDwnRpcClient implements EnboxRpc {
       const request = { ...init, headers, signal, redirect: 'error' as const };
       const response = this.options.transport
         ? await this.options.transport(url, address, request)
-        : await this.fetchPinned(url, address, request);
+        : await pinnedHttpsRequest(url, address, {
+            method: init.method ?? 'GET',
+            headers,
+            body: init.body,
+            signal,
+            maxUploadBytes: 64 * 1024 * 1024,
+          });
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
         throw new DwnEndpointError(
@@ -295,61 +294,6 @@ export class PublicDwnRpcClient implements EnboxRpc {
       cleanup();
       throw error;
     }
-  }
-
-  private fetchPinned(url: URL, address: Address, init: RequestInit): Promise<Response> {
-    return new Promise((resolve, reject) => {
-      const hostname = url.hostname.replace(/^\[|\]$/g, '');
-      const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
-      const request = send(
-        {
-          hostname,
-          port: url.port || (url.protocol === 'https:' ? 443 : 80),
-          path: url.pathname,
-          method: init.method ?? 'GET',
-          headers: Object.fromEntries(new Headers(init.headers)),
-          ...(isIP(hostname) ? {} : { servername: hostname }),
-          signal: init.signal ?? undefined,
-          lookup: (_host, options, callback) => {
-            if (typeof options === 'object' && options.all) (callback as any)(null, [address]);
-            else callback(null, address.address, address.family);
-          },
-        },
-        response => {
-          const headers = new Headers();
-          for (let index = 0; index < response.rawHeaders.length; index += 2)
-            headers.append(response.rawHeaders[index], response.rawHeaders[index + 1]);
-          const status = response.statusCode ?? 502;
-          if ([204, 205, 304].includes(status)) {
-            response.resume();
-            resolve(new Response(null, { status, headers }));
-            return;
-          }
-          resolve(new Response(Readable.toWeb(response) as ReadableStream<Uint8Array>, { status, headers }));
-        },
-      );
-      request.once('error', reject);
-      if (init.body == null) {
-        request.end();
-        return;
-      }
-      let uploaded = 0;
-      const limit = new Transform({
-        transform(chunk, _encoding, callback) {
-          uploaded += chunk.length;
-          callback(uploaded > 64 * 1024 * 1024 ? new Error('DWN upload exceeds its size limit.') : null, chunk);
-        },
-      });
-      const body = new Response(init.body).body!;
-      const source = Readable.fromWeb(body as any);
-      source.on('error', error => request.destroy(error));
-      limit.on('error', error => request.destroy(error));
-      request.on('close', () => {
-        source.destroy();
-        limit.destroy();
-      });
-      source.pipe(limit).pipe(request);
-    });
   }
 
   /**

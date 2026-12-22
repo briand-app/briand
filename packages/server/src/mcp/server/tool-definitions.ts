@@ -94,7 +94,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'app_list',
     description:
-      'List personal apps for this connection with versions, schema status, and refresh status. Use this before revising, publishing, or inspecting existing personal apps.',
+      'List personal apps for this connection with versions and schema status. Use this before revising, publishing, or inspecting existing personal apps.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: MCP_TOOL_INPUT_SCHEMAS.app_list,
   },

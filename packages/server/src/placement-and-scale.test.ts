@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   captureDescriptors,
@@ -12,7 +11,7 @@ import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { BrowserProtocolService } from '@briand/web/browser-protocols';
 import { CaptureService, selectStage1CaptureDirectory } from './capture/index.js';
 import { chatModuleDirectory } from './chat/index.js';
-import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
@@ -24,12 +23,41 @@ import {
   until,
 } from './test-support/background-workspace-harness.js';
 
+const OPEN_WEIGHT_URI = 'https://briand.app/modules/examples/open-weight-models/v1';
+const openWeightPaths = ['release', 'artifact', 'benchmark', 'runtime', 'ranking'] as const;
 const openWeightBundle: ProtocolBundle = {
   id: 'custom_open_weight',
   label: 'Open-weight models',
   description: 'Compare open-weight AI models.',
   source: 'imported',
-  ...JSON.parse(readFileSync(new URL('../../modules/examples/open-weight-models.json', import.meta.url), 'utf8')),
+  definition: {
+    module: OPEN_WEIGHT_URI,
+    published: false,
+    metadata: { title: 'Open-weight models', description: 'Compare open-weight AI models.' },
+    types: Object.fromEntries(
+      openWeightPaths.map(path => [
+        path,
+        {
+          schema: `${OPEN_WEIGHT_URI}/schemas/${path}`,
+          dataFormats: ['application/json'],
+          encryptionRequired: true,
+        },
+      ]),
+    ),
+    structure: Object.fromEntries(openWeightPaths.map(path => [path, { $size: { max: 65536 } }])),
+  },
+  schemas: Object.fromEntries(
+    openWeightPaths.map(path => [
+      `${OPEN_WEIGHT_URI}/schemas/${path}`,
+      {
+        type: 'object',
+        additionalProperties: false,
+        properties: { name: { type: 'string', minLength: 1 } },
+        required: ['name'],
+      },
+    ]),
+  ),
+  capture: { keywords: ['open weight', 'LLM', 'benchmark'] },
 };
 
 function makeSyntheticImport(

@@ -12,6 +12,30 @@ function shotViewport(shot: AppPreviewScreenshot): 'desktop' | 'mobile' {
   return shot.height > shot.width ? 'mobile' : 'desktop';
 }
 
+export function ExternalServicesList({
+  sources,
+}: {
+  sources: readonly NonNullable<PersonalAppManifest['dataSources']>[number][];
+}) {
+  return (
+    <ul>
+      {sources.map(source => {
+        const host = formatHost(source.url);
+        const purpose = describeServicePurpose(source.url, source.purpose, source.label);
+        return (
+          <li key={source.id || source.url}>
+            <div className="preview-service-main">
+              <strong>{source.label || host}</strong>
+              <code className="sharing-url">{source.url}</code>
+            </div>
+            <p className="preview-service-purpose">{purpose}</p>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function ExternalServicesBar({ manifest }: { manifest?: PersonalAppManifest }) {
   const sources = manifest?.dataSources ?? [];
   if (sources.length === 0) return null;
@@ -21,21 +45,7 @@ function ExternalServicesBar({ manifest }: { manifest?: PersonalAppManifest }) {
         <Globe size={14} aria-hidden="true" />
         <strong>External services used by this app</strong>
       </header>
-      <ul>
-        {sources.map(source => {
-          const host = formatHost(source.url);
-          const purpose = describeServicePurpose(source.url, source.purpose, source.label);
-          return (
-            <li key={source.id || source.url}>
-              <div className="preview-service-main">
-                <strong>{source.label || host}</strong>
-                <code className="sharing-url">{source.url}</code>
-              </div>
-              <p className="preview-service-purpose">{purpose}</p>
-            </li>
-          );
-        })}
-      </ul>
+      <ExternalServicesList sources={sources} />
     </section>
   );
 }

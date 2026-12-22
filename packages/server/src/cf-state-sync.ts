@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { packHkdfEnvelope, unpackHkdfEnvelope } from './crypto-seal.js';
 
 const VACUUM_WORKER_SCRIPT = `
   const { DatabaseSync } = require('node:sqlite');
@@ -49,18 +49,6 @@ export class StateSyncSupersededError extends Error {
 }
 
 const MAGIC = Buffer.from('BRST01', 'ascii'); // 6 bytes
-const SALT_BYTES = 16;
-const IV_BYTES = 12;
-const TAG_BYTES = 16;
-const HEADER_BYTES = MAGIC.length + SALT_BYTES + IV_BYTES + TAG_BYTES;
-
-function deriveKey(secret: string | Uint8Array, salt: Buffer, context: string): Buffer {
-  const secretBuf = typeof secret === 'string' ? Buffer.from(secret, 'utf8') : Buffer.from(secret);
-  if (secretBuf.byteLength === 0) {
-    throw new Error('Encrypted state sync requires a non-empty secret key.');
-  }
-  return Buffer.from(hkdfSync('sha256', secretBuf, salt, Buffer.from(context, 'utf8'), 32));
-}
 
 function runProcess(command: string, args: string[], input?: Buffer, timeoutMs = 30_000): Promise<Buffer> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -250,24 +238,12 @@ export async function restoreEncryptedStateDir(
   }
   const etag = res.headers.get('etag')?.trim() || undefined;
   const envelope = Buffer.from(await res.arrayBuffer());
-  if (envelope.byteLength <= HEADER_BYTES || !envelope.subarray(0, MAGIC.length).equals(MAGIC)) {
-    throw new Error('Encrypted state snapshot header is invalid.');
-  }
-  const salt = envelope.subarray(MAGIC.length, MAGIC.length + SALT_BYTES);
-  const iv = envelope.subarray(MAGIC.length + SALT_BYTES, MAGIC.length + SALT_BYTES + IV_BYTES);
-  const tag = envelope.subarray(MAGIC.length + SALT_BYTES + IV_BYTES, HEADER_BYTES);
-  const ciphertext = envelope.subarray(HEADER_BYTES);
-
-  const aesKey = deriveKey(options.secretKey, salt, options.context);
-  let tarGz: Buffer;
-  try {
-    const decipher = createDecipheriv('aes-256-gcm', aesKey, iv);
-    decipher.setAuthTag(tag);
-    decipher.setAAD(Buffer.from(options.context, 'utf8'));
-    tarGz = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  } finally {
-    aesKey.fill(0);
-  }
+  const tarGz = unpackHkdfEnvelope(options.secretKey, envelope, {
+    magic: MAGIC,
+    info: options.context,
+    aad: options.context,
+    headerError: 'Encrypted state snapshot header is invalid.',
+  });
 
   await runProcess('tar', ['-xzf', '-', '-C', options.dir], tarGz, 45_000);
   tightenPermissions(options.dir);
@@ -287,19 +263,11 @@ export async function backupEncryptedStateDir(
       return { backedUp: false, bytes: 0 };
     }
     const tarGz = await runProcess('tar', ['-czf', '-', '-C', stagingDir, '.'], undefined, 45_000);
-    const salt = randomBytes(SALT_BYTES);
-    const iv = randomBytes(IV_BYTES);
-    const aesKey = deriveKey(options.secretKey, salt, options.context);
-    let envelope: Buffer;
-    try {
-      const cipher = createCipheriv('aes-256-gcm', aesKey, iv);
-      cipher.setAAD(Buffer.from(options.context, 'utf8'));
-      const ciphertext = Buffer.concat([cipher.update(tarGz), cipher.final()]);
-      const tag = cipher.getAuthTag();
-      envelope = Buffer.concat([MAGIC, salt, iv, tag, ciphertext]);
-    } finally {
-      aesKey.fill(0);
-    }
+    const envelope = packHkdfEnvelope(options.secretKey, tarGz, {
+      magic: MAGIC,
+      info: options.context,
+      aad: options.context,
+    });
 
     const fetchFn = options.fetchImpl ?? fetch;
     const res = await fetchFn(options.url, {

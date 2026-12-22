@@ -39,7 +39,7 @@ const SCOPE_HINTS: Record<string, string> = {
   'apps:publish': 'Publishes apps to a public web link',
 };
 
-export const OAUTH_MEMORY_KIND_LABELS: ReadonlyArray<{
+const OAUTH_MEMORY_KIND_LABELS: ReadonlyArray<{
   kind: ConnectorMemoryScope;
   label: string;
   defaultChecked: boolean;
@@ -51,7 +51,7 @@ export const OAUTH_MEMORY_KIND_LABELS: ReadonlyArray<{
   { kind: 'session', label: 'Chat & session history', defaultChecked: false },
 ];
 
-export function escapeHtml(value: string): string {
+function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -70,7 +70,7 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-export function formatOAuthScopeLabel(scope: string): string {
+function formatOAuthScopeLabel(scope: string): string {
   return OAUTH_SCOPE_LABELS[scope] ?? scope;
 }
 
@@ -96,22 +96,24 @@ export function buildUpgradePrefillScopes(
   return [...set];
 }
 
-function sameScopeSet(a: Iterable<string>, b: readonly string[]): boolean {
-  const setA = new Set(a);
-  if (setA.size !== b.length) return false;
-  return b.every(scope => setA.has(scope));
+// Shared pure helpers executed on the server (SSR) and serialized once into the inline consent <script>.
+function sameScopeSet(scopes: readonly string[], target: readonly string[]): boolean {
+  const set = new Set(scopes);
+  return set.size === target.length && target.every(scope => set.has(scope));
 }
 
-function detectAccessMode(scopes: Iterable<string>): 'recommended' | 'readonly' | 'custom' {
-  if (sameScopeSet(scopes, DEFAULT_CONSENT_OAUTH_SCOPES)) return 'recommended';
-  if (sameScopeSet(scopes, READ_ONLY_CONSENT_OAUTH_SCOPES)) return 'readonly';
+function detectAccessMode(
+  scopes: readonly string[],
+  recommended: readonly string[],
+  readOnly: readonly string[],
+): 'recommended' | 'readonly' | 'custom' {
+  if (sameScopeSet(scopes, recommended)) return 'recommended';
+  if (sameScopeSet(scopes, readOnly)) return 'readonly';
   return 'custom';
 }
 
 function accessModeLabel(mode: 'recommended' | 'readonly' | 'custom'): string {
-  if (mode === 'recommended') return 'Recommended';
-  if (mode === 'readonly') return 'Read only';
-  return 'Custom';
+  return mode === 'recommended' ? 'Recommended' : mode === 'readonly' ? 'Read only' : 'Custom';
 }
 
 interface SummaryItem {
@@ -125,67 +127,73 @@ interface AccessSummaryRule {
   cases: ReadonlyArray<{ allOf: readonly string[]; detail: string }>;
 }
 
-const ACCESS_SUMMARY_EMPTY: SummaryItem = {
-  title: 'No permissions selected yet',
-  detail: 'Open Customize permissions below and pick at least one item.',
-  tone: 'warn',
+const ACCESS_SUMMARY_CONFIG: {
+  empty: SummaryItem;
+  base: SummaryItem;
+  rules: readonly AccessSummaryRule[];
+} = {
+  empty: {
+    title: 'No permissions selected yet',
+    detail: 'Open Customize permissions below and pick at least one item.',
+    tone: 'warn',
+  },
+  base: {
+    title: 'Profile',
+    detail: 'Read your Enbox identity profile (name, bio, links — read-only).',
+  },
+  rules: [
+    {
+      title: 'Memories',
+      cases: [
+        { allOf: ['memory:read', 'memory:propose'], detail: 'Read your memories and suggest new ones for review.' },
+        { allOf: ['memory:read'], detail: 'Read your saved memories only.' },
+        { allOf: ['memory:propose'], detail: 'Suggest new memories for your review (cannot read existing ones).' },
+      ],
+    },
+    {
+      title: 'Collections',
+      cases: [
+        {
+          allOf: ['module:read', 'module:prepare'],
+          detail: 'Read collections you approve and prepare saves for your approval.',
+        },
+        { allOf: ['module:read'], detail: 'Read collections you approve — nothing is changed.' },
+        { allOf: ['module:prepare'], detail: 'Prepare saves for your approval in Briand.' },
+      ],
+    },
+    {
+      title: 'Personal apps',
+      cases: [
+        { allOf: ['apps:publish'], detail: 'Build private apps and publish them to public web links.' },
+        { allOf: ['apps:manage'], detail: 'Build private previews (never published without your approval).' },
+      ],
+    },
+    {
+      title: 'Chat history',
+      cases: [
+        {
+          allOf: ['session:read', 'conversation:sync'],
+          detail: 'Search past synced chats and copy chats you choose into Briand.',
+        },
+        { allOf: ['session:read'], detail: 'Search past chats synced to Briand.' },
+        { allOf: ['conversation:sync'], detail: 'Copy chats you choose into Briand.' },
+      ],
+    },
+    {
+      title: 'Stay connected',
+      cases: [{ allOf: ['offline_access'], detail: 'Keep access refreshed until you disconnect in Briand.' }],
+    },
+  ],
 };
 
-const ACCESS_SUMMARY_BASE: SummaryItem = {
-  title: 'Profile',
-  detail: 'Read your Enbox identity profile (name, bio, links — read-only).',
-};
-
-const ACCESS_SUMMARY_RULES: readonly AccessSummaryRule[] = [
-  {
-    title: 'Memories',
-    cases: [
-      { allOf: ['memory:read', 'memory:propose'], detail: 'Read your memories and suggest new ones for review.' },
-      { allOf: ['memory:read'], detail: 'Read your saved memories only.' },
-      { allOf: ['memory:propose'], detail: 'Suggest new memories for your review (cannot read existing ones).' },
-    ],
-  },
-  {
-    title: 'Collections',
-    cases: [
-      {
-        allOf: ['module:read', 'module:prepare'],
-        detail: 'Read collections you approve and prepare saves for your approval.',
-      },
-      { allOf: ['module:read'], detail: 'Read collections you approve — nothing is changed.' },
-      { allOf: ['module:prepare'], detail: 'Prepare saves for your approval in Briand.' },
-    ],
-  },
-  {
-    title: 'Personal apps',
-    cases: [
-      { allOf: ['apps:publish'], detail: 'Build private apps and publish them to public web links.' },
-      { allOf: ['apps:manage'], detail: 'Build private previews (never published without your approval).' },
-    ],
-  },
-  {
-    title: 'Chat history',
-    cases: [
-      {
-        allOf: ['session:read', 'conversation:sync'],
-        detail: 'Search past synced chats and copy chats you choose into Briand.',
-      },
-      { allOf: ['session:read'], detail: 'Search past chats synced to Briand.' },
-      { allOf: ['conversation:sync'], detail: 'Copy chats you choose into Briand.' },
-    ],
-  },
-  {
-    title: 'Stay connected',
-    cases: [{ allOf: ['offline_access'], detail: 'Keep access refreshed until you disconnect in Briand.' }],
-  },
-];
-
-function buildAccessSummaryItems(scopes: Iterable<string>): SummaryItem[] {
+function buildAccessSummaryItems(
+  scopes: readonly string[],
+  config: { empty: SummaryItem; base: SummaryItem; rules: readonly AccessSummaryRule[] },
+): SummaryItem[] {
   const set = new Set(scopes);
-  const dataCount = [...set].filter(s => s !== 'offline_access').length;
-  if (dataCount === 0) return [ACCESS_SUMMARY_EMPTY];
-  const items: SummaryItem[] = [ACCESS_SUMMARY_BASE];
-  for (const rule of ACCESS_SUMMARY_RULES) {
+  if (!scopes.some(s => s !== 'offline_access')) return [config.empty];
+  const items: SummaryItem[] = [config.base];
+  for (const rule of config.rules) {
     const matched = rule.cases.find(c => c.allOf.every(scope => set.has(scope)));
     if (matched) items.push({ title: rule.title, detail: matched.detail });
   }
@@ -710,8 +718,12 @@ export function renderOAuthAuthorizeHtml(params: {
     memoryScopes: params.selectedMemoryScopes ?? params.existingMemoryScopes,
   });
 
-  const initialMode = detectAccessMode(checkedScopeSet);
-  const summaryHtml = renderSummaryListItems(buildAccessSummaryItems(checkedScopeSet));
+  const initialMode = detectAccessMode(
+    initialApprovedScopes,
+    DEFAULT_CONSENT_OAUTH_SCOPES,
+    READ_ONLY_CONSENT_OAUTH_SCOPES,
+  );
+  const summaryHtml = renderSummaryListItems(buildAccessSummaryItems(initialApprovedScopes, ACCESS_SUMMARY_CONFIG));
   const uncheckedRequested = params.requestedScopes.filter(scope => !checkedScopeSet.has(scope));
   const uncheckedRequestedHint =
     !isUpgrade && uncheckedRequested.length
@@ -822,7 +834,7 @@ export function renderOAuthAuthorizeHtml(params: {
       var scopeLabels = ${safeInlineJson(OAUTH_SCOPE_LABELS)};
       var recommendedScopes = ${safeInlineJson([...DEFAULT_CONSENT_OAUTH_SCOPES])};
       var readOnlyScopes = ${safeInlineJson([...READ_ONLY_CONSENT_OAUTH_SCOPES])};
-      var summaryConfig = ${safeInlineJson({ empty: ACCESS_SUMMARY_EMPTY, base: ACCESS_SUMMARY_BASE, rules: ACCESS_SUMMARY_RULES })};
+      var summaryConfig = ${safeInlineJson(ACCESS_SUMMARY_CONFIG)};
       var isUpgradePage = ${isUpgrade ? 'true' : 'false'};
       var actionCard = document.getElementById('action-card');
       var openBtn = document.getElementById('open-wallet-btn');
@@ -885,49 +897,16 @@ export function renderOAuthAuthorizeHtml(params: {
         return out;
       }
 
-      function sameScopes(list, target) {
-        if (list.length !== target.length) return false;
-        var map = {};
-        for (var i = 0; i < list.length; i++) map[list[i]] = true;
-        for (var j = 0; j < target.length; j++) if (!map[target[j]]) return false;
-        return true;
-      }
-
-      function buildSummary(scopes) {
-        var set = {};
-        var dataCount = 0;
-        for (var i = 0; i < scopes.length; i++) {
-          set[scopes[i]] = true;
-          if (scopes[i] !== 'offline_access') dataCount++;
-        }
-        if (dataCount === 0) return [summaryConfig.empty];
-        var items = [summaryConfig.base];
-        for (var r = 0; r < summaryConfig.rules.length; r++) {
-          var rule = summaryConfig.rules[r];
-          for (var c = 0; c < rule.cases.length; c++) {
-            var reqs = rule.cases[c].allOf;
-            var ok = true;
-            for (var k = 0; k < reqs.length; k++) {
-              if (!set[reqs[k]]) { ok = false; break; }
-            }
-            if (ok) {
-              items.push({ title: rule.title, detail: rule.cases[c].detail });
-              break;
-            }
-          }
-        }
-        return items;
-      }
+      ${sameScopeSet.toString()}
+      ${detectAccessMode.toString()}
+      ${accessModeLabel.toString()}
+      ${buildAccessSummaryItems.toString()}
 
       function refreshSummary() {
         var scopes = currentScopes();
-        var mode = sameScopes(scopes, recommendedScopes)
-          ? 'recommended'
-          : sameScopes(scopes, readOnlyScopes)
-            ? 'readonly'
-            : 'custom';
+        var mode = detectAccessMode(scopes, recommendedScopes, readOnlyScopes);
         if (modeBadgeEl) {
-          modeBadgeEl.textContent = mode === 'recommended' ? 'Recommended' : mode === 'readonly' ? 'Read only' : 'Custom';
+          modeBadgeEl.textContent = accessModeLabel(mode);
         }
         for (var p = 0; p < presetBtns.length; p++) {
           var key = presetBtns[p].getAttribute('data-preset');
@@ -935,7 +914,7 @@ export function renderOAuthAuthorizeHtml(params: {
         }
         if (!summaryListEl) return;
         summaryListEl.textContent = '';
-        var items = buildSummary(scopes);
+        var items = buildAccessSummaryItems(scopes, summaryConfig);
         for (var i = 0; i < items.length; i++) {
           var li = document.createElement('li');
           li.className = 'summary-item' + (items[i].tone === 'warn' ? ' is-warn' : '');

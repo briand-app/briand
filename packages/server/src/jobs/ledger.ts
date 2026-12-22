@@ -1,4 +1,3 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   BACKGROUND_JOB_KINDS,
@@ -9,8 +8,6 @@ import {
   type JobSteeringNote,
   type TurnPlanStep,
 } from '@briand/shared/background-jobs';
-import type { ModuleOverlapDraft } from '@briand/shared/module-decision';
-import type { ModuleProposalCheckpoint } from '@briand/shared/module-proposal';
 import {
   MAX_BRIEFINGS_PER_OWNER,
   type NotificationPreferences,
@@ -19,6 +16,7 @@ import {
   type RoutineDefinition,
 } from '@briand/shared/routines';
 import { OwnerChangeListeners } from '../change-feed.js';
+import { deriveHkdfKey, packKeyedEnvelope, unpackKeyedEnvelope } from '../crypto-seal.js';
 import { openSecureSqliteDatabase } from '../sqlite.js';
 import * as decisions from './decisions.js';
 import { projectPublicJob } from './projection.js';
@@ -57,7 +55,7 @@ export class BackgroundJobLedger {
   constructor(options: { path: string; secret: string | Uint8Array; now?: () => number }) {
     const secret = Buffer.from(options.secret);
     if (secret.byteLength < 32) throw new Error('Background job encryption requires a secret of at least 32 bytes.');
-    this.key = Buffer.from(hkdfSync('sha256', secret, 'enbox-background-jobs-v1', 'payload encryption', 32));
+    this.key = deriveHkdfKey(secret, 'enbox-background-jobs-v1', 'payload encryption', 32);
     this.now = options.now ?? Date.now;
     this.db = openSecureSqliteDatabase(options.path, { synchronous: 'NORMAL' });
     initJobsSchema(this.db);
@@ -72,7 +70,6 @@ export class BackgroundJobLedger {
       event: row => this.event(row),
       row: (owner, id) => this.row(owner, id),
       publicJob: row => projectPublicJob(this.ctx, row),
-      listSteerings: (owner, jobId) => decisions.listJobSteerings(this.ctx, owner, jobId),
       insert: input => queue.insertJob(this.ctx, input),
       get: (owner, id) => this.get(owner, id),
       referenceDigest: (owner, reference) => computeReferenceDigest(this.key, owner, reference),
@@ -80,21 +77,15 @@ export class BackgroundJobLedger {
   }
 
   private seal(owner: string, id: string, field: string, value: unknown): string {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.key, iv);
-    cipher.setAAD(Buffer.from(`${owner}\0${id}\0${field}`));
     const maxBytes = field === 'checkpoint' ? MAX_CHECKPOINT_BYTES : MAX_INPUT_BYTES;
-    const data = Buffer.concat([cipher.update(boundedJson(value, maxBytes)), cipher.final()]);
-    return Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64');
+    const plain = Buffer.from(boundedJson(value, maxBytes), 'utf8');
+    return packKeyedEnvelope(this.key, plain, `${owner}\0${id}\0${field}`).toString('base64');
   }
 
   private unseal(owner: string, id: string, field: string, value: string | null): any {
     if (value === null) return undefined;
     const bytes = Buffer.from(value, 'base64');
-    const cipher = createDecipheriv('aes-256-gcm', this.key, bytes.subarray(0, 12));
-    cipher.setAAD(Buffer.from(`${owner}\0${id}\0${field}`));
-    cipher.setAuthTag(bytes.subarray(12, 28));
-    return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString('utf8'));
+    return JSON.parse(unpackKeyedEnvelope(this.key, bytes, `${owner}\0${id}\0${field}`).toString('utf8'));
   }
 
   private transaction<T>(fn: () => T): T {
@@ -289,10 +280,6 @@ export class BackgroundJobLedger {
     return decisions.answerJob(this.ctx, owner, id, answer, approveSharingOrOptions);
   }
 
-  listSteerings(owner: string, jobId: string): JobSteeringNote[] {
-    return decisions.listJobSteerings(this.ctx, owner, jobId);
-  }
-
   addSteering(owner: string, id: string, rawText: string): { job: BackgroundJob; steering: JobSteeringNote } {
     return decisions.addJobSteering(this.ctx, owner, id, rawText);
   }
@@ -307,32 +294,6 @@ export class BackgroundJobLedger {
     decision: { action: 'approve' | 'skip'; steps?: TurnPlanStep[]; userNote?: string },
   ): BackgroundJob {
     return decisions.decideJobPlan(this.ctx, owner, id, decision);
-  }
-
-  getModuleProposalCheckpoint(owner: string, id: string): { job: BackgroundJob; proposal?: ModuleProposalCheckpoint } {
-    return decisions.getModuleProposalCheckpoint(this.ctx, owner, id);
-  }
-
-  listActiveModuleProposalDrafts(owner: string): ModuleOverlapDraft[] {
-    return decisions.listActiveModuleProposalDrafts(this.ctx, owner);
-  }
-
-  decideModuleProposal(
-    owner: string,
-    id: string,
-    expected: { proposalId: string; revision: number; proposalHash: string; contractHash: string },
-    transition: {
-      nextProposal: ModuleProposalCheckpoint;
-      nextStatus: 'waiting_review' | 'waiting_permission' | 'queued' | 'cancelled';
-      nextStage: string;
-      nextError: { code: string; message: string } | null;
-      nextResult: unknown;
-      allowedCurrentStatuses?: ReadonlyArray<ModuleProposalCheckpoint['status']>;
-      idempotentIfAlreadyImporting?: boolean;
-      idempotentIfAlreadyImported?: boolean;
-    },
-  ): BackgroundJob {
-    return decisions.decideModuleProposal(this.ctx, owner, id, expected, transition);
   }
 
   cancel(owner: string, id: string): BackgroundJob {

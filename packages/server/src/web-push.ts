@@ -8,10 +8,14 @@ import {
   sign as cryptoSign,
   type KeyObject,
 } from 'node:crypto';
-import { lookup } from 'node:dns/promises';
-import { request as httpsRequest } from 'node:https';
 import type { NotificationPreferences, PushSubscriptionPublic } from '@briand/shared/routines';
-import { isBlockedEgressIp, type DnsLookupAllFn, type DnsResolvedAddress } from './egress-guard.js';
+import {
+  defaultDnsLookupAll,
+  pinnedHttpsRequest,
+  resolveSafeAddress,
+  type DnsLookupAllFn,
+  type DnsResolvedAddress,
+} from './egress-guard.js';
 import type { BackgroundJobLedger } from './background-jobs.js';
 
 const P256_ORDER = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
@@ -55,42 +59,15 @@ function keyPairFromRawPrivateBytes(rawD: Buffer, subject: string): VapidKeyPair
 }
 
 /**
- * Resolves a P-256 VAPID keypair from explicit config or deterministically derives
- * one from the Gateway background secret via HKDF-SHA256 (stable across restarts).
+ * Deterministically derives a P-256 VAPID keypair from the Gateway background secret
+ * via HKDF-SHA256 (stable across restarts).
  */
-export function resolveVapidKeys(options: {
-  secret: Buffer;
-  publicKey?: string;
-  privateKey?: string;
-  subject?: string;
-}): VapidKeyPair {
-  const subject = options.subject?.trim() || DEFAULT_VAPID_SUBJECT;
-  if (options.publicKey?.trim() && options.privateKey?.trim()) {
-    const pub = options.publicKey.trim();
-    const priv = options.privateKey.trim();
-    if (priv.includes('BEGIN ')) {
-      return {
-        publicKey: pub,
-        privateKey: createPrivateKey(priv),
-        subject,
-      };
-    }
-    const rawD = Buffer.from(priv, 'base64url');
-    if (rawD.byteLength === 32) {
-      const derived = keyPairFromRawPrivateBytes(rawD, subject);
-      if (derived.publicKey !== pub) {
-        throw new Error('Configured ENBOX_VAPID_PUBLIC_KEY does not match ENBOX_VAPID_PRIVATE_KEY.');
-      }
-      return derived;
-    }
-    throw new Error('Invalid ENBOX_VAPID_PRIVATE_KEY format (expected PEM or 32-byte base64url scalar).');
-  }
-
+export function resolveVapidKeys(options: { secret: Buffer }): VapidKeyPair {
   for (let counter = 0; counter < 100; counter += 1) {
     const rawD = Buffer.from(hkdfSync('sha256', options.secret, 'briand-web-push-vapid-v1', `p256-d:${counter}`, 32));
     const d = BigInt(`0x${rawD.toString('hex')}`);
     if (d >= 1n && d < P256_ORDER) {
-      return keyPairFromRawPrivateBytes(rawD, subject);
+      return keyPairFromRawPrivateBytes(rawD, DEFAULT_VAPID_SUBJECT);
     }
   }
   throw new Error('Could not derive a valid P-256 VAPID key.');
@@ -194,9 +171,6 @@ export type WebPushTransportFn = (input: {
 export interface WebPushServiceOptions {
   jobs: BackgroundJobLedger;
   vapidSecret: Buffer;
-  vapidPublicKey?: string;
-  vapidPrivateKey?: string;
-  vapidSubject?: string;
   siteOrigin: string;
   dnsLookup?: DnsLookupAllFn;
   transport?: WebPushTransportFn;
@@ -204,39 +178,19 @@ export interface WebPushServiceOptions {
   now?: () => number;
 }
 
-const defaultDnsLookup: DnsLookupAllFn = async hostname => {
-  const results = await lookup(hostname, { all: true, verbatim: true });
-  return results.map(r => ({ address: r.address, family: r.family === 6 ? 6 : 4 }));
-};
-
-const defaultHttpsTransport: WebPushTransportFn = ({ url, address, headers, body }) =>
-  new Promise((resolve, reject) => {
-    const req = httpsRequest(
-      {
-        protocol: 'https:',
-        hostname: url.hostname,
-        port: url.port ? Number(url.port) : 443,
-        path: `${url.pathname}${url.search}`,
-        method: 'POST',
-        headers: {
-          ...headers,
-          'Content-Length': String(body.byteLength),
-        },
-        servername: url.hostname,
-        lookup: (_hostname, _opts, cb) => cb(null, address.address, address.family),
-        timeout: 10_000,
-      },
-      res => {
-        res.resume();
-        res.once('end', () => resolve({ statusCode: res.statusCode ?? 0 }));
-      },
-    );
-    req.once('timeout', () => {
-      req.destroy(new Error('Web Push request timed out.'));
-    });
-    req.once('error', reject);
-    req.end(body);
+const defaultHttpsTransport: WebPushTransportFn = async ({ url, address, headers, body }) => {
+  const response = await pinnedHttpsRequest(url, address, {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Length': String(body.byteLength),
+    },
+    body,
+    timeoutMs: 10_000,
   });
+  await response.body?.cancel().catch(() => {});
+  return { statusCode: response.status };
+};
 
 function categoryEnabled(prefs: NotificationPreferences, category: PushNotificationCategory): boolean {
   if (!prefs.pushEnabled) return false;
@@ -278,14 +232,9 @@ export class WebPushService {
 
   constructor(options: WebPushServiceOptions) {
     this.jobs = options.jobs;
-    this.vapid = resolveVapidKeys({
-      secret: options.vapidSecret,
-      publicKey: options.vapidPublicKey,
-      privateKey: options.vapidPrivateKey,
-      subject: options.vapidSubject,
-    });
+    this.vapid = resolveVapidKeys({ secret: options.vapidSecret });
     this.siteOrigin = options.siteOrigin;
-    this.dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+    this.dnsLookup = options.dnsLookup ?? defaultDnsLookupAll;
     this.transport = options.transport ?? defaultHttpsTransport;
     this.allowLoopbackForTests = options.allowLoopbackForTests === true;
     this.now = options.now ?? Date.now;
@@ -336,14 +285,17 @@ export class WebPushService {
   }
 
   private async resolveSafeAddress(url: URL): Promise<DnsResolvedAddress> {
-    const addresses = await this.dnsLookup(url.hostname);
-    if (!addresses.length) throw new Error('Could not resolve Web Push endpoint host.');
-    for (const addr of addresses) {
-      if (isBlockedEgressIp(addr.address, this.allowLoopbackForTests)) {
-        throw new Error('Web Push endpoint resolves to a disallowed network address.');
-      }
+    try {
+      return await resolveSafeAddress(url, {
+        allowLoopback: this.allowLoopbackForTests,
+        allowHttp: false,
+        dnsLookup: this.dnsLookup,
+      });
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      if (code === 'DNS_UNRESOLVED') throw new Error('Could not resolve Web Push endpoint host.');
+      throw new Error('Web Push endpoint resolves to a disallowed network address.');
     }
-    return addresses[0]!;
   }
 
   /**

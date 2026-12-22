@@ -1,5 +1,4 @@
 import { dirname, resolve } from 'node:path';
-import { resolveAppModelVariants } from '@briand/shared/app-model-variants';
 import { DEFAULT_APP_VISUAL_QA_MODEL } from './inference.js';
 
 /**
@@ -18,7 +17,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     appCode: env.OPENROUTER_APP_CODE_MODEL || appCodeFallback,
     appVisualQa:
       env.ENBOX_APP_VISUAL_QA === 'off' ? null : env.OPENROUTER_APP_VISUAL_QA_MODEL || DEFAULT_APP_VISUAL_QA_MODEL,
-    specialist: env.OPENROUTER_SPECIALIST_MODEL || defaultModel,
     webSearch: env.OPENROUTER_SEARCH_MODEL || defaultModel,
   };
   const usageDatabase = env.ENBOX_USAGE_DB || resolve('.data/usage.sqlite');
@@ -42,7 +40,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     models,
     safetyModel: env.ENBOX_SAFETY_MODEL || 'openai/gpt-oss-safeguard-20b',
     safetyFallbackModel: env.ENBOX_SAFETY_FALLBACK_MODEL || defaultModel,
-    appModelVariants: resolveAppModelVariants(env.ENBOX_APP_AB_VARIANTS),
     webSearch: env.ENBOX_WEB_SEARCH !== 'off',
     attachmentModel: env.ENBOX_ATTACHMENT_MODEL || 'google/gemini-3.1-flash-lite',
     imageModel: env.ENBOX_IMAGE_MODEL || 'google/gemini-3.1-flash-image',
@@ -51,9 +48,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     ttsVoice: env.ENBOX_TTS_VOICE || '',
     embeddingModel:
       env.ENBOX_EMBEDDING_MODEL === 'off' ? null : env.ENBOX_EMBEDDING_MODEL || 'openai/text-embedding-3-small',
-    vapidPublicKey: (env.ENBOX_VAPID_PUBLIC_KEY || '').trim(),
-    vapidPrivateKey: (env.ENBOX_VAPID_PRIVATE_KEY || '').trim(),
-    vapidSubject: (env.ENBOX_VAPID_SUBJECT || '').trim() || 'mailto:notifications@briand.app',
     usageDatabase,
     entitlementsDatabase,
     entitlementsEnforced: env.ENBOX_ENTITLEMENTS_ENFORCED === 'true',
@@ -74,9 +68,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     walletConnectUrl: env.ENBOX_WALLET_CONNECT_URL || 'https://wallet.enbox.id/connect/app',
     walletOrigins: env.ENBOX_WALLET_ORIGINS || 'https://wallet.enbox.id,https://orange-enbox-wallet.pages.dev',
     publicIssuerUrl: env.ENBOX_PUBLIC_ISSUER_URL || '',
-    appHostingAccountId: env.CLOUDFLARE_ACCOUNT_ID || '',
-    appHostingToken: env.CLOUDFLARE_API_TOKEN || '',
-    appHostingProject: env.ENBOX_APPS_PAGES_PROJECT || '',
     appHostingUrl: (env.BRIAND_APPS_HOST_URL || '').replace(/\/+$/, ''),
     appHostingPublicDomain: (env.ENBOX_APPS_PUBLIC_DOMAIN || '').trim().toLowerCase(),
     codeSandboxUrl: (env.BRIAND_CODE_SANDBOX_URL || '').trim().replace(/\/+$/, ''),

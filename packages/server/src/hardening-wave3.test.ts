@@ -8,13 +8,13 @@ import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
-import { DelegatedDwnSessionPool } from './mcp/delegated-dwn-store.js';
+import { DelegatedDwnSessionPool } from './mcp/stores/index.js';
 import {
   MemoryMcpError,
   MemoryMcpServer,
   createDefaultLocalConnectorEntry,
   scrubSecretFields,
-} from './mcp/mcp-server.js';
+} from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import type { PolicyDecision, SafetyChecker } from './safety-classifier.js';
@@ -23,9 +23,7 @@ import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issue
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { hasSecretFieldKey, isSecretFieldKey } from '@briand/shared/memory';
 import type { InferenceChallenge } from '@briand/shared/auth-contract';
-import { AttachmentProtocol } from '@briand/shared/attachment-protocol';
-import { SessionProtocol } from '@briand/shared/session-protocol';
-import { PersonalAppsProtocol, WorkspaceProtocol } from '@briand/shared/workspace-protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 
 const TEST_MASTER_KEY = 'wave3-master-key-with-at-least-32-bytes-entropy!!';
 
@@ -163,12 +161,10 @@ test('OAuth metadata exposes CORS and scopes_supported; DCR, RFC 8252 loopback, 
   }
 });
 
-test('management auth & origin guard enforce on /oauth/authorize/:tx/{challenge,approve} and token endpoint requires client_id & redirect_uri', async () => {
+test('retired PIN enrollment endpoints return 404, token endpoint requires client_id & redirect_uri, and scope-gated MCP tools enforce insufficient_scope', async () => {
   const ctx = await startWave3Server();
   try {
-    const readOnlyBrowser = await mintSessionToken(ctx.baseUrl, false);
     const mgmtBrowser = await mintSessionToken(ctx.baseUrl, true);
-    assert.equal(readOnlyBrowser.ownerDid === mgmtBrowser.ownerDid, false);
 
     const dcr = (await (
       await fetch(`${ctx.baseUrl}/oauth/register`, {
@@ -180,61 +176,37 @@ test('management auth & origin guard enforce on /oauth/authorize/:tx/{challenge,
 
     const verifier = 'wave3-authz-verifier-0123456789-abcdefghijklmn';
     const challenge = computeS256CodeChallenge(verifier);
-    const tx = (await (
-      await fetch(`${ctx.baseUrl}/oauth/authorize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: dcr.client_id,
-          redirect_uri: 'http://127.0.0.1:4444/cb',
-          code_challenge: challenge,
-          code_challenge_method: 'S256',
-          resource: `${ctx.baseUrl}/mcp`,
-          scope: 'memory:read',
-        }),
-      })
-    ).json()) as { transaction_id: string };
 
-    // Read-only Assistant session cannot inspect challenge or approve enrollment.
-    const readOnlyChallenge = await fetch(`${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-      headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${readOnlyBrowser.token}` },
+    // Retired programmatic 4-digit PIN enrollment routes are removed (404).
+    const postAuthRes = await fetch(`${ctx.baseUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: dcr.client_id,
+        redirect_uri: 'http://127.0.0.1:4444/cb',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        resource: `${ctx.baseUrl}/mcp`,
+        scope: 'memory:read',
+      }),
     });
-    assert.equal(readOnlyChallenge.status, 403);
+    assert.equal(postAuthRes.status, 404);
 
-    const readOnlyApprove = await fetch(`${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
+    const retiredChallenge = await fetch(`${ctx.baseUrl}/oauth/authorize/tx-retired/challenge`, {
+      headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${mgmtBrowser.token}` },
+    });
+    assert.equal(retiredChallenge.status, 404);
+
+    const retiredApprove = await fetch(`${ctx.baseUrl}/oauth/authorize/tx-retired/approve`, {
       method: 'POST',
       headers: {
         Origin: 'http://127.0.0.1:5173',
-        Authorization: `Bearer ${readOnlyBrowser.token}`,
+        Authorization: `Bearer ${mgmtBrowser.token}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ pin: '0000' }),
     });
-    assert.equal(readOnlyApprove.status, 403);
-
-    // Disallowed Origin is blocked on challenge and approve.
-    const evilOriginChallenge = await fetch(`${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-      headers: { Origin: 'https://evil.example', Authorization: `Bearer ${mgmtBrowser.token}` },
-    });
-    assert.equal(evilOriginChallenge.status, 403);
-
-    const chal = (await (
-      await fetch(`${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-        headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${mgmtBrowser.token}` },
-      })
-    ).json()) as { pin: string };
-
-    const approved = (await (
-      await fetch(`${ctx.baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${mgmtBrowser.token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ pin: chal.pin }),
-      })
-    ).json()) as { code: string; entry_id: string };
+    assert.equal(retiredApprove.status, 404);
 
     // Token endpoint rejects missing client_id and missing redirect_uri.
     const missingClientRes = await fetch(`${ctx.baseUrl}/oauth/token`, {
@@ -242,7 +214,7 @@ test('management auth & origin guard enforce on /oauth/authorize/:tx/{challenge,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         grant_type: 'authorization_code',
-        code: approved.code,
+        code: 'ebc_missing_client',
         redirect_uri: 'http://127.0.0.1:4444/cb',
         code_verifier: verifier,
         resource: `${ctx.baseUrl}/mcp`,
@@ -255,7 +227,7 @@ test('management auth & origin guard enforce on /oauth/authorize/:tx/{challenge,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         grant_type: 'authorization_code',
-        code: approved.code,
+        code: 'ebc_missing_redirect',
         client_id: dcr.client_id,
         code_verifier: verifier,
         resource: `${ctx.baseUrl}/mcp`,
@@ -263,20 +235,19 @@ test('management auth & origin guard enforce on /oauth/authorize/:tx/{challenge,
     });
     assert.equal(missingRedirectRes.status, 400);
 
-    const tokenJson = (await (
-      await fetch(`${ctx.baseUrl}/oauth/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          grant_type: 'authorization_code',
-          code: approved.code,
-          client_id: dcr.client_id,
-          redirect_uri: 'http://127.0.0.1:4444/cb',
-          code_verifier: verifier,
-          resource: `${ctx.baseUrl}/mcp`,
-        }),
-      })
-    ).json()) as { access_token: string; scope: string };
+    const entry = await ctx.oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: mgmtBrowser.ownerDid,
+      clientId: dcr.client_id,
+      displayName: 'Wave3 Scope Client',
+      allowedMemoryScopes: ['preference'],
+      allowedProtocols: [],
+      grantedScopes: ['memory:read'],
+    });
+    const tokenJson = await ctx.oauthIssuer.issueAccessToken({
+      entry,
+      resource: `${ctx.baseUrl}/mcp`,
+      scope: 'memory:read',
+    });
     assert.equal(tokenJson.scope, 'memory:read');
 
     // Scope-gated tools reject memory:read-only tokens with HTTP 403 Bearer insufficient_scope challenge.
@@ -518,13 +489,7 @@ test('upsertConnectorEntry leaves SQLite unchanged on sealDelegate failure and D
     didResolver: f.harness.agent.did,
     rpcClient: f.rpc,
     backgroundWrites: true,
-    additionalModules: [
-      ...[WorkspaceProtocol, PersonalAppsProtocol, SessionProtocol].map(module => ({
-        module,
-        permissions: ['read', 'write'] as const,
-      })),
-      { module: AttachmentProtocol, permissions: ['read'] as const },
-    ],
+    additionalModules: [{ module: BriandProtocol, permissions: ['read', 'write'] as const }],
   });
   try {
     const entry = await createDefaultLocalConnectorEntry({

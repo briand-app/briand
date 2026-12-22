@@ -1,9 +1,5 @@
-export {
-  APP_GENERATION_INSTRUCTIONS,
-  APP_REPAIR_INSTRUCTIONS,
-  buildAppGenerationInstructions,
-  buildAppRepairInstructions,
-} from './instructions.js';
+export { buildAppGenerationInstructions, buildAppRepairInstructions } from './instructions.js';
+export { buildAppPlanningInstructions, type AppPlanningPromptOptions } from './planning-phase.js';
 export { MicroAppService } from './service.js';
 export type { AppPublication, AppPublisher, CurrentAppDeployment } from './types.js';
 export {

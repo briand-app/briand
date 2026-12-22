@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { AppArtifact } from '@briand/shared/app-artifacts';
 import { canonicalJson } from '@briand/shared/record-schema';
@@ -49,7 +48,6 @@ function makeArtifact(appId = 'app-test123456', versionNum = 1): AppArtifact {
     versionId: `v-${'a'.repeat(39)}${versionNum}`,
     digest,
     files,
-    sourceArchive: Buffer.from('zip').toString('base64'),
   };
 }
 
@@ -205,155 +203,7 @@ test('R2AppPublisher rejects tampered artifact digests and unconfigured publishe
   configured.close();
 });
 
-test('R2AppPublisher migrates legacy PagesAppPublisher app_publications schema and preserves existing rows', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'r2-pub-migrate-'));
-  try {
-    for (const partiallyMigrated of [false, true]) {
-      const dbPath = join(dir, partiallyMigrated ? 'partial-publications.sqlite' : 'direct-publications.sqlite');
-      const secret = 'secret-key-at-least-32-bytes-long-ok';
-      const legacyReceipt = JSON.stringify({
-        url: 'https://app-legacy.briand-apps-test.pages.dev',
-        deploymentId: 'dep-legacy-1',
-        publishedAt: '2026-11-01T00:00:00.000Z',
-      });
-      const rawDb = new DatabaseSync(dbPath);
-      try {
-        rawDb.exec(`
-          CREATE TABLE IF NOT EXISTS app_publications (
-            request_id TEXT PRIMARY KEY,
-            owner_did TEXT NOT NULL,
-            app_id TEXT NOT NULL,
-            version_id TEXT NOT NULL,
-            artifact_digest TEXT NOT NULL,
-            hosting_digest TEXT NOT NULL,
-            branch TEXT NOT NULL,
-            marker TEXT NOT NULL,
-            state TEXT NOT NULL,
-            receipt_json TEXT,
-            created_at TEXT NOT NULL
-          );
-        `);
-        rawDb
-          .prepare(
-            "INSERT INTO app_publications(request_id, owner_did, app_id, version_id, artifact_digest, hosting_digest, branch, marker, state, receipt_json, created_at) VALUES(?,?,?,?,?,?,?,?,'published',?,?)",
-          )
-          .run(
-            'legacy-req-1',
-            'did:dht:legacy-owner',
-            'app-legacy12345',
-            `v-${'b'.repeat(40)}`,
-            'digest-legacy',
-            'hosting-legacy',
-            'app-branch-123',
-            'briand-release-legacy',
-            legacyReceipt,
-            '2026-11-01T00:00:00.000Z',
-          );
-        if (partiallyMigrated) {
-          rawDb.exec("ALTER TABLE app_publications ADD COLUMN slug TEXT NOT NULL DEFAULT ''");
-        }
-      } finally {
-        rawDb.close();
-      }
-
-      const remoteReleases = new Map<string, any>();
-      const mockFetch: typeof fetch = async (input, init) => {
-        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
-        const method = (init?.method ?? 'GET').toUpperCase();
-        const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
-        if (!match) return new Response('Not found', { status: 404 });
-        const slug = decodeURIComponent(match[1]!);
-
-        if (method === 'HEAD') {
-          return new Response(null, { status: remoteReleases.has(slug) ? 200 : 404 });
-        }
-        if (method === 'PUT') {
-          const payload = JSON.parse(String(init?.body ?? '{}'));
-          remoteReleases.set(slug, payload);
-          return Response.json({ ok: true, slug, deploymentId: `${slug}-dep1`, publishedAt: payload.publishedAt });
-        }
-        if (method === 'DELETE') {
-          const existed = remoteReleases.delete(slug);
-          return Response.json({ ok: true, slug, deleted: existed ? 1 : 0 }, { status: existed ? 200 : 404 });
-        }
-        return new Response('Method Not Allowed', { status: 405 });
-      };
-
-      let dirtyCount = 0;
-      let flushCount = 0;
-      const publisher = new R2AppPublisher({
-        path: dbPath,
-        hostApiUrl: 'http://apps-host.briand.internal',
-        publicDomain: 'on.briand.app',
-        ownershipSecret: secret,
-        fetch: mockFetch,
-        onStateDirty: () => {
-          dirtyCount++;
-        },
-        onStateFlush: async () => {
-          flushCount++;
-        },
-      });
-
-      try {
-        assert.equal(dirtyCount, 1);
-
-        const artifact = makeArtifact('app-migrated12345', 1);
-        const pub = await publisher.publish('did:dht:alice', artifact, 'req-r2-new');
-        assert.match(pub.url, /^https:\/\/[a-z]+-[a-z]+\.on\.briand\.app$/);
-        const slug = new URL(pub.url).hostname.replace(/\.on\.briand\.app$/, '');
-        assert.equal(remoteReleases.has(slug), true);
-        assert.equal(flushCount, 1);
-
-        const replay = await publisher.publish('did:dht:alice', artifact, 'req-r2-new');
-        assert.deepEqual(replay, pub);
-        assert.equal(flushCount, 1);
-
-        await publisher.unpublish('did:dht:alice', 'app-migrated12345');
-        assert.equal(remoteReleases.has(slug), false);
-        assert.equal(flushCount, 3);
-      } finally {
-        publisher.close();
-      }
-
-      const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
-      try {
-        const legacyRow = verifyDb
-          .prepare('SELECT request_id, hosting_digest, receipt_json FROM app_publications WHERE request_id=?')
-          .get('legacy-req-1') as
-          | { request_id: string; hosting_digest: string | null; receipt_json: string | null }
-          | undefined;
-        assert.ok(legacyRow);
-        assert.equal(legacyRow.request_id, 'legacy-req-1');
-        assert.equal(legacyRow.hosting_digest, 'hosting-legacy');
-        assert.equal(legacyRow.receipt_json, legacyReceipt);
-      } finally {
-        verifyDb.close();
-      }
-
-      let reopenDirtyCount = 0;
-      const reopened = new R2AppPublisher({
-        path: dbPath,
-        hostApiUrl: 'http://apps-host.briand.internal',
-        publicDomain: 'on.briand.app',
-        ownershipSecret: secret,
-        fetch: mockFetch,
-        onStateDirty: () => {
-          reopenDirtyCount++;
-        },
-      });
-      try {
-        assert.equal(reopenDirtyCount, 0);
-      } finally {
-        reopened.close();
-      }
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('R2AppPublisher uploads branded SVG and PNG app icons with exact MIME types', async () => {
+test('R2AppPublisher uploads branded SVG app icon with exact MIME type', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'r2-pub-icons-'));
   let uploadedBody: any;
   const mockFetch: typeof fetch = async (input, init) => {
@@ -382,7 +232,6 @@ test('R2AppPublisher uploads branded SVG and PNG app icons with exact MIME types
       { path: 'sw.js', buf: Buffer.from('self.addEventListener("fetch", () => {});') },
       { path: 'manifest.json', buf: Buffer.from(JSON.stringify({ runtimeVersion: 1, appId: 'app-icons-mime1' })) },
       { path: 'icon.svg', buf: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>') },
-      { path: 'icon-192.png', buf: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
       { path: '_headers', buf: Buffer.from("/*\n  Content-Security-Policy: default-src 'self'\n") },
     ];
     const files = rawFiles.map(({ path, buf }) => ({
@@ -396,12 +245,10 @@ test('R2AppPublisher uploads branded SVG and PNG app icons with exact MIME types
       versionId: `v-${'b'.repeat(40)}`,
       digest: sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))),
       files,
-      sourceArchive: Buffer.from('zip').toString('base64'),
     };
     await publisher.publish('did:dht:alice', artifact, 'req-icons-mime');
     const contentTypes = new Map(uploadedBody.files.map((f: any) => [f.path, f.contentType]));
     assert.equal(contentTypes.get('icon.svg'), 'image/svg+xml');
-    assert.equal(contentTypes.get('icon-192.png'), 'image/png');
   } finally {
     publisher.close();
     await rm(dir, { recursive: true, force: true });

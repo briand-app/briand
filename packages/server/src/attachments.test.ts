@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BrowserDataClient } from '@briand/web/enbox-client';
 import { BrowserAttachmentStore, inspectAttachmentMimeType } from '@briand/web/attachment-store';
-import { AttachmentProtocol, ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS_TOTAL_BYTES,
@@ -145,13 +144,13 @@ function fixture() {
 }
 
 test('attachment metadata stays private and encrypted inside BriandProtocol', () => {
-  assert.equal(AttachmentProtocol.definition.published, false);
-  assert.equal(AttachmentProtocol.definition.types.attachment.encryptionRequired, true);
-  assert.deepEqual(AttachmentProtocol.definition.types.attachment.dataFormats, ['application/octet-stream']);
-  assert.equal(AttachmentProtocol.definition.structure.attachment.$immutable, true);
-  assert.ok(Object.keys(AssistantProtocol.definition.types).includes('conversation'));
-  assert.ok(AttachmentProtocol.definition.structure.attachment.$size.max > MAX_ATTACHMENT_BYTES);
-  assert.deepEqual(Object.keys(AttachmentProtocol.definition.structure.attachment.$tags), [
+  assert.equal(BriandProtocol.definition.published, false);
+  assert.equal(BriandProtocol.definition.types.attachment.encryptionRequired, true);
+  assert.deepEqual(BriandProtocol.definition.types.attachment.dataFormats, ['application/octet-stream']);
+  assert.equal(BriandProtocol.definition.structure.attachment.$immutable, true);
+  assert.ok(Object.keys(BriandProtocol.definition.types).includes('conversation'));
+  assert.ok(BriandProtocol.definition.structure.attachment.$size.max > MAX_ATTACHMENT_BYTES);
+  assert.deepEqual(Object.keys(BriandProtocol.definition.structure.attachment.$tags), [
     '$allowUndefinedTags',
     'uploadId',
   ]);
@@ -230,7 +229,7 @@ test('local attachment retries recover their record IDs and share the versioned 
   const first = await f.store.saveDraft(owner, uploadId, file);
   assert.equal(first.pendingSync, true);
   assert.equal(f.data.getSnapshot().pendingSync, 1);
-  assert.equal(f.local.get(first.recordId).protocol, ATTACHMENT_PROTOCOL_URI);
+  assert.equal(f.local.get(first.recordId).protocol, BRIAND_PROTOCOL_URI);
   assert.deepEqual(f.local.get(first.recordId).tags, { uploadId });
   assert.equal((await f.store.read(owner, first.recordId)).filename, 'notes.txt');
   assert.equal(await (await f.store.read(owner, first.recordId)).blob.text(), 'private file bytes');
@@ -244,7 +243,7 @@ test('local attachment retries recover their record IDs and share the versioned 
   assert.equal((await f.store.saveDraft(owner, uploadId, file)).recordId, first.recordId);
   assert.equal(f.count, 1);
   assert.equal((await f.data.flushPending(owner)).remaining, 0);
-  assert.equal(f.remote.get(first.recordId).protocol, ATTACHMENT_PROTOCOL_URI);
+  assert.equal(f.remote.get(first.recordId).protocol, BRIAND_PROTOCOL_URI);
   assert.equal((await f.store.saveDraft(owner, uploadId, file)).pendingSync, false);
   assert.equal(f.count, 1);
 });
@@ -356,7 +355,7 @@ test('the real SDK encrypts original file bytes and metadata and reopens the imm
     await harness.createAgentDid({ publish: false });
     const identity = await harness.createIdentity({ name: 'Attachment owner', publish: false, testDwnUrls: [] });
     const api = new Enbox({ agent: harness.agent, connectedDid: identity.did.uri });
-    const configured = await api.dwn.modules.configure({ definition: AttachmentProtocol.definition });
+    const configured = await api.dwn.modules.configure({ definition: BriandProtocol.definition });
     assert.equal(configured.status.code, 202);
     const data = new BrowserDataClient();
     const internal = data as any;
@@ -373,7 +372,7 @@ test('the real SDK encrypts original file bytes and metadata and reopens the imm
     const again = await store.saveDraft(identity.did.uri, uploadId, file);
     assert.equal(again.recordId, first.recordId);
     const reopened = new Enbox({ agent: harness.agent, connectedDid: identity.did.uri });
-    const record = await reopened.using(AttachmentProtocol).records.read('attachment', first.recordId);
+    const record = await reopened.using(BriandProtocol).records.read('attachment', first.recordId);
     assert.ok(record?.encryption);
     assert.equal(record.dataFormat, 'application/octet-stream');
     assert.deepEqual(Object.keys(record.tags ?? {}), ['uploadId']);
@@ -383,7 +382,7 @@ test('the real SDK encrypts original file bytes and metadata and reopens the imm
     assert.equal(original.filename, 'private-filename.txt');
     assert.equal(original.mimeType, 'text/plain');
     assert.equal(await original.blob.text(), 'Private original file bytes');
-    assert.equal((await reopened.using(AttachmentProtocol).records.query('attachment')).records.length, 1);
+    assert.equal((await reopened.using(BriandProtocol).records.query('attachment')).records.length, 1);
     api.close();
     reopened.close();
   } finally {

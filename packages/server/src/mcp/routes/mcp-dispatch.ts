@@ -3,23 +3,21 @@ import { isRecord } from '@briand/shared/record-schema';
 import type { Request, Response } from 'express';
 import type { RegisteredOAuthClient } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
-import { ENBOX_MCP_SERVER_INSTRUCTIONS, MCP_RESULT_META, MemoryMcpError, UI_CARD_TOOLS } from '../mcp-server.js';
 import { getMcpSkill, listMcpSkills, MCP_SKILLS_EXTENSION } from '../mcp-skills.js';
-import { MCP_TASKS_EXTENSION } from '../mcp-tasks.js';
 import { resultText } from '../presentation.js';
 import {
-  computeMrtrContinuation,
-  handleMrtrInputResponses,
-  maybeBuildElicitationResponse,
-  type McpRpcCallContext,
-} from './mcp-mrtr.js';
-import type { RemoteMcpBridgeRegistry, RemoteMcpRouterOptions } from './registry.js';
+  ENBOX_MCP_SERVER_INSTRUCTIONS,
+  MCP_RESULT_META,
+  MemoryMcpError,
+  type MemoryMcpServer,
+  UI_CARD_TOOLS,
+} from '../server/index.js';
+import type { RemoteMcpBridgeRegistry } from './registry.js';
 import {
   buildChatGptInsufficientScopeReply,
   buildMcpServerInfo,
   HANDSHAKE_ALLOWED_RPC_METHODS,
   HANDSHAKE_MCP_VERSIONS,
-  isAllLoopbackRedirects,
   MCP_APPS_EXTENSION,
   type McpHttpContext,
   matchesMcpNameHeader,
@@ -33,10 +31,24 @@ const PRIVATE_LIST_TTL_MS = 120_000;
 export type McpRequestDispatcher = (req: Request, res: Response, token: string, baseUrl: string) => Promise<Response>;
 
 interface McpDispatcherDeps {
-  options: RemoteMcpRouterOptions;
   oauthIssuer: OAuthIssuer;
   registry: RemoteMcpBridgeRegistry;
   http: McpHttpContext;
+}
+
+interface McpRpcCallContext {
+  readonly res: Response;
+  readonly mcpServer: MemoryMcpServer;
+  readonly connectorEntry: ConnectorRegistrationEntry;
+  readonly registeredClient: RegisteredOAuthClient | undefined;
+  readonly expectedGrantGeneration: number;
+  readonly grantedScopes: string[];
+  readonly baseUrl: string;
+  readonly stateless: boolean;
+  readonly requestId: string | number | null;
+  readonly params: Record<string, unknown>;
+  readonly serverInfo: ReturnType<typeof buildMcpServerInfo>;
+  readonly reply: (result: Record<string, unknown>) => Response;
 }
 
 type ValidationFailure = { ok: false; status: number; body: Record<string, unknown> };
@@ -197,14 +209,6 @@ function validateMcpHeadersAndVersion(
   const requestedVersion = metaVersionRaw || headerVersionRaw;
   const stateless = requestedVersion === STATELESS_MCP_VERSION;
   const registeredClient = oauthIssuer.connectController.getClient(connectorEntry.clientId);
-  const reqUserAgent = req.get('user-agent') ?? '';
-  // Exempt pre-existing installed .mcpb bundles (dynamic "Claude Desktop" + loopback redirects without v2 UA)
-  // from strict 2026-07-28 header/_meta enforcement until those bundles are updated or retired.
-  const isLegacyMcpbBridge =
-    !reqUserAgent.startsWith('briand-mcpb-bridge/2') &&
-    registeredClient?.registrationKind === 'dcr' &&
-    registeredClient.displayName === 'Claude Desktop' &&
-    isAllLoopbackRedirects(registeredClient.redirectUris);
 
   const headerMethodRaw = req.get('mcp-method')?.trim() || '';
   if (headerMethodRaw && (!isJsonRpc || headerMethodRaw !== method)) {
@@ -238,7 +242,7 @@ function validateMcpHeadersAndVersion(
     };
   }
 
-  if (stateless && isJsonRpc && !isLegacyMcpbBridge) {
+  if (stateless && isJsonRpc) {
     const statelessFailure = validateStatelessRequirements({
       hasId,
       requestId,
@@ -254,80 +258,6 @@ function validateMcpHeadersAndVersion(
   }
 
   return { ok: true, stateless, registeredClient };
-}
-
-async function handleTasksMethod(
-  rpc: McpRpcCallContext,
-  method: 'tasks/get' | 'tasks/update' | 'tasks/cancel',
-): Promise<Response> {
-  const {
-    res,
-    requestId,
-    params,
-    mcpServer,
-    connectorEntry,
-    registeredClient,
-    expectedGrantGeneration,
-    grantedScopes,
-    baseUrl,
-    reply,
-  } = rpc;
-  const taskId = typeof params.taskId === 'string' ? params.taskId.trim() : '';
-  if (!taskId) {
-    return res.json(rpcError(requestId, -32602, `${method} requires params.taskId.`));
-  }
-  try {
-    if (method === 'tasks/get') {
-      const task = await mcpServer.getTask(taskId, { expectedGrantGeneration, grantedScopes });
-      return reply({ task });
-    }
-    if (method === 'tasks/update') {
-      if (!isRecord(params.inputResponses)) {
-        return res.json(rpcError(requestId, -32602, 'tasks/update requires params.inputResponses.'));
-      }
-      await mcpServer.updateTask(taskId, params.inputResponses, { expectedGrantGeneration, grantedScopes });
-      return reply({});
-    }
-    await mcpServer.cancelTask(taskId, { expectedGrantGeneration, grantedScopes });
-    return reply({});
-  } catch (error) {
-    const chatGptReply = buildChatGptInsufficientScopeReply(error, connectorEntry, registeredClient, baseUrl);
-    if (chatGptReply) return reply(chatGptReply);
-    if (!(error instanceof MemoryMcpError) || error.status === 401 || error.code === 'INSUFFICIENT_SCOPE') {
-      throw error;
-    }
-    const rpcCode = ['NOT_FOUND', 'INVALID_TASK_ID', 'INVALID_ARGUMENTS'].includes(error.code) ? -32602 : -32000;
-    return res.json(rpcError(requestId, rpcCode, error.message, { errorCode: error.code }));
-  }
-}
-
-async function maybeBuildTaskResponse(
-  rpc: McpRpcCallContext,
-  output: Record<string, unknown>,
-): Promise<Record<string, unknown> | undefined> {
-  const clientExtensions = isRecord(rpc.clientCapabilities.extensions) ? rpc.clientCapabilities.extensions : {};
-  const clientSupportsTasks = Boolean(rpc.options.background && isRecord(clientExtensions[MCP_TASKS_EXTENSION]));
-  if (
-    !rpc.stateless ||
-    !clientSupportsTasks ||
-    typeof output.jobId !== 'string' ||
-    ['succeeded', 'failed', 'cancelled'].includes(String(output.status ?? ''))
-  ) {
-    return undefined;
-  }
-  const task = await rpc.mcpServer.getTask(output.jobId, {
-    expectedGrantGeneration: rpc.expectedGrantGeneration,
-    grantedScopes: rpc.grantedScopes,
-  });
-  return {
-    jsonrpc: '2.0',
-    id: rpc.requestId,
-    result: {
-      resultType: 'task',
-      task,
-      _meta: { 'io.modelcontextprotocol/serverInfo': rpc.serverInfo },
-    },
-  };
 }
 
 async function handleToolsCall(rpc: McpRpcCallContext): Promise<Response> {
@@ -349,7 +279,6 @@ async function handleToolsCall(rpc: McpRpcCallContext): Promise<Response> {
   }
   const toolName = params.name.trim();
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
-  const continuation = computeMrtrContinuation(connectorEntry, toolName, toolArgs);
 
   const controller = new AbortController();
   const onClose = () => {
@@ -359,9 +288,6 @@ async function handleToolsCall(rpc: McpRpcCallContext): Promise<Response> {
 
   let output: Record<string, unknown>;
   try {
-    if (params.inputResponses !== undefined) {
-      return await handleMrtrInputResponses(rpc, toolName, continuation, controller.signal);
-    }
     output = await mcpServer.callTool(toolName, toolArgs, {
       expectedGrantGeneration,
       grantedScopes,
@@ -388,14 +314,6 @@ async function handleToolsCall(rpc: McpRpcCallContext): Promise<Response> {
   } finally {
     res.off('close', onClose);
   }
-
-  // SEP-2663: If a stateless 2026-07-28 client declares io.modelcontextprotocol/tasks,
-  // return a durable server-directed Task handle for non-terminal background jobs.
-  const taskResponse = await maybeBuildTaskResponse(rpc, output);
-  if (taskResponse) return res.json(taskResponse);
-
-  const elicitation = maybeBuildElicitationResponse(rpc, toolName, continuation, output);
-  if (elicitation) return res.json(elicitation);
 
   const resultMeta = (output as Record<symbol, unknown>)[MCP_RESULT_META];
   return reply({
@@ -525,7 +443,7 @@ async function handleReadOnlyRpcMethod(rpc: McpRpcCallContext, method: string): 
 }
 
 async function dispatchJsonRpcMethod(rpc: McpRpcCallContext, method: string): Promise<Response> {
-  const { res, options, mcpServer, expectedGrantGeneration, grantedScopes, requestId, params, serverInfo, reply } = rpc;
+  const { res, mcpServer, expectedGrantGeneration, grantedScopes, requestId, params, serverInfo, reply } = rpc;
   const capabilities = {
     tools: { listChanged: false },
     prompts: { listChanged: false },
@@ -533,7 +451,6 @@ async function dispatchJsonRpcMethod(rpc: McpRpcCallContext, method: string): Pr
     extensions: {
       [MCP_APPS_EXTENSION]: {},
       [MCP_SKILLS_EXTENSION]: {},
-      ...(options.background ? { [MCP_TASKS_EXTENSION]: {} } : {}),
     },
   };
 
@@ -564,16 +481,12 @@ async function dispatchJsonRpcMethod(rpc: McpRpcCallContext, method: string): Pr
   const readOnlyHandled = await handleReadOnlyRpcMethod(rpc, method);
   if (readOnlyHandled) return readOnlyHandled;
 
-  if (method === 'tasks/get' || method === 'tasks/update' || method === 'tasks/cancel') {
-    return handleTasksMethod(rpc, method);
-  }
-
   // method === 'tools/call'
   return handleToolsCall(rpc);
 }
 
 export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestDispatcher {
-  const { options, oauthIssuer, registry, http } = deps;
+  const { oauthIssuer, registry, http } = deps;
 
   return async (req, res, token, baseUrl) => {
     if (!http.applyMcpCorsAndCheckOrigin(req, res)) {
@@ -640,9 +553,6 @@ export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestD
     }
 
     const mcpServer = await registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
-    const clientCapabilities = isRecord(requestMeta['io.modelcontextprotocol/clientCapabilities'])
-      ? requestMeta['io.modelcontextprotocol/clientCapabilities']
-      : {};
     const serverInfo = buildMcpServerInfo(baseUrl);
     const reply = (result: Record<string, unknown>) =>
       res.json({
@@ -663,9 +573,6 @@ export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestD
     return dispatchJsonRpcMethod(
       {
         res,
-        options,
-        oauthIssuer,
-        registry,
         mcpServer,
         connectorEntry,
         registeredClient,
@@ -675,7 +582,6 @@ export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestD
         stateless,
         requestId,
         params,
-        clientCapabilities,
         serverInfo,
         reply,
       },

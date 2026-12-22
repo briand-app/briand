@@ -64,7 +64,7 @@ function reference(value: unknown): SessionMessageRef | undefined {
 }
 /** Stable topological ordering, with deterministic fallback for invalid cycles
  * and concurrent siblings. A remote clock cannot place a reply before its cause. */
-export function orderSessionMessages(values: readonly SessionMessageRef[]): SessionMessageRef[] {
+function orderSessionMessages(values: readonly SessionMessageRef[]): SessionMessageRef[] {
   const refs = new Map(values.map(value => [value.logicalId, value]));
   const byRecord = new Map(values.map(value => [value.recordId, value.logicalId]));
   const children = new Map<string, Set<string>>(),

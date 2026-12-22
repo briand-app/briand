@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
-  confirmedWatchlistAnswer,
   describeAppBuildStatusForResume,
   isSimpleGeneralTurn,
   matchesPriorQueuedBuildIntent,
@@ -14,47 +13,13 @@ import {
   requiresFreshRecordSaveForBuild,
 } from './chat/index.js';
 import { InferenceError } from './inference.js';
-import {
-  isDirectRecordRequest,
-  isExplicitSaveRequest,
-  standaloneWatchlistSymbols,
-  WATCHLIST_MODULE,
-} from './record-requests.js';
+import { isDirectRecordRequest, isExplicitSaveRequest } from './record-requests.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
   inferenceResult,
   until,
 } from './test-support/background-workspace-harness.js';
-
-test('watchlist confirmations require a complete command and receipts for every literal symbol', async () => {
-  assert.deepEqual(standaloneWatchlistSymbols('I want you to keep track of these stocks for me: GOOG and NVDA'), [
-    'GOOG',
-    'NVDA',
-  ]);
-  assert.deepEqual(standaloneWatchlistSymbols('Please add $GOOG to my watchlist.'), ['GOOG']);
-  assert.equal(standaloneWatchlistSymbols('Track these stocks and explain the risk: GOOG'), undefined);
-  assert.equal(standaloneWatchlistSymbols('Save my project and add GOOG to my watchlist.'), undefined);
-  assert.equal(standaloneWatchlistSymbols('Add GOOG to my watchlist and build an app.'), undefined);
-  const rows = async () => [
-    { id: 'a', data: { symbol: 'GOOG' } },
-    { id: 'b', data: { symbol: 'NVDA' } },
-  ];
-  const a = { recordId: 'a', module: WATCHLIST_MODULE, status: 'saved' };
-  const b = { recordId: 'b', module: WATCHLIST_MODULE, status: 'duplicate' };
-  const reply = (records: unknown[]) => confirmedWatchlistAnswer(['GOOG', 'NVDA'], { records }, rows);
-  assert.equal(await reply([b, a]), 'Your watchlist now includes GOOG and NVDA.');
-  assert.equal(await reply([{ ...a, status: 'duplicate' }, b]), 'GOOG and NVDA are already on your watchlist.');
-  for (const receipts of [
-    [a],
-    [a, a],
-    [a, { ...b, status: 'disabled' }],
-    [a, { ...b, recordId: 'unknown' }],
-    [a, { ...b, module: 'another-module' }],
-  ]) {
-    assert.equal(await reply(receipts), undefined);
-  }
-});
 
 test('public release requires an affirmative instruction about the app in this turn', () => {
   for (const text of [
@@ -105,7 +70,7 @@ test('a durable chat retries an elapsed worker deadline without review and reuse
       if (
         !interruptedReply &&
         op.operation === 'commit' &&
-        op.module === ASSISTANT_PROTOCOL_URI &&
+        op.module === BRIAND_PROTOCOL_URI &&
         op.path === 'message' &&
         op.data.role === 'assistant'
       ) {
@@ -135,7 +100,7 @@ test('a durable chat retries an elapsed worker deadline without review and reuse
     assert.equal(inferenceCalls, 1, 'Retry must use the durable generated-answer checkpoint');
     assert.equal(interruptedReply, true);
     assert.equal(result.assistantMessage.content, 'Your work continues after you leave.');
-    const messages = await env.dwn!.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'message' });
+    const messages = await env.dwn!.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message' });
     assert.equal(messages.records?.length, 2);
     assert.equal(messages.records?.filter(record => record.data.role === 'assistant').length, 1);
     const user = messages.records!.find(record => record.data.role === 'user')!;
@@ -146,7 +111,7 @@ test('a durable chat retries an elapsed worker deadline without review and reuse
     );
     assert.equal(answer.data.replyTo, user.data.logicalId);
     const conversation = (
-      await env.dwn!.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation' })
+      await env.dwn!.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'conversation' })
     ).records![0];
     assert.equal(conversation.data.updatedAt, answer.data.createdAt);
     assert.equal(

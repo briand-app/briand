@@ -653,57 +653,42 @@ export class BrowserProfileService {
 
     const contextId = savedRoot.contextId || current?.contextId || savedRoot.id;
 
-    let nextAvatarBlob = current?.avatarBlob;
-    let nextAvatarRecordId = current?.avatarRecordId;
-    let nextAvatarFormat = current?.avatarFormat;
-    if (input.avatarFile) {
+    const saveImage = async (
+      path: 'profile/avatar' | 'profile/hero',
+      file: Blob | File | null | undefined,
+      existing: { blob?: Blob; recordId?: string; format?: string },
+      maxDimension: number,
+      maxBytes: number,
+    ) => {
+      if (!file) return existing;
       const existingFormat =
-        current?.avatarFormat ??
+        existing.format ??
         (
           await typed.records
-            .query('profile/avatar', { within: contextId, pagination: { limit: 1 } })
+            .query(path, { within: contextId, pagination: { limit: 1 } })
             .catch(() => ({ records: [] }))
         ).records[0]?.dataFormat;
-      const prepared = await prepareImageBlob(input.avatarFile, {
-        maxDimension: 1024,
-        maxBytes: MAX_AVATAR_BYTES,
-        targetMime: existingFormat,
-      });
-      const savedAvatar = await typed.records.set('profile/avatar', {
-        within: contextId,
-        data: prepared,
-        published: true,
-      });
-      nextAvatarBlob = prepared;
-      nextAvatarRecordId = savedAvatar.id;
-      nextAvatarFormat = prepared.type;
-    }
+      const prepared = await prepareImageBlob(file, { maxDimension, maxBytes, targetMime: existingFormat });
+      const saved = await typed.records.set(path, { within: contextId, data: prepared, published: true });
+      return { blob: prepared, recordId: saved.id, format: prepared.type };
+    };
 
-    let nextHeroBlob = current?.heroBlob;
-    let nextHeroRecordId = current?.heroRecordId;
-    let nextHeroFormat = current?.heroFormat;
-    if (input.heroFile) {
-      const existingFormat =
-        current?.heroFormat ??
-        (
-          await typed.records
-            .query('profile/hero', { within: contextId, pagination: { limit: 1 } })
-            .catch(() => ({ records: [] }))
-        ).records[0]?.dataFormat;
-      const prepared = await prepareImageBlob(input.heroFile, {
-        maxDimension: 2400,
-        maxBytes: MAX_HERO_BYTES,
-        targetMime: existingFormat,
-      });
-      const savedHero = await typed.records.set('profile/hero', {
-        within: contextId,
-        data: prepared,
-        published: true,
-      });
-      nextHeroBlob = prepared;
-      nextHeroRecordId = savedHero.id;
-      nextHeroFormat = prepared.type;
-    }
+    const nextAvatar = await saveImage(
+      'profile/avatar',
+      input.avatarFile,
+      { blob: current?.avatarBlob, recordId: current?.avatarRecordId, format: current?.avatarFormat },
+      1024,
+      MAX_AVATAR_BYTES,
+    );
+    const nextHero = await saveImage(
+      'profile/hero',
+      input.heroFile,
+      { blob: current?.heroBlob, recordId: current?.heroRecordId, format: current?.heroFormat },
+      2400,
+      MAX_HERO_BYTES,
+    );
+    const { blob: nextAvatarBlob, recordId: nextAvatarRecordId, format: nextAvatarFormat } = nextAvatar;
+    const { blob: nextHeroBlob, recordId: nextHeroRecordId, format: nextHeroFormat } = nextHero;
 
     let finalLinks = current?.links ?? [];
     if (input.links !== undefined) {

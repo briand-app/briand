@@ -42,10 +42,7 @@ export function orderParentCandidates(checkpoint: CaptureCheckpoint, directory: 
   };
   return checkpoint.candidates
     .filter(
-      candidate =>
-        candidate.id === checkpoint.watchlistRootCandidateId ||
-        parentIds.has(candidate.id) ||
-        unplacedAncestorKeys.has(`${candidate.module}\0${candidate.path}`),
+      candidate => parentIds.has(candidate.id) || unplacedAncestorKeys.has(`${candidate.module}\0${candidate.path}`),
     )
     .sort((a, b) => depthOf(a) - depthOf(b));
 }

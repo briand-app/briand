@@ -13,7 +13,6 @@ import { EntitlementError } from '../entitlement-ledger.js';
 import { InferenceError } from '../inference.js';
 import { validateAppBuild } from '../microapps/index.js';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../record-requests.js';
-import * as workspaceApps from './apps.js';
 import { requestedModule, type WorkspaceHost } from './types.js';
 
 export function registerWrappedJobHandler(
@@ -149,7 +148,6 @@ export function registerWorkspaceHandlers(
   });
 
   register('capture.undo', (input, context) => host.capture.undo(input, context));
-  register('apps.suggest', (input, context) => workspaceApps.suggestOwnerApps(host, input, context));
   register('assistant.turn', deps.runChat);
 
   register('apps.build', async (input, context: JobExecutionContext) => {
@@ -209,7 +207,6 @@ export function registerWorkspaceHandlers(
     return host.microapps.publish(input, context);
   });
 
-  register('apps.refresh', (input, context) => host.microapps.refresh(input, context));
   register('conversation.sync', deps.syncConversation);
   register('memory.propose', deps.syncMemory);
   register('memory.dream', deps.runDream);

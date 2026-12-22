@@ -1,4 +1,3 @@
-import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import { MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { BarChart3, Calculator, Filter, Globe, MapPin, PlusCircle, ShieldCheck } from 'lucide-react';
 import type { AppDraft } from '../chat/types';
@@ -21,32 +20,113 @@ function FeatureIcon({ icon }: { icon: FeatureBoosterIcon }) {
   return <Calculator size={14} aria-hidden="true" />;
 }
 
-export function ModelVariantField({
-  enabled,
-  variants,
-  value,
+/** Shared wallet-access radio cards + auto-publish toggle used by both Create (Step 3) and Edit modals. */
+export function AppAccessAndPublishFields({
+  mode,
+  access,
+  publish,
   busy,
-  onChange,
+  publishedUrl,
+  addedCount = 0,
+  allowAddedWrites = false,
+  onChangeAccess,
+  onChangePublish,
 }: {
-  enabled: boolean;
-  variants: readonly AppModelVariant[];
-  value: string;
+  mode: 'create' | 'edit';
+  access: AppAccess;
+  publish: boolean;
   busy: boolean;
-  onChange: (value: string) => void;
+  publishedUrl?: string;
+  addedCount?: number;
+  allowAddedWrites?: boolean;
+  onChangeAccess: (access: AppAccess) => void;
+  onChangePublish: (checked: boolean) => void;
 }) {
-  if (!enabled || variants.length === 0) return null;
   return (
-    <label className="app-access-option">
-      App builder A/B variant
-      <select disabled={busy} value={value} onChange={event => onChange(event.target.value)}>
-        <option value="">Server default</option>
-        {variants.map(variant => (
-          <option key={variant.id} value={variant.id}>
-            {variant.label}
-          </option>
-        ))}
-      </select>
-    </label>
+    <>
+      <fieldset className="wizard-access-group" disabled={busy}>
+        <legend>
+          <ShieldCheck size={15} aria-hidden="true" /> Wallet access for this app
+        </legend>
+        {mode === 'edit' && (
+          <label className="wizard-choice-card">
+            <input
+              type="radio"
+              name="app-access"
+              value="existing"
+              checked={access === 'existing'}
+              onChange={() => onChangeAccess('existing')}
+            />
+            <span>
+              <strong>Keep current access</strong>
+              <small>
+                {addedCount > 0
+                  ? allowAddedWrites
+                    ? 'Preserves existing permissions; newly added collections may edit records if needed.'
+                    : 'Preserves existing permissions; newly added collections stay read-only.'
+                  : 'Keeps the existing read, write, and delete permissions for this app.'}
+              </small>
+            </span>
+          </label>
+        )}
+        <label className="wizard-choice-card">
+          <input
+            type="radio"
+            name="app-access"
+            value="automatic"
+            checked={access === 'automatic'}
+            onChange={() => onChangeAccess('automatic')}
+          />
+          <span>
+            {mode === 'create' ? (
+              <span className="wizard-choice-title">
+                <strong>Choose based on app features</strong>
+                <em className="wizard-recommended-pill">Recommended</em>
+              </span>
+            ) : (
+              <strong>Choose based on app features</strong>
+            )}
+            <small>
+              Lets the app add or edit records where needed. You approve permissions in Enbox Wallet when connecting.
+            </small>
+          </span>
+        </label>
+        <label className="wizard-choice-card">
+          <input
+            type="radio"
+            name="app-access"
+            value="read-only"
+            checked={access === 'read-only'}
+            onChange={() => onChangeAccess('read-only')}
+          />
+          <span>
+            <strong>Read only</strong>
+            <small>Dashboards, charts, and browsing only — never modifies or creates records in your wallet.</small>
+          </span>
+        </label>
+      </fieldset>
+
+      <label className="app-interactive-toggle wizard-publish-toggle">
+        <input
+          type="checkbox"
+          checked={publish}
+          disabled={busy}
+          onChange={event => onChangePublish(event.target.checked)}
+        />
+        <span>
+          <strong>
+            {publishedUrl
+              ? 'Update live app automatically when the build passes'
+              : 'Publish automatically when the build passes'}
+          </strong>
+          <small>
+            {publishedUrl && !publish
+              ? 'Your live app stays unchanged until you publish the new version.'
+              : 'Leave unchecked to inspect a private preview first.'}
+          </small>
+        </span>
+      </label>
+    </>
   );
 }
 
@@ -203,13 +283,9 @@ interface AppCreatorStepLaunchProps {
   access: AppAccess;
   publish: boolean;
   busy: boolean;
-  abEnabled: boolean;
-  abVariants: readonly AppModelVariant[];
-  modelVariant: string;
   onChangeStep: (step: WizardStep) => void;
   onChangeAccess: (access: AppAccess) => void;
   onChangePublish: (checked: boolean) => void;
-  onChangeModelVariant: (value: string) => void;
 }
 
 export function AppCreatorStepLaunch({
@@ -223,13 +299,9 @@ export function AppCreatorStepLaunch({
   access,
   publish,
   busy,
-  abEnabled,
-  abVariants,
-  modelVariant,
   onChangeStep,
   onChangeAccess,
   onChangePublish,
-  onChangeModelVariant,
 }: AppCreatorStepLaunchProps) {
   const selectedFeatureLabels = selectedFeatures
     .map(id => FEATURE_BOOSTERS.find(feature => feature.id === id)?.label)
@@ -292,70 +364,14 @@ export function AppCreatorStepLaunch({
         </div>
       </section>
 
-      <fieldset className="wizard-access-group" disabled={busy}>
-        <legend>
-          <ShieldCheck size={15} aria-hidden="true" /> Wallet access for this app
-        </legend>
-        <label className="wizard-choice-card">
-          <input
-            type="radio"
-            name="app-access"
-            value="automatic"
-            checked={access === 'automatic'}
-            onChange={() => onChangeAccess('automatic')}
-          />
-          <span>
-            <span className="wizard-choice-title">
-              <strong>Choose based on app features</strong>
-              <em className="wizard-recommended-pill">Recommended</em>
-            </span>
-            <small>
-              Lets the app add or edit records where needed. You approve permissions in Enbox Wallet when connecting.
-            </small>
-          </span>
-        </label>
-        <label className="wizard-choice-card">
-          <input
-            type="radio"
-            name="app-access"
-            value="read-only"
-            checked={access === 'read-only'}
-            onChange={() => onChangeAccess('read-only')}
-          />
-          <span>
-            <strong>Read only</strong>
-            <small>Dashboards, charts, and browsing only — never modifies or creates records in your wallet.</small>
-          </span>
-        </label>
-      </fieldset>
-
-      <label className="app-interactive-toggle wizard-publish-toggle">
-        <input
-          type="checkbox"
-          checked={publish}
-          disabled={busy}
-          onChange={event => onChangePublish(event.target.checked)}
-        />
-        <span>
-          <strong>
-            {draft.publishedUrl
-              ? 'Update live app automatically when the build passes'
-              : 'Publish automatically when the build passes'}
-          </strong>
-          <small>
-            {draft.publishedUrl && !publish
-              ? 'Your live app stays unchanged until you publish the new version.'
-              : 'Leave unchecked to inspect a private preview first before publishing.'}
-          </small>
-        </span>
-      </label>
-
-      <ModelVariantField
-        enabled={abEnabled}
-        variants={abVariants}
-        value={modelVariant}
+      <AppAccessAndPublishFields
+        mode="create"
+        access={access}
+        publish={publish}
         busy={busy}
-        onChange={onChangeModelVariant}
+        publishedUrl={draft.publishedUrl}
+        onChangeAccess={onChangeAccess}
+        onChangePublish={onChangePublish}
       />
     </div>
   );

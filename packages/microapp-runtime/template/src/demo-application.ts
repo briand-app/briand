@@ -21,6 +21,7 @@ import {
 } from './preview-records';
 import {
   AppStore,
+  createObservedCollection,
   FILES_PROTOCOL_URI,
   isSafeInlineImageMime,
   resolveDeclaredBinding,
@@ -253,39 +254,6 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     const schema = descriptor.schemaUri ? bundle.schemas[descriptor.schemaUri] : undefined;
     const pageLimit = Math.max(1, options?.pagination?.limit ?? 20);
     let visibleLimit = options?.loadAll ? Number.MAX_SAFE_INTEGER : pageLimit;
-    const listeners = new Set<(snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void>();
-
-    const computeSnapshot = (): StoreCollectionState<TypedMaterializedRecord<T>> => {
-      if (!connected) {
-        return Object.freeze({
-          status: 'idle' as const,
-          records: Object.freeze([]),
-          hasMore: false as const,
-          current: false as const,
-          isLoadingMore: false as const,
-        });
-      }
-      const raw = previewRows(fixtures, moduleUri, descriptor, within).records;
-      const filtered = applyCollectionFilterAndSort(raw, options);
-      const sliced = filtered.slice(0, visibleLimit);
-      const records = Object.freeze(sliced.map(row => makeDemoMaterialized<T>(moduleUri, path, row)));
-      return Object.freeze({
-        status: 'ready' as const,
-        records,
-        hasMore: sliced.length < filtered.length,
-        current: true as const,
-        isLoadingMore: false as const,
-      });
-    };
-
-    let snapshot = computeSnapshot();
-    const republish = () => {
-      snapshot = computeSnapshot();
-      for (const fn of [...listeners]) fn(snapshot);
-    };
-
-    const unsubData = subscribeData(moduleUri, path, republish);
-    const unsubConn = connection.subscribe(republish);
 
     const create = createDemoCommand<T, any>(async (inputData: T) => {
       if (!binding.permissions.includes('write')) {
@@ -361,45 +329,51 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       if (within !== undefined && existingRow.parentContextId !== within) {
         throw new Error(`Store collection: record '${id}' belongs to another parent context.`);
       }
-      deletePreviewRecord(fixtures, moduleUri, descriptor, id, false);
+      deletePreviewRecord(fixtures, moduleUri, descriptor, id);
       recordDemoMutation('delete', moduleUri, path, id, {});
       notifyDataChanged(moduleUri, path);
     });
 
-    return {
-      getSnapshot: () => snapshot,
-      subscribe(listener) {
-        listeners.add(listener);
+    return createObservedCollection<
+      TypedMaterializedRecord<T>,
+      Pick<StoreCollection<T>, 'create' | 'patch' | 'delete'>
+    >({
+      computeSnapshot: (): StoreCollectionState<TypedMaterializedRecord<T>> => {
+        if (!connected) {
+          return Object.freeze({
+            status: 'idle' as const,
+            records: Object.freeze([]),
+            hasMore: false as const,
+            current: false as const,
+            isLoadingMore: false as const,
+          });
+        }
+        const raw = previewRows(fixtures, moduleUri, descriptor, within).records;
+        const filtered = applyCollectionFilterAndSort(raw, options);
+        const sliced = filtered.slice(0, visibleLimit);
+        const records = Object.freeze(sliced.map(row => makeDemoMaterialized<T>(moduleUri, path, row)));
+        return Object.freeze({
+          status: 'ready' as const,
+          records,
+          hasMore: sliced.length < filtered.length,
+          current: true as const,
+          isLoadingMore: false as const,
+        });
+      },
+      watch: republish => {
+        const unsubData = subscribeData(moduleUri, path, republish);
+        const unsubConn = connection.subscribe(republish);
         return () => {
-          listeners.delete(listener);
+          unsubData();
+          unsubConn();
         };
       },
-      retain() {
-        return () => {};
-      },
-      async ready() {
-        return snapshot as any;
-      },
-      async retry() {
-        republish();
-      },
-      async refresh() {
-        republish();
-        return snapshot as any;
-      },
-      async loadMore() {
+      onLoadMore: republish => {
         visibleLimit += pageLimit;
         republish();
       },
-      async close() {
-        unsubData();
-        unsubConn();
-        listeners.clear();
-      },
-      create,
-      patch,
-      delete: del,
-    };
+      commands: () => ({ create, patch, delete: del }),
+    });
   };
 
   const collectionCache = new Map<string, any>();
@@ -457,61 +431,35 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       const key = JSON.stringify([moduleUri, path, normalized]);
       let cached = childrenCache.get(key);
       if (!cached) {
-        const listeners = new Set<(snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void>();
-        const compute = (): StoreCollectionState<TypedMaterializedRecord<T>> => {
-          if (!connected) {
+        cached = createObservedCollection<TypedMaterializedRecord<T>>({
+          computeSnapshot: (): StoreCollectionState<TypedMaterializedRecord<T>> => {
+            if (!connected) {
+              return Object.freeze({
+                status: 'idle',
+                records: Object.freeze([]),
+                hasMore: false,
+                current: false,
+                isLoadingMore: false,
+              });
+            }
+            const rows = previewRows(fixtures, moduleUri, descriptor, undefined, normalized).records;
             return Object.freeze({
-              status: 'idle',
-              records: Object.freeze([]),
+              status: 'ready',
+              records: Object.freeze(rows.map(row => makeDemoMaterialized<T>(moduleUri, path, row))),
               hasMore: false,
-              current: false,
+              current: true,
               isLoadingMore: false,
             });
-          }
-          const rows = previewRows(fixtures, moduleUri, descriptor, undefined, normalized).records;
-          return Object.freeze({
-            status: 'ready',
-            records: Object.freeze(rows.map(row => makeDemoMaterialized<T>(moduleUri, path, row))),
-            hasMore: false,
-            current: true,
-            isLoadingMore: false,
-          });
-        };
-        let snapshot = compute();
-        const republish = () => {
-          snapshot = compute();
-          for (const fn of [...listeners]) fn(snapshot);
-        };
-        const unsubData = subscribeData(moduleUri, path, republish);
-        const unsubConn = connection.subscribe(republish);
-        cached = {
-          getSnapshot: () => snapshot,
-          subscribe(listener: (snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void) {
-            listeners.add(listener);
+          },
+          watch: republish => {
+            const unsubData = subscribeData(moduleUri, path, republish);
+            const unsubConn = connection.subscribe(republish);
             return () => {
-              listeners.delete(listener);
+              unsubData();
+              unsubConn();
             };
           },
-          retain() {
-            return () => {};
-          },
-          async ready() {
-            return snapshot as any;
-          },
-          async retry() {
-            republish();
-          },
-          async refresh() {
-            republish();
-            return snapshot as any;
-          },
-          async loadMore() {},
-          async close() {
-            unsubData();
-            unsubConn();
-            listeners.clear();
-          },
-        };
+        });
         childrenCache.set(key, cached);
       }
       return cached as ObservedCollectionStore<TypedMaterializedRecord<T>>;

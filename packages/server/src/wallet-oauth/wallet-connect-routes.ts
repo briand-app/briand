@@ -2,6 +2,7 @@ import { performance } from 'node:perf_hooks';
 import { assertX25519PublicJwk } from '@enbox/connect';
 import type { Jwk } from '@enbox/crypto';
 import express, { type Request, type Response } from 'express';
+import { FixedWindowRateLimiter } from '../http-error.js';
 import { WalletConnectError, type WalletTransactionStore } from './wallet-transactions.js';
 
 const MAX_CALLBACK_BODY_BYTES = 96 * 1024;
@@ -295,27 +296,11 @@ function sendWalletError(res: Response, err: unknown): void {
 
 export function createWalletConnectRoutes(options: WalletConnectRoutesOptions): express.Router {
   const router = express.Router();
-  const rateLimits = new Map<string, { count: number; until: number }>();
+  const rateLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, evictOldestOnFull: true });
   const checkRateLimit = (req: Request, res: Response, bucketName: string, limit: number): boolean => {
-    const now = Date.now();
-    if (rateLimits.size >= 10_000) {
-      for (const [k, v] of rateLimits) {
-        if (v.until <= now) rateLimits.delete(k);
-      }
-      while (rateLimits.size >= 10_000) {
-        const oldest = rateLimits.keys().next().value;
-        if (oldest === undefined) break;
-        rateLimits.delete(oldest);
-      }
-    }
-    const key = `${bucketName}:${req.ip || 'unknown'}`;
-    let entry = rateLimits.get(key);
-    if (!entry || entry.until <= now) {
-      entry = { count: 0, until: now + 60_000 };
-      rateLimits.set(key, entry);
-    }
-    if (++entry.count > limit) {
-      res.setHeader('Retry-After', '60');
+    const check = rateLimiter.check(`${bucketName}:${req.ip || 'unknown'}`, limit);
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSeconds ?? 60));
       res.status(429).json({
         error: 'rate-limited',
         error_description: 'Too many wallet connect requests. Try again shortly.',

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { PersonalApp, PersonalAppSuggestion } from '@briand/shared/personal-apps';
+import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { buildShareAppUrls } from '@briand/web/share-app-urls';
 import { deriveReceiptAppIdeas, EVENTS_MODULE_URI, TASKS_MODULE_URI } from '@briand/web/app-ideas';
@@ -77,71 +77,40 @@ test('buildShareAppUrls enforces canonical HTTPS, preserves base path, appends ?
   }
 });
 
-test('deriveReceiptAppIdeas suggests up to 2 schema-driven editable ideas without private values and respects existing/dismissed apps', () => {
-  const suggestion: PersonalAppSuggestion = {
-    schemaVersion: 1,
-    suggestionId: 'sug-events-1',
-    name: 'Event schedule',
-    description: 'View events',
-    modules: [EVENTS_MODULE_URI],
-    recordCount: 3,
-    status: 'available',
-    createdAt: '2026-12-16T00:00:00Z',
-  };
-
+test('deriveReceiptAppIdeas suggests up to 2 schema-driven editable ideas without private values and respects existing apps', () => {
   // Events schema supports startsAt/startsOn + location/place -> offers My itinerary + Event map (max 2)
   const eventsResult = deriveReceiptAppIdeas({
     modules: [EVENTS_MODULE_URI],
     apps: [],
-    suggestions: [suggestion],
-    dismissedIds: [],
   });
   assert.equal(eventsResult.existingApp, undefined);
   assert.deepEqual(
     eventsResult.ideas.map(i => i.label),
     ['My itinerary', 'Event map'],
   );
-  assert.equal(eventsResult.ideas[0]?.suggestionId, 'sug-events-1');
-  assert.equal(eventsResult.ideas[1]?.suggestionId, undefined);
 
   // Tasks -> Today and upcoming
   const tasksResult = deriveReceiptAppIdeas({
     modules: [TASKS_MODULE_URI],
     apps: [],
-    suggestions: [],
-    dismissedIds: [],
   });
   assert.deepEqual(
     tasksResult.ideas.map(i => i.label),
     ['Today and upcoming'],
   );
-  assert.equal(tasksResult.ideas[0]?.suggestionId, undefined);
 
   // Existing usable app covering Events -> prefers opening existing app and suppresses new ideas
   const existingResult = deriveReceiptAppIdeas({
     modules: [EVENTS_MODULE_URI],
     apps: [sampleApp()],
-    suggestions: [suggestion],
-    dismissedIds: [],
   });
   assert.equal(existingResult.existingApp?.appId, 'app-events-1');
   assert.deepEqual(existingResult.ideas, []);
-
-  // Dismissed server suggestion -> suppresses automatic ideas
-  const dismissedResult = deriveReceiptAppIdeas({
-    modules: [EVENTS_MODULE_URI],
-    apps: [],
-    suggestions: [suggestion],
-    dismissedIds: ['sug-events-1'],
-  });
-  assert.deepEqual(dismissedResult.ideas, []);
 
   // Generic module fallback -> single explorer idea
   const genericResult = deriveReceiptAppIdeas({
     modules: [WATCHLIST_MODULE_URI],
     apps: [],
-    suggestions: [],
-    dismissedIds: [],
   });
   assert.equal(genericResult.ideas.length, 1);
   assert.match(genericResult.ideas[0]!.label, /explorer/i);
@@ -253,40 +222,6 @@ test('job-progress renders truthful steps, repair attempts, held publication, an
     verification: heldBuild.progress!.verification,
   });
   assert.equal(appLibraryStatus(unverifiedApp, undefined), 'Workflow not verified');
-
-  // Mixed Events + Tasks save with Events dismissed must filter Events BEFORE ranking ideas -> offers Tasks only
-  const mixedDismissed = deriveReceiptAppIdeas({
-    modules: [EVENTS_MODULE_URI, TASKS_MODULE_URI],
-    apps: [],
-    suggestions: [
-      {
-        schemaVersion: 1,
-        suggestionId: 'sug-events',
-        name: 'Events app',
-        description: 'Plan events',
-        modules: [EVENTS_MODULE_URI],
-        recordCount: 2,
-        status: 'available',
-        createdAt: '2026-12-16T00:00:00Z',
-      },
-      {
-        schemaVersion: 1,
-        suggestionId: 'sug-tasks',
-        name: 'Tasks app',
-        description: 'Track tasks',
-        modules: [TASKS_MODULE_URI],
-        recordCount: 2,
-        status: 'available',
-        createdAt: '2026-12-16T00:00:00Z',
-      },
-    ],
-    dismissedIds: ['sug-events'],
-  });
-  assert.deepEqual(
-    mixedDismissed.ideas.map(i => i.id),
-    ['tasks-today-upcoming'],
-    'Dismissing Events in a combined Events+Tasks save must suppress Event chips and still offer Tasks',
-  );
 
   // Format repair FOLLOWING a failed source repair must keep Testing in warning (never done)
   const formatAfterSourceRepair: BackgroundJob = {

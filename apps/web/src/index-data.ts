@@ -1,13 +1,12 @@
 import { browserData } from './enbox-client';
 import { BrowserProtocolService } from './browser-protocols';
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import {
   protocolPaths,
   type ProtocolBundle,
   type ProtocolDetail,
   type ProtocolRecord,
 } from '@briand/shared/record-schema';
-import type { Memory, Message } from './api';
 import { LocalMemoryIndex, type IndexSource } from './memory-index';
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import { browserConversationCrdt } from './conversation-crdt';
@@ -15,9 +14,13 @@ import type { SessionMessageLike } from '@briand/shared/session-crdt';
 import { detectCredentialLeak, isActiveMemory, resolveMemorySet, type MemoryRecord } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 
-const assistantProtocolUri = AssistantProtocol.definition.module;
+const assistantProtocolUri = BriandProtocol.definition.module;
 const byteLength = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 const observers = new Map<string, Set<() => void>>();
+const refreshedOwners = new Set<string>();
+export function hasRefreshedBrowserIndex(owner: string): boolean {
+  return refreshedOwners.has(owner);
+}
 function stopOwnerObservers(owner: string) {
   for (const stop of observers.get(owner) ?? []) stop();
   observers.delete(owner);
@@ -477,12 +480,7 @@ export async function refreshBrowserIndex(
   index: LocalMemoryIndex,
   owner: string,
   options: RefreshIndexOptions = {},
-): Promise<{
-  memories: Memory[];
-  messages: Message[];
-  completeMemory: boolean;
-  completeMessages: boolean;
-}> {
+): Promise<void> {
   if (index.ownerDid !== owner) throw new Error('The index belongs to a different wallet.');
   const deps = options.dependencies ?? (await dependencies(owner));
   const guard = async () => {
@@ -506,12 +504,6 @@ export async function refreshBrowserIndex(
       records: Math.ceil(Math.max(0, maxRecords - scanned) / count),
       bytes: Math.ceil(Math.max(0, maxBytes - bytes) / count),
     };
-  };
-  const result: { memories: Memory[]; messages: Message[]; completeMemory: boolean; completeMessages: boolean } = {
-    memories: [],
-    messages: [],
-    completeMemory: false,
-    completeMessages: false,
   };
   const read = cachedReads(deps, owner, guard);
   const project = indexProjector(index, owner, deps, read, guard);
@@ -543,13 +535,6 @@ export async function refreshBrowserIndex(
       reason: complete ? undefined : 'Some records could not be read or exceeded this refresh limit.',
     });
     await guard();
-    if (type === 'memory') {
-      result.memories = valid as unknown as Memory[];
-      result.completeMemory = complete;
-    } else if (type === 'message') {
-      result.messages = valid as unknown as Message[];
-      result.completeMessages = complete;
-    }
   }
   const suppressedForProtocols = deps.purgedDigests ? await deps.purgedDigests(owner) : new Set<string>();
   await guard();
@@ -671,28 +656,13 @@ export async function refreshBrowserIndex(
       await guard();
     }
   }
-  return result;
-}
-
-/** Called by user-driven record forms after a confirmed save. */
-export async function indexBrowserRecord(owner: string, protocol: string, record: ProtocolRecord): Promise<void> {
-  await browserData.localAccess(owner);
-  const index = await LocalMemoryIndex.open(owner);
-  try {
-    if (!(await browserData.isAuthorized(protocol))) throw new Error('This browser no longer has protocol access.');
-    const bundles = await browserData.approvedBundles();
-    await browserData.localAccess(owner);
-    await index.setAuthorizedProtocols([assistantProtocolUri, ...bundles.map(bundle => bundle.definition.module)]);
-    await browserData.localAccess(owner);
-    await index.upsertSources([protocolIndexSource(protocol, record)], { scope: protocol + ':' + record.path });
-  } finally {
-    index.close();
-  }
+  refreshedOwners.add(owner);
 }
 
 /** Grant state is durable: open search handles check it before returning data,
  * including across tabs before BroadcastChannel invalidation is delivered. */
 export async function restrictBrowserIndex(owner: string, protocols: readonly string[] = []): Promise<void> {
+  refreshedOwners.delete(owner);
   if (!protocols.length) {
     stopOwnerObservers(owner);
     LocalMemoryIndex.closeOwner(owner);
@@ -705,6 +675,7 @@ export async function restrictBrowserIndex(owner: string, protocols: readonly st
   }
 }
 export async function clearBrowserIndex(owner: string): Promise<void> {
+  refreshedOwners.delete(owner);
   stopOwnerObservers(owner);
   LocalMemoryIndex.closeOwner(owner);
   const index = await LocalMemoryIndex.open(owner);

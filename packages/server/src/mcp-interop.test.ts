@@ -5,22 +5,16 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { BRIAND_AGENT_SKILL_MD } from '@briand/shared/briand-skill';
 import { connectorLineageGeneration } from '@briand/shared/capability-contract';
 import { FILES_PROTOCOL_URI, schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
 import { createApp } from './app.js';
-import { BackgroundDwnStore } from './background-dwn-store.js';
-import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
-import { MEMORY_MCP_TOOLS, MemoryMcpServer } from './mcp/mcp-server.js';
+import { MEMORY_MCP_TOOLS, MemoryMcpServer } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   CANONICAL_MCP_TOOL_NAMES,
@@ -28,9 +22,9 @@ import {
   MCP_TOOL_INPUT_SCHEMAS,
   validateMcpToolArguments,
 } from './mcp/tool-contracts.js';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import { createStubInference, generateResult, until } from './test-support/background-workspace-harness.js';
+import { until } from './test-support/background-workspace-harness.js';
 import { startHttpServer } from './test-support/http-test-harness.js';
+import { createMcpBackgroundHarness, createMcpFixtureInference, postMcpRpc } from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const execFileAsync = promisify(execFile);
@@ -39,15 +33,6 @@ const BILLS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'bills')!;
 const BILLS_URI = BILLS_BUNDLE.definition.module;
 const FILES_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'files')!;
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
-
-const fixtureInference = () =>
-  createStubInference({
-    model: 'fixture',
-    generate: async () => generateResult('{}'),
-    run: async () => {
-      throw new Error('unused');
-    },
-  });
 
 function findFileReferenceField(bundle: typeof BILLS_BUNDLE, pathName: string): string {
   const schema = Object.values(bundle.schemas).find(
@@ -61,35 +46,10 @@ function findFileReferenceField(bundle: typeof BILLS_BUNDLE, pathName: string): 
 }
 
 test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, idempotency), rejects old token, while replace/revoke severs all', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'item0-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'item0-jobs.sqlite'),
-    secret: 'item0-ledger-secret-32-bytes-long!',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    close: () => runner.close(),
-    evictMachineDelegatedSession: async () => {},
-    executeBackgroundData: async (
-      _owner: string,
-      req: BackgroundDataOperation,
-      options?: { assertActive?: () => void },
-    ) => dwn.execute(req, options?.assertActive),
-  } as unknown as CloudCoordinator;
-
-  const issuer = new OAuthIssuer({ masterKey: 'item0-issuer-secret-at-least-32-bytes' });
-  const grants = issuer.connectController;
-  const workspace = new BackgroundWorkspace(coordinator, {
-    connectorAccess: grants,
+  const h = await createMcpBackgroundHarness({
+    prefix: 'item0',
+    startWorkspace: false,
+    siteOrigin: 'https://briand.app',
     publisher: {
       configured: true,
       publish: async (_ownerDid, artifact) => ({
@@ -100,6 +60,8 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
       unpublish: async () => {},
     },
   });
+  const { f, owner, ledger, runner, coordinator, issuer, workspace } = h;
+  const grants = issuer.connectController;
 
   const app = createApp({
     origin: 'http://127.0.0.1:5173',
@@ -108,7 +70,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     oauthIssuer: issuer,
     didResolver: f.harness.agent.did,
     dwnRpcClient: f.rpc,
-    inference: fixtureInference(),
+    inference: createMcpFixtureInference(),
   });
   const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
 
@@ -120,7 +82,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
       ownerDid: owner,
       clientId: 'lineage-client',
       displayName: 'Lineage Client',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['apps:manage', 'module:read', 'module:prepare', 'memory:read'],
     });
@@ -201,7 +163,6 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
       versionId,
       manifest,
       artifactDigest: 'sha256-fixture',
-      sourceArchive: '',
       source: { tsx: '', css: '' },
       createdAt: nowIso,
     };
@@ -250,7 +211,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     );
 
     // Mint an old token at grantGeneration 1 before upgrade
-    const oldToken = await issuer.mintConnectorAccessToken({
+    const oldToken = await issuer.issueAccessToken({
       entry: entry1,
       resource: `${baseUrl}/mcp`,
       scope: 'apps:manage module:read module:prepare memory:read',
@@ -275,7 +236,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
       ownerDid: owner,
       clientId: 'lineage-client',
       displayName: 'Lineage Client',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['apps:manage', 'apps:publish', 'module:read', 'module:prepare', 'memory:read'],
       mode: 'upgrade',
@@ -285,11 +246,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     assert.equal(entry2.moduleAccess?.[BILLS_URI], 'write', 'approved collection access carried forward');
 
     // Old access token (gen 1) MUST be rejected with HTTP 401 after upgrade
-    const oldTokenRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${oldToken.accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
-    });
+    const oldTokenRes = await postMcpRpc(baseUrl, oldToken.access_token, 'ping');
     assert.equal(oldTokenRes.status, 401, 'old token from gen 1 is rejected after upgrade');
 
     // After upgrade (gen 2, lineage 1):
@@ -362,7 +319,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
       ownerDid: owner,
       clientId: 'lineage-client',
       displayName: 'Lineage Client',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['apps:manage', 'apps:publish', 'module:read', 'memory:read'],
       mode: 'replace',
@@ -415,7 +372,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
       ownerDid: owner,
       clientId: 'lineage-client',
       displayName: 'Lineage Client',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read'],
       mode: 'upgrade', // Even if called with upgrade, a revoked entry MUST start a new lineage!
@@ -425,15 +382,11 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
   } finally {
     http.closeAllConnections();
     await closeServer();
-    await runner.close();
-    issuer.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await h.close();
   }
 });
 
-test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticate, consent hardening, 2026-07-28 legacy bridge exemption, Server Card, SKILL.md, and legacy URL metrics', async () => {
+test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticate, consent hardening, 2026-07-28 headers, Server Card, SKILL.md, and legacy URL retirement', async () => {
   const owner = 'did:example:interop-http-owner';
   const issuer = new OAuthIssuer({
     masterKey: 'interop-http-master-key-at-least-32-bytes',
@@ -460,7 +413,7 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     origin: 'http://127.0.0.1:5173',
     auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
     oauthIssuer: issuer,
-    inference: fixtureInference(),
+    inference: createMcpFixtureInference(),
   });
   const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
 
@@ -546,28 +499,25 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
       ownerDid: owner,
       clientId: 'std-min-client',
       displayName: 'Cursor',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read'],
     });
-    const stdTok = await issuer.mintConnectorAccessToken({
+    const stdTok = await issuer.issueAccessToken({
       entry: stdEntry,
       resource: `${baseUrl}/mcp`,
       scope: 'memory:read',
     });
-    const stdDeny = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${stdTok.accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: {
-          name: 'record_prepare',
-          arguments: { items: [{ protocol: BILLS_URI, data: { payee: 'X' } }], idempotencyKey: 'k1' },
-        },
-      }),
-    });
+    const stdDeny = await postMcpRpc(
+      baseUrl,
+      stdTok.access_token,
+      'tools/call',
+      {
+        name: 'record_prepare',
+        arguments: { items: [{ protocol: BILLS_URI, data: { payee: 'X' } }], idempotencyKey: 'k1' },
+      },
+      { id: 2 },
+    );
     assert.equal(stdDeny.status, 403);
     const stdWww = stdDeny.headers.get('www-authenticate') ?? '';
     assert.match(stdWww, /error="insufficient_scope"/);
@@ -582,166 +532,99 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
       ownerDid: owner,
       clientId: chatgptClient.clientId,
       displayName: chatgptClient.displayName,
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read'],
     });
     assert.equal(chatgptEntry.verifiedOrigin, 'https://chatgpt.com');
-    const chatgptTok = await issuer.mintConnectorAccessToken({
+    const chatgptTok = await issuer.issueAccessToken({
       entry: chatgptEntry,
       resource: `${baseUrl}/mcp`,
       scope: 'memory:read',
     });
-    const chatgptDeny = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${chatgptTok.accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: {
-          name: 'record_prepare',
-          arguments: { items: [{ protocol: BILLS_URI, data: { payee: 'X' } }], idempotencyKey: 'k2' },
-        },
-      }),
-    });
-    assert.equal(chatgptDeny.status, 200, 'ChatGPT receives HTTP 200 tool result on insufficient_scope');
-    const chatgptBody = (await chatgptDeny.json()) as {
+    const chatgptDeny = await postMcpRpc<{
       result: { isError: boolean; _meta?: { 'mcp/www_authenticate'?: string[] } };
-    };
-    assert.equal(chatgptBody.result.isError, true);
-    const openaiWww = chatgptBody.result._meta?.['mcp/www_authenticate']?.[0] ?? '';
+    }>(
+      baseUrl,
+      chatgptTok.access_token,
+      'tools/call',
+      {
+        name: 'record_prepare',
+        arguments: { items: [{ protocol: BILLS_URI, data: { payee: 'X' } }], idempotencyKey: 'k2' },
+      },
+      { id: 3 },
+    );
+    assert.equal(chatgptDeny.status, 200, 'ChatGPT receives HTTP 200 tool result on insufficient_scope');
+    assert.equal(chatgptDeny.body.result.isError, true);
+    const openaiWww = chatgptDeny.body.result._meta?.['mcp/www_authenticate']?.[0] ?? '';
     assert.match(openaiWww, /^Bearer resource_metadata="/);
     assert.match(openaiWww, /error="insufficient_scope"/);
     assert.match(openaiWww, /scope="module:prepare"/);
 
-    // --- Item 4 & 11: base64 Mcp-Name, list freshness ttlMs, notification 202/400, legacy .mcpb bridge exemption ---
+    // --- Item 4 & 11: base64 Mcp-Name, list freshness ttlMs, notification 202/400, strict 2026-07-28 headers ---
     const b64Uri = `=?base64?${Buffer.from('briand://collections', 'utf8').toString('base64')}?=`;
-    const modernMeta = {
-      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-      'io.modelcontextprotocol/clientCapabilities': {},
-    };
-    const b64Read = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${stdTok.accessToken}`,
-        'Content-Type': 'application/json',
-        'MCP-Protocol-Version': '2026-07-28',
-        'Mcp-Method': 'resources/read',
-        'Mcp-Name': b64Uri,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 4,
-        method: 'resources/read',
-        params: { uri: 'briand://collections', _meta: modernMeta },
-      }),
-    });
+    const b64Read = await postMcpRpc<{ result: { ttlMs: number; cacheScope: string } }>(
+      baseUrl,
+      stdTok.access_token,
+      'resources/read',
+      { uri: 'briand://collections' },
+      { id: 4, stateless: true, mcpName: b64Uri },
+    );
     assert.equal(b64Read.status, 200);
-    const b64ReadBody = (await b64Read.json()) as { result: { ttlMs: number; cacheScope: string } };
-    assert.equal(b64ReadBody.result.cacheScope, 'private');
-    assert.ok(b64ReadBody.result.ttlMs > 0);
+    assert.equal(b64Read.body.result.cacheScope, 'private');
+    assert.ok(b64Read.body.result.ttlMs > 0);
 
     // Private list freshness (Item 11): 60_000 <= ttlMs <= 300_000
     for (const listMethod of ['tools/list', 'prompts/list', 'resources/list', 'resources/templates/list']) {
-      const listRes = await fetch(`${baseUrl}/mcp`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${stdTok.accessToken}`,
-          'Content-Type': 'application/json',
-          'MCP-Protocol-Version': '2026-07-28',
-          'Mcp-Method': listMethod,
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: `list-${listMethod}`,
-          method: listMethod,
-          params: { _meta: modernMeta },
-        }),
-      });
+      const listRes = await postMcpRpc<{ result: { ttlMs: number; cacheScope: string } }>(
+        baseUrl,
+        stdTok.access_token,
+        listMethod,
+        {},
+        { id: `list-${listMethod}`, stateless: true },
+      );
       assert.equal(listRes.status, 200);
-      const listBody = (await listRes.json()) as { result: { ttlMs: number; cacheScope: string } };
-      assert.equal(listBody.result.cacheScope, 'private');
+      assert.equal(listRes.body.result.cacheScope, 'private');
       assert.ok(
-        listBody.result.ttlMs >= 60_000 && listBody.result.ttlMs <= 300_000,
-        `${listMethod} ttlMs (${listBody.result.ttlMs}) in [60s, 300s]`,
+        listRes.body.result.ttlMs >= 60_000 && listRes.body.result.ttlMs <= 300_000,
+        `${listMethod} ttlMs (${listRes.body.result.ttlMs}) in [60s, 300s]`,
       );
     }
 
     // Stateless notifications: 202 for accepted, 400 -32601 for unknown
-    const notifOk = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${stdTok.accessToken}`,
-        'Content-Type': 'application/json',
-        'MCP-Protocol-Version': '2026-07-28',
-        'Mcp-Method': 'notifications/cancelled',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 99 } }),
-    });
+    const notifOk = await postMcpRpc(
+      baseUrl,
+      stdTok.access_token,
+      'notifications/cancelled',
+      { requestId: 99 },
+      { id: null, headers: { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'notifications/cancelled' } },
+    );
     assert.equal(notifOk.status, 202);
-    const notifBad = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${stdTok.accessToken}`,
-        'Content-Type': 'application/json',
-        'MCP-Protocol-Version': '2026-07-28',
-        'Mcp-Method': 'notifications/unknown',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/unknown' }),
-    });
+    const notifBad = await postMcpRpc<{ error: { code: number } }>(
+      baseUrl,
+      stdTok.access_token,
+      'notifications/unknown',
+      {},
+      { id: null, headers: { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'notifications/unknown' } },
+    );
     assert.equal(notifBad.status, 400);
-    assert.equal(((await notifBad.json()) as { error: { code: number } }).error.code, -32601);
+    assert.equal(notifBad.body.error.code, -32601);
 
-    // Legacy installed .mcpb bridge exemption (DCR "Claude Desktop" + loopback redirect + no v2 UA)
-    const legacyBridgeEntry = await issuer.connectController.upsertConnectorEntry({
-      ownerDid: owner,
-      clientId: loopbackReg.client_id,
-      displayName: 'Claude Desktop',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
-      allowedMemoryScopes: ['*'],
-      grantedScopes: ['memory:read'],
-    });
-    const legacyBridgeTok = await issuer.mintConnectorAccessToken({
-      entry: legacyBridgeEntry,
-      resource: `${baseUrl}/mcp`,
-      scope: 'memory:read',
-    });
-    const oldBridgeReq = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${legacyBridgeTok.accessToken}`,
-        'Content-Type': 'application/json',
-        // Old bridge forwards body without MCP-Protocol-Version/Mcp-Method/Mcp-Name headers and without v2 UA
+    // Stateless 2026-07-28 _meta requires modern HTTP headers uniformly (no legacy bridge exemption)
+    const missingHeadersReq = await postMcpRpc<{ error: { code: number } }>(
+      baseUrl,
+      stdTok.access_token,
+      'tools/list',
+      {
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
       },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 'old-bridge-1',
-        method: 'tools/list',
-        params: { _meta: modernMeta },
-      }),
-    });
-    assert.equal(oldBridgeReq.status, 200, 'existing installed .mcpb bridge still succeeds without modern headers');
-    const oldBridgeBody = (await oldBridgeReq.json()) as { result?: { tools?: unknown[] } };
-    assert.ok(Array.isArray(oldBridgeBody.result?.tools));
-
-    // Updated v2 bridge UA is NOT exempt and must include modern headers
-    const v2BridgeNoHeaders = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${legacyBridgeTok.accessToken}`,
-        'Content-Type': 'application/json',
-        'User-Agent': 'briand-mcpb-bridge/2',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 'v2-bridge-1',
-        method: 'tools/list',
-        params: { _meta: modernMeta },
-      }),
-    });
-    assert.equal(v2BridgeNoHeaders.status, 400);
-    assert.equal(((await v2BridgeNoHeaders.json()) as { error: { code: number } }).error.code, -32020);
+      { id: 'missing-headers-1' },
+    );
+    assert.equal(missingHeadersReq.status, 400);
+    assert.equal(missingHeadersReq.body.error.code, -32020);
 
     // --- Item 6: SKILL.md, SEP-2127 Server Card, Registry server.json ---
     const skillRes = await fetch(`${baseUrl}/mcp/skill/SKILL.md`);
@@ -784,7 +667,7 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     assert.equal(serverJson.remotes[0]?.url, 'https://api.briand.app/mcp');
 
     // --- Item 9: Legacy /mcp/c/:connectorToken* endpoints & pre-signed authorize are retired ---
-    const legacyTok = stdTok.accessToken;
+    const legacyTok = stdTok.access_token;
     for (const [method, url] of [
       ['POST', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}`],
       ['GET', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/openapi.json`],
@@ -816,7 +699,7 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
     origin: 'http://127.0.0.1:5173',
     auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
     oauthIssuer: issuer,
-    inference: fixtureInference(),
+    inference: createMcpFixtureInference(),
   });
   const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
 
@@ -974,16 +857,7 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
     checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'protocol'], /protocol_list/i);
     checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'expectedVersion']);
     checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'parentContextId']);
-    checkParamDesc('record_prepare', [
-      'properties',
-      'items',
-      'items',
-      'properties',
-      'fileLinks',
-      'items',
-      'properties',
-      'selectionRef',
-    ]);
+    checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'fileRequests']);
     checkParamDesc('module_install', ['properties', 'protocol'], /protocol_list/i);
     checkParamDesc('app_build', ['properties', 'modules'], /protocol_list/i);
   } finally {
@@ -1001,20 +875,21 @@ test('Item 5: search and fetch return absolute citation URLs, filter by read sco
     ownerDid: owner,
     clientId: 'deep-research-client',
     displayName: 'ChatGPT Deep Research',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI, BILLS_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI, BILLS_URI],
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'module:read', 'session:read'],
   });
   const store = new InMemoryMcpStore();
-  const mem = await store.createMemory({
+  store.memories.push({
+    id: 'mem-tokyo-1',
     content: 'Prefers direct flights from SFO to Tokyo Haneda.',
     category: 'preference',
     kind: 'preference',
     status: 'confirmed',
     originClass: 'user',
+    createdAt: '2026-12-18T10:00:00.000Z',
     updatedAt: '2026-12-18T10:00:00.000Z',
   });
-  mem.status = 'confirmed';
 
   store.moduleRecords.push({
     id: 'bill-tokyo-hotel',
@@ -1023,7 +898,7 @@ test('Item 5: search and fetch return absolute citation URLs, filter by read sco
     data: { payee: 'Tokyo Haneda Hotel Deposit', amount: { amount: '450', currency: 'USD' }, state: 'due' },
     updatedAt: '2026-12-18T10:00:00.000Z',
   });
-  await store.upsertSession({
+  store.sessions.push({
     id: 'sess-tokyo-trip',
     title: 'Tokyo Trip Planning',
     summary: 'Comparing flights into Tokyo Haneda.',
@@ -1151,7 +1026,7 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       origin: 'http://127.0.0.1:5173',
       auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
       oauthIssuer: issuer,
-      inference: fixtureInference(),
+      inference: createMcpFixtureInference(),
     });
     const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
     try {
@@ -1159,11 +1034,11 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
         ownerDid: owner,
         clientId: 'briand-hooks-cli',
         displayName: 'Briand Hooks CLI',
-        allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+        allowedProtocols: [BRIAND_PROTOCOL_URI],
         allowedMemoryScopes: ['*'],
         grantedScopes: ['memory:read', 'memory:propose'],
       });
-      const tok = await issuer.mintConnectorAccessToken({
+      const tok = await issuer.issueAccessToken({
         entry,
         resource: `${baseUrl}/mcp`,
         scope: 'memory:read memory:propose',
@@ -1182,7 +1057,7 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
         JSON.stringify({
           mcpUrl: `${baseUrl}/mcp`,
           clientId: entry.clientId,
-          accessToken: tok.accessToken,
+          accessToken: tok.access_token,
           ownerDid: owner,
           connectorEntryId: entry.entryId,
           grantGeneration: entry.grantGeneration,
@@ -1220,18 +1095,8 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       await until(
         () => {
           const jobs = (app.locals.backgroundWorkspace?.coordinator?.jobs?.list(owner, { kind: 'memory.propose' }) ??
-            []) as Array<{
-            id: string;
-            kind: string;
-            title?: string;
-          }>;
-          const staged = (app.locals.mcpRegistry?.staging?.listProposalsForOwner(owner) ?? []) as Array<{
-            memory: { content: string };
-          }>;
-          return (
-            jobs.some(j => j.kind === 'memory.propose') ||
-            staged.some(p => /America\/Los_Angeles/.test(p.memory.content))
-          );
+            []) as Array<{ id: string; kind: string }>;
+          return jobs.some(j => j.kind === 'memory.propose');
         },
         () => 'detached SessionEnd worker stages user fact into Briand inbox',
         8_000,
@@ -1275,49 +1140,16 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
 });
 
 test('Item 10: record_prepare fileRequests pauses with approvalUrl, owner attaches file in Briand without MCP bytes, and job commits valid RecordReference', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'item10-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'item10-jobs.sqlite'),
-    secret: 'item10-ledger-secret-32-bytes-ok!',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    close: () => runner.close(),
-    evictMachineDelegatedSession: async () => {},
-    executeBackgroundData: async (
-      _owner: string,
-      req: BackgroundDataOperation,
-      options?: { assertActive?: () => void },
-    ) => dwn.execute(req, options?.assertActive),
-  } as unknown as CloudCoordinator;
-  const issuer = new OAuthIssuer({ masterKey: 'item10-issuer-secret-at-least-32-bytes' });
-  const grants = issuer.connectController;
-  const entry = await grants.upsertConnectorEntry({
-    ownerDid: owner,
+  const h = await createMcpBackgroundHarness({
+    prefix: 'item10',
     clientId: 'item10-client',
     displayName: 'Attachment Requester',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
-    allowedMemoryScopes: ['*'],
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
     grantedScopes: ['module:prepare', 'module:read', 'memory:read'],
-  });
-  const workspace = new BackgroundWorkspace(coordinator, { connectorAccess: grants });
-  const mcp = new MemoryMcpServer({
-    ownerDid: owner,
-    connectorEntry: () => grants.getConnectorById(entry.entryId),
-    background: workspace,
-    store: new InMemoryMcpStore(),
     siteOrigin: 'https://briand.app',
-    versionSecret: issuer.deriveSecret(`briand-mcp-version-v1:${owner}`),
   });
+  const { f, owner, dwn, ledger, issuer, workspace, entry, mcp } = h;
+  const grants = issuer.connectController;
 
   try {
     await f.approveModule(BILLS_BUNDLE, 'write');
@@ -1435,10 +1267,6 @@ test('Item 10: record_prepare fileRequests pauses with approvalUrl, owner attach
         (refObj as { recordId: string }).recordId.length > 0,
     );
   } finally {
-    await runner.close();
-    issuer.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await h.close();
   }
 });

@@ -12,9 +12,10 @@ import {
   normalizeSlotKey,
 } from '@briand/shared/memory-extraction-rules';
 import { normalizeSlotKey as normalizeMemorySlotKey } from '@briand/shared/memory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { MemoryMcpServer } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createStubBackgroundWorkspace } from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const execFileAsync = promisify(execFile);
@@ -155,15 +156,16 @@ test('PR2: 40-item delivery interrupted after first 20 regroups cleanly with PR 
       ownerDid: owner,
       clientId: 'pr2-hooks-client',
       displayName: 'Briand Hooks',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'memory:propose'],
     });
-    const store = new InMemoryMcpStore();
+    const bg = createStubBackgroundWorkspace();
     const mcp = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-      store,
+      background: bg.workspace,
+      store: new InMemoryMcpStore(),
       maxWritesPerMinute: 100,
     });
 
@@ -206,7 +208,7 @@ test('PR2: 40-item delivery interrupted after first 20 regroups cleanly with PR 
         },
       },
     );
-    assert.equal(store.memories.length, 20);
+    assert.equal(bg.ledger.list(owner).length, 20);
 
     // Simulate restart & regrouping remaining 20 items into smaller calls with different batch keys
     // while replaying the first 5 items too -> must still end at exactly 40 unique proposals!
@@ -216,7 +218,8 @@ test('PR2: 40-item delivery interrupted after first 20 regroups cleanly with PR 
       callTool: async (name: string, args: Record<string, unknown>) => mcp.callTool(name, args),
     });
     assert.equal(flushed.remainingCount, 0);
-    assert.equal(store.memories.length, 40, 'exactly 40 unique proposals after interrupted batch + flush');
+    assert.equal(bg.ledger.list(owner).length, 40, 'exactly 40 unique proposals after interrupted batch + flush');
+    bg.close();
     issuer.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -488,15 +491,21 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
       ownerDid: owner,
       clientId: 'pr2-rr1-pref',
       displayName: 'Pref Only',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['preference'],
       grantedScopes: ['memory:read', 'memory:propose'],
     });
-    const storeA = new InMemoryMcpStore();
+    const stagedA: Array<{ kind?: string }> = [];
+    const bgA = createStubBackgroundWorkspace({
+      onSubmit: (_job, input, dup) => {
+        if (!dup) stagedA.push((input as { memory: { kind?: string } }).memory);
+      },
+    });
     const mcpA = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entryPref.entryId),
-      store: storeA,
+      background: bgA.workspace,
+      store: new InMemoryMcpStore(),
       maxWritesPerMinute: 100,
     });
     const dirA = join(tmp, 'a');
@@ -539,8 +548,8 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
       { session_id: 'rr1-a', transcript_path: tA },
       { stateDir: dirA, auth: authA, forceEnabled: true, fetchImpl: wrappedFetchA },
     );
-    assert.equal(storeA.memories.length, 2);
-    assert.ok(storeA.memories.every(m => m.kind === 'preference'));
+    assert.equal(stagedA.length, 2);
+    assert.ok(stagedA.every(m => m.kind === 'preference'));
     const statusA = pluginMod.computeStatus(dirA);
     assert.equal(statusA.pendingProposalCount, 0);
     assert.equal(statusA.rejectedProposalCount, 1);
@@ -554,21 +563,23 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
     const flushA = await pluginMod.flushPendingProposals({ stateDir: dirA, auth: authA, fetchImpl: wrappedFetchA });
     assert.equal(flushA.remainingCount, 0);
     assert.equal(fetchCallsA, callsBeforeFlushA, 'immediate flush must not resubmit refused decision');
+    bgA.close();
 
     // (b) JEV_BLOCKED from safety classifier redacts sensitive text and isolates valid items
     const entryAll = await issuer.connectController.upsertConnectorEntry({
       ownerDid: owner,
       clientId: 'pr2-rr1-all',
       displayName: 'All Kinds',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'memory:propose'],
     });
-    const storeB = new InMemoryMcpStore();
+    const bgB = createStubBackgroundWorkspace();
     const mcpB = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entryAll.entryId),
-      store: storeB,
+      background: bgB.workspace,
+      store: new InMemoryMcpStore(),
       maxWritesPerMinute: 100,
       safety: {
         check: async ({ content }) => {
@@ -622,7 +633,8 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
       { session_id: 'rr1-b', transcript_path: tB },
       { stateDir: dirB, auth: authB, forceEnabled: true, fetchImpl: wrappedFetchB },
     );
-    assert.equal(storeB.memories.length, 2);
+    assert.equal(bgB.ledger.list(owner).length, 2);
+    bgB.close();
     const statusB = pluginMod.computeStatus(dirB);
     assert.equal(statusB.pendingProposalCount, 0);
     assert.equal(statusB.rejectedProposalCount, 1);
@@ -698,7 +710,7 @@ test('PR2 re-review Finding #2: plugin derives batch key from slice items so rat
       ownerDid: owner,
       clientId: 'pr2-rr2-client',
       displayName: 'RR2 Client',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'memory:propose'],
     });
@@ -715,11 +727,12 @@ test('PR2 re-review Finding #2: plugin derives batch key from slice items so rat
 
     const runScenario = async (name: string, contentLines: string[]) => {
       let clockMs = 1_800_000_000_000;
-      const store = new InMemoryMcpStore();
+      const bg = createStubBackgroundWorkspace({ now: () => clockMs });
       const mcp = new MemoryMcpServer({
         ownerDid: owner,
         connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-        store,
+        background: bg.workspace,
+        store: new InMemoryMcpStore(),
         now: () => clockMs,
       });
       const stateDir = join(tmp, `state-${name}`);
@@ -741,7 +754,7 @@ test('PR2 re-review Finding #2: plugin derives batch key from slice items so rat
       );
       assert.equal(first.rateLimited, true, `${name}: batch 2 hits default 30/min write limit`);
       assert.equal(first.remainingCount, 20, `${name}: second batch remains queued for retry`);
-      assert.equal(store.memories.length, 20, `${name}: first 20 staged`);
+      assert.equal(bg.ledger.list(owner).length, 20, `${name}: first 20 staged`);
 
       clockMs += 70_000;
       const flushed = await pluginMod.flushPendingProposals({
@@ -751,7 +764,8 @@ test('PR2 re-review Finding #2: plugin derives batch key from slice items so rat
         callTool: (tool: string, args: Record<string, unknown>) => mcp.callTool(tool, args),
       });
       assert.equal(flushed.remainingCount, 0, `${name}: retry succeeds cleanly without IDEMPOTENCY_CONFLICT`);
-      assert.equal(store.memories.length, 40, `${name}: all 40 unique proposals staged`);
+      assert.equal(bg.ledger.list(owner).length, 40, `${name}: all 40 unique proposals staged`);
+      bg.close();
     };
 
     // (a) 40 preference markers inside ONE JSONL user line

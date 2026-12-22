@@ -85,7 +85,6 @@ export class InferenceAuth {
   private readonly challenges = new Map<string, ChallengeEntry>();
   private readonly inFlightChallenges = new Map<string, string>();
   private readonly audiences: string[];
-  private readonly allowPagesPreview: boolean;
   private readonly sessionTtl: number;
   private readonly challengeTtl: number;
   private readonly maxEntries: number;
@@ -112,7 +111,6 @@ export class InferenceAuth {
       }
       return url.origin;
     });
-    this.allowPagesPreview = this.audiences.includes('https://enbox.pages.dev');
     this.sessionTtl = options.sessionTtlMs ?? 12 * 60 * 60 * 1000;
     this.challengeTtl = options.challengeTtlMs ?? 2 * 60 * 1000;
     this.maxEntries = options.maxEntries ?? MAX_SESSIONS;
@@ -129,17 +127,7 @@ export class InferenceAuth {
     return createHash('sha256').update(value).digest('hex');
   }
   private isAllowedAudience(requestedOrigin: string): boolean {
-    if (this.audiences.includes(requestedOrigin)) return true;
-    if (this.allowPagesPreview) {
-      try {
-        const url = new URL(requestedOrigin);
-        if (url.origin !== requestedOrigin || url.protocol !== 'https:' || url.port !== '') return false;
-        if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.enbox\.pages\.dev$/i.test(url.hostname)) return true;
-      } catch {
-        return false;
-      }
-    }
-    return false;
+    return this.audiences.includes(requestedOrigin);
   }
   private cookieKey(req: Request) {
     const value = /(?:^|;\s*)enbox_inference_v2=([A-Za-z0-9_-]{43})(?:;|$)/.exec(req.headers.cookie || '')?.[1];

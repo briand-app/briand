@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DwnInterface, DwnPermissionGrant } from '@enbox/agent';
-import { AttachmentProtocol, ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { BackgroundDwnStore } from './background-dwn-store.js';
@@ -265,7 +265,7 @@ test('the approved browser delegate is sealed to the worker without another wall
     assert.equal(
       (
         await runtime.executeBackgroundData(
-          { operation: 'check-access', module: ATTACHMENT_PROTOCOL_URI, access: 'read' },
+          { operation: 'check-access', module: BRIAND_PROTOCOL_URI, access: 'read' },
           Date.now() + 30000,
         )
       ).ready,
@@ -273,7 +273,7 @@ test('the approved browser delegate is sealed to the worker without another wall
     );
     await assert.rejects(
       runtime.executeBackgroundData(
-        { operation: 'check-access', module: ATTACHMENT_PROTOCOL_URI, access: 'delete' },
+        { operation: 'check-access', module: BRIAND_PROTOCOL_URI, access: 'delete' },
         Date.now() + 30000,
       ),
       /permission|access/i,
@@ -657,9 +657,9 @@ test('write-attachment stores encrypted binary images compatible with Attachment
     assert.equal(readBack.attachment?.mimeType, 'image/png');
     assert.deepEqual(Buffer.from(readBack.attachment!.data!, 'base64'), samplePng);
 
-    // Owner's AttachmentProtocol client can also decrypt & read it directly (matching browserAttachments.read).
+    // Owner's BriandProtocol client can also decrypt & read it directly (matching browserAttachments.read).
     const ownerRecord = await f.ownerEnbox
-      .using(AttachmentProtocol)
+      .using(BriandProtocol)
       .records.read('attachment', { from: f.owner.did.uri, filter: { recordId: first.recordId! } });
     assert.ok(ownerRecord);
     const decoded = await ownerRecord.value();

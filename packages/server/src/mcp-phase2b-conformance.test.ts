@@ -1,29 +1,35 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
-import { DwnPermissionGrant } from '@enbox/agent';
+import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { createApp } from './app.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
-import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
+import { BackgroundJobLedger } from './background-jobs.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
 import { resultText } from './mcp/presentation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { until } from './test-support/background-workspace-harness.js';
-import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
+import { startHttpServer } from './test-support/http-test-harness.js';
+import {
+  completeBrowserOAuthFlow,
+  DEFAULT_TEST_ORIGIN,
+  postMcpRpc,
+  registerTestDcrClient,
+  signInOwnerManagement,
+} from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
 
-test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, injected-clock refresh across restart, durable continuations & selective handoff', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true, canonicalStock: true });
+test('Plan 02 + 06 + 08: real MCP SDK client conformance, 2 registrations, injected-clock refresh across restart, and isolated revocation', async () => {
+  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
   const owner = f.owner.did.uri;
   const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
   const dwn = new BackgroundDwnStore({
@@ -42,6 +48,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     jobRunner: runner,
     close: () => runner.close(),
     evictMachineDelegatedSession: async () => undefined,
+    resolveOwnerEnclaveKey: async () => undefined,
     executeBackgroundData: async (
       _account: string,
       op: BackgroundDataOperation,
@@ -52,7 +59,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
   let clockMs = Date.UTC(2026, 11, 15, 12, 0, 0);
   const oauthDbPath = join(f.dir, 'p2b-oauth.sqlite');
   const oauthMasterKey = 'phase2b-oauth-master-key-at-least-32-bytes';
-  const origin = 'http://127.0.0.1:5173';
+  const origin = DEFAULT_TEST_ORIGIN;
 
   const startServer = () => {
     const issuer = new OAuthIssuer({
@@ -60,6 +67,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       masterKey: oauthMasterKey,
       now: () => clockMs,
       accessTokenTtlSeconds: 300,
+      didResolver: f.harness.agent.did,
     });
     const app = createApp({
       origin,
@@ -76,110 +84,39 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
   const started = await startHttpServer(instance.app);
   let { server, baseUrl } = started;
 
-  const signInOwner = async () => {
-    const delegate = (await f.acquire()).enbox;
-    const signer = await (await delegate.agent.did.get({ didUri: delegate.delegateDid! }))!.getSigner();
-    const management = f.sessionPayload.delegateGrants.find(message => {
-      const grant = DwnPermissionGrant.parse(message);
-      return (
-        grant.scope.interface === 'Records' &&
-        grant.scope.method === 'Write' &&
-        grant.scope.module === WORKSPACE_PROTOCOL_URI
-      );
-    })!;
-    const chal = await (
-      await fetch(`${baseUrl}/api/auth/challenge`, { method: 'POST', headers: { Origin: origin } })
-    ).json();
-    const proof = await syntheticAccountProof(
-      chal,
-      delegate.delegateDid!,
-      { ownerDid: owner, grant: management },
-      data => signer.sign({ data }),
-    );
-    const { token } = (await (
-      await fetch(`${baseUrl}/api/auth/session`, {
-        method: 'POST',
-        headers: { Origin: origin, 'Content-Type': 'application/json' },
-        body: JSON.stringify(proof),
-      })
-    ).json()) as { token: string };
-    return token;
-  };
-
   const enrollOAuthClient = async (
-    mgmtToken: string,
     name: string,
     scopes: string[],
-    memoryScopes = ['fact', 'preference', 'decision', 'constraint', 'session'],
+    memoryScopes: ConnectorMemoryScope[] = ['fact', 'preference', 'decision', 'constraint', 'session'],
   ) => {
-    const dcr = (await (
-      await fetch(`${baseUrl}/oauth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ client_name: name, redirect_uris: ['http://127.0.0.1:9922/cb'] }),
-      })
-    ).json()) as { client_id: string };
-    const verifier = `pkce-${Math.random().toString(36).slice(2)}-${'a'.repeat(40)}`;
-    const tx = (await (
-      await fetch(`${baseUrl}/oauth/authorize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: dcr.client_id,
-          redirect_uri: 'http://127.0.0.1:9922/cb',
-          code_challenge: pkceChallenge(verifier),
-          code_challenge_method: 'S256',
-          resource: `${baseUrl}/mcp`,
-          scope: scopes.join(' '),
-        }),
-      })
-    ).json()) as { transaction_id: string };
-    const pinObj = (await (
-      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
-      })
-    ).json()) as { pin: string };
-    const approved = (await (
-      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
-        method: 'POST',
-        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          pin: pinObj.pin,
-          owner_did: owner,
-          approved_scopes: scopes,
-          allowed_memory_scopes: memoryScopes,
-        }),
-      })
-    ).json()) as { code: string; entry_id: string };
-    const tokRes = await fetch(`${baseUrl}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'authorization_code',
-        code: approved.code,
-        client_id: dcr.client_id,
-        redirect_uri: 'http://127.0.0.1:9922/cb',
-        code_verifier: verifier,
-        resource: `${baseUrl}/mcp`,
-      }),
+    const redirectUri = 'http://127.0.0.1:9922/cb';
+    const clientId = await registerTestDcrClient(baseUrl, name, redirectUri);
+    const enrolled = await completeBrowserOAuthFlow({
+      baseUrl,
+      harness: f.harness,
+      ownerDid: owner,
+      clientId,
+      redirectUri,
+      requestedScope: scopes.join(' '),
+      approvedScopes: scopes,
+      memoryScopes,
     });
-    assert.equal(tokRes.status, 200);
-    const tokens = (await tokRes.json()) as {
-      access_token: string;
-      refresh_token: string;
-      expires_in: number;
-      scope: string;
+    return {
+      clientId,
+      entryId: enrolled.entryId,
+      access_token: enrolled.access_token!,
+      refresh_token: enrolled.refresh_token!,
+      expires_in: enrolled.expires_in!,
+      scope: enrolled.scope!,
     };
-    return { clientId: dcr.client_id, entryId: approved.entry_id, ...tokens };
   };
 
   try {
     await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'collaboration')!, false);
     await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'tasks')!);
-    let mgmtToken = await signInOwner();
 
-    // Two independent registrations for the same owner
-    const regA = await enrollOAuthClient(mgmtToken, 'SDK Client A', [
+    // Two independent registrations for the same owner via browser OAuth + @enbox/connect
+    const regA = await enrollOAuthClient('SDK Client A', [
       'memory:read',
       'memory:propose',
       'conversation:sync',
@@ -188,7 +125,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       'module:prepare',
       'offline_access',
     ]);
-    const regB = await enrollOAuthClient(mgmtToken, 'SDK Client B', ['memory:read', 'module:read', 'offline_access']);
+    const regB = await enrollOAuthClient('SDK Client B', ['memory:read', 'module:read', 'offline_access']);
     assert.equal(regA.expires_in, 300, 'access token lifetime honors short configurable TTL without 30-day floor');
 
     // --- Plan 06: Real @modelcontextprotocol/sdk Client over StreamableHTTPClientTransport ---
@@ -207,13 +144,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
 
     // Duplicate record_prepare after disconnect yields ONE independently decrypted DWN record
     const taskArgs = {
-      items: [
-        {
-          protocol: TASKS_URI,
-          path: 'task',
-          data: { title: 'Renew passport', state: 'todo' },
-        },
-      ],
+      items: [{ protocol: TASKS_URI, path: 'task', data: { title: 'Renew passport', state: 'todo' } }],
       sourceText: 'Add a task to renew passport.',
       idempotencyKey: 'sdk-renew-passport',
     };
@@ -253,7 +184,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     assert.equal(taskRows[0].data.title, 'Renew passport');
 
     // --- Plan 08: Two proposed decisions create ZERO conversation messages & distinguish saved_for_review vs confirmed ---
-    const messagesBefore = (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).length;
+    const messagesBefore = (await instance.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'message')).length;
     const batchProposed = (await sdkClientA2.callTool({
       name: 'memory_propose',
       arguments: {
@@ -273,7 +204,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       () => 'memory jobs finish',
     );
     assert.equal(
-      (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).length,
+      (await instance.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'message')).length,
       messagesBefore,
       'proposed decisions create zero conversation messages',
     );
@@ -295,12 +226,12 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     );
 
     // Owner confirms memory 1 in DWN -> job_status now distinguishes confirmed with citationUrl
-    const memRow1 = (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory')).find(
+    const memRow1 = (await instance.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).find(
       r => r.id === statusBeforeConfirm.structuredContent.memoryId,
     )!;
     await coordinator.executeBackgroundData(owner, {
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'memory',
       operationId: 'confirm-mem-1',
       recordId: memRow1.id,
@@ -348,7 +279,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
         ledger.get(owner, syncThread2.structuredContent.jobId).status === 'succeeded',
       () => 'sync threads finish',
     );
-    const convs = await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'conversation');
+    const convs = await instance.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'conversation');
     assert.equal(convs.length, 2, 'two identically titled threads remain two distinct DWN conversations');
 
     // Replay chunk with duplicate message ID -> zero duplicate message written
@@ -371,121 +302,22 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     );
     const thread1Id = (ledger.get(owner, syncThread1.structuredContent.jobId).result as { conversationId: string })
       .conversationId;
-    const thread1Messages = (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).filter(
+    const thread1Messages = (await instance.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'message')).filter(
       m => m.data.conversationId === thread1Id,
     );
     assert.equal(thread1Messages.length, 2, 'replaying chunk creates zero duplicate messages');
-
-    // --- Plan 05: Durable inputResponses continuation across decline & restart ---
-    const modernMeta = {
-      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-      'io.modelcontextprotocol/clientCapabilities': { elicitation: { url: {} } },
-    };
-    const declineArgs = {
-      items: [
-        {
-          protocol: f.stockBundle.definition.module,
-          path: 'watchlist',
-          data: { name: 'Decline Test' },
-        },
-      ],
-      sourceText: 'Create watchlist Decline Test.',
-      idempotencyKey: 'p05-decline-test',
-    };
-    const elicit1 = (await (
-      await fetch(`${baseUrl}/mcp`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${regA.access_token}`,
-          'Content-Type': 'application/json',
-          'MCP-Protocol-Version': '2026-07-28',
-          'Mcp-Method': 'tools/call',
-          'Mcp-Name': 'record_prepare',
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 30,
-          method: 'tools/call',
-          params: { name: 'record_prepare', arguments: declineArgs, _meta: modernMeta },
-        }),
-      })
-    ).json()) as { result: { resultType: string; inputRequests?: { approve?: { params?: { url?: string } } } } };
-    const declineJobId = new URL(
-      elicit1.result.inputRequests?.approve?.params?.url ?? 'https://briand.app/?job=missing',
-    ).searchParams.get('job');
-    if (elicit1.result.resultType !== 'input_required') {
-      // Wait for job to enter waiting_permission then re-call stateless to capture input_required
-      const jid = (elicit1.result as { structuredContent?: { jobId?: string } }).structuredContent?.jobId!;
-      await until(
-        () => ledger.get(owner, jid).status === 'waiting_permission',
-        () => JSON.stringify(ledger.get(owner, jid)),
-      );
-      const elicitWaiting = (await (
-        await fetch(`${baseUrl}/mcp`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${regA.access_token}`,
-            'Content-Type': 'application/json',
-            'MCP-Protocol-Version': '2026-07-28',
-            'Mcp-Method': 'tools/call',
-            'Mcp-Name': 'record_prepare',
-          },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 31,
-            method: 'tools/call',
-            params: { name: 'record_prepare', arguments: declineArgs, _meta: modernMeta },
-          }),
-        })
-      ).json()) as { result: { resultType: string; inputRequests: { approve: { params: { url: string } } } } };
-      assert.equal(elicitWaiting.result.resultType, 'input_required');
-      const declined = (await (
-        await fetch(`${baseUrl}/mcp`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${regA.access_token}`,
-            'Content-Type': 'application/json',
-            'MCP-Protocol-Version': '2026-07-28',
-            'Mcp-Method': 'tools/call',
-            'Mcp-Name': 'record_prepare',
-          },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 32,
-            method: 'tools/call',
-            params: {
-              name: 'record_prepare',
-              arguments: declineArgs,
-              inputResponses: { approve: { action: 'decline' } },
-              _meta: modernMeta,
-            },
-          }),
-        })
-      ).json()) as { result: { resultType: string; structuredContent: { declinedPrompt: boolean; jobId: string } } };
-      assert.equal(declined.result.resultType, 'complete');
-      assert.equal(declined.result.structuredContent.declinedPrompt, true);
-      assert.equal(
-        ledger.get(owner, jid).status,
-        'waiting_permission',
-        'declining prompt leaves unsettled job visible in Inbox',
-      );
-    } else {
-      assert.ok(declineJobId);
-    }
 
     await sdkClientA2.close();
 
     // --- Plan 02: Advance injected clock past access-token expiry (300s), restart gateway, refresh token & isolate revocation ---
     clockMs += 305_000;
-    const expiredRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${regA.access_token}`,
-        'Content-Type': 'application/json',
-        Connection: 'close',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 40, method: 'ping' }),
-    });
+    const expiredRes = await postMcpRpc(
+      baseUrl,
+      regA.access_token,
+      'ping',
+      {},
+      { id: 40, headers: { Connection: 'close' } },
+    );
     assert.equal(expiredRes.status, 401, 'expired short-lived access token rejected after clock advance');
 
     // Simulate gateway restart on the same SQLite DBs and same port so resource indicator stays identical
@@ -501,81 +333,35 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     await new Promise<void>(resolve => server.once('listening', resolve));
     baseUrl = `http://127.0.0.1:${port}`;
 
-    // Client B refreshes cleanly across restart and reads /mcp without interruption
-    const rotBRes = await fetch(`${baseUrl}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({
-        grant_type: 'refresh_token',
-        refresh_token: regB.refresh_token,
-        client_id: regB.clientId,
-        resource: `${baseUrl}/mcp`,
-      }),
-    });
-    assert.equal(rotBRes.status, 200, 'authorized client B refreshes cleanly after gateway restart');
-    const rotB = (await rotBRes.json()) as { access_token: string };
-
-    // Duplicate declined continuation response after restart returns the stored outcome without re-running tool
-    const rotARes = await fetch(`${baseUrl}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'refresh_token',
-        refresh_token: regA.refresh_token,
-        client_id: regA.clientId,
-        resource: `${baseUrl}/mcp`,
-      }),
-    });
-    assert.equal(rotARes.status, 200);
-    const rotA = (await rotARes.json()) as { access_token: string; refresh_token: string };
-    const dupDecline = (await (
-      await fetch(`${baseUrl}/mcp`, {
+    // Both clients refresh cleanly across restart
+    const refreshClient = async (refreshToken: string, clientId: string) => {
+      const res = await fetch(`${baseUrl}/oauth/token`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${rotA.access_token}`,
-          'Content-Type': 'application/json',
-          'MCP-Protocol-Version': '2026-07-28',
-          'Mcp-Method': 'tools/call',
-          'Mcp-Name': 'record_prepare',
-        },
+        headers: { 'Content-Type': 'application/json', Connection: 'close' },
         body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 41,
-          method: 'tools/call',
-          params: {
-            name: 'record_prepare',
-            arguments: declineArgs,
-            inputResponses: { approve: { action: 'decline' } },
-            _meta: modernMeta,
-          },
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken,
+          client_id: clientId,
+          resource: `${baseUrl}/mcp`,
         }),
-      })
-    ).json()) as { result: { structuredContent: { declinedPrompt: boolean } } };
-    assert.equal(
-      dupDecline.result.structuredContent.declinedPrompt,
-      true,
-      'durable continuation persists across restart',
-    );
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()) as { access_token: string; refresh_token: string };
+    };
+    const rotB = await refreshClient(regB.refresh_token, regB.clientId);
+    const rotA = await refreshClient(regA.refresh_token, regA.clientId);
 
     // Revoking regA blocks regA immediately without disrupting regB
-    mgmtToken = await signInOwner();
+    const mgmtToken = await signInOwnerManagement(baseUrl, f, origin);
     const revokeA = await fetch(`${baseUrl}/api/connectors/${encodeURIComponent(regA.entryId)}/revoke`, {
       method: 'POST',
       headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
       body: '{}',
     });
     assert.equal(revokeA.status, 200, await revokeA.clone().text());
-    const revokedMcpA = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${rotA.access_token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'ping' }),
-    });
+    const revokedMcpA = await postMcpRpc(baseUrl, rotA.access_token, 'ping', {}, { id: 42 });
     assert.equal(revokedMcpA.status, 401, 'revoked registration A is blocked immediately');
-    const activeMcpB = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${rotB.access_token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 43, method: 'ping' }),
-    });
+    const activeMcpB = await postMcpRpc(baseUrl, rotB.access_token, 'ping', {}, { id: 43 });
     assert.equal(activeMcpB.status, 200, 'registration B keeps working uninterrupted after revoking A');
   } finally {
     const closeFinal = new Promise<void>(resolve => server.close(() => resolve()));

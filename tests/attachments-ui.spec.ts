@@ -1,7 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi } from './background-api-mock';
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
 async function fixture(page: Page, options: { loseFirstUpload?: boolean; connected?: boolean } = {}) {
   await mockBrowserData(page, { connected: options.connected });
@@ -29,10 +29,7 @@ export const browserAttachments={
     });
   });
   await page.route(
-    url =>
-      url.pathname.startsWith('/api/') ||
-      url.pathname.startsWith('/__dwn-test/') ||
-      url.pathname.startsWith('/__attachment-test/'),
+    url => url.pathname.startsWith('/__attachment-test/'),
     async route => {
       const request = route.request(),
         path = new URL(request.url()).pathname,
@@ -41,15 +38,6 @@ export const browserAttachments={
       requests.push({ path, body, method });
       const json = (data: unknown, status = 200) =>
         route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-      if (path === '/api/status')
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-        });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
       if (path === '/__attachment-test/access') return json({ allowed });
       if (path === '/__attachment-test/enable') {
         allowed = true;
@@ -86,47 +74,31 @@ export const browserAttachments={
         files.delete(path.split('/').pop()!);
         return json({ ok: true });
       }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      return json({ error: 'Unexpected endpoint ' + path }, 500);
+    },
+  );
+  await mockStandardApiRoutes(page, records, {
+    requests,
+    onRoute: async ({ route, path, body, json }) => {
       if (path === '/__dwn-test/wallet/connect') {
-        allowed ||= body.modules.includes(ATTACHMENT_PROTOCOL_URI);
-        return json({ ok: true });
+        allowed ||= body.modules.includes(BRIAND_PROTOCOL_URI);
+        await json({ ok: true });
+        return true;
       }
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (recordPath) {
-        const [, type, id] = recordPath;
-        const collection = records[type];
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const record = { ...body.data, id: type + '-' + (collection.length + 1) };
-          collection.push(record);
-          return json({ record });
-        }
-        if (method === 'PATCH') {
-          const record = collection.find(item => item.id === id);
-          Object.assign(record, body.changes);
-          return json({ record });
-        }
+      if (path === '/api/inference/memory') {
+        await json({ content: '{"memories":[]}', usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
+        return true;
       }
-      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (history) {
-        const [, id, kind] = history;
-        return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
-        });
-      }
-      if (path === '/api/inference/memory')
-        return json({ content: '{"memories":[]}', usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
-      if (path === '/api/inference/attachment')
-        return json({
+      if (path === '/api/inference/attachment') {
+        await json({
           status: 'ready',
           text: 'The image contains a small shape.',
           coverage: 'One image was inspected; fine details may be omitted.',
           model: 'test/media',
           usage: { promptTokens: 2, completionTokens: 3, totalTokens: 5 },
         });
+        return true;
+      }
       if (path === '/api/inference') {
         const result = {
           content: 'I reviewed the available attachment context.',
@@ -140,7 +112,7 @@ export const browserAttachments={
           durationMs: 1,
           finishReason: 'stop',
         };
-        return route.fulfill({
+        await route.fulfill({
           contentType: 'application/x-ndjson',
           body:
             JSON.stringify({ type: 'delta', content: result.content }) +
@@ -148,10 +120,14 @@ export const browserAttachments={
             JSON.stringify({ type: 'done', result }) +
             '\n',
         });
+        return true;
       }
-      return json({ error: 'Unexpected endpoint ' + path }, 500);
+      return false;
     },
-  );
+    onUnmatched: async ({ path, json }) => {
+      await json({ error: 'Unexpected endpoint ' + path }, 500);
+    },
+  });
   await mockBackgroundApi(page, records, {
     requests,
     answer: 'I reviewed the available attachment context.',
@@ -170,7 +146,7 @@ export const browserAttachments={
       }),
   });
   await page.route('**/api/background/session*', route =>
-    route.fulfill({ json: { ready: true, modules: allowed ? [ATTACHMENT_PROTOCOL_URI] : [] } }),
+    route.fulfill({ json: { ready: true, modules: allowed ? [BRIAND_PROTOCOL_URI] : [] } }),
   );
   await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: allowed } }));
   return { files, records, requests };
@@ -477,7 +453,7 @@ test('ReviewRequest validates 0-byte and 16 MiB file limits before wallet access
     return route.fulfill({ json: { protocol: mod, records: [] } });
   });
   await page.route('**/api/background/session*', route =>
-    route.fulfill({ json: { ready: true, modules: [billUri, filesUri, ATTACHMENT_PROTOCOL_URI] } }),
+    route.fulfill({ json: { ready: true, modules: [billUri, filesUri, BRIAND_PROTOCOL_URI] } }),
   );
   await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
   await page.goto('/?view=activity');

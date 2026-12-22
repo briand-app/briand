@@ -135,14 +135,16 @@ test('completion and downstream work commit atomically, and conflicting follow-u
     const lease = f.ledger.claim(5000)!;
     const { ownerDid: _, ...followup } = request('capture');
     assert.throws(
-      () => f.ledger.complete(lease, { saved: true }, [{ ...followup, kind: 'apps.suggest' }]),
+      () => f.ledger.complete(lease, { saved: true }, [{ ...followup, kind: 'memory.propose' }]),
       /different work/,
     );
     assert.equal(f.ledger.get(alice, first.id).status, 'running');
-    f.ledger.complete(lease, { saved: true }, [{ ...followup, idempotencyKey: 'after-capture', kind: 'apps.suggest' }]);
+    f.ledger.complete(lease, { saved: true }, [
+      { ...followup, idempotencyKey: 'after-capture', kind: 'memory.propose' },
+    ]);
     assert.equal(f.ledger.get(alice, first.id).status, 'succeeded');
     const next = f.ledger.claim(5000)!;
-    assert.equal(next.job.kind, 'apps.suggest');
+    assert.equal(next.job.kind, 'memory.propose');
     assert.equal(f.ledger.list(alice).length, 2);
   } finally {
     await f.close();
@@ -157,7 +159,7 @@ test('recurring jobs are enqueued exactly once per occurrence across queue conne
     f.ledger.upsertSchedule({
       ownerDid: alice,
       id: 'watchlist-refresh',
-      kind: 'apps.refresh',
+      kind: 'routine.run',
       title: 'Refresh watchlist',
       input: { appId: 'watchlist' },
       intervalMs: 60_000,
@@ -168,7 +170,7 @@ test('recurring jobs are enqueued exactly once per occurrence across queue conne
         other.upsertSchedule({
           ownerDid: bob,
           id: 'watchlist-refresh',
-          kind: 'apps.refresh',
+          kind: 'routine.run',
           title: 'Steal schedule',
           input: {},
           intervalMs: 60_000,
@@ -351,8 +353,8 @@ test('dependent work survives a full account queue without blocking parent compl
       lease,
       { saved: true },
       [1, 2].map(index => ({
-        kind: 'apps.suggest' as const,
-        title: 'Suggest apps',
+        kind: 'memory.propose' as const,
+        title: 'Propose memory',
         input: { modules: [] },
         idempotencyKey: `child-${index}`,
         origin: { channel: 'mcp' as const, actorId: 'connector-to-revoke' },

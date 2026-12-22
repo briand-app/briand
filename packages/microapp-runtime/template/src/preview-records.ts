@@ -1,6 +1,3 @@
-import { prepareForwardCompatiblePatch } from './record-normalize';
-
-export type RecordPath = { path: string; parentPath?: string; parentModule?: string; immutable: boolean };
 export type PreviewRow = {
   id: string;
   data: Record<string, any>;
@@ -11,6 +8,16 @@ export type PreviewRow = {
   updatedAt: string;
 };
 export type PreviewFixtures = Record<string, PreviewRow[]>;
+
+type RecordPath = { path: string; parentPath?: string; parentModule?: string; immutable: boolean };
+
+type PreviewWrite = {
+  module: string;
+  path: string;
+  data: Record<string, unknown>;
+  parentContextId?: string;
+  recordId?: string;
+};
 
 const BASE32_LOWER_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 
@@ -31,7 +38,7 @@ function encodeBase32Lower(bytes: Uint8Array): string {
 }
 
 /** Generate a valid random base32lower CIDv1 (dag-cbor + sha2-256, `bafyrei...`) for demo mutations. */
-export function randomRecordCid(): string {
+function randomRecordCid(): string {
   const cidBytes = new Uint8Array(36);
   cidBytes[0] = 0x01; // CIDv1
   cidBytes[1] = 0x71; // dag-cbor
@@ -77,17 +84,6 @@ export function previewRows(
   return { records: rows.filter(row => row.parentContextId === parentContextId).map(row => structuredClone(row)) };
 }
 
-export type PreviewWrite = {
-  module: string;
-  path: string;
-  data: Record<string, unknown>;
-  parentContextId?: string;
-  recordId?: string;
-  expectedDataCid?: string;
-  schema?: Record<string, unknown>;
-  schemas?: Record<string, Record<string, unknown>>;
-};
-
 export function writePreviewRecord(
   fixtures: PreviewFixtures,
   method: 'records.create' | 'records.update',
@@ -101,14 +97,7 @@ export function writePreviewRecord(
     const index = rows.findIndex(item => item.id === args.recordId);
     const row = index >= 0 ? rows[index] : undefined;
     if (!row) throw new Error('Record not found.');
-    if (args.expectedDataCid && row.dataCid !== args.expectedDataCid) {
-      throw new Error('This record changed. Refresh before editing it.');
-    }
-    const nextData = args.schema
-      ? prepareForwardCompatiblePatch(row.data, args.data, args.schema, args.schemas, { mode: 'replace', nowIso: now })
-          .toWrite
-      : structuredClone(args.data);
-    rows[index] = { ...row, data: structuredClone(nextData), dataCid: randomRecordCid(), updatedAt: now };
+    rows[index] = { ...row, data: structuredClone(args.data), dataCid: randomRecordCid(), updatedAt: now };
     return { saved: true, recordId: row.id, contextId: row.contextId, demo: true };
   }
   const parentContextId = createParent(path, args.parentContextId);
@@ -137,23 +126,11 @@ export function deletePreviewRecord(
   module: string,
   path: RecordPath,
   recordId: string,
-  prune = false,
 ): { deleted: boolean; recordId: string; demo: true } {
   const key = `${module}#${path.path}`;
   const rows = fixtures[key] ?? [];
   const index = rows.findIndex(item => item.id === recordId);
   if (index < 0) throw new Error('Record not found.');
-  const [removed] = rows.splice(index, 1);
-  if (prune && removed?.contextId) {
-    const prefix = `${removed.contextId}/`;
-    for (const [otherKey, otherRows] of Object.entries(fixtures)) {
-      fixtures[otherKey] = otherRows.filter(
-        row =>
-          row.contextId !== removed.contextId &&
-          !row.contextId?.startsWith(prefix) &&
-          !row.parentContextId?.startsWith(removed.contextId!),
-      );
-    }
-  }
+  rows.splice(index, 1);
   return { deleted: true, recordId, demo: true };
 }

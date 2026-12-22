@@ -1,8 +1,3 @@
-import { lookup as nodeDnsLookup } from 'node:dns/promises';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
-import { isIP } from 'node:net';
-import { Readable } from 'node:stream';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import { createDidDhtMethod, DidDht, DidJwk, UniversalResolver, type DidDhtNetworkConfig } from '@enbox/dids';
 import type {
@@ -13,7 +8,13 @@ import type {
 } from '@briand/shared/account-overview';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { DEFAULT_DWN_ENDPOINTS, resolveOwnerDwnEndpoints } from './dwn-endpoints.js';
-import { isBlockedEgressIp, type DnsLookupAllFn } from './egress-guard.js';
+import {
+  defaultDnsLookupAll,
+  pinnedHttpsRequest,
+  resolveSafeAddress,
+  type DnsLookupAllFn,
+  type DnsResolvedAddress,
+} from './egress-guard.js';
 import type { EntitlementLedger } from './entitlement-ledger.js';
 import type { UsageLedger } from './usage-ledger.js';
 
@@ -82,36 +83,16 @@ function toOriginOrFallback(url: string | undefined, fallback: string): string {
   }
 }
 
-async function defaultDnsLookupAll(hostname: string): Promise<readonly { address: string; family: 4 | 6 }[]> {
-  const rows = await nodeDnsLookup(hostname, { all: true });
-  return rows.map(row => ({ address: row.address, family: row.family === 6 ? 6 : 4 }));
-}
-
 async function resolvePinnedAddress(
   endpoint: string,
   allowLoopback: boolean,
   dnsLookup: DnsLookupAllFn,
-): Promise<{ address: string; family: 4 | 6 } | null> {
-  let hostname: string;
-  let protocol: string;
+): Promise<DnsResolvedAddress | null> {
   try {
-    const parsed = new URL(endpoint);
-    hostname = parsed.hostname.replace(/^\[(.*)\]$/, '$1');
-    protocol = parsed.protocol;
+    return await resolveSafeAddress(endpoint, { allowLoopback, dnsLookup });
   } catch {
     return null;
   }
-  if (!hostname) return null;
-  if (protocol !== 'https:' && !(allowLoopback && protocol === 'http:')) return null;
-  const literalFamily = isIP(hostname);
-  const addresses = literalFamily
-    ? [{ address: hostname, family: (literalFamily === 6 ? 6 : 4) as 4 | 6 }]
-    : await dnsLookup(hostname).catch(() => [] as readonly { address: string; family: 4 | 6 }[]);
-  if (!addresses.length) return null;
-  if (addresses.some(entry => isBlockedEgressIp(entry.address, allowLoopback))) {
-    return null;
-  }
-  return addresses[0];
 }
 
 async function readBoundedJson(response: Response, maxBytes = MAX_PROBE_BYTES): Promise<unknown> {
@@ -142,65 +123,12 @@ async function readBoundedJson(response: Response, maxBytes = MAX_PROBE_BYTES): 
   }
 }
 
-function pinnedRequest(
-  urlString: string,
-  address: { address: string; family: 4 | 6 },
-  init: { method?: string; headers?: Record<string, string>; signal?: AbortSignal },
-): Promise<Response> {
-  return new Promise((resolve, reject) => {
-    const url = new URL(urlString);
-    const hostname = url.hostname.replace(/^\[|\]$/g, '');
-    const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
-    const req = send(
-      {
-        hostname,
-        port: url.port || (url.protocol === 'https:' ? 443 : 80),
-        path: `${url.pathname}${url.search}`,
-        method: init.method ?? 'GET',
-        headers: init.headers,
-        ...(isIP(hostname) ? {} : { servername: hostname }),
-        signal: init.signal,
-        lookup: (_host, opts, callback) => {
-          if (typeof opts === 'object' && opts.all) {
-            (callback as (err: NodeJS.ErrnoException | null, addrs: { address: string; family: number }[]) => void)(
-              null,
-              [address],
-            );
-          } else {
-            callback(null, address.address, address.family);
-          }
-        },
-      },
-      res => {
-        const headers = new Headers();
-        for (let i = 0; i < res.rawHeaders.length; i += 2) {
-          headers.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
-        }
-        const status = res.statusCode ?? 502;
-        if (status >= 300 && status < 400) {
-          res.resume();
-          reject(new Error('Redirects are not followed.'));
-          return;
-        }
-        if ([204, 205, 304].includes(status)) {
-          res.resume();
-          resolve(new Response(null, { status, headers }));
-          return;
-        }
-        resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }));
-      },
-    );
-    req.once('error', reject);
-    req.end();
-  });
-}
-
 async function safeProbeFetch(
   urlString: string,
   init: { method?: string; headers?: Record<string, string>; signal?: AbortSignal },
   opts: {
     customFetch?: typeof fetch;
-    pinnedAddress?: { address: string; family: 4 | 6 };
+    pinnedAddress?: DnsResolvedAddress;
   },
 ): Promise<Response> {
   if (opts.customFetch) {
@@ -212,7 +140,7 @@ async function safeProbeFetch(
     });
   }
   if (opts.pinnedAddress) {
-    return await pinnedRequest(urlString, opts.pinnedAddress, init);
+    return await pinnedHttpsRequest(urlString, opts.pinnedAddress, { ...init, rejectRedirects: true });
   }
   return await fetch(urlString, {
     method: init.method ?? 'GET',

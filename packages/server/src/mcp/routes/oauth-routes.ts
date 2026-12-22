@@ -1,20 +1,13 @@
-import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import { TurnError } from '../../http-error.js';
-import { InferenceAuthenticationError, type InferenceAuth } from '../../inference-auth.js';
+import { InferenceAuthenticationError } from '../../inference-auth.js';
 import { OAuthEnrollmentError } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
 import { createWalletConnectRoutes } from '../../wallet-oauth/wallet-connect-routes.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { mountOAuthBrowserAuthorizeRoutes } from './oauth-browser-authorize.js';
 import type { RemoteMcpRouterOptions } from './registry.js';
-import {
-  extractConsentScopeInputs,
-  formatRegisteredClient,
-  type McpHttpContext,
-  parseScopeListInput,
-  resolveSafeBaseUrl,
-} from './shared.js';
+import { formatRegisteredClient, type McpHttpContext, resolveSafeBaseUrl } from './shared.js';
 
 const OAUTH_CORS_PATHS = ['/jwks', '/revoke', '/register', '/token'];
 
@@ -117,141 +110,6 @@ function registerOAuthClientAndJwksRoutes(oauthRouter: Router, oauthIssuer: OAut
   });
 }
 
-function registerProgrammaticAuthorizeRoutes(
-  oauthRouter: Router,
-  auth: InferenceAuth,
-  oauthIssuer: OAuthIssuer,
-  http: McpHttpContext,
-): void {
-  // Programmatic enrollment initiation (never accepts caller-chosen PIN)
-  oauthRouter.post('/authorize', async (req, res, next) => {
-    try {
-      http.checkMcpRateLimit(`authz:${req.ip || 'unknown'}`, 60);
-      const body = (req.body || {}) as Record<string, unknown>;
-      let rawClientId = String(body.client_id || '').trim();
-      if (rawClientId.startsWith('https://') && !oauthIssuer.connectController.getClient(rawClientId)) {
-        const cimd = await oauthIssuer.connectController.registerCimdClient(rawClientId);
-        rawClientId = cimd.clientId;
-      }
-      const tx = oauthIssuer.connectController.startEnrollmentTransaction({
-        clientId: rawClientId,
-        redirectUri: String(body.redirect_uri || ''),
-        codeChallenge: String(body.code_challenge || ''),
-        codeChallengeMethod: String(body.code_challenge_method || ''),
-        resource: String(body.resource || ''),
-        state: typeof body.state === 'string' ? body.state : undefined,
-        requestedScopes: parseScopeListInput(body.scope ?? body.scopes),
-      });
-      res.status(201).json({
-        transaction_id: tx.transactionId,
-        client_id: tx.clientId,
-        display_name: tx.displayName,
-        verified_origin: tx.verifiedOrigin ?? null,
-        max_pin_attempts: tx.maxPinAttempts,
-        expires_at: tx.expiresAt,
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // Browser-authenticated retrieval of the server-generated 4-digit enrollment PIN
-  oauthRouter.get('/authorize/:transactionId/challenge', async (req, res, next) => {
-    try {
-      http.assertBrowserOrigin(req);
-      http.checkMcpRateLimit(`challenge:${req.ip || 'unknown'}`, 60);
-      const callerOwnerDid = await auth.requireManagement(req, { fresh: true });
-      const { transaction, pin } = oauthIssuer.connectController.readChallengeForAuthenticatedOwner(
-        String(req.params.transactionId || ''),
-        callerOwnerDid,
-      );
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        transaction_id: transaction.transactionId,
-        pin,
-        client_id: transaction.clientId,
-        display_name: transaction.displayName,
-        verified_origin: transaction.verifiedOrigin ?? null,
-        expires_at: transaction.expiresAt,
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // Cryptographically authenticated enrollment approval (requires verified claim_token OR authenticated management browser session)
-  oauthRouter.post('/authorize/:transactionId/approve', async (req, res, next) => {
-    try {
-      http.checkMcpRateLimit(`approve:${req.ip || 'unknown'}`, 30);
-      const body = (req.body || {}) as Record<string, unknown>;
-      const enrollmentTxId = String(req.params.transactionId || '');
-      const { rawApprovedScopes: approvedScopes } = extractConsentScopeInputs(body);
-
-      // Path 1: Verified @enbox/connect claim_token + wallet_transaction_id
-      if (
-        typeof body.claim_token === 'string' &&
-        body.claim_token.trim() &&
-        typeof body.wallet_transaction_id === 'string' &&
-        body.wallet_transaction_id.trim()
-      ) {
-        const claimedApproval = await oauthIssuer.approveEnrollmentWithClaimToken({
-          enrollmentTransactionId: enrollmentTxId,
-          walletTransactionId: body.wallet_transaction_id.trim(),
-          claimToken: body.claim_token.trim(),
-          allowedProtocols: Array.isArray(body.allowed_protocols) ? body.allowed_protocols.map(String) : undefined,
-          allowedMemoryScopes: Array.isArray(body.allowed_memory_scopes)
-            ? (body.allowed_memory_scopes.map(String) as ConnectorMemoryScope[])
-            : undefined,
-          ...(approvedScopes !== undefined ? { approvedScopes } : {}),
-        });
-        return res.json({
-          code: claimedApproval.code,
-          redirect_uri: claimedApproval.redirectUri,
-          state: claimedApproval.state ?? null,
-          entry_id: claimedApproval.connectorEntry.entryId,
-          spiffe_id: claimedApproval.connectorEntry.spiffeId,
-          grant_generation: claimedApproval.connectorEntry.grantGeneration,
-        });
-      }
-
-      // Path 2: Authenticated browser management session proving ownership of ownerDid
-      http.assertBrowserOrigin(req);
-      const authenticatedDid = await auth.requireManagement(req, { fresh: true });
-      const suppliedOwnerDid =
-        typeof body.owner_did === 'string' && body.owner_did.trim() ? body.owner_did.trim() : authenticatedDid;
-      if (suppliedOwnerDid !== authenticatedDid) {
-        throw new OAuthEnrollmentError('owner_did does not match authenticated browser session.', 403, 'access_denied');
-      }
-
-      const approved = await oauthIssuer.approveEnrollmentAndIssueCode({
-        transactionId: enrollmentTxId,
-        pin: String(body.pin || ''),
-        ownerDid: authenticatedDid,
-        allowedProtocols: Array.isArray(body.allowed_protocols) ? body.allowed_protocols.map(String) : undefined,
-        allowedMemoryScopes: Array.isArray(body.allowed_memory_scopes)
-          ? (body.allowed_memory_scopes.map(String) as ConnectorMemoryScope[])
-          : undefined,
-        ...(approvedScopes !== undefined ? { approvedScopes } : {}),
-        delegatedGrant:
-          body.delegated_grant && typeof body.delegated_grant === 'object'
-            ? (body.delegated_grant as Record<string, unknown>)
-            : undefined,
-      });
-
-      return res.json({
-        code: approved.code,
-        redirect_uri: approved.redirectUri,
-        state: approved.state ?? null,
-        entry_id: approved.connectorEntry.entryId,
-        spiffe_id: approved.connectorEntry.spiffeId,
-        grant_generation: approved.connectorEntry.grantGeneration,
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-}
-
 function registerTokenAndErrorRoutes(oauthRouter: Router, oauthIssuer: OAuthIssuer, http: McpHttpContext): void {
   oauthRouter.post('/token', async (req, res, next) => {
     try {
@@ -335,7 +193,6 @@ export function mountOAuthRoutes(app: express.Express, options: RemoteMcpRouterO
 
   registerOAuthClientAndJwksRoutes(oauthRouter, oauthIssuer, http);
   mountOAuthBrowserAuthorizeRoutes(oauthRouter, { auth, oauthIssuer, http });
-  registerProgrammaticAuthorizeRoutes(oauthRouter, auth, oauthIssuer, http);
   registerTokenAndErrorRoutes(oauthRouter, oauthIssuer, http);
 
   app.use('/oauth', oauthRouter);

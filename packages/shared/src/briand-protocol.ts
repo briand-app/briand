@@ -2,7 +2,6 @@ import { defineApplicationManifest, defineModule, recordCodecs } from '@enbox/ap
 import { MAX_ATTACHMENT_BYTES } from './attachments.js';
 
 export const BRIAND_PROTOCOL_URI = 'https://briand.app/modules/briand/v1';
-export const APP_CACHE_PROTOCOL_URI = 'https://briand.app/modules/app-cache/v1';
 
 export type RecordType = 'conversation' | 'message' | 'memory' | 'trace' | 'feedback';
 export type JsonData = { [key: string]: unknown };
@@ -120,11 +119,6 @@ export const BriandProtocol = defineModule({
         dataFormats: ['application/json'],
         encryptionRequired: true,
       },
-      appSuggestion: {
-        schema: 'https://briand.app/schemas/app-suggestion/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
     },
     structure: {
       conversation: { $size: { max: 65_536 } },
@@ -164,7 +158,6 @@ export const BriandProtocol = defineModule({
       receipt: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
       app: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
       appVersion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-      appSuggestion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
     },
   } as const,
   codecs: {
@@ -184,29 +177,6 @@ export const BriandProtocol = defineModule({
     receipt: recordCodecs.json<Record<string, unknown>>(),
     app: recordCodecs.json<Record<string, unknown>>(),
     appVersion: recordCodecs.json<Record<string, unknown>>(),
-    appSuggestion: recordCodecs.json<Record<string, unknown>>(),
-  },
-});
-
-/** Separate encrypted cache module so standalone micro-dapps with external data
- * sources never request access to the user's private Briand conversations/traces. */
-export const AppCacheProtocol = defineModule({
-  definition: {
-    module: APP_CACHE_PROTOCOL_URI,
-    published: false,
-    types: {
-      cache: {
-        schema: 'https://briand.app/schemas/app-cache/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-    },
-    structure: {
-      cache: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-    },
-  } as const,
-  codecs: {
-    cache: recordCodecs.json<Record<string, unknown>>(),
   },
 });
 

@@ -1,11 +1,11 @@
 import { type Dispatch, type FormEvent, type SetStateAction, useCallback, useEffect, useState } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { isPlatformModule } from '@briand/shared/module-directory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { Check, ExternalLink, LoaderCircle, Wallet } from 'lucide-react';
 import { gatewayApi } from '../approval-service.js';
-import { errorText } from '../shared/ui';
+import { VerificationSymbols, errorText } from '../shared/ui';
 import {
   CONNECTOR_CAPABILITY_OPTIONS,
   CONNECTOR_MEMORY_KIND_OPTIONS,
@@ -36,41 +36,7 @@ function EnrollChallengeView({ challenge, symbols, ready, busy, onSubmit, onCanc
       <a href={challenge.walletUri} target="_blank" rel="noopener noreferrer" className="button secondary">
         <ExternalLink size={14} /> Open Enbox Wallet
       </a>
-      {symbols && (
-        <ul
-          className="verify-symbols"
-          aria-label="Verification symbols"
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(3, minmax(84px, 1fr))',
-            gap: '0.6rem',
-            listStyle: 'none',
-            padding: 0,
-            margin: '0.25rem 0',
-          }}
-        >
-          {symbols.map(symbol => (
-            <li
-              key={symbol.id}
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                gap: '0.2rem',
-                padding: '0.65rem 0.5rem',
-                borderRadius: '10px',
-                border: '1px solid var(--line-strong, #dcd2c0)',
-                background: 'var(--surface-2, #f6f1e7)',
-              }}
-            >
-              <span aria-hidden="true" style={{ fontSize: '1.6rem', lineHeight: 1.1 }}>
-                {symbol.emoji}
-              </span>
-              <span style={{ fontSize: '0.82rem', fontWeight: 650 }}>{symbol.label}</span>
-            </li>
-          ))}
-        </ul>
-      )}
+      {symbols && <VerificationSymbols symbols={symbols} />}
       <div className="card-actions">
         <button type="submit" className="button primary" disabled={busy || !ready}>
           {busy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />} Complete connection
@@ -267,7 +233,7 @@ export function ConnectorEnrollForm({
         body: JSON.stringify({
           clientId: enrollClientId.trim(),
           displayName: enrollDisplayName.trim() || enrollClientId.trim(),
-          allowedProtocols: [ASSISTANT_PROTOCOL_URI, ...enrollModules],
+          allowedProtocols: [BRIAND_PROTOCOL_URI, ...enrollModules],
           allowedMemoryScopes: enrollMemoryScopes,
           grantedScopes: enrollScopes,
         }),

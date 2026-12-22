@@ -16,19 +16,13 @@ import type {
   BackgroundDataRecord,
   BackgroundDataResult,
 } from '@briand/shared/background-data';
-import {
-  canonicalJson,
-  isRecord,
-  orderBySchema,
-  protocolPaths,
-  type ProtocolBundle,
-} from '@briand/shared/record-schema';
-import { hasCurrentModuleGrants } from './mcp/delegated-dwn-store.js';
+import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { hasCurrentModuleGrants } from './mcp/stores/index.js';
 import { isCrdtDeltaPath } from './mcp/record-cursor.js';
 import { readSessionSnapshotsFromEnbox } from './mcp/session-reader.js';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import { validateImportedSchema } from './schema-validation.js';
-import { AttachmentProtocol, ATTACHMENT_PROTOCOL_URI, attachmentCodec } from '@briand/shared/attachment-protocol';
+import { BriandProtocol, BRIAND_PROTOCOL_URI, attachmentCodec } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, type PortableFileRef } from '@briand/shared/files-protocol';
 import {
   classifyNotebookWriteResult,
@@ -193,14 +187,14 @@ export class BackgroundDwnStore {
   ): Promise<BackgroundDataResult> {
     if (op.operation === 'status') return { ready: true, modules: [...allowedModules] };
     if (op.operation === 'attachment') {
-      if (!allowedModules.includes(ATTACHMENT_PROTOCOL_URI))
+      if (!allowedModules.includes(BRIAND_PROTOCOL_URI))
         throw new BackgroundDwnError(
           'Authorize attachment access for background analysis.',
           'BACKGROUND_PERMISSION_REQUIRED',
           403,
         );
       const record = await enbox
-        .using(AttachmentProtocol)
+        .using(BriandProtocol)
         .records.read('attachment', { from: enbox.connectedDid, filter: { recordId: op.recordId } });
       if (!record) throw new BackgroundDwnError('Attachment not found.', 'ATTACHMENT_NOT_FOUND', 404);
       const file = await record.value();
@@ -238,7 +232,7 @@ export class BackgroundDwnStore {
       return { attachment: { ...base, data: Buffer.from(await file.blob.arrayBuffer()).toString('base64') } };
     }
     if (op.operation === 'write-attachment') {
-      if (!allowedModules.includes(ATTACHMENT_PROTOCOL_URI))
+      if (!allowedModules.includes(BRIAND_PROTOCOL_URI))
         throw new BackgroundDwnError(
           'Authorize attachment access in your wallet.',
           'BACKGROUND_PERMISSION_REQUIRED',
@@ -264,7 +258,7 @@ export class BackgroundDwnStore {
           422,
         );
       }
-      const bundle = internalWorkspaceBundle(ATTACHMENT_PROTOCOL_URI);
+      const bundle = internalWorkspaceBundle(BRIAND_PROTOCOL_URI);
       if (!bundle)
         throw new BackgroundDwnError(
           'Attachment workspace protocol definition is unavailable.',
@@ -295,7 +289,7 @@ export class BackgroundDwnStore {
       let mediaType: string;
       let bytes: Buffer;
       if (op.operation === 'promote-attachment-to-file') {
-        if (!allowedModules.includes(ATTACHMENT_PROTOCOL_URI)) {
+        if (!allowedModules.includes(BRIAND_PROTOCOL_URI)) {
           throw new BackgroundDwnError(
             'Authorize attachment access to copy this file.',
             'BACKGROUND_PERMISSION_REQUIRED',
@@ -303,7 +297,7 @@ export class BackgroundDwnStore {
           );
         }
         const record = await enbox
-          .using(AttachmentProtocol)
+          .using(BriandProtocol)
           .records.read('attachment', { from: enbox.connectedDid, filter: { recordId: op.attachmentRecordId } });
         if (!record) throw new BackgroundDwnError('Attachment not found.', 'ATTACHMENT_NOT_FOUND', 404);
         const att = await record.value();
@@ -494,7 +488,7 @@ export class BackgroundDwnStore {
         return {};
       }
       return {
-        record: await this.decodeRecordEnvelope(record, bundle, op.module, resolvedPath, pathDesc.schema),
+        record: await this.decodeRecordEnvelope(record, op.module, resolvedPath),
       };
     }
     const path = protocolPaths(bundle).find(path => path.path === op.path);
@@ -528,7 +522,7 @@ export class BackgroundDwnStore {
       if (result.status.code !== 200) throw this.remoteError(result.status.code);
       const records: BackgroundDataRecord[] = [];
       for (const record of result.records ?? []) {
-        records.push(await this.decodeRecordEnvelope(record, bundle, op.module, op.path, path.schema));
+        records.push(await this.decodeRecordEnvelope(record, op.module, op.path));
       }
       return { records, ...(result.cursor ? { cursor: result.cursor } : {}) };
     }
@@ -588,22 +582,10 @@ export class BackgroundDwnStore {
       parentId?: string;
       data: { json: () => Promise<unknown> };
     },
-    bundle: ProtocolBundle,
     module: string,
     path: string,
-    schema: Parameters<typeof orderBySchema>[0],
   ): Promise<BackgroundDataRecord> {
-    let data = await record.data.json();
-    if (bundle.storage === 'broker-catalog-v1') {
-      if (
-        !isRecord(data) ||
-        data.schemaVersion !== 1 ||
-        data.inputDigest !== digest(`${bundle.id}\0${JSON.stringify(orderBySchema(schema, data.data))}`)
-      ) {
-        throw new BackgroundDwnError('A stored record failed integrity validation.', 'INVALID_RECORD_ENVELOPE', 422);
-      }
-      data = data.data;
-    }
+    const data = await record.data.json();
     if (!isRecord(data)) {
       throw new BackgroundDwnError('The stored record is not an object.', 'INVALID_RECORD_DATA', 422);
     }
@@ -1056,16 +1038,7 @@ export class BackgroundDwnStore {
             409,
           );
         }
-        const inner = orderBySchema(path.schema, op.data);
-        const data =
-          bundle.storage === 'broker-catalog-v1'
-            ? {
-                schemaVersion: 1,
-                importId: digest(op.operationId).slice(0, 32),
-                inputDigest: digest(`${bundle.id}\0${JSON.stringify(inner)}`),
-                data: inner,
-              }
-            : op.data;
+        const data = op.data;
         const parentContextId =
           op.parentContextId ??
           (previous?.descriptor.parentId ? previous.contextId?.split('/').slice(0, -1).join('/') : undefined);
@@ -1117,7 +1090,7 @@ export class BackgroundDwnStore {
     const committed = await this.executeOutboxWrite({
       enbox,
       bundle,
-      module: ATTACHMENT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'attachment',
       operationId: op.operationId,
       sourceJobId,
@@ -1143,7 +1116,7 @@ export class BackgroundDwnStore {
           messageType: DwnInterface.RecordsWrite,
           store: false,
           messageParams: {
-            module: ATTACHMENT_PROTOCOL_URI,
+            module: BRIAND_PROTOCOL_URI,
             modulePath: 'attachment',
             schema: bundle.definition.types.attachment?.schema,
             dataFormat: encoded.dataFormat,

@@ -10,25 +10,13 @@ import {
   SAVE_CARD_URI,
   UI_CARD_TOOLS,
   createDefaultLocalConnectorEntry,
-} from './mcp/mcp-server.js';
+} from './mcp/server/index.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { extractWidgetScript, MCP_APP_MIME_TYPE } from './mcp/mcp-app-shell.js';
 import { resultText } from './mcp/presentation.js';
 import { MEMORY_CARD_HTML } from './mcp/memory-card.js';
 import { RECORDS_CARD_HTML } from './mcp/records-card.js';
 import { SAVE_CARD_HTML } from './mcp/save-card.js';
-
-function createStubStore() {
-  return {
-    listMemories: async () => [],
-    saveMemory: async () => {
-      throw new Error('unused');
-    },
-    querySessionsPage: async () => ({ sessions: [], hasMore: false, coverage: 'complete' as const }),
-    upsertSession: async () => {
-      throw new Error('unused');
-    },
-  } as any;
-}
 
 test('MCP #5 widgets: tool metadata, 15-tool budget, intact text fallback, and compiled scripts with zero innerHTML', async () => {
   assert.equal(MEMORY_MCP_TOOLS.length, 15, 'keeps the exact 15-tool MCP budget');
@@ -97,7 +85,7 @@ test('MCP #5 widgets: tool metadata, 15-tool budget, intact text fallback, and c
   });
   const remoteServer = new MemoryMcpServer({
     ownerDid: 'did:dht:widget-test-owner',
-    store: createStubStore(),
+    store: new InMemoryMcpStore(),
     connectorEntry: entry,
     siteOrigin: 'https://briand.app',
   });

@@ -4,8 +4,6 @@ import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord, validRecordParent } from '@briand/shared/record-schema';
 import type { CaptureCandidate } from '@briand/shared/workspace-protocol';
 import type { JobExecutionContext } from '../background-job-runner.js';
-import { WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from '../record-requests.js';
-import { buildCandidates } from './extract.js';
 import { parentLabelOf, resolveParentChain, type ParentChainCache } from './links.js';
 import type { CaptureCheckpoint, CaptureHost, CaptureInput } from './types.js';
 
@@ -27,26 +25,10 @@ function dataStringsOf(data: Record<string, unknown>): string {
   return parts.join(' ');
 }
 
-function normalizeTickerWatchlistCandidate(candidate: CaptureCandidate): void {
-  // A ticker filed as a watchlist of its own is a stock on the watchlist.
-  const name = typeof candidate.data.name === 'string' ? candidate.data.name.trim() : '';
-  if (
-    candidate.module === WATCHLIST_MODULE &&
-    candidate.path === 'watchlist' &&
-    Object.keys(candidate.data).length === 1 &&
-    /^\$?[A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,4})?$/.test(name)
-  ) {
-    candidate.path = WATCHLIST_STOCK_PATH;
-    candidate.data = { symbol: name.replace(/^\$/, ''), state: 'watching' };
-    candidate.defaultedFields = ['state'];
-  }
-}
-
 type PlacementDecision =
   | { kind: 'attach-existing'; contextId: string }
   | { kind: 'attach-batch'; candidateId: string }
   | { kind: 'needs-placement' }
-  | { kind: 'await-watchlist-root' }
   | { kind: 'drop' };
 
 function matchParentPool(
@@ -110,29 +92,7 @@ function matchParentPool(
   // No child-specific match: only auto-attach when traversal was complete, there is a single
   // existing parent, and there is no competing batch parent.
   if (!truncated && existingPool.length === 1 && batchPool.length === 0) return toAttach(existingPool[0]);
-  if (
-    !truncated &&
-    existingPool.length === 0 &&
-    batchPool.length === 0 &&
-    clean.module === WATCHLIST_MODULE &&
-    clean.path === WATCHLIST_STOCK_PATH
-  ) {
-    return { kind: 'await-watchlist-root' };
-  }
   return interactive ? { kind: 'needs-placement' } : { kind: 'drop' };
-}
-
-export function createSyntheticWatchlistRoot(input: CaptureInput): CaptureCandidate {
-  const [root] = buildCandidates(input, [
-    {
-      module: WATCHLIST_MODULE,
-      path: 'watchlist',
-      data: { name: 'My watchlist' },
-      excerpt: input.text,
-      confidence: 1,
-    },
-  ]);
-  return root;
 }
 
 /**
@@ -152,33 +112,24 @@ export async function placeNested(
 ): Promise<void> {
   const access = await host.options.data(owner, { operation: 'status' }, context);
   const chainCache: ParentChainCache = new Map();
-  for (const candidate of checkpoint.candidates) {
-    normalizeTickerWatchlistCandidate(candidate);
-  }
   const kept: CaptureCandidate[] = [];
-  const awaitingRoot: CaptureCandidate[] = [];
   const fullRequestText = input.text.trim();
   for (const candidate of checkpoint.candidates) {
     const { needsPlacement: _prevNeedsPlacement, ...clean } = candidate;
     const item = directory.find(entry => entry.bundle.definition.module === clean.module);
     const resolvedParent =
       clean.parentContextId || clean.parentCandidateId || !item ? undefined : appPathParent(item.bundle, clean.path);
-    if (
-      !resolvedParent ||
-      (clean.module === WATCHLIST_MODULE && clean.path === WATCHLIST_STOCK_PATH && checkpoint.watchlistRootCandidateId)
-    ) {
+    if (!resolvedParent) {
       kept.push(clean);
       continue;
     }
     if (
-      kept
-        .concat(awaitingRoot)
-        .some(
-          other =>
-            other.module === clean.module &&
-            other.path === clean.path &&
-            canonicalJson(other.data) === canonicalJson(clean.data),
-        )
+      kept.some(
+        other =>
+          other.module === clean.module &&
+          other.path === clean.path &&
+          canonicalJson(other.data) === canonicalJson(clean.data),
+      )
     )
       continue;
 
@@ -210,22 +161,7 @@ export async function placeNested(
     );
     if (decision.kind === 'attach-existing') kept.push({ ...clean, parentContextId: decision.contextId });
     else if (decision.kind === 'attach-batch') kept.push({ ...clean, parentCandidateId: decision.candidateId });
-    else if (decision.kind === 'await-watchlist-root') awaitingRoot.push(clean);
     else if (decision.kind === 'needs-placement') kept.push({ ...clean, needsPlacement: true });
-  }
-  if (
-    awaitingRoot.length &&
-    (await host.policies(owner, context)).find(policy => policy.module === WATCHLIST_MODULE)?.mode !== 'disabled'
-  ) {
-    const existingRoot = kept.find(item => item.module === WATCHLIST_MODULE && item.path === 'watchlist');
-    let rootId = existingRoot?.id ?? checkpoint.watchlistRootCandidateId;
-    if (!rootId) {
-      const root = createSyntheticWatchlistRoot(input);
-      checkpoint.watchlistRootCandidateId = root.id;
-      rootId = root.id;
-      kept.unshift(root);
-    }
-    for (const child of awaitingRoot) kept.push({ ...child, parentCandidateId: rootId });
   }
   checkpoint.candidates = kept;
 }

@@ -17,7 +17,7 @@ import {
   type McpToolCallContext,
   type McpToolHandler,
 } from '../server/types.js';
-import { readBackgroundRecords, readDelegatedRecordsPage } from './records-read.js';
+import { readCollectionRecords } from './records-read.js';
 import {
   encodeSearchMemoryId,
   encodeSearchRecordId,
@@ -162,29 +162,17 @@ async function readCollectionPage(
   budgetSignal: AbortSignal,
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
 ): Promise<Record<string, unknown> | undefined> {
-  if (ctx.options.background) {
-    return readBackgroundRecords(
-      ctx,
-      call.entry,
-      protocol,
-      path,
-      { query, limit: 8, ...(cursor ? { cursor } : {}) },
-      false,
-      call.effectiveScopes,
-      budgetSignal,
-      onRawPageCoverage,
-    );
-  }
-  if (!call.entry.allowedProtocols.includes(protocol)) return undefined;
-  return readDelegatedRecordsPage(ctx, call.entry, {
+  return readCollectionRecords(
+    ctx,
+    call.entry,
     protocol,
-    canonicalPath: path,
-    query,
-    limit: 8,
-    rawCursor: cursor,
-    signal: budgetSignal,
+    path,
+    { query, limit: 8, ...(cursor ? { cursor } : {}) },
+    false,
+    call.effectiveScopes,
+    budgetSignal,
     onRawPageCoverage,
-  });
+  );
 }
 
 async function scanCollection(

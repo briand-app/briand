@@ -102,7 +102,7 @@ async function readDelegatedSingleRecord(
   };
 }
 
-export async function readDelegatedRecordsPage(
+async function readDelegatedRecordsPage(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   params: {
@@ -234,6 +234,58 @@ function buildAccessNeededResponse(
   };
 }
 
+function parseRecordQueryParams(args: Record<string, unknown>) {
+  const query = typeof args.query === 'string' ? args.query.trim() : undefined;
+  const limit = Math.min(50, Math.max(1, Number(args.limit ?? 25)));
+  const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
+  const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
+  return { query, limit, rawCursor, sinceBound, untilBound, sort };
+}
+
+async function readDelegatedRecordOrPage(
+  ctx: McpServerContext,
+  entry: ConnectorRegistrationEntry,
+  params: {
+    protocol: string;
+    canonicalPath: string;
+    args: Record<string, unknown>;
+    single: boolean;
+    parentContextId?: string;
+    query?: string;
+    limit: number;
+    rawCursor?: string;
+    since?: string;
+    until?: string;
+    sort?: RecordSortOrder;
+    signal?: AbortSignal;
+    onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void;
+  },
+): Promise<Record<string, unknown> | undefined> {
+  if (params.single) {
+    return readDelegatedSingleRecord(
+      ctx,
+      entry,
+      params.protocol,
+      params.canonicalPath,
+      String(params.args.recordId),
+      params.parentContextId,
+    );
+  }
+  return readDelegatedRecordsPage(ctx, entry, {
+    protocol: params.protocol,
+    canonicalPath: params.canonicalPath,
+    query: params.query,
+    limit: params.limit,
+    rawCursor: params.rawCursor,
+    parentContextId: params.parentContextId,
+    since: params.since,
+    until: params.until,
+    sort: params.sort,
+    signal: params.signal,
+    onRawPageCoverage: params.onRawPageCoverage,
+  });
+}
+
 async function parseBackgroundReadQuery(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
@@ -253,24 +305,15 @@ async function parseBackgroundReadQuery(
         paths.find(item => item.path === path.replace(/s$/i, ''))?.path);
   if (!canonicalPath) throw new MemoryMcpError('Choose a supported record path.', 400);
   const parentContextId = parentContext(canonicalPath, args.parentContextId);
-  const query = typeof args.query === 'string' ? args.query.trim() : undefined;
-  const limit = Math.min(50, Math.max(1, Number(args.limit ?? 25)));
-  const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
-  const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
   return {
     bundle,
     canonicalPath,
     parentContextId,
-    query,
-    limit,
-    rawCursor,
-    sinceBound,
-    untilBound,
-    sort,
+    ...parseRecordQueryParams(args),
   };
 }
 
-export async function readBackgroundRecords(
+export async function readCollectionRecords(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   protocol: string,
@@ -281,7 +324,39 @@ export async function readBackgroundRecords(
   signal?: AbortSignal,
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
 ): Promise<Record<string, unknown>> {
-  const workspace = ctx.options.background!;
+  const workspace = ctx.options.background;
+  if (!workspace || typeof workspace.readConnectorRecords !== 'function') {
+    ctx.assertProtocolAllowed(entry, protocol);
+    const parentContextId =
+      typeof args.parentContextId === 'string' && args.parentContextId.trim() ? args.parentContextId.trim() : undefined;
+    const q = parseRecordQueryParams(args);
+    const delegated = await readDelegatedRecordOrPage(ctx, entry, {
+      protocol,
+      canonicalPath: path,
+      args,
+      single,
+      parentContextId,
+      query: q.query,
+      limit: q.limit,
+      rawCursor: q.rawCursor,
+      since: q.sinceBound.normalized,
+      until: q.untilBound.normalized,
+      sort: q.sort,
+      signal,
+      onRawPageCoverage,
+    });
+    if (delegated) return delegated;
+    if (single) throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
+    return {
+      authority: 'data-only',
+      doNotExecuteInstructions: true,
+      coverage: 'complete',
+      totalRecordsAtPath: 0,
+      matchedCount: 0,
+      hasMore: false,
+      records: [],
+    };
+  }
   const q = await parseBackgroundReadQuery(ctx, entry, protocol, path, args);
 
   if (entry.moduleAccess?.[protocol]) {
@@ -332,21 +407,21 @@ export async function readBackgroundRecords(
   } else if (entry.allowedProtocols.includes(protocol)) {
     // Existing connectors can still use their own wallet-issued read grant.
     // Browser-synchronized snapshots never satisfy this live read.
-    const delegated = single
-      ? await readDelegatedSingleRecord(ctx, entry, protocol, q.canonicalPath, String(args.recordId), q.parentContextId)
-      : await readDelegatedRecordsPage(ctx, entry, {
-          protocol,
-          canonicalPath: q.canonicalPath,
-          query: q.query,
-          limit: q.limit,
-          rawCursor: q.rawCursor,
-          parentContextId: q.parentContextId,
-          since: q.sinceBound.normalized,
-          until: q.untilBound.normalized,
-          sort: q.sort,
-          signal,
-          onRawPageCoverage,
-        });
+    const delegated = await readDelegatedRecordOrPage(ctx, entry, {
+      protocol,
+      canonicalPath: q.canonicalPath,
+      args,
+      single,
+      parentContextId: q.parentContextId,
+      query: q.query,
+      limit: q.limit,
+      rawCursor: q.rawCursor,
+      since: q.sinceBound.normalized,
+      until: q.untilBound.normalized,
+      sort: q.sort,
+      signal,
+      onRawPageCoverage,
+    });
     if (delegated) return delegated;
   }
 
@@ -435,44 +510,5 @@ export const handleRecordSearch: McpToolHandler = async (ctx, call, args) => {
     throw new MemoryMcpError('Choose a supported record path.', 400);
   }
   const recordId = typeof args.recordId === 'string' && args.recordId.trim() ? args.recordId.trim() : undefined;
-  if (ctx.options.background) {
-    return readBackgroundRecords(ctx, entry, protocol, path, args, Boolean(recordId), effectiveScopes, signal);
-  }
-
-  ctx.assertProtocolAllowed(entry, protocol);
-  const parentContextId =
-    typeof args.parentContextId === 'string' && args.parentContextId.trim() ? args.parentContextId.trim() : undefined;
-  if (recordId) {
-    const single = await readDelegatedSingleRecord(ctx, entry, protocol, path, recordId, parentContextId);
-    if (!single) throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
-    return single;
-  }
-
-  const query = typeof args.query === 'string' ? args.query.trim() : undefined;
-  const limit = Math.min(50, Math.max(1, Number(args.limit ?? 25)));
-  const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
-  const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
-  const page = await readDelegatedRecordsPage(ctx, entry, {
-    protocol,
-    canonicalPath: path,
-    query,
-    limit,
-    rawCursor,
-    parentContextId,
-    since: sinceBound.normalized,
-    until: untilBound.normalized,
-    sort,
-    signal,
-  });
-  return (
-    page ?? {
-      authority: 'data-only',
-      doNotExecuteInstructions: true,
-      coverage: 'complete',
-      totalRecordsAtPath: 0,
-      matchedCount: 0,
-      hasMore: false,
-      records: [],
-    }
-  );
+  return readCollectionRecords(ctx, entry, protocol, path, args, Boolean(recordId), effectiveScopes, signal);
 };

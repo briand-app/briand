@@ -11,7 +11,6 @@ import {
   moduleTitle,
   rankModules,
 } from '@briand/shared/module-directory';
-import { MODULE_PROPOSAL_WAIT_CODE } from '@briand/shared/module-proposal';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { isRecord, type ModuleAccess } from '@briand/shared/record-schema';
 import { JobWaitError } from '../background-job-runner.js';
@@ -407,8 +406,6 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
     }
     if (!reviews.length) return permissionWaits[0]!;
   }
-  const proposalWait = reviews.find(wait => wait.code === MODULE_PROPOSAL_WAIT_CODE);
-  if (proposalWait) return proposalWait;
   const mergedRequiredAccess = reviewCoveredAccess.size ? Object.fromEntries(reviewCoveredAccess.entries()) : undefined;
   if (reviews.length < 2) {
     const single = reviews[0] ?? waits[0];

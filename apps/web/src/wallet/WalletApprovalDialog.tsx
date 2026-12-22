@@ -24,7 +24,7 @@ import { findDirectoryBundle } from '../browser-protocols';
 import { moduleDescription, moduleTitle } from '@briand/shared/module-directory';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
-import { InitialTile } from '../shared/ui';
+import { InitialTile, VerificationSymbols as SharedVerificationSymbols } from '../shared/ui';
 import type { ApprovalReason } from '../wallet-approval';
 import './wallet-approval.css';
 
@@ -831,16 +831,7 @@ function VerificationSymbols({
   return (
     <div className="stage-verify">
       <p className="stage-caption">Match these 3 symbols in {walletName}</p>
-      <ul className="verify-symbols" aria-label="Verification symbols">
-        {symbols.map(symbol => (
-          <li key={symbol.id} className="verify-symbol">
-            <span className="verify-emoji" aria-hidden="true">
-              {symbol.emoji}
-            </span>
-            <span className="verify-label">{symbol.label}</span>
-          </li>
-        ))}
-      </ul>
+      <SharedVerificationSymbols symbols={symbols} />
       <p className="stage-detail">Select the matching 3 symbols in {walletName} to confirm it’s you approving.</p>
     </div>
   );

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { BackgroundDwnStore } from './background-dwn-store.js';
@@ -22,12 +22,12 @@ import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
-import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { MemoryMcpServer } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 
 test('wallet-approved MCP saves and live reads share the site’s DWN, preserve connector scope and resume over HTTP', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true, canonicalStock: true });
+  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
   const taskBundle = PROTOCOL_CATALOG.find(bundle => bundle.id === 'tasks')!;
   const STOCKS_PROTOCOL_URI = f.stockBundle.definition.module;
   const TASKS_PROTOCOL_URI = taskBundle.definition.module;
@@ -92,7 +92,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       ownerDid: owner,
       clientId,
       displayName: clientId,
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
     });
   const entry = await enroll('mcp-background-test'),
@@ -148,8 +148,8 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const { setup: connection } = await bundleResponse.json();
     assert.equal(connection.mcpUrl, `${base}/mcp`, 'setup bundle returns credential-free public /mcp endpoint');
     assert.equal(connection.token, undefined, 'setup bundle embeds no bearer token');
-    const minted = await issuer.mintConnectorAccessToken({ entry, resource: `${base}/mcp` });
-    const mcpToken = minted.accessToken;
+    const minted = await issuer.issueAccessToken({ entry, resource: `${base}/mcp` });
+    const mcpToken = minted.access_token;
     const rpcCall = async (name: string, args: Record<string, unknown>) => {
       const response = await jsonPost(
         connection.mcpUrl,
@@ -200,7 +200,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const stockItems = (extra: Record<string, unknown> = {}) =>
       symbols.map(symbol => ({ protocol: STOCKS_PROTOCOL_URI, path, data: { symbol, state: 'watching' }, ...extra }));
     const firstUse = {
-      items: stockItems(),
+      items: stockItems({ parent: { path: 'watchlist', data: { name: 'My watchlist' } } }),
       sourceText,
       idempotencyKey: 'initial-watchlist-tickers',
     };
@@ -237,7 +237,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const firstResult = (await done(id)).result as { records: Array<{ status: string }> };
     assert.deepEqual(
       firstResult.records.map(record => record.status),
-      symbols.map(() => 'saved'),
+      ['saved', ...symbols.map(() => 'saved')],
     );
     assert.equal((await mcp.callTool('record_prepare', firstUse)).jobId, id);
     const roots = await rpcCall('record_search', { protocol: STOCKS_PROTOCOL_URI, path: 'watchlist' });
@@ -253,12 +253,19 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       }),
       /parent|string/i,
     );
-    await assert.rejects(mcp.callTool('record_prepare', { ...firstUse, sourceText: 'Save these records.' }), /parent/);
+    await assert.rejects(
+      mcp.callTool('record_prepare', {
+        items: stockItems(),
+        sourceText: 'Save these records.',
+        idempotencyKey: 'missing-parent-test',
+      }),
+      /parent/,
+    );
     const reused = await rpcCall('record_prepare', { ...firstUse, idempotencyKey: 'reuse-only-watchlist' });
     const reusedResult = (await done(String(reused.jobId))).result as { records: Array<{ status: string }> };
     assert.deepEqual(
       reusedResult.records.map(record => record.status),
-      symbols.map(() => 'duplicate'),
+      ['duplicate', ...symbols.map(() => 'duplicate')],
     );
     const second = await rpcCall('record_prepare', {
       items: [{ protocol: STOCKS_PROTOCOL_URI, path: 'watchlist', data: { name: 'Research' } }],
@@ -266,12 +273,10 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       idempotencyKey: 'second-watchlist',
     });
     await done(String(second.jobId));
-    const ambiguous = await rpcCall('record_prepare', { ...firstUse, idempotencyKey: 'choose-a-watchlist' });
-    await until(
-      () => ledger.get(owner, String(ambiguous.jobId)).status === 'failed',
-      () => JSON.stringify(ledger.get(owner, String(ambiguous.jobId))),
+    await assert.rejects(
+      mcp.callTool('record_prepare', { items: stockItems(), sourceText, idempotencyKey: 'choose-a-watchlist' }),
+      /parent/,
     );
-    assert.equal(ledger.get(owner, String(ambiguous.jobId)).error?.code, 'WATCHLIST_PARENT_REQUIRED');
     const nested = await rpcCall('record_prepare', request);
     await done(String(nested.jobId));
     assert.equal((await mcp.callTool('record_prepare', request)).jobId, nested.jobId);
@@ -442,9 +447,9 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     });
     const result = (await done(String(memory.jobId))).result as any;
     assert.ok(result.memoryId);
-    const saved = (await workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory'))[0];
+    const saved = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory'))[0];
     assert.equal(saved.data.status, 'unreviewed');
-    assert.equal((await workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).length, 2);
+    assert.equal((await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'message')).length, 2);
     // A tool connected by link has no wallet delegate of its own: it reads the memory live
     // from the DWN through Briand's session, and the Gateway keeps no copy.
     const recall = async () =>
@@ -452,7 +457,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     assert.deepEqual(await recall(), [], 'an unreviewed memory is not recalled');
     await coordinator.executeBackgroundData(owner, {
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'memory',
       operationId: 'owner-confirms-memory',
       recordId: saved.id,
@@ -562,10 +567,10 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       /Waiting for the user to let Briand use (Bills and Budgets|Budgets and Bills) in their Enbox wallet\.\nGive the user this link to approve in Briand: http/,
     );
 
-    // Clients on the 2026-07-28 protocol that can open a URL are asked to, then retry the same call.
+    // Clients on the 2026-07-28 stateless protocol receive the same pending approval response idempotently.
     const modern = {
       'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-      'io.modelcontextprotocol/clientCapabilities': { elicitation: { url: {} } },
+      'io.modelcontextprotocol/clientCapabilities': {},
     };
     const modernToolHeaders = {
       'MCP-Protocol-Version': '2026-07-28',
@@ -578,38 +583,18 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       modern,
       modernToolHeaders,
     );
-    assert.equal(asked.result.resultType, 'input_required');
-    assert.equal(asked.result.inputRequests.approve.params.mode, 'url');
-    assert.equal(asked.result.inputRequests.approve.params.url, waiting.structuredContent.approvalUrl);
-    const retried = await (
-      await jsonPost(
-        connection.mcpUrl,
-        {
-          jsonrpc: '2.0',
-          id: 8,
-          method: 'tools/call',
-          params: {
-            name: 'record_prepare',
-            arguments: { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' },
-            inputResponses: { approve: { action: 'accept' } },
-            _meta: modern,
-          },
-        },
-        mcpToken,
-        modernToolHeaders,
-      )
-    ).json();
-    assert.equal(retried.result.resultType, 'complete');
+    assert.equal(asked.result.resultType, 'complete');
     assert.equal(
-      retried.result.structuredContent.jobId,
+      asked.result.structuredContent.jobId,
       mixed.jobId,
       'the retry reports the same request, never a second save',
     );
     assert.equal(
-      retried.result.structuredContent.pendingOwnerDecision,
-      true,
-      'acceptance before wallet decision still shows pending',
+      asked.result.structuredContent.status,
+      'waiting_permission',
+      'retrying before wallet decision still shows waiting_permission',
     );
+    assert.equal(asked.result.structuredContent.approvalUrl, waiting.structuredContent.approvalUrl);
 
     // Hosts that render MCP Apps find the card; every tool has a human title.
     const listed = await (
@@ -701,7 +686,7 @@ test('MCP protocol_list fails closed for unscreened or unsafe imported agentGuid
     ownerDid,
     spiffeId: 'spiffe://briand.app/connector/meta',
     grantGeneration: 1,
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI, importedUri],
+    allowedProtocols: [BRIAND_PROTOCOL_URI, importedUri],
     moduleAccess: { [importedUri]: 'read' as const },
     memoryScopes: [],
     status: 'active' as const,
@@ -764,7 +749,7 @@ test('MCP protocol_list fails closed for unscreened or unsafe imported agentGuid
 });
 
 test('MCP app_build surfaces workflow_unverified publication hold and MCP app_publish cannot bypass it', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true, canonicalStock: true });
+  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
   const taskBundle = PROTOCOL_CATALOG.find(bundle => bundle.id === 'tasks')!;
   const TASKS_PROTOCOL_URI = taskBundle.definition.module;
   const owner = f.owner.did.uri;
@@ -819,7 +804,6 @@ test('MCP app_build surfaces workflow_unverified publication hold and MCP app_pu
         appId: req.package.manifest.appId,
         versionId: 'v-' + 'a'.repeat(40),
         digest: 'b'.repeat(64),
-        sourceArchive: 'c'.repeat(32),
         verification: {
           status: 'verified',
           structuralPassed: true,
@@ -894,7 +878,7 @@ test('MCP app_build surfaces workflow_unverified publication hold and MCP app_pu
       ownerDid: owner,
       clientId: 'mcp-held-client',
       displayName: 'MCP Held Client',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI, APPS_PROTOCOL_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI, APPS_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['apps:manage', 'apps:publish'],
     });

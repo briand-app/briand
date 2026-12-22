@@ -105,11 +105,11 @@ const resolve = (schema: JsonSchema | undefined, root: JsonSchema | undefined): 
 };
 const childSchema = (schema: SchemaObject | undefined, key: string) => schema?.properties?.[key];
 
-export const isMoney = (value: unknown): value is { amount: string | number; currency: string } =>
+const isMoney = (value: unknown): value is { amount: string | number; currency: string } =>
   isFields(value) &&
   (typeof value.amount === 'string' || typeof value.amount === 'number') &&
   typeof value.currency === 'string';
-export function formatMoney(value: { amount: string | number; currency: string }): string {
+function formatMoney(value: { amount: string | number; currency: string }): string {
   try {
     return new Intl.NumberFormat(undefined, { style: 'currency', currency: value.currency }).format(
       Number(value.amount),
@@ -203,7 +203,7 @@ export function recordTitleField(data: unknown): string | undefined {
   return undefined;
 }
 
-export interface RecordFact {
+interface RecordFact {
   key: string;
   label: string;
   value: string;
@@ -244,7 +244,7 @@ export function recordFacts(data: unknown, schema?: JsonSchema, { summary = fals
 /** Provenance, tags and links to other records: kept with the data, left out of forms and summaries. */
 export const isTechnicalField = (key: string) => HIDDEN_FIELDS.has(key);
 
-export interface FieldShape {
+interface FieldShape {
   kind: string;
   choices?: string[];
   fields?: Array<{ name: string; schema: JsonSchema; required: boolean }>;

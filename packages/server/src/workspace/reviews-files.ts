@@ -6,7 +6,7 @@ import { JobExecutionError } from '../background-job-runner.js';
 import type { ReviewDecision, ReviewFileAttachmentChoice, WorkspaceHost } from './types.js';
 
 /** Reads bounded file or attachment metadata (16 MiB cap + SHA-256) for review links. */
-export async function readAttachedFileMetadata(
+async function readAttachedFileMetadata(
   host: WorkspaceHost,
   owner: string,
   kind: 'file' | 'attachment',

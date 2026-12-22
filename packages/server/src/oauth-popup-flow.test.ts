@@ -6,20 +6,15 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
-import {
-  ConnectProvider,
-  createConnectVerificationHandshake,
-  parseWalletConnectUri,
-  postRelayHandshake,
-} from '@enbox/connect';
+import { ConnectProvider } from '@enbox/connect';
 import { X25519 } from '@enbox/crypto';
 import { Enbox } from '@enbox/api';
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
-import { createStubInference, generateResult } from './test-support/background-workspace-harness.js';
 import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
+import { approveWalletConnectRelay, createMcpFixtureInference } from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'oauth-popup-flow-master-key-32-bytes-ok!';
@@ -34,13 +29,7 @@ function makeServer(oauthIssuer: OAuthIssuer) {
       secure: false,
     }),
     oauthIssuer,
-    inference: createStubInference({
-      model: 'fixture',
-      generate: async () => generateResult('{}'),
-      run: async () => {
-        throw new Error('unused');
-      },
-    }),
+    inference: createMcpFixtureInference(),
   });
 }
 
@@ -59,7 +48,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     testDwnUrls: ['https://dwn.example.test'],
   });
   const aliceEnbox = new Enbox({ agent: h.agent, connectedDid: alice.did.uri });
-  await aliceEnbox.using(AssistantProtocol).configure();
+  await aliceEnbox.using(BriandProtocol).configure();
   const resolver = {
     resolve: async (did: string) => h.agent.did.resolve(did),
   };
@@ -311,45 +300,12 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
 
     // 6. Relay direct_post flow with 3 verification symbols still works alongside popup support
     const relayTx = await startTx();
-    const parsedUri = parseWalletConnectUri(relayTx.wallet_uri);
-    assert.ok(parsedUri);
-    const reqJwe = await (await fetch(parsedUri.requestUri)).text();
-    const relayReq = await ConnectProvider.openRequest({
-      jwe: reqJwe,
-      decryption: { mode: 'dir', requestKey: parsedUri.encryptionKey },
-    });
-    assert.equal(relayReq.reply.mode, 'direct_post');
-    const handshake = await createConnectVerificationHandshake({ request: relayReq, requestJwe: reqJwe });
-    await postRelayHandshake({
-      callbackUrl: relayReq.reply.callbackUrl,
-      state: relayReq.state,
-      walletEpk: handshake.walletEpk,
-    });
+    const { symbols } = await approveWalletConnectRelay(relayTx.wallet_uri, h, alice.did.uri);
+    assert.equal(symbols.length, 3);
     const relayStatus = (await (await fetch(`${baseUrl}/oauth/authorize/${relayTx.transaction_id}/status`)).json()) as {
       verification_symbols: unknown[];
     };
     assert.equal(relayStatus.verification_symbols.length, 3);
-    const relayApproval = await executeConnectApproval({
-      agent: h.agent,
-      providerDid: alice.did.uri,
-      request: relayReq,
-      transport: 'relay',
-      verifiedRequesterOrigin: 'https://enbox.id',
-    });
-    const { responseSigner: rSigner, ...rRest } = relayApproval;
-    const rSealed = await ConnectProvider.sealApprovedResponse({
-      request: relayReq,
-      providerDid: alice.did.uri,
-      approval: rRest,
-      signer: rSigner,
-      handshakeKey: handshake.walletEpk,
-    });
-    const cbRes = await fetch(relayReq.reply.callbackUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ state: relayReq.state, id_token: rSealed }).toString(),
-    });
-    assert.equal(cbRes.status, 201);
     const relayVerify = await fetch(`${baseUrl}/oauth/authorize/${relayTx.transaction_id}/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },

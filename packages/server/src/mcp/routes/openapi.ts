@@ -5,7 +5,7 @@ import {
   JOB_STATUS_OUTPUT_SCHEMA,
   listVisibleMcpTools,
   TOOL_REQUIRED_SCOPE,
-} from '../mcp-server.js';
+} from '../server/index.js';
 import { OAUTH_SCOPE_LABELS } from '../oauth-consent-pages.js';
 import { CANONICAL_MCP_TOOL_NAMES } from '../tool-contracts.js';
 

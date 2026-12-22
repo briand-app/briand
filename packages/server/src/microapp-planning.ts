@@ -20,13 +20,13 @@ import {
 } from '@briand/shared/record-schema';
 import { MAX_SAFETY_CONTENT_BYTES } from './safety-classifier.js';
 import { JobExecutionError } from './background-job-runner.js';
+import { resolveFixtureSchemaRef } from './microapp-fixtures.js';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 
 // Describe schema capabilities without sending rows, examples, or entire documents.
 function fieldShape(field: unknown, root: JsonSchema | undefined, depth = 0): string {
   if (!isRecord(field) || !isRecord(root)) return 'unspecified';
-  const ref = typeof field.$ref === 'string' && /^#\/(definitions|\$defs)\/([^/]+)$/.exec(field.$ref);
-  const resolved = ref && root[ref[1]]?.[ref[2]];
+  const resolved = resolveFixtureSchemaRef(field, root);
   const shape = isRecord(resolved) ? resolved : field;
   if (shape.const !== undefined) return JSON.stringify(shape.const).slice(0, 40);
   if (Array.isArray(shape.enum))
@@ -210,7 +210,7 @@ export function appPathCapabilities(
 }
 
 export function planningModule(
-  { bundle, capture }: DirectoryModule,
+  { bundle }: DirectoryModule,
   binding: PersonalAppBinding,
   mayRequestWrite: boolean,
   mayRequestDelete: boolean = mayRequestWrite,

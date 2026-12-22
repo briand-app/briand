@@ -3,22 +3,16 @@ import { executeConnectApproval } from '@enbox/agent';
 import { normalizeModuleRequests } from '@enbox/auth';
 import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { AppCacheProtocol } from '@briand/shared/briand-protocol';
-import { AttachmentProtocol } from '@briand/shared/attachment-protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { findModule } from '@briand/shared/module-directory';
 import { SessionProtocol } from '@briand/shared/session-protocol';
-import {
-  BACKGROUND_CONTEXT_ID,
-  internalWorkspaceBundle,
-  PersonalAppsProtocol,
-  WorkspaceProtocol,
-} from '@briand/shared/workspace-protocol';
+import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundDwnStore } from '../background-dwn-store.js';
 import type { BackgroundJobLedger } from '../background-jobs.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { InferenceProvider, InferenceResult } from '../inference.js';
-import { DelegatedDwnSessionPool } from '../mcp/delegated-dwn-store.js';
-import { createDefaultLocalConnectorEntry } from '../mcp/mcp-server.js';
+import { createDefaultLocalConnectorEntry } from '../mcp/server/index.js';
+import { DelegatedDwnSessionPool } from '../mcp/stores/index.js';
 import { MicroAppArtifactStore } from '../microapp-artifacts.js';
 import { R2AppPublisher } from '../r2-app-publisher.js';
 import { WorkerSandboxManager } from '../worker-sandbox.js';
@@ -96,7 +90,7 @@ export function minimalAppSource(
 
 async function createDeleteEnabledAcquire(
   f: BackgroundDwnHarness,
-  options: { includeAppCache?: boolean; grantImmediately?: boolean; appName?: string } = {},
+  options: { grantImmediately?: boolean; appName?: string } = {},
 ) {
   const owner = f.owner.did.uri;
   const upgradedPool = new DelegatedDwnSessionPool({
@@ -104,20 +98,13 @@ async function createDeleteEnabledAcquire(
     rpcClient: f.rpc,
     backgroundWrites: true,
     additionalModules: [
-      { module: WorkspaceProtocol, permissions: ['read', 'write'] },
-      { module: PersonalAppsProtocol, permissions: ['read', 'write', 'delete'] },
+      { module: BriandProtocol, permissions: ['read', 'write', 'delete'] },
       { module: SessionProtocol, permissions: ['read', 'write'] },
-      { module: AttachmentProtocol, permissions: ['read'] },
     ],
   });
   let upgradedSession: ReturnType<typeof f.acquire> | undefined;
   const grantDelete = async () => {
-    const modules = [
-      { module: PersonalAppsProtocol, permissions: ['read', 'write', 'delete'] as const },
-      ...(options.includeAppCache
-        ? [{ module: AppCacheProtocol, permissions: ['read', 'write', 'delete'] as const }]
-        : []),
-    ];
+    const modules = [{ module: BriandProtocol, permissions: ['read', 'write', 'delete'] as const }];
     const next = await executeConnectApproval({
       agent: f.harness.agent,
       providerDid: owner,
@@ -258,9 +245,8 @@ export function createMockR2Publisher(options: {
 
 interface MicroAppTestEnvOptions {
   prefix?: string;
-  canonicalStock?: boolean;
   approveModules?: string[];
-  deleteAccess?: { includeAppCache?: boolean; grantImmediately?: boolean; appName?: string };
+  deleteAccess?: { grantImmediately?: boolean; appName?: string };
   artifacts?: boolean;
   capturePreviews?: boolean;
   secret?: string;
@@ -304,7 +290,6 @@ export async function createMicroAppTestEnv(options: MicroAppTestEnvOptions = {}
   const wsEnv = await createWorkspaceTestEnv({
     prefix,
     secret,
-    canonicalStock: options.canonicalStock,
     approveModules: options.approveModules,
     acquire: f => {
       if (!options.deleteAccess) return f.acquire;

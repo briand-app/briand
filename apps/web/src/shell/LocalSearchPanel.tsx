@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, RefreshCw, Search, SlidersHorizontal } from 'lucide-react';
 import { LocalMemoryIndex, type IndexCoverage, type IndexHit, type IndexKind } from '../memory-index';
 import { browserProtocols } from '../enbox-client';
-import { refreshBrowserIndex } from '../index-data';
+import { attachBrowserIndexUpdates, hasRefreshedBrowserIndex, refreshBrowserIndex } from '../index-data';
 import { PageHeader, errorText } from '../shared/ui';
 import { BriandMark } from '../shared/BriandMark';
 
@@ -84,21 +84,40 @@ export function LocalSearchPanel({
   useEffect(() => {
     let stopped = false;
     let opened: LocalMemoryIndex | undefined;
+    const abort = new AbortController();
+    const stopUpdates = attachBrowserIndexUpdates(ownerDid);
     setIndex(undefined);
     setHits([]);
     setCoverage(undefined);
     setError('');
     void LocalMemoryIndex.open(ownerDid)
-      .then(value => {
+      .then(async value => {
         opened = value;
-        if (stopped) value.close();
-        else setIndex(value);
+        if (stopped) {
+          value.close();
+          return;
+        }
+        setIndex(value);
+        // Lazy-index on first Search open rather than running a full DWN scan on every login.
+        if (!hasRefreshedBrowserIndex(ownerDid)) {
+          setRefreshing(true);
+          try {
+            await refreshBrowserIndex(value, ownerDid, { signal: abort.signal, background: true });
+            if (!stopped) setRevision(rev => rev + 1);
+          } catch (err) {
+            if (!stopped && !abort.signal.aborted) setError(errorText(err));
+          } finally {
+            if (!stopped) setRefreshing(false);
+          }
+        }
       })
       .catch(error => {
         if (!stopped) setError(errorText(error));
       });
     return () => {
       stopped = true;
+      abort.abort();
+      stopUpdates();
       opened?.close();
     };
   }, [ownerDid]);

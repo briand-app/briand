@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { findModule, type ModuleCaptureHints } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
@@ -108,7 +108,7 @@ test('routine capture saves under consent, deduplicates across channels, and req
     await f.approveModule(imported, 'delete');
     await capture.upsertModule(
       f.owner.did.uri,
-      DATA_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       'catalog',
       'private-stock-fixture',
       {
@@ -150,7 +150,7 @@ test('routine capture saves under consent, deduplicates across channels, and req
     };
     await capture.upsertModule(
       f.owner.did.uri,
-      DATA_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       'catalog',
       'private-stock-fixture',
       {
@@ -309,7 +309,6 @@ test('a newly recognized module opens review and can opt into routine saving whi
   let moduleUri = '';
   const env = await createWorkspaceTestEnv({
     prefix: 'new-module',
-    canonicalStock: true,
     executeBackgroundData: async (_owner, operation, options, fallback) => {
       if ('module' in operation && operation.module === moduleUri && !authorized)
         throw new Error('Module access has not been approved.');
@@ -382,7 +381,7 @@ test('a request with several records waits once, so the owner can review them to
     await f.approveModule(imported, 'delete');
     await capture.upsertModule(
       owner,
-      DATA_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       'catalog',
       'private-stock-fixture',
       {
@@ -503,7 +502,7 @@ test('saving a request’s records survives one decision failing, and a request 
     await f.approveModule(imported, 'delete');
     await capture.upsertModule(
       owner,
-      DATA_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       'catalog',
       'private-stock-fixture',
       {
@@ -572,11 +571,9 @@ test('saving a request’s records survives one decision failing, and a request 
   }
 });
 
-test('organizing a message files tickers as stocks inside the owner’s watchlist, never as watchlists of their own', async () => {
+test('organizing a message files stocks inside the owner’s single existing watchlist and deduplicates repeats', async () => {
   const prompts: string[] = [];
   let watchlists = '';
-  // The extractor makes the mistake seen in production: one ticker filed as a watchlist named
-  // after it, one stock with no parent, and a repeat of the same stock.
   const inference = createStubInference({
     model: 'nested-test',
     generate: async input => {
@@ -585,7 +582,13 @@ test('organizing a message files tickers as stocks inside the owner’s watchlis
         ? JSON.stringify({ modules: [watchlists] })
         : JSON.stringify({
             records: [
-              { module: watchlists, path: 'watchlist', data: { name: 'XYZ' }, excerpt: 'XYZ', confidence: 0.9 },
+              {
+                module: watchlists,
+                path: 'watchlist/stock',
+                data: { symbol: 'XYZ', state: 'watching' },
+                excerpt: 'XYZ',
+                confidence: 0.9,
+              },
               {
                 module: watchlists,
                 path: 'watchlist/stock',
@@ -605,7 +608,7 @@ test('organizing a message files tickers as stocks inside the owner’s watchlis
       return generateResult(content);
     },
   });
-  const env = await createWorkspaceTestEnv({ prefix: 'nested', canonicalStock: true, inference });
+  const env = await createWorkspaceTestEnv({ prefix: 'nested', inference });
   const { f, owner, ledger, runner, workspace } = env;
   const dwn = env.dwn!;
   const capture = workspace.capture;
@@ -743,7 +746,7 @@ test('the Inbox lists come from memory: read once, then kept current by Briand�
 });
 
 test('nested records extracted before module access is granted stage review with requiredAccess and link to My watchlist on resume', async () => {
-  const env = await createWorkspaceTestEnv({ prefix: 'ungranted-nested', canonicalStock: true });
+  const env = await createWorkspaceTestEnv({ prefix: 'ungranted-nested' });
   const { f, owner, ledger, runner } = env;
   const dwn = env.dwn!;
   const watchlists = f.stockBundle.definition.module;
@@ -786,6 +789,13 @@ test('nested records extracted before module access is granted stage review with
   });
   runner.register('capture.records', (input, context) => capture.run(input, context, { directRequest: true }));
   try {
+    await dwn.execute({
+      operation: 'commit',
+      module: watchlists,
+      path: 'watchlist',
+      operationId: 'existing-my-watchlist',
+      data: { name: 'My watchlist' },
+    });
     runner.start();
     const job = ledger.enqueue({
       ownerDid: owner,
@@ -838,7 +848,7 @@ test('nested records extracted before module access is granted stage review with
 });
 
 test('extraction sends clock, timeZone, utterances, distinguish notes, examples and repairs Ajv failures once', async () => {
-  const env = await createWorkspaceTestEnv({ prefix: 'repair-extract', canonicalStock: true });
+  const env = await createWorkspaceTestEnv({ prefix: 'repair-extract' });
   const { f, owner, ledger, runner } = env;
   const dwn = env.dwn!;
   const eventsBundle = findModule('events')!.bundle;
@@ -934,7 +944,7 @@ test('multi-parent nested capture attaches to an unambiguously named parent and 
   assert.equal(isExcerptSupported('Add electric bill for $140 due next Friday.', 'electric bill...next Friday'), true);
   assert.equal(isExcerptSupported('I have a golden dog', 'fabricated quote'), false);
 
-  const env = await createWorkspaceTestEnv({ prefix: 'multi-parent', canonicalStock: true });
+  const env = await createWorkspaceTestEnv({ prefix: 'multi-parent' });
   const { f, owner, ledger, runner } = env;
   const dwn = env.dwn!;
   const WATCHLIST = f.stockBundle.definition.module;
@@ -1070,7 +1080,7 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
     await f.approveModule(imported, 'delete');
     await capture.upsertModule(
       owner,
-      DATA_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       'catalog',
       'private-stock-fixture',
       {
@@ -1194,7 +1204,7 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
 });
 
 test('O(1) exists check and validateRecordReferences verify real RecordReferences, reject fabricated IDs, and skip cross-tenant/unauthorized targets', async () => {
-  const env = await createWorkspaceTestEnv({ prefix: 'refcheck', canonicalStock: true, approveModules: ['places'] });
+  const env = await createWorkspaceTestEnv({ prefix: 'refcheck', approveModules: ['places'] });
   const { owner } = env;
   const dwn = env.dwn!;
   const PLACES = findModule('places')!.bundle.definition.module;

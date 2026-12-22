@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { BRIAND_AGENT_SKILL_MD, BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   Check,
@@ -16,7 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { Memory } from '../api.js';
-import { confirmStagedConnectorMemory, dismissStagedConnectorMemory, gatewayApi } from '../approval-service';
+import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { isConnectCancelledError } from '../error-text';
@@ -72,7 +72,7 @@ function AgentSkillCard({
       <div className="collapsible-body">
         <p className="field-hint">
           Connected tools already receive Briand's core instructions. For consistent recall, structured saves (
-          <code>protocol_list</code> → <code>record_prepare</code>), and approval-link follow-up across every new chat,
+          <code>protocol_list</code> → <code>records_save</code>), and approval-link follow-up across every new chat,
           drop this <code>SKILL.md</code> into your agent's skills directory (for example
           <code>~/.claude/skills/briand/SKILL.md</code> or <code>.cursor/skills/briand/SKILL.md</code>) or paste it into
           Claude or ChatGPT custom instructions.
@@ -114,7 +114,6 @@ export interface ConnectorPanelProps {
   onConnect: () => void;
   onConfirmMemory: (memory: Memory) => void;
   onDismissMemory: (memory: Memory) => void;
-  onMemorySaved?: () => void;
 }
 
 export function ConnectorPanel({
@@ -124,17 +123,13 @@ export function ConnectorPanel({
   onConnect,
   onConfirmMemory,
   onDismissMemory,
-  onMemorySaved,
 }: ConnectorPanelProps) {
   const [connectors, setConnectors] = useState<ConnectorRegistrationEntry[]>([]);
-  const [serverProposals, setServerProposals] = useState<Memory[]>([]);
-  const [proposalIdMap, setProposalIdMap] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [revokingModuleKey, setRevokingModuleKey] = useState<string | null>(null);
   const [grantingEntryId, setGrantingEntryId] = useState<string | null>(null);
   const [grantBusyEntryId, setGrantBusyEntryId] = useState<string | null>(null);
-  const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [error, setError] = useState('');
 
   const [enrollScopes, setEnrollScopes] = useState<string[]>([
@@ -196,7 +191,7 @@ export function ConnectorPanel({
           body: JSON.stringify({
             clientId: preset.clientId,
             displayName: preset.displayName,
-            allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+            allowedProtocols: [BRIAND_PROTOCOL_URI],
             allowedMemoryScopes: enrollMemoryScopes,
             grantedScopes: enrollScopes,
           }),
@@ -238,8 +233,6 @@ export function ConnectorPanel({
   const loadConnectors = useCallback(async () => {
     if (!connected || !ownerDid) {
       setConnectors([]);
-      setServerProposals([]);
-      setProposalIdMap({});
       return;
     }
     setLoading(true);
@@ -256,21 +249,6 @@ export function ConnectorPanel({
           ...prev,
           ...data.connections,
         }));
-      }
-      if (Array.isArray(data.serverProposals)) {
-        const nextMap: Record<string, string> = {};
-        const nextMemories: Memory[] = [];
-        for (const sp of data.serverProposals) {
-          if (sp.status === 'pending' && sp.memory) {
-            nextMap[sp.memory.id] = sp.proposalId;
-            nextMemories.push(sp.memory);
-          }
-        }
-        setProposalIdMap(nextMap);
-        setServerProposals(nextMemories);
-      } else {
-        setProposalIdMap({});
-        setServerProposals(Array.isArray(data.unreviewedProposals) ? data.unreviewedProposals : []);
       }
     } catch (err) {
       setError(errorText(err));
@@ -377,46 +355,7 @@ export function ConnectorPanel({
     }
   }
 
-  async function handleConfirmServerProposal(suggestion: Memory) {
-    if (!ownerDid) return;
-    const proposalId = proposalIdMap[suggestion.id] || suggestion.id;
-    setBusyItemId(suggestion.id);
-    setError('');
-    try {
-      await confirmStagedConnectorMemory({
-        ownerDid,
-        proposalId,
-        memory: suggestion,
-      });
-
-      setServerProposals(prev => prev.filter(item => item.id !== suggestion.id));
-      onMemorySaved?.();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusyItemId(null);
-    }
-  }
-
-  async function handleDismissServerProposal(suggestion: Memory) {
-    const proposalId = proposalIdMap[suggestion.id] || suggestion.id;
-    setBusyItemId(suggestion.id);
-    setError('');
-    try {
-      await dismissStagedConnectorMemory(proposalId);
-      setServerProposals(prev => prev.filter(item => item.id !== suggestion.id));
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusyItemId(null);
-    }
-  }
-
-  const memoryIds = new Set(memories.map(m => m.id));
-  const combinedSuggestions = [
-    ...memories.filter(m => m.status === 'unreviewed' && m.originClass === 'agent'),
-    ...serverProposals.filter(sp => !memoryIds.has(sp.id)),
-  ];
+  const agentSuggestions = memories.filter(m => m.status === 'unreviewed' && m.originClass === 'agent');
 
   const activeConnectors = connectors.filter(c => !c.revokedAt);
   const revokedConnectors = connectors.filter(c => !!c.revokedAt);
@@ -476,21 +415,19 @@ export function ConnectorPanel({
         </div>
       ) : (
         <>
-          {combinedSuggestions.length > 0 && (
+          {agentSuggestions.length > 0 && (
             <section className="page-section" aria-labelledby="tool-review-heading">
               <div className="section-heading">
                 <div>
-                  <h2 id="tool-review-heading">Suggestions awaiting review ({combinedSuggestions.length})</h2>
+                  <h2 id="tool-review-heading">Suggestions awaiting review ({agentSuggestions.length})</h2>
                   <p>Nothing a tool suggests is saved until you confirm it.</p>
                 </div>
               </div>
               <div className="memory-list">
-                {combinedSuggestions.map(suggestion => {
+                {agentSuggestions.map(suggestion => {
                   const toolName =
                     suggestion.provenance?.displayName || suggestion.provenance?.clientId || 'Connected tool';
                   const verifiedDomain = verifiedDomainLabel(suggestion.provenance?.verifiedOrigin);
-                  const isBrowserSynced = memoryIds.has(suggestion.id);
-                  const isItemBusy = busyItemId === suggestion.id;
                   return (
                     <article
                       key={suggestion.id}
@@ -508,38 +445,16 @@ export function ConnectorPanel({
                       <p>{suggestion.content}</p>
                       <div className="memory-footer">
                         <div className="memory-actions">
-                          {isBrowserSynced ? (
-                            <>
-                              <button
-                                type="button"
-                                className="memory-confirm-btn"
-                                onClick={() => onConfirmMemory(suggestion)}
-                              >
-                                <Check size={14} /> Confirm
-                              </button>
-                              <button type="button" onClick={() => onDismissMemory(suggestion)}>
-                                <Trash2 size={14} /> Dismiss
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className="memory-confirm-btn"
-                                disabled={isItemBusy}
-                                onClick={() => void handleConfirmServerProposal(suggestion)}
-                              >
-                                {isItemBusy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />} Confirm
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isItemBusy}
-                                onClick={() => void handleDismissServerProposal(suggestion)}
-                              >
-                                <Trash2 size={14} /> Dismiss
-                              </button>
-                            </>
-                          )}
+                          <button
+                            type="button"
+                            className="memory-confirm-btn"
+                            onClick={() => onConfirmMemory(suggestion)}
+                          >
+                            <Check size={14} /> Confirm
+                          </button>
+                          <button type="button" onClick={() => onDismissMemory(suggestion)}>
+                            <Trash2 size={14} /> Dismiss
+                          </button>
                         </div>
                       </div>
                     </article>

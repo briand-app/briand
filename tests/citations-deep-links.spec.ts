@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
+import { mockStandardApiRoutes } from './background-api-mock';
 
 const TASKS_URI = 'https://enbox.id/modules/tasks/v1';
 
@@ -71,102 +72,96 @@ async function setupCitationMock(page: Page, options: { connected: boolean }) {
     },
   ];
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const req = route.request();
-      const parsed = new URL(req.url());
-      const path = parsed.pathname;
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      const tasksProtocol = {
-        id: 'tasks',
-        protocol: TASKS_URI,
-        label: 'Tasks',
-        description: 'Personal tasks and to-dos.',
-        authorized: true,
-        installed: true,
-        source: 'catalog',
-        definition: {
-          module: TASKS_URI,
-          published: false,
-          types: {
-            task: {
-              schema: 'https://enbox.id/schemas/task/v1',
-              dataFormats: ['application/json'],
-              encryptionRequired: true,
-            },
-          },
-          structure: { task: {} },
+  const tasksProtocol = {
+    id: 'tasks',
+    protocol: TASKS_URI,
+    label: 'Tasks',
+    description: 'Personal tasks and to-dos.',
+    authorized: true,
+    installed: true,
+    source: 'catalog',
+    definition: {
+      module: TASKS_URI,
+      published: false,
+      types: {
+        task: {
+          schema: 'https://enbox.id/schemas/task/v1',
+          dataFormats: ['application/json'],
+          encryptionRequired: true,
         },
-        schemas: {
-          'https://enbox.id/schemas/task/v1': {
-            type: 'object',
-            properties: { title: { type: 'string' }, state: { type: 'string' } },
-            required: ['title'],
-          },
+      },
+      structure: { task: {} },
+    },
+    schemas: {
+      'https://enbox.id/schemas/task/v1': {
+        type: 'object',
+        properties: { title: { type: 'string' }, state: { type: 'string' } },
+        required: ['title'],
+      },
+    },
+    paths: [
+      {
+        path: 'task',
+        supported: true,
+        encrypted: true,
+        dataFormats: ['application/json'],
+        schemaUri: 'https://enbox.id/schemas/task/v1',
+        schema: {
+          type: 'object',
+          properties: { title: { type: 'string' }, state: { type: 'string' } },
+          required: ['title'],
         },
-        paths: [
-          {
-            path: 'task',
-            supported: true,
-            encrypted: true,
-            dataFormats: ['application/json'],
-            schemaUri: 'https://enbox.id/schemas/task/v1',
-            schema: {
-              type: 'object',
-              properties: { title: { type: 'string' }, state: { type: 'string' } },
-              required: ['title'],
-            },
-          },
-        ],
-      };
+      },
+    ],
+  };
 
-      if (path === '/api/status') {
-        return json({ authenticated: true, ownerDid: 'did:jwk:user', inferenceReady: true });
-      }
-      if (path === '/api/background/jobs') return json({ jobs: [] });
-      if (path === '/api/background/reviews') return json({ reviews: [] });
-      if (path === '/api/background/policies') return json({ policies: [] });
-      if (path === '/api/background/memory/dream') {
-        return json({
-          schedule: null,
-          config: { enabled: false },
-          state: null,
-          activeJob: null,
-          journals: [],
-          backgroundConnected: false,
-        });
-      }
-      if (path === '/api/connectors') return json({ connectors: [], unreviewedProposals: [] });
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/wallet/connect') return json({ ok: true });
-      if (path === '/__dwn-test/records/conversation') return json({ records: conversations });
-      if (path === '/__dwn-test/records/message') return json({ records: messages });
-      if (path === '/__dwn-test/records/memory') return json({ records: memories });
-      if (path === '/__dwn-test/records/run') return json({ records: [] });
-      if (path === '/__dwn-test/records/trace') return json({ records: [] });
-      if (path === '/__dwn-test/records/feedback') return json({ records: [] });
-      if (path === '/__dwn-test/records/purge') return json({ records: [] });
-      if (path === '/__dwn-test/conversations') return json({ conversations });
-      const convMsgs = /^\/__dwn-test\/conversations\/([^/]+)\/messages$/.exec(path);
-      if (convMsgs) {
-        return json({ messages: messages.filter(m => m.conversationId === convMsgs[1]) });
-      }
-      const convRuns = /^\/__dwn-test\/conversations\/([^/]+)\/runs$/.exec(path);
-      if (convRuns) return json({ runs: [] });
-      if (path === '/__dwn-test/memories') return json({ memories });
-      if (path === '/__dwn-test/protocols') {
-        return json({ protocols: [tasksProtocol] });
-      }
-      if (path === '/__dwn-test/protocols/tasks') {
-        return json({ protocol: tasksProtocol });
-      }
-      if (path === '/__dwn-test/protocols/tasks/records') {
-        return json({ records: taskRecords });
-      }
-      return json({ ok: true });
+  await mockStandardApiRoutes(
+    page,
+    { conversation: conversations, message: messages, memory: memories, run: [], trace: [], feedback: [], purge: [] },
+    {
+      connectors: { unreviewedProposals: [] },
+      onRoute: async ({ path, json }) => {
+        if (path === '/api/background/jobs') {
+          await json({ jobs: [] });
+          return true;
+        }
+        if (path === '/api/background/reviews') {
+          await json({ reviews: [] });
+          return true;
+        }
+        if (path === '/api/background/policies') {
+          await json({ policies: [] });
+          return true;
+        }
+        if (path === '/api/background/memory/dream') {
+          await json({
+            schedule: null,
+            config: { enabled: false },
+            state: null,
+            activeJob: null,
+            journals: [],
+            backgroundConnected: false,
+          });
+          return true;
+        }
+        if (path === '/__dwn-test/wallet/connect') {
+          await json({ ok: true });
+          return true;
+        }
+        if (path === '/__dwn-test/protocols') {
+          await json({ protocols: [tasksProtocol] });
+          return true;
+        }
+        if (path === '/__dwn-test/protocols/tasks') {
+          await json({ protocol: tasksProtocol });
+          return true;
+        }
+        if (path === '/__dwn-test/protocols/tasks/records') {
+          await json({ records: taskRecords });
+          return true;
+        }
+        return false;
+      },
     },
   );
 }

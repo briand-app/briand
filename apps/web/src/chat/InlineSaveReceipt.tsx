@@ -361,17 +361,15 @@ export function InlineSaveReceipt({
     savedItems.some(item => !item.isUndone) &&
     Boolean(onSelectAppIdea);
 
-  const { apps, suggestions, dismissedIds } = useSharedApps(ownerDid, eligibleForIdeas);
+  const { apps } = useSharedApps(ownerDid, eligibleForIdeas);
   const ideaBundle = useMemo(() => {
     if (!eligibleForIdeas) return { ideas: [] as ReceiptAppIdea[], existingApp: undefined };
     const savedActiveModules = [...new Set(savedItems.filter(item => !item.isUndone).map(item => item.summary.module))];
     return deriveReceiptAppIdeas({
       modules: savedActiveModules,
       apps,
-      suggestions,
-      dismissedIds,
     });
-  }, [eligibleForIdeas, savedItems, apps, suggestions, dismissedIds]);
+  }, [eligibleForIdeas, savedItems, apps]);
 
   if (!modules.length) return null;
 

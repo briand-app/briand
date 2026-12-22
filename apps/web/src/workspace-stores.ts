@@ -1,112 +1,194 @@
 import { useCallback, useEffect, useState } from 'react';
 import { isTerminalJob, type BackgroundJob } from '@briand/shared/background-jobs';
-import type { PersonalApp, PersonalAppSuggestion } from '@briand/shared/personal-apps';
+import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
-import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { backgroundApi, browserBackground } from './background-client';
+import { backgroundApi } from './background-client';
 import { watchChanges } from './change-stream';
 import { browserData } from './enbox-client';
 import { errorCodeOf, errorText } from './error-text';
 
-interface ReceiptsState {
-  ownerDid: string;
-  receipts: CaptureReceipt[];
-  loaded: boolean;
-  error: string;
-}
+type Listener = () => void;
 
-interface AppsState {
+interface OwnerResourceState<T> {
   ownerDid: string;
-  apps: PersonalApp[];
-  suggestions: PersonalAppSuggestion[];
-  dismissedIds: string[];
-  accessRequired: boolean;
+  data: T;
   loaded: boolean;
   error: string;
   errorCode?: string;
 }
 
-type Listener = () => void;
+/**
+ * Shared owner-scoped resource cache with in-flight coalescing, at most one trailing refresh
+ * for overlapping invalidations, StrictMode-safe SSE watch teardown, and revalidation on remount.
+ */
+function createOwnerResourceStore<T>(config: {
+  initialData: () => T;
+  fetch: (ownerDid: string) => Promise<T>;
+  formatError: (err: unknown) => { message: string; code?: string };
+  subscribe: (ownerDid: string, triggerRefresh: () => void) => () => void;
+}) {
+  let cache: OwnerResourceState<T> | undefined;
+  let inFlight: { ownerDid: string; promise: Promise<OwnerResourceState<T> | undefined> } | undefined;
+  let dirty = false;
+  let needsRevalidate = false;
+  let stopWatch: (() => void) | undefined;
+  const listeners = new Set<Listener>();
 
-// Shared owner-scoped receipt cache: coalesces overlapping fetches into at most one trailing refresh,
-// and revalidates whenever subscribers remount after a period with zero active SSE listeners.
-let receiptsCache: ReceiptsState | undefined;
-let receiptsInFlight: { ownerDid: string; promise: Promise<CaptureReceipt[]> } | undefined;
-let receiptsDirty = false;
-let receiptsNeedsRevalidate = false;
-let receiptsStopWatch: (() => void) | undefined;
-const receiptsListeners = new Set<Listener>();
+  const emit = () => {
+    for (const listener of listeners) listener();
+  };
 
-function emitReceipts() {
-  for (const listener of receiptsListeners) listener();
+  const reset = (ownerDid?: string) => {
+    stopWatch?.();
+    stopWatch = undefined;
+    inFlight = undefined;
+    dirty = false;
+    needsRevalidate = false;
+    cache = ownerDid
+      ? { ownerDid, data: config.initialData(), loaded: false, error: '', errorCode: undefined }
+      : undefined;
+  };
+
+  const refresh = async (
+    ownerDid: string,
+    options?: { markDirtyIfInFlight?: boolean },
+  ): Promise<OwnerResourceState<T> | undefined> => {
+    if (!ownerDid) return undefined;
+    if (cache?.ownerDid !== ownerDid) reset(ownerDid);
+    if (inFlight && inFlight.ownerDid === ownerDid) {
+      // Queue one trailing refresh for SSE invalidations / explicit refreshes arriving mid-flight,
+      // while simultaneous sibling component mounts simply coalesce onto the active initial read.
+      if (options?.markDirtyIfInFlight !== false) dirty = true;
+      return inFlight.promise;
+    }
+    const activeOwner = ownerDid;
+    let promise!: Promise<OwnerResourceState<T> | undefined>;
+    promise = (async () => {
+      try {
+        let first = true;
+        while (first || dirty) {
+          first = false;
+          dirty = false;
+          needsRevalidate = false;
+          try {
+            const nextData = await config.fetch(activeOwner);
+            if (browserData.getSnapshot().did !== activeOwner || cache?.ownerDid !== activeOwner) {
+              return undefined;
+            }
+            cache = {
+              ownerDid: activeOwner,
+              data: nextData,
+              loaded: true,
+              error: '',
+              errorCode: undefined,
+            };
+            emit();
+          } catch (err) {
+            if (browserData.getSnapshot().did !== activeOwner || cache?.ownerDid !== activeOwner) {
+              return undefined;
+            }
+            const formatted = config.formatError(err);
+            cache = {
+              ownerDid: activeOwner,
+              data: cache?.data ?? config.initialData(),
+              loaded: true,
+              error: formatted.message,
+              errorCode: formatted.code,
+            };
+            emit();
+            // Don't spin endlessly on a persistent network failure unless another invalidation arrived.
+            if (!dirty) break;
+          }
+        }
+        return cache?.ownerDid === activeOwner ? cache : undefined;
+      } finally {
+        if (inFlight?.promise === promise) inFlight = undefined;
+      }
+    })();
+    inFlight = { ownerDid: activeOwner, promise };
+    return promise;
+  };
+
+  const clear = (ownerDid?: string) => {
+    if (!ownerDid || cache?.ownerDid === ownerDid) reset();
+    emit();
+  };
+
+  const useResource = (ownerDid: string | undefined, enabled = true) => {
+    const [, bump] = useState(0);
+
+    useEffect(() => {
+      if (!enabled || !ownerDid) return;
+      if (cache?.ownerDid !== ownerDid) {
+        reset(ownerDid);
+        emit();
+      }
+      const listener = () => bump(n => n + 1);
+      listeners.add(listener);
+      if (!stopWatch) {
+        stopWatch = config.subscribe(ownerDid, () => {
+          void refresh(ownerDid);
+        });
+      }
+      if (!cache?.loaded || needsRevalidate) {
+        void refresh(ownerDid, { markDirtyIfInFlight: needsRevalidate });
+      }
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) {
+          // Defer teardown past a microtask so React StrictMode's synchronous mount->cleanup->remount
+          // does not falsely mark the cache stale and issue a duplicate initial GET.
+          queueMicrotask(() => {
+            if (listeners.size === 0) {
+              stopWatch?.();
+              stopWatch = undefined;
+              needsRevalidate = true;
+            }
+          });
+        }
+      };
+    }, [ownerDid, enabled]);
+
+    const triggerRefresh = useCallback(() => {
+      if (ownerDid) void refresh(ownerDid);
+    }, [ownerDid]);
+
+    if (!enabled || !ownerDid || cache?.ownerDid !== ownerDid) {
+      return {
+        data: config.initialData(),
+        loaded: false,
+        error: '',
+        errorCode: undefined as string | undefined,
+        refresh: triggerRefresh,
+      };
+    }
+    return {
+      data: cache.data,
+      loaded: cache.loaded,
+      error: cache.error,
+      errorCode: cache.errorCode,
+      refresh: triggerRefresh,
+    };
+  };
+
+  return { refresh, clear, useResource };
 }
 
-function resetReceiptsCache(ownerDid?: string) {
-  receiptsStopWatch?.();
-  receiptsStopWatch = undefined;
-  receiptsInFlight = undefined;
-  receiptsDirty = false;
-  receiptsNeedsRevalidate = false;
-  receiptsCache = ownerDid ? { ownerDid, receipts: [], loaded: false, error: '' } : undefined;
-}
+const receiptsStore = createOwnerResourceStore<CaptureReceipt[]>({
+  initialData: () => [],
+  fetch: async () => {
+    const data = await backgroundApi<{ receipts: CaptureReceipt[] }>('/receipts');
+    return Array.isArray(data.receipts) ? data.receipts : [];
+  },
+  formatError: err => ({ message: err instanceof Error ? err.message : 'Unable to load receipts.' }),
+  subscribe: (ownerDid, triggerRefresh) => watchChanges(ownerDid, 'receipts', triggerRefresh),
+});
 
 export async function refreshSharedReceipts(
   ownerDid: string,
   options?: { markDirtyIfInFlight?: boolean },
 ): Promise<CaptureReceipt[]> {
-  if (!ownerDid) return [];
-  if (receiptsCache?.ownerDid !== ownerDid) resetReceiptsCache(ownerDid);
-  if (receiptsInFlight && receiptsInFlight.ownerDid === ownerDid) {
-    // Queue one trailing refresh for SSE invalidations / explicit refreshes arriving mid-flight,
-    // while simultaneous sibling component mounts simply coalesce onto the active initial read.
-    if (options?.markDirtyIfInFlight !== false) {
-      receiptsDirty = true;
-    }
-    return receiptsInFlight.promise;
-  }
-  const activeOwner = ownerDid;
-  let promise!: Promise<CaptureReceipt[]>;
-  promise = (async () => {
-    try {
-      let first = true;
-      while (first || receiptsDirty) {
-        first = false;
-        receiptsDirty = false;
-        receiptsNeedsRevalidate = false;
-        try {
-          const data = await backgroundApi<{ receipts: CaptureReceipt[] }>('/receipts');
-          if (browserData.getSnapshot().did !== activeOwner || receiptsCache?.ownerDid !== activeOwner) {
-            return [];
-          }
-          receiptsCache = {
-            ownerDid: activeOwner,
-            receipts: Array.isArray(data.receipts) ? data.receipts : [],
-            loaded: true,
-            error: '',
-          };
-          emitReceipts();
-        } catch (err) {
-          if (browserData.getSnapshot().did !== activeOwner || receiptsCache?.ownerDid !== activeOwner) {
-            return [];
-          }
-          receiptsCache = {
-            ownerDid: activeOwner,
-            receipts: receiptsCache?.receipts ?? [],
-            loaded: true,
-            error: err instanceof Error ? err.message : 'Unable to load receipts.',
-          };
-          emitReceipts();
-          // Don't spin endlessly on a persistent network failure unless another invalidation arrived.
-          if (!receiptsDirty) break;
-        }
-      }
-      return receiptsCache?.ownerDid === activeOwner ? receiptsCache.receipts : [];
-    } finally {
-      if (receiptsInFlight?.promise === promise) receiptsInFlight = undefined;
-    }
-  })();
-  receiptsInFlight = { ownerDid: activeOwner, promise };
-  return promise;
+  return (await receiptsStore.refresh(ownerDid, options))?.data ?? [];
 }
 
 export function useSharedReceipts(
@@ -118,196 +200,67 @@ export function useSharedReceipts(
   error: string;
   refresh: () => void;
 } {
-  const [, bump] = useState(0);
+  const { data, loaded, error, refresh } = receiptsStore.useResource(ownerDid, enabled);
+  return { receipts: data, loaded, error, refresh };
+}
 
-  useEffect(() => {
-    if (!enabled || !ownerDid) return;
-    if (receiptsCache?.ownerDid !== ownerDid) {
-      resetReceiptsCache(ownerDid);
-      emitReceipts();
-    }
-    const listener = () => bump(n => n + 1);
-    receiptsListeners.add(listener);
-    if (!receiptsStopWatch) {
-      receiptsStopWatch = watchChanges(ownerDid, 'receipts', () => {
-        void refreshSharedReceipts(ownerDid);
-      });
-    }
-    if (!receiptsCache?.loaded || receiptsNeedsRevalidate) {
-      // Queue one trailing read when returning after an unsubscribed gap while still coalescing
-      // simultaneous sibling mounts during initial load.
-      void refreshSharedReceipts(ownerDid, { markDirtyIfInFlight: receiptsNeedsRevalidate });
-    }
-    return () => {
-      receiptsListeners.delete(listener);
-      if (receiptsListeners.size === 0) {
-        // Defer teardown past a microtask so React StrictMode's synchronous mount->cleanup->remount
-        // does not falsely mark the cache stale and issue a duplicate initial GET.
-        queueMicrotask(() => {
-          if (receiptsListeners.size === 0) {
-            receiptsStopWatch?.();
-            receiptsStopWatch = undefined;
-            receiptsNeedsRevalidate = true;
-          }
-        });
-      }
+interface AppsPayload {
+  apps: PersonalApp[];
+  accessRequired: boolean;
+}
+
+export interface AppsState extends AppsPayload {
+  ownerDid: string;
+  loaded: boolean;
+  error: string;
+  errorCode?: string;
+}
+
+const appsStore = createOwnerResourceStore<AppsPayload>({
+  initialData: () => ({ apps: [], accessRequired: false }),
+  fetch: async () => {
+    const data = await backgroundApi<{ apps: PersonalApp[]; accessRequired?: boolean }>('/apps');
+    return {
+      apps: Array.isArray(data.apps) ? data.apps : [],
+      accessRequired: data.accessRequired === true,
     };
-  }, [ownerDid, enabled]);
-
-  const refresh = useCallback(() => {
-    if (ownerDid) void refreshSharedReceipts(ownerDid);
-  }, [ownerDid]);
-
-  if (!enabled || !ownerDid || receiptsCache?.ownerDid !== ownerDid) {
-    return { receipts: [], loaded: false, error: '', refresh };
-  }
-  return {
-    receipts: receiptsCache.receipts,
-    loaded: receiptsCache.loaded,
-    error: receiptsCache.error,
-    refresh,
-  };
-}
-
-// Shared owner-scoped apps & suggestions cache: preserves raw suggestions alongside dismissedIds so
-// deriveReceiptAppIdeas can associate dismissals with modules, queues one trailing refresh on overlap,
-// and revalidates whenever resubscribing after an unsubscribed gap.
-let appsCache: AppsState | undefined;
-let appsInFlight: { ownerDid: string; promise: Promise<AppsState | undefined> } | undefined;
-let appsDirty = false;
-let appsNeedsRevalidate = false;
-let appsStopAppsWatch: (() => void) | undefined;
-let appsStopJobsWatch: (() => void) | undefined;
-const appsListeners = new Set<Listener>();
-
-function emitApps() {
-  for (const listener of appsListeners) listener();
-}
-
-function resetAppsCache(ownerDid?: string) {
-  appsStopAppsWatch?.();
-  appsStopJobsWatch?.();
-  appsStopAppsWatch = undefined;
-  appsStopJobsWatch = undefined;
-  appsInFlight = undefined;
-  appsDirty = false;
-  appsNeedsRevalidate = false;
-  appsCache = ownerDid
-    ? {
-        ownerDid,
-        apps: [],
-        suggestions: [],
-        dismissedIds: [],
-        accessRequired: false,
-        loaded: false,
-        error: '',
-        errorCode: undefined,
+  },
+  formatError: err => ({ message: errorText(err), code: errorCodeOf(err) }),
+  subscribe: (ownerDid, triggerRefresh) => {
+    const stopApps = watchChanges(ownerDid, 'apps', triggerRefresh);
+    const stopJobs = watchChanges(ownerDid, 'jobs', detail => {
+      const pushed = detail?.jobs;
+      if (!pushed) {
+        triggerRefresh();
+        return;
       }
-    : undefined;
-}
+      if (
+        pushed.some(job => (job.kind === 'apps.build' || job.kind === 'apps.publish') && job.status === 'succeeded')
+      ) {
+        triggerRefresh();
+      }
+    });
+    return () => {
+      stopApps();
+      stopJobs();
+    };
+  },
+});
 
 export async function refreshSharedApps(
   ownerDid: string,
   options?: { markDirtyIfInFlight?: boolean },
 ): Promise<AppsState | undefined> {
-  if (!ownerDid) return undefined;
-  if (appsCache?.ownerDid !== ownerDid) resetAppsCache(ownerDid);
-  if (appsInFlight && appsInFlight.ownerDid === ownerDid) {
-    if (options?.markDirtyIfInFlight !== false) {
-      appsDirty = true;
-    }
-    return appsInFlight.promise;
-  }
-  const activeOwner = ownerDid;
-  let promise!: Promise<AppsState | undefined>;
-  promise = (async () => {
-    try {
-      let first = true;
-      while (first || appsDirty) {
-        first = false;
-        appsDirty = false;
-        appsNeedsRevalidate = false;
-        try {
-          const data = await backgroundApi<{
-            apps: PersonalApp[];
-            suggestions: PersonalAppSuggestion[];
-            accessRequired?: boolean;
-          }>('/apps');
-          if (browserData.getSnapshot().did !== activeOwner || appsCache?.ownerDid !== activeOwner) {
-            return undefined;
-          }
-          const dismissed =
-            (await browserData
-              .readLocalState<string[]>(activeOwner, 'dismissed-app-suggestions')
-              .catch(() => undefined)) ?? [];
-          if (browserData.getSnapshot().did !== activeOwner || appsCache?.ownerDid !== activeOwner) {
-            return undefined;
-          }
-          const apps = Array.isArray(data.apps) ? data.apps : [];
-          // Keep full server suggestions intact alongside dismissedIds so downstream idea derivation
-          // still sees which modules were explicitly dismissed (never strips them before matching).
-          const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
-          appsCache = {
-            ownerDid: activeOwner,
-            apps,
-            suggestions,
-            dismissedIds: dismissed,
-            accessRequired: data.accessRequired === true,
-            loaded: true,
-            error: '',
-            errorCode: undefined,
-          };
-          emitApps();
-        } catch (err) {
-          if (browserData.getSnapshot().did !== activeOwner || appsCache?.ownerDid !== activeOwner) {
-            return undefined;
-          }
-          appsCache = {
-            ownerDid: activeOwner,
-            apps: appsCache?.apps ?? [],
-            suggestions: appsCache?.suggestions ?? [],
-            dismissedIds: appsCache?.dismissedIds ?? [],
-            accessRequired: appsCache?.accessRequired ?? false,
-            loaded: true,
-            error: errorText(err),
-            errorCode: errorCodeOf(err),
-          };
-          emitApps();
-          if (!appsDirty) break;
-        }
-      }
-      return appsCache?.ownerDid === activeOwner ? appsCache : undefined;
-    } finally {
-      if (appsInFlight?.promise === promise) appsInFlight = undefined;
-    }
-  })();
-  appsInFlight = { ownerDid: activeOwner, promise };
-  return promise;
-}
-
-export async function dismissSharedSuggestion(
-  ownerDid: string,
-  suggestionId: string,
-  accessRequired: boolean,
-): Promise<void> {
-  if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
-  if (accessRequired) {
-    const previous =
-      (await browserData.readLocalState<string[]>(ownerDid, 'dismissed-app-suggestions').catch(() => undefined)) ?? [];
-    await browserData.writeLocalState(
-      ownerDid,
-      'dismissed-app-suggestions',
-      [...new Set([...previous, suggestionId])].slice(-100),
-    );
-  } else {
-    await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
-    if (browserData.getSnapshot().did !== ownerDid) return;
-    await backgroundApi(`/suggestions/${encodeURIComponent(suggestionId)}/dismiss`, {
-      method: 'POST',
-      body: JSON.stringify({ requestId: crypto.randomUUID() }),
-    });
-  }
-  await refreshSharedApps(ownerDid);
+  const state = await appsStore.refresh(ownerDid, options);
+  if (!state) return undefined;
+  return {
+    ownerDid: state.ownerDid,
+    apps: state.data.apps,
+    accessRequired: state.data.accessRequired,
+    loaded: state.loaded,
+    error: state.error,
+    errorCode: state.errorCode,
+  };
 }
 
 export function useSharedApps(
@@ -315,91 +268,19 @@ export function useSharedApps(
   enabled = true,
 ): {
   apps: PersonalApp[];
-  suggestions: PersonalAppSuggestion[];
-  dismissedIds: string[];
   accessRequired: boolean;
   loaded: boolean;
   error: string;
   errorCode?: string;
   refresh: () => void;
 } {
-  const [, bump] = useState(0);
-
-  useEffect(() => {
-    if (!enabled || !ownerDid) return;
-    if (appsCache?.ownerDid !== ownerDid) {
-      resetAppsCache(ownerDid);
-      emitApps();
-    }
-    const listener = () => bump(n => n + 1);
-    appsListeners.add(listener);
-    if (!appsStopAppsWatch) {
-      appsStopAppsWatch = watchChanges(ownerDid, 'apps', () => {
-        void refreshSharedApps(ownerDid);
-      });
-    }
-    if (!appsStopJobsWatch) {
-      appsStopJobsWatch = watchChanges(ownerDid, 'jobs', detail => {
-        const pushed = detail?.jobs;
-        if (!pushed) {
-          void refreshSharedApps(ownerDid);
-          return;
-        }
-        const relevant = pushed.some(
-          job =>
-            (job.kind === 'apps.suggest' || job.kind === 'apps.build' || job.kind === 'apps.publish') &&
-            job.status === 'succeeded',
-        );
-        if (relevant) void refreshSharedApps(ownerDid);
-      });
-    }
-    if (!appsCache?.loaded || appsNeedsRevalidate) {
-      // Queue one trailing read when returning after an unsubscribed gap while still coalescing
-      // simultaneous sibling mounts during initial load.
-      void refreshSharedApps(ownerDid, { markDirtyIfInFlight: appsNeedsRevalidate });
-    }
-    return () => {
-      appsListeners.delete(listener);
-      if (appsListeners.size === 0) {
-        // Defer teardown past a microtask so React StrictMode's synchronous mount->cleanup->remount
-        // does not falsely mark the cache stale and issue a duplicate initial GET.
-        queueMicrotask(() => {
-          if (appsListeners.size === 0) {
-            appsStopAppsWatch?.();
-            appsStopJobsWatch?.();
-            appsStopAppsWatch = undefined;
-            appsStopJobsWatch = undefined;
-            appsNeedsRevalidate = true;
-          }
-        });
-      }
-    };
-  }, [ownerDid, enabled]);
-
-  const refresh = useCallback(() => {
-    if (ownerDid) void refreshSharedApps(ownerDid);
-  }, [ownerDid]);
-
-  if (!enabled || !ownerDid || appsCache?.ownerDid !== ownerDid) {
-    return {
-      apps: [],
-      suggestions: [],
-      dismissedIds: [],
-      accessRequired: false,
-      loaded: false,
-      error: '',
-      errorCode: undefined,
-      refresh,
-    };
-  }
+  const { data, loaded, error, errorCode, refresh } = appsStore.useResource(ownerDid, enabled);
   return {
-    apps: appsCache.apps,
-    suggestions: appsCache.suggestions,
-    dismissedIds: appsCache.dismissedIds,
-    accessRequired: appsCache.accessRequired,
-    loaded: appsCache.loaded,
-    error: appsCache.error,
-    errorCode: appsCache.errorCode,
+    apps: data.apps,
+    accessRequired: data.accessRequired,
+    loaded,
+    error,
+    errorCode,
     refresh,
   };
 }
@@ -467,21 +348,17 @@ export function trackUndoJob(
 }
 
 export function clearOwnerWorkspaceStores(ownerDid?: string): void {
+  receiptsStore.clear(ownerDid);
+  appsStore.clear(ownerDid);
   if (!ownerDid) {
-    resetReceiptsCache();
-    resetAppsCache();
     trackedUndoByOwner.clear();
     undoJobLookups.clear();
   } else {
-    if (receiptsCache?.ownerDid === ownerDid) resetReceiptsCache();
-    if (appsCache?.ownerDid === ownerDid) resetAppsCache();
     trackedUndoByOwner.delete(ownerDid);
     for (const key of undoJobLookups.keys()) {
       if (key.startsWith(`${ownerDid}\n`)) undoJobLookups.delete(key);
     }
   }
-  emitReceipts();
-  emitApps();
   emitUndo();
 }
 
@@ -522,6 +399,29 @@ function lookupTrackedUndoJob(ownerDid: string, operationId: string, jobId: stri
   undoJobLookups.set(key, promise);
 }
 
+function reconcileTrackedUndoJobs(ownerDid: string, incomingJobs: readonly BackgroundJob[]): void {
+  const prevMap = trackedUndoByOwner.get(ownerDid);
+  if (!prevMap || prevMap.size === 0) return;
+
+  const byId = new Map(incomingJobs.map(job => [job.id, job]));
+  let nextMap: Map<string, TrackedUndoOp> | undefined;
+  for (const [opId, tracked] of prevMap.entries()) {
+    const live = byId.get(tracked.jobId);
+    if (live) {
+      if (shouldAdoptUndoJob(tracked.job, live)) {
+        nextMap ??= new Map(prevMap);
+        nextMap.set(opId, { ...tracked, job: live });
+      }
+    } else if (!tracked.job || !isTerminalJob(tracked.job.status)) {
+      lookupTrackedUndoJob(ownerDid, opId, tracked.jobId);
+    }
+  }
+  if (nextMap) {
+    trackedUndoByOwner.set(ownerDid, nextMap);
+    emitUndo();
+  }
+}
+
 export function useTrackedUndo(
   ownerDid: string | undefined,
   recentJobs: readonly BackgroundJob[] = [],
@@ -537,54 +437,15 @@ export function useTrackedUndo(
 
   // Sync live updates from recentJobs into the retained cache and follow evicted non-terminal jobs by exact ID.
   useEffect(() => {
-    if (!ownerDid) return;
-    const prevMap = trackedUndoByOwner.get(ownerDid);
-    if (!prevMap || prevMap.size === 0) return;
-
-    const byId = new Map(recentJobs.map(job => [job.id, job]));
-    let nextMap: Map<string, TrackedUndoOp> | undefined;
-    for (const [opId, tracked] of prevMap.entries()) {
-      const live = byId.get(tracked.jobId);
-      if (live) {
-        if (shouldAdoptUndoJob(tracked.job, live)) {
-          nextMap ??= new Map(prevMap);
-          nextMap.set(opId, { ...tracked, job: live });
-        }
-      } else if (!tracked.job || !isTerminalJob(tracked.job.status)) {
-        lookupTrackedUndoJob(ownerDid, opId, tracked.jobId);
-      }
-    }
-    if (nextMap) {
-      trackedUndoByOwner.set(ownerDid, nextMap);
-      emitUndo();
-    }
+    if (ownerDid) reconcileTrackedUndoJobs(ownerDid, recentJobs);
   }, [ownerDid, recentJobs]);
 
   // Also re-check evicted non-terminal tracked undo jobs whenever a jobs SSE event fires.
   useEffect(() => {
     if (!ownerDid) return;
-    const stop = watchChanges(ownerDid, 'jobs', detail => {
-      const prevMap = trackedUndoByOwner.get(ownerDid);
-      if (!prevMap || prevMap.size === 0) return;
-      const pushedById = new Map((detail?.jobs ?? []).map(job => [job.id, job]));
-      let nextMap: Map<string, TrackedUndoOp> | undefined;
-      for (const [opId, tracked] of prevMap.entries()) {
-        const pushed = pushedById.get(tracked.jobId);
-        if (pushed) {
-          if (shouldAdoptUndoJob(tracked.job, pushed)) {
-            nextMap ??= new Map(prevMap);
-            nextMap.set(opId, { ...tracked, job: pushed });
-          }
-        } else if (!tracked.job || !isTerminalJob(tracked.job.status)) {
-          lookupTrackedUndoJob(ownerDid, opId, tracked.jobId);
-        }
-      }
-      if (nextMap) {
-        trackedUndoByOwner.set(ownerDid, nextMap);
-        emitUndo();
-      }
+    return watchChanges(ownerDid, 'jobs', detail => {
+      reconcileTrackedUndoJobs(ownerDid, detail?.jobs ?? []);
     });
-    return stop;
   }, [ownerDid]);
 
   if (!ownerDid) return EMPTY_TRACKED_UNDO;

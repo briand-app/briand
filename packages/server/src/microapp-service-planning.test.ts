@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveAppModelVariants } from '@briand/shared/app-model-variants';
 import { findModule, moduleDirectory } from '@briand/shared/module-directory';
 import { appBindingPaths, appModuleParentOptions, reachableAppPaths } from '@briand/shared/personal-apps';
 import { describeServicePurpose, PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
@@ -19,9 +18,8 @@ import {
   validateAppWorkflow,
 } from './microapp-planning.js';
 import {
-  APP_GENERATION_INSTRUCTIONS,
-  APP_REPAIR_INSTRUCTIONS,
   buildAppGenerationInstructions,
+  buildAppPlanningInstructions,
   buildAppRepairInstructions,
   MicroAppService,
   parseAppSource,
@@ -66,55 +64,60 @@ test('a generated source package is read from fenced blocks or JSON, with stray 
 });
 
 test('generation instructions teach full-viewport standalone dapp craft without naming specific demo apps', () => {
-  assert.doesNotMatch(APP_GENERATION_INSTRUCTIONS, /\b(?:notesd|dnoted)\b/i);
-  assert.doesNotMatch(APP_GENERATION_INSTRUCTIONS, /runtime header already spans/i);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /100dvh/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /data-theme="dark"/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\boneOf\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\buseEnboxConnection\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /React DOM/i);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /@enbox\/react/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\.\/runtime/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\brecharts\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\{"tsx":/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /user best practices for UX and UI/i);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /progressive disclosure/i);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /focus-visible/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /390×844/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /preview screenshots/i);
-  assert.match(APP_REPAIR_INSTRUCTIONS, /user best practices for UX and UI/i);
+  const generationInstructions = buildAppGenerationInstructions();
+  const repairInstructions = buildAppRepairInstructions();
+  assert.doesNotMatch(generationInstructions, /\b(?:notesd|dnoted)\b/i);
+  assert.doesNotMatch(generationInstructions, /runtime header already spans/i);
+  assert.doesNotMatch(generationInstructions, /openSourceLink/);
+  assert.match(generationInstructions, /100dvh/);
+  assert.match(generationInstructions, /data-theme="dark"/);
+  assert.match(generationInstructions, /\boneOf\b/);
+  assert.match(generationInstructions, /\buseEnboxConnection\b/);
+  assert.match(generationInstructions, /React DOM/i);
+  assert.match(generationInstructions, /@enbox\/react/);
+  assert.match(generationInstructions, /\.\/runtime/);
+  assert.match(generationInstructions, /\brecharts\b/);
+  assert.match(generationInstructions, /\{"tsx":/);
+  assert.match(generationInstructions, /user best practices for UX and UI/i);
+  assert.match(generationInstructions, /progressive disclosure/i);
+  assert.match(generationInstructions, /focus-visible/);
+  assert.match(generationInstructions, /390×844/);
+  assert.match(generationInstructions, /preview screenshots/i);
+  assert.match(repairInstructions, /user best practices for UX and UI/i);
 });
 
 test('generation and repair instructions expose normal web APIs, leaflet, lucide-react, and curated keyless services while banning script execution primitives and API-key map tiles', () => {
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\bleaflet\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\blucide-react\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\bfetch\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\blocalStorage\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /server\.arcgisonline\.com/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /tile\.openstreetmap\.fr\/hot/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /NEVER use CARTO/i);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /geocode\.arcgis\.com/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /forStorage=false/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /attemptedRef/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /Stored coordinates FIRST[\s\S]*agentGuidance/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /module metadata\/agentGuidance/);
+  const generationInstructions = buildAppGenerationInstructions();
+  const repairInstructions = buildAppRepairInstructions();
+  assert.match(generationInstructions, /\bleaflet\b/);
+  assert.match(generationInstructions, /\blucide-react\b/);
+  assert.match(generationInstructions, /\bfetch\b/);
+  assert.match(generationInstructions, /\blocalStorage\b/);
+  assert.match(generationInstructions, /server\.arcgisonline\.com/);
+  assert.match(generationInstructions, /tile\.openstreetmap\.fr\/hot/);
+  assert.match(generationInstructions, /NEVER use CARTO/i);
+  assert.match(generationInstructions, /geocode\.arcgis\.com/);
+  assert.match(generationInstructions, /forStorage=false/);
+  assert.match(generationInstructions, /attemptedRef/);
+  assert.match(generationInstructions, /Stored coordinates FIRST[\s\S]*agentGuidance/);
+  assert.match(generationInstructions, /module metadata\/agentGuidance/);
   for (const id of ['places', 'events', 'trips']) {
     assert.match(
       findModule(id)!.bundle.definition.metadata?.agentGuidance ?? '',
       /https:\/\/enbox\.id\/modules\/places\/v1/,
     );
   }
-  assert.match(APP_GENERATION_INSTRUCTIONS, /photon\.komoot\.io/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /api\.open-meteo\.com/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /\bdangerouslySetInnerHTML\b/);
-  assert.match(APP_GENERATION_INSTRUCTIONS, /<script>/);
-  assert.match(APP_REPAIR_INSTRUCTIONS, /\bleaflet\b/);
-  assert.match(APP_REPAIR_INSTRUCTIONS, /basemaps\.cartocdn\.com/);
-  assert.match(APP_REPAIR_INSTRUCTIONS, /forStorage=false/);
-  assert.match(APP_REPAIR_INSTRUCTIONS, /headless browser runtime verification/i);
-  assert.match(APP_REPAIR_INSTRUCTIONS, /\[VISUAL_CONTRAST\]/);
-  assert.match(APP_REPAIR_INSTRUCTIONS, /\bfetch\(\)/);
-  assert.match(APP_REPAIR_INSTRUCTIONS, /<script>/);
+  assert.match(generationInstructions, /photon\.komoot\.io/);
+  assert.match(generationInstructions, /api\.open-meteo\.com/);
+  assert.match(generationInstructions, /\bdangerouslySetInnerHTML\b/);
+  assert.match(generationInstructions, /<script>/);
+  assert.match(repairInstructions, /\bleaflet\b/);
+  assert.match(repairInstructions, /basemaps\.cartocdn\.com/);
+  assert.match(repairInstructions, /forStorage=false/);
+  assert.match(repairInstructions, /headless browser runtime verification/i);
+  assert.match(repairInstructions, /\[VISUAL_CONTRAST\]/);
+  assert.match(repairInstructions, /\bfetch\(\)/);
+  assert.match(repairInstructions, /<script>/);
 
   const mapServices = PUBLIC_KEYLESS_SERVICES.filter(entry => entry.category === 'maps');
   assert.ok(mapServices.some(entry => entry.id === 'esri-topo-tiles' && entry.url.includes('{z}/{y}/{x}')));
@@ -155,8 +158,6 @@ test('a module selection is sufficient to build an app and a blank revision pres
   assert.deepEqual(validateAppBuild({ modules: [...many, many[0]], writeModules: many }).modules, many);
   assert.throws(() => validateAppBuild({ ...input, request: 1 }), /description/);
   assert.throws(() => validateAppBuild({ ...input, request: 'a'.repeat(4001) }), /4,000/);
-  assert.equal(validateAppBuild({ ...input, modelVariant: 'hydrogen-inkling' }).modelVariant, 'hydrogen-inkling');
-  assert.throws(() => validateAppBuild({ ...input, modelVariant: 'anthropic/claude-fable-5.2' }), /variant/i);
 });
 
 test('workflow verification accepts useful read interactions and confines planned actions to supported paths and permissions', () => {
@@ -395,118 +396,7 @@ test('five module schemas and long clarification history reach planning without 
   assert.equal(JSON.parse(messages.at(-1)!.content).request, request);
 });
 
-test('allowlisted appModelVariants route per-build planning and code models without accepting arbitrary model IDs', async () => {
-  const TASKS = findModule('tasks')!.bundle.definition.module;
-  const observed: Array<{ kind: 'plan' | 'code'; modelOverride?: string }> = [];
-  const inference: InferenceProvider = {
-    model: 'deepseek/deepseek-v4.1-flash-1017',
-    models: {
-      chat: 'deepseek/deepseek-v4.1-flash-1017',
-      catalog: 'deepseek/deepseek-v4.1-flash-1017',
-      appPlanning: 'google/gemini-4-hydrogen',
-      appCode: 'qwen/qwen4-max',
-      specialist: 'thinkingmachines/inkling-2-small',
-      webSearch: 'deepseek/deepseek-v4.1-flash-1017',
-    },
-    run: async input => {
-      observed.push({ kind: 'plan', modelOverride: input.modelOverride });
-      return reply(
-        JSON.stringify({
-          name: 'Task Triage',
-          description: 'Review saved tasks.',
-          dataSources: [],
-          workflow: {
-            outcome: 'Triage tasks.',
-            interactions: [
-              { description: 'List saved tasks.', uses: [{ module: TASKS, path: 'task', operation: 'read' }] },
-            ],
-          },
-        }),
-      );
-    },
-    generate: async input => {
-      observed.push({ kind: 'code', modelOverride: input.modelOverride });
-      return reply(
-        JSON.stringify({
-          tsx:
-            "import { useFeature, useStore } from '@enbox/react'; import { AppStore } from './runtime'; export default function App() { const app = useFeature(AppStore); const { records } = useStore(app.collection(" +
-            JSON.stringify(TASKS) +
-            ", 'task')); return <main>{records.length}</main>; }",
-          css: 'main{padding:16px}',
-        }),
-      );
-    },
-  };
-  const env = await createMicroAppTestEnv({
-    prefix: 'ab',
-    canonicalStock: true,
-    approveModules: ['tasks'],
-    artifacts: false,
-    secret: 'app-ab-test-secret-minimum-32-bytes',
-    appArtifact: async (_owner, req) => {
-      const versionId = `v-${'a'.repeat(40)}`;
-      if (req.operation === 'read') return { appId: req.appId, versionId, digest: 'digest-1', files: [] } as any;
-      return {
-        appId: 'app',
-        versionId,
-        digest: 'digest-1',
-        sourceArchive: 'archive-1',
-        files: [],
-        verification: {
-          status: 'skipped' as const,
-          structuralPassed: false,
-          requiredViews: [],
-          requestedCheckIds: [],
-          executedCheckIds: [],
-          passedCheckIds: [],
-          failedChecks: [],
-          timedOut: false,
-        },
-      };
-    },
-  });
-  const workspace = env.createWorkspace({
-    inference,
-    appModelVariants: resolveAppModelVariants('hydrogen-inkling,inkling-small'),
-  });
-  try {
-    workspace.start();
-    assert.throws(
-      () => workspace.submit(env.owner, 'apps.build', { modules: [TASKS], modelVariant: 'qwen4' }, 'ab-disabled'),
-      /not enabled/i,
-    );
-    const job = workspace.submit(
-      env.owner,
-      'apps.build',
-      { modules: [TASKS], modelVariant: 'hydrogen-inkling' },
-      'ab-enabled',
-    );
-    await until(env.ledger, env.owner, job.id, 'succeeded');
-    assert.deepEqual(observed, [
-      { kind: 'plan', modelOverride: 'google/gemini-4-hydrogen' },
-      { kind: 'code', modelOverride: 'thinkingmachines/inkling-2-small' },
-    ]);
-    const finished = env.ledger.get(env.owner, job.id).result as {
-      modelVariant?: string;
-      buildModels?: { appPlanning: string; appCode: string };
-    };
-    assert.equal(finished.modelVariant, 'hydrogen-inkling');
-    assert.deepEqual(finished.buildModels, {
-      appPlanning: 'google/gemini-4-hydrogen',
-      appCode: 'thinkingmachines/inkling-2-small',
-    });
-    const versions = await workspace.microapps.versions(env.owner, (finished as any).app.appId);
-    assert.equal(versions[0].modelVariant, 'hydrogen-inkling');
-    assert.deepEqual(versions[0].buildModels, {
-      appPlanning: 'google/gemini-4-hydrogen',
-      appCode: 'thinkingmachines/inkling-2-small',
-    });
-  } finally {
-    await env.cleanup();
-  }
-});
-
-test('planning exposes required/oneOf constraints, app_module_details returns full schemas, and repairs use APP_REPAIR_INSTRUCTIONS with medium effort', async () => {
+test('planning exposes required/oneOf constraints, app_module_details returns full schemas, and repairs use buildAppRepairInstructions with medium effort', async () => {
   const eventsBundle = findModule('events')!.bundle;
   const EVENTS = eventsBundle.definition.module;
   const eventsPlan = planningModule(
@@ -519,7 +409,6 @@ test('planning exposes required/oneOf constraints, app_module_details returns fu
 
   const env = await createMicroAppTestEnv({
     prefix: 'repair',
-    canonicalStock: true,
     secret: 'app-repair-test-secret-minimum-32-bytes',
   });
   const calls: Array<{ kind: string; system?: string; reasoningEffort?: string; prompt?: any }> = [];
@@ -669,7 +558,6 @@ test('sanitizeAppQuestions and validateAppBuild handle structured proposals, opt
 test('interactive planning pauses with structured questions, prevents post-answer loops, and passes diffed context on revisions', async () => {
   const env = await createMicroAppTestEnv({
     prefix: 'int',
-    canonicalStock: true,
     approveModules: ['tasks'],
     secret: 'app-interactive-test-secret-32-bytes',
   });
@@ -963,8 +851,18 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
     /server\.arcgisonline\.com|geocode\.arcgis\.com|useFileMedia|Curated free keyless HTTPS services/,
   );
   assert.ok(
-    calendarSystem.length < APP_GENERATION_INSTRUCTIONS.length - 5000,
+    calendarSystem.length < buildAppGenerationInstructions().length - 5000,
     'slicing trims >5 KB of unused domain instructions',
+  );
+  assert.doesNotMatch(
+    buildAppPlanningInstructions({
+      interactive: false,
+      needsMaps: false,
+      needsFiles: false,
+      needsExternalData: false,
+      isRevision: false,
+    }),
+    /server\.arcgisonline\.com|useFileMedia|apps\.refresh/,
   );
 
   // (b) Map revision whose edit prompt never mentions maps still retains Leaflet via previousSource.
@@ -1011,14 +909,14 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
     secret: 'phase3-test-secret-minimum-32-bytes!!',
   });
 
-  const recordedPlanOpts: Array<Record<string, unknown> | undefined> = [];
+  const recordedPlanPrompts: Array<string | undefined> = [];
   const recordedGenSystems: string[] = [];
   let runIdx = 0;
   const inference: InferenceProvider = {
     model: 'test-phase3',
     run: async input => {
       runIdx++;
-      recordedPlanOpts.push(input.appPromptOptions as Record<string, unknown> | undefined);
+      recordedPlanPrompts.push(input.appPlanningPrompt);
       if (runIdx === 1) {
         return reply(
           JSON.stringify({
@@ -1076,8 +974,8 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
       'p3-files-maps',
     );
     await until(env.ledger, env.owner, job1.id, 'succeeded');
-    assert.equal(recordedPlanOpts[0]?.needsFiles, true, 'Receipts triggers needsFiles in planning');
-    assert.equal(recordedPlanOpts[0]?.needsMaps, true, 'Places triggers needsMaps in planning');
+    assert.match(recordedPlanPrompts[0] ?? '', /useFileMedia/, 'Receipts triggers needsFiles in planning');
+    assert.match(recordedPlanPrompts[0] ?? '', /server\.arcgisonline\.com/, 'Places triggers needsMaps in planning');
     assert.match(recordedGenSystems[0], /useFileMedia/, 'Receipts build includes files/v1 useFileMedia slice');
     assert.match(recordedGenSystems[0], /server\.arcgisonline\.com/, 'Places build includes Leaflet map slice');
 
@@ -1091,7 +989,7 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
     await until(env.ledger, env.owner, job2.id, 'succeeded');
     const done2 = env.ledger.get(env.owner, job2.id);
     const eventsAppId = (done2?.result as { app: { appId: string } }).app.appId;
-    assert.equal(recordedPlanOpts[1]?.needsMaps, true);
+    assert.match(recordedPlanPrompts[1] ?? '', /server\.arcgisonline\.com/);
 
     // Build 3: Revise that Events app with a prompt that NEVER mentions maps -> previousSource preserves needsMaps!
     const job3 = workspace.submit(
@@ -1108,10 +1006,10 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
       'p3-events-rev',
     );
     await until(env.ledger, env.owner, job3.id, 'succeeded');
-    assert.equal(recordedPlanOpts[2]?.isRevision, true);
-    assert.equal(
-      recordedPlanOpts[2]?.needsMaps,
-      true,
+    assert.match(recordedPlanPrompts[2] ?? '', /On revisions/);
+    assert.match(
+      recordedPlanPrompts[2] ?? '',
+      /server\.arcgisonline\.com/,
       'planning retains needsMaps from previousSource even when edit prompt omits map keywords',
     );
     assert.match(

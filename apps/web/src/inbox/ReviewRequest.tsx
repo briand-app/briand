@@ -13,8 +13,9 @@ import {
   Wallet,
 } from 'lucide-react';
 import type { CaptureReview } from '@briand/shared/workspace-protocol';
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import type { JsonSchema } from '@briand/shared/json-schema';
 import { clearReviewFileLink, validateReviewUploadFile } from '../review-file-utils';
 import type { ModuleAccess, ProtocolDetail } from '@briand/shared/record-schema';
 import { moduleTitle } from '@briand/shared/module-directory';
@@ -25,7 +26,6 @@ import { browserData, browserProtocols } from '../enbox-client';
 import { browserAttachments } from '../attachment-store';
 import { findDirectoryBundle } from '../browser-protocols';
 import { watchChanges } from '../change-stream';
-import type { JsonSchema } from '../data/SchemaFields';
 import { InlineFieldControl, RecordEditor, isInlineEditableKind } from '../data/RecordEditor';
 import {
   canOneClickSaveAll,
@@ -374,7 +374,7 @@ export function ReviewRequest({
             drafts[review.reviewId]?.keepOriginalFiles !== false,
         );
         if (attached.some(item => item.kind === 'attachment') || hasLinkedAttachments || wantsKeepOriginal) {
-          mergeAccess(ATTACHMENT_PROTOCOL_URI, 'read');
+          mergeAccess(BRIAND_PROTOCOL_URI, 'read');
           mergeAccess(FILES_PROTOCOL_URI, 'write');
         } else if (attached.length > 0 || review.candidate.fileLinks?.length) {
           mergeAccess(FILES_PROTOCOL_URI, 'read');
@@ -535,6 +535,10 @@ export function ReviewRequest({
       const existing = draft.verifiedFields ?? [];
       return existing.includes(field) ? existing : [...existing, field];
     };
+    const commitInlineField = (field: string) => {
+      update(review.reviewId, { verifiedFields: markVerified(field) });
+      setInlineEdit(null);
+    };
     const commitInlineTitle = (nextText: string) => {
       if (!activeInline?.isTitle || !titleKey) return;
       const trimmed = nextText.trim();
@@ -669,8 +673,7 @@ export function ReviewRequest({
                           }
                           onClick={() => {
                             if (isActiveChip) {
-                              update(review.reviewId, { verifiedFields: markVerified(fact.key) });
-                              setInlineEdit(null);
+                              commitInlineField(fact.key);
                             } else {
                               setInlineEdit({
                                 reviewId: review.reviewId,
@@ -713,8 +716,7 @@ export function ReviewRequest({
                   cancelInlineEdit();
                 } else if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
                   event.preventDefault();
-                  update(review.reviewId, { verifiedFields: markVerified(activeInline.field) });
-                  setInlineEdit(null);
+                  commitInlineField(activeInline.field);
                 }
               }}
             >
@@ -736,10 +738,7 @@ export function ReviewRequest({
                 <button
                   type="button"
                   className="button primary small"
-                  onClick={() => {
-                    update(review.reviewId, { verifiedFields: markVerified(activeInline.field) });
-                    setInlineEdit(null);
-                  }}
+                  onClick={() => commitInlineField(activeInline.field)}
                 >
                   Done
                 </button>

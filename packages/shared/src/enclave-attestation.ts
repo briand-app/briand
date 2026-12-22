@@ -1,22 +1,22 @@
 import { fromBase64Url, getCachedEd25519VerifyKey, ownerDidHash, toBase64Url } from './capability-contract';
 
-export type EnclaveAttestationFormat = 'software-v1' | 'aws-nitro-nsm-v1';
+export type EnclaveAttestationFormat = 'software-v1';
 
 export interface EnclaveAttestationDocument {
   version: 1;
   format: EnclaveAttestationFormat;
   machineId: string;
   ownerDidHash: string;
-  /** P-256 ECDH public key bound inside the enclave attestation (`public_key` in Nitro NSM). */
+  /** P-256 ECDH public key bound inside the enclave attestation. */
   enclavePublicKeyJwk: JsonWebKey;
-  /** Ed25519 local SVID CA public key bound inside the enclave attestation (`user_data` in Nitro NSM). */
+  /** Ed25519 local SVID CA public key bound inside the enclave attestation. */
   coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   /** Optional hex Platform Configuration Registers (`PCR0`: image, `PCR1`: kernel, `PCR2`: app). */
   pcrs?: Record<string, string>;
   issuedAt: string;
   expiresAt: string;
   nonce?: string;
-  /** Ed25519 signature (`software-v1`) or base64url COSE_Sign1 NSM quote (`aws-nitro-nsm-v1`). */
+  /** Ed25519 signature over the canonical `software-v1` payload. */
   signatureOrQuote: string;
 }
 
@@ -25,10 +25,6 @@ export interface VerifyEnclaveAttestationOptions {
   expectedOwnerDid?: string;
   expectedOwnerDidHash?: string;
   expectedNonce?: string;
-  /** Optional expected PCR digests (e.g. `{ PCR0: '...' }`) required for hardware TEE quotes. */
-  expectedPcrs?: Record<string, string>;
-  /** Disallow `software-v1` attestations once hardware TEE mode is mandated. */
-  requireHardwareTee?: boolean;
   now?: number;
 }
 
@@ -125,9 +121,7 @@ function canonicalSoftwareAttestationBytes(input: {
 }
 
 /**
- * Software enclave attestation provider for single-tenant Firecracker Worker Machines.
- * Drop-in replaceable by a hardware `NitroNsmEnclaveAttestationProvider` (`/dev/nsm`)
- * implementing `EnclaveAttestationProvider` without changing callers or wire schemas.
+ * Software enclave attestation provider for single-tenant Worker containers.
  */
 export class SoftwareEnclaveAttestationProvider implements EnclaveAttestationProvider {
   readonly format = 'software-v1' as const;
@@ -179,22 +173,10 @@ export class SoftwareEnclaveAttestationProvider implements EnclaveAttestationPro
   }
 }
 
-export type NitroNsmQuoteVerifierFn = (
-  doc: EnclaveAttestationDocument,
-  options: VerifyEnclaveAttestationOptions & { enclaveKeyThumbprint: string },
-) => Promise<EnclaveAttestationVerification>;
-
 /**
- * Pluggable enclave attestation verifier supporting `software-v1` out of the box
- * and delegating `aws-nitro-nsm-v1` COSE_Sign1 quotes to an injected Nitro verifier.
+ * Enclave attestation verifier for `software-v1` signed documents.
  */
 export class DefaultEnclaveAttestationVerifier implements EnclaveAttestationVerifier {
-  constructor(
-    private readonly options: {
-      nitroQuoteVerifier?: NitroNsmQuoteVerifierFn;
-    } = {},
-  ) {}
-
   async verifyAttestation(
     doc: EnclaveAttestationDocument,
     options: VerifyEnclaveAttestationOptions,
@@ -253,36 +235,8 @@ export class DefaultEnclaveAttestationVerifier implements EnclaveAttestationVeri
 
       const enclaveKeyThumbprint = await computeP256JwkThumbprint(doc.enclavePublicKeyJwk);
 
-      if (options.expectedPcrs) {
-        for (const [pcrKey, expectedHex] of Object.entries(options.expectedPcrs)) {
-          const actualHex = doc.pcrs?.[pcrKey];
-          if (!actualHex || actualHex.toLowerCase() !== expectedHex.toLowerCase()) {
-            return {
-              valid: false,
-              reason: `Enclave PCR measurement "${pcrKey}" did not match expected image digest.`,
-            };
-          }
-        }
-      }
-
-      if (doc.format === 'aws-nitro-nsm-v1') {
-        if (!this.options.nitroQuoteVerifier) {
-          return {
-            valid: false,
-            reason: 'AWS Nitro NSM quote verifier is not configured.',
-          };
-        }
-        return await this.options.nitroQuoteVerifier(doc, { ...options, enclaveKeyThumbprint });
-      }
-
       if (doc.format !== 'software-v1') {
         return { valid: false, reason: `Unsupported enclave attestation format "${String(doc.format)}".` };
-      }
-      if (options.requireHardwareTee) {
-        return {
-          valid: false,
-          reason: 'Hardware TEE attestation is required by policy, but received software-v1.',
-        };
       }
 
       const sigBytes = fromBase64Url(doc.signatureOrQuote);

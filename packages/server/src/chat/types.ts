@@ -3,7 +3,6 @@ import type { BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep, TurnPlanPreview } from '@briand/shared/background-jobs';
 import type { PortableFileRef } from '@briand/shared/files-protocol';
 import type { DirectoryModule } from '@briand/shared/module-directory';
-import type { ModuleProposalCheckpoint } from '@briand/shared/module-proposal';
 import type { AssistantTurnTrace, TraceReferencedRecord, TurnPassTrace } from '@briand/shared/traces';
 import type { JobExecutionContext, JobOutcome, JobWaitError } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
@@ -31,8 +30,6 @@ export interface BackgroundChatInput {
   conversationId?: string;
   conversationKey: string;
   attachments?: AttachmentRef[];
-  /** Optional allowlisted app-builder A/B variant selected by browser flag. */
-  appModelVariant?: string;
   /** True when the turn comes from live voice mode so replies are concise and natural aloud. */
   voiceMode?: boolean;
   /** True for zero-prompt multimodal quick capture turns (extract attached files into a review card). */
@@ -41,8 +38,6 @@ export interface BackgroundChatInput {
   voiceDump?: boolean;
   /** Controls editable plan previews for compound multi-step turns (default 'never' for headless compatibility). */
   planPreview?: 'auto' | 'always' | 'never';
-  /** Explicit owner opt-in allowing Briand to propose a new private collection when built-ins fall short. */
-  allowModuleAuthoring?: boolean;
 }
 
 export interface PendingAppBuildIntent {
@@ -52,7 +47,6 @@ export interface PendingAppBuildIntent {
   writeModules?: string[];
   appId?: string;
   publish: boolean;
-  modelVariant?: string;
   /** Keys in `state.saves` relevant to this app build intent. */
   saveKeys: string[];
   /** Set when `app_build` ran before `records_save` in a save+build request so reconciliation happens after the pass. */
@@ -107,10 +101,6 @@ export interface ChatCheckpoint {
   /** True once a pass has paused for owner review/permission so resume skips redundant research even if draft is empty. */
   resumedFromWait?: boolean;
   saves?: Record<string, ChatSaveEntry>;
-  /** Private durable state for a proposed custom collection (never logged or exposed as raw rows). */
-  moduleProposal?: ModuleProposalCheckpoint;
-  moduleProposalRepairs?: number;
-  directCaptureDone?: boolean;
   postTurnMemoryDone?: boolean;
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   passes?: TurnPassTrace[];
@@ -146,21 +136,6 @@ export type ChatSaveRecordsFn = (
   runOpts?: Pick<CaptureRunOptions, 'preVetted' | 'directRequest' | 'requireReview'>,
 ) => Promise<JobOutcome>;
 
-/** Minimal context needed when resuming a pending or approved module proposal before history loads. */
-export interface ModuleProposalReplayContext {
-  readonly workspace: BackgroundWorkspace;
-  readonly owner: string;
-  readonly input: BackgroundChatInput;
-  readonly context: JobExecutionContext;
-  readonly state: ChatCheckpoint;
-  persist(stage: string): void;
-  noteStep: ChatStepNotifier;
-  ensureUserMessage(): Promise<StoredChatRecord>;
-  saveRecords: ChatSaveRecordsFn;
-  /** Fetches a fresh module directory from the worker and syncs cached/prefetched directory state. */
-  refreshDirectory(): Promise<DirectoryModule[]>;
-}
-
 /** Shared mutable turn-pass context replacing the closure inside `BackgroundChatService.run()`. */
 export interface ChatTurnContext {
   readonly workspace: BackgroundWorkspace;
@@ -190,8 +165,6 @@ export interface ChatTurnContext {
   saveRecords: ChatSaveRecordsFn;
   /** Lazily fetches and caches the module directory for this pass while keeping prefetched state in sync. */
   getDirectory(): Promise<DirectoryModule[]>;
-  /** Fetches a fresh module directory (e.g. under the module-authoring lock) and updates cached/prefetched state. */
-  refreshDirectory(): Promise<DirectoryModule[]>;
   /** Lazily fetches and caches wallet module-access status for this pass. */
   getAccessStatus(): Promise<BackgroundDataResult>;
   /** Modules saved earlier in this conversation (from assistant message metadata or receipts fallback). */

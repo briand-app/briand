@@ -1,8 +1,6 @@
 import {
   detectSlotConflicts,
   normalizeSlotKey,
-  recallMemoriesDetailed,
-  sanitizeMemoryEntities,
   sanitizeMemoryKeywords,
   type MemoryEvidence,
   type MemoryRecord,
@@ -94,10 +92,6 @@ async function applyMerges(dream: DreamContext, rawMerges: unknown): Promise<voi
       ...mergeTargets.flatMap(m => m.keywords ?? []),
       ...(Array.isArray(merge.keywords) ? merge.keywords : []),
     ]);
-    const mergedEntities = sanitizeMemoryEntities([
-      ...(keep.entities ?? []),
-      ...mergeTargets.flatMap(m => m.entities ?? []),
-    ]);
     const slotKey = normalizeSlotKey(merge.slotKey) ?? keep.slotKey;
     const salience = clampSalience(merge.salience);
 
@@ -109,7 +103,6 @@ async function applyMerges(dream: DreamContext, rawMerges: unknown): Promise<voi
         evidence: mergedEvidence,
         mergedFromIds: [...new Set([...(keep.mergedFromIds ?? []), ...mergeTargets.map(m => m.id)])],
         ...(mergedKeywords ? { keywords: mergedKeywords } : {}),
-        ...(mergedEntities ? { entities: mergedEntities } : {}),
         ...(salience !== undefined ? { salience } : {}),
       },
       `dream:${traceId}:merge-keep:${idx}:${keep.id}`,
@@ -325,113 +318,7 @@ function collectConflicts(
   }
 }
 
-/** Pass C: MemDream Lexical Self-Probing (0 extra LLM calls!). */
-async function runLexicalProbes(
-  dream: DreamContext,
-  rawProbes: unknown,
-): Promise<{ probesRun: number; probesMissed: number }> {
-  const { ledger, effectiveMode, traceId } = dream;
-  const probes = Array.isArray(rawProbes) ? rawProbes : [];
-  const currentActive = [...ledger.activeById.values()];
-  let probesRun = 0;
-  let probesMissed = 0;
-
-  for (const [idx, probe] of probes.slice(0, 8).entries()) {
-    if (!isRecord(probe) || typeof probe.memoryId !== 'string' || typeof probe.query !== 'string') continue;
-    const target = ledger.activeById.get(probe.memoryId);
-    if (!target || target.status !== 'confirmed') continue;
-    const query = probe.query.trim();
-    if (query.length < 3 || query.length > 300) continue;
-    probesRun += 1;
-
-    const beforeRecall = recallMemoriesDetailed(query, currentActive, 5, {
-      alreadyResolved: true,
-      confirmedOnly: true,
-    });
-    if (beforeRecall.memories.some(m => m.id === target.id)) continue;
-    probesMissed += 1;
-
-    const candidateKeywords = sanitizeMemoryKeywords([
-      ...(target.keywords ?? []),
-      ...(Array.isArray(probe.keywords) ? probe.keywords : []),
-      ...query
-        .split(/\s+/)
-        .filter(w => w.length >= 3)
-        .slice(0, 6),
-    ]);
-    if (!candidateKeywords || candidateKeywords.length === (target.keywords?.length ?? 0)) continue;
-    if (!(await ledger.screenText(candidateKeywords.join(' ')))) continue;
-
-    // Verify the enriched keywords actually fix the lexical blind spot!
-    const candidateRecord: MemoryRecord = { ...target, keywords: candidateKeywords };
-    const testList = currentActive.map(m => (m.id === target.id ? candidateRecord : m));
-    const afterRecall = recallMemoriesDetailed(query, testList, 5, { alreadyResolved: true, confirmedOnly: true });
-    if (!afterRecall.memories.some(m => m.id === target.id)) continue;
-
-    if (effectiveMode === 'review') {
-      ledger.actions.push({
-        type: 'staged_review',
-        memoryId: target.id,
-        content: target.content,
-        keywords: candidateKeywords,
-        reason: `Suggested recall index terms for query "${query.slice(0, 80)}" (review before applying).`,
-        applied: false,
-      });
-      continue;
-    }
-
-    const updated = await ledger.updateAndTrack(
-      target,
-      { keywords: candidateKeywords },
-      `dream:${traceId}:enrich:${idx}:${target.id}`,
-    );
-    if (!updated) continue;
-    ledger.actions.push({
-      type: 'enriched',
-      memoryId: target.id,
-      content: target.content,
-      keywords: candidateKeywords,
-      reason: `Added recall index terms for query "${query.slice(0, 80)}".`,
-      applied: true,
-    });
-  }
-
-  return { probesRun, probesMissed };
-}
-
-/** Entity Linking (0 extra LLM calls — rides along in Pass B). */
-async function applyEntityLinks(dream: DreamContext, rawEntityLinks: unknown): Promise<void> {
-  const { ledger, effectiveMode, traceId } = dream;
-  const entityLinks = Array.isArray(rawEntityLinks) ? rawEntityLinks : [];
-  for (const [idx, link] of entityLinks.slice(0, 20).entries()) {
-    if (!isRecord(link) || typeof link.memoryId !== 'string' || !Array.isArray(link.entities)) continue;
-    const target = ledger.activeById.get(link.memoryId);
-    if (!target || target.status !== 'confirmed') continue;
-    const existingEntities = target.entities ?? [];
-    const mergedEntities = sanitizeMemoryEntities([...existingEntities, ...link.entities]);
-    if (!mergedEntities || mergedEntities.length <= existingEntities.length) continue;
-    const added = mergedEntities.filter(ent => !existingEntities.includes(ent));
-    if (!added.length) continue;
-    if (!(await ledger.screenText(added.join(' ')))) continue;
-    if (effectiveMode === 'review') continue;
-
-    const updated = await ledger.updateAndTrack(
-      target,
-      { entities: mergedEntities },
-      `dream:${traceId}:entities:${idx}:${target.id}`,
-    );
-    if (!updated) continue;
-    ledger.actions.push({
-      type: 'enriched',
-      memoryId: target.id,
-      content: target.content,
-      reason: `Linked entities: ${added.slice(0, 6).join(', ')}.`,
-      applied: true,
-    });
-  }
-}
-
-/** Pass B: Cross-Memory & Structured-Record Reconciliation, Pass C Lexical Self-Probing, and Entity Linking. */
+/** Pass B: Cross-Memory & Structured-Record Reconciliation. */
 export async function runPassBReconciliation(
   dream: DreamContext,
   structuredSummaries: readonly StructuredSummary[],
@@ -439,7 +326,7 @@ export async function runPassBReconciliation(
   const { owner, traceId, nowIso, jobContext, inference, ledger } = dream;
   const activeForPassB = [...ledger.activeById.values()];
   if (activeForPassB.length === 0) {
-    return { probesRun: 0, probesMissed: 0 };
+    return {};
   }
 
   jobContext.checkpoint('reconciling', { memories: activeForPassB.length, records: structuredSummaries.length });
@@ -503,8 +390,6 @@ export async function runPassBReconciliation(
   await applyReconciliations(dream, parsedB.reconciliations, structuredSummaries);
   await applyArchivals(dream, parsedB.archivals);
   collectConflicts(dream, slotConflicts, parsedB.conflicts);
-  const { probesRun, probesMissed } = await runLexicalProbes(dream, parsedB.probes);
-  await applyEntityLinks(dream, parsedB.entityLinks);
 
-  return { usage, modelUsed, probesRun, probesMissed };
+  return { usage, modelUsed };
 }

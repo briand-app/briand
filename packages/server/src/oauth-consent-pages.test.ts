@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import vm from 'node:vm';
 import {
   READ_ONLY_CONSENT_OAUTH_SCOPES,
   renderOAuthAuthorizeHtml,
@@ -52,6 +53,9 @@ test('renderOAuthAuthorizeHtml renders calm single-focus open stage with collaps
     assert.doesNotMatch(html, new RegExp(`name="approved_scopes" value="${scope}"\\s+checked`));
   }
   assert.equal(READ_ONLY_CONSENT_OAUTH_SCOPES.includes('module:prepare' as never), false);
+  const scriptMatch = /<script nonce="nonce-abc-123">([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(scriptMatch?.[1], 'inline consent script is present');
+  assert.doesNotThrow(() => new vm.Script(scriptMatch[1]), 'serialized consent helper script parses as valid JS');
 });
 
 test('renderOAuthAuthorizeHtml switches initial stage for symbols, verified+error, opt-in hints, and escapes untrusted strings', () => {
