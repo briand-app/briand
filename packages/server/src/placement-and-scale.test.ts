@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import test from 'node:test';
-import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import {
   captureDescriptors,
   findModule,
@@ -10,22 +8,21 @@ import {
   moduleParentSetup,
   type DirectoryModule,
 } from '@briand/shared/module-directory';
-import { BriandProtocol } from '@briand/shared/protocol';
-import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { BrowserProtocolService } from '@briand/web/browser-protocols';
-import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
-import type { InferenceProvider } from './inference.js';
-import { CaptureService, selectStage1CaptureDirectory } from './capture-service.js';
+import { CaptureService, selectStage1CaptureDirectory } from './capture/index.js';
 import { chatModuleDirectory } from './chat/index.js';
 import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import { WorkerMachineRuntime } from './worker-machine-runtime.js';
+import {
+  createStubInference,
+  createWorkspaceTestEnv,
+  generateResult,
+  inferenceResult,
+  until,
+} from './test-support/background-workspace-harness.js';
 
 const openWeightBundle: ProtocolBundle = {
   id: 'custom_open_weight',
@@ -283,47 +280,21 @@ test('moduleParentSetup explains cross-module parents and dedicated containers c
 });
 
 test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selection, automatic abstention, and batch parent creation against real DWN', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
-  const owner = f.owner.did.uri;
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: owner,
-    machineId: 'cross-placement-machine',
-    dataDir: join(f.dir, 'worker'),
-    useBwrap: false,
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
+  const env = await createWorkspaceTestEnv({
+    prefix: 'cross-placement',
+    startWithoutStock: true,
+    dwnMode: 'worker-runtime',
+    autoSeal: false,
   });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'jobs.sqlite'),
-    secret: 'cross-module-placement-test-secret-0123456789',
-  });
+  const { f, owner, ledger, sealSession } = env;
+  const runtime = env.runtime!;
   const BELONGINGS = findModule('belongings')!.bundle;
   const DEVICES = findModule('devices')!.bundle;
   const deviceUri = DEVICES.definition.module;
   const belongingsUri = BELONGINGS.definition.module;
 
-  let generation = 0;
-  const sealSession = async (bundles: ProtocolBundle[]) => {
-    generation += 1;
-    const moduleRequests = [BriandProtocol.definition, ...bundles.map(b => b.definition)].map(module => ({
-      module,
-      permissions: ['read', 'write'],
-    }));
-    const session = {
-      ownerDid: owner,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: generation,
-      machineId: runtime.machineId,
-    };
-    const envelope = await sealDelegatedSessionForMachine({
-      ...session,
-      machinePublicKeyJwk: (await runtime.getPublicKeys()).enclavePublicKeyJwk,
-      sessionPayload: { ...f.sessionPayload, moduleRequests },
-    });
-    await runtime.storeDelegatedReadSession({ ...session, allowedProtocols: f.allowedModules, envelope });
-  };
-
   try {
-    await sealSession([]);
+    await sealSession([], ['read', 'write'], { includeModuleRequests: true });
     const capture = new CaptureService({
       data: (_owner, op, context) => runtime.executeBackgroundData(op, context?.lease.expiresAt ?? Date.now() + 30_000),
     });
@@ -807,37 +778,11 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
     assert.equal(savedConfigs.length, 1);
     assert.equal(savedConfigs[0].data.name, 'SSH Hardening');
   } finally {
-    ledger.close();
-    await runtime.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public records_save parent placement, and passive capture abstention', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
-  const owner = f.owner.did.uri;
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: owner,
-    machineId: 'wave1-regression-machine',
-    dataDir: join(f.dir, 'worker'),
-    useBwrap: false,
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'jobs.sqlite'),
-    secret: 'wave1-regression-test-secret-0123456789',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 15 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (
-      _owner: string,
-      req: Parameters<WorkerMachineRuntime['executeBackgroundData']>[0],
-      opts?: { expiresAt?: () => number },
-    ) => runtime.executeBackgroundData(req, opts?.expiresAt?.() ?? Date.now() + 60_000),
-  } as unknown as CloudCoordinator;
-
   const ACCOUNTS = findModule('financial-accounts')!.bundle;
   const HOLDINGS = findModule('investment-holdings')!.bundle;
   const DEVICES = findModule('devices')!.bundle;
@@ -845,52 +790,14 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
   const holdingsUri = HOLDINGS.definition.module;
   const devicesUri = DEVICES.definition.module;
 
-  let generation = 0;
-  const sealSession = async (bundles: ProtocolBundle[]) => {
-    generation += 1;
-    const moduleRequests = [
-      { module: BriandProtocol.definition, permissions: ['read', 'write'] },
-      ...bundles.map(b => ({ module: b.definition, permissions: ['read', 'write'] })),
-    ];
-    const session = {
-      ownerDid: owner,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: generation,
-      machineId: runtime.machineId,
-    };
-    const envelope = await sealDelegatedSessionForMachine({
-      ...session,
-      machinePublicKeyJwk: (await runtime.getPublicKeys()).enclavePublicKeyJwk,
-      sessionPayload: { ...f.sessionPayload, moduleRequests },
-    });
-    await runtime.storeDelegatedReadSession({ ...session, allowedProtocols: f.allowedModules, envelope });
-  };
-
   let zeroParentToolResult: Record<string, unknown> | undefined;
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'scripted',
-    generate: async () => ({
-      content: '{"modules":[]}',
-      reasoningDetails: [],
-      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-      finishReason: 'stop',
-    }),
     run: async input => {
       const saveTool = input.tools?.find(t => t.definition.function.name === 'records_save');
       const last = input.messages.at(-1)?.content ?? '';
       if (input.research === false) {
-        return {
-          content: 'Saved your holding.',
-          reasoningDetails: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          subagents: [],
-          model: 'scripted',
-          durationMs: 1,
-          generationIds: [],
-          finishReason: 'stop',
-          toolRuns: [],
-          actions: [],
-        };
+        return inferenceResult('Saved your holding.', { model: 'scripted' });
       }
       if (last.includes('ZERO_ACCOUNTS_HOLDING') && saveTool) {
         const res = await saveTool.execute(
@@ -904,18 +811,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
           { signal: new AbortController().signal, callId: 'save-zero' },
         );
         zeroParentToolResult = res.result as Record<string, unknown>;
-        return {
-          content: 'You need an account first.',
-          reasoningDetails: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          subagents: [],
-          model: 'scripted',
-          durationMs: 1,
-          generationIds: [],
-          finishReason: 'stop',
-          toolRuns: [],
-          actions: [],
-        };
+        return inferenceResult('You need an account first.', { model: 'scripted' });
       }
       if (last.includes('AMBIGUOUS_ACCOUNTS_HOLDING') && saveTool) {
         await saveTool.execute(
@@ -928,18 +824,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
           },
           { signal: new AbortController().signal, callId: 'save-ambig' },
         );
-        return {
-          content: 'Please choose which account.',
-          reasoningDetails: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          subagents: [],
-          model: 'scripted',
-          durationMs: 1,
-          generationIds: [],
-          finishReason: 'stop',
-          toolRuns: [],
-          actions: [],
-        };
+        return inferenceResult('Please choose which account.', { model: 'scripted' });
       }
       if (last.includes('KNOWN_PARENT_HOLDING:') && saveTool) {
         const ctx = last.split('KNOWN_PARENT_HOLDING:')[1].trim();
@@ -954,43 +839,21 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
           },
           { signal: new AbortController().signal, callId: 'save-known' },
         );
-        return {
-          content: 'Please confirm saving MSFT.',
-          reasoningDetails: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          subagents: [],
-          model: 'scripted',
-          durationMs: 1,
-          generationIds: [],
-          finishReason: 'stop',
-          toolRuns: [],
-          actions: [],
-        };
+        return inferenceResult('Please confirm saving MSFT.', { model: 'scripted' });
       }
-      return {
-        content: 'Done.',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        subagents: [],
-        model: 'scripted',
-        durationMs: 1,
-        generationIds: [],
-        finishReason: 'stop',
-        toolRuns: [],
-        actions: [],
-      };
+      return inferenceResult('Done.', { model: 'scripted' });
     },
-  };
+  });
 
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
-  const waitUntil = async (fn: () => boolean, label: string) => {
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      if (fn()) return;
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    throw new Error(`Timed out waiting for ${label}`);
-  };
+  const env = await createWorkspaceTestEnv({
+    prefix: 'wave1-regression',
+    startWithoutStock: true,
+    dwnMode: 'worker-runtime',
+    autoSeal: false,
+    pollMs: 15,
+    inference,
+  });
+  const { f, owner, ledger, workspace, sealSession } = env;
 
   try {
     await f.approveModule(ACCOUNTS);
@@ -1018,7 +881,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       },
       'passive-no-grant-1',
     );
-    await waitUntil(
+    await until(
       () =>
         ['succeeded', 'failed', 'waiting_review', 'waiting_permission'].includes(
           ledger.get(owner, passiveNoGrant.id).status,
@@ -1042,7 +905,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       },
       'wave1-zero-1',
     );
-    await waitUntil(() => ledger.get(owner, zeroTurn.id).status === 'succeeded', 'zero accounts turn');
+    await until(() => ledger.get(owner, zeroTurn.id).status === 'succeeded', 'zero accounts turn');
     assert.equal(zeroParentToolResult?.status, 'parent_setup_required');
     assert.equal(zeroParentToolResult?.code, 'PARENT_RECORD_REQUIRED');
 
@@ -1073,7 +936,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       },
       'seed-two-accts',
     );
-    await waitUntil(
+    await until(
       () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, acctJob.id).status),
       'seed accounts',
     );
@@ -1085,7 +948,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
         'approve-accts',
       );
     }
-    await waitUntil(() => ledger.get(owner, acctJob.id).status === 'succeeded', 'seed accounts done');
+    await until(() => ledger.get(owner, acctJob.id).status === 'succeeded', 'seed accounts done');
     const accounts = await workspace.capture.records(owner, accountsUri, 'account');
     assert.equal(accounts.length, 2);
     const fidelityCtx = accounts.find(a => a.data.name === 'Fidelity Brokerage')!.contextId!;
@@ -1101,7 +964,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       },
       'wave1-known-1',
     );
-    await waitUntil(
+    await until(
       () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, knownTurn.id).status),
       'known parent review',
     );
@@ -1137,10 +1000,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       ],
       'approve-known-parent-replay',
     );
-    await waitUntil(
-      () => ['succeeded', 'failed'].includes(ledger.get(owner, knownTurn.id).status),
-      'known parent done',
-    );
+    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, knownTurn.id).status), 'known parent done');
     assert.equal(
       ledger.get(owner, knownTurn.id).status,
       'succeeded',
@@ -1167,7 +1027,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       },
       'wave1-ambig-1',
     );
-    await waitUntil(
+    await until(
       () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, ambigTurn.id).status),
       'ambig accounts review',
     );
@@ -1187,7 +1047,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       ],
       'approve-ambig-vanguard',
     );
-    await waitUntil(
+    await until(
       () => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, ambigTurn.id).status),
       'ambig turn progress',
     );
@@ -1201,10 +1061,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
         );
       }
     }
-    await waitUntil(
-      () => ['succeeded', 'failed'].includes(ledger.get(owner, ambigTurn.id).status),
-      'ambig turn finish',
-    );
+    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, ambigTurn.id).status), 'ambig turn finish');
     assert.equal(
       ledger.get(owner, ambigTurn.id).status,
       'succeeded',
@@ -1227,10 +1084,7 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       'Fidelity untouched',
     );
   } finally {
-    await runner.close();
-    ledger.close();
-    await runtime.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
@@ -1425,30 +1279,6 @@ test('Finding #14b: chat module_directory and MCP protocol_list enforce byte bud
 });
 
 test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches device to keyboard, 51 belongings resolve #51 accurately, fresh-wallet replay handles PARENT_RECORD_REQUIRED, and MCP enforces ancestor scope', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
-  const owner = f.owner.did.uri;
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: owner,
-    machineId: 'recheck-placement-machine',
-    dataDir: join(f.dir, 'worker'),
-    useBwrap: false,
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'jobs.sqlite'),
-    secret: 'recheck-placement-secret-0123456789',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 15 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (
-      _owner: string,
-      req: Parameters<WorkerMachineRuntime['executeBackgroundData']>[0],
-      opts?: { expiresAt?: () => number },
-    ) => runtime.executeBackgroundData(req, opts?.expiresAt?.() ?? Date.now() + 60_000),
-  } as unknown as CloudCoordinator;
-
   const BELONGINGS = findModule('belongings')!.bundle;
   const DEVICES = findModule('devices')!.bundle;
   const ACCOUNTS = findModule('financial-accounts')!.bundle;
@@ -1458,36 +1288,9 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
   const accountsUri = ACCOUNTS.definition.module;
   const holdingsUri = HOLDINGS.definition.module;
 
-  let generation = 0;
-  const sealSession = async (bundles: ProtocolBundle[]) => {
-    generation += 1;
-    const moduleRequests = [
-      { module: BriandProtocol.definition, permissions: ['read', 'write', 'delete'] },
-      ...bundles.map(b => ({ module: b.definition, permissions: ['read', 'write'] })),
-    ];
-    const session = {
-      ownerDid: owner,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: generation,
-      machineId: runtime.machineId,
-    };
-    const envelope = await sealDelegatedSessionForMachine({
-      ...session,
-      machinePublicKeyJwk: (await runtime.getPublicKeys()).enclavePublicKeyJwk,
-      sessionPayload: { ...f.sessionPayload, moduleRequests },
-    });
-    await runtime.storeDelegatedReadSession({ ...session, allowedProtocols: f.allowedModules, envelope });
-  };
-
   let replayToolResult: Record<string, unknown> | undefined;
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'scripted',
-    generate: async () => ({
-      content: '{"modules":[]}',
-      reasoningDetails: [],
-      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-      finishReason: 'stop',
-    }),
     run: async input => {
       const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
       const res = await saveTool.execute(
@@ -1501,49 +1304,37 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
         { signal: new AbortController().signal, callId: 'fresh-wallet-holding' },
       );
       replayToolResult = res.result as Record<string, unknown>;
-      return {
-        content: 'Please create a Financial Account first.',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        subagents: [],
-        model: 'scripted',
-        durationMs: 1,
-        generationIds: [],
-        finishReason: 'stop' as const,
-        toolRuns: [],
-        actions: [],
-      };
-    },
-  };
-
-  const connectorGrants = new Map<string, { read: boolean; write: boolean }>();
-  const workspace = new BackgroundWorkspace(coordinator, {
-    inference,
-    connectorAccess: {
-      connectorModuleAccess: (_owner, _actor, _gen, module) => {
-        const g = connectorGrants.get(module);
-        return { name: 'Test MCP', read: Boolean(g?.read), write: Boolean(g?.write) };
-      },
-      approveConnectorModules: (_owner, _actor, _gen, modules, access) => {
-        for (const mod of modules) {
-          const prev = connectorGrants.get(mod) ?? { read: false, write: false };
-          connectorGrants.set(mod, { read: true, write: prev.write || access === 'write' });
-        }
-      },
+      return inferenceResult('Please create a Financial Account first.', { model: 'scripted' });
     },
   });
 
-  const waitUntil = async (fn: () => boolean, label: string) => {
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      if (fn()) return;
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    throw new Error(`Timed out waiting for ${label}`);
-  };
+  const connectorGrants = new Map<string, { read: boolean; write: boolean }>();
+  const env = await createWorkspaceTestEnv({
+    prefix: 'recheck-placement',
+    startWithoutStock: true,
+    dwnMode: 'worker-runtime',
+    autoSeal: false,
+    pollMs: 15,
+    inference,
+    workspace: {
+      connectorAccess: {
+        connectorModuleAccess: (_owner, _actor, _gen, module) => {
+          const g = connectorGrants.get(module);
+          return { name: 'Test MCP', read: Boolean(g?.read), write: Boolean(g?.write) };
+        },
+        approveConnectorModules: (_owner, _actor, _gen, modules, access) => {
+          for (const mod of modules) {
+            const prev = connectorGrants.get(mod) ?? { read: false, write: false };
+            connectorGrants.set(mod, { read: true, write: prev.write || access === 'write' });
+          }
+        },
+      },
+    },
+  });
+  const { f, owner, ledger, workspace, sealSession } = env;
 
   try {
-    await sealSession([]);
+    await sealSession([], ['read', 'write'], { includeModuleRequests: true });
     workspace.start();
 
     // 1. Recheck #5: Fresh wallet with 0 Financial Accounts + missing permissions -> stages review with requiredAccess;
@@ -1557,7 +1348,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       },
       'recheck5-fresh-1',
     );
-    await waitUntil(
+    await until(
       () =>
         ['waiting_review', 'waiting_permission', 'failed', 'succeeded'].includes(
           ledger.get(owner, freshTurn.id).status,
@@ -1582,7 +1373,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       freshReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
       'approve-recheck5-fresh-1',
     );
-    await waitUntil(
+    await until(
       () => ['succeeded', 'failed'].includes(ledger.get(owner, freshTurn.id).status),
       'fresh wallet replay finishes',
     );
@@ -1617,7 +1408,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       'mcp-no-perms-1',
       mcpOrigin,
     );
-    await waitUntil(
+    await until(
       () => ['waiting_permission', 'failed', 'succeeded'].includes(ledger.get(owner, mcpNoPerms.id).status),
       'mcp combined permission wait',
     );
@@ -1661,7 +1452,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       'mcp-child-only-1',
       mcpOrigin,
     );
-    await waitUntil(
+    await until(
       () => ['waiting_permission', 'failed', 'succeeded'].includes(ledger.get(owner, mcpChildOnly.id).status),
       'mcp missing ancestor connector scope',
     );
@@ -1701,7 +1492,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       'mcp-empty-shared-1',
       mcpOrigin,
     );
-    await waitUntil(
+    await until(
       () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, emptyBatch.id).status),
       'empty shared-text review',
     );
@@ -1716,7 +1507,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
           [{ reviewId: kbRev.reviewId, verdict: 'approved', data: kbRev.candidate.data }],
           `approve-kb-${guard}`,
         );
-        await waitUntil(
+        await until(
           () =>
             ledger.get(owner, emptyBatch.id).status !== 'running' &&
             ledger.get(owner, emptyBatch.id).status !== 'queued',
@@ -1798,7 +1589,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       },
       'cfg-51st-1',
     );
-    await waitUntil(
+    await until(
       () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, cfgJob.id).status),
       '51st config',
     );
@@ -1811,10 +1602,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
         [{ reviewId: revs[0].reviewId, verdict: 'approved', data: revs[0].candidate.data }],
         'approve-cfg-51',
       );
-      await waitUntil(
-        () => ['succeeded', 'failed'].includes(ledger.get(owner, cfgJob.id).status),
-        '51st config committed',
-      );
+      await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, cfgJob.id).status), '51st config committed');
     }
     assert.equal(ledger.get(owner, cfgJob.id).status, 'succeeded');
     assert.equal(
@@ -1830,62 +1618,20 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       'config must NOT land under #1',
     );
   } finally {
-    await runner.close();
-    ledger.close();
-    await runtime.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under an existing grandparent (belongings/item) with explicit or auto-resolved parentContextId', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
-  const owner = f.owner.did.uri;
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: owner,
-    machineId: 'nested-parent-machine',
-    dataDir: join(f.dir, 'worker'),
-    useBwrap: false,
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'jobs.sqlite'),
-    secret: 'nested-parent-test-secret-0123456789012345',
-  });
   const BELONGINGS = findModule('belongings')!.bundle;
   const DEVICES = findModule('devices')!.bundle;
   const belongingsUri = BELONGINGS.definition.module;
   const devicesUri = DEVICES.definition.module;
 
-  let generation = 0;
-  const sealSession = async (bundles: ProtocolBundle[]) => {
-    generation += 1;
-    const moduleRequests = [BriandProtocol.definition, ...bundles.map(b => b.definition)].map(module => ({
-      module,
-      permissions: ['read', 'write'],
-    }));
-    const session = {
-      ownerDid: owner,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: generation,
-      machineId: runtime.machineId,
-    };
-    const envelope = await sealDelegatedSessionForMachine({
-      ...session,
-      machinePublicKeyJwk: (await runtime.getPublicKeys()).enclavePublicKeyJwk,
-      sessionPayload: { ...f.sessionPayload, moduleRequests },
-    });
-    await runtime.storeDelegatedReadSession({ ...session, allowedProtocols: f.allowedModules, envelope });
-  };
-
   let turnIdx = 0;
-  const inference = {
+  const inference = createStubInference({
     model: 'test-nested-parent',
-    run: async (input: {
-      tools?: Array<{
-        definition: { function: { name: string } };
-        execute(args: Record<string, unknown>, ctx: any): Promise<{ result: unknown }>;
-      }>;
-    }) => {
+    run: async input => {
       turnIdx += 1;
       const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
       if (turnIdx === 1) {
@@ -1902,27 +1648,18 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
               { name: 'Auto-Resolved VPN', recordedAt: '2026-12-01T10:00:00Z', description: 'WireGuard profile' },
             ],
           },
-          { signal: AbortSignal.timeout(30_000) },
+          { signal: AbortSignal.timeout(30_000), callId: 'nested-1' },
         );
         assert.notEqual((res.result as any).status, 'invalid_records', JSON.stringify(res.result));
-        return {
-          content: 'Saved device and VPN config.',
-          model: 'test',
-          durationMs: 1,
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          reasoningDetails: [],
-          generationIds: [],
-          toolRuns: [],
-          subagents: [],
-          sources: [],
-          actions: [],
-          finishReason: 'stop',
-        };
+        return inferenceResult('Saved device and VPN config.', { model: 'test', sources: [] });
       }
       // Explicit grandparent parentContextId passed inside parent.
       const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
       const items = (
-        await readTool.execute({ module: belongingsUri, path: 'item' }, { signal: AbortSignal.timeout(30_000) })
+        await readTool.execute(
+          { module: belongingsUri, path: 'item' },
+          { signal: AbortSignal.timeout(30_000), callId: 'nested-read' },
+        )
       ).result as { records: Array<{ contextId: string }> };
       const res = await saveTool.execute(
         {
@@ -1935,49 +1672,22 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
           },
           records: [{ name: 'Explicit Parent APN', recordedAt: '2026-12-02T10:00:00Z', description: 'Carrier APN' }],
         },
-        { signal: AbortSignal.timeout(30_000) },
+        { signal: AbortSignal.timeout(30_000), callId: 'nested-2' },
       );
       assert.notEqual((res.result as any).status, 'invalid_records', JSON.stringify(res.result));
-      return {
-        content: 'Saved phone and APN config.',
-        model: 'test',
-        durationMs: 1,
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        reasoningDetails: [],
-        generationIds: [],
-        toolRuns: [],
-        subagents: [],
-        sources: [],
-        actions: [],
-        finishReason: 'stop',
-      };
+      return inferenceResult('Saved phone and APN config.', { model: 'test', sources: [] });
     },
-    generate: async () => ({
-      content: '{}',
-      reasoningDetails: [],
-      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-      finishReason: 'stop',
-    }),
-  } as any;
+    generate: async () => generateResult('{}'),
+  });
 
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: undefined as any,
-    executeBackgroundData: async (_owner: string, op: any, options?: { expiresAt?: () => number }) =>
-      runtime.executeBackgroundData(op, options?.expiresAt?.() ?? Date.now() + 30_000),
-  } as unknown as CloudCoordinator;
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  (coordinator as any).jobRunner = runner;
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
-
-  const waitUntil = async (fn: () => boolean, label: string) => {
-    const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline) {
-      if (fn()) return;
-      await new Promise(r => setTimeout(r, 20));
-    }
-    throw new Error(`Timed out waiting for ${label}`);
-  };
+  const env = await createWorkspaceTestEnv({
+    prefix: 'nested-parent',
+    startWithoutStock: true,
+    dwnMode: 'worker-runtime',
+    autoSeal: false,
+    inference,
+  });
+  const { f, owner, ledger, workspace, sealSession } = env;
 
   try {
     await f.approveModule(BELONGINGS);
@@ -2004,7 +1714,7 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
       },
       'nested-turn-1',
     );
-    await waitUntil(
+    await until(
       () => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, j1.id).status),
       'nested turn 1',
     );
@@ -2040,7 +1750,7 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
       },
       'nested-turn-2',
     );
-    await waitUntil(
+    await until(
       () => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, j2.id).status),
       'nested turn 2',
     );
@@ -2068,9 +1778,6 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
     assert.equal(configs2.length, 1);
     assert.equal(configs2[0].data.name, 'Explicit Parent APN');
   } finally {
-    await runner.close();
-    ledger.close();
-    await runtime.close();
-    await f.close();
+    await env.cleanup();
   }
 });

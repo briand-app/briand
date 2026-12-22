@@ -660,9 +660,21 @@ async function legacyWorkerEscrow(slotIndex: number, name: string) {
   return { record, privateKey: privateKeyJwk };
 }
 
+async function signWorkerProposal(
+  input: Parameters<typeof import('@briand/shared/capability-contract').canonicalProposalSignBytes>[0],
+  privateKeyJwk: JsonWebKey,
+): Promise<string> {
+  const { canonicalProposalSignBytes, toBase64Url } = await import('@briand/shared/capability-contract');
+  const privKey = await crypto.subtle.importKey('jwk', privateKeyJwk, { name: 'Ed25519' }, false, ['sign']);
+  const sig = new Uint8Array(
+    await crypto.subtle.sign('Ed25519', privKey, canonicalProposalSignBytes(input) as BufferSource),
+  );
+  return toBase64Url(sig);
+}
+
 test('BrowserWorkersClient approves legacy proposals only with the escrowed worker signature, keeping Clean Forget lineage and catalog bundle resolution', async () => {
   const { BrowserWorkersClient } = await import('@briand/web/workers-client');
-  const { signWorkerProposal, validateSpiffeActorProvenance } = await import('@briand/shared/capability-contract');
+  const { validateSpiffeActorProvenance } = await import('@briand/shared/capability-contract');
 
   const atlas = await legacyWorkerEscrow(1, 'Atlas');
 
@@ -917,7 +929,6 @@ test('BrowserWorkersClient approves legacy proposals only with the escrowed work
 
 test('BrowserWorkersClient refuses a self-certified proposal when this browser holds no escrow for the slot', async () => {
   const { BrowserWorkersClient } = await import('@briand/web/workers-client');
-  const { signWorkerProposal } = await import('@briand/shared/capability-contract');
   const overview = {
     machine: { machineId: 'm1', state: 'awake' },
     cost: {},

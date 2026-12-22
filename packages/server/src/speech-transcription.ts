@@ -1,5 +1,6 @@
 import type { Usage } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
+import { abortable, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
 export const DEFAULT_SPEECH_MODEL = 'mistralai/voxtral-mini-transcribe-3-0';
@@ -35,29 +36,11 @@ export interface SpeechTranscriptionProvider {
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
-const zero = (): Usage => ({ promptTokens: 0, completionTokens: 0, totalTokens: 0 });
-const finite = (value: unknown): number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-
-function usageOf(value: unknown): Usage {
-  if (!isObject(value)) return zero();
-  const promptTokens = finite(value.prompt_tokens);
-  const completionTokens = finite(value.completion_tokens);
-  const totalTokens = finite(value.total_tokens) || promptTokens + completionTokens;
-  const cost =
-    typeof value.cost === 'number' && Number.isFinite(value.cost) && value.cost >= 0 ? value.cost : undefined;
-  return {
-    promptTokens,
-    completionTokens,
-    totalTokens,
-    ...(cost !== undefined ? { cost } : {}),
-  };
-}
 
 export class SpeechTranscriptionError extends Error {
   constructor(
     public code: 'invalid-input' | 'unsupported-media' | 'unavailable' | 'cancelled',
-    public usage: Usage = zero(),
+    public usage: Usage = zeroUsage(),
     public status = code === 'cancelled' ? 408 : code === 'unavailable' ? 503 : 400,
   ) {
     super(
@@ -135,50 +118,6 @@ export function validateSpeechInput(input: SpeechTranscriptionInput): {
   return { bytes, format, ...(language ? { language } : {}) };
 }
 
-async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void operation.catch(() => {});
-    throw signal.reason;
-  }
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener('abort', abort, { once: true });
-    operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
-}
-
-async function readJsonResponse(response: Response, signal: AbortSignal): Promise<unknown> {
-  if (!response.body) throw new Error('Missing transcription response body');
-  if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) {
-    void response.body.cancel().catch(() => {});
-    throw new Error('Oversized transcription response');
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let text = '';
-  const abort = () => {
-    void reader.cancel().catch(() => {});
-  };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    while (true) {
-      const part = await abortable(reader.read(), signal);
-      bytes += part.value?.byteLength || 0;
-      if (bytes > MAX_RESPONSE_BYTES) throw new Error('Oversized transcription response');
-      text += decoder.decode(part.value, { stream: !part.done });
-      if (part.done) break;
-    }
-    return JSON.parse(text);
-  } finally {
-    signal.removeEventListener('abort', abort);
-    void reader.cancel().catch(() => {});
-    try {
-      reader.releaseLock();
-    } catch {}
-  }
-}
-
 function sanitizeTranscript(raw: string, expandedSecrets: readonly string[]): string {
   const cleaned = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
   const redacted = expandedSecrets.length ? redactProtectedSecrets(cleaned, expandedSecrets) : cleaned;
@@ -214,7 +153,7 @@ export class OpenRouterSpeechTranscriber implements SpeechTranscriptionProvider 
     if (userSignal.aborted) throw new SpeechTranscriptionError('cancelled');
     const validated = validateSpeechInput(input);
     const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 30_000)]);
-    let usage = zero();
+    let usage = zeroUsage();
 
     try {
       if (!this.options.apiKey) throw new Error('No speech transcription provider configured');
@@ -246,7 +185,11 @@ export class OpenRouterSpeechTranscriber implements SpeechTranscriptionProvider 
         signal,
       );
 
-      const body = await readJsonResponse(response, signal);
+      const body = await readBoundedJson(response, signal, {
+        maxBytes: MAX_RESPONSE_BYTES,
+        missingBodyError: () => new Error('Missing transcription response body'),
+        tooLargeError: () => new Error('Oversized transcription response'),
+      });
       signal.throwIfAborted();
 
       if (!isObject(body)) throw new Error('Invalid transcription response');

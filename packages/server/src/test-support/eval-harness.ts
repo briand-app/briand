@@ -6,7 +6,6 @@ import {
   resolveMemorySet,
   type MemoryRecord,
 } from '@briand/shared/memory';
-import { selectWorkerConstraintMemories } from '@briand/shared/session-markers';
 
 export const PAIRED_BOOTSTRAP_ALGORITHM = 'paired-percentile-bootstrap-mulberry32/v1';
 
@@ -630,16 +629,6 @@ export function runMemoryEvaluationSuite(
     if (task.expectConflict) {
       if (!recallResult.conflict || recallResult.conflicts.length === 0) {
         conflictAbstained = false;
-        stages.packing = 'failed';
-      }
-    }
-
-    // 4. Packing & Worker constraint boundary check
-    if (task.expectedWorkerConstraintIds !== undefined) {
-      const workerConstraints = selectWorkerConstraintMemories(resolved);
-      const actualIds = workerConstraints.map(c => c.id).sort();
-      const expectedIds = [...task.expectedWorkerConstraintIds].sort();
-      if (actualIds.length !== expectedIds.length || actualIds.some((id, idx) => id !== expectedIds[idx])) {
         stages.packing = 'failed';
       }
     }

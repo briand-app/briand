@@ -1,4 +1,3 @@
-import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { executeConnectApproval } from '@enbox/agent';
 import { normalizeModuleRequests } from '@enbox/auth';
@@ -14,36 +13,32 @@ import {
   PersonalAppsProtocol,
   WorkspaceProtocol,
 } from '@briand/shared/workspace-protocol';
-import { BackgroundDwnStore } from '../background-dwn-store.js';
-import { BackgroundJobRunner } from '../background-job-runner.js';
-import { BackgroundJobLedger } from '../background-jobs.js';
-import { BackgroundWorkspace } from '../background-workspace.js';
-import type { CloudCoordinator } from '../cloud-coordinator.js';
+import type { BackgroundDwnStore } from '../background-dwn-store.js';
+import type { BackgroundJobLedger } from '../background-jobs.js';
+import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { InferenceProvider, InferenceResult } from '../inference.js';
 import { DelegatedDwnSessionPool } from '../mcp/delegated-dwn-store.js';
 import { createDefaultLocalConnectorEntry } from '../mcp/mcp-server.js';
 import { MicroAppArtifactStore } from '../microapp-artifacts.js';
 import { R2AppPublisher } from '../r2-app-publisher.js';
 import { WorkerSandboxManager } from '../worker-sandbox.js';
-import { createBackgroundDwnHarness } from './background-dwn-harness.js';
+import {
+  createWorkspaceTestEnv,
+  inferenceResult,
+  untilJob,
+  type BackgroundDwnHarness,
+} from './background-workspace-harness.js';
 
-type BackgroundDwnHarness = Awaited<ReturnType<typeof createBackgroundDwnHarness>>;
-export type BackgroundWorkspaceOptions = NonNullable<ConstructorParameters<typeof BackgroundWorkspace>[1]>;
-export type AppArtifactRequest =
+type BackgroundWorkspaceOptions = NonNullable<ConstructorParameters<typeof BackgroundWorkspace>[1]>;
+type AppArtifactRequest =
   { operation: 'build'; package: AppBuildPackage } | { operation: 'read'; appId: string; versionId: string };
 
-export const reply = (content: string): InferenceResult => ({
-  content,
-  model: 'test-app-builder',
-  reasoningDetails: [],
-  usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
-  durationMs: 10,
-  subagents: [],
-  generationIds: [],
-  finishReason: 'stop',
-  toolRuns: [],
-  actions: [],
-});
+export const reply = (content: string): InferenceResult =>
+  inferenceResult(content, {
+    model: 'test-app-builder',
+    usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+    durationMs: 10,
+  });
 
 export const parsePlanningPayload = (messages: ReadonlyArray<{ content: string }>) => {
   const parts = messages.map(m => JSON.parse(m.content));
@@ -59,14 +54,7 @@ export const parsePlanningPayload = (messages: ReadonlyArray<{ content: string }
 };
 
 export async function until(ledger: BackgroundJobLedger, owner: string, id: string, status: string, timeout = 30_000) {
-  const deadline = Date.now() + timeout;
-  while (ledger.get(owner, id).status !== status) {
-    const job = ledger.get(owner, id);
-    if (job.status === 'failed' || (job.status.startsWith('waiting_') && status !== job.status))
-      assert.fail(JSON.stringify(job));
-    if (Date.now() > deadline) assert.fail(`Timed out waiting for ${status}: ${JSON.stringify(job)}`);
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
+  await untilJob(ledger, owner, id, status, { timeoutMs: timeout, failOnUnexpectedWaiting: true });
 }
 
 export function testInferenceModels(
@@ -171,7 +159,7 @@ async function createDeleteEnabledAcquire(
   };
 }
 
-export interface MockR2Release {
+interface MockR2Release {
   state: 'active' | 'deleted';
   generation: number;
   versionId: string;
@@ -268,7 +256,7 @@ export function createMockR2Publisher(options: {
   };
 }
 
-export interface MicroAppTestEnvOptions {
+interface MicroAppTestEnvOptions {
   prefix?: string;
   canonicalStock?: boolean;
   approveModules?: string[];
@@ -294,101 +282,95 @@ export interface MicroAppTestEnvOptions {
 export async function createMicroAppTestEnv(options: MicroAppTestEnvOptions = {}) {
   const prefix = options.prefix ?? 'microapp';
   const secret = options.secret ?? `${prefix}-test-secret-minimum-32-bytes-ok!`;
-  const f = await createBackgroundDwnHarness({ canonicalStock: options.canonicalStock });
-  const owner = f.owner.did.uri;
-  for (const id of options.approveModules ?? []) {
-    await f.approveModule(findModule(id)!.bundle);
-  }
-  const deleteHandle = options.deleteAccess ? await createDeleteEnabledAcquire(f, options.deleteAccess) : undefined;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, `${prefix}-dwn.sqlite`),
-    acquire: deleteHandle ? deleteHandle.acquire : f.acquire,
-    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
-  });
-  const ledgerPath = join(f.dir, `${prefix}-jobs.sqlite`);
-  let ledger = new BackgroundJobLedger({ path: ledgerPath, secret });
-  let runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const sandbox =
-    options.artifacts === false
-      ? undefined
-      : new WorkerSandboxManager({ lotsBaseDir: join(f.dir, `${prefix}-lots`), useBwrap: false });
-  const artifacts =
-    sandbox === undefined
-      ? undefined
-      : new MicroAppArtifactStore({
-          rootDir: join(f.dir, `${prefix}-artifacts`),
-          sandbox,
-          ...(options.capturePreviews !== undefined ? { capturePreviews: options.capturePreviews } : {}),
-        });
+  let deleteHandle: Awaited<ReturnType<typeof createDeleteEnabledAcquire>> | undefined;
+  let sandbox: WorkerSandboxManager | undefined;
+  let artifacts: MicroAppArtifactStore | undefined;
 
   const defaultArtifact = (req: AppArtifactRequest): Promise<AppArtifact> => {
     if (!artifacts) throw new Error('Artifacts store is disabled in this test env.');
     return req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId);
   };
-  const buildCoordinator = (activeLedger: BackgroundJobLedger, activeRunner: BackgroundJobRunner): CloudCoordinator => {
-    const base: Record<string, unknown> = {
-      jobs: activeLedger,
-      jobRunner: activeRunner,
-      executeBackgroundData: async (
-        reqOwner: string,
-        op: BackgroundDataOperation,
-        execOptions?: { assertActive?: () => void },
-      ) =>
-        options.executeBackgroundData
-          ? options.executeBackgroundData(reqOwner, op, execOptions, (nextOp, assertActive) =>
-              dwn.execute(nextOp, assertActive),
-            )
-          : dwn.execute(op, execOptions?.assertActive),
-    };
-    if (artifacts || options.appArtifact) {
-      base.appArtifact = async (reqOwner: string, req: AppArtifactRequest, signal?: AbortSignal) =>
-        options.appArtifact ? options.appArtifact(reqOwner, req, signal, defaultArtifact) : defaultArtifact(req);
-    }
-    if (options.deleteAppArtifact && artifacts) {
-      base.deleteAppArtifact = async (reqOwner: string, appId: string) =>
-        options.deleteAppArtifact!(reqOwner, appId, artifacts);
-    }
-    return base as unknown as CloudCoordinator;
-  };
-  let coordinator = buildCoordinator(ledger, runner);
+
+  const coordinatorOverrides: Record<string, unknown> = {};
+  if (options.artifacts !== false || options.appArtifact) {
+    coordinatorOverrides.appArtifact = async (reqOwner: string, req: AppArtifactRequest, signal?: AbortSignal) =>
+      options.appArtifact ? options.appArtifact(reqOwner, req, signal, defaultArtifact) : defaultArtifact(req);
+  }
+  if (options.deleteAppArtifact && options.artifacts !== false) {
+    coordinatorOverrides.deleteAppArtifact = async (reqOwner: string, appId: string) =>
+      options.deleteAppArtifact!(reqOwner, appId, artifacts!);
+  }
+
+  const wsEnv = await createWorkspaceTestEnv({
+    prefix,
+    secret,
+    canonicalStock: options.canonicalStock,
+    approveModules: options.approveModules,
+    acquire: f => {
+      if (!options.deleteAccess) return f.acquire;
+      let handlePromise: ReturnType<typeof createDeleteEnabledAcquire> | undefined;
+      return async () => {
+        if (!deleteHandle) {
+          handlePromise ??= createDeleteEnabledAcquire(f, options.deleteAccess);
+          deleteHandle = await handlePromise;
+        }
+        return deleteHandle.acquire();
+      };
+    },
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+    executeBackgroundData: options.executeBackgroundData
+      ? (reqOwner, op, execOptions, fallback) =>
+          options.executeBackgroundData!(
+            reqOwner,
+            op,
+            execOptions,
+            (nextOp, assertActive) =>
+              fallback(nextOp, assertActive ? { assertActive } : undefined) as ReturnType<
+                BackgroundDwnStore['execute']
+              >,
+          )
+      : undefined,
+    coordinatorOverrides,
+  });
+
+  if (options.deleteAccess) {
+    deleteHandle = await createDeleteEnabledAcquire(wsEnv.f, options.deleteAccess);
+  }
+  if (options.artifacts !== false) {
+    sandbox = new WorkerSandboxManager({ lotsBaseDir: join(wsEnv.f.dir, `${prefix}-lots`), useBwrap: false });
+    artifacts = new MicroAppArtifactStore({
+      rootDir: join(wsEnv.f.dir, `${prefix}-artifacts`),
+      sandbox,
+      ...(options.capturePreviews !== undefined ? { capturePreviews: options.capturePreviews } : {}),
+    });
+  }
 
   return {
-    f,
-    owner,
-    dwn,
-    ledgerPath,
-    secret,
+    f: wsEnv.f,
+    owner: wsEnv.owner,
+    dwn: wsEnv.dwn!,
+    ledgerPath: wsEnv.ledgerPath,
+    secret: wsEnv.secret,
     sandbox,
     artifacts,
     get ledger() {
-      return ledger;
+      return wsEnv.ledger;
     },
     get runner() {
-      return runner;
+      return wsEnv.runner;
     },
     get coordinator() {
-      return coordinator;
+      return wsEnv.coordinator;
     },
     grantDelete: async () => {
       if (!deleteHandle) throw new Error('deleteAccess was not enabled on this test env.');
       await deleteHandle.grantDelete();
     },
-    createWorkspace: (wsOptions: BackgroundWorkspaceOptions) => new BackgroundWorkspace(coordinator, wsOptions),
-    reopenLedger: async () => {
-      await runner.close();
-      ledger.close();
-      ledger = new BackgroundJobLedger({ path: ledgerPath, secret });
-      runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-      coordinator = buildCoordinator(ledger, runner);
-      return { ledger, runner, coordinator };
-    },
+    createWorkspace: (wsOptions: BackgroundWorkspaceOptions) => wsEnv.createWorkspace(wsOptions),
+    reopenLedger: () => wsEnv.reopenLedger(),
     cleanup: async () => {
-      await runner.close();
       if (deleteHandle) await deleteHandle.close();
-      ledger.close();
-      dwn.close();
-      await f.close();
+      await wsEnv.cleanup();
     },
   };
 }

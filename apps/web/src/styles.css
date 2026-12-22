@@ -38,7 +38,6 @@
   --amber: #ffb627;
   --amber-deep: #9a5507;
   --amber-soft: #fff0cc;
-  --cream: #fff3dc;
   --midnight: #17182b;
   --focus: #4b66ff;
   --highlight: #ee5a36;
@@ -81,12 +80,8 @@
   --spring: cubic-bezier(.34, 1.56, .64, 1);
   --ease: cubic-bezier(.2, .7, .2, 1);
 
-  /* Legacy aliases still referenced by component stylesheets */
-  --paper: var(--bg);
+  /* Legacy alias still referenced by ProtocolPanel */
   --muted: var(--ink-3);
-  --green: var(--accent);
-  --sidebar: var(--surface-2);
-  --text: var(--ink);
 
   color-scheme: light;
   font-family: var(--font);
@@ -450,7 +445,8 @@ code { font-family: var(--mono); font-size: .88em; }
 .topbar-brand .briand-mark { width: 30px; height: 30px; }
 .topbar-brand .briand-wordmark { font-size: 22px; }
 .topbar-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-.topbar-actions .text-button { padding: 6px 8px; }
+.topbar-actions .text-button { padding: 6px 8px; font-size: 13px; color: var(--ink-2); }
+.topbar-actions .text-button:hover { color: var(--ink); }
 .mobile-menu { display: none; }
 .mobile-workspace-nav { display: none; }
 .view-container { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
@@ -1102,21 +1098,25 @@ code { font-family: var(--mono); font-size: .88em; }
 }
 
 /* ==========================================================================
-   Modal
+   Modal (shared portal dialog primitive)
    ========================================================================== */
 .modal-backdrop {
-  position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 24px;
+  position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center; padding: 24px;
   background: rgba(var(--shadow-ink), .38); backdrop-filter: blur(6px); animation: appear .18s ease-out;
 }
 .modal {
-  position: relative; width: min(100%, 460px); max-height: calc(100dvh - 48px); overflow: auto; padding: 28px;
+  position: relative; width: min(100%, 460px); max-height: calc(100dvh - 48px); overflow: auto; padding: 26px;
   border-radius: var(--radius-xl); background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-lg); outline: none;
   animation: pop .3s var(--spring) both;
 }
 .modal-wide { width: min(100%, 580px); }
-.modal-close { position: absolute; right: 14px; top: 14px; }
-.modal h2 { margin: 0 32px 8px 0; font-family: var(--font-display); font-size: 26px; font-weight: 600; letter-spacing: -.025em; line-height: 1.2; color: var(--ink); font-variation-settings: 'SOFT' 100, 'opsz' 72; }
-.modal-description { margin: 0 0 18px; font-size: 14px; line-height: 1.6; color: var(--ink-2); }
+.modal-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+.modal-header > div { min-width: 0; }
+.modal-header > .icon-button { flex-shrink: 0; margin: -4px -6px 0 0; }
+.modal h2 { margin: 0 0 6px; font-family: var(--font-display); font-size: 23px; font-weight: 650; letter-spacing: -.02em; line-height: 1.2; color: var(--ink); font-variation-settings: 'SOFT' 100, 'opsz' 72; }
+.modal-header:has(> div > h2:only-child) { margin-bottom: 14px; }
+.modal-header > div > h2:only-child { margin-bottom: 0; }
+.modal-description { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--ink-2); }
 .modal-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
 .edit-form { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .edit-form label { font-size: 13px; font-weight: 600; color: var(--ink-2); }
@@ -1281,10 +1281,11 @@ code { font-family: var(--mono); font-size: .88em; }
   .modal-backdrop { padding: 0; align-items: flex-end; }
   .modal, .modal-wide {
     width: 100%; max-width: 100%; border-radius: 22px 22px 0 0; border-bottom: 0; border-left: 0; border-right: 0;
-    padding: 22px 18px max(22px, env(safe-area-inset-bottom));
+    padding: 20px 16px max(20px, env(safe-area-inset-bottom));
     max-height: calc(100dvh - max(16px, env(safe-area-inset-top)));
   }
-  .modal h2 { font-size: 22px; }
+  .modal-header { margin-bottom: 14px; gap: 12px; }
+  .modal h2 { font-size: 20px; }
   .modal-actions { gap: 8px; }
   .modal-actions > .button { flex: 1 1 auto; }
   .page-banner { margin: 12px 14px 0; }
@@ -1301,7 +1302,6 @@ code { font-family: var(--mono); font-size: .88em; }
 .form-stack .card-actions { margin-top: 0; }
 .form-stack > a { justify-self: start; }
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.pin-field { max-width: 160px; }
 .steps { margin: 0 0 10px; padding-left: 20px; font-size: 14px; line-height: 1.65; }
 .mobile-only-new { display: none; }
 @media (min-width: 761px) { .page-topbar { display: none; } }
@@ -1351,8 +1351,6 @@ code { font-family: var(--mono); font-size: .88em; }
 /* Feedback dialog, message rating tools, and rich trace details */
 .panel-heading-actions { display: flex; align-items: center; gap: 6px; }
 .message-tools .text-button.is-active { color: var(--accent); font-weight: 600; }
-.topbar-actions .text-button { font-size: 13px; color: var(--ink-2); }
-.topbar-actions .text-button:hover { color: var(--ink); }
 
 .trace-time { color: var(--ink-3); font-weight: 450; }
 .trace-status {

@@ -111,7 +111,7 @@ interface TranscriptDeltaEntry {
   clipped: boolean;
 }
 
-function readTranscriptEntriesDelta(
+export function readTranscriptEntriesDelta(
   transcriptPath: string,
   fromOffset = 0,
 ): { entries: TranscriptDeltaEntry[]; nextOffset: number; messageCount: number; clipped: boolean } {
@@ -207,28 +207,6 @@ function readTranscriptEntriesDelta(
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-}
-
-/**
- * Incrementally streams new complete JSONL lines from a Claude Code `transcript_path`
- * starting at `fromOffset` bytes in 64 KiB chunks, extracting strictly user-authored text.
- * Partial trailing lines are left for the next read; valid final objects without a trailing
- * newline are processed; non-user envelopes and tool/image/document/thinking subtrees are
- * skipped in O(1) memory by the shared streaming JSON scanner.
- */
-export function readTranscriptJsonlDelta(
-  transcriptPath: string,
-  fromOffset = 0,
-): { text: string; nextOffset: number; messageCount: number } {
-  const delta = readTranscriptEntriesDelta(transcriptPath, fromOffset);
-  return {
-    text: delta.entries
-      .map(e => e.userText)
-      .filter((t): t is string => Boolean(t))
-      .join('\n'),
-    nextOffset: delta.nextOffset,
-    messageCount: delta.messageCount,
-  };
 }
 
 /**

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowDownToLine, LoaderCircle, RefreshCw, X } from 'lucide-react';
+import { ArrowDownToLine, LoaderCircle, RefreshCw } from 'lucide-react';
 import { api, type UsageMetric, type UsageResponse } from '../api';
 import { browserData } from '../enbox-client';
 import { ensureInferenceSession } from '../inference-auth';
@@ -28,7 +28,7 @@ function Metric({ label, value }: { label: string; value: UsageMetric }) {
   );
 }
 /** Account selection comes from the connected wallet, never a query parameter. */
-export default function UsagePanel({ ownerDid, onClose }: { ownerDid: string; onClose?: () => void }) {
+export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
   const today = new Date().toISOString().slice(0, 10);
   const [from, setFrom] = useState(() => new Date(Date.now() - 29 * day).toISOString().slice(0, 10));
   const [to, setTo] = useState(today);
@@ -127,11 +127,6 @@ export default function UsagePanel({ ownerDid, onClose }: { ownerDid: string; on
           <h2>AI activity</h2>
           <p>Usage for your connected account. Conversations and messages stay in your Enbox Node.</p>
         </div>
-        {onClose && (
-          <button className="icon-button" aria-label="Close usage" onClick={onClose}>
-            <X size={19} />
-          </button>
-        )}
       </div>
       <form className="usage-filters" onSubmit={submit}>
         <label>

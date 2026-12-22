@@ -18,6 +18,7 @@ import type {
 } from '@briand/shared/traces';
 import { submitFeedback, type Conversation, type Message } from '../api';
 import { browserData } from '../enbox-client';
+import { formatBytes } from '../format';
 import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
 import { assembleConversationBundle, type AssembledConversationBundle } from '../trace-bundle';
 import { Modal, errorText } from '../shared/ui';
@@ -40,12 +41,6 @@ export interface FeedbackDialogProps {
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const WARN_UPLOAD_BYTES = 9_500_000;
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
 
 export default function FeedbackDialog({
   owner,

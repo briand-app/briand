@@ -12,6 +12,7 @@ import { hybridSearchRecords } from '../../memory-embeddings.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { conversationCitationUrl, memoryCitationUrl, recordCitationUrl } from '../presentation.js';
 import { isCrdtDeltaPath } from '../record-cursor.js';
+import { connectorModuleScopes, loadFilteredMemoriesWithCoverage, readConnectedProfile } from '../server/profile.js';
 import {
   clipText,
   MCP_RESULT_META,
@@ -86,7 +87,7 @@ async function searchProfileSource(
   pushResult: (item: SearchResultItem) => void,
 ): Promise<boolean> {
   try {
-    const profile = await raceWithAbort(ctx.readConnectedProfile(entry, { failOpen: true }), budgetSignal);
+    const profile = await raceWithAbort(readConnectedProfile(ctx, entry, { failOpen: true }), budgetSignal);
     if (!profile?.exists) return false;
     const fields = [
       profile.displayName,
@@ -125,7 +126,7 @@ async function searchMemorySource(
   let coverage: McpSearchCoverage = 'complete';
   try {
     const nowIso = new Date(ctx.now()).toISOString();
-    const memState = await raceWithAbort(ctx.loadFilteredMemoriesWithCoverage(entry), budgetSignal);
+    const memState = await raceWithAbort(loadFilteredMemoriesWithCoverage(ctx, entry), budgetSignal);
     if (!memState.complete) coverage = 'partial';
     const confirmed = memState.visible.filter(m => m.status === 'confirmed');
     const { detailed: recalled } = await raceWithAbort(
@@ -418,7 +419,7 @@ async function searchCollectionsSource(
   let collectionsPartial = 0;
 
   try {
-    authorized = await raceWithAbort(ctx.connectorModuleScopes(call.entry), budgetSignal);
+    authorized = await raceWithAbort(connectorModuleScopes(ctx, call.entry), budgetSignal);
   } catch {
     moduleDiscoveryFailed = true;
     if (budgetSignal.aborted || ctx.now() >= deadlineMs) timedOut = true;

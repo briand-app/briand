@@ -567,15 +567,6 @@ test('CloudCoordinator failed wake still retries wake on next request and drops 
       };
     },
     suspendMachine: async () => ({ machineId: 'm-1', state: 'suspended', suspendedAt: new Date().toISOString() }),
-    getMachineStatus: async () => ({
-      machineId: 'm-1',
-      volumeId: 'v-1',
-      region: 'iad',
-      state: 'suspended',
-      vcpus: 1,
-      memoryMb: 256,
-      volumeGb: 1,
-    }),
   };
 
   let calls = 0;

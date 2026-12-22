@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { openSecureSqliteDatabase } from '../sqlite.js';
 import type { PortableDid } from '@enbox/dids';
 import type { ModulePermissionRequest } from '@enbox/auth';
 import type { DataEncodedRecordsWriteMessage } from '@enbox/dwn-sdk-js';
@@ -90,8 +91,6 @@ export interface WorkloadKeySealer {
   setEnclaveSessionBridge?(bridge?: EnclaveDelegatedSessionBridge): void;
   sealIssuerKey?(payload: SealedIssuerSigningKeyPayload): Buffer;
   unsealIssuerKey?(sealed: Uint8Array): SealedIssuerSigningKeyPayload;
-  sealDelegatedSession?(contextId: string, payload: SealedDelegatedSessionPayload): Buffer;
-  unsealDelegatedSession?(contextId: string, sealed: Uint8Array): SealedDelegatedSessionPayload;
   getMasterKeyBytes?(): Buffer;
   close(): void;
 }
@@ -132,7 +131,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
       this.db = options.db;
       this.ownsDb = false;
     } else {
-      this.db = new DatabaseSync(options.path || ':memory:');
+      this.db = openSecureSqliteDatabase(options.path || ':memory:');
       this.ownsDb = true;
     }
     this.db.exec(`
@@ -330,41 +329,6 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     return JSON.parse(plaintext.toString('utf8')) as SealedIssuerSigningKeyPayload;
-  }
-
-  sealDelegatedSession(contextId: string, payload: SealedDelegatedSessionPayload): Buffer {
-    const salt = randomBytes(16);
-    const iv = randomBytes(12);
-    const key = Buffer.from(
-      hkdfSync('sha256', this.masterKey, salt, `enbox-delegated-dwn-session:v1\0${contextId}`, 32),
-    );
-    const aad = Buffer.from(`delegated-dwn-session:${contextId}:v1`, 'utf8');
-    const cipher = createCipheriv('aes-256-gcm', key, iv);
-    cipher.setAAD(aad);
-    const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return Buffer.concat([Buffer.from([ENVELOPE_VERSION]), salt, iv, tag, ciphertext]);
-  }
-
-  unsealDelegatedSession(contextId: string, sealed: Uint8Array): SealedDelegatedSessionPayload {
-    const bytes = Buffer.from(sealed);
-    if (bytes.byteLength < 1 + 16 + 12 + 16 + 2 || bytes[0] !== ENVELOPE_VERSION) {
-      throw new Error('Invalid sealed delegated DWN session envelope.');
-    }
-    const salt = bytes.subarray(1, 17);
-    const iv = bytes.subarray(17, 29);
-    const tag = bytes.subarray(29, 45);
-    const ciphertext = bytes.subarray(45);
-    const key = Buffer.from(
-      hkdfSync('sha256', this.masterKey, salt, `enbox-delegated-dwn-session:v1\0${contextId}`, 32),
-    );
-    const aad = Buffer.from(`delegated-dwn-session:${contextId}:v1`, 'utf8');
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(aad);
-    decipher.setAuthTag(tag);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    return JSON.parse(plaintext.toString('utf8')) as SealedDelegatedSessionPayload;
   }
 
   close(): void {

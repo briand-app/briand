@@ -143,6 +143,13 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
 
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [activeAppPane, setActiveAppPane] = useState<ActiveAppPane | undefined>(undefined);
+  const activeAppPaneRef = useRef(activeAppPane);
+  activeAppPaneRef.current = activeAppPane;
+  const closeAppPane = useCallback((appId?: string) => {
+    if (appId && activeAppPaneRef.current?.appId !== appId) return;
+    setActiveAppPane(undefined);
+    setDetailsOpen(false);
+  }, []);
   const [editingAppPane, setEditingAppPane] = useState<EditingAppPane | undefined>(undefined);
   const [focusedTraceId, setFocusedTraceId] = useState<string | undefined>(undefined);
   const [importing, setImporting] = useState(false);
@@ -438,6 +445,7 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     setDetailsOpen,
     activeAppPane,
     setActiveAppPane,
+    closeAppPane,
     editingAppPane,
     setEditingAppPane,
     focusedTraceId,

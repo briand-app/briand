@@ -1,5 +1,6 @@
 import { addUsage, type Usage } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
+import { abortable, readBoundedBody, usageOf, zeroUsage } from './openrouter-http.js';
 
 export const SAFETY_POLICY_VERSION = 'enbox-safety-v2-web-2026-11-05';
 export const DEFAULT_SAFETY_MODEL = 'openai/gpt-oss-safeguard-20b';
@@ -59,7 +60,6 @@ export interface SafetyClassifierOptions {
   /** Terminal provider failure metadata only; never includes inspected text or raw errors. */
   onDiagnostic?: (diagnostic: SafetyDiagnostic) => void;
 }
-const zeroUsage = (): Usage => ({ promptTokens: 0, completionTokens: 0, totalTokens: 0 });
 export class SafetyClassifierError extends Error {
   readonly status: number;
   constructor(
@@ -138,16 +138,6 @@ function retryDelay(response: Response): number {
 }
 export const MAX_SAFETY_CONTENT_BYTES = 262_144;
 const MAX_RESPONSE_BYTES = 65_536;
-const finite = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
-function readUsage(value: unknown): Usage {
-  const raw = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
-  return {
-    promptTokens: finite(raw.prompt_tokens),
-    completionTokens: finite(raw.completion_tokens),
-    totalTokens: finite(raw.total_tokens) || finite(raw.prompt_tokens) + finite(raw.completion_tokens),
-    ...(typeof raw.cost === 'number' ? { cost: finite(raw.cost) } : {}),
-  };
-}
 function verdict(value: unknown): Pick<PolicyDecision, 'allowed' | 'categories'> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SafetyClassifierError('invalid-verdict');
   const result = value as Record<string, unknown>;
@@ -162,51 +152,6 @@ function verdict(value: unknown): Pick<PolicyDecision, 'allowed' | 'categories'>
   )
     throw new SafetyClassifierError('invalid-verdict');
   return { allowed: result.allowed, categories: result.categories as SafetyCategory[] };
-}
-async function boundedBody(response: Response, signal: AbortSignal): Promise<string> {
-  if (!response.body) throw new SafetyClassifierError('invalid-verdict');
-  const length = Number(response.headers.get('content-length'));
-  if (Number.isFinite(length) && length > MAX_RESPONSE_BYTES) {
-    await response.body.cancel();
-    throw new SafetyClassifierError('invalid-verdict');
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let bytes = 0,
-    text = '';
-  const abort = () => {
-    void reader.cancel().catch(() => {});
-  };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    while (true) {
-      if (signal.aborted) throw new SafetyClassifierError('cancelled');
-      const chunk = await reader.read();
-      if (chunk.done) {
-        text += decoder.decode();
-        break;
-      }
-      bytes += chunk.value.byteLength;
-      if (bytes > MAX_RESPONSE_BYTES) throw new SafetyClassifierError('invalid-verdict');
-      text += decoder.decode(chunk.value, { stream: true });
-    }
-    return text;
-  } finally {
-    signal.removeEventListener('abort', abort);
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
-async function abortable<T>(operation: Promise<T>, signal: AbortSignal, userSignal?: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void operation.catch(() => {});
-    throw new SafetyClassifierError(userSignal?.aborted ? 'cancelled' : 'unavailable');
-  }
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(new SafetyClassifierError(userSignal?.aborted ? 'cancelled' : 'unavailable'));
-    signal.addEventListener('abort', abort, { once: true });
-    operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
 }
 
 export class SafetyClassifier implements SafetyChecker {
@@ -296,7 +241,12 @@ export class SafetyClassifier implements SafetyChecker {
           });
           if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599)
             httpStatus = response.status;
-          const bodyText = await boundedBody(response, signal);
+          const bodyText = await readBoundedBody(response, signal, {
+            maxBytes: MAX_RESPONSE_BYTES,
+            missingBodyError: () => new SafetyClassifierError('invalid-verdict'),
+            tooLargeError: () => new SafetyClassifierError('invalid-verdict'),
+            mapAbort: () => new SafetyClassifierError('cancelled'),
+          });
           let body: any;
           try {
             body = JSON.parse(bodyText);
@@ -323,7 +273,7 @@ export class SafetyClassifier implements SafetyChecker {
             finishReason = ['stop', 'length', 'content_filter', 'tool_calls', 'error'].includes(reason)
               ? reason
               : 'other';
-          usage = addUsage(usage, readUsage(body?.usage));
+          usage = addUsage(usage, usageOf(body?.usage));
           if (!response.ok || body?.error)
             throw new SafetyClassifierError(
               'unavailable',
@@ -360,7 +310,8 @@ export class SafetyClassifier implements SafetyChecker {
             ...(typeof body.id === 'string' && body.id.length <= 256 ? { generationId: body.id } : {}),
           };
         })();
-        return await abortable(operation, signal, input.signal);
+        const mapSafetyAbort = () => new SafetyClassifierError(input.signal?.aborted ? 'cancelled' : 'unavailable');
+        return await abortable(operation, signal, mapSafetyAbort);
       } catch (error) {
         if (error instanceof EntitlementError) throw error;
         // Retry at most four transport/rate-limit failures within the same deadline. Never
@@ -381,7 +332,7 @@ export class SafetyClassifier implements SafetyChecker {
                 timer = setTimeout(resolve, delay);
               }),
               signal,
-              input.signal,
+              () => new SafetyClassifierError(input.signal?.aborted ? 'cancelled' : 'unavailable'),
             );
           } catch (waitingError) {
             throw terminal(

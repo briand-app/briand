@@ -6,9 +6,9 @@ import { InviteRedeemCard } from './InviteRedeemCard';
 import { planStarterPack, previewMintInvite, setPendingInviteCode, type InvitePreview } from '../mint-client';
 import { errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
+import type { OnboardingConnectIntent } from './types';
 
-export type OnboardingConnectIntent =
-  { mode: 'starter'; inviteCode?: string | null; invitePreview?: InvitePreview | null } | { mode: 'signin' };
+export type { OnboardingConnectIntent };
 
 export interface OnboardingFlowProps {
   initializing: boolean;

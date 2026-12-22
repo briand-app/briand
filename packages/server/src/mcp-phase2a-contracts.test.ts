@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,20 +19,10 @@ import { PersistentMcpStagingStore } from './mcp/delegated-dwn-store.js';
 import { MemoryMcpServer } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { until } from './test-support/background-workspace-harness.js';
+import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
 import { OAuthIssuer, OAUTH_SUPPORTED_SCOPES } from './wallet-oauth/oidc-issuer.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-
-function s256(verifier: string): string {
-  return createHash('sha256').update(verifier).digest('base64url');
-}
-
-const until = async (read: () => boolean, message: () => string) => {
-  const deadline = Date.now() + 20_000;
-  while (!read()) {
-    if (Date.now() > deadline) assert.fail(message());
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-};
 
 test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validation, pure reads & canonical digest idempotency', async () => {
   const f = await createBackgroundDwnHarness({ startWithoutStock: true, canonicalStock: true });
@@ -69,9 +58,7 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     didResolver: f.harness.agent.did,
     dwnRpcClient: f.rpc,
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     // Sign in browser owner with management grant
@@ -124,7 +111,7 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
           body: JSON.stringify({
             client_id: dcr.client_id,
             redirect_uri: 'http://127.0.0.1:9911/cb',
-            code_challenge: s256(verifier),
+            code_challenge: pkceChallenge(verifier),
             code_challenge_method: 'S256',
             resource: `${baseUrl}/mcp`,
             ...(opts.requestedScope ? { scope: opts.requestedScope } : {}),
@@ -508,9 +495,8 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     assert.equal(missingKeyInstall.status, 200);
     assert.equal(((await missingKeyInstall.json()) as { result: { isError: boolean } }).result.isError, true);
   } finally {
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await closeServer();
     await runner.close();
-    app.locals.closeInference();
     issuer.close();
     ledger.close();
     dwn.close();

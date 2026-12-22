@@ -3,7 +3,7 @@ import type { DirectoryModule } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import type { CaptureFileLink, CapturePolicy, CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
 import type { JobExecutionContext, JobOutcome } from '../background-job-runner.js';
-import { validateRecordLinks, validateRecordReferences } from './links.js';
+import { validateRecordLinks } from './links.js';
 import {
   CaptureListingStore,
   loadDirectory,
@@ -178,20 +178,6 @@ export class CaptureService {
 
   undo(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
     return undoCapture(this.host, raw, context);
-  }
-
-  /**
-   * Verifies owner-local horizontal RecordReference links in O(1) via `dwn.records.read`
-   * (works uniformly for JSON collections and binary `files/v1` records; skips cross-tenant
-   * references and unauthorized target modules).
-   */
-  validateRecordReferences(
-    owner: string,
-    data: Record<string, unknown>,
-    authorizedModules: readonly string[],
-    context: JobExecutionContext,
-  ): Promise<Array<{ path: string; message: string }>> {
-    return validateRecordReferences(this.host, owner, data, authorizedModules, context);
   }
 
   /**

@@ -533,24 +533,31 @@ function fetchMessagesForConversationsFromEnbox(
   );
 }
 
-export async function querySessionsPageFromEnbox(
-  enbox: Enbox,
-  options: {
+export async function runSessionsPageQuery(
+  input: {
     conversationId?: string;
     state?: McpSessionsPageState;
     maxConversations?: number;
     signal?: AbortSignal;
-  } = {},
+  },
+  deps: {
+    fetchConversations: (
+      maxConversations: number,
+      seenCursors: Set<string>,
+    ) => Promise<{ rawConvs: RawConversationRow[]; hasMoreConversations: boolean; nextProviderCursor: unknown }>;
+    fetchMessages: (
+      targetIds: ReadonlySet<string>,
+    ) => Promise<{ byConv: Map<string, NativeSessionMessage[]>; metadataOnly: boolean; messagesTruncated: boolean }>;
+    fetchSnapshots?: (targetIds: readonly string[]) => Promise<Record<string, SessionSnapshot>>;
+  },
 ): Promise<McpSessionsPageResult> {
-  const maxConversations = Math.max(1, Math.min(options.maxConversations ?? DEFAULT_CONVERSATIONS_PER_PAGE, 200));
-  const seenCursors = new Set<string>(options.state?.seenProviderCursors ?? []);
+  const maxConversations = Math.max(1, Math.min(input.maxConversations ?? DEFAULT_CONVERSATIONS_PER_PAGE, 200));
+  const seenCursors = new Set<string>(input.state?.seenProviderCursors ?? []);
 
-  const drained = drainSessionOverflow(options.state, maxConversations, seenCursors);
+  const drained = drainSessionOverflow(input.state, maxConversations, seenCursors);
   if (drained) return drained;
 
-  const { rawConvs, hasMoreConversations, nextProviderCursor } = await fetchConversationsPageFromEnbox(
-    enbox,
-    options,
+  const { rawConvs, hasMoreConversations, nextProviderCursor } = await deps.fetchConversations(
     maxConversations,
     seenCursors,
   );
@@ -567,18 +574,12 @@ export async function querySessionsPageFromEnbox(
   }
 
   const targetIds = new Set(rawConvs.map(c => c.id));
-  const { byConv, metadataOnly, messagesTruncated } = await fetchMessagesForConversationsFromEnbox(
-    enbox,
-    targetIds,
-    options.signal,
-  );
+  const { byConv, metadataOnly, messagesTruncated } = await deps.fetchMessages(targetIds);
 
-  // Read durable Session CRDT snapshots when available (same anchor validation + SessionDocument replay as browser).
   let snapshots: Record<string, SessionSnapshot> = {};
-  if (!metadataOnly) {
+  if (!metadataOnly && deps.fetchSnapshots) {
     try {
-      const crdtResult = await readSessionSnapshotsFromEnbox(enbox, [...targetIds]);
-      snapshots = crdtResult.snapshots;
+      snapshots = await deps.fetchSnapshots([...targetIds]);
     } catch (error) {
       if (!isPermissionError(error)) {
         throw new MemoryMcpError('The DWN could not confirm session history.', 503, 'DWN_UNAVAILABLE');
@@ -598,14 +599,20 @@ export async function querySessionsPageFromEnbox(
   });
 }
 
-export async function querySessionsFromEnbox(enbox: Enbox): Promise<McpSessionRecord[]> {
-  const all: McpSessionRecord[] = [];
-  let state: McpSessionsPageState | undefined;
-  for (let i = 0; i < 10; i++) {
-    const page = await querySessionsPageFromEnbox(enbox, { state, maxConversations: 100 });
-    all.push(...page.sessions);
-    if (!page.hasMore || !page.nextState) break;
-    state = page.nextState;
-  }
-  return all;
+export async function querySessionsPageFromEnbox(
+  enbox: Enbox,
+  options: {
+    conversationId?: string;
+    state?: McpSessionsPageState;
+    maxConversations?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<McpSessionsPageResult> {
+  return runSessionsPageQuery(options, {
+    fetchConversations: (maxConversations, seenCursors) =>
+      fetchConversationsPageFromEnbox(enbox, options, maxConversations, seenCursors),
+    fetchMessages: targetIds => fetchMessagesForConversationsFromEnbox(enbox, targetIds, options.signal),
+    // Read durable Session CRDT snapshots when available (same anchor validation + SessionDocument replay as browser).
+    fetchSnapshots: async targetIds => (await readSessionSnapshotsFromEnbox(enbox, targetIds)).snapshots,
+  });
 }

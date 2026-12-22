@@ -9,84 +9,12 @@ import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { defineApplicationManifest, Enbox, getApplicationModuleRequests } from '@enbox/api';
 import { normalizeModuleRequests } from '@enbox/auth';
 import { Convert } from '@enbox/common';
-import type {
-  DidRpcRequest,
-  DidRpcResponse,
-  DwnReplicationApplyRequest,
-  DwnRpcRequest,
-  DwnRpcResponse,
-  EnboxRpc,
-  ServerInfo,
-} from '@enbox/dwn-clients';
-import { DataStream, type GenericMessage, type ReplicationApplyResult } from '@enbox/dwn-sdk-js';
+import { DataStream } from '@enbox/dwn-sdk-js';
 import { findModule } from '@briand/shared/module-directory';
 import { typedProtocol } from './protocols.js';
+import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
 
 const REMOTE_DWN_URL = 'https://owner-dwn.microapp-sync.test/dwn';
-
-async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> | undefined> {
-  if (data === undefined || data === null) return undefined;
-  if (data instanceof Uint8Array) return DataStream.fromBytes(data);
-  if (data instanceof ArrayBuffer) return DataStream.fromBytes(new Uint8Array(data));
-  if (typeof Blob !== 'undefined' && data instanceof Blob) {
-    return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
-  }
-  if (typeof data === 'string') return DataStream.fromBytes(new TextEncoder().encode(data));
-  if (typeof (data as ReadableStream<Uint8Array>).getReader === 'function') {
-    const bytes = await DataStream.toBytes(data as ReadableStream<Uint8Array>);
-    return DataStream.fromBytes(bytes);
-  }
-  throw new Error(`Unsupported DWN RPC data payload: ${typeof data}`);
-}
-
-function normalizeRawDwnMessage(message: unknown): GenericMessage {
-  if (message && typeof message === 'object' && typeof (message as { toJSON?: unknown }).toJSON === 'function') {
-    const serialized = (message as { toJSON: () => unknown }).toJSON();
-    return (typeof serialized === 'string' ? JSON.parse(serialized) : serialized) as GenericMessage;
-  }
-  return structuredClone(message) as GenericMessage;
-}
-
-function createInProcessDwnRpc(remoteHarness: PlatformAgentTestHarness): EnboxRpc {
-  return {
-    get transportProtocols() {
-      return ['http:', 'https:'];
-    },
-    async sendDwnRequest(request: DwnRpcRequest): Promise<DwnRpcResponse> {
-      const rawMessage = normalizeRawDwnMessage(request.message);
-      const dataStream = await toDataStream(request.data);
-      const reply = await remoteHarness.dwn.processMessage(
-        request.targetDid,
-        rawMessage,
-        dataStream ? { dataStream } : undefined,
-      );
-      return reply as DwnRpcResponse;
-    },
-    async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
-      const rawMessage = normalizeRawDwnMessage(request.message);
-      const dataStream = await toDataStream(request.data);
-      return remoteHarness.dwn.applyReplicatedMessage(request.targetDid, rawMessage, {
-        ...(dataStream ? { dataStream } : {}),
-        ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
-      });
-    },
-    async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
-      return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
-    },
-    async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
-      return {
-        maxFileSize: 10 * 1024 * 1024,
-        registrationRequirements: [],
-        server: 'in-process-test-dwn',
-        sdkVersion: '0.4.32',
-        url: dwnUrl,
-        version: '0.4.32',
-        webSocketSupport: false,
-      };
-    },
-    async close(): Promise<void> {},
-  };
-}
 
 async function withEventsSyncHarness(
   fn: (ctx: {

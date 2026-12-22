@@ -18,6 +18,7 @@ import { appPathParent } from '@briand/shared/personal-apps';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { withUsageScope } from '../../usage-meter.js';
 import { recordShape } from '../presentation.js';
+import { connectorModuleScopes, directoryBundles } from '../server/profile.js';
 import {
   JEV_PROMPT_INJECTION_RE,
   type McpServerContext,
@@ -323,8 +324,8 @@ function listAllProtocolCategories(
 export const handleProtocolList: McpToolHandler = async (ctx, call, args) => {
   const { entry, effectiveScopes } = call;
   ctx.checkReadRateLimit(entry);
-  const bundles = (await ctx.directoryBundles(entry)).filter(bundle => !isPlatformModule(bundle.definition.module));
-  const authorized = await ctx.connectorModuleScopes(entry);
+  const bundles = (await directoryBundles(ctx, entry)).filter(bundle => !isPlatformModule(bundle.definition.module));
+  const authorized = await connectorModuleScopes(ctx, entry);
   const hasModuleRead = effectiveScopes === undefined || effectiveScopes.includes('module:read');
 
   // One collection in detail: the fields to send, as JSON shapes a model can copy.

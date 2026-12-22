@@ -8,15 +8,15 @@ import { createWalletConnectRoutes } from '../../wallet-oauth/wallet-connect-rou
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { mountOAuthBrowserAuthorizeRoutes } from './oauth-browser-authorize.js';
 import type { RemoteMcpRouterOptions } from './registry.js';
-import { formatRegisteredClient, type McpHttpContext, parseScopeListInput, resolveSafeBaseUrl } from './shared.js';
+import {
+  extractConsentScopeInputs,
+  formatRegisteredClient,
+  type McpHttpContext,
+  parseScopeListInput,
+  resolveSafeBaseUrl,
+} from './shared.js';
 
 const OAUTH_CORS_PATHS = ['/jwks', '/revoke', '/register', '/token'];
-
-function extractApprovedScopes(body: Record<string, unknown>): string[] | undefined {
-  if (body.approved_scopes !== undefined) return parseScopeListInput(body.approved_scopes);
-  if (body.approvedScopes !== undefined) return parseScopeListInput(body.approvedScopes);
-  return undefined;
-}
 
 function extractClientIdForToken(req: Request, body: Record<string, unknown>): string {
   const fromBody = String(body.client_id || '').trim();
@@ -142,12 +142,7 @@ function registerProgrammaticAuthorizeRoutes(
         codeChallengeMethod: String(body.code_challenge_method || ''),
         resource: String(body.resource || ''),
         state: typeof body.state === 'string' ? body.state : undefined,
-        requestedScopes:
-          typeof body.scope === 'string'
-            ? body.scope.split(/\s+/).filter(Boolean)
-            : Array.isArray(body.scopes)
-              ? body.scopes.map(String)
-              : undefined,
+        requestedScopes: parseScopeListInput(body.scope ?? body.scopes),
       });
       res.status(201).json({
         transaction_id: tx.transactionId,
@@ -192,7 +187,7 @@ function registerProgrammaticAuthorizeRoutes(
       http.checkMcpRateLimit(`approve:${req.ip || 'unknown'}`, 30);
       const body = (req.body || {}) as Record<string, unknown>;
       const enrollmentTxId = String(req.params.transactionId || '');
-      const approvedScopes = extractApprovedScopes(body);
+      const { rawApprovedScopes: approvedScopes } = extractConsentScopeInputs(body);
 
       // Path 1: Verified @enbox/connect claim_token + wallet_transaction_id
       if (

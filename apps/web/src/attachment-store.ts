@@ -12,6 +12,13 @@ import {
 import { browserData, BrowserDataClient, BrowserDataError } from './enbox-client';
 import { withBrowserLock } from './browser-lock';
 
+/** A file picked in the composer; `ref` is set once it is stored in the DWN. */
+export interface PendingAttachment {
+  uploadId: string;
+  file: File;
+  ref?: AttachmentRef;
+}
+
 export interface AttachmentProgress {
   stage: 'saving' | 'saved';
   loaded?: number;

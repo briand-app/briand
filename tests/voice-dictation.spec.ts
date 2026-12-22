@@ -1,12 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import { mockBackgroundApi } from './background-api-mock';
-import {
-  downsampleTo16k,
-  joinTranscriptParts,
-  LiveSpeechTranscriber,
-  PcmResampler,
-} from '../apps/web/src/voice-pcm-stream';
+import { joinTranscriptParts, LiveSpeechTranscriber, PcmResampler } from '../apps/web/src/voice-pcm-stream';
 
 async function installMockMic(page: Page, options: { denyPermission?: boolean; emitVoice?: boolean } = {}) {
   const { denyPermission = false, emitVoice = true } = options;
@@ -324,7 +319,7 @@ test('hides microphone button when speechReady is false on the server', async ({
 test('LiveSpeechTranscriber downsamples cleanly at 44.1/48kHz, self-corrects early partials from sample 0, and finalizes in 0ms when caught up', async () => {
   // Exact fractional decimation at 48 kHz and stateful 44.1 kHz across chunk boundaries
   const src48 = new Float32Array(4800).fill(0.5);
-  const down48 = downsampleTo16k(src48, 48_000);
+  const down48 = new PcmResampler(48_000, 16_000).push(src48);
   expect(down48.length).toBe(1600);
   expect(down48[0]).toBeCloseTo(0.5, 4);
 

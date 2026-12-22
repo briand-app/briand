@@ -17,10 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import type { Conversation } from '../api';
+import type { PrimaryView, WorkspaceView } from './types';
 
-/** Every view the workspace can show. `inbox` and `workers` are legacy URL aliases. */
-export type WorkspaceView =
-  'chat' | 'activity' | 'memory' | 'data' | 'apps' | 'connections' | 'search' | 'settings' | 'workers' | 'inbox';
+export type { PrimaryView, WorkspaceView };
 
 const destinations = [
   { view: 'chat', label: 'Chat', icon: MessageCircle, mobile: true },
@@ -30,9 +29,6 @@ const destinations = [
   { view: 'apps', label: 'Apps', icon: LayoutGrid, mobile: true },
   { view: 'connections', label: 'Connected tools', icon: Plug, mobile: false },
 ] as const;
-
-/** A view as it appears in navigation, with legacy aliases resolved. */
-export type PrimaryView = (typeof destinations)[number]['view'] | 'search' | 'settings';
 
 const pageTitles: Record<Exclude<PrimaryView, 'chat'>, string> = {
   activity: 'Inbox',

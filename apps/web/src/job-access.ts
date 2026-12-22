@@ -1,12 +1,9 @@
-import { isConnectDeniedError } from '@enbox/auth';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { isRecord, type ModuleAccess } from '@briand/shared/record-schema';
 import { backgroundApi, browserBackground } from './background-client';
 import { browserData } from './enbox-client';
+import { isConnectCancelledError } from './error-text';
 import { withApprovalReason, type ApprovalReason } from './wallet-approval';
-
-/** What the SDK throws when the person closes its connect dialog. */
-const CONNECT_CANCELLED = '[@enbox/browser] Connect cancelled.';
 
 export interface JobPermission {
   modules: string[];
@@ -74,8 +71,7 @@ export async function renewJobAccess(job: BackgroundJob, reason?: ApprovalReason
       await browserBackground.sync();
     });
   } catch (error) {
-    if (isConnectDeniedError(error) || (error instanceof Error && error.message === CONNECT_CANCELLED))
-      throw new Error('Access was not refreshed, so the request is still paused.');
+    if (isConnectCancelledError(error)) throw new Error('Access was not refreshed, so the request is still paused.');
     throw error;
   }
   if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
@@ -110,10 +106,7 @@ export async function approveJobAccess(
     );
   } catch (error) {
     // Closing or clicking "Not now" in the wallet dialog pauses rather than destroying the turn.
-    if (
-      browserData.getSnapshot().did === owner &&
-      (isConnectDeniedError(error) || (error instanceof Error && error.message === CONNECT_CANCELLED))
-    ) {
+    if (browserData.getSnapshot().did === owner && isConnectCancelledError(error)) {
       if (options?.keepPendingOnDeny) return job;
       throw new Error('Wallet approval wasn’t completed. You can try again when ready or cancel the request.');
     }

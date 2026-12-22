@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { extractWidgetScript } from './mcp/mcp-app-shell.js';
 import { resultText, statusSentence } from './mcp/presentation.js';
-import { extractSaveCardScript, safeCardUrl, SAVE_CARD_HTML } from './mcp/save-card.js';
+import { safeCardUrl, SAVE_CARD_HTML } from './mcp/save-card.js';
 
 test('an agent hears what each waiting job needs from the user, and can relay an app question', () => {
   assert.equal(
@@ -80,7 +81,7 @@ test('an agent hears what each waiting job needs from the user, and can relay an
 });
 
 test('SAVE_CARD_HTML inline script compiles cleanly and safeCardUrl enforces HTTPS and local dev URLs only', () => {
-  const script = extractSaveCardScript(SAVE_CARD_HTML);
+  const script = extractWidgetScript(SAVE_CARD_HTML);
   assert.doesNotThrow(() => new Function(script), 'SAVE_CARD_HTML embedded script must parse without SyntaxError');
   assert.throws(() => new Function('const bad = /^https://;'), SyntaxError);
 

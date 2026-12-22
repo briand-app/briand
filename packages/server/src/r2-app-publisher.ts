@@ -1,7 +1,6 @@
 import { createHash, createHmac } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { openSecureSqliteDatabase } from './sqlite.js';
 import type { AppArtifact } from '@briand/shared/app-artifacts';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { appSlugCandidate, isValidAppSlug } from './app-slug.js';
@@ -54,15 +53,14 @@ export class R2AppPublisher implements AppPublisher {
     if (Buffer.from(options.ownershipSecret).length < 32) {
       throw new Error('App hosting requires an ownership secret of at least 32 bytes.');
     }
-    if (!options.readOnly && options.path !== ':memory:') {
-      mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
-    }
-    this.db = new DatabaseSync(options.path, { readOnly: options.readOnly ?? false });
-    if (!options.readOnly && options.path !== ':memory:') {
-      chmodSync(options.path, 0o600);
-    }
+    this.db = openSecureSqliteDatabase(options.path, {
+      readOnly: options.readOnly ?? false,
+      synchronous: 'FULL',
+      foreignKeys: false,
+      secureDelete: false,
+    });
     if (!options.readOnly) {
-      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+      this.db.exec(`
         CREATE TABLE IF NOT EXISTS app_slugs (
           slug TEXT PRIMARY KEY,
           owner_did TEXT NOT NULL,

@@ -49,6 +49,7 @@ import {
   updateNotificationPreferences,
 } from '../push-client';
 import { browserData } from '../enbox-client';
+import { formatBytes, formatHost } from '../format';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
 import { InviteRedeemCard } from '../shell/InviteRedeemCard';
@@ -70,14 +71,6 @@ const MODEL_ROLE_LABELS: Array<[keyof ModelRouting, string]> = [
   ['webSearch', 'Web search'],
 ];
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  const exp = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
-  const scaled = bytes / 1024 ** exp;
-  return `${scaled >= 10 || exp === 0 ? scaled.toFixed(0) : scaled.toFixed(1)} ${units[exp]}`;
-}
-
 function formatUsd(micros: number): string {
   return `$${(micros / 1_000_000).toFixed(2)}`;
 }
@@ -86,14 +79,6 @@ function dwnProviderLabel(provider: AccountDwnNodeStatus['provider']): string {
   if (provider === 'enbox-cf-east') return 'Enbox Cloud · US East';
   if (provider === 'enbox-cf-west') return 'Enbox Cloud · US West';
   return 'External Enbox Node';
-}
-
-function dwnHost(endpoint: string): string {
-  try {
-    return new URL(endpoint).host;
-  } catch {
-    return endpoint;
-  }
 }
 
 function grantDescription(grant: NonNullable<AccountEntitlementOverview['grants']>[number]): string {
@@ -773,7 +758,7 @@ export default function SettingsPage({
                     <div className="dwn-node-card" key={node.endpoint}>
                       <div className="dwn-node-head">
                         <div>
-                          <strong className="dwn-node-host">{dwnHost(node.endpoint)}</strong>
+                          <strong className="dwn-node-host">{formatHost(node.endpoint, { includePort: true })}</strong>
                           <span className="dwn-node-provider">{dwnProviderLabel(node.provider)}</span>
                         </div>
                         <span

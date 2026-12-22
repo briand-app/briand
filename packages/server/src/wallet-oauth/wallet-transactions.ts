@@ -8,9 +8,9 @@ import {
   randomBytes,
   timingSafeEqual,
 } from 'node:crypto';
-import { chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, mkdirSync, openSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { openSecureSqliteDatabase, secureSqliteFiles } from '../sqlite.js';
+export { openSecureSqliteDatabase, secureSqliteFiles };
 import { ensureDelegateX25519PrivateKey } from '@enbox/agent';
 import {
   assertConnectAuthenticationRequest,
@@ -53,6 +53,7 @@ import {
 import { ProfileDefinition } from '@enbox/modules';
 import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { canonicalJson as sharedCanonicalJson } from '@briand/shared/record-schema';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
@@ -164,30 +165,33 @@ interface EncryptedTransactionPayload {
   };
 }
 
-export function canonicalJson(value: unknown, depth = 0): string {
+function assertCanonicalJsonSafe(value: unknown, depth = 0): void {
   if (depth > 32) {
     throw new WalletConnectError('invalid-input', 400, 'JSON nesting depth exceeded.');
   }
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
-    return JSON.stringify(value);
-  }
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) {
       throw new WalletConnectError('invalid-input', 400, 'Non-finite number in canonical JSON.');
     }
-    return JSON.stringify(value);
+    return;
   }
   if (Array.isArray(value)) {
-    return `[${value.map(item => canonicalJson(item, depth + 1)).join(',')}]`;
+    for (const item of value) assertCanonicalJsonSafe(item, depth + 1);
+    return;
   }
   if (typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record)
-      .filter(k => record[k] !== undefined)
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(record[k], depth + 1)}`).join(',')}}`;
+    for (const item of Object.values(value as Record<string, unknown>)) {
+      if (item !== undefined) assertCanonicalJsonSafe(item, depth + 1);
+    }
+    return;
   }
   throw new WalletConnectError('invalid-input', 400, 'Unsupported JSON value.');
+}
+
+export function canonicalJson(value: unknown): string {
+  assertCanonicalJsonSafe(value);
+  return sharedCanonicalJson(value);
 }
 
 function normalizeOAuthBinding(input: CanonicalOAuthBinding): CanonicalOAuthBinding {
@@ -216,45 +220,6 @@ function hashUpgradeConfirmToken(
   return createHash('sha256')
     .update(`enbox:wallet-upgrade-confirm:v1\0${transactionId}\0${ownerDid}\0${browserNonce}\0${confirmToken}`, 'utf8')
     .digest();
-}
-
-export function openSecureSqliteDatabase(dbPath: string): DatabaseSync {
-  if (dbPath === ':memory:') {
-    const memDb = new DatabaseSync(':memory:');
-    memDb.exec(
-      'PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;',
-    );
-    return memDb;
-  }
-  const dir = dirname(dbPath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  let fd: number | undefined;
-  try {
-    fd = openSync(dbPath, fsConstants.O_RDWR | fsConstants.O_CREAT, 0o600);
-    fchmodSync(fd, 0o600);
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-  const db = new DatabaseSync(dbPath);
-  db.exec(
-    'PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;',
-  );
-  secureSqliteFiles(dbPath);
-  return db;
-}
-
-export function secureSqliteFiles(dbPath: string): void {
-  if (!dbPath || dbPath === ':memory:') return;
-  for (const suffix of ['', '-wal', '-shm']) {
-    const target = `${dbPath}${suffix}`;
-    if (existsSync(target)) {
-      try {
-        chmodSync(target, 0o600);
-      } catch {
-        // Ignore race if transient -shm/-wal file disappears mid-checkpoint.
-      }
-    }
-  }
 }
 
 export function buildReadOnlyPermissionRequest(definition: ModuleDefinition): ConnectPermissionRequest {
@@ -861,6 +826,50 @@ export class WalletTransactionStore {
     };
   }
 
+  private assertOAuthBinding(
+    row: Record<string, unknown>,
+    expectedOAuthBinding: CanonicalOAuthBinding | undefined,
+    message = 'OAuth request binding mismatch.',
+  ): void {
+    if (!expectedOAuthBinding) return;
+    const expectedHash = this.blindIndex('oauth-binding', canonicalJson(normalizeOAuthBinding(expectedOAuthBinding)));
+    if (row.oauth_binding_hash !== expectedHash) {
+      throw new WalletConnectError('binding-mismatch', 400, message);
+    }
+  }
+
+  private loadActiveTx(
+    transactionId: string,
+    decisionTime: number,
+    markExpired: (id: string) => void,
+    options: {
+      notFoundCode?: string;
+      notFoundMessage?: string;
+      expiredMessage?: string;
+      expectedOAuthBinding?: CanonicalOAuthBinding;
+      bindingMismatchMessage?: string;
+    } = {},
+  ): { row: Record<string, unknown>; status: WalletTransactionStatus; expiresAt: number } {
+    const row = this.db.prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`).get(transactionId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      throw new WalletConnectError(
+        options.notFoundCode ?? 'transaction-not-found',
+        404,
+        options.notFoundMessage ?? 'Wallet transaction not found.',
+      );
+    }
+    const status = String(row.status) as WalletTransactionStatus;
+    const expiresAt = Number(row.expires_at);
+    if (expiresAt <= decisionTime || status === 'expired') {
+      markExpired(transactionId);
+      throw new WalletConnectError('request-expired', 410, options.expiredMessage ?? 'Wallet transaction has expired.');
+    }
+    this.assertOAuthBinding(row, options.expectedOAuthBinding, options.bindingMismatchMessage);
+    return { row, status, expiresAt };
+  }
+
   /**
    * Public transport: serves the sealed request JWE while `status === 'awaiting_wallet'`.
    * Returns 410 once callback is submitted, expired, completed, cancelled, or failed; 404 if unknown.
@@ -877,19 +886,11 @@ export class WalletTransactionStore {
       if (!idx) {
         throw new WalletConnectError('request-not-found', 404, 'Connect request not found.');
       }
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(idx.transaction_id) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('request-not-found', 404, 'Connect request not found.');
-      }
-
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(idx.transaction_id);
-        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
-      }
+      const { row, status, expiresAt } = this.loadActiveTx(idx.transaction_id, decisionTime, markExpired, {
+        notFoundCode: 'request-not-found',
+        notFoundMessage: 'Connect request not found.',
+        expiredMessage: 'Connect request has expired.',
+      });
       if (status !== 'awaiting_wallet') {
         throw new WalletConnectError('request-unavailable', 410, 'Connect request is no longer available.');
       }
@@ -941,20 +942,11 @@ export class WalletTransactionStore {
       if (!idx) {
         throw new WalletConnectError('request-not-found', 404, 'Unknown handshake state.');
       }
-
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(idx.transaction_id) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('request-not-found', 404, 'Unknown handshake state.');
-      }
-
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(idx.transaction_id);
-        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
-      }
+      const { row, status } = this.loadActiveTx(idx.transaction_id, decisionTime, markExpired, {
+        notFoundCode: 'request-not-found',
+        notFoundMessage: 'Unknown handshake state.',
+        expiredMessage: 'Connect request has expired.',
+      });
       if (status !== 'awaiting_wallet') {
         throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet handshake.');
       }
@@ -1006,18 +998,11 @@ export class WalletTransactionStore {
     }
 
     return this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(lookup.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('request-not-found', 404, 'Unknown handshake state.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(lookup.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
-      }
+      const { row, status } = this.loadActiveTx(lookup.transactionId, decisionTime, markExpired, {
+        notFoundCode: 'request-not-found',
+        notFoundMessage: 'Unknown handshake state.',
+        expiredMessage: 'Connect request has expired.',
+      });
       if (status !== 'awaiting_wallet') {
         throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet handshake.');
       }
@@ -1099,17 +1084,9 @@ export class WalletTransactionStore {
     }
 
     const snapshot = this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT status, expires_at, encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      if (Number(row.expires_at) <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
-      }
+      const { row, status } = this.loadActiveTx(input.transactionId, decisionTime, markExpired, {
+        expiredMessage: 'Connect request has expired.',
+      });
       if (status !== 'awaiting_wallet') {
         throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet handshake.');
       }
@@ -1146,17 +1123,9 @@ export class WalletTransactionStore {
     });
 
     this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT status, expires_at, encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      if (Number(row.expires_at) <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
-      }
+      const { row, status } = this.loadActiveTx(input.transactionId, decisionTime, markExpired, {
+        expiredMessage: 'Connect request has expired.',
+      });
       if (status !== 'awaiting_wallet') {
         throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet handshake.');
       }
@@ -1198,18 +1167,9 @@ export class WalletTransactionStore {
 
     const responseHash = this.blindIndex('callback-response', idToken);
     return this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
-      }
+      const { row, status } = this.loadActiveTx(input.transactionId, decisionTime, markExpired, {
+        expiredMessage: 'Connect request has expired.',
+      });
 
       const existingResponseHash =
         typeof row.callback_response_hash === 'string' ? row.callback_response_hash : undefined;
@@ -1305,20 +1265,11 @@ export class WalletTransactionStore {
       if (!idx) {
         throw new WalletConnectError('request-not-found', 404, 'Unknown callback state.');
       }
-
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(idx.transaction_id) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('request-not-found', 404, 'Unknown callback state.');
-      }
-
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(idx.transaction_id);
-        throw new WalletConnectError('request-expired', 410, 'Connect request has expired.');
-      }
+      const { row, status } = this.loadActiveTx(idx.transaction_id, decisionTime, markExpired, {
+        notFoundCode: 'request-not-found',
+        notFoundMessage: 'Unknown callback state.',
+        expiredMessage: 'Connect request has expired.',
+      });
 
       const existingResponseHash =
         typeof row.callback_response_hash === 'string' ? row.callback_response_hash : undefined;
@@ -1516,21 +1467,8 @@ export class WalletTransactionStore {
     walletEpk?: Jwk;
   } {
     return this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
+      const { row, status } = this.loadActiveTx(input.transactionId, decisionTime, markExpired);
       const attemptCount = Number(row.attempt_count);
-
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
-      }
 
       if (status === 'failed' || attemptCount >= CONNECT_VERIFICATION_ATTEMPTS) {
         throw new WalletConnectError(
@@ -1552,15 +1490,7 @@ export class WalletTransactionStore {
         throw new WalletConnectError('transaction-not-active', 410, `Transaction is already ${status}.`);
       }
 
-      if (input.expectedOAuthBinding) {
-        const expectedHash = this.blindIndex(
-          'oauth-binding',
-          canonicalJson(normalizeOAuthBinding(input.expectedOAuthBinding)),
-        );
-        if (row.oauth_binding_hash !== expectedHash) {
-          throw new WalletConnectError('binding-mismatch', 400, 'OAuth request binding mismatch.');
-        }
-      }
+      this.assertOAuthBinding(row, input.expectedOAuthBinding);
 
       const payload = this.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
       if (!payload.secrets?.responseJwe || !payload.secrets?.responsePrivateKey) {
@@ -1827,6 +1757,88 @@ export class WalletTransactionStore {
     }
   }
 
+  private readCachedVerifiedCallback(
+    transactionId: string,
+    row: Record<string, unknown>,
+    decisionTime: number,
+    markExpired: (id: string) => void,
+  ) {
+    const payload = this.decryptPayload(transactionId, row.encrypted_payload as Uint8Array | null);
+    if (!payload.verifiedCallback) {
+      throw new WalletConnectError('integrity-failed', 500, 'Missing verified callback record.');
+    }
+    if (payload.verifiedCallback.proofExpiresAt * 1000 <= decisionTime) {
+      markExpired(transactionId);
+      throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired.');
+    }
+    return {
+      ownerDid: payload.verifiedCallback.ownerDid,
+      session: payload.verifiedCallback.verifiedSession,
+      ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
+      ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
+      ...(payload.ownerConsent ? { ownerConsent: payload.ownerConsent } : {}),
+      alreadyVerified: true,
+      hasConfirmationChallenge: Boolean(payload.verifiedCallback.confirmTokenHash),
+    };
+  }
+
+  private async verifyCallbackAndTransition<T>(
+    input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
+    options: {
+      notActiveMessage: string;
+      onAlreadyVerified?: (
+        row: Record<string, unknown>,
+        decisionTime: number,
+        markExpired: (id: string) => void,
+      ) => T | undefined;
+      onVerified: (params: {
+        decisionTime: number;
+        payload: EncryptedTransactionPayload;
+        verifiedProof: { audience: string; challenge: string; requestDigest: string; expiresAt: number };
+        verifiedSession: VerifiedWalletSession;
+      }) => T;
+    },
+  ): Promise<T> {
+    const reserved = this.reserveConnectVerification(input);
+    const { verifiedProof, verifiedSession } = await this.verifyCallbackPayload(
+      input.transactionId,
+      reserved.attemptNumber,
+      reserved.payload,
+      reserved.responseJwe,
+      reserved.responsePrivateKey,
+      reserved.activeRequest,
+      reserved.walletEpk,
+    );
+
+    return this.runTransaction((decisionTime, markExpired) => {
+      const { row, status } = this.loadActiveTx(input.transactionId, decisionTime, markExpired, {
+        expiredMessage: 'Wallet transaction expired during verification.',
+      });
+      if (status === 'wallet_verified_pending_consent' && options.onAlreadyVerified) {
+        const cached = options.onAlreadyVerified(row, decisionTime, markExpired);
+        if (cached !== undefined) return cached;
+      }
+      if (status !== 'callback_received') {
+        throw new WalletConnectError('transaction-not-active', 409, options.notActiveMessage);
+      }
+      const nowSec = Math.floor(decisionTime / 1000);
+      if (
+        verifiedProof.audience !== reserved.payload.audience ||
+        verifiedProof.challenge !== reserved.payload.challenge ||
+        verifiedProof.requestDigest !== reserved.activeRequestDigest ||
+        verifiedProof.expiresAt <= nowSec
+      ) {
+        throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');
+      }
+      return options.onVerified({
+        decisionTime,
+        payload: reserved.payload,
+        verifiedProof,
+        verifiedSession,
+      });
+    });
+  }
+
   /**
    * Verifies the wallet callback once, purges transport secrets, and transitions
    * `callback_received -> wallet_verified_pending_consent` without mutating grants
@@ -1844,137 +1856,47 @@ export class WalletTransactionStore {
     alreadyVerified: boolean;
     hasConfirmationChallenge: boolean;
   }> {
-    const readCached = () =>
-      this.runTransaction((decisionTime, markExpired) => {
-        const row = this.db
-          .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-          .get(input.transactionId) as Record<string, unknown> | undefined;
-        if (!row) {
-          throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-        }
-        const status = String(row.status) as WalletTransactionStatus;
-        const expiresAt = Number(row.expires_at);
-        if (expiresAt <= decisionTime || status === 'expired') {
-          markExpired(input.transactionId);
-          throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
-        }
-        if (input.expectedOAuthBinding) {
-          const expectedHash = this.blindIndex(
-            'oauth-binding',
-            canonicalJson(normalizeOAuthBinding(input.expectedOAuthBinding)),
-          );
-          if (row.oauth_binding_hash !== expectedHash) {
-            throw new WalletConnectError('binding-mismatch', 400, 'OAuth request binding mismatch.');
-          }
-        }
-        if (status !== 'wallet_verified_pending_consent') {
-          return undefined;
-        }
-        const payload = this.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
-        if (!payload.verifiedCallback) {
-          throw new WalletConnectError('integrity-failed', 500, 'Missing verified callback record.');
-        }
-        if (payload.verifiedCallback.proofExpiresAt * 1000 <= decisionTime) {
-          markExpired(input.transactionId);
-          throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired.');
-        }
-        return {
-          ownerDid: payload.verifiedCallback.ownerDid,
-          session: payload.verifiedCallback.verifiedSession,
-          ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
-          ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
-          ...(payload.ownerConsent ? { ownerConsent: payload.ownerConsent } : {}),
-          alreadyVerified: true,
-          hasConfirmationChallenge: Boolean(payload.verifiedCallback.confirmTokenHash),
-        };
+    const cached = this.runTransaction((decisionTime, markExpired) => {
+      const { row, status } = this.loadActiveTx(input.transactionId, decisionTime, markExpired, {
+        expectedOAuthBinding: input.expectedOAuthBinding,
       });
-
-    const cached = readCached();
+      if (status !== 'wallet_verified_pending_consent') return undefined;
+      return this.readCachedVerifiedCallback(input.transactionId, row, decisionTime, markExpired);
+    });
     if (cached) return cached;
 
-    const reserved = this.reserveConnectVerification(input);
-    const { verifiedProof, verifiedSession } = await this.verifyCallbackPayload(
-      input.transactionId,
-      reserved.attemptNumber,
-      reserved.payload,
-      reserved.responseJwe,
-      reserved.responsePrivateKey,
-      reserved.activeRequest,
-      reserved.walletEpk,
-    );
-
-    return this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Wallet transaction expired during verification.');
-      }
-      if (status === 'wallet_verified_pending_consent') {
-        const existingPayload = this.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
-        if (!existingPayload.verifiedCallback) {
-          throw new WalletConnectError('integrity-failed', 500, 'Missing verified callback record.');
-        }
-        if (existingPayload.verifiedCallback.proofExpiresAt * 1000 <= decisionTime) {
-          markExpired(input.transactionId);
-          throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired.');
-        }
-        return {
-          ownerDid: existingPayload.verifiedCallback.ownerDid,
-          session: existingPayload.verifiedCallback.verifiedSession,
-          ...(existingPayload.oauthBinding ? { oauthBinding: existingPayload.oauthBinding } : {}),
-          ...(existingPayload.connectorMeta ? { connectorMeta: existingPayload.connectorMeta } : {}),
-          ...(existingPayload.ownerConsent ? { ownerConsent: existingPayload.ownerConsent } : {}),
-          alreadyVerified: true,
-          hasConfirmationChallenge: Boolean(existingPayload.verifiedCallback.confirmTokenHash),
+    return this.verifyCallbackAndTransition(input, {
+      notActiveMessage: 'Transaction already completed or cancelled.',
+      onAlreadyVerified: (row, decisionTime, markExpired) =>
+        this.readCachedVerifiedCallback(input.transactionId, row, decisionTime, markExpired),
+      onVerified: ({ decisionTime, payload, verifiedProof, verifiedSession }) => {
+        const verifiedPayload: EncryptedTransactionPayload = {
+          ...payload,
+          secrets: undefined,
+          verifiedCallback: {
+            ownerDid: verifiedSession.ownerDid,
+            proofExpiresAt: verifiedProof.expiresAt,
+            verifiedSession,
+          },
         };
-      }
-      if (status !== 'callback_received') {
-        throw new WalletConnectError('transaction-not-active', 409, 'Transaction already completed or cancelled.');
-      }
-      const nowSec = Math.floor(decisionTime / 1000);
-      if (
-        verifiedProof.audience !== reserved.payload.audience ||
-        verifiedProof.challenge !== reserved.payload.challenge ||
-        verifiedProof.requestDigest !== reserved.activeRequestDigest ||
-        verifiedProof.expiresAt <= nowSec
-      ) {
-        throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');
-      }
+        this.db
+          .prepare(
+            `UPDATE wallet_transactions
+             SET status = 'wallet_verified_pending_consent', encrypted_payload = ?, updated_at = ?
+             WHERE transaction_id = ? AND status = 'callback_received'`,
+          )
+          .run(this.encryptPayload(input.transactionId, verifiedPayload), decisionTime, input.transactionId);
 
-      const verifiedPayload: EncryptedTransactionPayload = {
-        ...reserved.payload,
-        secrets: undefined,
-        verifiedCallback: {
+        return {
           ownerDid: verifiedSession.ownerDid,
-          proofExpiresAt: verifiedProof.expiresAt,
-          verifiedSession,
-        },
-      };
-
-      this.db
-        .prepare(
-          `UPDATE wallet_transactions
-           SET status = 'wallet_verified_pending_consent', encrypted_payload = ?, updated_at = ?
-           WHERE transaction_id = ? AND status = 'callback_received'`,
-        )
-        .run(this.encryptPayload(input.transactionId, verifiedPayload), decisionTime, input.transactionId);
-
-      return {
-        ownerDid: verifiedSession.ownerDid,
-        session: verifiedSession,
-        ...(verifiedPayload.oauthBinding ? { oauthBinding: verifiedPayload.oauthBinding } : {}),
-        ...(verifiedPayload.connectorMeta ? { connectorMeta: verifiedPayload.connectorMeta } : {}),
-        ...(verifiedPayload.ownerConsent ? { ownerConsent: verifiedPayload.ownerConsent } : {}),
-        alreadyVerified: false,
-        hasConfirmationChallenge: false,
-      };
+          session: verifiedSession,
+          ...(verifiedPayload.oauthBinding ? { oauthBinding: verifiedPayload.oauthBinding } : {}),
+          ...(verifiedPayload.connectorMeta ? { connectorMeta: verifiedPayload.connectorMeta } : {}),
+          ...(verifiedPayload.ownerConsent ? { ownerConsent: verifiedPayload.ownerConsent } : {}),
+          alreadyVerified: false,
+          hasConfirmationChallenge: false,
+        };
+      },
     });
   }
 
@@ -1993,18 +1915,7 @@ export class WalletTransactionStore {
     payload: EncryptedTransactionPayload;
     verifiedCallback: NonNullable<EncryptedTransactionPayload['verifiedCallback']>;
   } {
-    const row = this.db.prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`).get(transactionId) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) {
-      throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-    }
-    const status = String(row.status) as WalletTransactionStatus;
-    const expiresAt = Number(row.expires_at);
-    if (expiresAt <= decisionTime || status === 'expired') {
-      markExpired(transactionId);
-      throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
-    }
+    const { row, status } = this.loadActiveTx(transactionId, decisionTime, markExpired);
     if (status !== 'wallet_verified_pending_consent') {
       throw new WalletConnectError(
         'transaction-not-pending-consent',
@@ -2012,15 +1923,7 @@ export class WalletTransactionStore {
         options.statusMessage ?? `Transaction is already ${status}.`,
       );
     }
-    if (options.expectedOAuthBinding) {
-      const expectedBindingHash = this.blindIndex(
-        'oauth-binding',
-        canonicalJson(normalizeOAuthBinding(options.expectedOAuthBinding)),
-      );
-      if (row.oauth_binding_hash !== expectedBindingHash) {
-        throw new WalletConnectError('binding-mismatch', 400, 'OAuth binding mismatch.');
-      }
-    }
+    this.assertOAuthBinding(row, options.expectedOAuthBinding, 'OAuth binding mismatch.');
     const payload = this.decryptPayload(transactionId, row.encrypted_payload as Uint8Array | null);
     if (!payload.verifiedCallback) {
       throw new WalletConnectError('integrity-failed', 500, 'Missing verified callback record.');
@@ -2207,88 +2110,41 @@ export class WalletTransactionStore {
     oauthBinding?: CanonicalOAuthBinding;
     connectorMeta?: ConnectorEnrollmentMeta;
   }> {
-    const reserved = this.reserveConnectVerification(input);
-    const { payload, responseJwe, responsePrivateKey, activeRequest, activeRequestDigest, walletEpk, attemptNumber } =
-      reserved;
-    const { verifiedProof, verifiedSession } = await this.verifyCallbackPayload(
-      input.transactionId,
-      attemptNumber,
-      payload,
-      responseJwe,
-      responsePrivateKey,
-      activeRequest,
-      walletEpk,
-    );
+    return this.verifyCallbackAndTransition(input, {
+      notActiveMessage: 'Transaction already claimed or cancelled.',
+      onVerified: ({ decisionTime, payload, verifiedProof, verifiedSession }) => {
+        const claimToken = randomBytes(32).toString('base64url');
+        const claimedPayload: EncryptedTransactionPayload = {
+          ...payload,
+          secrets: undefined,
+          claim: {
+            tokenSha256Hex: hashClaimToken(claimToken).toString('hex'),
+            proofExpiresAt: verifiedProof.expiresAt,
+            verifiedSession,
+          },
+        };
+        this.db
+          .prepare(
+            `UPDATE wallet_transactions
+             SET status = 'claimed', encrypted_payload = ?, updated_at = ?
+             WHERE transaction_id = ?`,
+          )
+          .run(this.encryptPayload(input.transactionId, claimedPayload), decisionTime, input.transactionId);
 
-    return this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Wallet transaction expired during verification.');
-      }
-      if (status !== 'callback_received') {
-        throw new WalletConnectError('transaction-not-active', 409, 'Transaction already claimed or cancelled.');
-      }
-      const nowSec = Math.floor(decisionTime / 1000);
-      if (
-        verifiedProof.audience !== payload.audience ||
-        verifiedProof.challenge !== payload.challenge ||
-        verifiedProof.requestDigest !== activeRequestDigest ||
-        verifiedProof.expiresAt <= nowSec
-      ) {
-        throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');
-      }
-
-      const claimToken = randomBytes(32).toString('base64url');
-      const claimedPayload: EncryptedTransactionPayload = {
-        ...payload,
-        secrets: undefined,
-        claim: {
-          tokenSha256Hex: hashClaimToken(claimToken).toString('hex'),
-          proofExpiresAt: verifiedProof.expiresAt,
-          verifiedSession,
-        },
-      };
-
-      this.db
-        .prepare(
-          `UPDATE wallet_transactions
-           SET status = 'claimed', encrypted_payload = ?, updated_at = ?
-           WHERE transaction_id = ?`,
-        )
-        .run(this.encryptPayload(input.transactionId, claimedPayload), decisionTime, input.transactionId);
-
-      return {
-        claimToken,
-        session: verifiedSession,
-        ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
-        ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
-      };
+        return {
+          claimToken,
+          session: verifiedSession,
+          ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
+          ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
+        };
+      },
     });
   }
 
   /** Binds the owner's consent selection (OAuth scopes + memory kinds) onto a pending wallet transaction. */
   setOwnerConsent(transactionId: string, selection: WalletOwnerConsentSelection): void {
     this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db.prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`).get(transactionId) as
-        | Record<string, unknown>
-        | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
-      }
+      const { row, status } = this.loadActiveTx(transactionId, decisionTime, markExpired);
       if (
         status !== 'awaiting_wallet' &&
         status !== 'callback_received' &&
@@ -2330,31 +2186,11 @@ export class WalletTransactionStore {
     const suppliedHash = hashClaimToken(input.claimToken);
 
     return this.runTransaction((decisionTime, markExpired) => {
-      const row = this.db
-        .prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(input.transactionId) as Record<string, unknown> | undefined;
-      if (!row) {
-        throw new WalletConnectError('transaction-not-found', 404, 'Wallet transaction not found.');
-      }
-      const status = String(row.status) as WalletTransactionStatus;
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt <= decisionTime || status === 'expired') {
-        markExpired(input.transactionId);
-        throw new WalletConnectError('request-expired', 410, 'Wallet transaction has expired.');
-      }
+      const { row, status } = this.loadActiveTx(input.transactionId, decisionTime, markExpired);
       if (status !== 'claimed') {
         throw new WalletConnectError('transaction-not-claimed', 409, 'Wallet transaction is not in claimed state.');
       }
-
-      if (input.expectedOAuthBinding) {
-        const expectedBindingHash = this.blindIndex(
-          'oauth-binding',
-          canonicalJson(normalizeOAuthBinding(input.expectedOAuthBinding)),
-        );
-        if (row.oauth_binding_hash !== expectedBindingHash) {
-          throw new WalletConnectError('binding-mismatch', 400, 'OAuth binding mismatch.');
-        }
-      }
+      this.assertOAuthBinding(row, input.expectedOAuthBinding, 'OAuth binding mismatch.');
 
       const payload = this.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
       if (!payload.claim) {

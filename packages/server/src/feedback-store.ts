@@ -1,8 +1,9 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { openSecureSqliteDatabase } from './sqlite.js';
 import type {
   FeedbackBundleSummary,
   FeedbackIncludedSections,
@@ -194,11 +195,7 @@ export class FeedbackStore {
   private readonly onStateFlush?: () => Promise<void>;
 
   constructor(options: FeedbackStoreOptions) {
-    if (options.path !== ':memory:') {
-      mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
-    }
-    this.db = new DatabaseSync(options.path);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+    this.db = openSecureSqliteDatabase(options.path, { foreignKeys: false, secureDelete: false });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS feedback_submissions (
         id TEXT PRIMARY KEY,

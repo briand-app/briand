@@ -32,6 +32,7 @@ import type {
   WorkloadKeySealer,
 } from './workload-sealer.js';
 import { OwnerChangeListeners } from '../change-feed.js';
+import { isBlockedEgressIp } from '../egress-guard.js';
 
 const CIMD_FETCH_TIMEOUT_MS = 5_000;
 const CIMD_MAX_RESPONSE_BYTES = 64 * 1024;
@@ -100,12 +101,7 @@ export function matchesRegisteredRedirectUri(registeredUris: readonly string[], 
   });
 }
 
-export function normalizeAndValidateOAuthScopes(
-  scopes?: readonly string[],
-  options?: { fallback?: readonly string[] },
-): string[] {
-  const fallback = options?.fallback ?? DEFAULT_OAUTH_SCOPES;
-  if (!scopes || scopes.length === 0) return [...fallback];
+function dedupeAndValidateOAuthScopes(scopes: readonly string[]): string[] {
   const unique: string[] = [];
   const seen = new Set<string>();
   for (const raw of scopes) {
@@ -119,6 +115,16 @@ export function normalizeAndValidateOAuthScopes(
       unique.push(scope);
     }
   }
+  return unique;
+}
+
+export function normalizeAndValidateOAuthScopes(
+  scopes?: readonly string[],
+  options?: { fallback?: readonly string[] },
+): string[] {
+  const fallback = options?.fallback ?? DEFAULT_OAUTH_SCOPES;
+  if (!scopes || scopes.length === 0) return [...fallback];
+  const unique = dedupeAndValidateOAuthScopes(scopes);
   if (unique.length === 0) return [...fallback];
   if (unique.length === 1 && unique[0] === 'offline_access') {
     return [...fallback, 'offline_access'];
@@ -165,20 +171,7 @@ export function resolveOwnerApprovedOAuthScopes(input: {
   }
   // Never fall back to defaults when the owner explicitly submitted a scope selection
   // (including an empty HTML checkbox group or offline_access alone).
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of input.ownerSelectedScopes) {
-    const scope = String(raw || '').trim();
-    if (!scope) continue;
-    if (!SUPPORTED_SCOPE_SET.has(scope)) {
-      throw new OAuthEnrollmentError(`Unsupported OAuth scope: ${scope}.`, 400, 'invalid_scope');
-    }
-    if (!seen.has(scope)) {
-      seen.add(scope);
-      unique.push(scope);
-    }
-  }
-  const set = new Set(unique);
+  const set = new Set(dedupeAndValidateOAuthScopes(input.ownerSelectedScopes));
   if (set.has('apps:publish') && !set.has('apps:manage')) {
     set.delete('apps:publish');
   }
@@ -251,143 +244,8 @@ export function mapCimdUrlToClientIdSlug(metadataUrl: string): string {
   return assertValidConnectorClientId(`cimd-${hostSlug || 'client'}-${digest}`);
 }
 
-function parseIpv4Octets(ip: string): [number, number, number, number] | undefined {
-  if (isIP(ip) !== 4) return undefined;
-  const parts = ip.split('.');
-  if (parts.length !== 4) return undefined;
-  const nums = parts.map(p => (/^\d{1,3}$/u.test(p) ? Number(p) : NaN));
-  if (nums.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return undefined;
-  return [nums[0], nums[1], nums[2], nums[3]];
-}
-
-function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number, _d: number): boolean {
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
-  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
-  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
-  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
-  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
-  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast
-  return false;
-}
-
-function parseIpv6Words(rawIp: string): Uint16Array | undefined {
-  let cleaned = rawIp.trim().toLowerCase();
-  if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
-    cleaned = cleaned.slice(1, -1);
-  }
-  const zoneIdx = cleaned.indexOf('%');
-  if (zoneIdx !== -1) {
-    cleaned = cleaned.slice(0, zoneIdx);
-  }
-  if (isIP(cleaned) !== 6) return undefined;
-
-  // Handle trailing dotted IPv4 quad (e.g. ::ffff:127.0.0.1)
-  const lastColon = cleaned.lastIndexOf(':');
-  if (lastColon !== -1 && cleaned.slice(lastColon + 1).includes('.')) {
-    const v4Octets = parseIpv4Octets(cleaned.slice(lastColon + 1));
-    if (!v4Octets) return undefined;
-    const hi = ((v4Octets[0] << 8) | v4Octets[1]).toString(16);
-    const lo = ((v4Octets[2] << 8) | v4Octets[3]).toString(16);
-    const prefix = cleaned.slice(0, lastColon);
-    cleaned = prefix.endsWith(':') ? `${prefix}${hi}:${lo}` : `${prefix}:${hi}:${lo}`;
-  }
-
-  const doubleColonParts = cleaned.split('::');
-  if (doubleColonParts.length > 2) return undefined;
-
-  const parseGroupList = (segment: string): number[] | undefined => {
-    if (!segment) return [];
-    const groups = segment.split(':');
-    const out: number[] = [];
-    for (const g of groups) {
-      if (!/^[0-9a-f]{1,4}$/u.test(g)) return undefined;
-      out.push(parseInt(g, 16));
-    }
-    return out;
-  };
-
-  const words = new Uint16Array(8);
-  if (doubleColonParts.length === 2) {
-    const left = parseGroupList(doubleColonParts[0]);
-    const right = parseGroupList(doubleColonParts[1]);
-    if (!left || !right || left.length + right.length >= 8) return undefined;
-    for (let i = 0; i < left.length; i++) words[i] = left[i];
-    const rightOffset = 8 - right.length;
-    for (let i = 0; i < right.length; i++) words[rightOffset + i] = right[i];
-  } else {
-    const full = parseGroupList(cleaned);
-    if (!full || full.length !== 8) return undefined;
-    for (let i = 0; i < 8; i++) words[i] = full[i];
-  }
-  return words;
-}
-
 export function isPrivateOrReservedIp(ip: string): boolean {
-  const raw = ip.trim();
-  if (!raw) return true;
-  const unbracketed = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
-
-  const v4 = parseIpv4Octets(unbracketed);
-  if (v4) {
-    return isPrivateOrReservedIpv4Octets(v4[0], v4[1], v4[2], v4[3]);
-  }
-
-  const w = parseIpv6Words(unbracketed);
-  if (!w) return true;
-
-  // Unspecified ::/128 and loopback ::1/128
-  const first7Zero = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0 && w[6] === 0;
-  if (first7Zero && (w[7] === 0 || w[7] === 1)) return true;
-
-  // IPv4-compatible ::/96 (deprecated; block entirely)
-  if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) {
-    return true;
-  }
-
-  // IPv4-mapped ::ffff:0:0/96 (covers both ::ffff:127.0.0.1 and hex ::ffff:7f00:1 / ::ffff:a9fe:a9fe)
-  if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0xffff) {
-    return isPrivateOrReservedIpv4Octets(w[6] >> 8, w[6] & 0xff, w[7] >> 8, w[7] & 0xff);
-  }
-
-  // IPv4-translated ::ffff:0:0:0/96
-  if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0xffff && w[5] === 0) {
-    return isPrivateOrReservedIpv4Octets(w[6] >> 8, w[6] & 0xff, w[7] >> 8, w[7] & 0xff);
-  }
-
-  // NAT64 well-known prefix 64:ff9b::/96 and local-use NAT64 64:ff9b:1::/48
-  if (w[0] === 0x0064 && w[1] === 0xff9b) {
-    if (w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) return true;
-    if (w[2] === 0x0001) return true;
-  }
-
-  // 6to4 2002::/16 (embeds arbitrary IPv4 in w[1], w[2])
-  if (w[0] === 0x2002) return true;
-
-  // Teredo 2001:0000::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
-  if (w[0] === 0x2001) {
-    if (w[1] === 0x0000 || w[1] === 0x0db8 || (w[1] === 0x0002 && w[2] === 0x0000)) {
-      return true;
-    }
-  }
-
-  // Link-local fe80::/10
-  if ((w[0] & 0xffc0) === 0xfe80) return true;
-
-  // Unique local fc00::/7 (fc00::/8 + fd00::/8)
-  if ((w[0] & 0xfe00) === 0xfc00) return true;
-
-  // Multicast ff00::/8
-  if ((w[0] & 0xff00) === 0xff00) return true;
-
-  return false;
+  return isBlockedEgressIp(ip, false);
 }
 
 function hashPin(pin: string): string {

@@ -392,21 +392,85 @@ async function compileAndVerifyProposal(ctx: ChatTurnContext, rawDraftArg: unkno
   return { ok: true as const, compiled: compiledResult.compiled, upgradeMode, breakingReasons };
 }
 
+export function buildProposalSafetyContent(compiled: CompiledModuleProposal) {
+  return {
+    title: compiled.draft.title,
+    purpose: compiled.draft.purpose,
+    notFor: compiled.draft.notFor,
+    types: compiled.draft.types.map(t => ({
+      name: t.name,
+      oneRecord: t.oneRecord,
+      fields: t.fields.map(f => ({ name: f.name, description: f.description })),
+    })),
+  };
+}
+
+export async function validateStagedRowsAgainstCompiled(
+  compiled: CompiledModuleProposal,
+  incomingByType: Record<string, Record<string, unknown>[]>,
+  options: { requireSchema?: boolean } = {},
+): Promise<{
+  validated: Record<string, Record<string, unknown>[]>;
+  stagedRowCount: number;
+  unknownTypes: string[];
+  diagnostics: ModuleDraftDiagnostic[];
+  invalidCountByType: string[];
+}> {
+  const batch = prepareModuleIngestionBatch({ draft: compiled.draft, incomingByType });
+  const diagnostics: ModuleDraftDiagnostic[] = batch.unknownTypes.map(unknownType => ({
+    path: `/stagedRows/${unknownType}`,
+    message: `Unknown record type "${unknownType}" in stagedRows. Valid types: ${compiled.draft.types.map(t => t.name).join(', ')}.`,
+  }));
+  const descriptors = new Map(captureDescriptors(compiled.bundle).map(d => [d.path, d]));
+  const validated: Record<string, Record<string, unknown>[]> = {};
+  const invalidCountByType: string[] = [];
+  let stagedRowCount = 0;
+
+  for (const typeName of batch.layerOrder) {
+    const desc = descriptors.get(typeName);
+    const rows: Record<string, unknown>[] = [];
+    let typeInvalid = 0;
+    for (const row of batch.rowsByType[typeName] ?? []) {
+      if (row.status === 'rejected' || row.status === 'unlinked' || !row.normalized) {
+        diagnostics.push({
+          path: `/stagedRows/${typeName}/${row.index}`,
+          message: row.issues.map(i => i.message).join(' ') || 'Row failed validation or referential integrity.',
+        });
+        typeInvalid += 1;
+        continue;
+      }
+      if (desc?.schema || options.requireSchema) {
+        const schemaCheck = desc?.schema
+          ? await validateImportedSchema(desc.schema, compiled.bundle.schemas, row.normalized)
+          : { valid: false, errors: [{ instancePath: '', message: 'schema missing', keyword: 'schema' }] };
+        if (!schemaCheck.valid) {
+          diagnostics.push({
+            path: `/stagedRows/${typeName}/${row.index}`,
+            message: schemaCheck.errors
+              .map(e => `${e.instancePath || '(record)'} ${e.message ?? e.keyword}`)
+              .slice(0, 4)
+              .join('; '),
+          });
+          typeInvalid += 1;
+          continue;
+        }
+      }
+      rows.push(row.normalized);
+      stagedRowCount += 1;
+    }
+    if (rows.length) validated[typeName] = rows;
+    if (typeInvalid > 0) invalidCountByType.push(`${typeInvalid} ${typeName}`);
+  }
+
+  return { validated, stagedRowCount, unknownTypes: batch.unknownTypes, diagnostics, invalidCountByType };
+}
+
 async function checkProposalSafety(ctx: ChatTurnContext, compiled: CompiledModuleProposal) {
   if (!ctx.options.safety || ctx.inTurnPreVetted) return undefined;
   const verdict = await ctx.options.safety.check({
     stage: 'tool',
     intent: 'Screen a proposed private collection definition for disallowed content or embedded credentials.',
-    content: {
-      title: compiled.draft.title,
-      purpose: compiled.draft.purpose,
-      notFor: compiled.draft.notFor,
-      types: compiled.draft.types.map(t => ({
-        name: t.name,
-        oneRecord: t.oneRecord,
-        fields: t.fields.map(f => ({ name: f.name, description: f.description })),
-      })),
-    },
+    content: buildProposalSafetyContent(compiled),
     signal: ctx.context.signal,
   });
   if (!verdict.allowed) {
@@ -475,49 +539,8 @@ async function validateProposalStagedRows(
     });
   }
 
-  const batch = prepareModuleIngestionBatch({
-    draft: compiled.draft,
-    incomingByType: rawStaged,
-  });
-  for (const unknownType of batch.unknownTypes) {
-    stagedDiagnostics.push({
-      path: `/stagedRows/${unknownType}`,
-      message: `Unknown record type "${unknownType}" in stagedRows. Valid types: ${compiled.draft.types.map(t => t.name).join(', ')}.`,
-    });
-  }
-
-  const descriptors = new Map(captureDescriptors(compiled.bundle).map(d => [d.path, d]));
-  const validated: Record<string, Record<string, unknown>[]> = {};
-  let stagedRowCount = 0;
-  for (const typeName of batch.layerOrder) {
-    const desc = descriptors.get(typeName);
-    const rows: Record<string, unknown>[] = [];
-    for (const row of batch.rowsByType[typeName] ?? []) {
-      if (row.status === 'rejected' || row.status === 'unlinked' || !row.normalized) {
-        stagedDiagnostics.push({
-          path: `/stagedRows/${typeName}/${row.index}`,
-          message: row.issues.map(i => i.message).join(' ') || 'Row failed validation or referential integrity.',
-        });
-        continue;
-      }
-      if (desc?.schema) {
-        const schemaCheck = await validateImportedSchema(desc.schema, compiled.bundle.schemas, row.normalized);
-        if (!schemaCheck.valid) {
-          stagedDiagnostics.push({
-            path: `/stagedRows/${typeName}/${row.index}`,
-            message: schemaCheck.errors
-              .map(e => `${e.instancePath || '(record)'} ${e.message ?? e.keyword}`)
-              .slice(0, 4)
-              .join('; '),
-          });
-          continue;
-        }
-      }
-      rows.push(row.normalized);
-      stagedRowCount += 1;
-    }
-    if (rows.length) validated[typeName] = rows;
-  }
+  const checked = await validateStagedRowsAgainstCompiled(compiled, rawStaged);
+  stagedDiagnostics.push(...checked.diagnostics);
 
   if (stagedDiagnostics.length) {
     return {
@@ -530,7 +553,11 @@ async function validateProposalStagedRows(
       ),
     };
   }
-  return { ok: true as const, stagedRows: stagedRowCount > 0 ? validated : undefined, stagedRowCount };
+  return {
+    ok: true as const,
+    stagedRows: checked.stagedRowCount > 0 ? checked.validated : undefined,
+    stagedRowCount: checked.stagedRowCount,
+  };
 }
 
 function normalizeProposalAlternatives(rawAlternatives: unknown) {

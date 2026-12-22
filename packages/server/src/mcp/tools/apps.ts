@@ -7,6 +7,8 @@ import {
   requiredScopeHeaderValue,
   scopeAllowsRequirement,
 } from '../mcp-prompts.js';
+import { appLinks, presentJobOutcome } from '../server/jobs.js';
+import { assertAppAccess, directoryBundles } from '../server/profile.js';
 import {
   type McpServerContext,
   type McpToolCallContext,
@@ -64,7 +66,7 @@ export const handleAppList: McpToolHandler = async (ctx, call) => {
   const list = owned.map(app => {
     const allAppVersions = versionsByApp?.get(app.appId);
     return {
-      ...ctx.appLinks(app),
+      ...appLinks(ctx, app),
       versionHistoryStatus,
       ...(allAppVersions !== undefined
         ? {
@@ -120,7 +122,7 @@ async function submitAppMutation(
   );
   if (name === 'app_build' && Array.isArray(input.modules)) {
     const requested = input.modules;
-    const directory = await ctx.directoryBundles(entry);
+    const directory = await directoryBundles(ctx, entry);
     if (requested.some(uri => !directory.some(bundle => bundle.definition.module === uri))) {
       throw new MemoryMcpError(
         'A requested module is unavailable or not authorized for this connector.',
@@ -132,7 +134,7 @@ async function submitAppMutation(
     const issue = appModuleSelectionIssue(selected, directory);
     if (issue) throw new MemoryMcpError(issue, 400, 'INVALID_APP_SELECTION');
   }
-  if (typeof input.appId === 'string') await ctx.assertAppAccess(entry, input.appId);
+  if (typeof input.appId === 'string') await assertAppAccess(ctx, entry, input.appId);
   if (name === 'app_publish' && typeof input.appId !== 'string') {
     throw new MemoryMcpError('Choose an authorized app.', 400);
   }
@@ -144,7 +146,7 @@ async function submitAppMutation(
   await ctx.screenProposalSafety(JSON.stringify(input));
   const jobKind = name === 'app_build' ? 'apps.build' : name === 'app_publish' ? 'apps.publish' : 'apps.suggest';
   const job = workspace.submit(entry.ownerDid, jobKind, input, key, ctx.origin(entry, effectiveScopes));
-  return ctx.presentJobOutcome(job);
+  return presentJobOutcome(ctx, job);
 }
 
 export const handleAppBuild: McpToolHandler = (ctx, call, args) => submitAppMutation(ctx, call, 'app_build', args);

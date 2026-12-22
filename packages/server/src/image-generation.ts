@@ -6,6 +6,7 @@ import {
 } from '@briand/shared/attachments';
 import { EntitlementError } from './entitlement-ledger.js';
 import { addUsage, type Usage } from './inference.js';
+import { abortable, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
 import { SafetyClassifierError, type SafetyChecker } from './safety-classifier.js';
 
 export const DEFAULT_IMAGE_MODEL = 'google/gemini-3.1-flash-image';
@@ -20,21 +21,6 @@ const INLINE_DATA_IMAGE_PATTERN = /data:image\/(?:png|jpeg|jpg|webp|gif);base64,
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const zeroUsage = (): Usage => ({ promptTokens: 0, completionTokens: 0, totalTokens: 0 });
-const finite = (value: unknown): number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-const usageOf = (value: unknown): Usage => {
-  if (!isRecord(value)) return zeroUsage();
-  const promptTokens = finite(value.prompt_tokens);
-  const completionTokens = finite(value.completion_tokens);
-  const totalTokens = finite(value.total_tokens) || promptTokens + completionTokens;
-  return {
-    promptTokens,
-    completionTokens,
-    totalTokens,
-    ...(typeof value.cost === 'number' && Number.isFinite(value.cost) && value.cost >= 0 ? { cost: value.cost } : {}),
-  };
-};
 
 export interface ImageGenerationRequest {
   prompt: string;
@@ -83,51 +69,14 @@ export interface OpenRouterImageGeneratorOptions {
   timeoutMs?: number;
 }
 
-async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void operation.catch(() => {});
-    throw signal.reason;
-  }
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener('abort', abort, { once: true });
-    operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+async function readImageJson(response: Response, signal: AbortSignal): Promise<Record<string, unknown>> {
+  const parsed = await readBoundedJson(response, signal, {
+    maxBytes: MAX_IMAGE_RESPONSE_BYTES,
+    missingBodyError: () => new Error('Missing image generation response.'),
+    tooLargeError: () => new Error('Image generation response exceeded size limit.'),
   });
-}
-
-async function readBoundedJson(response: Response, signal: AbortSignal): Promise<Record<string, unknown>> {
-  if (!response.body) throw new Error('Missing image generation response.');
-  const contentLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_RESPONSE_BYTES) {
-    void response.body.cancel().catch(() => {});
-    throw new Error('Image generation response exceeded size limit.');
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let text = '';
-  const abort = () => {
-    void reader.cancel().catch(() => {});
-  };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    while (true) {
-      const part = await abortable(reader.read(), signal);
-      bytes += part.value?.byteLength ?? 0;
-      if (bytes > MAX_IMAGE_RESPONSE_BYTES) throw new Error('Image generation response exceeded size limit.');
-      text += decoder.decode(part.value, { stream: !part.done });
-      if (part.done) break;
-    }
-    const parsed = JSON.parse(text);
-    if (!isRecord(parsed)) throw new Error('Invalid image generation response.');
-    return parsed;
-  } finally {
-    signal.removeEventListener('abort', abort);
-    void reader.cancel().catch(() => {});
-    try {
-      reader.releaseLock();
-    } catch {}
-  }
+  if (!isRecord(parsed)) throw new Error('Invalid image generation response.');
+  return parsed;
 }
 
 function decodeBase64DataUrlOrRaw(value: string): string | undefined {
@@ -377,7 +326,7 @@ export class OpenRouterImageGenerator implements ImageGenerator {
         );
       }
 
-      const body = await readBoundedJson(response, signal);
+      const body = await readImageJson(response, signal);
       usage = addUsage(usage, usageOf(body.usage));
       signal.throwIfAborted();
 

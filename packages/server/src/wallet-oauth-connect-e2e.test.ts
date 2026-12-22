@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,138 +12,18 @@ import {
   parseWalletConnectUri,
   postRelayHandshake,
 } from '@enbox/connect';
-import { DidJwk } from '@enbox/dids';
-import type {
-  DidRpcRequest,
-  DidRpcResponse,
-  DwnReplicationApplyRequest,
-  DwnRpcRequest,
-  DwnRpcResponse,
-  EnboxRpc,
-  ServerInfo,
-} from '@enbox/dwn-clients';
-import { DataStream, type GenericMessage, type ReplicationApplyResult } from '@enbox/dwn-sdk-js';
-import type { InferenceChallenge } from '@briand/shared/auth-contract';
 import { DataProtocol } from '@briand/shared/data-protocol';
 import { AssistantProtocol } from '@briand/shared/protocol';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
+import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
+import { mintBrowserToken, startHttpServer } from './test-support/http-test-harness.js';
 import { OAuthIssuer, computeS256CodeChallenge } from './wallet-oauth/oidc-issuer.js';
 import { WalletConnectError } from './wallet-oauth/wallet-transactions.js';
 
 const TEST_MASTER_KEY = 'e2e-wallet-connect-master-key-minimum-32-bytes!!';
 const TEST_DWN_URL = 'https://wallet-selected.service.test/dwn';
-
-async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> | undefined> {
-  if (data === undefined || data === null) {
-    return undefined;
-  }
-  if (data instanceof Uint8Array) {
-    return DataStream.fromBytes(data);
-  }
-  if (data instanceof ArrayBuffer) {
-    return DataStream.fromBytes(new Uint8Array(data));
-  }
-  if (typeof Blob !== 'undefined' && data instanceof Blob) {
-    return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
-  }
-  if (typeof data === 'string') {
-    return DataStream.fromBytes(new TextEncoder().encode(data));
-  }
-  if (typeof (data as ReadableStream<Uint8Array>).getReader === 'function') {
-    const bytes = await DataStream.toBytes(data as ReadableStream<Uint8Array>);
-    return DataStream.fromBytes(bytes);
-  }
-  throw new Error(`Unsupported DWN RPC data payload: ${typeof data}`);
-}
-
-function normalizeRawDwnMessage(message: unknown): GenericMessage {
-  if (message && typeof message === 'object' && typeof (message as { toJSON?: unknown }).toJSON === 'function') {
-    const serialized = (message as { toJSON: () => unknown }).toJSON();
-    return (typeof serialized === 'string' ? JSON.parse(serialized) : serialized) as GenericMessage;
-  }
-  return structuredClone(message) as GenericMessage;
-}
-
-function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
-  return {
-    get transportProtocols() {
-      return ['http:', 'https:'];
-    },
-    async sendDwnRequest(request: DwnRpcRequest): Promise<DwnRpcResponse> {
-      const rawMessage = normalizeRawDwnMessage(request.message);
-      const dataStream = await toDataStream(request.data);
-      const reply = await harness.dwn.processMessage(
-        request.targetDid,
-        rawMessage,
-        dataStream ? { dataStream } : undefined,
-      );
-      return reply as DwnRpcResponse;
-    },
-    async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
-      const rawMessage = normalizeRawDwnMessage(request.message);
-      const dataStream = await toDataStream(request.data);
-      return harness.dwn.applyReplicatedMessage(request.targetDid, rawMessage, {
-        ...(dataStream ? { dataStream } : {}),
-        ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
-      });
-    },
-    async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
-      return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
-    },
-    async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
-      return {
-        maxFileSize: 10 * 1024 * 1024,
-        registrationRequirements: [],
-        server: 'in-process-test-dwn',
-        sdkVersion: '0.4.31',
-        url: dwnUrl,
-        version: '0.4.31',
-        webSocketSupport: false,
-      };
-    },
-    async close(): Promise<void> {
-      // No-op for in-process DWN adapter
-    },
-  };
-}
-
-async function mintBrowserTokenForIdentity(
-  baseUrl: string,
-  ownerBearerDid: Awaited<ReturnType<PlatformAgentTestHarness['createIdentity']>>['did'],
-): Promise<string> {
-  const delegateDid = await DidJwk.create();
-  const signer = await delegateDid.getSigner();
-  const account = await syntheticAccountGrant(delegateDid.uri, { owner: ownerBearerDid, management: true });
-
-  const chalRes = await fetch(`${baseUrl}/api/auth/challenge`, {
-    method: 'POST',
-    headers: {
-      Origin: 'http://127.0.0.1:5173',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({}),
-  });
-  assert.equal(chalRes.status, 200);
-  const cookie = chalRes.headers.get('set-cookie') || '';
-  const chal = (await chalRes.json()) as InferenceChallenge;
-  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
-  const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
-    method: 'POST',
-    headers: {
-      Origin: 'http://127.0.0.1:5173',
-      Cookie: cookie.split(';')[0],
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(proofBody),
-  });
-  assert.equal(sessRes.status, 200);
-  const sess = (await sessRes.json()) as { ownerDid: string; token: string };
-  assert.equal(sess.ownerDid, ownerBearerDid.uri);
-  return sess.token;
-}
 
 test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempotency & replay tombstones', async () => {
   const testDir = await mkdtemp(join(tmpdir(), 'enbox-connect-auth-e2e-'));
@@ -179,11 +58,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
     didResolver: harness.agent.did,
     dwnRpcClient: inProcessRpc,
   });
-  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     const fixedChallenge = 'fixed-challenge-token-for-replay-test-0001';
@@ -442,10 +317,9 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
   } finally {
     await app.locals.mcpRegistry?.close();
     await app.locals.coordinator?.close();
-    app.locals.closeInference();
     oauthIssuer.close();
     server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await closeServer();
     await (harness.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
     await harness.closeStorage();
     await rm(testDir, { recursive: true, force: true });
@@ -538,11 +412,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     didResolver: harness.agent.did,
     dwnRpcClient: inProcessRpc,
   });
-  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     // 1. Register OAuth 2.1 DCR client
@@ -783,7 +653,10 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     );
 
     // 9. Alice's authenticated browser inspects /api/connectors, confirms proposal verdict, and revokes connector
-    const aliceBrowserToken = await mintBrowserTokenForIdentity(baseUrl, alice.did);
+    const { ownerDid: aliceTokenOwner, token: aliceBrowserToken } = await mintBrowserToken(baseUrl, {
+      owner: alice.did,
+    });
+    assert.equal(aliceTokenOwner, alice.did.uri);
     const listRes = await fetch(`${baseUrl}/api/connectors`, {
       headers: {
         Origin: 'http://127.0.0.1:5173',
@@ -835,10 +708,9 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     aliceEnbox.close();
     await app.locals.mcpRegistry?.close();
     await app.locals.coordinator?.close();
-    app.locals.closeInference();
     oauthIssuer.close();
     server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await closeServer();
     await (harness.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
     await harness.closeStorage();
     await rm(testDir, { recursive: true, force: true });

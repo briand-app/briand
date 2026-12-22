@@ -15,20 +15,12 @@ import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner, JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
-import { MemoryDreamService } from './memory-dream-service.js';
+import { MemoryDreamService } from './dream/index.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { until } from './test-support/background-workspace-harness.js';
 
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
-
-const until = async (check: () => boolean, explain: () => string, timeoutMs = 30_000) => {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (check()) return;
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  throw new Error(`Timed out waiting: ${explain()}`);
-};
 
 test('Plan 15 & Plan 14: guarded record edits (before submission, during review, after restart), Notebook guard, replay idempotency, and exact undo receipts', async () => {
   const f = await createBackgroundDwnHarness();

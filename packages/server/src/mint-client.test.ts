@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { constants, createPrivateKey, privateEncrypt, type KeyObject } from 'node:crypto';
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import { BriandBlindTokenVerifier, type BlindIssuerJwk } from './blind-token-verifier.js';
 import { EntitlementLedger } from './entitlement-ledger.js';
@@ -17,7 +18,6 @@ import {
   getPendingBriandBatchId,
   getPendingBriandTokens,
   getSavedMintChangeCredits,
-  hasOnboardingStorageSplit,
   hasUnresolvedOnboardingHandoff,
   isAllowedWalletOrigin,
   migrateOnboardingTokensToOwner,
@@ -25,7 +25,6 @@ import {
   planStarterPack,
   prepareOnboardingStorageHandoff,
   readOnboardingStorageHandoff,
-  reclaimUnusedOnboardingStorageSplit,
   reconcileAndMigrateOnboardingTokens,
   redeemInviteForBriand,
   retryPendingBriandTokens,
@@ -39,48 +38,87 @@ import { OnboardingStorageHandoffStore } from './onboarding-handoff.js';
 interface TestIssuerKey {
   jwk: BlindIssuerJwk;
   privateKey: CryptoKey;
+  nodePrivateKey: KeyObject;
   publicKey: CryptoKey;
+}
+
+const hasStoredSplit = (storage: { getItem(key: string): string | null }) =>
+  storage.getItem('briand:onboarding-storage-split:v1') !== null;
+
+let cachedTestIssuerKeys: Promise<Map<string, TestIssuerKey>> | undefined;
+
+/**
+ * Lazily generate and cache the 6 2048-bit RSA-PSS-SHA384 keypairs once per file.
+ * Exports a native Node KeyObject for the mock Mint server's RFC 9474 RSASP1 blindSign
+ * (byte-for-byte identical to RSABSSA.blindSign, ~180x faster than JS BigInt modpow),
+ * while client blinding, finalization, and BriandBlindTokenVerifier run unmodified RSABSSA.
+ */
+async function getTestIssuerKeys(epoch: string): Promise<Map<string, TestIssuerKey>> {
+  if (!cachedTestIssuerKeys) {
+    cachedTestIssuerKeys = (async () => {
+      const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      const defs = [
+        { aud: 'mint', unit: 'c1' },
+        { aud: 'mint', unit: 'c4' },
+        { aud: 'mint', unit: 'c16' },
+        { aud: 'briand', unit: 'vm-seat-30d' },
+        { aud: 'briand', unit: 'llm-usd1' },
+        { aud: 'briand', unit: 'llm-usd5' },
+      ];
+      const entries = await Promise.all(
+        defs.map(async def => {
+          const pair = await RSABSSA.SHA384.generateKey({
+            modulusLength: 2048,
+            publicExponent: new Uint8Array([1, 0, 1]),
+          });
+          const [rawJwk, pkcs8] = await Promise.all([
+            crypto.subtle.exportKey('jwk', pair.publicKey) as Promise<JsonWebKey>,
+            crypto.subtle.exportKey('pkcs8', pair.privateKey),
+          ]);
+          const nodePrivateKey = createPrivateKey({
+            key: Buffer.from(pkcs8),
+            format: 'der',
+            type: 'pkcs8',
+          });
+          const kid = `${def.aud}:${def.unit}:${epoch}`;
+          return [
+            kid,
+            {
+              jwk: {
+                kty: 'RSA',
+                n: rawJwk.n!,
+                e: rawJwk.e!,
+                alg: 'PS384',
+                use: 'sig',
+                kid,
+                aud: def.aud,
+                unit: def.unit,
+                epoch,
+                notAfter: future,
+                redeemBefore: future,
+                active: true,
+              },
+              privateKey: pair.privateKey,
+              nodePrivateKey,
+              publicKey: pair.publicKey,
+            } satisfies TestIssuerKey,
+          ] as const;
+        }),
+      );
+      return new Map(entries);
+    })();
+  }
+  return cachedTestIssuerKeys;
+}
+
+function fastBlindSign(key: TestIssuerKey, blindedBytes: Uint8Array): Uint8Array {
+  assert.equal(blindedBytes.byteLength, 256, 'Blinded message must match 2048-bit RSA modulus length');
+  return new Uint8Array(privateEncrypt({ key: key.nodePrivateKey, padding: constants.RSA_NO_PADDING }, blindedBytes));
 }
 
 async function createTestMint() {
   const epoch = '2026-Q4';
-  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
-  const defs = [
-    { aud: 'mint', unit: 'c1' },
-    { aud: 'mint', unit: 'c4' },
-    { aud: 'mint', unit: 'c16' },
-    { aud: 'briand', unit: 'vm-seat-30d' },
-    { aud: 'briand', unit: 'llm-usd1' },
-    { aud: 'briand', unit: 'llm-usd5' },
-  ];
-
-  const keyMap = new Map<string, TestIssuerKey>();
-  for (const def of defs) {
-    const pair = await RSABSSA.SHA384.generateKey({
-      modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]),
-    });
-    const rawJwk = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as JsonWebKey;
-    const kid = `${def.aud}:${def.unit}:${epoch}`;
-    keyMap.set(kid, {
-      jwk: {
-        kty: 'RSA',
-        n: rawJwk.n!,
-        e: rawJwk.e!,
-        alg: 'PS384',
-        use: 'sig',
-        kid,
-        aud: def.aud,
-        unit: def.unit,
-        epoch,
-        notAfter: future,
-        redeemBefore: future,
-        active: true,
-      },
-      privateKey: pair.privateKey,
-      publicKey: pair.publicKey,
-    });
-  }
+  const keyMap = new Map(await getTestIssuerKeys(epoch));
 
   const config: MintConfigDocument = {
     version: 1,
@@ -150,7 +188,7 @@ async function createTestMint() {
       for (const out of body.outputs as Array<{ kid: string; blindedMsg: string }>) {
         const key = keyMap.get(out.kid)!;
         const blindedBytes = fromBase64Url(out.blindedMsg);
-        const blindSig = await suite.blindSign(key.privateKey, blindedBytes);
+        const blindSig = fastBlindSign(key, blindedBytes);
         signatures.push({ kid: out.kid, blindSig: toBase64Url(blindSig) });
       }
       return new Response(JSON.stringify({ signatures }), { status: 200 });
@@ -170,7 +208,7 @@ async function createTestMint() {
       const signatures = [];
       for (const out of body.outputs as Array<{ kid: string; blindedMsg: string }>) {
         const key = keyMap.get(out.kid)!;
-        const blindSig = await suite.blindSign(key.privateKey, fromBase64Url(out.blindedMsg));
+        const blindSig = fastBlindSign(key, fromBase64Url(out.blindedMsg));
         signatures.push({ kid: out.kid, blindSig: toBase64Url(blindSig) });
       }
       return new Response(JSON.stringify({ signatures }), { status: 200 });
@@ -452,7 +490,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     });
     assert.ok(handoff);
     assert.equal(handoff.token, handoff.handoffId);
-    assert.equal(hasOnboardingStorageSplit(storage), true);
+    assert.equal(hasStoredSplit(storage), true);
     assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 84);
     assert.equal(store.peek(handoff.handoffId)?.credits, 20);
 
@@ -467,13 +505,18 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(reused?.handoffId, handoff.handoffId);
 
     // User connects an existing wallet without claiming the starter credits -> Briand reclaims all 104 credits.
-    const reclaimed = await reclaimUnusedOnboardingStorageSplit({ storage, fetchFn: routedFetch });
+    const ownerDid = 'did:dht:reclaim-starter';
+    const { reclaim: reclaimed } = await reconcileAndMigrateOnboardingTokens({
+      ownerDid,
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(reclaimed.reclaimed, true);
     assert.equal(reclaimed.claimed, false);
     assert.equal(reclaimed.restoredCredits, 20);
     assert.equal(readOnboardingStorageHandoff(storage), null);
-    assert.equal(hasOnboardingStorageSplit(storage), false);
-    assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 104);
+    assert.equal(hasStoredSplit(storage), false);
+    assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 104);
   });
 
   it('does not restore storage credits after the wallet claims them remotely', async () => {
@@ -518,12 +561,17 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     const remoteClaimed = store.claim(handoff.handoffId);
     assert.ok((remoteClaimed?.tokens.length ?? 0) >= 2);
 
-    const afterConnect = await reclaimUnusedOnboardingStorageSplit({ storage, fetchFn: routedFetch });
+    const ownerDid = 'did:dht:claimed-remotely';
+    const { reclaim: afterConnect } = await reconcileAndMigrateOnboardingTokens({
+      ownerDid,
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(afterConnect.claimed, true);
     assert.equal(afterConnect.reclaimed, false);
     assert.equal(afterConnect.restoredCredits, 0);
-    assert.equal(hasOnboardingStorageSplit(storage), false);
-    assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 84);
+    assert.equal(hasStoredSplit(storage), false);
+    assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 84);
   });
 
   it('prepares and reclaims ENBOX-2CR handoff cleanly even when 0 Briand credits remain', async () => {
@@ -563,17 +611,22 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       fetchFn: routedFetch,
     });
     assert.ok(handoff);
-    assert.equal(hasOnboardingStorageSplit(storage), true);
+    assert.equal(hasStoredSplit(storage), true);
     assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 0);
     assert.equal(store.peek(handoff.handoffId)?.credits, 2);
 
-    const reclaimed = await reclaimUnusedOnboardingStorageSplit({ storage, fetchFn: routedFetch });
+    const ownerDid = 'did:dht:reclaim-2cr';
+    const { reclaim: reclaimed } = await reconcileAndMigrateOnboardingTokens({
+      ownerDid,
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(reclaimed.reclaimed, true);
     assert.equal(reclaimed.claimed, false);
     assert.equal(reclaimed.unresolved, false);
     assert.equal(reclaimed.restoredCredits, 2);
-    assert.equal(hasOnboardingStorageSplit(storage), false);
-    assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 2);
+    assert.equal(hasStoredSplit(storage), false);
+    assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 2);
   });
 
   it('preserves pending Briand tokens when a second invite is attempted, reconciles lost replies idempotently, and never discards ambiguous already-spent errors', async () => {
@@ -740,7 +793,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     });
     assert.ok(handoff2);
     setPendingInviteCode('ENBOX-OTHER-DRAFT', sessionStore);
-    assert.equal(hasOnboardingStorageSplit(storage), true, 'Editing invite text must not wipe zero-remainder split');
+    assert.equal(hasStoredSplit(storage), true, 'Editing invite text must not wipe zero-remainder split');
     assert.equal(hasUnresolvedOnboardingHandoff(storage), true);
 
     // Transient network failure retains handoff + split and binds owner A
@@ -750,7 +803,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       fetchFn: routedFetch,
     });
     assert.equal(rNet.reclaim.unresolved, true);
-    assert.equal(hasOnboardingStorageSplit(storage), true);
+    assert.equal(hasStoredSplit(storage), true);
     assert.equal(hasUnresolvedOnboardingHandoff(storage), true);
 
     // Missing gateway entry (found: false) also stays unresolved and never puts tokens back in pool
@@ -763,7 +816,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(rMissing.reclaim.unresolved, true);
     assert.equal(rMissing.reclaim.reclaimed, false);
     assert.equal(getOnboardingMintTokens(storage).length, 0);
-    assert.equal(hasOnboardingStorageSplit(storage), true);
+    assert.equal(hasStoredSplit(storage), true);
 
     // Different wallet B cannot adopt owner A's unresolved attempt
     deleteBehavior = 'ok';
@@ -786,7 +839,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(rOk.reclaim.unresolved, false);
     assert.equal(rOk.reclaim.restoredCredits, 2);
     assert.equal(getSavedMintChangeCredits('did:dht:ownerA', mint.config, storage), 2);
-    assert.equal(hasOnboardingStorageSplit(storage), false);
+    assert.equal(hasStoredSplit(storage), false);
     assert.equal(hasUnresolvedOnboardingHandoff(storage), false);
   });
 
@@ -843,18 +896,8 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(getOnboardingMintTokens(storage).length, 0);
 
     // 3. Gateway comes back online, user signs in as Wallet B without an invite:
-    //    - anonymous reclaim (without ownerDid) MUST refuse to touch A's bound split!
-    failDelete = false;
-    const anonReclaim = await reclaimUnusedOnboardingStorageSplit({ storage, fetchFn: routedFetch });
-    assert.equal(anonReclaim.reclaimed, false);
-    assert.equal(anonReclaim.ownerMismatch, true);
-    assert.equal(
-      getOnboardingMintTokens(storage).length,
-      0,
-      'Anonymous reclaim must never return bound split to shared pool',
-    );
-
     //    - prepareOnboardingStorageHandoff MUST NOT hand A's bound split to another anonymous connect!
+    failDelete = false;
     const bPrepare = await prepareOnboardingStorageHandoff({
       apiBase: 'https://api.briand.app',
       mintUrl: 'https://mint.example.test',
@@ -1160,7 +1203,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
           104,
           `Total credit conservation failed for ${order}`,
         );
-        assert.equal(hasOnboardingStorageSplit(storage), false);
+        assert.equal(hasStoredSplit(storage), false);
         assert.equal(hasUnresolvedOnboardingHandoff(storage, ownerDid), false);
 
         // Retry reconciliation must neither add nor lose value

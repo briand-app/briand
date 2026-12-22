@@ -6,44 +6,19 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
-import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { AppBuildPackage, AppRuntimeCheck } from '@briand/shared/app-artifacts';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { appPathCapabilities, appPlanningMessages } from './microapp-planning.js';
 import { validateVerificationCheckDates } from './microapp-service.js';
-import { BackgroundDwnStore } from './background-dwn-store.js';
-import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { generateResult, inferenceResult, untilJob } from './test-support/background-workspace-harness.js';
+import { createMicroAppTestEnv } from './test-support/microapp-test-harness.js';
 
 const EVENTS_BUNDLE = findModule('events')!.bundle;
 const PLACES_BUNDLE = findModule('places')!.bundle;
 const EVENTS_URI = EVENTS_BUNDLE.definition.module;
 const PLACES_URI = PLACES_BUNDLE.definition.module;
 const fp = (bundle: typeof EVENTS_BUNDLE) => createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex');
-
-async function until(
-  ledger: BackgroundJobLedger,
-  owner: string,
-  jobId: string,
-  targetStatus: string,
-  timeoutMs = 30_000,
-) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const job = ledger.get(owner, jobId);
-    if (job.status === targetStatus) return job;
-    if (['failed', 'succeeded', 'cancelled'].includes(job.status) && job.status !== targetStatus) {
-      assert.fail(`Expected job ${jobId} to reach ${targetStatus}, got ${JSON.stringify(job)}`);
-    }
-    await new Promise(r => setTimeout(r, 25));
-  }
-  assert.fail(`Timed out waiting for ${jobId} -> ${targetStatus}: ${JSON.stringify(ledger.get(owner, jobId))}`);
-}
 
 test('Finding 1: floating Sample data preview dock never blocks bottom-right Save buttons, and real app overlays report pointer interception diagnostics', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'briand-harden-f1-'));
@@ -425,23 +400,10 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
     'delete',
   ]);
 
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  await f.approveModule(EVENTS_BUNDLE);
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'apps-dwn.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'jobs.sqlite'),
+  const env = await createMicroAppTestEnv({
+    prefix: 'harden-f45',
+    approveModules: ['events'],
     secret: 'harden-f45-secret-min-32-bytes!!',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const artifacts = new MicroAppArtifactStore({
-    rootDir: join(f.dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
     capturePreviews: false,
   });
 
@@ -458,8 +420,8 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
       if (planCalls >= 2 && /previous build attempt exhausted repairs/i.test(joined)) {
         sawPriorFailureOnReplan = true;
       }
-      return {
-        content: JSON.stringify({
+      return inferenceResult(
+        JSON.stringify({
           name: planCalls === 1 ? 'Broken Plan App' : 'Fresh Plan App',
           description: 'Tracks upcoming events.',
           workflow: {
@@ -477,29 +439,24 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
           },
           dataSources: [],
         }),
-        model: 'p',
-        finishReason: 'stop',
-        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-      };
+        { model: 'p', usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+      );
     },
     generate: async (input: { prompt: string }) => {
       const payload = JSON.parse(input.prompt) as Record<string, unknown>;
       codePrompts.push(payload);
       if (failCode) {
         // Return broken TypeScript so source repairs exhaust on attempt 1
-        return {
-          content: JSON.stringify({
+        return generateResult(
+          JSON.stringify({
             tsx: 'export default function App() { return <main>{nonExistentSymbol}</main>; }',
             css: '',
           }),
-          model: 'c',
-          finishReason: 'stop',
-          reasoningDetails: [],
-          usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-        };
+          { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+        );
       }
-      return {
-        content: JSON.stringify({
+      return generateResult(
+        JSON.stringify({
           tsx: `
             import React from 'react';
             import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -515,31 +472,16 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
           `,
           css: 'main { padding: 16px; }',
         }),
-        model: 'c',
-        finishReason: 'stop',
-        reasoningDetails: [],
-        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-      };
+        { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+      );
     },
   };
 
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (
-      _owner: string,
-      op: BackgroundDataOperation,
-      options?: { assertActive?: () => void },
-    ) => dwn.execute(op, options?.assertActive),
-    appArtifact: async (_owner: string, req: any) =>
-      req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId),
-  } as unknown as CloudCoordinator;
-
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const workspace = env.createWorkspace({ inference });
   try {
     workspace.start();
-    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS_URI] }, 'harden-retry-1');
-    await until(ledger, owner, job.id, 'failed');
+    const job = workspace.submit(env.owner, 'apps.build', { modules: [EVENTS_URI] }, 'harden-retry-1');
+    await untilJob(env.ledger, env.owner, job.id, 'failed');
 
     // Finding 4: generator prompt NEVER advertised 'delete' when manifest only granted ['read', 'write']
     assert.ok(codePrompts.length >= 1);
@@ -549,20 +491,20 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
     assert.equal(eventPromptPath.operations.includes('delete'), false);
 
     // Finding 5a: failed new build MUST NOT leave persisted app stuck at status === 'building'
-    const appsAfterFail = (await workspace.apps(owner)).apps;
+    const appsAfterFail = (await workspace.apps(env.owner)).apps;
     assert.equal(appsAfterFail.length, 1);
     assert.equal(appsAfterFail[0]!.status, 'failed');
     const appId = appsAfterFail[0]!.appId;
 
     // Finding 5b: retrying exhausted build replans cleanly from scratch with failure context and succeeds!
     failCode = false;
-    ledger.resume(owner, job.id);
-    runner.tick();
-    await until(ledger, owner, job.id, 'succeeded');
+    env.ledger.resume(env.owner, job.id);
+    env.runner.tick();
+    await untilJob(env.ledger, env.owner, job.id, 'succeeded');
 
     assert.equal(planCalls, 2, 'retry after exhausted repairs must replan instead of reusing the flawed plan');
     assert.equal(sawPriorFailureOnReplan, true, 'fresh planner receives prior exhaustion diagnostics');
-    const appsAfterRetry = (await workspace.apps(owner)).apps;
+    const appsAfterRetry = (await workspace.apps(env.owner)).apps;
     const retriedApp = appsAfterRetry.find(a => a.appId === appId)!;
     assert.equal(retriedApp.status, 'preview');
     assert.equal(retriedApp.name, 'Fresh Plan App');
@@ -571,41 +513,25 @@ test('Finding 4 & 5: generator omits delete when ungranted, failed build marks p
     // Finding 5c: a failed revision of an existing 'preview' app NEVER clobbers status back to 'building'!
     failCode = true;
     const revJob = workspace.submit(
-      owner,
+      env.owner,
       'apps.build',
       { appId, modules: [EVENTS_URI], request: 'Add a broken revision' },
       'harden-rev-fail',
     );
-    await until(ledger, owner, revJob.id, 'failed');
-    const appAfterFailedRev = (await workspace.apps(owner)).apps.find(a => a.appId === appId)!;
+    await untilJob(env.ledger, env.owner, revJob.id, 'failed');
+    const appAfterFailedRev = (await workspace.apps(env.owner)).apps.find(a => a.appId === appId)!;
     assert.equal(appAfterFailedRev.status, 'preview', 'failed revision preserves working preview status');
     assert.equal(appAfterFailedRev.currentVersion, retriedApp.currentVersion);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('Follow-up P1 #1: truncated planner responses do not exhaust semantic planning budget, and Retry resets exhausted planning counter', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  await f.approveModule(EVENTS_BUNDLE);
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'p1-plan-dwn.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'p1-plan-jobs.sqlite'),
+  const env = await createMicroAppTestEnv({
+    prefix: 'p1-plan',
+    approveModules: ['events'],
     secret: 'harden-p1-plan-secret-min-32-b!!',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const artifacts = new MicroAppArtifactStore({
-    rootDir: join(f.dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
     capturePreviews: false,
   });
 
@@ -670,99 +596,70 @@ test('Follow-up P1 #1: truncated planner responses do not exhaust semantic plann
       planCall += 1;
       if (mode === 'replay-truncated') {
         if (planCall <= 2) {
-          return {
-            content: '{"name":"Venue Agenda","workflow":{"outcome":"cut off mid-json',
+          return inferenceResult('{"name":"Venue Agenda","workflow":{"outcome":"cut off mid-json', {
             model: 'p',
             finishReason: 'length',
             usage: { promptTokens: 100, completionTokens: 8192, totalTokens: 8292 },
-          };
+          });
         }
         if (planCall === 3) {
-          return {
-            content: makePlan('2025-06-18'),
+          return inferenceResult(makePlan('2025-06-18'), {
             model: 'p',
-            finishReason: 'stop',
             usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
-          };
+          });
         }
-        return {
-          content: makePlan(futureDate),
+        return inferenceResult(makePlan(futureDate), {
           model: 'p',
-          finishReason: 'stop',
           usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
-        };
+        });
       }
       // Scenario B: first 3 calls return stale date (exhausting planning); on retry, call 4 fails once and call 5 succeeds!
       if (planCall <= 4) {
-        return {
-          content: makePlan('2025-06-18'),
+        return inferenceResult(makePlan('2025-06-18'), {
           model: 'p',
-          finishReason: 'stop',
           usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
-        };
+        });
       }
-      return {
-        content: makePlan(futureDate),
+      return inferenceResult(makePlan(futureDate), {
         model: 'p',
-        finishReason: 'stop',
         usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
-      };
+      });
     },
-    generate: async () => ({
-      content: validCode,
-      model: 'c',
-      finishReason: 'stop',
-      reasoningDetails: [],
-      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-    }),
+    generate: async () =>
+      generateResult(validCode, { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } }),
   };
 
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (
-      _owner: string,
-      op: BackgroundDataOperation,
-      options?: { assertActive?: () => void },
-    ) => dwn.execute(op, options?.assertActive),
-    appArtifact: async (_owner: string, req: any) =>
-      req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId),
-  } as unknown as CloudCoordinator;
-
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const workspace = env.createWorkspace({ inference });
   try {
     workspace.start();
     // Scenario A
     const jobA = workspace.submit(
-      owner,
+      env.owner,
       'apps.build',
       { modules: [EVENTS_URI], request: 'Build an upcoming venue agenda' },
       'p1-plan-a',
     );
-    await until(ledger, owner, jobA.id, 'succeeded');
+    await untilJob(env.ledger, env.owner, jobA.id, 'succeeded');
     assert.equal(planCall, 4, 'two truncated plans + one stale date must get a 4th attempt and succeed');
 
     // Scenario B: 3 semantic planning failures exhaust planning, then Retry resets counter so call 4 (fail) + call 5 (pass) succeeds!
     mode = 'exhaust-then-retry';
     planCall = 0;
     const jobB = workspace.submit(
-      owner,
+      env.owner,
       'apps.build',
       { modules: [EVENTS_URI], request: 'Build an upcoming venue agenda' },
       'p1-plan-b',
     );
-    await until(ledger, owner, jobB.id, 'failed');
+    await untilJob(env.ledger, env.owner, jobB.id, 'failed');
     assert.equal(planCall, 3, '3 semantic planning failures exhaust planning');
 
-    ledger.resume(owner, jobB.id);
-    runner.tick();
-    await until(ledger, owner, jobB.id, 'succeeded');
+    env.ledger.resume(env.owner, jobB.id);
+    env.runner.tick();
+    await untilJob(env.ledger, env.owner, jobB.id, 'succeeded');
     assert.equal(planCall, 5, 'Retry resets planningFailures so another failure before success still recovers');
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
@@ -872,7 +769,7 @@ test('Follow-up P1 #2: #runtime-dock genuinely auto-tucks for real users on desk
     // Also prove directly in real Chromium on BOTH desktop (1280x800) AND mobile (390x844) that
     // opening the drawer tucks #runtime-dock out of pointer reach, a real user click hits Save event,
     // and closing the drawer restores #runtime-dock.
-    const { chromium } = await import('playwright');
+    const { chromium } = await import('playwright-core');
     const { createServer } = await import('node:http');
     const fileMap = new Map(built.files.map(f => [`/${f.path}`, Buffer.from(f.data, 'base64')]));
     const mime = (p: string) =>
@@ -1170,51 +1067,43 @@ test('Follow-up P2 #4: validateVerificationCheckDates allows past expense tracki
 });
 
 test('Follow-up P2 #5: exhausted infrastructure retries mark persisted app failed (not building), and manual retry reuses state.source', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  await f.approveModule(EVENTS_BUNDLE);
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'p2-infra-dwn.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'p2-infra-jobs.sqlite'),
-    secret: 'harden-p2-infra-secret-min-32-!!',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const artifacts = new MicroAppArtifactStore({
-    rootDir: join(f.dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(f.dir, 'sandbox'), useBwrap: false }),
-    capturePreviews: false,
-  });
-
   let generateCalls = 0;
   let builderDown = true;
 
+  const env = await createMicroAppTestEnv({
+    prefix: 'p2-infra',
+    approveModules: ['events'],
+    secret: 'harden-p2-infra-secret-min-32-!!',
+    capturePreviews: false,
+    appArtifact: async (_owner, req, _signal, fallback) => {
+      if (req.operation === 'build' && builderDown) {
+        throw new MicroAppBuildError('Remote builder container restarting.', 'APP_BUILDER_UNAVAILABLE', 503);
+      }
+      return fallback(req);
+    },
+  });
+
   const inference: any = {
     models: { appPlanning: 'p', appCode: 'c' },
-    run: async () => ({
-      content: JSON.stringify({
-        name: 'Infra Resilient App',
-        description: 'Tracks events.',
-        workflow: {
-          outcome: 'View events',
-          interactions: [
-            { description: 'Browse events', uses: [{ module: EVENTS_URI, path: 'event', operation: 'read' }] },
-          ],
-        },
-        dataSources: [],
-      }),
-      model: 'p',
-      finishReason: 'stop',
-      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-    }),
+    run: async () =>
+      inferenceResult(
+        JSON.stringify({
+          name: 'Infra Resilient App',
+          description: 'Tracks events.',
+          workflow: {
+            outcome: 'View events',
+            interactions: [
+              { description: 'Browse events', uses: [{ module: EVENTS_URI, path: 'event', operation: 'read' }] },
+            ],
+          },
+          dataSources: [],
+        }),
+        { model: 'p', usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+      ),
     generate: async () => {
       generateCalls += 1;
-      return {
-        content: JSON.stringify({
+      return generateResult(
+        JSON.stringify({
           tsx: `
             import React from 'react';
             import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1229,58 +1118,36 @@ test('Follow-up P2 #5: exhausted infrastructure retries mark persisted app faile
           `,
           css: 'main { padding: 16px; }',
         }),
-        model: 'c',
-        finishReason: 'stop',
-        reasoningDetails: [],
-        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-      };
+        { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+      );
     },
   };
 
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (
-      _owner: string,
-      op: BackgroundDataOperation,
-      options?: { assertActive?: () => void },
-    ) => dwn.execute(op, options?.assertActive),
-    appArtifact: async (_owner: string, req: any) => {
-      if (req.operation === 'build' && builderDown) {
-        throw new MicroAppBuildError('Remote builder container restarting.', 'APP_BUILDER_UNAVAILABLE', 503);
-      }
-      return req.operation === 'build' ? artifacts.build(req.package) : artifacts.read(req.appId, req.versionId);
-    },
-  } as unknown as CloudCoordinator;
-
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const workspace = env.createWorkspace({ inference });
   try {
     workspace.start();
-    const job = workspace.submit(owner, 'apps.build', { modules: [EVENTS_URI] }, 'p2-infra-1');
-    const failedJob = await until(ledger, owner, job.id, 'failed');
+    const job = workspace.submit(env.owner, 'apps.build', { modules: [EVENTS_URI] }, 'p2-infra-1');
+    const failedJob = await untilJob(env.ledger, env.owner, job.id, 'failed');
     assert.equal(failedJob.attempts, failedJob.maxAttempts, 'exhausted all retryable infrastructure attempts');
 
     // Persisted app MUST be marked 'failed', NOT stuck on 'building'!
-    const appsAfterInfraFail = (await workspace.apps(owner)).apps;
+    const appsAfterInfraFail = (await workspace.apps(env.owner)).apps;
     assert.equal(appsAfterInfraFail.length, 1);
     assert.equal(appsAfterInfraFail[0]!.status, 'failed');
     assert.equal(generateCalls, 1, 'code generated once before infra retries');
 
     // Manual retry once builder recovers flips failed -> building -> preview WITHOUT regenerating source!
     builderDown = false;
-    ledger.resume(owner, job.id);
-    runner.tick();
-    await until(ledger, owner, job.id, 'succeeded');
+    env.ledger.resume(env.owner, job.id);
+    env.runner.tick();
+    await untilJob(env.ledger, env.owner, job.id, 'succeeded');
 
     assert.equal(generateCalls, 1, 'manual retry after infra outage reuses checkpointed source');
-    const appsAfterRecover = (await workspace.apps(owner)).apps;
+    const appsAfterRecover = (await workspace.apps(env.owner)).apps;
     assert.equal(appsAfterRecover[0]!.status, 'preview');
     assert.ok(appsAfterRecover[0]!.currentVersion);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 

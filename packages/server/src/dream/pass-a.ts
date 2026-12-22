@@ -10,7 +10,7 @@ import {
 } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import type { TraceUsage } from '@briand/shared/traces';
-import { parseGeneratedJson } from '../capture-service.js';
+import { parseGeneratedJson } from '../capture/index.js';
 import { InferenceError } from '../inference.js';
 import { withUsageScope } from '../usage-meter.js';
 import { PASS_A_SYSTEM, clampConfidence, clampSalience, mergeUsage, normalizeText, validIsoDate } from './helpers.js';

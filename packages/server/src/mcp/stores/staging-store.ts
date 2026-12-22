@@ -273,9 +273,8 @@ function assertStagedIdempotencyMatch(
   }
 }
 
-function mapProposalRow(row: Record<string, unknown>): StagedMemoryProposal {
+function mapStagedMeta(row: Record<string, unknown>) {
   return {
-    proposalId: String(row.proposal_id),
     ownerDid: String(row.owner_did),
     entryId: String(row.entry_id),
     actorSpiffeId: String(row.actor_spiffe_id),
@@ -285,29 +284,26 @@ function mapProposalRow(row: Record<string, unknown>): StagedMemoryProposal {
       ? { committedRecordId: row.committed_record_id }
       : {}),
     ...(typeof row.verdict_at === 'string' && row.verdict_at ? { verdictAt: row.verdict_at } : {}),
-    memory: JSON.parse(String(row.memory_json)) as MemoryRecord,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function mapProposalRow(row: Record<string, unknown>): StagedMemoryProposal {
+  return {
+    proposalId: String(row.proposal_id),
+    ...mapStagedMeta(row),
+    memory: JSON.parse(String(row.memory_json)) as MemoryRecord,
   };
 }
 
 function mapDraftRow(row: Record<string, unknown>): StagedPreparedDraft {
   return {
     draftId: String(row.draft_id),
-    ownerDid: String(row.owner_did),
-    entryId: String(row.entry_id),
-    actorSpiffeId: String(row.actor_spiffe_id),
-    idempotencyKey: String(row.idempotency_key),
+    ...mapStagedMeta(row),
     protocol: String(row.protocol),
     path: String(row.path),
     data: JSON.parse(String(row.data_json)) as Record<string, unknown>,
-    status: String(row.status) as StagedVerdictStatus,
-    ...(typeof row.committed_record_id === 'string' && row.committed_record_id
-      ? { committedRecordId: row.committed_record_id }
-      : {}),
-    ...(typeof row.verdict_at === 'string' && row.verdict_at ? { verdictAt: row.verdict_at } : {}),
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
   };
 }
 
@@ -510,6 +506,59 @@ export class PersistentMcpStagingStore {
     });
   }
 
+  private stageIdempotentRow<T>(
+    selectByKey: StatementSync,
+    mapRow: (row: Record<string, unknown>) => T,
+    key: { ownerDid: string; actorSpiffeId: string; idempotencyKey: string; generation: number; digest: string },
+    conflictMsg: string,
+    insertRow: (nowIso: string) => { changes: number | bigint },
+  ): { item: T; deduplicated: boolean } {
+    const outcome = this.runTx(() => {
+      const existingRow = selectByKey.get(key.ownerDid, key.actorSpiffeId, key.idempotencyKey) as
+        | Record<string, unknown>
+        | undefined;
+      if (existingRow) {
+        assertStagedIdempotencyMatch(existingRow, key.digest, key.generation, conflictMsg);
+        return { item: mapRow(existingRow), deduplicated: true };
+      }
+      const res = insertRow(new Date(this.now()).toISOString());
+      const savedRow = selectByKey.get(key.ownerDid, key.actorSpiffeId, key.idempotencyKey) as Record<string, unknown>;
+      if (res.changes === 0) assertStagedIdempotencyMatch(savedRow, key.digest, undefined, conflictMsg);
+      return { item: mapRow(savedRow), deduplicated: res.changes === 0 };
+    });
+    if (!outcome.deduplicated) this.changes.emit(key.ownerDid);
+    return outcome;
+  }
+
+  private listForOwner<T extends { status: StagedVerdictStatus }>(
+    stmt: StatementSync,
+    mapRow: (row: Record<string, unknown>) => T,
+    ownerDid: string,
+    status?: StagedVerdictStatus,
+  ): T[] {
+    const mapped = (stmt.all(ownerDid) as Array<Record<string, unknown>>).map(mapRow);
+    return status ? mapped.filter(item => item.status === status) : mapped;
+  }
+
+  private applyVerdict<T extends { committedRecordId?: string }>(
+    selectById: StatementSync,
+    mapRow: (row: Record<string, unknown>) => T,
+    ownerDid: string,
+    id: string,
+    committedRecordId: string | undefined,
+    updateRow: (current: T, nextCommittedId: string | null, nowIso: string) => void,
+  ): T | undefined {
+    const updated = this.runTx(() => {
+      const row = selectById.get(ownerDid, id) as Record<string, unknown> | undefined;
+      if (!row) return undefined;
+      const current = mapRow(row);
+      updateRow(current, committedRecordId ?? current.committedRecordId ?? null, new Date(this.now()).toISOString());
+      return mapRow(selectById.get(ownerDid, id) as Record<string, unknown>);
+    });
+    if (updated) this.changes.emit(ownerDid);
+    return updated;
+  }
+
   stageMemoryProposal(input: {
     ownerDid: string;
     entryId: string;
@@ -519,7 +568,6 @@ export class PersistentMcpStagingStore {
     payloadDigest?: string;
     record: Omit<MemoryRecord, 'id'> & { id?: string };
   }): { proposal: StagedMemoryProposal; deduplicated: boolean } {
-    const conflictMsg = 'This idempotencyKey was already used for a different memory proposal.';
     const digest =
       input.payloadDigest ??
       createHash('sha256')
@@ -535,56 +583,36 @@ export class PersistentMcpStagingStore {
         )
         .digest('hex');
     const generation = input.grantGeneration ?? 0;
-
-    const outcome = this.runTx(() => {
-      const existingRow = this.stmts.selectProposalByKey.get(
-        input.ownerDid,
-        input.actorSpiffeId,
-        input.idempotencyKey,
-      ) as Record<string, unknown> | undefined;
-      if (existingRow) {
-        assertStagedIdempotencyMatch(existingRow, digest, generation, conflictMsg);
-        return { proposal: mapProposalRow(existingRow), deduplicated: true };
-      }
-
-      const proposalId = input.record.id ?? `mem-${randomUUID()}`;
-      const nowIso = new Date(this.now()).toISOString();
-      const memory: MemoryRecord = normalizeMemoryRecord({
-        ...structuredClone(input.record),
-        id: proposalId,
-        status: 'unreviewed',
-        originClass: 'agent',
-        createdAt: input.record.createdAt ?? nowIso,
-        updatedAt: input.record.updatedAt ?? nowIso,
-      });
-
-      const res = this.stmts.upsertProposal.run(
-        proposalId,
-        input.ownerDid,
-        input.entryId,
-        input.actorSpiffeId,
-        input.idempotencyKey,
-        generation,
-        digest,
-        JSON.stringify(memory),
-        nowIso,
-        nowIso,
-      );
-      const savedRow = this.stmts.selectProposalByKey.get(
-        input.ownerDid,
-        input.actorSpiffeId,
-        input.idempotencyKey,
-      ) as Record<string, unknown>;
-      if (res.changes === 0) {
-        assertStagedIdempotencyMatch(savedRow, digest, undefined, conflictMsg);
-      }
-      return {
-        proposal: mapProposalRow(savedRow),
-        deduplicated: res.changes === 0,
-      };
-    });
-    if (!outcome.deduplicated) this.changes.emit(input.ownerDid);
-    return outcome;
+    const { item: proposal, deduplicated } = this.stageIdempotentRow(
+      this.stmts.selectProposalByKey,
+      mapProposalRow,
+      { ...input, generation, digest },
+      'This idempotencyKey was already used for a different memory proposal.',
+      nowIso => {
+        const proposalId = input.record.id ?? `mem-${randomUUID()}`;
+        const memory: MemoryRecord = normalizeMemoryRecord({
+          ...structuredClone(input.record),
+          id: proposalId,
+          status: 'unreviewed',
+          originClass: 'agent',
+          createdAt: input.record.createdAt ?? nowIso,
+          updatedAt: input.record.updatedAt ?? nowIso,
+        });
+        return this.stmts.upsertProposal.run(
+          proposalId,
+          input.ownerDid,
+          input.entryId,
+          input.actorSpiffeId,
+          input.idempotencyKey,
+          generation,
+          digest,
+          JSON.stringify(memory),
+          nowIso,
+          nowIso,
+        );
+      },
+    );
+    return { proposal, deduplicated };
   }
 
   findProposalByIdempotency(
@@ -609,9 +637,7 @@ export class PersistentMcpStagingStore {
   }
 
   listProposalsForOwner(ownerDid: string, options: { status?: StagedVerdictStatus } = {}): StagedMemoryProposal[] {
-    const rows = this.stmts.listProposals.all(ownerDid) as Array<Record<string, unknown>>;
-    const mapped = rows.map(mapProposalRow);
-    return options.status ? mapped.filter(p => p.status === options.status) : mapped;
+    return this.listForOwner(this.stmts.listProposals, mapProposalRow, ownerDid, options.status);
   }
 
   applyProposalVerdict(input: {
@@ -620,29 +646,29 @@ export class PersistentMcpStagingStore {
     verdict: 'confirmed' | 'dismissed';
     committedRecordId?: string;
   }): StagedMemoryProposal | undefined {
-    const row = this.stmts.selectProposalById.get(input.ownerDid, input.proposalId) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return undefined;
-    const current = mapProposalRow(row);
-    const nowIso = new Date(this.now()).toISOString();
-    const updatedMemory: MemoryRecord = {
-      ...current.memory,
-      status: input.verdict === 'confirmed' ? 'confirmed' : 'hidden',
-      updatedAt: nowIso,
-    };
-    this.stmts.updateProposalVerdict.run(
-      input.verdict,
-      input.committedRecordId ?? current.committedRecordId ?? null,
-      nowIso,
-      JSON.stringify(updatedMemory),
-      nowIso,
+    return this.applyVerdict(
+      this.stmts.selectProposalById,
+      mapProposalRow,
       input.ownerDid,
       input.proposalId,
+      input.committedRecordId,
+      (current, committedRecordId, nowIso) => {
+        const updatedMemory: MemoryRecord = {
+          ...current.memory,
+          status: input.verdict === 'confirmed' ? 'confirmed' : 'hidden',
+          updatedAt: nowIso,
+        };
+        this.stmts.updateProposalVerdict.run(
+          input.verdict,
+          committedRecordId,
+          nowIso,
+          JSON.stringify(updatedMemory),
+          nowIso,
+          input.ownerDid,
+          input.proposalId,
+        );
+      },
     );
-    this.changes.emit(input.ownerDid);
-    const nextRow = this.stmts.selectProposalById.get(input.ownerDid, input.proposalId) as Record<string, unknown>;
-    return mapProposalRow(nextRow);
   }
 
   stagePreparedDraft(input: {
@@ -656,60 +682,38 @@ export class PersistentMcpStagingStore {
     path: string;
     data: Record<string, unknown>;
   }): { draft: StagedPreparedDraft; deduplicated: boolean } {
-    const conflictMsg = 'This idempotencyKey was already used for a different record draft.';
     const digest =
       input.payloadDigest ??
       createHash('sha256')
         .update(canonicalJson({ protocol: input.protocol, path: input.path, data: input.data }))
         .digest('hex');
     const generation = input.grantGeneration ?? 0;
-
-    const outcome = this.runTx(() => {
-      const existingRow = this.stmts.selectDraftByKey.get(input.ownerDid, input.actorSpiffeId, input.idempotencyKey) as
-        | Record<string, unknown>
-        | undefined;
-      if (existingRow) {
-        assertStagedIdempotencyMatch(existingRow, digest, generation, conflictMsg);
-        return { draft: mapDraftRow(existingRow), deduplicated: true };
-      }
-
-      const draftId = `draft-${randomUUID()}`;
-      const nowIso = new Date(this.now()).toISOString();
-      const res = this.stmts.upsertDraft.run(
-        draftId,
-        input.ownerDid,
-        input.entryId,
-        input.actorSpiffeId,
-        input.idempotencyKey,
-        generation,
-        digest,
-        input.protocol,
-        input.path,
-        JSON.stringify(input.data),
-        nowIso,
-        nowIso,
-      );
-      const savedRow = this.stmts.selectDraftByKey.get(
-        input.ownerDid,
-        input.actorSpiffeId,
-        input.idempotencyKey,
-      ) as Record<string, unknown>;
-      if (res.changes === 0) {
-        assertStagedIdempotencyMatch(savedRow, digest, undefined, conflictMsg);
-      }
-      return {
-        draft: mapDraftRow(savedRow),
-        deduplicated: res.changes === 0,
-      };
-    });
-    if (!outcome.deduplicated) this.changes.emit(input.ownerDid);
-    return outcome;
+    const { item: draft, deduplicated } = this.stageIdempotentRow(
+      this.stmts.selectDraftByKey,
+      mapDraftRow,
+      { ...input, generation, digest },
+      'This idempotencyKey was already used for a different record draft.',
+      nowIso =>
+        this.stmts.upsertDraft.run(
+          `draft-${randomUUID()}`,
+          input.ownerDid,
+          input.entryId,
+          input.actorSpiffeId,
+          input.idempotencyKey,
+          generation,
+          digest,
+          input.protocol,
+          input.path,
+          JSON.stringify(input.data),
+          nowIso,
+          nowIso,
+        ),
+    );
+    return { draft, deduplicated };
   }
 
   listDraftsForOwner(ownerDid: string, options: { status?: StagedVerdictStatus } = {}): StagedPreparedDraft[] {
-    const rows = this.stmts.listDrafts.all(ownerDid) as Array<Record<string, unknown>>;
-    const mapped = rows.map(mapDraftRow);
-    return options.status ? mapped.filter(d => d.status === options.status) : mapped;
+    return this.listForOwner(this.stmts.listDrafts, mapDraftRow, ownerDid, options.status);
   }
 
   applyDraftVerdict(input: {
@@ -718,21 +722,23 @@ export class PersistentMcpStagingStore {
     verdict: 'confirmed' | 'dismissed';
     committedRecordId?: string;
   }): StagedPreparedDraft | undefined {
-    const row = this.stmts.selectDraftById.get(input.ownerDid, input.draftId) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    const current = mapDraftRow(row);
-    const nowIso = new Date(this.now()).toISOString();
-    this.stmts.updateDraftVerdict.run(
-      input.verdict,
-      input.committedRecordId ?? current.committedRecordId ?? null,
-      nowIso,
-      nowIso,
+    return this.applyVerdict(
+      this.stmts.selectDraftById,
+      mapDraftRow,
       input.ownerDid,
       input.draftId,
+      input.committedRecordId,
+      (_current, committedRecordId, nowIso) => {
+        this.stmts.updateDraftVerdict.run(
+          input.verdict,
+          committedRecordId,
+          nowIso,
+          nowIso,
+          input.ownerDid,
+          input.draftId,
+        );
+      },
     );
-    this.changes.emit(input.ownerDid);
-    const nextRow = this.stmts.selectDraftById.get(input.ownerDid, input.draftId) as Record<string, unknown>;
-    return mapDraftRow(nextRow);
   }
 
   recordTelemetryObservation(nowMs?: number, options: { markReset?: boolean; incompleteReason?: string } = {}): void {

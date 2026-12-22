@@ -15,6 +15,12 @@ import type { McpConnectedProfile } from '@briand/shared/profile-identity';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import { hybridRecallMemories } from '../../memory.js';
 import { memoryCitationUrl } from '../presentation.js';
+import { presentJobOutcome } from '../server/jobs.js';
+import {
+  buildModuleCapabilitiesSummary,
+  loadFilteredMemoriesWithCoverage,
+  readConnectedProfile,
+} from '../server/profile.js';
 import {
   DEFAULT_CATEGORY_BY_KIND,
   type McpServerContext,
@@ -67,7 +73,7 @@ async function verifyPredecessorRevision(
   entry: ConnectorRegistrationEntry,
   input: { supersedesId: string; kind: MemoryKind; slotKey?: string; expectedVersion?: string },
 ): Promise<string> {
-  const memState = await ctx.loadFilteredMemoriesWithCoverage(entry);
+  const memState = await loadFilteredMemoriesWithCoverage(ctx, entry);
   if (!memState.complete || !memState.dataAuthorized) {
     throw new MemoryMcpError(
       'Cannot verify the memory revision because memory or suppression coverage is incomplete.',
@@ -126,75 +132,73 @@ async function verifyPredecessorRevision(
   return computed.fingerprint;
 }
 
+function normalizeMemoryProposalFields(raw: Record<string, unknown>, fallbackConvExt?: string) {
+  const content = String(raw.content || '').trim();
+  const kind: MemoryKind = (MEMORY_KINDS as readonly string[]).includes(String(raw.kind))
+    ? (raw.kind as MemoryKind)
+    : 'fact';
+  const category: MemoryCategory = (MEMORY_CATEGORIES as readonly string[]).includes(String(raw.category))
+    ? (raw.category as MemoryCategory)
+    : DEFAULT_CATEGORY_BY_KIND[kind];
+  const evidence: MemoryEvidence[] = Array.isArray(raw.evidence)
+    ? (raw.evidence as MemoryEvidence[]).map(item => ({ ...item }))
+    : [];
+  const conversationExternalId =
+    typeof raw.conversationExternalId === 'string' && raw.conversationExternalId.trim()
+      ? raw.conversationExternalId.trim()
+      : fallbackConvExt;
+  if (conversationExternalId && !evidence.some(ev => ev.conversationId === conversationExternalId)) {
+    evidence.unshift({ conversationId: conversationExternalId });
+  }
+  const slotKey = normalizeSlotKey(raw.slotKey);
+  const supersedesId =
+    typeof raw.supersedesId === 'string' && raw.supersedesId.trim() ? raw.supersedesId.trim() : undefined;
+  const expectedVersion =
+    typeof raw.expectedVersion === 'string' && raw.expectedVersion.trim() ? raw.expectedVersion.trim() : undefined;
+  return {
+    content,
+    category,
+    kind,
+    ...(slotKey ? { slotKey } : {}),
+    ...(supersedesId ? { supersedesId } : {}),
+    ...(expectedVersion ? { expectedVersion } : {}),
+    evidence,
+    ...(conversationExternalId ? { conversationExternalId } : {}),
+  };
+}
+
 function parseMemoryProposalInput(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   args: Record<string, unknown>,
 ) {
-  if (args.conversation !== undefined) {
-    throw new MemoryMcpError(
-      'Embedded transcripts in memory_propose are not supported. Call conversation_sync first with explicit consent, then pass conversationExternalId.',
-      400,
-      'EMBEDDED_CONVERSATION_FORBIDDEN',
-    );
-  }
-  const content = String(args.content || '').trim();
+  const fields = normalizeMemoryProposalFields(args);
   const idempotencyKey = String(args.idempotencyKey || '').trim();
-  if (content.length < 5 || content.length > 1500 || !idempotencyKey || idempotencyKey.length > 240) {
-    throw new MemoryMcpError('Provide content (5-1500 chars) and an idempotencyKey.', 400);
-  }
-  const kind: MemoryKind = (MEMORY_KINDS as readonly string[]).includes(String(args.kind))
-    ? (args.kind as MemoryKind)
-    : 'fact';
-  if (!ctx.isMemoryScopeAllowed(entry, kind)) {
+  if (!ctx.isMemoryScopeAllowed(entry, fields.kind)) {
     throw new MemoryMcpError(
-      `Connector "${entry.clientId}" is not authorized for memory scope "${kind}".`,
+      `Connector "${entry.clientId}" is not authorized for memory scope "${fields.kind}".`,
       403,
       'FORBIDDEN_SCOPE',
     );
   }
-  const category: MemoryCategory = (MEMORY_CATEGORIES as readonly string[]).includes(String(args.category))
-    ? (args.category as MemoryCategory)
-    : DEFAULT_CATEGORY_BY_KIND[kind];
-  const evidence: MemoryEvidence[] = Array.isArray(args.evidence)
-    ? (args.evidence as MemoryEvidence[]).map(item => ({ ...item }))
-    : [];
-  const rawConvExt =
-    typeof args.conversationExternalId === 'string' && args.conversationExternalId.trim()
-      ? args.conversationExternalId.trim()
-      : undefined;
-  if (rawConvExt && rawConvExt.length > 160) {
+  if (fields.conversationExternalId && fields.conversationExternalId.length > 160) {
     throw new MemoryMcpError('conversationExternalId must be at most 160 characters.', 400);
   }
-  if (rawConvExt && ctx.options.background?.coordinator.jobs.isForgottenSource(entry.ownerDid, rawConvExt)) {
+  if (
+    fields.conversationExternalId &&
+    ctx.options.background?.coordinator.jobs.isForgottenSource(entry.ownerDid, fields.conversationExternalId)
+  ) {
     throw new MemoryMcpError(
       'This conversation was forgotten. Start a new conversation before saving new information.',
       410,
       'SOURCE_FORGOTTEN',
     );
   }
-  if (rawConvExt && !evidence.some(ev => ev.conversationId === rawConvExt)) {
-    evidence.unshift({ conversationId: rawConvExt });
-  }
-  const slotKey = normalizeSlotKey(args.slotKey);
-  const supersedesId =
-    typeof args.supersedesId === 'string' && args.supersedesId.trim() ? args.supersedesId.trim() : undefined;
-  const expectedVersion =
-    typeof args.expectedVersion === 'string' && args.expectedVersion.trim() ? args.expectedVersion.trim() : undefined;
-  if (expectedVersion && !supersedesId) {
+  if (fields.expectedVersion && !fields.supersedesId) {
     throw new MemoryMcpError('Provide supersedesId when passing expectedVersion.', 400);
   }
-  const payloadDigest = computeMemoryProposalDigest({
-    content,
-    category,
-    kind,
-    slotKey,
-    supersedesId,
-    expectedVersion,
-    evidence,
-    conversationExternalId: rawConvExt,
-  });
-  return { content, idempotencyKey, kind, category, evidence, slotKey, supersedesId, expectedVersion, payloadDigest };
+  const payloadDigest = computeMemoryProposalDigest(fields);
+  return { ...fields, idempotencyKey, payloadDigest };
 }
 
 async function prepareMemoryProposal(
@@ -293,7 +297,7 @@ async function commitPreparedMemoryProposal(
       ctx.backgroundKey(entry, prepared.idempotencyKey),
       ctx.origin(entry, effectiveScopes),
     );
-    return ctx.presentJobOutcome(job);
+    return presentJobOutcome(ctx, job);
   }
   const created = await ctx.options.store.createMemory(prepared.memoryInput, {
     idempotencyKey: prepared.idempotencyKey,
@@ -405,17 +409,14 @@ export const handleMemoryRecall: McpToolHandler = async (ctx, call, args) => {
   const { entry } = call;
   ctx.checkReadRateLimit(entry);
   const query = String(args.query || '').trim();
-  if (!query || query.length > 1000) {
-    throw new MemoryMcpError('Provide a recall query between 1 and 1000 characters.', 400);
-  }
   const mode = args.mode === 'history' || args.mode === 'search' ? args.mode : 'current';
   const limit = Math.max(1, Math.min(Number(args.limit || 8), 20));
   const requestedKinds = Array.isArray(args.kinds) ? new Set(args.kinds.map(String)) : undefined;
 
   const [memState, moduleCapabilities, profile] = await Promise.all([
-    ctx.loadFilteredMemoriesWithCoverage(entry),
-    ctx.buildModuleCapabilitiesSummary(entry),
-    ctx.readConnectedProfile(entry, { failOpen: true }),
+    loadFilteredMemoriesWithCoverage(ctx, entry),
+    buildModuleCapabilitiesSummary(ctx, entry),
+    readConnectedProfile(ctx, entry, { failOpen: true }),
   ]);
   const canIssueMemoryVersion = memState.complete && memState.dataAuthorized;
   const versionFor = async (m: MemoryRecord): Promise<string | undefined> => {
@@ -500,30 +501,7 @@ export const handleMemoryRecall: McpToolHandler = async (ctx, call, args) => {
 function canonicalizeBatchItems(rawItems: unknown[], convExt?: string) {
   return rawItems.map((rawItem, index) => {
     if (!isRecord(rawItem)) throw new MemoryMcpError(`items[${index}] must be an object.`, 400);
-    const content = String(rawItem.content || '').trim();
-    const kind: MemoryKind = (MEMORY_KINDS as readonly string[]).includes(String(rawItem.kind))
-      ? (rawItem.kind as MemoryKind)
-      : 'fact';
-    const category: MemoryCategory = (MEMORY_CATEGORIES as readonly string[]).includes(String(rawItem.category))
-      ? (rawItem.category as MemoryCategory)
-      : DEFAULT_CATEGORY_BY_KIND[kind];
-    const evidence: MemoryEvidence[] = Array.isArray(rawItem.evidence)
-      ? (rawItem.evidence as MemoryEvidence[]).map(item => ({ ...item }))
-      : [];
-    const itemConvExt =
-      typeof rawItem.conversationExternalId === 'string' && rawItem.conversationExternalId.trim()
-        ? rawItem.conversationExternalId.trim().slice(0, 200)
-        : convExt;
-    if (itemConvExt && !evidence.some(ev => ev.conversationId === itemConvExt)) {
-      evidence.unshift({ conversationId: itemConvExt });
-    }
-    const slotKey = normalizeSlotKey(rawItem.slotKey);
-    const supersedesId =
-      typeof rawItem.supersedesId === 'string' && rawItem.supersedesId.trim() ? rawItem.supersedesId.trim() : undefined;
-    const expectedVersion =
-      typeof rawItem.expectedVersion === 'string' && rawItem.expectedVersion.trim()
-        ? rawItem.expectedVersion.trim()
-        : undefined;
+    const fields = normalizeMemoryProposalFields(rawItem, convExt);
     const itemIdempotencyKey =
       typeof rawItem.idempotencyKey === 'string' && rawItem.idempotencyKey.trim()
         ? rawItem.idempotencyKey.trim()
@@ -532,15 +510,8 @@ function canonicalizeBatchItems(rawItems: unknown[], convExt?: string) {
       throw new MemoryMcpError(`items[${index}].idempotencyKey must be at most 240 characters.`, 400);
     }
     return {
-      content,
-      category,
-      kind,
-      ...(slotKey ? { slotKey } : {}),
-      ...(supersedesId ? { supersedesId } : {}),
-      ...(expectedVersion ? { expectedVersion } : {}),
+      ...fields,
       ...(itemIdempotencyKey ? { idempotencyKey: itemIdempotencyKey } : {}),
-      evidence,
-      ...(itemConvExt ? { conversationExternalId: itemConvExt } : {}),
     };
   });
 }
@@ -584,9 +555,6 @@ async function proposeMemoryBatch(
   effectiveScopes?: readonly string[],
 ): Promise<Record<string, unknown>> {
   const idempotencyKey = String(args.idempotencyKey || '').trim();
-  if (!idempotencyKey || idempotencyKey.length > 240 || rawItems.length < 1 || rawItems.length > 20) {
-    throw new MemoryMcpError('Provide 1-20 items and an idempotencyKey.', 400);
-  }
   const convExt =
     typeof args.conversationExternalId === 'string' && args.conversationExternalId.trim()
       ? args.conversationExternalId.trim().slice(0, 200)

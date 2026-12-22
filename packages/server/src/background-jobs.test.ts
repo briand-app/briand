@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { BackgroundJobLedger, JobLeaseLostError, type EnqueueJob } from './background-jobs.js';
 import { BackgroundJobRunner, JobWaitError } from './background-job-runner.js';
+import { until } from './test-support/background-workspace-harness.js';
 
 const secret = 'background-job-test-secret-at-least-32-bytes';
 const alice = 'did:jwk:alice-background';
@@ -29,13 +30,6 @@ async function fixture(now?: () => number) {
       await rm(dir, { recursive: true, force: true });
     },
   };
-}
-async function until(predicate: () => boolean, timeout = 3000): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (!predicate()) {
-    if (Date.now() >= deadline) throw new Error('Timed out waiting for background job.');
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
 }
 
 test('accepted jobs survive reopening, keep private content encrypted, and isolate owners and idempotency keys', async () => {

@@ -1,12 +1,13 @@
 import type { ModuleDefinition } from '@enbox/dwn-sdk-js';
 import { PreferencesDefinition, ProfileDefinition } from '@enbox/modules';
+import { PROTOCOL_CATALOG } from './protocol-catalog.js';
 import type { JsonSchema, ProtocolBundle } from './record-schema.js';
 
 export const PROFILE_PROTOCOL_URI = ProfileDefinition.module;
 export const PREFERENCES_PROTOCOL_URI = PreferencesDefinition.module;
 export const STOCKS_PROTOCOL_URI = 'https://enbox.id/modules/watchlist';
-export const WATCHLIST_BRIEFINGS_PROTOCOL_URI = 'https://enbox.id/modules/watchlist-briefings';
-export const IDENTITY_DOCUMENT_PROTOCOL_URI = 'https://enbox.id/modules/identity-document';
+const WATCHLIST_BRIEFINGS_PROTOCOL_URI = 'https://enbox.id/modules/watchlist-briefings';
+const IDENTITY_DOCUMENT_PROTOCOL_URI = 'https://enbox.id/modules/identity-document';
 export const TASKS_PROTOCOL_URI = 'https://enbox.id/protocols/tasks/v1';
 
 export interface StarterModulePack {
@@ -23,156 +24,6 @@ export interface StarterModulePack {
 }
 
 export const STARTER_MODULE_PACKS: readonly StarterModulePack[] = [
-  {
-    packId: ProfileDefinition.module,
-    slug: 'profile',
-    label: 'Identity Profile',
-    tagline: 'Your display name, bio, location, website, and social links.',
-    description: 'Your personal identity profile stored in your wallet.',
-    moduleUri: ProfileDefinition.module,
-    defaultPath: 'profile',
-    definition: ProfileDefinition as unknown as ModuleDefinition,
-    keywords: ['profile', 'name', 'displayname', 'bio', 'tagline', 'location', 'website', 'pronouns', 'identity'],
-    schemas: {
-      'https://identity.foundation/schemas/profile/profile': {
-        $schema: 'http://json-schema.org/draft-07/schema#',
-        $id: 'https://identity.foundation/schemas/profile/profile',
-        title: 'ProfileData',
-        description: 'Data shape for a profile record.',
-        type: 'object',
-        properties: {
-          displayName: {
-            type: 'string',
-            minLength: 1,
-            maxLength: 120,
-            description: 'The display name of the identity.',
-          },
-          bio: {
-            type: 'string',
-            maxLength: 1000,
-            description: 'An optional biography.',
-          },
-          tagline: {
-            type: 'string',
-            maxLength: 240,
-            description: 'An optional tagline.',
-          },
-          location: {
-            type: 'string',
-            maxLength: 160,
-            description: 'An optional location.',
-          },
-          website: {
-            type: 'string',
-            maxLength: 500,
-            description: 'An optional website URL.',
-          },
-          pronouns: {
-            type: 'string',
-            maxLength: 80,
-            description: 'Optional pronouns.',
-          },
-        },
-        required: ['displayName'],
-        additionalProperties: false,
-      },
-      'https://identity.foundation/schemas/profile/link': {
-        $schema: 'http://json-schema.org/draft-07/schema#',
-        $id: 'https://identity.foundation/schemas/profile/link',
-        title: 'LinkData',
-        description: 'Data shape for an external link record.',
-        type: 'object',
-        properties: {
-          url: { type: 'string', description: 'The URL of the link.' },
-          title: { type: 'string', description: 'The display title of the link.' },
-          icon: { type: 'string', description: 'An optional icon for the link.' },
-          sortOrder: { type: 'number', description: 'An optional sort order for display.' },
-        },
-        required: ['url', 'title'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    packId: PreferencesDefinition.module,
-    slug: 'preferences',
-    label: 'Preferences & Locale',
-    tagline: 'Your language, timezone, theme, and notification preferences.',
-    description: 'Your personal locale, timezone, theme, and notification settings.',
-    moduleUri: PreferencesDefinition.module,
-    defaultPath: 'locale',
-    definition: PreferencesDefinition as unknown as ModuleDefinition,
-    keywords: ['preferences', 'locale', 'timezone', 'language', 'region', 'theme', 'notification', 'privacy'],
-    schemas: {
-      'https://identity.foundation/schemas/preferences/locale': {
-        $schema: 'http://json-schema.org/draft-07/schema#',
-        $id: 'https://identity.foundation/schemas/preferences/locale',
-        title: 'LocaleData',
-        description: 'Data shape for locale preferences.',
-        type: 'object',
-        properties: {
-          language: { type: 'string', description: 'The preferred language (e.g. BCP 47 tag like en-US).' },
-          region: { type: 'string', description: 'An optional region code.' },
-          timezone: { type: 'string', description: 'An optional IANA timezone identifier (e.g. America/New_York).' },
-          dateFormat: { type: 'string', description: 'An optional date format string.' },
-          hourCycle: { type: 'string', enum: ['12h', '24h'], description: 'An optional hour cycle preference.' },
-        },
-        required: ['language'],
-        additionalProperties: false,
-      },
-      'https://identity.foundation/schemas/preferences/theme': {
-        $schema: 'http://json-schema.org/draft-07/schema#',
-        $id: 'https://identity.foundation/schemas/preferences/theme',
-        title: 'ThemeData',
-        description: 'Data shape for theme preferences.',
-        type: 'object',
-        properties: {
-          mode: { type: 'string', enum: ['light', 'dark', 'system'] },
-          accentColor: { type: 'string' },
-          fontSize: { type: 'string', enum: ['small', 'medium', 'large'] },
-        },
-        required: ['mode'],
-        additionalProperties: false,
-      },
-      'https://identity.foundation/schemas/preferences/privacy': {
-        $schema: 'http://json-schema.org/draft-07/schema#',
-        $id: 'https://identity.foundation/schemas/preferences/privacy',
-        title: 'PrivacyData',
-        description: 'Data shape for privacy preferences.',
-        type: 'object',
-        properties: {
-          cookieConsent: {
-            type: 'object',
-            properties: {
-              analytics: { type: 'boolean' },
-              marketing: { type: 'boolean' },
-              functional: { type: 'boolean' },
-            },
-            required: ['analytics', 'marketing', 'functional'],
-            additionalProperties: false,
-          },
-          shareUsageData: { type: 'boolean' },
-        },
-        required: ['cookieConsent', 'shareUsageData'],
-        additionalProperties: false,
-      },
-      'https://identity.foundation/schemas/preferences/notification': {
-        $schema: 'http://json-schema.org/draft-07/schema#',
-        $id: 'https://identity.foundation/schemas/preferences/notification',
-        title: 'NotificationData',
-        description: 'Data shape for notification preferences.',
-        type: 'object',
-        properties: {
-          channel: { type: 'string' },
-          enabled: { type: 'boolean' },
-          quietHoursStart: { type: 'string' },
-          quietHoursEnd: { type: 'string' },
-        },
-        required: ['channel', 'enabled'],
-        additionalProperties: false,
-      },
-    },
-  },
   {
     packId: STOCKS_PROTOCOL_URI,
     slug: 'stocks',
@@ -489,6 +340,46 @@ export const STARTER_MODULE_PACKS: readonly StarterModulePack[] = [
   },
 ];
 
+const CATALOG_STARTER_META: ReadonlyArray<{
+  moduleUri: string;
+  slug: string;
+  label: string;
+  tagline: string;
+  description: string;
+  defaultPath: string;
+  keywords: readonly string[];
+}> = [
+  {
+    moduleUri: PROFILE_PROTOCOL_URI,
+    slug: 'profile',
+    label: 'Identity Profile',
+    tagline: 'Your display name, bio, location, website, and social links.',
+    description: 'Your personal identity profile stored in your wallet.',
+    defaultPath: 'profile',
+    keywords: [
+      'profile',
+      'name',
+      'displayname',
+      'bio',
+      'tagline',
+      'location',
+      'website',
+      'pronouns',
+      'identity',
+      'https://enbox.id/protocols/profile/v1',
+    ],
+  },
+  {
+    moduleUri: PREFERENCES_PROTOCOL_URI,
+    slug: 'preferences',
+    label: 'Preferences & Locale',
+    tagline: 'Your language, timezone, theme, and notification preferences.',
+    description: 'Your personal locale, timezone, theme, and notification settings.',
+    defaultPath: 'locale',
+    keywords: ['preferences', 'locale', 'timezone', 'language', 'region', 'theme', 'notification', 'privacy'],
+  },
+];
+
 export function starterPackToBundle(pack: StarterModulePack): ProtocolBundle {
   return {
     id: pack.moduleUri,
@@ -503,7 +394,7 @@ export function starterPackToBundle(pack: StarterModulePack): ProtocolBundle {
 export function findStarterModulePack(query: string): StarterModulePack | undefined {
   const cleaned = query.trim().toLowerCase();
   if (!cleaned) return undefined;
-  return STARTER_MODULE_PACKS.find(
+  const legacy = STARTER_MODULE_PACKS.find(
     pack =>
       pack.moduleUri.toLowerCase() === cleaned ||
       pack.packId.toLowerCase() === cleaned ||
@@ -511,8 +402,31 @@ export function findStarterModulePack(query: string): StarterModulePack | undefi
       pack.defaultPath.toLowerCase() === cleaned ||
       pack.label.toLowerCase() === cleaned ||
       (pack.keywords ?? []).some(k => k.toLowerCase() === cleaned) ||
-      (cleaned === 'https://enbox.id/protocols/profile/v1' && pack.slug === 'profile') ||
       (cleaned === 'https://enbox.id/protocols/stocks/v1' && pack.slug === 'stocks') ||
       (cleaned === 'https://enbox.id/modules/tasks' && pack.slug === 'tasks'),
   );
+  if (legacy) return legacy;
+  const meta = CATALOG_STARTER_META.find(
+    entry =>
+      entry.moduleUri.toLowerCase() === cleaned ||
+      entry.slug === cleaned ||
+      entry.defaultPath === cleaned ||
+      entry.label.toLowerCase() === cleaned ||
+      entry.keywords.some(k => k === cleaned),
+  );
+  if (!meta) return undefined;
+  const bundle = PROTOCOL_CATALOG.find(item => item.definition.module === meta.moduleUri);
+  if (!bundle) return undefined;
+  return {
+    packId: meta.moduleUri,
+    slug: meta.slug,
+    label: meta.label,
+    tagline: meta.tagline,
+    description: meta.description,
+    moduleUri: meta.moduleUri,
+    defaultPath: meta.defaultPath,
+    definition: bundle.definition,
+    schemas: bundle.schemas,
+    keywords: meta.keywords,
+  };
 }

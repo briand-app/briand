@@ -1,5 +1,6 @@
 import type { DraftConditionalRule, DraftField, ModuleDraft } from './module-compiler.js';
 import { canonicalJson, isRecord } from './record-schema.js';
+import { isValidCalendarDate } from './record-temporal.js';
 
 type DraftType = ModuleDraft['types'][number];
 
@@ -143,15 +144,13 @@ const DEFAULT_OWNER_LOCAL_FIELDS = new Set([
   'pinned',
 ]);
 
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATETIME_OFFSET_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 
-function isValidCalendarDate(ymd: string): boolean {
-  if (!DATE_RE.test(ymd)) return false;
-  const [y, m, d] = ymd.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+function isValidIsoCalendarDate(ymd: string): boolean {
+  const match = DATE_RE.exec(ymd);
+  return !!match && isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]));
 }
 
 function isValidHttpsUrl(raw: string): boolean {
@@ -330,7 +329,7 @@ function normalizeScalarField(field: DraftField, raw: unknown, issues: Ingestion
         return undefined;
       }
       const trimmed = raw.trim();
-      if (!isValidCalendarDate(trimmed)) {
+      if (!isValidIsoCalendarDate(trimmed)) {
         issues.push({
           code: 'INVALID_FIELD_FORMAT',
           field: field.name,

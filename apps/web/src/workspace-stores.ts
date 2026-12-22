@@ -6,6 +6,7 @@ import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { backgroundApi, browserBackground } from './background-client';
 import { watchChanges } from './change-stream';
 import { browserData } from './enbox-client';
+import { errorCodeOf, errorText } from './error-text';
 
 interface ReceiptsState {
   ownerDid: string;
@@ -22,6 +23,7 @@ interface AppsState {
   accessRequired: boolean;
   loaded: boolean;
   error: string;
+  errorCode?: string;
 }
 
 type Listener = () => void;
@@ -191,7 +193,16 @@ function resetAppsCache(ownerDid?: string) {
   appsDirty = false;
   appsNeedsRevalidate = false;
   appsCache = ownerDid
-    ? { ownerDid, apps: [], suggestions: [], dismissedIds: [], accessRequired: false, loaded: false, error: '' }
+    ? {
+        ownerDid,
+        apps: [],
+        suggestions: [],
+        dismissedIds: [],
+        accessRequired: false,
+        loaded: false,
+        error: '',
+        errorCode: undefined,
+      }
     : undefined;
 }
 
@@ -244,6 +255,7 @@ export async function refreshSharedApps(
             accessRequired: data.accessRequired === true,
             loaded: true,
             error: '',
+            errorCode: undefined,
           };
           emitApps();
         } catch (err) {
@@ -257,7 +269,8 @@ export async function refreshSharedApps(
             dismissedIds: appsCache?.dismissedIds ?? [],
             accessRequired: appsCache?.accessRequired ?? false,
             loaded: true,
-            error: err instanceof Error ? err.message : 'Unable to load apps.',
+            error: errorText(err),
+            errorCode: errorCodeOf(err),
           };
           emitApps();
           if (!appsDirty) break;
@@ -307,6 +320,7 @@ export function useSharedApps(
   accessRequired: boolean;
   loaded: boolean;
   error: string;
+  errorCode?: string;
   refresh: () => void;
 } {
   const [, bump] = useState(0);
@@ -367,7 +381,16 @@ export function useSharedApps(
   }, [ownerDid]);
 
   if (!enabled || !ownerDid || appsCache?.ownerDid !== ownerDid) {
-    return { apps: [], suggestions: [], dismissedIds: [], accessRequired: false, loaded: false, error: '', refresh };
+    return {
+      apps: [],
+      suggestions: [],
+      dismissedIds: [],
+      accessRequired: false,
+      loaded: false,
+      error: '',
+      errorCode: undefined,
+      refresh,
+    };
   }
   return {
     apps: appsCache.apps,
@@ -376,6 +399,7 @@ export function useSharedApps(
     accessRequired: appsCache.accessRequired,
     loaded: appsCache.loaded,
     error: appsCache.error,
+    errorCode: appsCache.errorCode,
     refresh,
   };
 }

@@ -20,19 +20,11 @@ import { BackgroundJobRunner } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { until } from './test-support/background-workspace-harness.js';
 
 const BILLS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'bills')!;
 const BILLS_URI = BILLS_BUNDLE.definition.module;
 const FILES_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'files')!;
-
-const until = async (check: () => boolean, explain: () => string, timeoutMs = 30_000) => {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (check()) return;
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting: ${explain()}`);
-};
 
 test('Plan 17: opaque file selection links approved attachment/file without raw bytes in MCP args, checkpoints promotion, and rejects wrong-account/expired handles', async () => {
   const f = await createBackgroundDwnHarness();

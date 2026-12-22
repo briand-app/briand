@@ -115,19 +115,6 @@
   border: 1px solid var(--danger-line);
 }
 
-.inbox-taint-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  background: var(--warn-soft);
-  color: var(--warn-ink);
-  border: 1px solid var(--warn-line);
-}
-
 .inbox-card h3 {
   margin: 0;
   font-size: 14px;

@@ -5,11 +5,9 @@ import { WorkerFleetProtocol, WORKER_FLEET_PROTOCOL_URI } from '@briand/shared/w
 import { DataProtocol } from '@briand/shared/data-protocol';
 import { FLEET_TIERS, estimateMonthlyInfraCost, isFleetTierId } from '@briand/shared/fleet-tiers';
 import {
-  attestWorkloadSocket,
   buildCoordinatorSpiffeId,
   buildWorkerSpiffeId,
   STANDARD_CAPABILITIES,
-  type WorkloadRegistrationEntry,
 } from '@briand/shared/capability-contract';
 
 describe('U1: Generic Worker-Fleet & Worker-Node Protocols, SPIFFE/SPIRE Lineage, and Standard + User Capabilities', () => {
@@ -51,55 +49,14 @@ describe('U1: Generic Worker-Fleet & Worker-Node Protocols, SPIFFE/SPIRE Lineage
     assert.equal(FLEET_TIERS.pro.maxLots, 100);
   });
 
-  it('attests Worker sockets via SPIFFE/SPIRE cgroup selectors and SPIRE registration entries', () => {
+  it('builds SPIFFE IDs for coordinators and worker slots', () => {
     const ownerHash = createHash('sha256').update('did:dht:owner123').digest('hex');
     const workerDid = 'did:dht:worker03';
     const parentSpiffeId = buildCoordinatorSpiffeId(ownerHash, 'coordinator');
     const workerSpiffeId = buildWorkerSpiffeId(ownerHash, 3, workerDid);
 
-    const registrationEntry: WorkloadRegistrationEntry = {
-      entryId: 'spire-entry-lot-03',
-      ownerDid: 'did:dht:owner123',
-      parentSpiffeId,
-      spiffeId: workerSpiffeId,
-      slotIndex: 3,
-      workerDid,
-      selectors: {
-        cgroupPath: '/lots/slot-03',
-        slotIndex: 3,
-        workerDid,
-      },
-      allowedCapabilities: ['inference', 'sandbox-parser', 'validator', 'aggregator'],
-      allowedProtocols: ['https://briand.app/modules/briand/v1'],
-      defaultTtlSeconds: 300,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    const ok = attestWorkloadSocket(
-      { pid: 4120, uid: 1000, gid: 1000, cgroupPath: '0::/lots/slot-03/worker.scope' },
-      3,
-      ownerHash,
-      workerDid,
-      registrationEntry,
-    );
-    assert.equal(ok.attested, true);
-    assert.equal(ok.slotIndex, 3);
-    assert.equal(ok.spiffeId, workerSpiffeId);
-    assert.equal(ok.parentSpiffeId, parentSpiffeId);
-    assert.equal(ok.registrationEntryId, 'spire-entry-lot-03');
-
-    const wrongSlot = attestWorkloadSocket(
-      { pid: 4120, uid: 1000, gid: 1000, cgroupPath: '0::/lots/slot-04/worker.scope' },
-      3,
-      ownerHash,
-      workerDid,
-      registrationEntry,
-    );
-    assert.equal(wrongSlot.attested, false);
-    assert.match(wrongSlot.reason || '', /does not match expected lot selector/);
-
     assert.match(parentSpiffeId, /^spiffe:\/\/enbox\.id\/owner\/[a-f0-9]+\/coordinator\/coordinator$/);
+    assert.match(workerSpiffeId, /^spiffe:\/\/enbox\.id\/owner\/[a-f0-9]+\/lot\/3\/worker\/did%3Adht%3Aworker03$/);
   });
 
   it('defines the 6 Standard Capabilities', () => {

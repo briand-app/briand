@@ -1,8 +1,9 @@
+import { isSafeInlineImageMime } from './files-protocol.js';
+
 export const MAX_ATTACHMENTS = 4;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_BACKGROUND_ATTACHMENT_BYTES = 12 * 1024 * 1024;
 export const MAX_ATTACHMENTS_TOTAL_BYTES = 30 * 1024 * 1024;
-export const MAX_ATTACHMENT_TOTAL_BYTES = MAX_ATTACHMENTS_TOTAL_BYTES;
 export const MAX_ATTACHMENT_ANALYSIS_BYTES = 8 * 1024 * 1024;
 export const MAX_ATTACHMENT_TEXT_CHARS = 20_000;
 export const MAX_CODE_TEXT_ATTACHMENT_BYTES = 2 * 1024 * 1024;
@@ -128,8 +129,8 @@ export function validateBackgroundTextAttachment(
   if (normalized === 'text/x-markdown') return 'text/markdown';
   return undefined;
 }
-export function isImageAttachment(mimeType: string) {
-  return ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(attachmentMimeType(mimeType));
+export function isImageAttachment(mimeType: string): boolean {
+  return isSafeInlineImageMime(attachmentMimeType(mimeType));
 }
 export function isTextAttachment(mimeType: string, filename = '') {
   const mime = attachmentMimeType(mimeType);

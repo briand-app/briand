@@ -29,7 +29,7 @@ import {
 import type { MemoryDreamActionRecord, MemoryDreamTrace } from '@briand/shared/traces';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { EmptyState, PageHeader, PanelFallback, errorText } from '../shared/ui';
+import { EmptyState, PageHeader, PanelFallback, errorText, timeAgo } from '../shared/ui';
 
 export type MemoryFilterTab = 'all' | 'decisions' | 'preferences' | 'review';
 
@@ -60,18 +60,6 @@ export interface MemoryPanelProps {
   onForget: (memory: Memory) => void;
   onOpenConversation: (conversationId: string) => void;
   onMemoriesChanged?: () => void;
-}
-
-function formatRelativeTime(iso?: string): string {
-  if (!iso) return '';
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return '';
-  const diffMin = Math.round((Date.now() - ts) / 60_000);
-  if (diffMin < 1) return 'just now';
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.round(diffMin / 60);
-  if (diffHr < 48) return `${diffHr}h ago`;
-  return `${Math.round(diffHr / 24)}d ago`;
 }
 
 function formatUpcomingTime(iso?: string): string {
@@ -370,9 +358,7 @@ export default function MemoryPanel({
                         {!running && !dream.config.enabled && <span className="pill muted">Paused</span>}
                       </span>
                       <span className="dream-strip-meta">
-                        {lastRun
-                          ? `Last consolidated ${formatRelativeTime(lastRun)}`
-                          : `Every ${dream.config.intervalHours}h`}
+                        {lastRun ? `Last consolidated ${timeAgo(lastRun)}` : `Every ${dream.config.intervalHours}h`}
                         {nextRun ? ` · Next ${formatUpcomingTime(nextRun)}` : ''}
                         {dream.state?.lastSummary ? ` · ${dream.state.lastSummary}` : ''}
                       </span>
@@ -411,7 +397,7 @@ export default function MemoryPanel({
                         <article className="dream-entry" key={entry.traceId}>
                           <div className="dream-entry-head">
                             <strong>{entry.summary}</strong>
-                            <time>{formatRelativeTime(entry.createdAt)}</time>
+                            <time>{timeAgo(entry.createdAt)}</time>
                           </div>
                           <p className="dream-entry-stats">
                             {entry.conversationsScanned} chat{entry.conversationsScanned === 1 ? '' : 's'} ·{' '}

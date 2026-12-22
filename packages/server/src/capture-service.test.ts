@@ -1,27 +1,18 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import test from 'node:test';
 import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { findModule } from '@briand/shared/module-directory';
-import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
-import { BackgroundDwnStore } from './background-dwn-store.js';
-import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
-import { CaptureService, isExcerptSupported, parseGeneratedJson, type CaptureInput } from './capture-service.js';
+import { CaptureService, isExcerptSupported, parseGeneratedJson, type CaptureInput } from './capture/index.js';
+import { validateRecordReferences } from './capture/links.js';
 import { isExplicitUpdateRequest } from './record-requests.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-
-async function until(predicate: () => boolean | Promise<boolean>) {
-  const deadline = Date.now() + 15_000;
-  while (!(await predicate())) {
-    if (Date.now() > deadline) throw new Error('Capture job did not reach its expected state.');
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-}
+import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import {
+  createStubInference,
+  createWorkspaceTestEnv,
+  generateResult,
+  until,
+} from './test-support/background-workspace-harness.js';
 
 test('structured model output is read despite words after it or a dropped final bracket, and nothing else', () => {
   assert.deepEqual(parseGeneratedJson('```json\n{"a":1}\n```'), { a: 1 });
@@ -37,22 +28,13 @@ test('structured model output is read despite words after it or a dropped final 
   }
 });
 test('routine capture saves under consent, deduplicates across channels, and requires review for sensitive changes and edited drafts', async () => {
-  const f = await createBackgroundDwnHarness();
-  const dwn = new BackgroundDwnStore({
-    ownerDid: f.owner.did.uri,
-    path: join(f.dir, 'capture-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module =>
-      internalWorkspaceBundle(module) ?? (module === STOCKS_PROTOCOL_URI ? f.stockBundle : undefined),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'capture-jobs.sqlite'),
+  const env = await createWorkspaceTestEnv({
+    prefix: 'capture',
     secret: 'test-capture-encryption-key-at-least-32-bytes',
   });
-  const capture = new CaptureService({ data: async (_owner, op, context) => dwn.execute(op, context?.assertActive) });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  runner.register('capture.records', (input, context) => capture.run(input, context));
-  runner.register('capture.undo', (input, context) => capture.undo(input, context));
+  const { f, ledger, runner, workspace } = env;
+  const dwn = env.dwn!;
+  const capture = workspace.capture;
   const submit = (sourceId: string, data: Record<string, unknown>, text: string, source: 'site' | 'mcp' = 'site') => {
     const input: CaptureInput = {
       source,
@@ -273,39 +255,28 @@ test('routine capture saves under consent, deduplicates across channels, and req
       4,
     );
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('a newly recognized module opens review and can opt into routine saving while granting access', async () => {
-  const f = await createBackgroundDwnHarness({ canonicalStock: true });
-  const moduleUri = f.stockBundle.definition.module;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: f.owner.did.uri,
-    path: join(f.dir, 'new-module-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? (uri === moduleUri ? f.stockBundle : undefined),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'new-module-jobs.sqlite'),
-    secret: 'new-module-capture-test-encryption-secret',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   let authorized = false;
-  const capture = new CaptureService({
-    data: async (_owner, operation, context) => {
+  let moduleUri = '';
+  const env = await createWorkspaceTestEnv({
+    prefix: 'new-module',
+    canonicalStock: true,
+    executeBackgroundData: async (_owner, operation, options, fallback) => {
       if ('module' in operation && operation.module === moduleUri && !authorized)
         throw new Error('Module access has not been approved.');
-      const result = await dwn.execute(operation, context?.assertActive);
+      const result = (await fallback(operation, options)) as BackgroundDataResult;
       return operation.operation === 'status' && !authorized
         ? { ...result, modules: result.modules?.filter(uri => uri !== moduleUri) }
         : result;
     },
   });
-  runner.register('capture.records', (input, context) => capture.run(input, context));
+  const { f, ledger, runner, workspace } = env;
+  moduleUri = f.stockBundle.definition.module;
+  const capture = workspace.capture;
   const submit = (sourceId: string, symbol: string) =>
     ledger.enqueue({
       ownerDid: f.owner.did.uri,
@@ -345,30 +316,14 @@ test('a newly recognized module opens review and can opt into routine saving whi
     await until(() => ledger.get(f.owner.did.uri, next.id).status === 'succeeded');
     assert.equal((await capture.records(f.owner.did.uri, moduleUri, 'watchlist')).length, 2);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('a request with several records waits once, so the owner can review them together', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'batch-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module =>
-      internalWorkspaceBundle(module) ?? (module === STOCKS_PROTOCOL_URI ? f.stockBundle : undefined),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'batch-jobs.sqlite'),
-    secret: 'test-capture-encryption-key-at-least-32-bytes',
-  });
-  const capture = new CaptureService({ data: async (_owner, op, context) => dwn.execute(op, context?.assertActive) });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  runner.register('capture.records', (input, context) => capture.run(input, context));
+  const env = await createWorkspaceTestEnv({ prefix: 'batch' });
+  const { f, owner, ledger, runner, workspace } = env;
+  const capture = workspace.capture;
   try {
     await capture.upsertModule(
       owner,
@@ -437,44 +392,23 @@ test('a request with several records waits once, so the owner can review them to
       ['EXB', 6],
     ]);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('saving a request’s records survives one decision failing, and a request left fully decided is continued', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'decide-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module =>
-      internalWorkspaceBundle(module) ?? (module === STOCKS_PROTOCOL_URI ? f.stockBundle : undefined),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'decide-jobs.sqlite'),
-    secret: 'test-capture-encryption-key-at-least-32-bytes',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   // The wallet as the workspace reaches it, with a way to make one write fail and a count of writes in flight.
   let failReviewWrites = 0,
     writing = 0,
     mostAtOnce = 0,
     reads = 0;
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (
-      _owner: string,
-      op: BackgroundDataOperation,
-      options?: { assertActive?: () => void },
-    ) => {
+  const env = await createWorkspaceTestEnv({
+    prefix: 'decide',
+    workspace: { decidedGraceMs: 0 },
+    executeBackgroundData: async (_owner, op, options, fallback) => {
       const review = 'path' in op && op.path === 'review';
       if (review && op.operation === 'query') reads++;
-      if (!review || op.operation !== 'commit') return dwn.execute(op, options?.assertActive);
+      if (!review || op.operation !== 'commit') return fallback(op, options);
       if (failReviewWrites-- > 0)
         throw Object.assign(new Error('Briand’s worker for your account did not answer in time. Try again.'), {
           status: 504,
@@ -483,13 +417,13 @@ test('saving a request’s records survives one decision failing, and a request 
       mostAtOnce = Math.max(mostAtOnce, ++writing);
       try {
         await new Promise(resolve => setTimeout(resolve, 25));
-        return await dwn.execute(op, options?.assertActive);
+        return await fallback(op, options);
       } finally {
         writing--;
       }
     },
-  } as unknown as CloudCoordinator;
-  const workspace = new BackgroundWorkspace(coordinator, { decidedGraceMs: 0 });
+  });
+  const { f, owner, ledger, workspace } = env;
   const capture = workspace.capture;
   const holdings = (prefix: string) =>
     ['A', 'B', 'C', 'D', 'E'].map((letter, index) => ({
@@ -571,34 +505,18 @@ test('saving a request’s records survives one decision failing, and a request 
       ['FYA', 'FYB'],
     );
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('organizing a message files tickers as stocks inside the owner’s watchlist, never as watchlists of their own', async () => {
-  const f = await createBackgroundDwnHarness({ canonicalStock: true });
-  const owner = f.owner.did.uri,
-    watchlists = f.stockBundle.definition.module;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'nested-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module =>
-      internalWorkspaceBundle(module) ?? (module === watchlists ? f.stockBundle : undefined),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'nested-jobs.sqlite'),
-    secret: 'test-capture-encryption-key-at-least-32-bytes',
-  });
   const prompts: string[] = [];
+  let watchlists = '';
   // The extractor makes the mistake seen in production: one ticker filed as a watchlist named
   // after it, one stock with no parent, and a repeat of the same stock.
-  const inference = {
+  const inference = createStubInference({
     model: 'nested-test',
-    generate: async (input: { system: string; prompt: string }) => {
+    generate: async input => {
       prompts.push(input.prompt);
       const content = input.system.startsWith('Match')
         ? JSON.stringify({ modules: [watchlists] })
@@ -621,20 +539,14 @@ test('organizing a message files tickers as stocks inside the owner’s watchlis
               },
             ],
           });
-      return {
-        content,
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      };
+      return generateResult(content);
     },
-  };
-  const capture = new CaptureService({
-    data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
-    inference: inference as never,
   });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  runner.register('capture.records', (input, context) => capture.run(input, context));
+  const env = await createWorkspaceTestEnv({ prefix: 'nested', canonicalStock: true, inference });
+  const { f, owner, ledger, runner, workspace } = env;
+  const dwn = env.dwn!;
+  const capture = workspace.capture;
+  watchlists = f.stockBundle.definition.module;
   try {
     const list = await dwn.execute({
       operation: 'commit',
@@ -676,23 +588,14 @@ test('organizing a message files tickers as stocks inside the owner’s watchlis
     assert.deepEqual(stocks.map(record => record.data.symbol).sort(), ['GOOG', 'XYZ']);
     assert.ok(list.recordId);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('the Inbox lists come from memory: read once, then kept current by Briand’s own writes', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'listing-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module =>
-      internalWorkspaceBundle(module) ?? (module === STOCKS_PROTOCOL_URI ? f.stockBundle : undefined),
-  });
+  const env = await createWorkspaceTestEnv({ prefix: 'listing' });
+  const { owner } = env;
+  const dwn = env.dwn!;
   let queries = 0;
   const changed: string[] = [];
   let gate: Promise<void> | undefined;
@@ -772,30 +675,19 @@ test('the Inbox lists come from memory: read once, then kept current by Briand�
       ['op-1'],
     );
   } finally {
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('nested records extracted before module access is granted stage review with requiredAccess and link to My watchlist on resume', async () => {
-  const f = await createBackgroundDwnHarness({ canonicalStock: true });
-  const owner = f.owner.did.uri,
-    watchlists = f.stockBundle.definition.module;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'ungranted-nested.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module =>
-      internalWorkspaceBundle(module) ?? (module === watchlists ? f.stockBundle : undefined),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'ungranted-nested-jobs.sqlite'),
-    secret: 'test-capture-encryption-key-at-least-32-bytes',
-  });
+  const env = await createWorkspaceTestEnv({ prefix: 'ungranted-nested', canonicalStock: true });
+  const { f, owner, ledger, runner } = env;
+  const dwn = env.dwn!;
+  const watchlists = f.stockBundle.definition.module;
   let allowed = false;
-  const inference = {
+  const inference = createStubInference({
     model: 'nested-test',
-    generate: async (input: { system: string; purpose?: string }) => {
+    generate: async input => {
       assert.equal(input.purpose, 'capture');
       const content = input.system.startsWith('Match')
         ? JSON.stringify({ modules: [watchlists] })
@@ -817,14 +709,9 @@ test('nested records extracted before module access is granted stage review with
               },
             ],
           });
-      return {
-        content,
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      };
+      return generateResult(content);
     },
-  };
+  });
   const capture = new CaptureService({
     data: async (_owner, op, context) => {
       const result = await dwn.execute(op, context?.assertActive);
@@ -832,9 +719,8 @@ test('nested records extracted before module access is granted stage review with
         ? { ...result, modules: result.modules?.filter(uri => allowed || uri !== watchlists) }
         : result;
     },
-    inference: inference as never,
+    inference,
   });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   runner.register('capture.records', (input, context) => capture.run(input, context, { directRequest: true }));
   try {
     runner.start();
@@ -884,46 +770,28 @@ test('nested records extracted before module access is granted stage review with
     );
     assert.deepEqual(stocks.map(record => record.data.symbol).sort(), ['AAPL', 'NVDA']);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('extraction sends clock, timeZone, utterances, distinguish notes, examples and repairs Ajv failures once', async () => {
-  const f = await createBackgroundDwnHarness({ canonicalStock: true });
-  const owner = f.owner.did.uri;
+  const env = await createWorkspaceTestEnv({ prefix: 'repair-extract', canonicalStock: true });
+  const { f, owner, ledger, runner } = env;
+  const dwn = env.dwn!;
   const eventsBundle = findModule('events')!.bundle;
   const EVENTS = eventsBundle.definition.module;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'repair-extract-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'repair-extract-jobs.sqlite'),
-    secret: 'test-capture-repair-secret-at-least-32-bytes',
-  });
   const prompts: Array<{ system: string; prompt: string }> = [];
   let phase = 0;
-  const inference = {
+  const inference = createStubInference({
     model: 'repair-test',
-    generate: async (input: { system: string; prompt: string; purpose?: string }) => {
+    generate: async input => {
       prompts.push({ system: input.system, prompt: input.prompt });
       phase++;
-      if (phase === 1)
-        return {
-          content: JSON.stringify({ modules: [EVENTS] }),
-          reasoningDetails: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          finishReason: 'stop',
-        };
+      if (phase === 1) return generateResult(JSON.stringify({ modules: [EVENTS] }));
       if (phase === 2) {
         // Invalid status enum 'pending' instead of 'planned' triggers the 1-shot schema-repair pass.
-        return {
-          content: JSON.stringify({
+        return generateResult(
+          JSON.stringify({
             records: [
               {
                 module: EVENTS,
@@ -935,13 +803,10 @@ test('extraction sends clock, timeZone, utterances, distinguish notes, examples 
               },
             ],
           }),
-          reasoningDetails: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          finishReason: 'stop',
-        };
+        );
       }
-      return {
-        content: JSON.stringify({
+      return generateResult(
+        JSON.stringify({
           records: [
             {
               index: 0,
@@ -954,17 +819,13 @@ test('extraction sends clock, timeZone, utterances, distinguish notes, examples 
             },
           ],
         }),
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      };
+      );
     },
-  };
+  });
   const capture = new CaptureService({
     data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
-    inference: inference as never,
+    inference,
   });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   runner.register('capture.records', (input, context) => capture.run(input, context, { directRequest: true }));
   try {
     await f.approveModule(eventsBundle);
@@ -1000,10 +861,7 @@ test('extraction sends clock, timeZone, utterances, distinguish notes, examples 
     assert.equal(saved.length, 1);
     assert.equal(saved[0].data.state, 'planned');
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
@@ -1013,23 +871,13 @@ test('multi-parent nested capture attaches to an unambiguously named parent and 
   assert.equal(isExcerptSupported('Add electric bill for $140 due next Friday.', 'electric bill...next Friday'), true);
   assert.equal(isExcerptSupported('I have a golden dog', 'fabricated quote'), false);
 
-  const f = await createBackgroundDwnHarness({ canonicalStock: true });
-  const owner = f.owner.did.uri;
+  const env = await createWorkspaceTestEnv({ prefix: 'multi-parent', canonicalStock: true });
+  const { f, owner, ledger, runner } = env;
+  const dwn = env.dwn!;
   const WATCHLIST = f.stockBundle.definition.module;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'multi-parent-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module =>
-      internalWorkspaceBundle(module) ?? (module === WATCHLIST ? f.stockBundle : undefined),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'multi-parent-jobs.sqlite'),
-    secret: 'test-capture-multiparent-secret-32-bytes',
-  });
-  const inference = {
+  const inference = createStubInference({
     model: 'multiparent-test',
-    generate: async (input: { system: string }) => {
+    generate: async input => {
       const content = input.system.startsWith('Match')
         ? JSON.stringify({ modules: [WATCHLIST] })
         : JSON.stringify({
@@ -1044,19 +892,13 @@ test('multi-parent nested capture attaches to an unambiguously named parent and 
               },
             ],
           });
-      return {
-        content,
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      };
+      return generateResult(content);
     },
-  };
+  });
   const capture = new CaptureService({
     data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
-    inference: inference as never,
+    inference,
   });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   runner.register('capture.records', (input, context) => capture.run(input, context, { directRequest: true }));
   try {
     const tech = await dwn.execute({
@@ -1100,10 +942,7 @@ test('multi-parent nested capture attaches to an unambiguously named parent and 
     );
     assert.deepEqual(retireStocks, []);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
@@ -1127,19 +966,9 @@ test('isExplicitUpdateRequest recognizes explicit record update intents and igno
 });
 
 test('CaptureService batches multi-record safety checks into 1 call, honors preVetted, and persists before diffs and validationIssues on reviews', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'batch-safety-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module =>
-      internalWorkspaceBundle(module) ?? (module === STOCKS_PROTOCOL_URI ? f.stockBundle : undefined),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'batch-safety-jobs.sqlite'),
-    secret: 'batch-safety-secret-at-least-32-bytes',
-  });
+  const env = await createWorkspaceTestEnv({ prefix: 'batch-safety' });
+  const { f, owner, ledger, runner } = env;
+  const dwn = env.dwn!;
   const safetyCalls: Array<{ stage: string; content: unknown }> = [];
   const safety = {
     check: async (req: { stage: string; content: unknown }) => {
@@ -1158,7 +987,6 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
     data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
     safety: safety as never,
   });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   let preVettedFlag = false;
   runner.register('capture.records', (input, context) =>
     capture.run(input, context, { directRequest: true, preVetted: preVettedFlag }),
@@ -1289,32 +1117,27 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
       'validationIssues persisted on CaptureReview',
     );
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('O(1) exists check and validateRecordReferences verify real RecordReferences, reject fabricated IDs, and skip cross-tenant/unauthorized targets', async () => {
-  const f = await createBackgroundDwnHarness({ canonicalStock: true });
-  const owner = f.owner.did.uri;
-  const placesBundle = findModule('places')!.bundle;
-  const PLACES = placesBundle.definition.module;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'refcheck-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
-  });
-  const capture = new CaptureService({ data: async (_owner, op, context) => dwn.execute(op, context?.assertActive) });
+  const env = await createWorkspaceTestEnv({ prefix: 'refcheck', canonicalStock: true, approveModules: ['places'] });
+  const { owner } = env;
+  const dwn = env.dwn!;
+  const PLACES = findModule('places')!.bundle.definition.module;
+  const refHost = {
+    options: {
+      data: async (_owner: string, op: BackgroundDataOperation, context?: any) =>
+        dwn.execute(op, context?.assertActive),
+    },
+  };
   const fakeContext = {
     lease: { job: { id: 'job-ref', createdAt: new Date().toISOString() }, ownerDid: owner, generation: 1 },
     assertActive: () => {},
     checkpoint: () => {},
   } as any;
   try {
-    await f.approveModule(placesBundle);
     const saved = await dwn.execute({
       operation: 'commit',
       module: PLACES,
@@ -1342,7 +1165,8 @@ test('O(1) exists check and validateRecordReferences verify real RecordReference
     );
 
     // Valid owner-local RecordReference passes.
-    const validIssues = await capture.validateRecordReferences(
+    const validIssues = await validateRecordReferences(
+      refHost,
       owner,
       { title: 'Coffee chat', locationRef: { recordId: saved.recordId!, moduleUri: PLACES, modulePath: 'place' } },
       [PLACES],
@@ -1351,7 +1175,8 @@ test('O(1) exists check and validateRecordReferences verify real RecordReference
     assert.deepEqual(validIssues, []);
 
     // Fabricated RecordReference on an authorized module fails cleanly.
-    const invalidIssues = await capture.validateRecordReferences(
+    const invalidIssues = await validateRecordReferences(
+      refHost,
       owner,
       { title: 'Coffee chat', locationRef: { recordId: 'bafyreifake000', moduleUri: PLACES, modulePath: 'place' } },
       [PLACES],
@@ -1362,7 +1187,8 @@ test('O(1) exists check and validateRecordReferences verify real RecordReference
     assert.match(invalidIssues[0].message, /does not exist/);
 
     // Cross-tenant RecordReference and unauthorized module are skipped (never false-rejected).
-    const skippedIssues = await capture.validateRecordReferences(
+    const skippedIssues = await validateRecordReferences(
+      refHost,
       owner,
       {
         sharedRef: { recordId: 'bafyreiremote000', moduleUri: PLACES, tenantDid: 'did:jwk:someone-else' },
@@ -1373,7 +1199,6 @@ test('O(1) exists check and validateRecordReferences verify real RecordReference
     );
     assert.deepEqual(skippedIssues, []);
   } finally {
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });

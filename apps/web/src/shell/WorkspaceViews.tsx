@@ -1,14 +1,10 @@
 import { lazy, Suspense } from 'react';
 import { Search } from 'lucide-react';
-import type { BackgroundJob } from '@briand/shared/background-jobs';
-import type { Conversation, Memory, ModelRouting, ProtocolAction, SpeechVoiceOption } from '../api';
 import { CollectionApp } from '../apps/ContextApp';
-import { LocalSearchPanel } from './LocalSearchPanel';
-import type { IndexHit } from '../memory-index';
 import MemoryPanel from '../memory/MemoryPanel';
-import type { UserProfile } from '../profile-service';
 import { EmptyState, PanelFallback } from '../shared/ui';
-import type { PrimaryView, RemoteInboxCounts, WorkspaceView } from './types';
+import { LocalSearchPanel } from './LocalSearchPanel';
+import type { WorkspaceAppState } from './useWorkspaceApp';
 
 const ProtocolPanel = lazy(() => import('../data/ProtocolPanel'));
 const PersonalAppsPanel = lazy(() => import('../apps/PersonalAppsPanel'));
@@ -18,283 +14,174 @@ const InboxPanel = lazy(() => import('../inbox/InboxPanel'));
 const ConnectorPanel = lazy(() => import('../connectors/ConnectorPanel'));
 const SettingsPage = lazy(() => import('../settings/SettingsPage'));
 
-export interface WorkspaceViewsProps {
-  workspaceView: WorkspaceView;
-  activeView: PrimaryView;
-  initializing: boolean;
-  connected: boolean;
-  dataConnected: boolean;
-  dataReady: boolean;
-  needsRenewal: boolean;
-  tenantInactive: boolean;
-  ownerDid?: string;
-  delegateDid?: string;
-  grantExpiresAt?: string;
-  model?: string;
-  models?: Partial<ModelRouting>;
-  ttsReady?: boolean;
-  ttsVoices?: readonly SpeechVoiceOption[];
-  activeTtsVoice: string;
-  userProfile: UserProfile | null;
-  profileAvatarUrl?: string;
-  profileHeroUrl?: string;
-  busy: boolean;
-  memoryBusy: boolean;
-  loadingData: boolean;
-  dataSyncedForOwner: boolean;
-  conversations: Conversation[];
-  memories: Memory[];
-  memoriesToReview: Memory[];
-  jobs: BackgroundJob[];
-  remoteInboxTotal: number;
-  protocolRevision: number;
-  protocolAction: ProtocolAction | null;
-  dataEditorModule?: string;
-  focusedJobId?: string;
-  focusedReceiptId?: string;
-  focusedMemoryId?: string;
-  focusedReviewId?: string;
-  focusedModuleUri?: string;
-  focusedRecordId?: string;
-  focusedRecordPath?: string;
-  focusedRecordParent?: string;
-  onConnect: () => void;
-  onAuthorizeProtocol: (protocolId?: string) => void;
-  onCloseProtocolEditor: () => void;
-  onProtocolActionHandled: () => void;
-  onCatalogChanged: () => void;
-  onProtocolUpdateBlockedChange: (blocked: boolean) => void;
-  onSelectModuleUri: (uri?: string) => void;
-  onEditModule: (id?: string) => void;
-  onEditProfile: () => void;
-  onReloadJobs: () => void;
-  onOpenActivity: (jobId?: string) => void;
-  onNavigate: (view: PrimaryView) => void;
-  onSelectView: (view: WorkspaceView) => void;
-  onSelectConversation: (conversationId: string) => void;
-  onReportJobFailure: (job: BackgroundJob) => void;
-  onConfirmMemory: (memory: Memory, options?: { rethrow?: boolean }) => Promise<void>;
-  onHideMemory: (memory: Memory, options?: { rethrow?: boolean }) => Promise<void>;
-  onEditMemory: (memory: Memory) => void;
-  onForgetMemory: (memory: Memory) => void;
-  onRefreshData: () => void;
-  onOpenModuleFromInbox: (protocolIdOrUri?: string) => void;
-  onInboxPendingCountChange: (count: number, remoteCounts?: RemoteInboxCounts) => void;
-  onSelectMemory: (memoryId?: string) => void;
-  onOpenIndexedSource: (hit: IndexHit) => void;
-  onSelectTtsVoice: (voiceId: string) => void;
-  onPreviewTtsVoice?: (voiceId: string, signal: AbortSignal) => Promise<{ audio: ArrayBuffer; contentType: string }>;
-  onRenew: () => void;
-  onDisconnect: () => void;
-}
+export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
+  const { data, nav, session, chat, voice } = app;
+  if (nav.workspaceView === 'chat') return null;
 
-export function WorkspaceViews({
-  workspaceView,
-  activeView,
-  initializing,
-  connected,
-  dataConnected,
-  dataReady,
-  needsRenewal,
-  tenantInactive,
-  ownerDid,
-  delegateDid,
-  grantExpiresAt,
-  model,
-  models,
-  ttsReady,
-  ttsVoices,
-  activeTtsVoice,
-  userProfile,
-  profileAvatarUrl,
-  profileHeroUrl,
-  busy,
-  memoryBusy,
-  loadingData,
-  dataSyncedForOwner,
-  conversations,
-  memories,
-  memoriesToReview,
-  jobs,
-  remoteInboxTotal,
-  protocolRevision,
-  protocolAction,
-  dataEditorModule,
-  focusedJobId,
-  focusedReceiptId,
-  focusedMemoryId,
-  focusedReviewId,
-  focusedModuleUri,
-  focusedRecordId,
-  focusedRecordPath,
-  focusedRecordParent,
-  onConnect,
-  onAuthorizeProtocol,
-  onCloseProtocolEditor,
-  onProtocolActionHandled,
-  onCatalogChanged,
-  onProtocolUpdateBlockedChange,
-  onSelectModuleUri,
-  onEditModule,
-  onEditProfile,
-  onReloadJobs,
-  onOpenActivity,
-  onNavigate,
-  onSelectView,
-  onSelectConversation,
-  onReportJobFailure,
-  onConfirmMemory,
-  onHideMemory,
-  onEditMemory,
-  onForgetMemory,
-  onRefreshData,
-  onOpenModuleFromInbox,
-  onInboxPendingCountChange,
-  onSelectMemory,
-  onOpenIndexedSource,
-  onSelectTtsVoice,
-  onPreviewTtsVoice,
-  onRenew,
-  onDisconnect,
-}: WorkspaceViewsProps) {
-  if (workspaceView === 'chat') return null;
-
-  const dataOpen = activeView === 'data';
-  const appsOpen = activeView === 'apps';
-  const inboxOpen = activeView === 'activity';
+  const connected = !!session.status?.connected;
+  const ownerDid = session.browser.did;
+  const onConnect = () => void session.startConnection();
+  const onSelectConversation = (id: string) => void chat.selectConversation(id);
+  const onRefreshData = () => void data.refreshData();
 
   return (
     <div className="view-container">
-      {dataOpen && (
+      {nav.dataOpen && (
         <Suspense fallback={<PanelFallback label="Loading your data…" />}>
-          {dataEditorModule !== undefined || protocolAction ? (
+          {data.dataEditorModule !== undefined || data.protocolAction ? (
             <ProtocolPanel
               key={ownerDid || 'disconnected'}
-              active={dataOpen}
-              connected={dataConnected}
-              initialModuleId={dataEditorModule}
-              revision={protocolRevision}
-              action={protocolAction}
-              onAuthorize={onAuthorizeProtocol}
-              onBack={onCloseProtocolEditor}
-              onActionHandled={onProtocolActionHandled}
-              onCatalogChanged={async () => {
-                onCatalogChanged();
+              active={nav.dataOpen}
+              connected={session.dataConnected}
+              initialModuleId={data.dataEditorModule}
+              revision={data.protocolRevision}
+              action={data.protocolAction}
+              onAuthorize={protocolId => void session.startConnection(protocolId)}
+              onBack={data.clearDataEditor}
+              onActionHandled={() => {
+                data.setDataEditorModule('');
+                data.setProtocolAction(null);
               }}
-              onUpdateBlockedChange={onProtocolUpdateBlockedChange}
+              onCatalogChanged={async () => {
+                data.bumpProtocolRevision();
+              }}
+              onUpdateBlockedChange={session.setProtocolUpdateBlocked}
             />
           ) : (
             <DataDirectoryPanel
               key={ownerDid}
-              connected={dataConnected}
+              connected={session.dataConnected}
               ownerDid={ownerDid}
-              focusedModuleUri={focusedModuleUri}
-              focusedRecordId={focusedRecordId}
-              focusedRecordPath={focusedRecordPath}
-              focusedRecordParent={focusedRecordParent}
-              onSelectModuleUri={onSelectModuleUri}
+              focusedModuleUri={nav.focusedModuleUri}
+              focusedRecordId={nav.focusedRecordId}
+              focusedRecordPath={nav.focusedRecordPath}
+              focusedRecordParent={nav.focusedRecordParent}
+              onSelectModuleUri={uri => {
+                nav.setFocusedModuleUri(uri);
+                nav.setFocusedRecordId(undefined);
+                nav.setFocusedRecordPath(undefined);
+                nav.setFocusedRecordParent(undefined);
+              }}
               onConnect={onConnect}
               renderApp={module =>
                 ownerDid && (
-                  <CollectionApp key={module} owner={ownerDid} modules={[module]} jobs={jobs} reload={onReloadJobs} />
+                  <CollectionApp
+                    key={module}
+                    owner={ownerDid}
+                    modules={[module]}
+                    jobs={data.backgroundWork.jobs}
+                    reload={data.backgroundWork.reload}
+                  />
                 )
               }
-              onEditModule={onEditModule}
-              onEditProfile={onEditProfile}
-              revision={protocolRevision}
-              onCatalogChanged={onCatalogChanged}
+              onEditModule={id => data.setDataEditorModule(id ?? '')}
+              onEditProfile={() => session.setProfileWizardMode('edit')}
+              revision={data.protocolRevision}
+              onCatalogChanged={data.bumpProtocolRevision}
             />
           )}
         </Suspense>
       )}
 
-      {appsOpen && (
+      {nav.appsOpen && (
         <Suspense fallback={<PanelFallback label="Loading your apps…" />}>
           <PersonalAppsPanel
             key={ownerDid}
-            connected={dataConnected}
+            connected={session.dataConnected}
             ownerDid={ownerDid}
             onConnect={onConnect}
-            onActivity={() => onOpenActivity()}
-            onOpenSettings={() => onNavigate('settings')}
+            onActivity={() => nav.openActivity()}
+            onOpenSettings={() => nav.navigate('settings')}
           />
         </Suspense>
       )}
 
-      {inboxOpen && (
+      {nav.inboxOpen && (
         <Suspense fallback={<PanelFallback label="Loading your inbox…" />}>
           <BackgroundActivityPanel
-            key={`${ownerDid}:${focusedJobId ?? ''}:${focusedReceiptId ?? ''}`}
-            jobId={focusedJobId}
-            receiptId={focusedReceiptId}
-            initializing={initializing}
-            connected={dataConnected}
+            key={`${ownerDid}:${nav.focusedJobId ?? ''}:${nav.focusedReceiptId ?? ''}`}
+            jobId={nav.focusedJobId}
+            receiptId={nav.focusedReceiptId}
+            initializing={session.browser.phase === 'initializing'}
+            connected={session.dataConnected}
             ownerDid={ownerDid}
             onConnect={onConnect}
-            onBack={() => onOpenActivity()}
-            onApps={() => onSelectView('apps')}
-            onOpenSettings={() => onNavigate('settings')}
+            onBack={() => nav.openActivity()}
+            onApps={() => nav.setWorkspaceView('apps')}
+            onOpenSettings={() => nav.navigate('settings')}
             onConversation={onSelectConversation}
-            onReportFailure={onReportJobFailure}
-            memories={memoriesToReview}
-            onConfirmMemory={memory => onConfirmMemory(memory, { rethrow: true })}
-            onDismissMemory={memory => onHideMemory(memory, { rethrow: true })}
-            legacyOpen={workspaceView === 'inbox' || remoteInboxTotal > 0}
+            onReportFailure={job => void chat.reportJobFailure(job)}
+            memories={data.memoriesToReview}
+            onConfirmMemory={memory => data.confirmMemory(memory, { rethrow: true })}
+            onDismissMemory={memory => data.hideMemory(memory, { rethrow: true })}
+            legacyOpen={nav.workspaceView === 'inbox' || data.remoteInboxCounts.remoteTotal > 0}
             legacy={
               <InboxPanel
                 key={`inbox:${ownerDid || 'disconnected'}`}
-                active={inboxOpen}
-                connected={dataConnected}
+                active={nav.inboxOpen}
+                connected={session.dataConnected}
                 ownerDid={ownerDid}
                 onConnect={onConnect}
                 onMemorySaved={onRefreshData}
-                onOpenModule={onOpenModuleFromInbox}
-                onPendingCountChange={onInboxPendingCountChange}
+                onOpenModule={idOrUri => void data.openModuleFromInbox(idOrUri)}
+                onPendingCountChange={data.handleInboxPendingCountChange}
               />
             }
           />
         </Suspense>
       )}
 
-      {workspaceView === 'memory' && (
+      {nav.workspaceView === 'memory' && (
         <MemoryPanel
-          memories={memories}
-          conversations={conversations}
+          memories={data.memories}
+          conversations={data.conversations}
           connected={connected}
           ownerDid={ownerDid}
-          loading={loadingData || (connected && !dataSyncedForOwner)}
-          busy={busy}
-          memoryBusy={memoryBusy}
-          focusedMemoryId={focusedMemoryId}
-          focusedReviewId={focusedReviewId}
-          onSelectMemory={onSelectMemory}
+          loading={data.loadingData || (connected && !data.dataSyncedForOwner)}
+          busy={chat.busy}
+          memoryBusy={data.memoryBusy}
+          focusedMemoryId={nav.focusedMemoryId}
+          focusedReviewId={nav.focusedReviewId}
+          onSelectMemory={memoryId => {
+            nav.setFocusedMemoryId(memoryId);
+            nav.setFocusedReviewId(undefined);
+            const url = new URL(window.location.href);
+            url.searchParams.set('view', 'memory');
+            url.searchParams.delete('review');
+            if (memoryId) url.searchParams.set('memory', memoryId);
+            else url.searchParams.delete('memory');
+            nav.pushOrReplaceUrl(url, 'push');
+          }}
           onConnect={onConnect}
-          onConfirm={memory => onConfirmMemory(memory, { rethrow: true })}
-          onEdit={onEditMemory}
-          onHide={memory => void onHideMemory(memory)}
-          onForget={onForgetMemory}
+          onConfirm={memory => data.confirmMemory(memory, { rethrow: true })}
+          onEdit={memory => {
+            data.setEditingMemory(memory);
+            data.setEditText(memory.content);
+          }}
+          onHide={memory => void data.hideMemory(memory)}
+          onForget={memory => void data.forgetMemory(memory)}
           onOpenConversation={onSelectConversation}
           onMemoriesChanged={onRefreshData}
         />
       )}
 
-      {workspaceView === 'connections' && (
+      {nav.workspaceView === 'connections' && (
         <Suspense fallback={<PanelFallback label="Loading connected tools…" />}>
           <ConnectorPanel
             ownerDid={ownerDid}
             connected={connected}
-            memories={memories}
+            memories={data.memories}
             onConnect={onConnect}
-            onConfirmMemory={memory => void onConfirmMemory(memory)}
-            onDismissMemory={memory => void onHideMemory(memory)}
+            onConfirmMemory={memory => void data.confirmMemory(memory)}
+            onDismissMemory={memory => void data.hideMemory(memory)}
             onMemorySaved={onRefreshData}
           />
         </Suspense>
       )}
 
-      {workspaceView === 'search' &&
-        (ownerDid && dataReady ? (
-          <LocalSearchPanel key={ownerDid} ownerDid={ownerDid} onOpenSource={onOpenIndexedSource} />
+      {nav.workspaceView === 'search' &&
+        (ownerDid && session.dataReady ? (
+          <LocalSearchPanel key={ownerDid} ownerDid={ownerDid} onOpenSource={hit => void data.openIndexedSource(hit)} />
         ) : (
           <section className="page narrow" aria-label="Search your data">
             <EmptyState
@@ -302,7 +189,7 @@ export function WorkspaceViews({
               title="Connect your wallet to search"
               action={
                 <button className="button primary" onClick={onConnect}>
-                  {needsRenewal ? 'Renew access' : 'Connect wallet'}
+                  {session.needsRenewal ? 'Renew access' : 'Connect wallet'}
                 </button>
               }
             >
@@ -311,30 +198,30 @@ export function WorkspaceViews({
           </section>
         ))}
 
-      {workspaceView === 'settings' && (
+      {nav.workspaceView === 'settings' && (
         <Suspense fallback={<PanelFallback label="Loading settings…" />}>
           <SettingsPage
             connected={connected}
-            needsRenewal={needsRenewal}
-            tenantInactive={tenantInactive}
+            needsRenewal={session.needsRenewal}
+            tenantInactive={session.tenantInactive}
             ownerDid={ownerDid}
-            delegateDid={delegateDid}
-            grantExpiresAt={grantExpiresAt}
-            model={model}
-            models={models}
-            busy={busy}
-            profile={userProfile}
-            avatarUrl={profileAvatarUrl}
-            heroUrl={profileHeroUrl}
-            ttsReady={ttsReady}
-            ttsVoices={ttsVoices}
-            ttsVoice={activeTtsVoice}
-            onSelectTtsVoice={onSelectTtsVoice}
-            onPreviewTtsVoice={onPreviewTtsVoice}
-            onEditProfile={onEditProfile}
+            delegateDid={session.browser.delegateDid}
+            grantExpiresAt={session.status?.grantExpiresAt}
+            model={session.status?.model}
+            models={session.status?.models}
+            busy={chat.busy}
+            profile={session.userProfile}
+            avatarUrl={session.profileAvatarUrl}
+            heroUrl={session.profileHeroUrl}
+            ttsReady={session.status?.ttsReady}
+            ttsVoices={session.status?.ttsVoices}
+            ttsVoice={voice.activeTtsVoice}
+            onSelectTtsVoice={voice.selectTtsVoice}
+            onPreviewTtsVoice={session.status?.ttsReady ? voice.previewTtsVoice : undefined}
+            onEditProfile={() => session.setProfileWizardMode('edit')}
             onConnect={onConnect}
-            onRenew={onRenew}
-            onDisconnect={onDisconnect}
+            onRenew={() => void session.renewBrowser()}
+            onDisconnect={() => void session.disconnect()}
           />
         </Suspense>
       )}

@@ -108,7 +108,6 @@ export class RemoteMcpBridgeRegistry {
       this.telemetryTimer.unref?.();
     }
     this.sessionPool = new DelegatedDwnSessionPool({
-      sealer: oauthIssuer.sealer,
       defaultDwnEndpoints: poolOptions?.defaultDwnEndpoints,
       production: oauthIssuer.production,
       didResolver: poolOptions?.didResolver,

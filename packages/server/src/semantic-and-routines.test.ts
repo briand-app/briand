@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
-import { createECDH, createPublicKey, randomBytes, verify as cryptoVerify } from 'node:crypto';
+import {
+  createDecipheriv,
+  createECDH,
+  createPublicKey,
+  hkdfSync,
+  randomBytes,
+  verify as cryptoVerify,
+} from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,13 +25,7 @@ import { computeNextRoutineRunMs } from '@briand/shared/routines';
 import { MemorySemanticIndex } from './memory-embeddings.js';
 import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
-import {
-  buildVapidAuthorizationHeader,
-  decryptWebPushPayload,
-  encryptWebPushPayload,
-  resolveVapidKeys,
-  WebPushService,
-} from './web-push.js';
+import { buildVapidAuthorizationHeader, encryptWebPushPayload, resolveVapidKeys, WebPushService } from './web-push.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { RoutineService } from './routine-service.js';
@@ -39,6 +40,35 @@ import { GuardedInferenceProvider } from './policy.js';
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 const BOOKMARKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'bookmarks')!.definition.module;
 const SECRET = Buffer.from('briand-semantic-routines-test-secret-32-bytes!!');
+
+function decryptWebPushPayload(body: Buffer, uaPrivateKey: Buffer, subscriberAuth: string): Buffer {
+  if (body.byteLength < 21 + 65 + 17) throw new Error('Truncated aes128gcm payload.');
+  const salt = body.subarray(0, 16);
+  const idlen = body.readUInt8(20);
+  if (idlen !== 65) throw new Error('Unexpected key id length.');
+  const asPublic = body.subarray(21, 21 + idlen);
+  const encrypted = body.subarray(21 + idlen);
+  const tag = encrypted.subarray(encrypted.byteLength - 16);
+  const ct = encrypted.subarray(0, encrypted.byteLength - 16);
+
+  const uaEcdh = createECDH('prime256v1');
+  uaEcdh.setPrivateKey(uaPrivateKey);
+  const uaPublic = uaEcdh.getPublicKey();
+  const sharedSecret = uaEcdh.computeSecret(asPublic);
+  const authSecret = Buffer.from(subscriberAuth, 'base64url');
+  const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0', 'ascii'), uaPublic, asPublic]);
+  const ikm = Buffer.from(hkdfSync('sha256', sharedSecret, authSecret, keyInfo, 32));
+  const cek = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0', 'ascii'), 16));
+  const nonce = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0', 'ascii'), 12));
+
+  const decipher = createDecipheriv('aes-128-gcm', cek, nonce);
+  decipher.setAuthTag(tag);
+  const padded = Buffer.concat([decipher.update(ct), decipher.final()]);
+  let end = padded.byteLength - 1;
+  while (end >= 0 && padded[end] === 0) end -= 1;
+  if (end < 0 || padded[end] !== 0x02) throw new Error('Invalid aes128gcm delimiter.');
+  return padded.subarray(0, end);
+}
 
 test('#2: summarizeRecordForEmbedding, fuseRecordRankings, rankItems, and entity linking', async () => {
   // Secret scrubbing & Files metadata handling

@@ -5,6 +5,13 @@ import { isRecord } from '@briand/shared/record-schema';
 import type { BackgroundWorkspace } from '../../background-workspace.js';
 import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
 import {
+  getJobForConnector,
+  presentAppJob,
+  presentJobOutcome,
+  requiredScopeForJob,
+  waitForJob,
+} from '../server/jobs.js';
+import {
   type McpServerContext,
   type McpToolCallContext,
   type McpToolHandler,
@@ -33,26 +40,12 @@ function retryFailedJob(
   job: BackgroundJob,
   args: Record<string, unknown>,
 ): Record<string, unknown> {
-  if (args.userConfirmed !== true) {
-    throw new MemoryMcpError(
-      'Retry requires explicit user confirmation (userConfirmed: true).',
-      400,
-      'USER_CONFIRMATION_REQUIRED',
-    );
-  }
-  const expectedAttempt =
-    typeof args.expectedAttempt === 'number' && Number.isInteger(args.expectedAttempt) ? args.expectedAttempt : 0;
-  const retryKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : '';
-  if (expectedAttempt < 1 || !retryKey || retryKey.length > 240) {
-    throw new MemoryMcpError(
-      'Provide expectedAttempt (>= 1) and a stable idempotencyKey when retrying a failed job.',
-      400,
-    );
-  }
-  const presented = ctx.presentAppJob(job);
+  const expectedAttempt = args.expectedAttempt as number;
+  const retryKey = String(args.idempotencyKey).trim();
+  const presented = presentAppJob(ctx, job);
   const target = presented.status !== 'failed' && presented.publicationJob ? presented.publicationJob : job;
   if (call.effectiveScopes !== undefined) {
-    const targetReq = ctx.requiredScopeForJob(target);
+    const targetReq = requiredScopeForJob(target);
     if (targetReq && !scopeAllowsRequirement(call.effectiveScopes, targetReq)) {
       const challengeScope = requiredScopeHeaderValue(targetReq);
       throw new MemoryMcpError(
@@ -70,7 +63,7 @@ function retryFailedJob(
   if (!replayed) workspace.coordinator.jobRunner.tick();
   const refreshed = workspace.coordinator.jobs.get(call.entry.ownerDid, job.id);
   return {
-    ...ctx.presentJobOutcome(refreshed),
+    ...presentJobOutcome(ctx, refreshed),
     ...(replayed ? { replayed: true } : { retried: true }),
   };
 }
@@ -112,7 +105,7 @@ async function answerJobQuestion(
     ...(expectedQuestion !== undefined ? { expectedQuestion } : {}),
   });
   workspace.coordinator.jobRunner.tick();
-  return ctx.presentJobOutcome(resumed);
+  return presentJobOutcome(ctx, resumed);
 }
 
 async function presentCompletedRecordsRead(
@@ -126,7 +119,7 @@ async function presentCompletedRecordsRead(
     ctx.origin(call.entry, call.effectiveScopes),
     (job.result as Record<string, unknown>).readRequest,
   );
-  return ctx.presentJobOutcome(job, result as Record<string, unknown>);
+  return presentJobOutcome(ctx, job, result as Record<string, unknown>);
 }
 
 async function enrichMemoryProposeOutcome(
@@ -185,11 +178,11 @@ async function inspectJobStatus(
   if (job.kind === 'records.read' && job.status === 'succeeded' && isRecord(job.result)) {
     return presentCompletedRecordsRead(ctx, workspace, call, job);
   }
-  const waited = await ctx.waitForJob(call.entry, job, Number(args.waitSeconds) || 0, call.signal);
+  const waited = await waitForJob(ctx, call.entry, job, Number(args.waitSeconds) || 0, call.signal);
   if (waited.kind === 'records.read' && waited.status === 'succeeded' && isRecord(waited.result)) {
     return presentCompletedRecordsRead(ctx, workspace, call, waited);
   }
-  const outcome = ctx.presentJobOutcome(waited);
+  const outcome = presentJobOutcome(ctx, waited);
   if (waited.kind === 'memory.propose' && waited.status === 'succeeded' && typeof outcome.memoryId === 'string') {
     return enrichMemoryProposeOutcome(ctx, workspace, call.entry.ownerDid, outcome, outcome.memoryId);
   }
@@ -202,25 +195,13 @@ function makeJobToolHandler(name: JobToolName): McpToolHandler {
     if (!workspace) throw new MemoryMcpError('Background jobs are unavailable.', 503);
     ctx.checkReadRateLimit(call.entry);
     const respondAction = resolveRespondAction(name, args);
-    if (
-      respondAction === 'answer' &&
-      call.effectiveScopes !== undefined &&
-      !call.effectiveScopes.includes('apps:manage')
-    ) {
-      throw new MemoryMcpError(
-        formatInsufficientScopeMessage('apps:manage', call.effectiveScopes, 'Answering app-builder clarifications'),
-        403,
-        'INSUFFICIENT_SCOPE',
-        'apps:manage',
-      );
-    }
-    const job = ctx.getJobForConnector(call.entry, String(args.jobId ?? ''), call.effectiveScopes, name);
+    const job = getJobForConnector(ctx, call.entry, String(args.jobId ?? ''), call.effectiveScopes, name);
     if (respondAction === 'retry') return retryFailedJob(ctx, workspace, call, job, args);
     if (respondAction === 'answer') return answerJobQuestion(ctx, workspace, call, job, args);
     if (respondAction === 'cancel') {
-      const target = ctx.presentAppJob(job).publicationJob ?? job;
+      const target = presentAppJob(ctx, job).publicationJob ?? job;
       workspace.coordinator.jobRunner.cancel(call.entry.ownerDid, target.id);
-      return ctx.presentJobOutcome(workspace.coordinator.jobs.get(call.entry.ownerDid, job.id));
+      return presentJobOutcome(ctx, workspace.coordinator.jobs.get(call.entry.ownerDid, job.id));
     }
     return inspectJobStatus(ctx, workspace, call, job, args);
   };

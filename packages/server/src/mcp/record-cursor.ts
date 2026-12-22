@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import { canonicalJson } from '@briand/shared/record-schema';
+import { MemoryMcpError } from './server/types.js';
 
 /**
  * Returns true for collaborative CRDT delta paths (Notebook `notebook/page/delta`
@@ -91,6 +92,25 @@ export class OpaqueCursorStore<TState> {
     }
     if (entry.bindingDigest !== expectedBindingDigest) return undefined;
     return entry.state;
+  }
+
+  resolveOpaqueOrOffsetCursor(
+    rawCursor: string | undefined,
+    expectedBindingDigest: string,
+    accept?: (state: TState) => boolean,
+  ): { state?: TState; legacyOffset: number } {
+    if (!rawCursor) return { legacyOffset: 0 };
+    if (this.isOpaque(rawCursor)) {
+      const state = this.resolve(rawCursor, expectedBindingDigest);
+      if (!state || (accept && !accept(state))) {
+        throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
+      }
+      return { state, legacyOffset: 0 };
+    }
+    if (isLegacyOffsetCursor(rawCursor)) {
+      return { legacyOffset: Math.min(Number(rawCursor), 10_000) };
+    }
+    throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
   }
 
   clear(): void {

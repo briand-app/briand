@@ -18,7 +18,6 @@ import {
   createMemoryStorage,
   fromBase64Url,
   getSavedMintChangeCredits,
-  hasOnboardingStorageSplit,
   migrateOnboardingTokensToOwner,
   planBriandAllocation,
   toBase64Url,
@@ -174,7 +173,7 @@ describe('Wave 4 consumer hardening', () => {
       storage,
       fetchFn: mint.fetchFn,
     });
-    assert.equal(hasOnboardingStorageSplit(storage), true);
+    assert.equal(storage.getItem('briand:onboarding-storage-split:v1') !== null, true);
     assert.equal(mint.getMintCalls(), 1);
     assert.equal(countMintTokenCredits(first.tokens, mint.config), 20);
     assert.equal(first.remainingCredits, 84);
@@ -193,7 +192,7 @@ describe('Wave 4 consumer hardening', () => {
     const migrated = migrateOnboardingTokensToOwner('did:dht:wave4owner', storage);
     assert.ok(migrated > 0);
     // Unclaimed popup split must remain preserved until explicitly claimed or reclaimed so storage credits are never silently dropped.
-    assert.equal(hasOnboardingStorageSplit(storage), true);
+    assert.equal(storage.getItem('briand:onboarding-storage-split:v1') !== null, true);
     assert.equal(getSavedMintChangeCredits('did:dht:wave4owner', mint.config, storage), 84);
     assert.ok(
       planBriandAllocation(getSavedMintChangeCredits('did:dht:wave4owner', mint.config, storage), 'starter')
@@ -208,7 +207,7 @@ describe('Wave 4 consumer hardening', () => {
     >;
     storage.setItem('briand:onboarding-storage-split:v1', JSON.stringify({ ...rawSplit, openerClaimed: true }));
     migrateOnboardingTokensToOwner('did:dht:wave4owner', storage);
-    assert.equal(hasOnboardingStorageSplit(storage), false);
+    assert.equal(storage.getItem('briand:onboarding-storage-split:v1') !== null, false);
   });
 
   it('classifies transient workspace connect errors without retrying entitlement, auth, or cancellation failures', () => {

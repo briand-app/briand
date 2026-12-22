@@ -4,7 +4,7 @@ import { sha256Hex } from '@briand/shared/capability-contract';
 import { MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { ArrowLeft, ArrowRight, Check, LoaderCircle, Sparkles } from 'lucide-react';
-import AppDialog from '../shared/AppDialog';
+import { Modal } from '../shared/ui';
 import { useAppAb } from '../app-ab';
 import { browserBackground } from '../background-client';
 import type { AppDraft } from '../chat/types';
@@ -251,12 +251,13 @@ export default function AppCreator({
   }
 
   return (
-    <AppDialog
+    <Modal
+      workspace
       title={dialogTitle}
       subtitle={dialogSubtitle}
       closeLabel="Close app form"
       className="app-creator"
-      busy={busy}
+      closeDisabled={busy}
       onClose={onClose}
     >
       <form
@@ -416,6 +417,6 @@ export default function AppCreator({
           </footer>
         </div>
       </form>
-    </AppDialog>
+    </Modal>
   );
 }

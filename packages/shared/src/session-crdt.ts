@@ -2,6 +2,7 @@ import type { CollabDoc, DurableDeltaMeta } from '@enbox/crdt';
 import { createYjs1Doc } from '@enbox/crdt/yjs1';
 import type * as Y from 'yjs';
 import { attachmentRecordIds } from './attachments';
+import { isValidSessionIdentifier as identifier } from './session-protocol.js';
 
 export interface SessionConversation {
   id: string;
@@ -35,8 +36,6 @@ export interface SessionSnapshot {
   messages: SessionMessageRef[];
   deletedMessageIds: string[];
 }
-const identifier = (value: unknown): value is string =>
-  typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value);
 const titleText = (value: string) => value.trim().slice(0, 120);
 const compare = (a: SessionMessageRef, b: SessionMessageRef) =>
   a.createdAt.localeCompare(b.createdAt) || a.logicalId.localeCompare(b.logicalId);

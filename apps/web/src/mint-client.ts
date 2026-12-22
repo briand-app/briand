@@ -1,8 +1,11 @@
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import type { AccountEntitlementOverview } from '@briand/shared/account-overview';
+import { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
 import type { RedeemEntitlementsResponse } from './api';
 import { withBrowserLock } from './browser-lock';
 import { DEFAULT_WALLET_URL } from './wallet-config';
+
+export { fromBase64Url, toBase64Url };
 
 const rawMintEnv =
   typeof import.meta !== 'undefined' &&
@@ -168,26 +171,21 @@ function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
-export function toBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+function mergeTokenLists(
+  base: readonly BlindToken[],
+  incoming: readonly BlindToken[],
+): { merged: BlindToken[]; added: number } {
+  const seen = new Set(base.map(t => `${t.kid}:${t.msg}`));
+  const merged = [...base];
+  let added = 0;
+  for (const token of incoming) {
+    const id = `${token.kid}:${token.msg}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    merged.push(token);
+    added += 1;
   }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-export function fromBase64Url(input: string): Uint8Array {
-  if (typeof input !== 'string' || !/^[A-Za-z0-9_-]*$/.test(input) || input.length % 4 === 1) {
-    throw new Error('Invalid blind token encoding.');
-  }
-  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
-  const binary = atob(padded);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
+  return { merged, added };
 }
 
 export function parseKeyId(kid: string): { kid: string; aud: string; unit: string; epoch: string } | null {
@@ -705,10 +703,6 @@ function readOnboardingStorageSplit(storage: StorageLike): OnboardingStorageSpli
   }
 }
 
-export function hasOnboardingStorageSplit(storage?: StorageLike): boolean {
-  return readOnboardingStorageSplit(resolveStorage(storage)) !== null;
-}
-
 export function hasUnboundOnboardingStorageSplit(storage?: StorageLike): boolean {
   const split = readOnboardingStorageSplit(resolveStorage(storage));
   return Boolean(split && !split.boundOwnerDid);
@@ -960,6 +954,36 @@ export async function clearUnresolvedPendingBriandTokens(
   });
 }
 
+async function redeemPendingBatchOnGateway(params: {
+  ownerDid: string;
+  tokens: readonly BlindToken[];
+  batchId: string;
+  pendingKey: string;
+  storage: StorageLike;
+  nowMs: number;
+  redeemOnGateway: (blindTokens: readonly BlindToken[]) => Promise<RedeemEntitlementsResponse>;
+}): Promise<RedeemEntitlementsResponse> {
+  try {
+    const result = await params.redeemOnGateway(params.tokens);
+    writeTokenList(params.pendingKey, [], params.storage);
+    clearPendingBriandMeta(params.ownerDid, params.storage);
+    return result;
+  } catch (err) {
+    if (isTokenAlreadySpentError(err)) {
+      // Retain pending tokens rather than silently discarding or pretending confirmation.
+      throw new PendingCreditsAmbiguousError(undefined, params.batchId);
+    }
+    if (
+      isTokenExpiredError(err) ||
+      (isUnknownKeyError(err) &&
+        hasRecordedExpiredPendingToken(params.ownerDid, params.tokens, params.batchId, params.storage, params.nowMs))
+    ) {
+      throw new PendingCreditsExpiredError(undefined, params.batchId);
+    }
+    throw err;
+  }
+}
+
 export async function retryPendingBriandTokens(params: {
   ownerDid: string;
   redeemOnGateway: (blindTokens: readonly BlindToken[]) => Promise<RedeemEntitlementsResponse>;
@@ -971,27 +995,15 @@ export async function retryPendingBriandTokens(params: {
     const pendingKey = `${PENDING_BRIAND_PREFIX}${params.ownerDid}`;
     const pending = readTokenList(pendingKey, storage);
     if (pending.length === 0) return null;
-    const batchId = computePendingBriandBatchId(pending);
-    const nowMs = (params.now ?? Date.now)();
-
-    try {
-      const result = await params.redeemOnGateway(pending);
-      writeTokenList(pendingKey, [], storage);
-      clearPendingBriandMeta(params.ownerDid, storage);
-      return result;
-    } catch (err) {
-      if (isTokenAlreadySpentError(err)) {
-        // Retain pending tokens rather than silently discarding or pretending confirmation.
-        throw new PendingCreditsAmbiguousError(undefined, batchId);
-      }
-      if (
-        isTokenExpiredError(err) ||
-        (isUnknownKeyError(err) && hasRecordedExpiredPendingToken(params.ownerDid, pending, batchId, storage, nowMs))
-      ) {
-        throw new PendingCreditsExpiredError(undefined, batchId);
-      }
-      throw err;
-    }
+    return redeemPendingBatchOnGateway({
+      ownerDid: params.ownerDid,
+      tokens: pending,
+      batchId: computePendingBriandBatchId(pending),
+      pendingKey,
+      storage,
+      nowMs: (params.now ?? Date.now)(),
+      redeemOnGateway: params.redeemOnGateway,
+    });
   });
 }
 
@@ -1082,46 +1094,30 @@ export async function redeemInviteForBriand(params: {
     // Apply delta against the latest owner change list rather than overwriting from a stale snapshot.
     const spentIds = new Set(batch.selected.map(t => `${t.kid}:${t.msg}`));
     const latestChange = readTokenList(changeKey, storage).filter(t => !spentIds.has(`${t.kid}:${t.msg}`));
-    const nextSeen = new Set(latestChange.map(t => `${t.kid}:${t.msg}`));
-    const nextSavedChange = [...latestChange];
-    for (const token of exchanged.change) {
-      const id = `${token.kid}:${token.msg}`;
-      if (nextSeen.has(id)) continue;
-      nextSeen.add(id);
-      nextSavedChange.push(token);
-    }
+    const { merged: nextSavedChange } = mergeTokenLists(latestChange, exchanged.change);
     writeTokenList(changeKey, nextSavedChange, storage);
     writeTokenList(pendingKey, exchanged.tokens, storage);
     const pendingBatchId = computePendingBriandBatchId(exchanged.tokens);
     writePendingBriandMeta(params.ownerDid, pendingBatchId, exchanged.tokens, config, storage);
 
-    try {
-      const response = await params.redeemOnGateway(exchanged.tokens);
-      writeTokenList(pendingKey, [], storage);
-      clearPendingBriandMeta(params.ownerDid, storage);
-      return {
-        applied: true,
-        claimedCredits,
-        vmDaysAdded: plan.vmDaysAdded,
-        llmUsdAdded: plan.llmUsdAdded,
-        changeCredits: countMintTokenCredits(nextSavedChange, config),
-        redeemed: response.redeemed,
-        status: response.status,
-      };
-    } catch (err) {
-      if (isTokenAlreadySpentError(err)) {
-        // Retain pending tokens rather than silently discarding or pretending confirmation.
-        throw new PendingCreditsAmbiguousError(undefined, pendingBatchId);
-      }
-      if (
-        isTokenExpiredError(err) ||
-        (isUnknownKeyError(err) &&
-          hasRecordedExpiredPendingToken(params.ownerDid, exchanged.tokens, pendingBatchId, storage, Date.now()))
-      ) {
-        throw new PendingCreditsExpiredError(undefined, pendingBatchId);
-      }
-      throw err;
-    }
+    const response = await redeemPendingBatchOnGateway({
+      ownerDid: params.ownerDid,
+      tokens: exchanged.tokens,
+      batchId: pendingBatchId,
+      pendingKey,
+      storage,
+      nowMs: Date.now(),
+      redeemOnGateway: params.redeemOnGateway,
+    });
+    return {
+      applied: true,
+      claimedCredits,
+      vmDaysAdded: plan.vmDaysAdded,
+      llmUsdAdded: plan.llmUsdAdded,
+      changeCredits: countMintTokenCredits(nextSavedChange, config),
+      redeemed: response.redeemed,
+      status: response.status,
+    };
   });
 }
 
@@ -1242,20 +1238,10 @@ export function migrateOnboardingTokensToOwner(ownerDid: string, storage?: Stora
   const onboarding = readTokenList(ONBOARDING_MINT_TOKENS_KEY, resolved);
   if (onboarding.length === 0) return 0;
   const changeKey = `${MINT_CHANGE_PREFIX}${ownerDid}`;
-  const existing = readTokenList(changeKey, resolved);
-  const seen = new Set(existing.map(t => `${t.kid}:${t.msg}`));
-  const merged = [...existing];
-  let migrated = 0;
-  for (const token of onboarding) {
-    const id = `${token.kid}:${token.msg}`;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    merged.push(token);
-    migrated += 1;
-  }
+  const { merged, added } = mergeTokenLists(readTokenList(changeKey, resolved), onboarding);
   writeTokenList(changeKey, merged, resolved);
   writeTokenList(ONBOARDING_MINT_TOKENS_KEY, [], resolved);
-  return migrated;
+  return added;
 }
 
 function selectExactTokenSubset(
@@ -1658,33 +1644,25 @@ export interface ReclaimOnboardingSplitResult {
 
 function mergeTokensIntoOwnerChange(ownerDid: string, tokens: readonly BlindToken[], storage: StorageLike): void {
   const changeKey = `${MINT_CHANGE_PREFIX}${ownerDid}`;
-  const existing = readTokenList(changeKey, storage);
-  const seen = new Set(existing.map(t => `${t.kid}:${t.msg}`));
-  const merged = [...existing];
-  for (const token of tokens) {
-    const id = `${token.kid}:${token.msg}`;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    merged.push(token);
-  }
+  const { merged } = mergeTokenLists(readTokenList(changeKey, storage), tokens);
   writeTokenList(changeKey, merged, storage);
 }
 
-async function reclaimUnusedOnboardingStorageSplitUnlocked(params?: {
+async function reclaimUnusedOnboardingStorageSplitUnlocked(params: {
+  ownerDid: string;
   storage?: StorageLike;
   fetchFn?: typeof fetch;
-  ownerDid?: string;
 }): Promise<ReclaimOnboardingSplitResult> {
-  const storage = resolveStorage(params?.storage);
-  const fetchFn = params?.fetchFn ?? fetch;
-  const ownerDid = params?.ownerDid;
+  const storage = resolveStorage(params.storage);
+  const fetchFn = params.fetchFn ?? fetch;
+  const ownerDid = params.ownerDid;
   const handoff = readOnboardingStorageHandoff(storage);
   const split = readOnboardingStorageSplit(storage);
 
   // Enforce binding across BOTH handoff and split before any transition:
   // a bound split/handoff can only be reconciled by its bound owner (never anonymously or by another DID).
   const boundOwner = handoff?.boundOwnerDid ?? split?.boundOwnerDid;
-  if (boundOwner && (!ownerDid || boundOwner !== ownerDid)) {
+  if (boundOwner && boundOwner !== ownerDid) {
     return {
       found: false,
       reclaimed: false,
@@ -1704,7 +1682,6 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params?: {
   }
 
   const bindUnresolvedOwner = () => {
-    if (!ownerDid) return;
     if (!handoff.boundOwnerDid) {
       storage.setItem(
         ONBOARDING_HANDOFF_KEY,
@@ -1755,26 +1732,11 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params?: {
   if (found && reclaimed) {
     let restoredCredits = 0;
     if (split && !split.openerClaimed) {
-      if (ownerDid) {
-        // Caller already holds `onboarding` -> `owner` locks in strict order before sending DELETE,
-        // so persist recovered credits directly before clearing recovery records (zero nested lock).
-        mergeTokensIntoOwnerChange(ownerDid, split.tokens, storage);
-        storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
-        storage.removeItem(ONBOARDING_HANDOFF_KEY);
-      } else {
-        const existingPool = getOnboardingMintTokens(storage);
-        const seen = new Set(existingPool.map(t => `${t.kid}:${t.msg}`));
-        const merged = [...existingPool];
-        for (const token of split.tokens) {
-          const key = `${token.kid}:${token.msg}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          merged.push(token);
-        }
-        setOnboardingMintTokens(merged, storage);
-        storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
-        storage.removeItem(ONBOARDING_HANDOFF_KEY);
-      }
+      // Caller already holds `onboarding` -> `owner` locks in strict order before sending DELETE,
+      // so persist recovered credits directly before clearing recovery records (zero nested lock).
+      mergeTokensIntoOwnerChange(ownerDid, split.tokens, storage);
+      storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
+      storage.removeItem(ONBOARDING_HANDOFF_KEY);
       try {
         const config = await fetchMintConfig(split.mintUrl, fetchFn);
         restoredCredits = countMintTokenCredits(split.tokens, config);
@@ -1790,23 +1752,6 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params?: {
   // A missing gateway entry alone (found === false, e.g. gateway restart or expiry) cannot settle a claim.
   bindUnresolvedOwner();
   return { found: false, reclaimed: false, claimed: false, unresolved: true, restoredCredits: 0 };
-}
-
-export async function reclaimUnusedOnboardingStorageSplit(params?: {
-  storage?: StorageLike;
-  fetchFn?: typeof fetch;
-  ownerDid?: string;
-}): Promise<ReclaimOnboardingSplitResult> {
-  return withMintStorageLock('enbox-mint:onboarding', async () => {
-    if (params?.ownerDid) {
-      // Acquire owner lock BEFORE issuing the remote DELETE so a tab cannot reclaim remotely
-      // and then close while waiting behind another tab's owner exchange lock.
-      return withMintStorageLock(`enbox-mint:${params.ownerDid}`, () =>
-        reclaimUnusedOnboardingStorageSplitUnlocked(params),
-      );
-    }
-    return reclaimUnusedOnboardingStorageSplitUnlocked(params);
-  });
 }
 
 export async function reconcileAndMigrateOnboardingTokens(params: {

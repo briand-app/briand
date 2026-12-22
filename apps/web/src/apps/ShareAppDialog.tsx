@@ -1,11 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, QrCode, Sparkles, Wallet } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import AppDialog from '../shared/AppDialog';
-import { buildShareAppUrls, type ShareAppMode, type ShareAppUrls } from '../share-app-urls';
+import { copyTextToClipboard } from '../format';
+import { Modal } from '../shared/ui';
+import { buildShareAppUrls, type ShareAppMode } from '../share-app-urls';
 import './apps.css';
 
-export { buildShareAppUrls, type ShareAppMode, type ShareAppUrls };
+export { buildShareAppUrls };
 
 export interface ShareAppDialogProps {
   ownerDid: string;
@@ -66,18 +67,15 @@ export default function ShareAppDialog({
 
   const handleCopy = async () => {
     setManualCopyHint(false);
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        throw new Error('Clipboard API unavailable');
-      }
-      await navigator.clipboard.writeText(activeUrl);
+    const ok = await copyTextToClipboard(activeUrl, { fallbackExecCommand: false });
+    if (ok) {
       setCopied(true);
       if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
         copyTimerRef.current = undefined;
         setCopied(false);
       }, 2000);
-    } catch {
+    } else {
       setCopied(false);
       setManualCopyHint(true);
       urlInputRef.current?.focus();
@@ -86,7 +84,8 @@ export default function ShareAppDialog({
   };
 
   return (
-    <AppDialog
+    <Modal
+      workspace
       title={dialogTitle}
       subtitle={`Hosted at ${urls.hostname}`}
       closeLabel="Close share dialog"
@@ -188,6 +187,6 @@ export default function ShareAppDialog({
           </p>
         )}
       </div>
-    </AppDialog>
+    </Modal>
   );
 }

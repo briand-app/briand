@@ -10,6 +10,13 @@ import { BackgroundJobRunner } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import {
+  createStubInference,
+  generateResult,
+  inferenceResult,
+  until,
+} from './test-support/background-workspace-harness.js';
+import { startHttpServer } from './test-support/http-test-harness.js';
 import { DwnPermissionGrant } from '@enbox/agent';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
@@ -19,13 +26,6 @@ import { MemoryMcpServer } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 
-const until = async (read: () => boolean, message: () => string) => {
-  const deadline = Date.now() + 25_000;
-  while (!read()) {
-    if (Date.now() > deadline) assert.fail(message());
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-};
 test('wallet-approved MCP saves and live reads share the site’s DWN, preserve connector scope and resume over HTTP', async () => {
   const f = await createBackgroundDwnHarness({ startWithoutStock: true, canonicalStock: true });
   const taskBundle = PROTOCOL_CATALOG.find(bundle => bundle.id === 'tasks')!;
@@ -67,23 +67,15 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     oauthIssuer: issuer,
     didResolver: f.harness.agent.did,
     dwnRpcClient: f.rpc,
-    inference: {
+    inference: createStubInference({
       model: 'fixture',
-      generate: async () => ({
-        content: '{"modules":[]}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
       run: async () => {
         throw new Error('No app model needed for this test.');
       },
-    },
+    }),
   });
   const workspace: BackgroundWorkspace = app.locals.backgroundWorkspace;
-  const http = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => http.once('listening', resolve));
-  const base = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+  const { baseUrl: base, close: closeServer } = await startHttpServer(app);
   const jsonPost = (url: string, body: unknown, token?: string, extraHeaders?: Record<string, string>) =>
     fetch(url, {
       method: 'POST',
@@ -667,9 +659,8 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     assert.ok(discover.result.supportedVersions.includes('2026-07-28'));
     assert.equal(discover.result.resultType, 'complete');
   } finally {
-    await new Promise<void>(resolve => http.close(() => resolve()));
+    await closeServer();
     await runner.close();
-    app.locals.closeInference();
     issuer.close();
     ledger.close();
     dwn.close();
@@ -863,48 +854,39 @@ test('MCP app_build surfaces workflow_unverified publication hold and MCP app_pu
         throw new Error('Publisher must never run for MCP held version.');
       },
     },
-    inference: {
+    inference: createStubInference({
       model: 'fixture-planner',
-      run: async () => ({
-        content: JSON.stringify({
-          name: 'Task Board',
-          description: 'Manage your tasks cleanly.',
-          workflow: {
-            outcome: 'View tasks',
-            interactions: [
-              { description: 'View tasks', uses: [{ module: TASKS_PROTOCOL_URI, path: 'task', operation: 'read' }] },
-            ],
-          },
-          verificationChecks: [
-            {
-              id: 'check-missing-tab',
-              description: 'Open timeline',
-              steps: [{ action: 'click', target: 'Timeline' }],
-              expect: [{ kind: 'dom_changed' }],
+      run: async () =>
+        inferenceResult(
+          JSON.stringify({
+            name: 'Task Board',
+            description: 'Manage your tasks cleanly.',
+            workflow: {
+              outcome: 'View tasks',
+              interactions: [
+                { description: 'View tasks', uses: [{ module: TASKS_PROTOCOL_URI, path: 'task', operation: 'read' }] },
+              ],
             },
-          ],
-          dataSources: [],
-        }),
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        subagents: [],
-        model: 'fixture-planner',
-        durationMs: 1,
-        generationIds: [],
-        finishReason: 'stop',
-        toolRuns: [],
-        actions: [],
-      }),
-      generate: async () => ({
-        content: JSON.stringify({
-          tsx: 'export default function App(){ return <main>Tasks</main>; }',
-          css: 'main{padding:16px;}',
-        }),
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
-    },
+            verificationChecks: [
+              {
+                id: 'check-missing-tab',
+                description: 'Open timeline',
+                steps: [{ action: 'click', target: 'Timeline' }],
+                expect: [{ kind: 'dom_changed' }],
+              },
+            ],
+            dataSources: [],
+          }),
+          { model: 'fixture-planner' },
+        ),
+      generate: async () =>
+        generateResult(
+          JSON.stringify({
+            tsx: 'export default function App(){ return <main>Tasks</main>; }',
+            css: 'main{padding:16px;}',
+          }),
+        ),
+    }),
   });
   const workspace: BackgroundWorkspace = app.locals.backgroundWorkspace;
   try {

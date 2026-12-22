@@ -7,7 +7,7 @@ import { createBackgroundDwnHarness } from './test-support/background-dwn-harnes
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
-import { CaptureService } from './capture-service.js';
+import { CaptureService } from './capture/index.js';
 import { MAX_SINGLE_TRACE_BYTES, writeTrace, writeTraceBestEffort } from './trace-writer.js';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 

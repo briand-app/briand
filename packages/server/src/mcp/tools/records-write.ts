@@ -5,11 +5,13 @@ import { captureDescriptors } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord, type ProtocolBundle, validRecordParent } from '@briand/shared/record-schema';
 import { BackgroundJobError } from '../../background-jobs.js';
-import { type CaptureInput, MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES } from '../../capture-service.js';
+import { type CaptureInput, MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES } from '../../capture/index.js';
 import { completeDateTimes, knownTimeZone } from '../../record-repair.js';
 import { watchlistCandidates } from '../../record-requests.js';
 import { validateImportedSchema } from '../../schema-validation.js';
 import { schemaProblems } from '../presentation.js';
+import { presentJobOutcome } from '../server/jobs.js';
+import { directoryBundles, directoryModule } from '../server/profile.js';
 import { type McpServerContext, type McpToolHandler, MemoryMcpError, parentContext } from '../server/types.js';
 import {
   assertNotNotebookCollaborativeEdit,
@@ -65,7 +67,7 @@ function tryReplayRecordPrepareJob(
   const existingCands = Array.isArray(existingInput.candidates) ? existingInput.candidates : [];
   const firstCand = isRecord(existingCands[0]) ? existingCands[0] : undefined;
   return {
-    ...ctx.presentJobOutcome(existingJob),
+    ...presentJobOutcome(ctx, existingJob),
     ...(singleRow && typeof firstCand?.module === 'string' && typeof firstCand?.path === 'string'
       ? { protocol: firstCand.module, path: firstCand.path }
       : {}),
@@ -205,7 +207,7 @@ async function buildExplicitParentCandidate(
     return;
   }
   const parentBundle =
-    parentModule === bundle.definition.module ? bundle : await ctx.directoryModule(entry, parentModule);
+    parentModule === bundle.definition.module ? bundle : await directoryModule(ctx, entry, parentModule);
   const parentTarget = captureDescriptors(parentBundle).find(item => item.path === expectedParent.path);
   if (!parentTarget?.schema) {
     problems.push(`${prefix}: parent path "${expectedParent.path}" cannot be created directly.`);
@@ -332,7 +334,7 @@ async function planRecordRowCandidate(
   },
 ): Promise<void> {
   const { row, index, totalRows, problems } = params;
-  const bundle = await ctx.directoryModule(entry, row.protocol);
+  const bundle = await directoryModule(ctx, entry, row.protocol);
   const paths = captureDescriptors(bundle);
   if (!paths.length) {
     throw new MemoryMcpError(
@@ -454,7 +456,7 @@ async function submitRecordRequest(
   );
   const single = new Set(planned.map(row => row.module)).size === 1;
   return {
-    ...ctx.presentJobOutcome(job),
+    ...presentJobOutcome(ctx, job),
     ...(single ? { protocol: planned[0].module, path: planned[0].path } : {}),
   };
 }
@@ -512,7 +514,7 @@ export const handleRecordPrepare: McpToolHandler = async (ctx, call, args) => {
   if (!data || !idempotencyKey) {
     throw new MemoryMcpError('Provide data object and idempotencyKey.', 400);
   }
-  const listedBundle = (await ctx.directoryBundles(entry)).find(bundle => bundle.definition.module === protocol);
+  const listedBundle = (await directoryBundles(ctx, entry)).find(bundle => bundle.definition.module === protocol);
   if (listedBundle && !captureDescriptors(listedBundle).some(item => item.path === path)) {
     throw new MemoryMcpError(
       listedBundle.workflow || 'Choose an allowed capture path.',
@@ -545,7 +547,7 @@ async function installModuleBackground(
   if (Array.isArray(args.records) && args.records.length) {
     return submitRecordRequest(ctx, entry, protocol, args, true, effectiveScopes);
   }
-  const bundle = await ctx.directoryModule(entry, protocol);
+  const bundle = await directoryModule(ctx, entry, protocol);
   if (!captureDescriptors(bundle).length) {
     return { status: 'specialized_workflow', protocol, workflow: bundle.workflow };
   }
@@ -562,7 +564,7 @@ async function installModuleBackground(
     ctx.backgroundKey(entry, key),
     ctx.origin(entry, effectiveScopes),
   );
-  return ctx.presentJobOutcome(job);
+  return presentJobOutcome(ctx, job);
 }
 
 async function installModuleLocal(
@@ -571,7 +573,7 @@ async function installModuleLocal(
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const uri = ctx.resolveModuleProtocolUri(String(args.protocol ?? ''), entry);
-  const bundle = await ctx.directoryModule(entry, uri);
+  const bundle = await directoryModule(ctx, entry, uri);
   const paths = captureDescriptors(bundle).map(path => path.path);
   if (!paths.length) return { status: 'specialized_workflow', protocol: uri, workflow: bundle.workflow };
   const resolvedUri = bundle.definition.module;

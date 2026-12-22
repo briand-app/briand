@@ -716,31 +716,6 @@ export function readTranscriptEntriesDelta(transcriptPath, fromOffset = 0, prior
   }
 }
 
-export function readTranscriptJsonlDelta(transcriptPath, fromOffset = 0, priorIdentity = undefined) {
-  const delta = readTranscriptEntriesDelta(transcriptPath, fromOffset, priorIdentity);
-  return {
-    text: delta.entries
-      .map(e => e.userText)
-      .filter(Boolean)
-      .join('\n'),
-    nextOffset: delta.nextOffset,
-    messageCount: delta.messageCount,
-    identity: delta.identity,
-    reset: delta.reset,
-    clipped: delta.clipped,
-  };
-}
-
-export function extractMemoryMarkers(cleanedText, maxMarkers = 20) {
-  return extractHookMemoryMarkers(cleanedText, { maxMarkers }).markers.map(m => ({
-    content: m.content,
-    kind: m.kind,
-    category: m.category,
-    ...(m.slotKey ? { slotKey: m.slotKey } : {}),
-    digest: m.digest,
-  }));
-}
-
 function mergeSessionState(existing, patch) {
   const cur = existing && typeof existing === 'object' ? existing : {};
   const next = { ...cur };

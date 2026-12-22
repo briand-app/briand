@@ -31,7 +31,7 @@ import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { InferenceError, type InferenceTool } from './inference.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { withUsageScope } from './usage-meter.js';
-import { parseGeneratedJson, type CaptureInput } from './capture-service.js';
+import { parseGeneratedJson, type CaptureInput } from './capture/index.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import type { WebPushService } from './web-push.js';

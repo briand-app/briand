@@ -396,38 +396,6 @@ export function normalizeUseBwrapOption(useBwrap?: UseBwrapMode): 'required' | '
   return process.env.ENBOX_UNSAFE_NO_SANDBOX === '1' ? 'auto' : 'required';
 }
 
-/** Tracks spawned active lot child PIDs per lot root + slot so Unix socket peer
- * attestation only accepts connections owned by a tracked lot child process. */
-const globalActiveLotChildren = new Map<string, Set<number>>();
-
-function lotSlotKey(lotRootDir: string, slotIndex: number): string {
-  return `${resolve(lotRootDir)}::${slotIndex}`;
-}
-
-function registerActiveLotChildPid(
-  lotRootDir: string,
-  slotIndex: number,
-  pid: number | undefined,
-  extraSet?: Set<number>,
-): () => void {
-  if (!pid || pid <= 0) return () => {};
-  const key = lotSlotKey(lotRootDir, slotIndex);
-  let set = globalActiveLotChildren.get(key);
-  if (!set) {
-    set = new Set<number>();
-    globalActiveLotChildren.set(key, set);
-  }
-  set.add(pid);
-  extraSet?.add(pid);
-  return () => {
-    set?.delete(pid);
-    if (set && set.size === 0) {
-      globalActiveLotChildren.delete(key);
-    }
-    extraSet?.delete(pid);
-  };
-}
-
 export interface ExecuteWorkerLotCommandOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
@@ -437,7 +405,6 @@ export interface ExecuteWorkerLotCommandOptions {
   stdin?: string | Buffer;
   ipcToken?: string;
   extraReadOnlyPaths?: readonly string[];
-  activeChildPids?: Set<number>;
   activeChildrenSink?: Set<ChildProcess>;
 }
 
@@ -520,16 +487,9 @@ export async function executeWorkerLotCommand(
         }
       }
     }
-    const unregisterPid = registerActiveLotChildPid(
-      layout.lotRootDir,
-      layout.slotIndex,
-      child.pid,
-      options.activeChildPids,
-    );
     options.activeChildrenSink?.add(child);
 
     const cleanup = () => {
-      unregisterPid();
       options.activeChildrenSink?.delete(child);
     };
 
@@ -612,7 +572,6 @@ export async function executeWorkerLotCommand(
  * attestation, and clean process termination on machine `prepareSuspend()`.
  */
 export class WorkerSandboxManager {
-  private readonly activeLotChildren = new Map<number, Set<number>>();
   private readonly activeChildProcesses = new Set<ChildProcess>();
 
   constructor(
@@ -627,25 +586,15 @@ export class WorkerSandboxManager {
     return resolveWorkerLotLayout(this.options.lotsBaseDir, slotIndex, workerDid);
   }
 
-  getTrackedPids(slotIndex: number): Set<number> {
-    let set = this.activeLotChildren.get(slotIndex);
-    if (!set) {
-      set = new Set<number>();
-      this.activeLotChildren.set(slotIndex, set);
-    }
-    return set;
-  }
-
   async runLotCommand(
     layout: WorkerLotLayout,
     command: readonly string[],
-    execOptions: Omit<ExecuteWorkerLotCommandOptions, 'activeChildPids' | 'activeChildrenSink'> = {},
+    execOptions: Omit<ExecuteWorkerLotCommandOptions, 'activeChildrenSink'> = {},
   ): Promise<SandboxExecutionResult> {
     return executeWorkerLotCommand(layout, command, {
       ...execOptions,
       useBwrap: execOptions.useBwrap ?? this.options.useBwrap,
       bwrapBinary: execOptions.bwrapBinary ?? this.options.bwrapBinary,
-      activeChildPids: this.getTrackedPids(layout.slotIndex),
       activeChildrenSink: this.activeChildProcesses,
     });
   }
@@ -659,6 +608,5 @@ export class WorkerSandboxManager {
       }
     }
     this.activeChildProcesses.clear();
-    this.activeLotChildren.clear();
   }
 }

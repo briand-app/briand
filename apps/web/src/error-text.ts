@@ -3,7 +3,9 @@ import { ApiError } from './api';
 export function isConnectCancelledError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return (
-    error.name === 'ConnectDeniedError' || /connect cancelled|user (denied|rejected|cancelled)/i.test(error.message)
+    error.name === 'ConnectDeniedError' ||
+    (error as { code?: unknown }).code === 'CONNECT_DENIED' ||
+    /connect cancelled|user (denied|rejected|cancelled)/i.test(error.message)
   );
 }
 

@@ -11,15 +11,11 @@ import {
   verifyWorkerProposalSignature,
   type CapabilityId,
   type ConnectorRegistrationEntry,
-  type FidesTaintLabel,
-  type JevSafetyStage,
   type SealedMachineDelegatedSessionEnvelope,
   type WorkloadRegistrationEntry,
 } from '@briand/shared/capability-contract';
-import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
 import type { FleetTierId } from '@briand/shared/fleet-tiers';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { matchWorkerNodePurgeImpact } from '@briand/shared/purge-plan';
 import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 import type {
   PendingWorkerProposal,
@@ -35,7 +31,6 @@ import { isIncompleteOrToolMarkupWorkerOutput } from '@briand/shared/worker-trig
 import { FleetLedger, type FleetMachineState, type FleetWorkerSlot } from './fleet-ledger.js';
 import type { MachineProvisioner, ProvisionedMachine } from './machine-provisioner.js';
 import { loadOrCreateGatewaySigningKey } from './gateway-signing-key.js';
-import type { InferenceProvider, InferenceTool } from './inference.js';
 import {
   LocalWorkerMachineProvisioner,
   type LocalWorkerMachineProvisionerOptions,
@@ -47,25 +42,13 @@ import type {
 } from './mcp/delegated-dwn-store.js';
 import { MemoryMcpError } from './mcp/mcp-server.js';
 import { redactProtectedSecrets, expandProtectedSecrets } from './policy.js';
-import type { SafetyCategory, SafetyChecker } from './safety-classifier.js';
 import type { EnclaveDelegatedSessionBridge, SealedDelegatePayload } from './wallet-oauth/workload-sealer.js';
+import { purgeWorkerNodeRecords, type WorkerNodePurgeSummary } from './worker-machine-runtime.js';
 import type { UseBwrapMode } from './worker-sandbox.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-runner.js';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts';
-
-export class JevPolicyViolationError extends Error {
-  constructor(
-    message: string,
-    public readonly stage: JevSafetyStage,
-    public readonly categories: readonly SafetyCategory[],
-    public readonly status = 403,
-  ) {
-    super(message);
-    this.name = 'JevPolicyViolationError';
-  }
-}
 
 export interface WorkerNodeDwnState {
   slot: FleetWorkerSlot;
@@ -87,10 +70,7 @@ export interface ConnectorManagementDelegate {
 export interface CloudCoordinatorOptions {
   fleetLedger: FleetLedger;
   provisioner?: MachineProvisioner;
-  inference?: InferenceProvider;
-  safety?: SafetyChecker;
   protectedValues?: string[];
-  searchTools?: () => readonly InferenceTool[];
   lotsRootDir?: string;
   defaultDwnEndpoints?: string[];
   idleTimeoutMs?: number;
@@ -134,8 +114,6 @@ interface QueuedPurge {
   conversationIds: string[];
   jobIds?: string[];
 }
-
-/** Webhook HMAC deliveries must be signed within this many seconds of `X-Enbox-Timestamp`. */
 
 interface GatewaySigningKeys {
   privateKey: CryptoKey;
@@ -860,27 +838,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     }
   }
 
-  async getMachineEnclavePublicKey(accountId: string): Promise<{
-    machineId: string;
-    enclavePublicKeyJwk: JsonWebKey;
-    coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-    enclaveAttestation?: EnclaveAttestationDocument;
-  }> {
-    let machine = await this.ensureMachine(accountId);
-    if (!machine.enclavePublicKeyJwk) {
-      machine = await this.wakeMachine(accountId);
-    }
-    if (!machine.enclavePublicKeyJwk) {
-      throw new Error(`Worker Machine ${machine.machineId} did not return an enclavePublicKeyJwk.`);
-    }
-    return {
-      machineId: machine.machineId,
-      enclavePublicKeyJwk: machine.enclavePublicKeyJwk,
-      ...(machine.coordinatorPublicKeyJwk ? { coordinatorPublicKeyJwk: machine.coordinatorPublicKeyJwk } : {}),
-      ...(machine.enclaveAttestation ? { enclaveAttestation: machine.enclaveAttestation } : {}),
-    };
-  }
-
   async resolveOwnerEnclaveKey(ownerDid: string): Promise<
     | {
         machineId: string;
@@ -1102,14 +1059,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       if (json.node && typeof json.node === 'object') {
         this.saveMirrorFromMachineNode(accountId, json.node as WorkerNodeDwnState);
       }
-      if (json.errorType === 'JevPolicyViolationError') {
-        throw new JevPolicyViolationError(
-          String(json.error ?? 'Blocked by Jev safety policy.'),
-          (json.stage as JevSafetyStage) ?? 'input',
-          Array.isArray(json.categories) ? (json.categories as SafetyCategory[]) : [],
-          res.status >= 400 ? res.status : 403,
-        );
-      }
       const err = new Error(
         String(json.error ?? `Worker Machine request ${method} ${path} failed (${res.status}).`),
       ) as Error & {
@@ -1317,102 +1266,21 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     let totalPurgedMemories = 0;
     let totalPurgedActions = 0;
     let totalScrubbedContexts = 0;
-    const nodes: Array<{
-      slotIndex: number;
-      workerDid: string;
-      workerName: string;
-      purgedProposals: number;
-      purgedMemories: number;
-      purgedActions: number;
-      scrubbedContext: boolean;
-    }> = [];
+    const nodes: WorkerNodePurgeSummary[] = [];
 
     for (const slot of slots) {
       const mirror = this.loadOrInitMirrorSnapshot(slot);
-      const { affectedRunIds, matchingProposals, matchingMemories, contextScrubbed } = matchWorkerNodePurgeImpact(
-        mirror,
-        targetRecords,
-        targetConvs,
-      );
-
-      const removedProposalIds = new Set<string>(matchingProposals.map(prop => prop.id || prop.proposalId));
-      const beforeProposals = mirror.proposals.length;
-      mirror.proposals = mirror.proposals.filter(prop => {
-        const extraDataMatch =
-          Array.isArray(prop.recordData?.sourceRecordIds) &&
-          (prop.recordData.sourceRecordIds as unknown[]).some(id => targetRecords.has(String(id)));
-        if (removedProposalIds.has(prop.id || prop.proposalId) || extraDataMatch) {
-          affectedRunIds.add(prop.runId);
-          removedProposalIds.add(prop.id || prop.proposalId);
-          return false;
-        }
-        return true;
-      });
-      const purgedProposals = beforeProposals - mirror.proposals.length;
-
-      const matchedMemorySet = new Set(matchingMemories);
-      const beforeMemories = mirror.memories.length;
-      mirror.memories = mirror.memories.filter(mem => !matchedMemorySet.has(mem));
-      const purgedMemories = beforeMemories - mirror.memories.length;
-
-      const beforeActions = mirror.actions.length;
-      if (affectedRunIds.size > 0) {
-        mirror.runs = mirror.runs.filter(run => !affectedRunIds.has(run.runId));
-        mirror.thinking = mirror.thinking.filter(th => !affectedRunIds.has(th.runId));
-        mirror.actions = mirror.actions.filter(
-          act => !affectedRunIds.has(act.runId) && !act.recordIds?.some(id => targetRecords.has(id)),
-        );
-        mirror.traces = mirror.traces.filter(tr => !affectedRunIds.has(tr.runId));
-      } else {
-        mirror.actions = mirror.actions.filter(act => !act.recordIds?.some(id => targetRecords.has(id)));
-      }
-      const purgedActions = beforeActions - mirror.actions.length;
-
-      const ws = mirror.context.workingState ?? {};
-      const lastProposalId = typeof ws.lastProposalId === 'string' ? ws.lastProposalId : undefined;
-      const scrubbedContext =
-        contextScrubbed || (lastProposalId !== undefined && removedProposalIds.has(lastProposalId));
-
-      if (scrubbedContext) {
-        const nextWorkingState = { ...ws };
-        delete nextWorkingState.lastRunId;
-        delete nextWorkingState.lastProposalId;
-        delete nextWorkingState.lastSourceRecordIds;
-        const remainingTaints = new Set<FidesTaintLabel>();
-        for (const m of mirror.memories) {
-          for (const t of m.taintLabels ?? []) remainingTaints.add(t);
-        }
-        for (const r of mirror.runs) {
-          for (const t of r.taintLabels ?? []) remainingTaints.add(t);
-        }
-        mirror.context = {
-          ...mirror.context,
-          summary: `${slot.name} (${slot.role}) initialized in Lot #${slot.slotIndex}.`,
-          taintLabels: [...remainingTaints],
-          workingState: nextWorkingState,
-          updatedAt: this.now(),
-        };
-      }
-
-      if (purgedProposals > 0 || purgedMemories > 0 || purgedActions > 0 || scrubbedContext) {
-        totalPurgedProposals += purgedProposals;
-        totalPurgedMemories += purgedMemories;
-        totalPurgedActions += purgedActions;
-        if (scrubbedContext) totalScrubbedContexts++;
+      const { summary, changed } = purgeWorkerNodeRecords(mirror, slot, targetRecords, targetConvs, this.now());
+      if (changed) {
+        totalPurgedProposals += summary.purgedProposals;
+        totalPurgedMemories += summary.purgedMemories;
+        totalPurgedActions += summary.purgedActions;
+        if (summary.scrubbedContext) totalScrubbedContexts++;
         const hasPending = mirror.proposals.some(p => p.status === 'pending');
         this.fleetLedger.setWorkerStatus(accountId, slot.slotIndex, hasPending ? 'proposal_ready' : 'idle');
         this.fleetLedger.saveNodeSnapshot(accountId, slot.slotIndex, mirror);
       }
-
-      nodes.push({
-        slotIndex: slot.slotIndex,
-        workerDid: slot.workerDid,
-        workerName: slot.name,
-        purgedProposals,
-        purgedMemories,
-        purgedActions,
-        scrubbedContext,
-      });
+      nodes.push(summary);
     }
 
     this.fleetLedger.purgeCascadingRecords(accountId, {

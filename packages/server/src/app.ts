@@ -31,7 +31,7 @@ import { LocalCodeSandboxRunner, type CodeSandboxRunner } from './code-sandbox.j
 import { createWebFetchTool } from './web-fetch.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { FleetLedger } from './fleet-ledger.js';
-import { CloudCoordinator } from './cloud-coordinator.js';
+import { CloudCoordinator, type ConnectorManagementDelegate } from './cloud-coordinator.js';
 import { createFleetRouter } from './fleet-routes.js';
 import type { MachineProvisioner } from './machine-provisioner.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
@@ -39,7 +39,7 @@ import { mountRemoteMcpAndOAuthRoutes } from './mcp/remote-mcp-routes.js';
 import type { MemorySemanticIndex } from './memory-embeddings.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 import { BackgroundWorkspace } from './background-workspace.js';
-import { MIN_DREAM_CREDITS_MICROS } from './memory-dream-service.js';
+import { MIN_DREAM_CREDITS_MICROS } from './dream/index.js';
 import { MIN_ROUTINE_CREDITS_MICROS } from './routine-service.js';
 import { WebPushService } from './web-push.js';
 import { createBackgroundRouter } from './background-routes.js';
@@ -197,6 +197,23 @@ const errorMessage = (error: unknown, expandedSecrets: readonly string[] = []) =
 
 /** No DWN, wallet delegate, filesystem persistence or user-record API lives here.
  * The browser supplies bounded untrusted context and owns every data operation. */
+export function createConnectorDelegate(oauthIssuer: OAuthIssuer): ConnectorManagementDelegate {
+  return {
+    listConnectors: (accountId: string) => oauthIssuer.connectController.listConnectorsForOwner(accountId),
+    revokeConnector: (accountId: string, clientIdOrEntryId: string) => {
+      const byId = oauthIssuer.connectController.getConnectorById(clientIdOrEntryId);
+      const target =
+        byId && byId.ownerDid === accountId
+          ? byId
+          : oauthIssuer.connectController.getConnectorByClient(accountId, clientIdOrEntryId);
+      if (!target) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
+      const revoked = oauthIssuer.revokeConnector(accountId, target.entryId);
+      if (!revoked) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
+      return revoked;
+    },
+  };
+}
+
 export function createApp({
   auth,
   inference,
@@ -273,41 +290,49 @@ export function createApp({
     dwnWestAdminToken,
   ]);
   const pending = new Set<string>();
-  const mediaPending = new Map<string, AbortController>();
-  const speechPending = new Map<string, AbortController>();
+  const mediaPending = new Map<string, Set<AbortController>>();
+  const speechPending = new Map<string, Set<AbortController>>();
   const ttsPending = new Map<string, Set<AbortController>>();
-  const ttsPendingCount = () => {
+  const mapPendingCount = (map: Map<string, Set<AbortController>>) => {
     let total = 0;
-    for (const controllers of ttsPending.values()) total += controllers.size;
+    for (const controllers of map.values()) total += controllers.size;
     return total;
   };
+  const activeInFlightCount = () =>
+    mapPendingCount(mediaPending) + mapPendingCount(speechPending) + mapPendingCount(ttsPending);
   const limits = new Map<string, { count: number; until: number }>();
+  const createOriginMatcher = (
+    allowedOrigins: readonly string[],
+    previewOrigin: string,
+    previewHostRe: RegExp,
+  ): ((candidate: string) => boolean) => {
+    const allowPreview = allowedOrigins.includes(previewOrigin);
+    return (candidate: string): boolean => {
+      let parsed: URL;
+      try {
+        parsed = new URL(candidate);
+      } catch {
+        return false;
+      }
+      if (parsed.origin !== candidate) return false;
+      if (allowedOrigins.includes(candidate)) return true;
+      if (allowPreview && parsed.protocol === 'https:' && parsed.port === '' && previewHostRe.test(parsed.hostname))
+        return true;
+      if (!production && parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname))
+        return true;
+      return false;
+    };
+  };
   const configuredOrigins = (origin || '')
     .split(',')
     .map(item => item.trim())
     .filter(Boolean)
     .map(item => new URL(item).origin);
-  const allowEnboxPagesPreview = configuredOrigins.includes('https://enbox.pages.dev');
-  const isAllowedOrigin = (candidate: string): boolean => {
-    let parsed: URL;
-    try {
-      parsed = new URL(candidate);
-    } catch {
-      return false;
-    }
-    if (parsed.origin !== candidate) return false;
-    if (configuredOrigins.includes(candidate)) return true;
-    if (
-      allowEnboxPagesPreview &&
-      parsed.protocol === 'https:' &&
-      parsed.port === '' &&
-      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.enbox\.pages\.dev$/i.test(parsed.hostname)
-    )
-      return true;
-    if (!production && parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname))
-      return true;
-    return false;
-  };
+  const isAllowedOrigin = createOriginMatcher(
+    configuredOrigins,
+    'https://enbox.pages.dev',
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.enbox\.pages\.dev$/i,
+  );
   const configuredWalletOrigins = (
     walletOrigins && walletOrigins.length
       ? walletOrigins
@@ -321,26 +346,11 @@ export function createApp({
       }
     })
     .filter(Boolean);
-  const isAllowedWalletOrigin = (candidate: string): boolean => {
-    let parsed: URL;
-    try {
-      parsed = new URL(candidate);
-    } catch {
-      return false;
-    }
-    if (parsed.origin !== candidate) return false;
-    if (configuredWalletOrigins.includes(candidate)) return true;
-    if (
-      configuredWalletOrigins.includes('https://orange-enbox-wallet.pages.dev') &&
-      parsed.protocol === 'https:' &&
-      parsed.port === '' &&
-      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.orange-enbox-wallet\.pages\.dev$/i.test(parsed.hostname)
-    )
-      return true;
-    if (!production && parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname))
-      return true;
-    return false;
-  };
+  const isAllowedWalletOrigin = createOriginMatcher(
+    configuredWalletOrigins,
+    'https://orange-enbox-wallet.pages.dev',
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.orange-enbox-wallet\.pages\.dev$/i,
+  );
   const onboardingHandoffs = new OnboardingStorageHandoffStore({ production });
   const ownedFleetLedger = !passedCoordinator && !fleetLedger ? new FleetLedger({ path: ':memory:' }) : undefined;
   const ownedOAuthIssuer = !oauthIssuer
@@ -356,29 +366,13 @@ export function createApp({
       })
     : undefined;
   const activeOAuthIssuer = oauthIssuer ?? ownedOAuthIssuer!;
-  const syncConnectorDelegate = {
-    listConnectors: (accountId: string) => activeOAuthIssuer.connectController.listConnectorsForOwner(accountId),
-    revokeConnector: (accountId: string, clientIdOrEntryId: string) => {
-      const byId = activeOAuthIssuer.connectController.getConnectorById(clientIdOrEntryId);
-      const target =
-        byId && byId.ownerDid === accountId
-          ? byId
-          : activeOAuthIssuer.connectController.getConnectorByClient(accountId, clientIdOrEntryId);
-      if (!target) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
-      const revoked = activeOAuthIssuer.revokeConnector(accountId, target.entryId);
-      if (!revoked) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
-      return revoked;
-    },
-  };
+  const syncConnectorDelegate = createConnectorDelegate(activeOAuthIssuer);
   const coordinator =
     passedCoordinator ??
     new CloudCoordinator({
       fleetLedger: fleetLedger ?? ownedFleetLedger!,
       provisioner: machineProvisioner,
-      inference,
-      safety,
       protectedValues: protectedValues ?? [],
-      searchTools,
       defaultDwnEndpoints: defaultDwnEndpoints ? [...defaultDwnEndpoints] : undefined,
       connectorDelegate: syncConnectorDelegate,
       oauthMasterKey,
@@ -388,18 +382,20 @@ export function createApp({
   app.locals.coordinator = coordinator;
   const activeCodeSandbox = codeSandbox ?? new LocalCodeSandboxRunner({ useBwrap: production ? 'required' : 'auto' });
   const activeWebFetchTool = webFetchTool ?? (() => createWebFetchTool());
-  const canRunDream = entitlementLedger
-    ? (ownerDid: string): boolean => {
-        try {
-          const spent = usageLedger?.accountSpentMicros(ownerDid) ?? 0;
-          const st = entitlementLedger.getAccountStatus(ownerDid, spent, false);
-          if (!st.entitlementsEnforced) return true;
-          return !st.suspended && st.vmSeatActive && st.llmRemainingMicros >= MIN_DREAM_CREDITS_MICROS;
-        } catch {
-          return false;
+  const createCreditGate = (minMicros: number) =>
+    entitlementLedger
+      ? (ownerDid: string): boolean => {
+          try {
+            const spent = usageLedger?.accountSpentMicros(ownerDid) ?? 0;
+            const st = entitlementLedger.getAccountStatus(ownerDid, spent, false);
+            if (!st.entitlementsEnforced) return true;
+            return !st.suspended && st.vmSeatActive && st.llmRemainingMicros >= minMicros;
+          } catch {
+            return false;
+          }
         }
-      }
-    : undefined;
+      : undefined;
+  const canRunDream = createCreditGate(MIN_DREAM_CREDITS_MICROS);
   const siteOrigin = configuredOrigins.includes('https://briand.app')
     ? 'https://briand.app'
     : configuredOrigins.includes('https://briand.pages.dev')
@@ -419,18 +415,7 @@ export function createApp({
       vapidSubject,
       siteOrigin,
     });
-  const canRunRoutine = entitlementLedger
-    ? (ownerDid: string): boolean => {
-        try {
-          const spent = usageLedger?.accountSpentMicros(ownerDid) ?? 0;
-          const st = entitlementLedger.getAccountStatus(ownerDid, spent, false);
-          if (!st.entitlementsEnforced) return true;
-          return !st.suspended && st.vmSeatActive && st.llmRemainingMicros >= MIN_ROUTINE_CREDITS_MICROS;
-        } catch {
-          return false;
-        }
-      }
-    : undefined;
+  const canRunRoutine = createCreditGate(MIN_ROUTINE_CREDITS_MICROS);
   const backgroundWorkspace = new BackgroundWorkspace(coordinator, {
     connectorAccess: activeOAuthIssuer.connectController,
     inference,
@@ -527,19 +512,16 @@ export function createApp({
   };
   app.locals.waitForIdle = async (timeoutMs: number) => {
     const deadline = Date.now() + timeoutMs;
-    while (
-      (turns.size || pending.size || mediaPending.size || speechPending.size || ttsPendingCount()) &&
-      Date.now() < deadline
-    )
+    while ((turns.size || pending.size || activeInFlightCount()) && Date.now() < deadline)
       await new Promise(resolve => setTimeout(resolve, 25));
-    return !turns.size && !pending.size && !mediaPending.size && !speechPending.size && !ttsPendingCount();
+    return !turns.size && !pending.size && !activeInFlightCount();
   };
   app.locals.closeInference = () => {
     app.locals.closeChanges();
     turns.closeAll();
-    for (const controller of mediaPending.values()) controller.abort();
-    for (const controller of speechPending.values()) controller.abort();
-    for (const controllers of ttsPending.values()) for (const controller of controllers) controller.abort();
+    for (const map of [mediaPending, speechPending, ttsPending]) {
+      for (const controllers of map.values()) for (const controller of controllers) controller.abort();
+    }
     if (!ownedOAuthIssuer) activeOAuthIssuer.sealer.setEnclaveSessionBridge?.(undefined);
     void mcpRegistry?.close();
     void management.close();
@@ -681,33 +663,67 @@ export function createApp({
     if (++limit.count > 600) return next(new TurnError(429, 'Too many requests. Please wait a minute.'));
     next();
   });
-  // Admit authenticated media work before allocating the larger JSON body.
-  // Files are transient inference input; originals go browser -> encrypted DWN.
-  app.post(
-    '/api/inference/attachment',
-    (req, res, next) => {
+  const checkLlmEntitlement = (ownerId: string | null | undefined, res: Response): boolean => {
+    if (!entitlementLedger || !ownerId) return true;
+    const spentMicros = usageLedger?.accountSpentMicros(ownerId) ?? 0;
+    try {
+      entitlementLedger.assertLlmAllowed(ownerId, spentMicros);
+      return true;
+    } catch (err) {
+      if (err instanceof EntitlementError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return false;
+      }
+      throw err;
+    }
+  };
+  const admitInFlight = (options: {
+    pendingMap: Map<string, Set<AbortController>>;
+    isConfigured: () => boolean;
+    unauthMessage: string;
+    unconfiguredMessage: string;
+    maxPerAccount: number;
+    perAccountStatus: 409 | 429;
+    perAccountMessage: string;
+    retryAfterSeconds?: number;
+    allowReplace?: boolean;
+    maxGlobal: number;
+    busyMessage: string;
+    ownerLocalKey: string;
+    controllerLocalKey: string;
+  }): express.RequestHandler => {
+    return (req, res, next) => {
       const owner = auth.account(req);
-      if (!owner) return next(new TurnError(401, 'Authenticate this browser before analyzing attachments.'));
-      if (!attachmentAnalyzer) return next(new TurnError(503, 'Attachment analysis is not configured.'));
-      if (entitlementLedger) {
-        const spentMicros = usageLedger?.accountSpentMicros(owner) ?? 0;
-        try {
-          entitlementLedger.assertLlmAllowed(owner, spentMicros);
-        } catch (err) {
-          if (err instanceof EntitlementError)
-            return res.status(err.status).json({ error: err.message, code: err.code });
-          return next(err);
+      if (!owner) return next(new TurnError(401, options.unauthMessage));
+      if (!options.isConfigured()) return next(new TurnError(503, options.unconfiguredMessage));
+      try {
+        if (!checkLlmEntitlement(owner, res)) return;
+      } catch (err) {
+        return next(err);
+      }
+      const existing = options.pendingMap.get(owner);
+      if ((existing?.size ?? 0) >= options.maxPerAccount) {
+        if (options.allowReplace && req.query.replace === '1' && existing) {
+          options.pendingMap.delete(owner);
+          for (const prev of existing) prev.abort();
+        } else {
+          if (options.retryAfterSeconds !== undefined) res.setHeader('Retry-After', String(options.retryAfterSeconds));
+          return next(new TurnError(options.perAccountStatus, options.perAccountMessage));
         }
       }
-      if (mediaPending.has(owner))
-        return next(new TurnError(409, 'An attachment is already being analyzed for this account.'));
-      if (mediaPending.size >= 2) return next(new TurnError(503, 'Attachment analysis is busy. Please retry shortly.'));
+      if (mapPendingCount(options.pendingMap) >= options.maxGlobal)
+        return next(new TurnError(503, options.busyMessage));
       const controller = new AbortController();
-      mediaPending.set(owner, controller);
-      res.locals.mediaOwner = owner;
-      res.locals.mediaController = controller;
+      const bucket = options.pendingMap.get(owner) ?? new Set<AbortController>();
+      bucket.add(controller);
+      options.pendingMap.set(owner, bucket);
+      res.locals[options.ownerLocalKey] = owner;
+      res.locals[options.controllerLocalKey] = controller;
       const release = () => {
-        if (mediaPending.get(owner) === controller) mediaPending.delete(owner);
+        const set = options.pendingMap.get(owner);
+        if (!set) return;
+        set.delete(controller);
+        if (set.size === 0) options.pendingMap.delete(owner);
       };
       res.once('finish', release);
       res.once('close', () => {
@@ -715,7 +731,25 @@ export function createApp({
         release();
       });
       next();
-    },
+    };
+  };
+  // Admit authenticated media work before allocating the larger JSON body.
+  // Files are transient inference input; originals go browser -> encrypted DWN.
+  app.post(
+    '/api/inference/attachment',
+    admitInFlight({
+      pendingMap: mediaPending,
+      isConfigured: () => Boolean(attachmentAnalyzer),
+      unauthMessage: 'Authenticate this browser before analyzing attachments.',
+      unconfiguredMessage: 'Attachment analysis is not configured.',
+      maxPerAccount: 1,
+      perAccountStatus: 409,
+      perAccountMessage: 'An attachment is already being analyzed for this account.',
+      maxGlobal: 2,
+      busyMessage: 'Attachment analysis is busy. Please retry shortly.',
+      ownerLocalKey: 'mediaOwner',
+      controllerLocalKey: 'mediaController',
+    }),
     express.json({ limit: '12mb' }),
     async (req, res) => {
       if (!object(req.body)) throw new TurnError(400, 'The attachment request must be an object.');
@@ -738,45 +772,20 @@ export function createApp({
   // Audio bytes stay transient in RAM and are never logged or persisted.
   app.post(
     '/api/inference/transcribe',
-    (req, res, next) => {
-      const owner = auth.account(req);
-      if (!owner) return next(new TurnError(401, 'Authenticate this browser before using voice dictation.'));
-      if (!speechTranscriber) return next(new TurnError(503, 'Voice dictation is not configured.'));
-      if (entitlementLedger) {
-        const spentMicros = usageLedger?.accountSpentMicros(owner) ?? 0;
-        try {
-          entitlementLedger.assertLlmAllowed(owner, spentMicros);
-        } catch (err) {
-          if (err instanceof EntitlementError)
-            return res.status(err.status).json({ error: err.message, code: err.code });
-          return next(err);
-        }
-      }
-      if (speechPending.has(owner)) {
-        if (req.query.replace === '1') {
-          const prev = speechPending.get(owner)!;
-          speechPending.delete(owner);
-          prev.abort();
-        } else {
-          return next(new TurnError(409, 'A voice recording is already being transcribed for this account.'));
-        }
-      }
-      if (speechPending.size >= 4)
-        return next(new TurnError(503, 'Voice transcription is busy. Please retry shortly.'));
-      const controller = new AbortController();
-      speechPending.set(owner, controller);
-      res.locals.speechOwner = owner;
-      res.locals.speechController = controller;
-      const release = () => {
-        if (speechPending.get(owner) === controller) speechPending.delete(owner);
-      };
-      res.once('finish', release);
-      res.once('close', () => {
-        if (!res.writableEnded) controller.abort();
-        release();
-      });
-      next();
-    },
+    admitInFlight({
+      pendingMap: speechPending,
+      isConfigured: () => Boolean(speechTranscriber),
+      unauthMessage: 'Authenticate this browser before using voice dictation.',
+      unconfiguredMessage: 'Voice dictation is not configured.',
+      maxPerAccount: 1,
+      perAccountStatus: 409,
+      perAccountMessage: 'A voice recording is already being transcribed for this account.',
+      allowReplace: true,
+      maxGlobal: 4,
+      busyMessage: 'Voice transcription is busy. Please retry shortly.',
+      ownerLocalKey: 'speechOwner',
+      controllerLocalKey: 'speechController',
+    }),
     express.json({ limit: '9mb' }),
     async (req, res) => {
       if (!object(req.body)) throw new TurnError(400, 'The transcription request must be an object.');
@@ -799,45 +808,20 @@ export function createApp({
   // Up to 2 concurrent chunks per account allow zero-gap prefetch while chunk N plays.
   app.post(
     '/api/inference/speak',
-    (req, res, next) => {
-      const owner = auth.account(req);
-      if (!owner) return next(new TurnError(401, 'Authenticate this browser before using voice playback.'));
-      if (!speechSynthesizer) return next(new TurnError(503, 'Voice playback is not configured.'));
-      if (entitlementLedger) {
-        const spentMicros = usageLedger?.accountSpentMicros(owner) ?? 0;
-        try {
-          entitlementLedger.assertLlmAllowed(owner, spentMicros);
-        } catch (err) {
-          if (err instanceof EntitlementError)
-            return res.status(err.status).json({ error: err.message, code: err.code });
-          return next(err);
-        }
-      }
-      const accountSet = ttsPending.get(owner);
-      if ((accountSet?.size ?? 0) >= 2) {
-        res.setHeader('Retry-After', '1');
-        return next(new TurnError(429, 'Too many voice clips are synthesizing at once.'));
-      }
-      if (ttsPendingCount() >= 8) return next(new TurnError(503, 'Voice synthesis is busy. Please retry shortly.'));
-      const controller = new AbortController();
-      const bucket = accountSet ?? new Set<AbortController>();
-      bucket.add(controller);
-      ttsPending.set(owner, bucket);
-      res.locals.ttsOwner = owner;
-      res.locals.ttsController = controller;
-      const release = () => {
-        const set = ttsPending.get(owner);
-        if (!set) return;
-        set.delete(controller);
-        if (set.size === 0) ttsPending.delete(owner);
-      };
-      res.once('finish', release);
-      res.once('close', () => {
-        if (!res.writableEnded) controller.abort();
-        release();
-      });
-      next();
-    },
+    admitInFlight({
+      pendingMap: ttsPending,
+      isConfigured: () => Boolean(speechSynthesizer),
+      unauthMessage: 'Authenticate this browser before using voice playback.',
+      unconfiguredMessage: 'Voice playback is not configured.',
+      maxPerAccount: 2,
+      perAccountStatus: 429,
+      perAccountMessage: 'Too many voice clips are synthesizing at once.',
+      retryAfterSeconds: 1,
+      maxGlobal: 8,
+      busyMessage: 'Voice synthesis is busy. Please retry shortly.',
+      ownerLocalKey: 'ttsOwner',
+      controllerLocalKey: 'ttsController',
+    }),
     express.json({ limit: '32kb' }),
     async (req, res) => {
       if (!object(req.body)) throw new TurnError(400, 'The speech request must be an object.');
@@ -1088,21 +1072,7 @@ export function createApp({
     const owner = principal(req);
     if (!inference) throw new TurnError(503, 'Inference is not configured on this server.');
     const input = contextInput(req.body);
-    if (entitlementLedger) {
-      const entitlementAccount = auth.account(req);
-      if (entitlementAccount) {
-        const spentMicros = usageLedger?.accountSpentMicros(entitlementAccount) ?? 0;
-        try {
-          entitlementLedger.assertLlmAllowed(entitlementAccount, spentMicros);
-        } catch (err) {
-          if (err instanceof EntitlementError) {
-            res.status(err.status).json({ error: err.message, code: err.code });
-            return;
-          }
-          throw err;
-        }
-      }
-    }
+    if (!checkLlmEntitlement(auth.account(req), res)) return;
     if (pending.size + turns.size >= 24)
       throw new TurnError(503, 'The inference service is busy. Please retry shortly.');
     const emit = (event: unknown) => {
@@ -1142,21 +1112,7 @@ export function createApp({
   app.post('/api/inference/memory', async (req, res) => {
     const owner = principal(req);
     if (!inference) throw new TurnError(503, 'Inference is not configured on this server.');
-    if (entitlementLedger) {
-      const entitlementAccount = auth.account(req);
-      if (entitlementAccount) {
-        const spentMicros = usageLedger?.accountSpentMicros(entitlementAccount) ?? 0;
-        try {
-          entitlementLedger.assertLlmAllowed(entitlementAccount, spentMicros);
-        } catch (err) {
-          if (err instanceof EntitlementError) {
-            res.status(err.status).json({ error: err.message, code: err.code });
-            return;
-          }
-          throw err;
-        }
-      }
-    }
+    if (!checkLlmEntitlement(auth.account(req), res)) return;
     exact(req.body, ['userMessage', 'assistantMessage', 'existing']);
     const userMessage = text(req.body.userMessage, 'User message');
     const assistantMessage = text(req.body.assistantMessage, 'Assistant message', 64000);

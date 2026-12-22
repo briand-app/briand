@@ -1,6 +1,6 @@
-/* Profile setup wizard (extends the shared .background-modal.app-creator shell in workspace-base.css). */
+/* Profile setup wizard (extends the shared .modal.app-creator shell in workspace-base.css). */
 
-.background-modal.profile-wizard {
+.modal.profile-wizard {
   width: min(620px, 100%);
 }
 .profile-wizard input[type=url] {
@@ -212,7 +212,7 @@
 }
 
 @media (max-width: 760px) {
-  .background-modal.profile-wizard {
+  .modal.profile-wizard {
     width: 100%;
     max-width: 100%;
   }

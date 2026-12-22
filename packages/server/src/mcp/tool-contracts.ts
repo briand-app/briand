@@ -2,7 +2,7 @@ import Ajv, { type ErrorObject, type ValidateFunction } from 'ajv';
 import { MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import { parseTemporalBound } from '@briand/shared/record-temporal';
-import { MAX_CAPTURE_BATCH_RECORDS } from '../capture-service.js';
+import { MAX_CAPTURE_BATCH_RECORDS } from '../capture/index.js';
 
 /** Canonical 15 user-facing MCP tools (excluding internal compatibility aliases). */
 export const CANONICAL_MCP_TOOL_NAMES = [
@@ -60,14 +60,6 @@ export const FETCH_OUTPUT_SCHEMA = {
 export interface McpToolValidationIssue {
   code: string;
   message: string;
-}
-
-export interface McpRecordOutcomeItem {
-  module: string;
-  path?: string;
-  recordId?: string;
-  contextId?: string;
-  status: 'saved' | 'duplicate' | 'skipped' | 'dismissed' | 'disabled' | string;
 }
 
 const MEMORY_EVIDENCE_SCHEMA = {

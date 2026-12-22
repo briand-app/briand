@@ -225,9 +225,8 @@ export function computeNextRoutineRunMs(input: {
       : 8;
 
   const nowLocal = getLocalParts(nowMs, timeZone);
-  const startOffset = input.cadence === 'weekly' ? 0 : 0;
 
-  for (let dayAdd = startOffset; dayAdd <= 14; dayAdd += 1) {
+  for (let dayAdd = 0; dayAdd <= 14; dayAdd += 1) {
     const cal = new Date(Date.UTC(nowLocal.year, nowLocal.month - 1, nowLocal.day + dayAdd));
     const y = cal.getUTCFullYear();
     const m = cal.getUTCMonth() + 1;

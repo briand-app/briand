@@ -1,9 +1,11 @@
 import type { AttachmentRef } from '@briand/shared/attachments';
-export type { UsageEntry, UsageSummary, UsageMetric, UsageResponse } from '@briand/shared/usage';
+export type { UsageMetric, UsageResponse } from '@briand/shared/usage';
 import type { WebSource } from '@briand/shared/web-sources';
 import type { SpiffeActorProvenance } from '@briand/shared/capability-contract';
 import type { MemoryEvidence, MemoryKind, MemoryOriginClass, MemoryStatus } from '@briand/shared/memory';
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
+import type { InlineWorkerProposal, ProtocolAction } from '@briand/shared/record-schema';
+export type { InlineWorkerProposal, ProtocolAction };
 import type {
   AppCodeAttemptTrace,
   AppPlanningAttemptTrace,
@@ -14,7 +16,6 @@ import type {
   TraceToolRun,
   TurnPassTrace,
 } from '@briand/shared/traces';
-export type { AppModelVariant };
 export interface ConversationDraftIds {
   conversation: string;
   userMessage: string;
@@ -118,7 +119,6 @@ export interface Status {
   model?: string;
   models?: Partial<ModelRouting>;
   appModelVariants?: AppModelVariant[];
-  policyModel?: string;
   error?: string;
   // Browser-derived connection state, never an inference-server delegation.
   connected?: boolean;
@@ -249,24 +249,10 @@ export interface Run {
 
 import type {
   AccountDwnNodeStatus,
-  AccountEntitlementGrant,
   AccountEntitlementOverview,
-  AccountLlmPurposeUsage,
-  AccountLlmUsageSummary,
   AccountOverviewResponse,
-  AccountStorageLease,
-  AccountWorkspaceSummary,
 } from '@briand/shared/account-overview';
-export type {
-  AccountDwnNodeStatus,
-  AccountEntitlementGrant,
-  AccountEntitlementOverview,
-  AccountLlmPurposeUsage,
-  AccountLlmUsageSummary,
-  AccountOverviewResponse,
-  AccountStorageLease,
-  AccountWorkspaceSummary,
-};
+export type { AccountDwnNodeStatus, AccountEntitlementOverview, AccountOverviewResponse };
 export interface RedeemEntitlementsResponse {
   redeemed: {
     addedVmDays: number;
@@ -288,9 +274,12 @@ export class ApiError extends Error {
   }
 }
 /** `timeoutMs` bounds the whole exchange. Without it a request waits as long as the network lets it. */
-export async function api<T>(path: string, options?: RequestInit & { timeoutMs?: number }): Promise<T> {
+export async function api<T>(
+  path: string,
+  options?: RequestInit & { timeoutMs?: number; fallbackError?: string },
+): Promise<T> {
   const isLogout = path === '/auth/logout';
-  const { timeoutMs, ...init } = options ?? {};
+  const { timeoutMs, fallbackError, ...init } = options ?? {};
   const deadline = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
   const signal = deadline && init.signal ? AbortSignal.any([init.signal, deadline]) : (deadline ?? init.signal);
   try {
@@ -314,7 +303,7 @@ export async function api<T>(path: string, options?: RequestInit & { timeoutMs?:
     if (response.status === 401) clearInferenceSessionToken();
     if (!response.ok)
       throw new ApiError(
-        body.error || `Request failed (${response.status}). Please try again.`,
+        body.error || fallbackError || `Request failed (${response.status}). Please try again.`,
         response.status,
         Array.isArray(body.issues)
           ? body.issues.filter(
@@ -391,51 +380,6 @@ export interface RecordInput {
   dataFormat?: string;
   idempotencyKey: string;
 }
-export interface InlineWorkerProposal {
-  id: string;
-  proposalId: string;
-  runId: string;
-  workerDid: string;
-  slotIndex: number;
-  title: string;
-  summary: string;
-  targetProtocol: string;
-  targetPath: string;
-  recordData: Record<string, unknown>;
-  diffSummary: string;
-  status: 'pending' | 'accepted' | 'rejected';
-  taintLabels?: import('@briand/shared/capability-contract').FidesTaintLabel[];
-  sourceRecordIds?: string[];
-  sourceConversationIds?: string[];
-  workerSignature?: string;
-  workerPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  createdAt: string;
-}
-export interface ProtocolAction {
-  id: string;
-  type: 'protocol_install' | 'record_prepare' | 'worker_proposal';
-  protocolId: string;
-  title?: string;
-  path?: string;
-  data?: unknown;
-  recordId?: string;
-  parentContextId?: string;
-  recipient?: string;
-  protocolRole?: string;
-  tags?: Record<string, unknown>;
-  dataFormat?: string;
-  slotIndex?: number;
-  workerName?: string;
-  workerRole?: string;
-  proposal?: InlineWorkerProposal;
-  pendingRecord?: import('@briand/shared/record-schema').PendingRecordDraft;
-  pendingRecords?: import('@briand/shared/record-schema').PendingRecordDraft[];
-  moduleUri?: string;
-  moduleLabel?: string;
-  authorized?: boolean;
-  grantWorker?: { slotIndex: number; workerName: string; allowWrite?: boolean };
-  subagent?: import('@briand/shared/record-schema').SubagentRunTelemetry;
-}
 
 export interface SpeechTranscriptionResponse {
   text: string;
@@ -500,21 +444,9 @@ export async function submitFeedback(bundle: SharedFeedbackBundle): Promise<{
   createdAt: string;
   bytes: number;
 }> {
-  const response = await fetch(apiUrl('/feedback'), {
+  return api('/feedback', {
     method: 'POST',
-    credentials: apiCredentials(),
-    headers: mergeHeaders(),
     body: JSON.stringify(bundle),
+    fallbackError: 'Unable to send feedback.',
   });
-  if (response.status === 401) clearInferenceSessionToken();
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new ApiError(
-      typeof data.error === 'string' ? data.error : `Unable to send feedback (${response.status}).`,
-      response.status,
-      [],
-      typeof data.code === 'string' ? data.code : undefined,
-    );
-  }
-  return data;
 }

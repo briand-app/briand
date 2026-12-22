@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { openSecureSqliteDatabase } from './sqlite.js';
 import { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
 import {
@@ -106,10 +105,8 @@ export class BackgroundDwnStore {
       resolveBundle: (module: string, enbox: Enbox) => Promise<ProtocolBundle | undefined>;
     },
   ) {
-    if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(options.path);
-    if (options.path !== ':memory:') chmodSync(options.path, 0o600);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+    this.db = openSecureSqliteDatabase(options.path, { synchronous: 'FULL', foreignKeys: false, secureDelete: false });
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS background_dwn_outbox (
         operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, record_id TEXT NOT NULL,
         data_cid TEXT NOT NULL, message_json TEXT NOT NULL, encrypted_data BLOB NOT NULL,
@@ -274,16 +271,9 @@ export class BackgroundDwnStore {
           'BACKGROUND_MODULE_MISSING',
           409,
         );
-      const key = op.operationId;
-      const existing = this.inFlight.get(key);
-      if (existing) await existing.catch(() => {});
-      const promise = this.writeAttachment(enbox, bundle, op, bytes, detectedMime, assertActive);
-      this.inFlight.set(key, promise);
-      try {
-        return await promise;
-      } finally {
-        if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
-      }
+      return this.runSingleFlight(op.operationId, () =>
+        this.writeAttachment(enbox, bundle, op, bytes, detectedMime, assertActive),
+      );
     }
     if (op.operation === 'write-file' || op.operation === 'promote-attachment-to-file') {
       if (!allowedModules.includes(FILES_PROTOCOL_URI)) {
@@ -334,29 +324,22 @@ export class BackgroundDwnStore {
       if (!bytes.byteLength || bytes.byteLength > MAX_BACKGROUND_FILE_BYTES) {
         throw new BackgroundDwnError('File exceeds the background binary size limit.', 'INVALID_FILE_DATA', 422);
       }
-      const key = `file:${op.operationId}`;
-      const existing = this.inFlight.get(key);
-      if (existing) await existing.catch(() => {});
-      const promise = this.writePortableFile(
-        enbox,
-        filesBundle,
-        {
-          operationId: op.operationId,
-          name,
-          mediaType,
-          bytes,
-          description: op.description,
-          sourceJobId: op.sourceJobId,
-        },
-        assertActive,
-        allowedModules,
+      return this.runSingleFlight(`file:${op.operationId}`, () =>
+        this.writePortableFile(
+          enbox,
+          filesBundle,
+          {
+            operationId: op.operationId,
+            name,
+            mediaType,
+            bytes,
+            description: op.description,
+            sourceJobId: op.sourceJobId,
+          },
+          assertActive,
+          allowedModules,
+        ),
       );
-      this.inFlight.set(key, promise);
-      try {
-        return await promise;
-      } finally {
-        if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
-      }
     }
     if (op.operation === 'read-file') {
       if (!allowedModules.includes(FILES_PROTOCOL_URI)) {
@@ -418,16 +401,9 @@ export class BackgroundDwnStore {
       if (!notebookBundle || notebookBundle.definition.module !== NOTEBOOK_PROTOCOL_URI) {
         throw new BackgroundDwnError('Notebook module definition is unavailable.', 'BACKGROUND_MODULE_MISSING', 409);
       }
-      const key = `notebook:${op.operationId}`;
-      const existing = this.inFlight.get(key);
-      if (existing) await existing.catch(() => {});
-      const promise = this.writeNotebookDelta(enbox, notebookBundle, op, assertActive);
-      this.inFlight.set(key, promise);
-      try {
-        return await promise;
-      } finally {
-        if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
-      }
+      return this.runSingleFlight(`notebook:${op.operationId}`, () =>
+        this.writeNotebookDelta(enbox, notebookBundle, op, assertActive),
+      );
     }
     if (op.operation === 'session-snapshots') {
       if (!allowedModules.includes(SESSION_PROTOCOL_URI)) {
@@ -517,32 +493,8 @@ export class BackgroundDwnStore {
       ) {
         return {};
       }
-      let data = await record.data.json();
-      if (bundle.storage === 'broker-catalog-v1') {
-        if (
-          !isRecord(data) ||
-          data.schemaVersion !== 1 ||
-          data.inputDigest !== digest(bundle.id + '\0' + JSON.stringify(orderBySchema(pathDesc.schema, data.data)))
-        ) {
-          throw new BackgroundDwnError('A stored record failed integrity validation.', 'INVALID_RECORD_ENVELOPE', 422);
-        }
-        data = data.data;
-      }
-      if (!isRecord(data))
-        throw new BackgroundDwnError('The stored record is not an object.', 'INVALID_RECORD_DATA', 422);
       return {
-        record: {
-          id: record.id,
-          module: op.module,
-          path: resolvedPath,
-          data,
-          dataCid: record.dataCid!,
-          createdAt: record.dateCreated,
-          updatedAt: record.timestamp,
-          ...(record.contextId
-            ? { contextId: record.contextId, ...(derivedParent ? { parentContextId: derivedParent } : {}) }
-            : {}),
-        },
+        record: await this.decodeRecordEnvelope(record, bundle, op.module, resolvedPath, pathDesc.schema),
       };
     }
     const path = protocolPaths(bundle).find(path => path.path === op.path);
@@ -576,52 +528,14 @@ export class BackgroundDwnStore {
       if (result.status.code !== 200) throw this.remoteError(result.status.code);
       const records: BackgroundDataRecord[] = [];
       for (const record of result.records ?? []) {
-        let data = await record.data.json();
-        if (bundle.storage === 'broker-catalog-v1') {
-          if (
-            !isRecord(data) ||
-            data.schemaVersion !== 1 ||
-            data.inputDigest !== digest(bundle.id + '\0' + JSON.stringify(orderBySchema(path.schema, data.data)))
-          )
-            throw new BackgroundDwnError(
-              'A stored record failed integrity validation.',
-              'INVALID_RECORD_ENVELOPE',
-              422,
-            );
-          data = data.data;
-        }
-        if (!isRecord(data))
-          throw new BackgroundDwnError('The stored record is not an object.', 'INVALID_RECORD_DATA', 422);
-        records.push({
-          id: record.id,
-          module: op.module,
-          path: op.path,
-          data,
-          dataCid: record.dataCid!,
-          createdAt: record.dateCreated,
-          updatedAt: record.timestamp,
-          ...(record.contextId
-            ? {
-                contextId: record.contextId,
-                ...(record.parentId ? { parentContextId: record.contextId.split('/').slice(0, -1).join('/') } : {}),
-              }
-            : {}),
-        });
+        records.push(await this.decodeRecordEnvelope(record, bundle, op.module, op.path, path.schema));
       }
       return { records, ...(result.cursor ? { cursor: result.cursor } : {}) };
     }
     if (op.operation === 'delete') {
       if (!op.operationId || op.operationId.length > 240 || !op.recordId || !op.expectedDataCid)
         throw new BackgroundDwnError('Provide the record version to undo.', 'INVALID_BACKGROUND_DELETE');
-      const prior = this.inFlight.get(op.operationId);
-      if (prior) await prior.catch(() => {});
-      const pending = this.remove(enbox, op, assertActive);
-      this.inFlight.set(op.operationId, pending);
-      try {
-        return await pending;
-      } finally {
-        if (this.inFlight.get(op.operationId) === pending) this.inFlight.delete(op.operationId);
-      }
+      return this.runSingleFlight(op.operationId, () => this.remove(enbox, op, assertActive));
     }
     if (!op.operationId || op.operationId.length > 240 || !isRecord(op.data))
       throw new BackgroundDwnError('Invalid record operation.', 'INVALID_BACKGROUND_WRITE');
@@ -648,18 +562,65 @@ export class BackgroundDwnStore {
           422,
         );
     }
-    const key = op.operationId;
-    const existing = this.inFlight.get(key);
+    return this.runSingleFlight(op.operationId, () => this.commit(enbox, bundle, op, assertActive, allowedModules));
+  }
+  private async runSingleFlight(key: string, fn: () => Promise<BackgroundDataResult>): Promise<BackgroundDataResult> {
     // Different payloads with a reused key are checked again after the first
     // operation finishes, never coalesced silently into its result.
-    if (existing) await existing.catch(() => {});
-    const promise = this.commit(enbox, bundle, op, assertActive, allowedModules);
+    while (this.inFlight.has(key)) {
+      await this.inFlight.get(key)!.catch(() => {});
+    }
+    const promise = fn();
     this.inFlight.set(key, promise);
     try {
       return await promise;
     } finally {
       if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
     }
+  }
+  private async decodeRecordEnvelope(
+    record: {
+      id: string;
+      dataCid?: string;
+      dateCreated: string;
+      timestamp: string;
+      contextId?: string;
+      parentId?: string;
+      data: { json: () => Promise<unknown> };
+    },
+    bundle: ProtocolBundle,
+    module: string,
+    path: string,
+    schema: Parameters<typeof orderBySchema>[0],
+  ): Promise<BackgroundDataRecord> {
+    let data = await record.data.json();
+    if (bundle.storage === 'broker-catalog-v1') {
+      if (
+        !isRecord(data) ||
+        data.schemaVersion !== 1 ||
+        data.inputDigest !== digest(`${bundle.id}\0${JSON.stringify(orderBySchema(schema, data.data))}`)
+      ) {
+        throw new BackgroundDwnError('A stored record failed integrity validation.', 'INVALID_RECORD_ENVELOPE', 422);
+      }
+      data = data.data;
+    }
+    if (!isRecord(data)) {
+      throw new BackgroundDwnError('The stored record is not an object.', 'INVALID_RECORD_DATA', 422);
+    }
+    const derivedParent =
+      record.contextId && record.parentId ? record.contextId.split('/').slice(0, -1).join('/') : undefined;
+    return {
+      id: record.id,
+      module,
+      path,
+      data,
+      dataCid: record.dataCid!,
+      createdAt: record.dateCreated,
+      updatedAt: record.timestamp,
+      ...(record.contextId
+        ? { contextId: record.contextId, ...(derivedParent ? { parentContextId: derivedParent } : {}) }
+        : {}),
+    };
   }
   private remoteError(status: number): BackgroundDwnError {
     if (status === 413) {
@@ -892,33 +853,56 @@ export class BackgroundDwnStore {
         throw this.remoteError(503);
     }
   }
-  private async commit(
-    enbox: Enbox,
-    bundle: ProtocolBundle,
-    op: Extract<BackgroundDataOperation, { operation: 'commit' }>,
-    assertActive: () => void,
-    allowedModules: readonly string[],
-  ): Promise<BackgroundDataResult> {
-    const { sourceJobId, ...semantic } = op;
-    const hash = digest(canonicalJson(semantic));
-    if (sourceJobId)
+  private markOutboxCommitted(operationId: string): void {
+    this.db
+      .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
+      .run(new Date().toISOString(), operationId);
+  }
+  private deletePreparedOutbox(operationId: string): void {
+    this.db.prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'").run(operationId);
+  }
+  private async executeOutboxWrite(options: {
+    enbox: Enbox;
+    bundle: ProtocolBundle;
+    module: string;
+    path: string;
+    operationId: string;
+    sourceJobId?: string;
+    hash: string;
+    expectedDataCid?: string | null;
+    conflictMessage?: string;
+    recordConflictMessage: string;
+    encryptionErrorMessage: string;
+    trust202OnSend?: boolean;
+    prepare: (delegatedGrant: Awaited<ReturnType<BackgroundDwnStore['currentWriteGrant']>>) => Promise<{
+      draft: { message?: RecordsWriteMessage; data?: unknown };
+      knownPrevious?: Awaited<ReturnType<BackgroundDwnStore['readVersion']>>;
+      skipInitialObserve?: boolean;
+      afterDraft?: (message: RecordsWriteMessage) => Promise<void>;
+    }>;
+    assertActive: () => void;
+  }): Promise<{ recordId: string; dataCid: string }> {
+    const { enbox, bundle, module, path, operationId, sourceJobId, hash, assertActive } = options;
+    if (sourceJobId) {
       this.db
         .prepare('INSERT OR IGNORE INTO background_dwn_job_operations(job_id,operation_id) VALUES(?,?)')
-        .run(sourceJobId, op.operationId);
-    let prepared = this.db.prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?').get(op.operationId) as
+        .run(sourceJobId, operationId);
+    }
+    let prepared = this.db.prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?').get(operationId) as
       | PreparedWrite
       | undefined;
-    if (prepared?.state === 'forgotten')
+    if (prepared?.state === 'forgotten') {
       throw new BackgroundDwnError('This source was forgotten.', 'SOURCE_FORGOTTEN', 410);
-    if (prepared && prepared.digest !== hash)
+    }
+    if (prepared && prepared.digest !== hash) {
       throw new BackgroundDwnError(
-        'This operation key was already used for different data.',
+        options.conflictMessage ?? 'This operation key was already used for different data.',
         'BACKGROUND_OPERATION_CONFLICT',
         409,
       );
-    const path = protocolPaths(bundle).find(path => path.path === op.path)!;
+    }
     // A current DWN permission is mandatory even when replaying a prepared write.
-    const delegatedGrant = await this.currentWriteGrant(enbox, op.module, op.path, DwnInterface.RecordsWrite);
+    const delegatedGrant = await this.currentWriteGrant(enbox, module, path, DwnInterface.RecordsWrite);
     const preparedDelegate = prepared ? preparedMessageDelegateDid(prepared) : undefined;
     if (
       prepared &&
@@ -927,81 +911,27 @@ export class BackgroundDwnStore {
       enbox.delegateDid &&
       preparedDelegate !== enbox.delegateDid
     ) {
-      const observedBefore = await this.readVersion(enbox, prepared.record_id, op.module, op.path);
+      const observedBefore = await this.readVersion(enbox, prepared.record_id, module, path);
       if (observedBefore?.cid === prepared.data_cid) {
         assertActive();
-        this.db
-          .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-          .run(new Date().toISOString(), op.operationId);
-        return { committed: true, recordId: prepared.record_id, dataCid: prepared.data_cid };
+        this.markOutboxCommitted(operationId);
+        return { recordId: prepared.record_id, dataCid: prepared.data_cid };
       }
-      this.db
-        .prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'")
-        .run(op.operationId);
+      this.deletePreparedOutbox(operationId);
       prepared = undefined;
     }
-    let justPrepared = false;
+    let skipInitialObserve = false;
     let knownPrevious: Awaited<ReturnType<BackgroundDwnStore['readVersion']>> | undefined;
     if (!prepared) {
       await this.importOwnerDefinitions(enbox, bundle, new Set());
-      const previous = op.recordId ? await this.readVersion(enbox, op.recordId, op.module, op.path) : undefined;
-      if (
-        op.recordId &&
-        (!previous ||
-          previous.cid !== op.expectedDataCid ||
-          previous.descriptor.module !== op.module ||
-          previous.descriptor.modulePath !== op.path)
-      )
-        throw new BackgroundDwnError(
-          'This record changed. Review the latest version before updating it.',
-          'BACKGROUND_RECORD_CONFLICT',
-          409,
-        );
-      knownPrevious = previous;
-      const inner = orderBySchema(path.schema, op.data);
-      const data =
-        bundle.storage === 'broker-catalog-v1'
-          ? {
-              schemaVersion: 1,
-              importId: digest(op.operationId).slice(0, 32),
-              inputDigest: digest(bundle.id + '\0' + JSON.stringify(inner)),
-              data: inner,
-            }
-          : op.data;
-      const parentContextId =
-        op.parentContextId ??
-        (previous?.descriptor.parentId ? previous.contextId?.split('/').slice(0, -1).join('/') : undefined);
-      assertActive();
-      // store:false constructs and encrypts only. Its synthetic 202 is NEVER
-      // interpreted as durable persistence; only the later remote send/read is.
-      const draft = await enbox.agent.processDwnRequest({
-        author: enbox.connectedDid,
-        target: enbox.connectedDid,
-        granteeDid: enbox.delegateDid,
-        messageType: DwnInterface.RecordsWrite,
-        store: false,
-        messageParams: {
-          module: op.module,
-          modulePath: op.path,
-          schema: path.schemaUri,
-          dataFormat: 'application/json',
-          delegatedGrant,
-          ...(op.recordId ? { recordId: op.recordId } : {}),
-          ...(previous
-            ? { dateCreated: previous.descriptor.dateCreated, recipient: previous.descriptor.recipient }
-            : {}),
-          ...(parentContextId ? { parentContextId } : {}),
-          ...(op.tags ? { tags: op.tags } : previous?.descriptor.tags ? { tags: previous.descriptor.tags } : {}),
-        },
-        dataStream: new Blob([JSON.stringify(data)], { type: 'application/json' }),
-      });
-      if (!draft.message?.encryption || !(draft.data instanceof Blob))
-        throw new BackgroundDwnError(
-          'The delegate could not prepare an encrypted write.',
-          'BACKGROUND_ENCRYPTION_REQUIRED',
-          403,
-        );
-      await this.publishAudienceControls(enbox, bundle, draft.message, allowedModules, assertActive);
+      const preparedDraft = await options.prepare(delegatedGrant);
+      const { draft } = preparedDraft;
+      if (!draft.message?.encryption || !(draft.data instanceof Blob)) {
+        throw new BackgroundDwnError(options.encryptionErrorMessage, 'BACKGROUND_ENCRYPTION_REQUIRED', 403);
+      }
+      if (preparedDraft.afterDraft) {
+        await preparedDraft.afterDraft(draft.message);
+      }
       const encrypted = Buffer.from(await draft.data.arrayBuffer());
       const recordId = draft.message.recordId;
       const cid = draft.message.descriptor.dataCid;
@@ -1011,35 +941,34 @@ export class BackgroundDwnStore {
           "INSERT INTO background_dwn_outbox(operation_id,digest,record_id,data_cid,message_json,encrypted_data,state,expected_data_cid,created_at,delegate_did) VALUES(?,?,?,?,?,?,'prepared',?,?,?)",
         )
         .run(
-          op.operationId,
+          operationId,
           hash,
           recordId,
           cid,
           JSON.stringify(draft.message),
           encrypted,
-          op.expectedDataCid ?? null,
+          options.expectedDataCid ?? null,
           new Date().toISOString(),
           enbox.delegateDid ?? null,
         );
       prepared = this.db
         .prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?')
-        .get(op.operationId) as unknown as PreparedWrite;
-      justPrepared = true;
+        .get(operationId) as unknown as PreparedWrite;
+      skipInitialObserve = Boolean(preparedDraft.skipInitialObserve);
+      knownPrevious = preparedDraft.knownPrevious;
     }
-    if (prepared.state === 'committed')
-      return { committed: true, recordId: prepared.record_id, dataCid: prepared.data_cid };
+    if (prepared.state === 'committed') {
+      return { recordId: prepared.record_id, dataCid: prepared.data_cid };
+    }
     // For fresh writes prepared in this call, new records cannot exist remotely yet
     // and updates already checked `knownPrevious` above; outbox replays still probe remote state.
-    const observed = justPrepared
+    const observed = skipInitialObserve
       ? knownPrevious
-      : await this.readVersion(enbox, prepared.record_id, op.module, op.path);
+      : await this.readVersion(enbox, prepared.record_id, module, path);
     if (observed?.cid !== prepared.data_cid) {
-      if (observed && observed.cid !== prepared.expected_data_cid)
-        throw new BackgroundDwnError(
-          'The record changed while this write was pending.',
-          'BACKGROUND_RECORD_CONFLICT',
-          409,
-        );
+      if (observed && observed.cid !== prepared.expected_data_cid) {
+        throw new BackgroundDwnError(options.recordConflictMessage, 'BACKGROUND_RECORD_CONFLICT', 409);
+      }
       assertActive();
       let sent: Awaited<ReturnType<typeof enbox.agent.sendDwnRequest>>;
       try {
@@ -1059,33 +988,120 @@ export class BackgroundDwnStore {
       }
       if (sent.reply.status.code === 401 || sent.reply.status.code === 403) {
         this.importedDefinitions.delete(enbox);
-        const verifiedOnRefusal = await this.readVersion(enbox, prepared.record_id, op.module, op.path).catch(
+        const verifiedOnRefusal = await this.readVersion(enbox, prepared.record_id, module, path).catch(
           () => undefined,
         );
         if (verifiedOnRefusal?.cid === prepared.data_cid) {
           assertActive();
-          this.db
-            .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-            .run(new Date().toISOString(), op.operationId);
-          return { committed: true, recordId: prepared.record_id, dataCid: prepared.data_cid };
+          this.markOutboxCommitted(operationId);
+          return { recordId: prepared.record_id, dataCid: prepared.data_cid };
         }
-        this.db
-          .prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'")
-          .run(op.operationId);
+        this.deletePreparedOutbox(operationId);
         throw Object.assign(this.remoteError(sent.reply.status.code), { unsent: true });
       }
-      if (![200, 202, 409].includes(sent.reply.status.code)) throw this.remoteError(sent.reply.status.code);
-      if (sent.reply.status.code !== 202) {
-        if (sent.reply.status.code === 409) this.importedDefinitions.delete(enbox);
-        const verified = await this.readVersion(enbox, prepared.record_id, op.module, op.path);
+      if (![200, 202, 409].includes(sent.reply.status.code)) {
+        const err = this.remoteError(sent.reply.status.code);
+        (err as { dwnReply?: unknown }).dwnReply = sent.reply.status as {
+          detail?: string;
+          info?: Record<string, unknown>;
+        };
+        throw err;
+      }
+      if (sent.reply.status.code === 409) {
+        this.importedDefinitions.delete(enbox);
+      }
+      if (!(options.trust202OnSend && sent.reply.status.code === 202)) {
+        const verified = await this.readVersion(enbox, prepared.record_id, module, path);
         if (verified?.cid !== prepared.data_cid) throw this.remoteError(503);
       }
     }
     assertActive();
-    this.db
-      .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-      .run(new Date().toISOString(), op.operationId);
-    return { committed: true, recordId: prepared.record_id, dataCid: prepared.data_cid };
+    this.markOutboxCommitted(operationId);
+    return { recordId: prepared.record_id, dataCid: prepared.data_cid };
+  }
+  private async commit(
+    enbox: Enbox,
+    bundle: ProtocolBundle,
+    op: Extract<BackgroundDataOperation, { operation: 'commit' }>,
+    assertActive: () => void,
+    allowedModules: readonly string[],
+  ): Promise<BackgroundDataResult> {
+    const { sourceJobId, ...semantic } = op;
+    const path = protocolPaths(bundle).find(item => item.path === op.path)!;
+    const committed = await this.executeOutboxWrite({
+      enbox,
+      bundle,
+      module: op.module,
+      path: op.path,
+      operationId: op.operationId,
+      sourceJobId,
+      hash: digest(canonicalJson(semantic)),
+      expectedDataCid: op.expectedDataCid ?? null,
+      recordConflictMessage: 'The record changed while this write was pending.',
+      encryptionErrorMessage: 'The delegate could not prepare an encrypted write.',
+      trust202OnSend: true,
+      assertActive,
+      prepare: async delegatedGrant => {
+        const previous = op.recordId ? await this.readVersion(enbox, op.recordId, op.module, op.path) : undefined;
+        if (
+          op.recordId &&
+          (!previous ||
+            previous.cid !== op.expectedDataCid ||
+            previous.descriptor.module !== op.module ||
+            previous.descriptor.modulePath !== op.path)
+        ) {
+          throw new BackgroundDwnError(
+            'This record changed. Review the latest version before updating it.',
+            'BACKGROUND_RECORD_CONFLICT',
+            409,
+          );
+        }
+        const inner = orderBySchema(path.schema, op.data);
+        const data =
+          bundle.storage === 'broker-catalog-v1'
+            ? {
+                schemaVersion: 1,
+                importId: digest(op.operationId).slice(0, 32),
+                inputDigest: digest(`${bundle.id}\0${JSON.stringify(inner)}`),
+                data: inner,
+              }
+            : op.data;
+        const parentContextId =
+          op.parentContextId ??
+          (previous?.descriptor.parentId ? previous.contextId?.split('/').slice(0, -1).join('/') : undefined);
+        assertActive();
+        // store:false constructs and encrypts only. Its synthetic 202 is NEVER
+        // interpreted as durable persistence; only the later remote send/read is.
+        const draft = await enbox.agent.processDwnRequest({
+          author: enbox.connectedDid,
+          target: enbox.connectedDid,
+          granteeDid: enbox.delegateDid,
+          messageType: DwnInterface.RecordsWrite,
+          store: false,
+          messageParams: {
+            module: op.module,
+            modulePath: op.path,
+            schema: path.schemaUri,
+            dataFormat: 'application/json',
+            delegatedGrant,
+            ...(op.recordId ? { recordId: op.recordId } : {}),
+            ...(previous
+              ? { dateCreated: previous.descriptor.dateCreated, recipient: previous.descriptor.recipient }
+              : {}),
+            ...(parentContextId ? { parentContextId } : {}),
+            ...(op.tags ? { tags: op.tags } : previous?.descriptor.tags ? { tags: previous.descriptor.tags } : {}),
+          },
+          dataStream: new Blob([JSON.stringify(data)], { type: 'application/json' }),
+        });
+        return {
+          draft,
+          knownPrevious: previous,
+          skipInitialObserve: true,
+          afterDraft: message => this.publishAudienceControls(enbox, bundle, message, allowedModules, assertActive),
+        };
+      },
+    });
+    return { committed: true, recordId: committed.recordId, dataCid: committed.dataCid };
   }
   private async writeAttachment(
     enbox: Enbox,
@@ -1096,190 +1112,61 @@ export class BackgroundDwnStore {
     assertActive: () => void,
   ): Promise<BackgroundDataResult> {
     const { sourceJobId, ...semantic } = op;
-    const hash = digest(canonicalJson(semantic));
-    if (sourceJobId)
-      this.db
-        .prepare('INSERT OR IGNORE INTO background_dwn_job_operations(job_id,operation_id) VALUES(?,?)')
-        .run(sourceJobId, op.operationId);
-    let prepared = this.db.prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?').get(op.operationId) as
-      | PreparedWrite
-      | undefined;
-    if (prepared?.state === 'forgotten')
-      throw new BackgroundDwnError('This source was forgotten.', 'SOURCE_FORGOTTEN', 410);
-    if (prepared && prepared.digest !== hash)
-      throw new BackgroundDwnError(
-        'This operation key was already used for different data.',
-        'BACKGROUND_OPERATION_CONFLICT',
-        409,
-      );
-    const delegatedGrant = await this.currentWriteGrant(
-      enbox,
-      ATTACHMENT_PROTOCOL_URI,
-      'attachment',
-      DwnInterface.RecordsWrite,
-    );
     const filename = attachmentFilename(op.filename);
     const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const makeRef = (recordId: string, dataCid: string) => ({
-      recordId,
-      dataCid,
-      filename,
-      mimeType: detectedMime,
-      size: bytes.byteLength,
-      sha256,
-    });
-    const preparedDelegate = prepared ? preparedMessageDelegateDid(prepared) : undefined;
-    if (
-      prepared &&
-      prepared.state === 'prepared' &&
-      preparedDelegate &&
-      enbox.delegateDid &&
-      preparedDelegate !== enbox.delegateDid
-    ) {
-      const observedBefore = await this.readVersion(enbox, prepared.record_id, ATTACHMENT_PROTOCOL_URI, 'attachment');
-      if (observedBefore?.cid === prepared.data_cid) {
+    const committed = await this.executeOutboxWrite({
+      enbox,
+      bundle,
+      module: ATTACHMENT_PROTOCOL_URI,
+      path: 'attachment',
+      operationId: op.operationId,
+      sourceJobId,
+      hash: digest(canonicalJson(semantic)),
+      recordConflictMessage: 'The attachment record already exists with different content.',
+      encryptionErrorMessage: 'The delegate could not prepare an encrypted attachment write.',
+      assertActive,
+      prepare: async delegatedGrant => {
+        const uploadId =
+          typeof op.uploadId === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(op.uploadId)
+            ? op.uploadId
+            : `bg-${digest(op.operationId).slice(0, 32)}`;
+        const encoded = await attachmentCodec.encode({
+          filename,
+          mimeType: detectedMime,
+          blob: new Blob([new Uint8Array(bytes)], { type: detectedMime }),
+        });
         assertActive();
-        this.db
-          .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-          .run(new Date().toISOString(), op.operationId);
-        return {
-          committed: true,
-          recordId: prepared.record_id,
-          dataCid: prepared.data_cid,
-          attachmentRef: makeRef(prepared.record_id, prepared.data_cid),
-        };
-      }
-      this.db
-        .prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'")
-        .run(op.operationId);
-      prepared = undefined;
-    }
-    if (!prepared) {
-      await this.importOwnerDefinitions(enbox, bundle, new Set());
-      const uploadId =
-        typeof op.uploadId === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(op.uploadId)
-          ? op.uploadId
-          : `bg-${digest(op.operationId).slice(0, 32)}`;
-      const encoded = await attachmentCodec.encode({
-        filename,
-        mimeType: detectedMime,
-        blob: new Blob([new Uint8Array(bytes)], { type: detectedMime }),
-      });
-      assertActive();
-      const draft = await enbox.agent.processDwnRequest({
-        author: enbox.connectedDid,
-        target: enbox.connectedDid,
-        granteeDid: enbox.delegateDid,
-        messageType: DwnInterface.RecordsWrite,
-        store: false,
-        messageParams: {
-          module: ATTACHMENT_PROTOCOL_URI,
-          modulePath: 'attachment',
-          schema: bundle.definition.types.attachment?.schema,
-          dataFormat: encoded.dataFormat,
-          delegatedGrant,
-          tags: { uploadId },
-        },
-        dataStream: encoded.data,
-      });
-      if (!draft.message?.encryption || !(draft.data instanceof Blob)) {
-        throw new BackgroundDwnError(
-          'The delegate could not prepare an encrypted attachment write.',
-          'BACKGROUND_ENCRYPTION_REQUIRED',
-          403,
-        );
-      }
-      const encrypted = Buffer.from(await draft.data.arrayBuffer());
-      const recordId = draft.message.recordId;
-      const cid = draft.message.descriptor.dataCid;
-      assertActive();
-      this.db
-        .prepare(
-          "INSERT INTO background_dwn_outbox(operation_id,digest,record_id,data_cid,message_json,encrypted_data,state,expected_data_cid,created_at,delegate_did) VALUES(?,?,?,?,?,?,'prepared',?,?,?)",
-        )
-        .run(
-          op.operationId,
-          hash,
-          recordId,
-          cid,
-          JSON.stringify(draft.message),
-          encrypted,
-          null,
-          new Date().toISOString(),
-          enbox.delegateDid ?? null,
-        );
-      prepared = this.db
-        .prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?')
-        .get(op.operationId) as unknown as PreparedWrite;
-    }
-    if (prepared.state === 'committed') {
-      return {
-        committed: true,
-        recordId: prepared.record_id,
-        dataCid: prepared.data_cid,
-        attachmentRef: makeRef(prepared.record_id, prepared.data_cid),
-      };
-    }
-    const observed = await this.readVersion(enbox, prepared.record_id, ATTACHMENT_PROTOCOL_URI, 'attachment');
-    if (observed?.cid !== prepared.data_cid) {
-      if (observed)
-        throw new BackgroundDwnError(
-          'The attachment record already exists with different content.',
-          'BACKGROUND_RECORD_CONFLICT',
-          409,
-        );
-      assertActive();
-      let sent: Awaited<ReturnType<typeof enbox.agent.sendDwnRequest>>;
-      try {
-        sent = await enbox.agent.sendDwnRequest({
+        const draft = await enbox.agent.processDwnRequest({
           author: enbox.connectedDid,
           target: enbox.connectedDid,
+          granteeDid: enbox.delegateDid,
           messageType: DwnInterface.RecordsWrite,
-          rawMessage: JSON.parse(prepared.message_json) as RecordsWriteMessage,
-          dataStream: new Blob([new Uint8Array(prepared.encrypted_data)]),
+          store: false,
+          messageParams: {
+            module: ATTACHMENT_PROTOCOL_URI,
+            modulePath: 'attachment',
+            schema: bundle.definition.types.attachment?.schema,
+            dataFormat: encoded.dataFormat,
+            delegatedGrant,
+            tags: { uploadId },
+          },
+          dataStream: encoded.data,
         });
-      } catch (err) {
-        const errStatus = (err as { status?: number })?.status;
-        if (errStatus === 413 || errStatus === 507 || errStatus === 402) throw this.remoteError(errStatus);
-        throw err;
-      }
-      if (sent.reply.status.code === 401 || sent.reply.status.code === 403) {
-        const verifiedOnRefusal = await this.readVersion(
-          enbox,
-          prepared.record_id,
-          ATTACHMENT_PROTOCOL_URI,
-          'attachment',
-        ).catch(() => undefined);
-        if (verifiedOnRefusal?.cid === prepared.data_cid) {
-          assertActive();
-          this.db
-            .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-            .run(new Date().toISOString(), op.operationId);
-          return {
-            committed: true,
-            recordId: prepared.record_id,
-            dataCid: prepared.data_cid,
-            attachmentRef: makeRef(prepared.record_id, prepared.data_cid),
-          };
-        }
-        this.db
-          .prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'")
-          .run(op.operationId);
-        throw Object.assign(this.remoteError(sent.reply.status.code), { unsent: true });
-      }
-      if (![200, 202, 409].includes(sent.reply.status.code)) throw this.remoteError(sent.reply.status.code);
-      const verified = await this.readVersion(enbox, prepared.record_id, ATTACHMENT_PROTOCOL_URI, 'attachment');
-      if (verified?.cid !== prepared.data_cid) throw this.remoteError(503);
-    }
-    assertActive();
-    this.db
-      .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-      .run(new Date().toISOString(), op.operationId);
+        return { draft };
+      },
+    });
     return {
       committed: true,
-      recordId: prepared.record_id,
-      dataCid: prepared.data_cid,
-      attachmentRef: makeRef(prepared.record_id, prepared.data_cid),
+      recordId: committed.recordId,
+      dataCid: committed.dataCid,
+      attachmentRef: {
+        recordId: committed.recordId,
+        dataCid: committed.dataCid,
+        filename,
+        mimeType: detectedMime,
+        size: bytes.byteLength,
+        sha256,
+      },
     };
   }
 
@@ -1311,151 +1198,41 @@ export class BackgroundDwnStore {
         sha256: createHash('sha256').update(input.bytes).digest('hex'),
       }),
     );
-    if (input.sourceJobId) {
-      this.db
-        .prepare('INSERT OR IGNORE INTO background_dwn_job_operations(job_id,operation_id) VALUES(?,?)')
-        .run(input.sourceJobId, input.operationId);
-    }
-    let prepared = this.db.prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?').get(input.operationId) as
-      | PreparedWrite
-      | undefined;
-    if (prepared?.state === 'forgotten')
-      throw new BackgroundDwnError('This source was forgotten.', 'SOURCE_FORGOTTEN', 410);
-    if (prepared && prepared.digest !== hash)
-      throw new BackgroundDwnError(
-        'This operation key was already used for different binary data.',
-        'BACKGROUND_OPERATION_CONFLICT',
-        409,
-      );
-    const delegatedGrant = await this.currentWriteGrant(enbox, input.module, input.path, DwnInterface.RecordsWrite);
-    const preparedDelegate = prepared ? preparedMessageDelegateDid(prepared) : undefined;
-    if (
-      prepared &&
-      prepared.state === 'prepared' &&
-      preparedDelegate &&
-      enbox.delegateDid &&
-      preparedDelegate !== enbox.delegateDid
-    ) {
-      const observedBefore = await this.readVersion(enbox, prepared.record_id, input.module, input.path);
-      if (observedBefore?.cid === prepared.data_cid) {
+    return this.executeOutboxWrite({
+      enbox,
+      bundle,
+      module: input.module,
+      path: input.path,
+      operationId: input.operationId,
+      sourceJobId: input.sourceJobId,
+      hash,
+      conflictMessage: 'This operation key was already used for different binary data.',
+      recordConflictMessage: 'The binary record already exists with different content.',
+      encryptionErrorMessage: 'The delegate could not prepare an encrypted binary write.',
+      assertActive,
+      prepare: async delegatedGrant => {
         assertActive();
-        this.db
-          .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-          .run(new Date().toISOString(), input.operationId);
-        return { recordId: prepared.record_id, dataCid: prepared.data_cid };
-      }
-      this.db
-        .prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'")
-        .run(input.operationId);
-      prepared = undefined;
-    }
-    if (!prepared) {
-      await this.importOwnerDefinitions(enbox, bundle, new Set());
-      assertActive();
-      const draft = await enbox.agent.processDwnRequest({
-        author: enbox.connectedDid,
-        target: enbox.connectedDid,
-        granteeDid: enbox.delegateDid,
-        messageType: DwnInterface.RecordsWrite,
-        store: false,
-        messageParams: {
-          module: input.module,
-          modulePath: input.path,
-          dataFormat: input.dataFormat,
-          delegatedGrant,
-          ...(input.parentContextId ? { parentContextId: input.parentContextId } : {}),
-          ...(input.messageTimestamp
-            ? { messageTimestamp: input.messageTimestamp, dateCreated: input.messageTimestamp }
-            : {}),
-        },
-        dataStream: new Blob([new Uint8Array(input.bytes)], { type: input.dataFormat }),
-      });
-      if (!draft.message?.encryption || !(draft.data instanceof Blob)) {
-        throw new BackgroundDwnError(
-          'The delegate could not prepare an encrypted binary write.',
-          'BACKGROUND_ENCRYPTION_REQUIRED',
-          403,
-        );
-      }
-      const encrypted = Buffer.from(await draft.data.arrayBuffer());
-      const recordId = draft.message.recordId;
-      const cid = draft.message.descriptor.dataCid;
-      assertActive();
-      this.db
-        .prepare(
-          "INSERT INTO background_dwn_outbox(operation_id,digest,record_id,data_cid,message_json,encrypted_data,state,expected_data_cid,created_at,delegate_did) VALUES(?,?,?,?,?,?,'prepared',?,?,?)",
-        )
-        .run(
-          input.operationId,
-          hash,
-          recordId,
-          cid,
-          JSON.stringify(draft.message),
-          encrypted,
-          null,
-          new Date().toISOString(),
-          enbox.delegateDid ?? null,
-        );
-      prepared = this.db
-        .prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?')
-        .get(input.operationId) as unknown as PreparedWrite;
-    }
-    if (prepared.state === 'committed') {
-      return { recordId: prepared.record_id, dataCid: prepared.data_cid };
-    }
-    const observed = await this.readVersion(enbox, prepared.record_id, input.module, input.path);
-    if (observed?.cid !== prepared.data_cid) {
-      if (observed)
-        throw new BackgroundDwnError(
-          'The binary record already exists with different content.',
-          'BACKGROUND_RECORD_CONFLICT',
-          409,
-        );
-      assertActive();
-      let sent: Awaited<ReturnType<typeof enbox.agent.sendDwnRequest>>;
-      try {
-        sent = await enbox.agent.sendDwnRequest({
+        const draft = await enbox.agent.processDwnRequest({
           author: enbox.connectedDid,
           target: enbox.connectedDid,
+          granteeDid: enbox.delegateDid,
           messageType: DwnInterface.RecordsWrite,
-          rawMessage: JSON.parse(prepared.message_json) as RecordsWriteMessage,
-          dataStream: new Blob([new Uint8Array(prepared.encrypted_data)]),
+          store: false,
+          messageParams: {
+            module: input.module,
+            modulePath: input.path,
+            dataFormat: input.dataFormat,
+            delegatedGrant,
+            ...(input.parentContextId ? { parentContextId: input.parentContextId } : {}),
+            ...(input.messageTimestamp
+              ? { messageTimestamp: input.messageTimestamp, dateCreated: input.messageTimestamp }
+              : {}),
+          },
+          dataStream: new Blob([new Uint8Array(input.bytes)], { type: input.dataFormat }),
         });
-      } catch (err) {
-        const errStatus = (err as { status?: number })?.status;
-        if (errStatus === 413 || errStatus === 507 || errStatus === 402) throw this.remoteError(errStatus);
-        throw err;
-      }
-      if (sent.reply.status.code === 401 || sent.reply.status.code === 403) {
-        const verifiedOnRefusal = await this.readVersion(enbox, prepared.record_id, input.module, input.path).catch(
-          () => undefined,
-        );
-        if (verifiedOnRefusal?.cid === prepared.data_cid) {
-          assertActive();
-          this.db
-            .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-            .run(new Date().toISOString(), input.operationId);
-          return { recordId: prepared.record_id, dataCid: prepared.data_cid };
-        }
-        this.db
-          .prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'")
-          .run(input.operationId);
-        throw Object.assign(this.remoteError(sent.reply.status.code), { unsent: true });
-      }
-      if (![200, 202, 409].includes(sent.reply.status.code)) {
-        const detail = sent.reply.status as { detail?: string; info?: Record<string, unknown> };
-        const err = this.remoteError(sent.reply.status.code);
-        (err as { dwnReply?: unknown }).dwnReply = detail;
-        throw err;
-      }
-      const verified = await this.readVersion(enbox, prepared.record_id, input.module, input.path);
-      if (verified?.cid !== prepared.data_cid) throw this.remoteError(503);
-    }
-    assertActive();
-    this.db
-      .prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?")
-      .run(new Date().toISOString(), input.operationId);
-    return { recordId: prepared.record_id, dataCid: prepared.data_cid };
+        return { draft };
+      },
+    });
   }
 
   private async writePortableFile(

@@ -1,152 +1,84 @@
-import type { RefObject } from 'react';
 import { ArrowRight, Menu, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, X } from 'lucide-react';
-import type { Conversation } from '../api';
 import { BriandMark, BriandWordmark } from '../shared/BriandMark';
-import type { ServiceWorkerUpdateState } from '../browser-startup';
-import type { BrowserSnapshot } from '../enbox-client';
-import { WorkspaceNavigation } from './Sidebar';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
-import type { PrimaryView, WorkspaceView } from './types';
+import { WorkspaceNavigation } from './Sidebar';
+import type { WorkspaceAppState } from './useWorkspaceApp';
 
-export interface WorkspaceTopbarProps {
-  workspaceView: WorkspaceView;
-  activeView: PrimaryView;
-  sidebarOpen: boolean;
-  menuButtonRef: RefObject<HTMLButtonElement | null>;
-  currentConversation?: Conversation;
-  selectedConversationId: string | null;
-  ownerDid?: string;
-  connected: boolean;
-  connectionState?: BrowserSnapshot['connection'];
-  busy: boolean;
-  hasDetails: boolean;
-  detailsOpen: boolean;
-  totalPendingInbox: number;
-  offline: boolean;
-  appUpdate: ServiceWorkerUpdateState;
-  dismissedUpdate: boolean;
-  updateBlocked: boolean;
-  tenantInactive: boolean;
-  definitionOutdated: boolean;
-  needsRenewal: boolean;
-  error: string;
-  errorCode?: string;
-  onOpenSidebar: () => void;
-  onStartRename: (title: string) => void;
-  onShareFeedback: () => void;
-  onToggleDetails: () => void;
-  onNewChat: () => void;
-  onNavigate: (view: PrimaryView) => void;
-  onApplyUpdate: () => void;
-  onDismissUpdate: () => void;
-  onDisconnect: () => void;
-  onRenew: () => void;
-  onConnect: () => void;
-  onDismissError: () => void;
-}
+export function WorkspaceTopbar({ app }: { app: WorkspaceAppState }) {
+  const { data, nav, session, chat, updateBlocked } = app;
+  const connected = !!session.status?.connected;
+  const ownerDid = session.browser.did;
+  const hasDetails = chat.runs.length > 0 || chat.activities.length > 0;
 
-export function WorkspaceTopbar({
-  workspaceView,
-  activeView,
-  sidebarOpen,
-  menuButtonRef,
-  currentConversation,
-  selectedConversationId,
-  ownerDid,
-  connected,
-  connectionState,
-  busy,
-  hasDetails,
-  detailsOpen,
-  totalPendingInbox,
-  offline,
-  appUpdate,
-  dismissedUpdate,
-  updateBlocked,
-  tenantInactive,
-  definitionOutdated,
-  needsRenewal,
-  error,
-  errorCode,
-  onOpenSidebar,
-  onStartRename,
-  onShareFeedback,
-  onToggleDetails,
-  onNewChat,
-  onNavigate,
-  onApplyUpdate,
-  onDismissUpdate,
-  onDisconnect,
-  onRenew,
-  onConnect,
-  onDismissError,
-}: WorkspaceTopbarProps) {
   return (
     <>
-      <header className={`topbar ${workspaceView === 'chat' ? '' : 'page-topbar'}`}>
+      <header className={`topbar ${nav.workspaceView === 'chat' ? '' : 'page-topbar'}`}>
         <div className="topbar-left">
           <button
-            ref={menuButtonRef}
-            aria-expanded={sidebarOpen}
+            ref={nav.menuButton}
+            aria-expanded={nav.sidebar}
             aria-controls="workspace-sidebar"
             className="icon-button mobile-menu"
             aria-label="Open navigation"
-            onClick={onOpenSidebar}
+            onClick={() => nav.setSidebar(true)}
           >
             <Menu size={20} />
           </button>
           {/* Pages carry their own large title, so the mobile bar shows the wordmark instead of repeating it. */}
-          {workspaceView === 'chat' ? (
-            <span className="topbar-title">{currentConversation?.title || 'New chat'}</span>
+          {nav.workspaceView === 'chat' ? (
+            <span className="topbar-title">{chat.current?.title || 'New chat'}</span>
           ) : (
             <span className="topbar-brand" aria-hidden="true">
               <BriandMark />
               <BriandWordmark />
             </span>
           )}
-          {currentConversation && workspaceView === 'chat' && (
+          {chat.current && nav.workspaceView === 'chat' && (
             <button
               className="icon-button subtle"
               aria-label="Rename conversation"
-              disabled={busy}
-              onClick={() => onStartRename(currentConversation.title)}
+              disabled={chat.busy}
+              onClick={() => {
+                chat.setNewTitle(chat.current!.title);
+                chat.setRenaming(true);
+              }}
             >
               <Pencil size={14} />
             </button>
           )}
         </div>
         <div className="topbar-actions">
-          {workspaceView === 'chat' && selectedConversationId && currentConversation && ownerDid && (
+          {nav.workspaceView === 'chat' && chat.selected && chat.current && ownerDid && (
             <button
               type="button"
               className="text-button topbar-feedback-btn"
               aria-label="Share feedback and traces"
               title="Share feedback"
-              onClick={onShareFeedback}
+              onClick={() => chat.setFeedbackModal({ rating: 'note' })}
             >
               <MessageSquare size={15} /> <span className="topbar-action-label">Share feedback</span>
             </button>
           )}
-          {workspaceView === 'chat' && hasDetails && (
+          {nav.workspaceView === 'chat' && hasDetails && (
             <button
               type="button"
-              className={`icon-button ${detailsOpen ? 'is-active' : ''}`}
-              aria-pressed={detailsOpen}
-              aria-label={detailsOpen ? 'Hide response details' : 'Show response details'}
+              className={`icon-button ${nav.detailsOpen ? 'is-active' : ''}`}
+              aria-pressed={nav.detailsOpen}
+              aria-label={nav.detailsOpen ? 'Hide response details' : 'Show response details'}
               title="Response details"
-              onClick={onToggleDetails}
+              onClick={() => nav.setDetailsOpen(open => !open)}
             >
-              {detailsOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
+              {nav.detailsOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
             </button>
           )}
-          {workspaceView === 'chat' && selectedConversationId && (
+          {nav.workspaceView === 'chat' && chat.selected && (
             <button
               type="button"
               className="icon-button mobile-only-new"
               aria-label="New chat"
-              disabled={busy}
-              onClick={onNewChat}
+              disabled={chat.busy}
+              onClick={() => void chat.selectConversation(null)}
             >
               <Plus size={18} />
             </button>
@@ -156,19 +88,19 @@ export function WorkspaceTopbar({
 
       <WorkspaceNavigation
         mobile
-        inert={sidebarOpen}
-        active={activeView}
-        onNavigate={onNavigate}
-        pending={totalPendingInbox}
+        inert={nav.sidebar}
+        active={nav.activeView}
+        onNavigate={nav.navigate}
+        pending={data.totalPendingInbox}
       />
 
-      {offline && (
+      {session.offline && (
         <div className="offline-banner" role="status">
           You’re offline. You can read saved chats and memories here — Briand will reply once you’re back online.
         </div>
       )}
 
-      {appUpdate.available && !dismissedUpdate && (
+      {session.appUpdate.available && !session.dismissedUpdate && (
         <div className="app-update-banner" role="status">
           <span>
             {updateBlocked
@@ -179,22 +111,22 @@ export function WorkspaceTopbar({
             <button
               type="button"
               className="button secondary small"
-              disabled={updateBlocked || appUpdate.updating}
-              onClick={onApplyUpdate}
+              disabled={updateBlocked || session.appUpdate.updating}
+              onClick={() => void session.applyAppUpdate(updateBlocked)}
             >
-              {appUpdate.updating ? 'Updating…' : 'Update now'}
+              {session.appUpdate.updating ? 'Updating…' : 'Update now'}
             </button>
-            {!appUpdate.updating && (
-              <button type="button" className="button ghost small" onClick={onDismissUpdate}>
+            {!session.appUpdate.updating && (
+              <button type="button" className="button ghost small" onClick={() => session.setDismissedUpdate(true)}>
                 Later
               </button>
             )}
           </div>
-          {appUpdate.error && <span className="inline-error">{appUpdate.error}</span>}
+          {session.appUpdate.error && <span className="inline-error">{session.appUpdate.error}</span>}
         </div>
       )}
 
-      {tenantInactive && (
+      {session.tenantInactive && (
         <div className="error-banner page-banner" role="alert">
           <span>
             This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet or disconnect and sign in with an
@@ -204,46 +136,50 @@ export function WorkspaceTopbar({
             <a href={DEFAULT_WALLET_URL} target="_blank" rel="noreferrer">
               Open Enbox Wallet
             </a>
-            <button onClick={onDisconnect}>
+            <button onClick={() => void session.disconnect()}>
               Disconnect <ArrowRight size={14} />
             </button>
           </div>
         </div>
       )}
 
-      {definitionOutdated && (
+      {session.definitionOutdated && (
         <div className="notice-banner renewal-banner page-banner" role="status">
           <span>New capabilities are ready. Update your wallet permissions to use them.</span>
-          <button onClick={onRenew}>
+          <button onClick={() => void session.renewBrowser()}>
             Update permissions <ArrowRight size={14} />
           </button>
         </div>
       )}
 
-      {(needsRenewal || connectionState === 'expiring-soon') && (
+      {(session.needsRenewal || session.status?.connection === 'expiring-soon') && (
         <div className="notice-banner renewal-banner page-banner" role="status">
           <span>
-            {needsRenewal
+            {session.needsRenewal
               ? 'Your wallet authorization needs renewing before we can continue.'
               : 'Your wallet authorization expires soon.'}
           </span>
-          <button onClick={onRenew}>
+          <button onClick={() => void session.renewBrowser()}>
             Renew access <ArrowRight size={14} />
           </button>
         </div>
       )}
 
-      {workspaceView !== 'chat' && error && (
+      {nav.workspaceView !== 'chat' && session.error && (
         <div className="error-banner page-banner" role="alert">
-          <span>{error}</span>
+          <span>{session.error}</span>
           <div>
-            {connected && isTenantInactiveError(error, errorCode) && <button onClick={onDisconnect}>Disconnect</button>}
-            {connected && isRenewalRequiredError(error, errorCode) && <button onClick={onRenew}>Renew access</button>}
-            {isEntitlementErrorCode(errorCode) && (
-              <button onClick={() => onNavigate('settings')}>Open Plan &amp; Credits</button>
+            {connected && isTenantInactiveError(session.error, session.errorCode) && (
+              <button onClick={() => void session.disconnect()}>Disconnect</button>
             )}
-            {!connected && <button onClick={onConnect}>Connect</button>}
-            <button aria-label="Dismiss error" onClick={onDismissError}>
+            {connected && isRenewalRequiredError(session.error, session.errorCode) && (
+              <button onClick={() => void session.renewBrowser()}>Renew access</button>
+            )}
+            {isEntitlementErrorCode(session.errorCode) && (
+              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Credits</button>
+            )}
+            {!connected && <button onClick={() => void session.startConnection()}>Connect</button>}
+            <button aria-label="Dismiss error" onClick={session.clearAppError}>
               <X size={15} />
             </button>
           </div>

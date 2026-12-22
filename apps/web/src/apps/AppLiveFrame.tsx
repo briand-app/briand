@@ -1,15 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  ExternalLink,
-  Globe,
-  LoaderCircle,
-  Monitor,
-  Pencil,
-  RotateCw,
-  Smartphone,
-  UploadCloud,
-} from 'lucide-react';
+import { AlertTriangle, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCw, Smartphone } from 'lucide-react';
 import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { describeServicePurpose } from '@briand/shared/public-services';
@@ -28,11 +18,7 @@ export interface AppLiveFrameProps {
   versionIsPublished?: boolean;
   /** 'split' inside chat right pane, 'modal' inside Apps/Inbox dialog. */
   layout?: 'split' | 'modal';
-  defaultView?: 'live' | 'screenshots';
   onEdit?: () => void;
-  onPublish?: () => void;
-  publishBusy?: boolean;
-  publishLabel?: string;
   /** Disables iframe pointer events while the parent split pane is being dragged. */
   dragging?: boolean;
 }
@@ -86,6 +72,7 @@ function currentDocumentTheme(): 'light' | 'dark' {
 
 interface LoadedDraftArtifact {
   key: string;
+  fullLoaded: boolean;
   appJs?: string;
   stylesCss: string;
   validatorJs: string;
@@ -102,11 +89,7 @@ export default function AppLiveFrame({
   publishedUrl,
   versionIsPublished = false,
   layout = 'split',
-  defaultView = 'live',
   onEdit,
-  onPublish,
-  publishBusy = false,
-  publishLabel,
   dragging = false,
 }: AppLiveFrameProps) {
   const safeUrl = useMemo(
@@ -116,7 +99,7 @@ export default function AppLiveFrame({
   const isPublishedLive = Boolean(safeUrl);
   const artifactKey = `${appId}:${versionId}`;
 
-  const [view, setView] = useState<'live' | 'screenshots'>(defaultView);
+  const [view, setView] = useState<'live' | 'screenshots'>('live');
   const [dataMode, setDataMode] = useState<'live' | 'sample'>(() => (isPublishedLive ? 'live' : 'sample'));
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [servicesOpen, setServicesOpen] = useState(false);
@@ -136,7 +119,7 @@ export default function AppLiveFrame({
 
   // Reset modes cleanly when switching to a different app or version.
   useEffect(() => {
-    setView(defaultView);
+    setView('live');
     setDataMode(isPublishedLive ? 'live' : 'sample');
     setViewport('desktop');
     setServicesOpen(false);
@@ -144,14 +127,14 @@ export default function AppLiveFrame({
     setSandboxError('');
     setSandboxState('idle');
     bootSentRef.current = false;
-  }, [artifactKey, defaultView, isPublishedLive]);
+  }, [artifactKey, isPublishedLive]);
 
   // Load artifact eagerly for draft live sandboxing or when falling back to screenshots.
   const needFullArtifact = !isPublishedLive && view === 'live';
   const needPreviewArtifact = view === 'screenshots';
   useEffect(() => {
     if (!needFullArtifact && !needPreviewArtifact) return;
-    if (currentArtifact && (currentArtifact.appJs || needPreviewArtifact)) return;
+    if (currentArtifact && (currentArtifact.fullLoaded || needPreviewArtifact)) return;
     let disposed = false;
     setArtifactLoading(true);
     setArtifactError('');
@@ -168,6 +151,7 @@ export default function AppLiveFrame({
         };
         const loaded: LoadedDraftArtifact = {
           key: artifactKey,
+          fullLoaded: needFullArtifact,
           appJs: readText('app.js'),
           stylesCss: readText('styles.css') ?? '',
           validatorJs: readText('validator.js') ?? '',
@@ -181,7 +165,7 @@ export default function AppLiveFrame({
         if (needFullArtifact && !loaded.appJs) {
           setSandboxError('This version does not contain an interactive bundle.');
           setSandboxState('error');
-          if (loaded.previews.length > 0) setView('screenshots');
+          setView('screenshots');
         }
       })
       .catch(err => {
@@ -303,6 +287,7 @@ export default function AppLiveFrame({
   }, [draftIframeActive, currentArtifact, reloadNonce]);
 
   const handleRetryLive = () => {
+    if (currentArtifact && !currentArtifact.appJs) setArtifact(undefined);
     setSandboxError('');
     setView('live');
     setReloadNonce(n => n + 1);
@@ -405,11 +390,6 @@ export default function AppLiveFrame({
               <Pencil size={13} aria-hidden="true" /> Edit
             </button>
           )}
-          {isSplit && onPublish && !isPublishedLive && (
-            <button type="button" className="button primary small" disabled={publishBusy} onClick={onPublish}>
-              <UploadCloud size={13} aria-hidden="true" /> {publishBusy ? 'Publishing…' : publishLabel || 'Publish'}
-            </button>
-          )}
           {isSplit && safeUrl && (
             <a
               className="icon-button small"
@@ -450,7 +430,9 @@ export default function AppLiveFrame({
           <AlertTriangle size={13} aria-hidden="true" />
           <span>
             {sandboxError}
-            {view === 'screenshots' ? ' Showing captured screenshots instead.' : ''}
+            {view === 'screenshots' && (currentArtifact?.previews.length ?? 0) > 0
+              ? ' Showing captured screenshots instead.'
+              : ''}
           </span>
           <button type="button" className="text-button" onClick={handleRetryLive}>
             Retry live

@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
+import { copyTextToClipboard } from '../format';
 import { BriandMark, type BriandMood } from './BriandMark';
 export {
   errorCodeOf,
   errorText,
-  isConnectCancelledError,
   isEntitlementErrorCode,
   isRenewalRequiredError,
   isTenantInactiveError,
@@ -92,6 +93,10 @@ export function PanelFallback({ label = 'Loading…' }: { label?: string }) {
 export function Modal({
   title,
   description,
+  subtitle,
+  closeLabel = 'Close dialog',
+  className,
+  workspace = false,
   onClose,
   closeDisabled = false,
   children,
@@ -99,13 +104,17 @@ export function Modal({
 }: {
   title: string;
   description?: string;
+  subtitle?: string;
+  closeLabel?: string;
+  className?: string;
+  workspace?: boolean;
   onClose: () => void;
   closeDisabled?: boolean;
   children: ReactNode;
   wide?: boolean;
 }) {
   const titleId = useId();
-  const ref = useRef<HTMLDivElement>(null);
+  const ref = useRef<HTMLElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const closeDisabledRef = useRef(closeDisabled);
@@ -115,14 +124,21 @@ export function Modal({
     ref.current?.focus();
     function key(event: KeyboardEvent) {
       if (event.key === 'Escape') {
-        if (!closeDisabledRef.current) closeRef.current();
+        if (!closeDisabledRef.current) {
+          event.stopPropagation();
+          closeRef.current();
+        }
+        return;
       }
       if (event.key !== 'Tab') return;
       const all = ref.current?.querySelectorAll<HTMLElement>(
-        'button:enabled, a[href], input:enabled, textarea:enabled, select:enabled, summary, [tabindex="0"]',
+        'button:enabled, a[href], input:enabled, textarea:enabled, select:enabled, summary, iframe, [tabindex="0"]',
       );
       const nodes = all ? [...all].filter(node => node.getClientRects().length > 0) : [];
-      if (!nodes.length) return;
+      if (!nodes.length) {
+        event.preventDefault();
+        return;
+      }
       const first = nodes[0],
         last = nodes[nodes.length - 1];
       if (event.shiftKey && (document.activeElement === first || document.activeElement === ref.current)) {
@@ -140,34 +156,37 @@ export function Modal({
       if (previous?.isConnected) previous.focus();
     };
   }, []);
-  return (
+  const detail = subtitle ?? description;
+  const panelClass = ['modal', wide && 'modal-wide', workspace && 'modal-workspace', className]
+    .filter(Boolean)
+    .join(' ');
+  return createPortal(
     <div
       className="modal-backdrop"
       onMouseDown={e => {
         if (e.target === e.currentTarget && !closeDisabled) onClose();
       }}
     >
-      <div
-        ref={ref}
-        tabIndex={-1}
-        className={`modal ${wide ? 'modal-wide' : ''}`}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-      >
-        <button
-          className="icon-button modal-close"
-          aria-label="Close dialog"
-          disabled={closeDisabled}
-          onClick={onClose}
-        >
-          <X size={18} />
-        </button>
-        <h2 id={titleId}>{title}</h2>
-        {description && <p className="modal-description">{description}</p>}
+      <section ref={ref} tabIndex={-1} className={panelClass} role="dialog" aria-modal="true" aria-labelledby={titleId}>
+        <header className="modal-header">
+          <div>
+            <h2 id={titleId}>{title}</h2>
+            {detail && <p className="modal-description">{detail}</p>}
+          </div>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={closeLabel}
+            disabled={closeDisabled}
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </header>
         {children}
-      </div>
-    </div>
+      </section>
+    </div>,
+    document.body,
   );
 }
 
@@ -182,12 +201,13 @@ export function CopyButton({ text, label = 'Copy' }: { text: string; label?: str
     [],
   );
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
       setCopied(true);
+      setFailed(false);
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopied(false), 1800);
-    } catch {
+    } else {
       setFailed(true);
     }
   }

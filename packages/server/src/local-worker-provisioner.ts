@@ -354,27 +354,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
     };
   }
 
-  async resizeMachine(machineId: string, tier: FleetTierId): Promise<ProvisionedMachine> {
-    const entry = this.byMachineId.get(machineId);
-    if (!entry) {
-      throw new Error(`Machine ${machineId} is not provisioned.`);
-    }
-    const spec = FLEET_TIERS[tier];
-    entry.tier = tier;
-    entry.machine.vcpus = Math.max(2, spec.cpus);
-    entry.machine.memoryMb = Math.max(2048, spec.memoryMb);
-    entry.machine.volumeGb = Math.max(2, spec.volumeGb);
-    return structuredClone(entry.machine);
-  }
-
-  async getMachineStatus(machineId: string): Promise<ProvisionedMachine> {
-    const entry = this.byMachineId.get(machineId);
-    if (!entry) {
-      throw new Error(`Machine ${machineId} is not provisioned.`);
-    }
-    return structuredClone(entry.machine);
-  }
-
   async close(): Promise<void> {
     const entries = [...this.byMachineId.values()];
     for (const entry of entries) {

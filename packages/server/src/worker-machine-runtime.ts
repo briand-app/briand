@@ -2,7 +2,9 @@ import { closeDwnSockets, dwnTransportCounts } from './dwn-rpc-client.js';
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { withKeyedLock } from './async-lock.js';
+import { openSecureSqliteDatabase } from './sqlite.js';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
@@ -16,7 +18,6 @@ import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle, BriandProtocol } from '
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import {
-  attestWorkloadSocket,
   buildConnectorSpiffeId,
   buildCoordinatorSpiffeId,
   DEFAULT_CONNECTOR_MEMORY_SCOPES,
@@ -26,7 +27,6 @@ import {
   verifyWorkerProposalSignature,
   type ConnectorRegistrationEntry,
   type FidesTaintLabel,
-  type JevSafetyStage,
   type SealedMachineDelegatedSessionEnvelope,
   type SealedWorkerVaultEnvelope,
   type WorkloadRegistrationEntry,
@@ -59,27 +59,129 @@ import {
   queryProfileFromEnbox,
   hasCurrentModuleGrants,
   queryPurgedDigestsWithCoverageFromEnbox,
-  querySessionsFromEnbox,
   querySessionsPageFromEnbox,
   resolveCatalogBundleFromEnbox,
   type MachineDelegatedReadOperation,
   type MachineDelegatedReadResult,
 } from './mcp/delegated-dwn-store.js';
 import { MemoryMcpError } from './mcp/mcp-server.js';
-import type { SafetyCategory } from './safety-classifier.js';
 import type { SealedDelegatePayload, SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 import { WorkerSandboxManager, type AuthorizedUserGrant, type UseBwrapMode } from './worker-sandbox.js';
 
-export class MachineJevViolationError extends Error {
-  constructor(
-    message: string,
-    public readonly stage: JevSafetyStage,
-    public readonly categories: readonly SafetyCategory[],
-    public readonly status = 403,
-  ) {
-    super(message);
-    this.name = 'JevPolicyViolationError';
+export interface WorkerNodePurgeSummary {
+  slotIndex: number;
+  workerDid: string;
+  workerName: string;
+  purgedProposals: number;
+  purgedMemories: number;
+  purgedActions: number;
+  scrubbedContext: boolean;
+}
+
+export function purgeWorkerNodeRecords(
+  node: {
+    context: WorkerContextRecord;
+    memories: WorkerMemoryRecord[];
+    runs: WorkerRunRecord[];
+    thinking: (WorkerThinkingRecord & { id: string })[];
+    actions: (WorkerActionRecord & { id: string })[];
+    traces: (WorkerTraceRecord & { id: string })[];
+    proposals: (WorkerProposalRecord & { id: string })[];
+    grants?: Map<string, unknown>;
+  },
+  slot: Pick<FleetWorkerSlot, 'slotIndex' | 'workerDid' | 'name' | 'role'>,
+  targetRecords: ReadonlySet<string>,
+  targetConvs: ReadonlySet<string>,
+  now: string,
+): { summary: WorkerNodePurgeSummary; changed: boolean } {
+  const { affectedRunIds, matchingProposals, matchingMemories, contextScrubbed } = matchWorkerNodePurgeImpact(
+    node,
+    targetRecords,
+    targetConvs,
+  );
+
+  const removedProposalIds = new Set<string>(matchingProposals.map(prop => prop.id || prop.proposalId));
+  const beforeProposals = node.proposals.length;
+  node.proposals = node.proposals.filter(prop => {
+    const extraDataMatch =
+      Array.isArray(prop.recordData?.sourceRecordIds) &&
+      (prop.recordData.sourceRecordIds as unknown[]).some(id => targetRecords.has(String(id)));
+    if (removedProposalIds.has(prop.id || prop.proposalId) || extraDataMatch) {
+      affectedRunIds.add(prop.runId);
+      removedProposalIds.add(prop.id || prop.proposalId);
+      return false;
+    }
+    return true;
+  });
+  const purgedProposals = beforeProposals - node.proposals.length;
+
+  const matchedMemorySet = new Set(matchingMemories);
+  const beforeMemories = node.memories.length;
+  node.memories = node.memories.filter(mem => !matchedMemorySet.has(mem));
+  const purgedMemories = beforeMemories - node.memories.length;
+
+  const beforeActions = node.actions.length;
+  if (affectedRunIds.size > 0) {
+    node.runs = node.runs.filter(run => !affectedRunIds.has(run.runId));
+    node.thinking = node.thinking.filter(th => !affectedRunIds.has(th.runId));
+    node.actions = node.actions.filter(
+      act => !affectedRunIds.has(act.runId) && !act.recordIds?.some(id => targetRecords.has(id)),
+    );
+    node.traces = node.traces.filter(tr => !affectedRunIds.has(tr.runId));
+  } else {
+    node.actions = node.actions.filter(act => !act.recordIds?.some(id => targetRecords.has(id)));
   }
+  const purgedActions = beforeActions - node.actions.length;
+
+  if (node.grants) {
+    for (const [grantKey] of node.grants) {
+      for (const recId of targetRecords) {
+        if (grantKey.includes(`-${recId}:`)) {
+          node.grants.delete(grantKey);
+          break;
+        }
+      }
+    }
+  }
+
+  const ws = node.context.workingState ?? {};
+  const lastProposalId = typeof ws.lastProposalId === 'string' ? ws.lastProposalId : undefined;
+  const scrubbedContext = contextScrubbed || (lastProposalId !== undefined && removedProposalIds.has(lastProposalId));
+
+  if (scrubbedContext) {
+    const nextWorkingState = { ...ws };
+    delete nextWorkingState.lastRunId;
+    delete nextWorkingState.lastProposalId;
+    delete nextWorkingState.lastSourceRecordIds;
+    const remainingTaints = new Set<FidesTaintLabel>();
+    for (const m of node.memories) {
+      for (const t of m.taintLabels ?? []) remainingTaints.add(t);
+    }
+    for (const r of node.runs) {
+      for (const t of r.taintLabels ?? []) remainingTaints.add(t);
+    }
+    node.context = {
+      ...node.context,
+      summary: `${slot.name} (${slot.role}) initialized in Lot #${slot.slotIndex}.`,
+      taintLabels: [...remainingTaints],
+      workingState: nextWorkingState,
+      updatedAt: now,
+    };
+  }
+
+  const changed = purgedProposals > 0 || purgedMemories > 0 || purgedActions > 0 || scrubbedContext;
+  return {
+    changed,
+    summary: {
+      slotIndex: slot.slotIndex,
+      workerDid: slot.workerDid,
+      workerName: slot.name,
+      purgedProposals,
+      purgedMemories,
+      purgedActions,
+      scrubbedContext,
+    },
+  };
 }
 
 export interface MachineWorkerNodeState {
@@ -400,7 +502,6 @@ export class WorkerMachineRuntime {
     coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   }>;
 
-  /** Non-extractable Web Crypto Ed25519 signing keys per slot (`extractable === false`). */
   private closed = false;
 
   private readonly getSlotStmt: StatementSync;
@@ -463,16 +564,8 @@ export class WorkerMachineRuntime {
     });
 
     const sqlitePath = join(this.dataDir, 'worker-state.sqlite');
-    this.db = new DatabaseSync(sqlitePath);
-    try {
-      chmodSync(sqlitePath, 0o600);
-    } catch {
-      /* non-POSIX fallback */
-    }
+    this.db = openSecureSqliteDatabase(sqlitePath, { secureDelete: false });
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS worker_slots (
         slot_index INTEGER PRIMARY KEY,
         slot_json TEXT NOT NULL,
@@ -652,15 +745,8 @@ export class WorkerMachineRuntime {
     };
   }
 
-  private async mutateSession<T>(contextId: string, action: () => Promise<T>): Promise<T> {
-    const previous = this.sessionMutations.get(contextId) ?? Promise.resolve();
-    const pending = previous.catch(() => {}).then(action);
-    this.sessionMutations.set(contextId, pending);
-    try {
-      return await pending;
-    } finally {
-      if (this.sessionMutations.get(contextId) === pending) this.sessionMutations.delete(contextId);
-    }
+  private mutateSession<T>(contextId: string, action: () => Promise<T>): Promise<T> {
+    return withKeyedLock(this.sessionMutations, contextId, action);
   }
 
   async storeDelegatedReadSession(input: {
@@ -1063,9 +1149,6 @@ export class WorkerMachineRuntime {
         const res = await queryPurgedDigestsWithCoverageFromEnbox(handle.enbox);
         return { purgedDigests: res.digests, purgedDigestsComplete: res.complete };
       }
-      if (op.operation === 'listSessions') {
-        return { sessions: await querySessionsFromEnbox(handle.enbox) };
-      }
       if (op.operation === 'querySessionsPage') {
         return {
           sessionsPage: await querySessionsPageFromEnbox(handle.enbox, {
@@ -1149,14 +1232,6 @@ export class WorkerMachineRuntime {
     return rows.map(r => this.toKeyFreeNodeState(this.parseSlotRow(r)));
   }
 
-  getSlot(slotIndex: number): MachineWorkerNodeState {
-    const rec = this.loadSlotRecord(slotIndex);
-    if (!rec) {
-      throw new Error(`No worker is registered in Lot #${slotIndex}.`);
-    }
-    return this.toKeyFreeNodeState(rec);
-  }
-
   async recordProposalVerdict(input: {
     slotIndex: number;
     proposalId: string;
@@ -1224,110 +1299,20 @@ export class WorkerMachineRuntime {
     let totalPurgedMemories = 0;
     let totalPurgedActions = 0;
     let totalScrubbedContexts = 0;
-    const nodesSummary: Array<{
-      slotIndex: number;
-      workerDid: string;
-      workerName: string;
-      purgedProposals: number;
-      purgedMemories: number;
-      purgedActions: number;
-      scrubbedContext: boolean;
-    }> = [];
+    const nodesSummary: WorkerNodePurgeSummary[] = [];
 
     for (const row of rows) {
       const rec = this.parseSlotRow(row);
-      const { affectedRunIds, matchingProposals, matchingMemories, contextScrubbed } = matchWorkerNodePurgeImpact(
-        rec,
-        targetRecords,
-        targetConvs,
-      );
-
-      const removedProposalIds = new Set<string>(matchingProposals.map(prop => prop.id || prop.proposalId));
-      const beforeProposals = rec.proposals.length;
-      rec.proposals = rec.proposals.filter(prop => {
-        const extraDataMatch =
-          Array.isArray(prop.recordData?.sourceRecordIds) &&
-          (prop.recordData.sourceRecordIds as unknown[]).some(id => targetRecords.has(String(id)));
-        if (removedProposalIds.has(prop.id || prop.proposalId) || extraDataMatch) {
-          affectedRunIds.add(prop.runId);
-          removedProposalIds.add(prop.id || prop.proposalId);
-          return false;
-        }
-        return true;
-      });
-      const purgedProposals = beforeProposals - rec.proposals.length;
-
-      const matchedMemorySet = new Set(matchingMemories);
-      const beforeMemories = rec.memories.length;
-      rec.memories = rec.memories.filter(mem => !matchedMemorySet.has(mem));
-      const purgedMemories = beforeMemories - rec.memories.length;
-
-      const beforeActions = rec.actions.length;
-      if (affectedRunIds.size > 0) {
-        rec.runs = rec.runs.filter(run => !affectedRunIds.has(run.runId));
-        rec.thinking = rec.thinking.filter(th => !affectedRunIds.has(th.runId));
-        rec.actions = rec.actions.filter(
-          act => !affectedRunIds.has(act.runId) && !act.recordIds?.some(id => targetRecords.has(id)),
-        );
-        rec.traces = rec.traces.filter(tr => !affectedRunIds.has(tr.runId));
-      } else {
-        rec.actions = rec.actions.filter(act => !act.recordIds?.some(id => targetRecords.has(id)));
-      }
-      const purgedActions = beforeActions - rec.actions.length;
-
-      for (const [grantKey] of rec.grants) {
-        for (const recId of targetRecords) {
-          if (grantKey.includes(`-${recId}:`)) {
-            rec.grants.delete(grantKey);
-            break;
-          }
-        }
-      }
-
-      const ws = rec.context.workingState ?? {};
-      const lastProposalId = typeof ws.lastProposalId === 'string' ? ws.lastProposalId : undefined;
-      const scrubbedContext =
-        contextScrubbed || (lastProposalId !== undefined && removedProposalIds.has(lastProposalId));
-
-      if (scrubbedContext) {
-        const nextWorkingState = { ...ws };
-        delete nextWorkingState.lastRunId;
-        delete nextWorkingState.lastProposalId;
-        delete nextWorkingState.lastSourceRecordIds;
-        const remainingTaints = new Set<FidesTaintLabel>();
-        for (const m of rec.memories) {
-          for (const t of m.taintLabels ?? []) remainingTaints.add(t);
-        }
-        for (const r of rec.runs) {
-          for (const t of r.taintLabels ?? []) remainingTaints.add(t);
-        }
-        rec.context = {
-          ...rec.context,
-          summary: `${rec.slot.name} (${rec.slot.role}) initialized in Lot #${rec.slot.slotIndex}.`,
-          taintLabels: [...remainingTaints],
-          workingState: nextWorkingState,
-          updatedAt: this.now(),
-        };
-      }
-
-      if (purgedProposals > 0 || purgedMemories > 0 || purgedActions > 0 || scrubbedContext) {
-        totalPurgedProposals += purgedProposals;
-        totalPurgedMemories += purgedMemories;
-        totalPurgedActions += purgedActions;
-        if (scrubbedContext) totalScrubbedContexts++;
+      const { summary, changed } = purgeWorkerNodeRecords(rec, rec.slot, targetRecords, targetConvs, this.now());
+      if (changed) {
+        totalPurgedProposals += summary.purgedProposals;
+        totalPurgedMemories += summary.purgedMemories;
+        totalPurgedActions += summary.purgedActions;
+        if (summary.scrubbedContext) totalScrubbedContexts++;
         rec.slot.status = rec.proposals.some(p => p.status === 'pending') ? 'proposal_ready' : 'idle';
         this.saveSlotRecord(rec);
       }
-
-      nodesSummary.push({
-        slotIndex: rec.slot.slotIndex,
-        workerDid: rec.slot.workerDid,
-        workerName: rec.slot.name,
-        purgedProposals,
-        purgedMemories,
-        purgedActions,
-        scrubbedContext,
-      });
+      nodesSummary.push(summary);
     }
 
     return {
@@ -1382,5 +1367,3 @@ export class WorkerMachineRuntime {
     this.db.close();
   }
 }
-
-export { attestWorkloadSocket };

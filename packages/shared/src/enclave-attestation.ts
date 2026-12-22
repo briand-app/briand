@@ -1,4 +1,4 @@
-import { fromBase64Url, ownerDidHash, toBase64Url } from './capability-contract';
+import { fromBase64Url, getCachedEd25519VerifyKey, ownerDidHash, toBase64Url } from './capability-contract';
 
 export type EnclaveAttestationFormat = 'software-v1' | 'aws-nitro-nsm-v1';
 
@@ -289,9 +289,7 @@ export class DefaultEnclaveAttestationVerifier implements EnclaveAttestationVeri
       if (sigBytes.length !== 64) {
         return { valid: false, reason: 'Invalid software enclave attestation signature length.' };
       }
-      const pubKey = await crypto.subtle.importKey('jwk', doc.coordinatorPublicKeyJwk, { name: 'Ed25519' }, false, [
-        'verify',
-      ]);
+      const pubKey = await getCachedEd25519VerifyKey(doc.coordinatorPublicKeyJwk.x);
       const signBytes = canonicalSoftwareAttestationBytes({
         machineId: doc.machineId,
         ownerDidHash: doc.ownerDidHash,

@@ -2,7 +2,7 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { OpenRouterClient } from './inference.js';
-import { createApp } from './app.js';
+import { createApp, createConnectorDelegate } from './app.js';
 import { shutdownServer } from './shutdown.js';
 import { SafetyClassifier } from './safety-classifier.js';
 import { GuardedInferenceProvider } from './policy.js';
@@ -323,20 +323,7 @@ export async function startGateway(
     stateSync.start();
   }
 
-  const connectorDelegate = {
-    listConnectors: (accountId: string) => oauthIssuer.connectController.listConnectorsForOwner(accountId),
-    revokeConnector: (accountId: string, clientIdOrEntryId: string) => {
-      const byId = oauthIssuer.connectController.getConnectorById(clientIdOrEntryId);
-      const target =
-        byId && byId.ownerDid === accountId
-          ? byId
-          : oauthIssuer.connectController.getConnectorByClient(accountId, clientIdOrEntryId);
-      if (!target) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
-      const revoked = oauthIssuer.revokeConnector(accountId, target.entryId);
-      if (!revoked) throw new Error(`Connector "${clientIdOrEntryId}" is not registered.`);
-      return revoked;
-    },
-  };
+  const connectorDelegate = createConnectorDelegate(oauthIssuer);
 
   const coordinator = new CloudCoordinator({
     fleetLedger,
@@ -347,10 +334,7 @@ export async function startGateway(
     onJobDiagnostic: diagnostic => {
       recordDiagnostic({ event: 'job_attempt_failed', ...diagnostic });
     },
-    inference,
-    safety,
     protectedValues,
-    searchTools,
     lotsRootDir: cfg.lotsRootDir,
     connectorDelegate,
     oauthMasterKey: cfg.oauthMasterKey || undefined,

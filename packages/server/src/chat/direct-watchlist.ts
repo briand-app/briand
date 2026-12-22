@@ -2,7 +2,7 @@ import type { BackgroundDataResult } from '@briand/shared/background-data';
 import { isRecord } from '@briand/shared/record-schema';
 import type { JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
-import type { CaptureInput } from '../capture-service.js';
+import type { CaptureInput } from '../capture/index.js';
 import {
   standaloneWatchlistSymbols,
   WATCHLIST_MODULE,

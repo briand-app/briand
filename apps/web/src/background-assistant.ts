@@ -1,14 +1,13 @@
 import { followJob } from './change-stream';
 import { browserBackground, describeBackgroundStage } from './background-client';
 import { browserData } from './enbox-client';
-import { browserAttachments } from './attachment-store';
+import { browserAttachments, type PendingAttachment } from './attachment-store';
 import { cancelJob } from './job-access';
 import { isTerminalJob } from '@briand/shared/background-jobs';
 import { sanitizeAttachmentRefs, type AttachmentRef } from '@briand/shared/attachments';
 import { ApiError, type Conversation, type ConversationDraftIds, type Message, type Run } from './api';
 import { errorText } from './error-text';
 import { retrySignInNow } from './inference-auth';
-import type { PendingAttachment } from './attachment-analysis';
 import { turnStep } from './job-progress';
 import { getActiveAppModelVariant } from './app-ab';
 import { isModuleAuthoringEnabled } from './module-authoring';
@@ -16,12 +15,10 @@ import { isModuleAuthoringEnabled } from './module-authoring';
 export interface AssistantTurnInput {
   conversationId?: string | null;
   conversation?: Conversation;
-  history?: Message[];
   attachments?: PendingAttachment[];
   savedAttachments?: AttachmentRef[];
   logicalIds?: ConversationDraftIds;
   message: string;
-  coordinate: boolean;
   voiceMode?: boolean;
   quickCapture?: boolean;
   voiceDump?: boolean;

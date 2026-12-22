@@ -675,9 +675,13 @@ export async function captureAppPreviewsWithReport(
     verificationChecks?: readonly AppRuntimeCheck[];
     timeoutMs?: number;
     maxScreenshots?: number;
+    skipScreenshots?: boolean;
+    browser?: Browser;
   },
 ): Promise<AppPreviewCaptureReport> {
   const verificationChecks = sanitizeAppVerificationChecks(options?.verificationChecks);
+  const skipScreenshots = options?.skipScreenshots === true;
+  const ownsBrowser = !options?.browser;
   const defaultTimeout = verificationChecks.length > 0 ? 85_000 : DEFAULT_TIMEOUT_MS;
   const timeoutMs = Math.max(100, options?.timeoutMs ?? defaultTimeout);
   const maxScreenshots = Math.max(
@@ -687,7 +691,7 @@ export async function captureAppPreviewsWithReport(
 
   let timedOut = false;
   let server: Server | undefined;
-  let browser: Browser | undefined;
+  let browser: Browser | undefined = options?.browser;
   let context: BrowserContext | undefined;
   const shots: AppPreviewScreenshot[] = [];
   const issues: AppRuntimeIssue[] = [];
@@ -707,7 +711,7 @@ export async function captureAppPreviewsWithReport(
   let latestUncaughtError: string | undefined;
 
   const requestedCheckIds = verificationChecks.map(check => check.id);
-  const requireMobileView = maxScreenshots >= 2;
+  const requireMobileView = !skipScreenshots && maxScreenshots >= 2;
   const requireConnectView = options?.requireWalletUi === true;
   let desktopViewCompleted = false;
   let mobileViewCompleted = false;
@@ -802,7 +806,7 @@ export async function captureAppPreviewsWithReport(
 
   const timer = setTimeout(() => {
     timedOut = true;
-    if (browser) {
+    if (ownsBrowser && browser) {
       void forceCloseBrowser(browser, 2_000);
     } else if (context) {
       void closeWithTimeout(() => context!.close(), 2_000);
@@ -814,26 +818,28 @@ export async function captureAppPreviewsWithReport(
     const started = await startDistServer(distDir);
     server = started.server;
 
-    const executablePath = resolveChromiumExecutable();
-    const launchStarted = Date.now();
-    const launchBrowser = () => {
-      const remaining = Math.max(5_000, timeoutMs - (Date.now() - launchStarted));
-      return chromium.launch({
-        headless: true,
-        timeout: Math.min(45_000, remaining),
-        ...(executablePath ? { executablePath } : {}),
-        args: CHROMIUM_ARGS,
-      });
-    };
-    try {
-      browser = await launchBrowser();
-    } catch (launchError) {
-      const launchMsg = launchError instanceof Error ? launchError.message : String(launchError);
-      const remaining = timeoutMs - (Date.now() - launchStarted);
-      if (!timedOut && /Timeout \d+ms exceeded/i.test(launchMsg) && remaining >= 15_000) {
+    if (!browser) {
+      const executablePath = resolveChromiumExecutable();
+      const launchStarted = Date.now();
+      const launchBrowser = () => {
+        const remaining = Math.max(5_000, timeoutMs - (Date.now() - launchStarted));
+        return chromium.launch({
+          headless: true,
+          timeout: Math.min(45_000, remaining),
+          ...(executablePath ? { executablePath } : {}),
+          args: CHROMIUM_ARGS,
+        });
+      };
+      try {
         browser = await launchBrowser();
-      } else {
-        throw launchError;
+      } catch (launchError) {
+        const launchMsg = launchError instanceof Error ? launchError.message : String(launchError);
+        const remaining = timeoutMs - (Date.now() - launchStarted);
+        if (!timedOut && /Timeout \d+ms exceeded/i.test(launchMsg) && remaining >= 15_000) {
+          browser = await launchBrowser();
+        } else {
+          throw launchError;
+        }
       }
     }
     if (timedOut) return buildReport();
@@ -914,7 +920,7 @@ export async function captureAppPreviewsWithReport(
     await attachOfflineRoutes(context, started.baseUrl, requestTracker);
 
     await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
-    await waitForAppSettled(page, 600);
+    await waitForAppSettled(page, skipScreenshots ? 150 : 600);
     if (timedOut) return buildReport();
 
     const renderedWorkspaceTexts: string[] = [];
@@ -963,17 +969,21 @@ export async function captureAppPreviewsWithReport(
     }
 
     // 1. Desktop overview (sample data).
-    const desktopCaptured = await takeShot(
-      page,
-      'desktop-overview',
-      'Desktop · Overview (sample data)',
-      'desktop',
-      DESKTOP_VIEWPORT,
-    );
-    if (desktopCaptured && desktopHealth) desktopViewCompleted = true;
+    if (skipScreenshots) {
+      if (desktopHealth) desktopViewCompleted = true;
+    } else {
+      const desktopCaptured = await takeShot(
+        page,
+        'desktop-overview',
+        'Desktop · Overview (sample data)',
+        'desktop',
+        DESKTOP_VIEWPORT,
+      );
+      if (desktopCaptured && desktopHealth) desktopViewCompleted = true;
+    }
 
     // 2. Mobile responsive overview (390x844, same loaded page — instant media-query + ResizeObserver layout).
-    if (shots.length < maxScreenshots && !timedOut) {
+    if (!skipScreenshots && shots.length < maxScreenshots && !timedOut) {
       await page.setViewportSize(MOBILE_VIEWPORT).catch(() => {});
       await page.waitForTimeout(300);
       const mobileHealth = await inspectDomHealth(page, { checkMobileOverflow: true }).catch(() => undefined);
@@ -1006,7 +1016,7 @@ export async function captureAppPreviewsWithReport(
     // 3. Interactive secondary tabs/views on desktop (up to 2).
     const seenLabels = new Set<string>();
     let interactiveCaptured = 0;
-    const maxInteractive = Math.min(2, Math.max(0, maxScreenshots - shots.length));
+    const maxInteractive = skipScreenshots ? 0 : Math.min(2, Math.max(0, maxScreenshots - shots.length));
     for (
       let step = 0;
       step < 3 && interactiveCaptured < maxInteractive && shots.length < maxScreenshots && !timedOut;
@@ -1085,7 +1095,7 @@ export async function captureAppPreviewsWithReport(
 
     // 4. Desktop dark mode overview (sample data). Always return to overview if secondary
     // tabs were clicked, and allow duplicate pixels so apps that forgot dark mode still get captured.
-    if (shots.length < maxScreenshots && !timedOut) {
+    if (!skipScreenshots && shots.length < maxScreenshots && !timedOut) {
       await page.emulateMedia({ colorScheme: 'dark' }).catch(() => {});
       if (interactiveCaptured > 0) {
         await page
@@ -1105,16 +1115,18 @@ export async function captureAppPreviewsWithReport(
     }
 
     // 5. Connect / Welcome splash screen (always checked when requireWalletUi is enabled).
-    if ((shots.length < maxScreenshots || requireConnectView) && !timedOut) {
+    if (((!skipScreenshots && shots.length < maxScreenshots) || requireConnectView) && !timedOut) {
       try {
-        await page.emulateMedia({ colorScheme: 'light' }).catch(() => {});
-        await page
-          .evaluate(() => {
-            document.documentElement.dataset.theme = 'light';
-          })
-          .catch(() => {});
+        if (!skipScreenshots) {
+          await page.emulateMedia({ colorScheme: 'light' }).catch(() => {});
+          await page
+            .evaluate(() => {
+              document.documentElement.dataset.theme = 'light';
+            })
+            .catch(() => {});
+        }
         await page.goto(`${started.baseUrl}/?demo=1&splash=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
-        await waitForAppSettled(page, 450);
+        await waitForAppSettled(page, skipScreenshots ? 150 : 450);
         if (!timedOut) {
           if (options?.requireWalletUi) {
             const splashHealth = await inspectDomHealth(page, { allowWelcome: true }).catch(() => undefined);
@@ -1134,7 +1146,7 @@ export async function captureAppPreviewsWithReport(
             }
             if (splashHealth) connectViewCompleted = true;
           }
-          if (shots.length < maxScreenshots) {
+          if (!skipScreenshots && shots.length < maxScreenshots) {
             await takeShot(page, 'connect-screen', 'Connect screen', 'desktop', DESKTOP_VIEWPORT);
           }
         }
@@ -1191,7 +1203,7 @@ export async function captureAppPreviewsWithReport(
     if (context) {
       await closeWithTimeout(() => context!.close(), 5_000);
     }
-    if (browser) {
+    if (ownsBrowser && browser) {
       await forceCloseBrowser(browser, 5_000);
     }
     if (server) {

@@ -70,8 +70,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     lotsRootDir: env.ENBOX_LOTS_ROOT_DIR || resolve('.data/lots'),
     cfWorkersControlUrl: (env.BRIAND_CF_WORKERS_URL || '').replace(/\/+$/, ''),
     stateSyncUrl: (env.BRIAND_STATE_URL || '').trim(),
-    // Local development only: run worker machines as in-process runtimes when BRIAND_CF_WORKERS_URL is not configured.
-    allowLocalWorkers: env.ENBOX_ALLOW_LOCAL_WORKERS === '1',
     oauthMasterKey: env.ENBOX_OAUTH_MASTER_KEY || '',
     walletConnectUrl: env.ENBOX_WALLET_CONNECT_URL || 'https://wallet.enbox.id/connect/app',
     walletOrigins: env.ENBOX_WALLET_ORIGINS || 'https://wallet.enbox.id,https://orange-enbox-wallet.pages.dev',

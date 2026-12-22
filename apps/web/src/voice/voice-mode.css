@@ -176,7 +176,6 @@
   gap: 8px;
   min-width: 0;
 }
-
 .voice-mode-header-right {
   flex-shrink: 0;
 }
@@ -607,8 +606,7 @@
   transition: background .15s, color .15s, border-color .15s, transform .2s var(--spring);
 }
 
-.voice-ctl-secondary:hover,
-.voice-ctl-end:hover {
+.voice-ctl-secondary:hover {
   background: var(--surface-3);
   border-color: var(--line-strong);
   transform: translateY(-1px);
@@ -629,6 +627,7 @@
   background: var(--danger-soft);
   border-color: var(--danger-line);
   color: var(--danger-ink);
+  transform: translateY(-1px);
 }
 
 .voice-ctl-primary {

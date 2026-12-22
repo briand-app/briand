@@ -1,5 +1,68 @@
 /* Chat workspace cards: inline save receipts, drop-capture overlay, steering, turn plans, and provenance. */
 
+/* Inline post-save receipt strip beneath assistant replies */
+.inline-save-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.inline-save-receipt.is-undone {
+  opacity: 0.75;
+}
+.inline-save-receipt-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 550;
+  color: var(--ink);
+}
+.inline-save-receipt-label svg {
+  color: var(--success, var(--accent));
+  flex-shrink: 0;
+}
+.inline-save-receipt-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.inline-save-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.inline-save-pill:hover {
+  border-color: var(--accent);
+  background: var(--accent-softer);
+  color: var(--accent-ink);
+}
+.inline-save-undo {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  font-size: 12px;
+  padding: 2px 6px;
+}
+
 /* Rich inline save receipt + instant app ideas */
 .inline-save-receipt-card {
   margin: 12px 0 8px;

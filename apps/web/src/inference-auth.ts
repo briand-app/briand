@@ -1,5 +1,6 @@
 import type { Enbox } from '@enbox/browser';
 import { DwnInterface } from '@enbox/agent';
+import { toBase64Url } from '@briand/shared/capability-contract';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import {
   ACCOUNT_GRANT_PROTOCOL,
@@ -9,15 +10,7 @@ import {
   type InferenceProof,
   type InferenceSessionStatus,
 } from '@briand/shared/auth-contract';
-import {
-  ApiError,
-  apiCredentials,
-  apiUrl,
-  authHeaders,
-  clearInferenceSessionToken,
-  onInferenceSessionReset,
-  setInferenceSessionToken,
-} from './api';
+import { api, clearInferenceSessionToken, onInferenceSessionReset, setInferenceSessionToken } from './api';
 
 let signing:
   | {
@@ -43,12 +36,6 @@ export function retrySignInNow(): void {
   failedSignIn = undefined;
 }
 
-function base64url(bytes: Uint8Array) {
-  return btoa(String.fromCharCode(...bytes))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-}
 function assertChallenge(value: unknown): asserts value is InferenceChallenge {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('Invalid inference sign-in challenge.');
@@ -118,26 +105,15 @@ export async function signInferenceChallenge(
   const signer = await bearer.getSigner();
   if (signer.algorithm !== 'EdDSA') throw new Error('Reconnect your Enbox wallet to finish sign-in.');
   const signature = await signer.sign({ data: inferenceChallengeBytes(challenge, delegateDid, ownerDid, grantDigest) });
-  return { challengeId: challenge.id, delegateDid, ownerDid, grant, signature: base64url(signature) };
+  return { challengeId: challenge.id, delegateDid, ownerDid, grant, signature: toBase64Url(signature) };
 }
-async function json<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch(apiUrl(path), {
+function json<T>(path: string, body?: unknown): Promise<T> {
+  return api<T>(path, {
     method: body === undefined ? 'GET' : 'POST',
-    credentials: apiCredentials(),
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(15000),
+    timeoutMs: 15_000,
+    fallbackError: 'Couldn’t sign in to Briand. Please try again.',
   });
-  if (response.status === 401) clearInferenceSessionToken();
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok)
-    throw new ApiError(
-      result.error || 'Couldn’t sign in to Briand. Please try again.',
-      response.status,
-      [],
-      typeof result.code === 'string' ? result.code : undefined,
-    );
-  return result as T;
 }
 export async function ensureInferenceSession(
   enbox: Enbox,

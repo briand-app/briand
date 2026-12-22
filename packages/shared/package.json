@@ -8,7 +8,6 @@
   "exports": {
     "./memory-extraction-rules.js": "./src/memory-extraction-rules.mjs",
     "./memory-extraction-rules": "./src/memory-extraction-rules.mjs",
-    "./memory-extraction-fixtures.json": "./src/memory-extraction-fixtures.json",
     "./*.js": "./src/*.ts",
     "./*": "./src/*.ts"
   },
@@ -18,11 +17,8 @@
     "@enbox/common": "0.1.10",
     "@enbox/crdt": "0.3.1",
     "@enbox/dids": "0.1.17",
-    "@enbox/dwn-clients": "0.4.45",
     "@enbox/dwn-sdk-js": "0.5.1",
     "@enbox/modules": "0.2.131",
-    "ajv": "^8.20.0",
-    "ajv-formats": "^3.0.1",
     "yjs": "13.6.31"
   },
   "scripts": {

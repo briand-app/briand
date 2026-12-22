@@ -1,5 +1,5 @@
 import type { Enbox, MaterializedRecord, Record as DwnRecord } from '@enbox/api';
-import { ProfileDefinition, ProfileModule, type ProfileData } from '@enbox/modules';
+import { ProfileModule, type ProfileData } from '@enbox/modules';
 import { ownerDidHash } from '@briand/shared/capability-contract';
 import { isPlaceholderDisplayName } from '@briand/shared/profile-identity';
 import { browserData } from './enbox-client';
@@ -7,7 +7,6 @@ import type { Memory } from './api';
 
 export { isPlaceholderDisplayName };
 
-export const PROFILE_PROTOCOL_URI = ProfileDefinition.module;
 export const ALLOWED_PROFILE_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const;
 export const MAX_AVATAR_BYTES = 12 * 1024 * 1024;
 export const MAX_HERO_BYTES = 24 * 1024 * 1024;

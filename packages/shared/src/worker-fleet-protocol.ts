@@ -78,7 +78,6 @@ export interface FleetWorkflowRecord {
 
 export type FleetCapabilityRecord = UserCapabilitySpec;
 export type FleetConnectorRecord = ConnectorRegistrationEntry;
-export type { ConnectorRegistrationEntry };
 
 /** Owner-custodied Worker Fleet registry in the user's main DWN. Escrows each
  * worker's PortableIdentity encrypted at rest so workers survive machine/volume replacement. */

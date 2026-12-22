@@ -5,7 +5,7 @@ import type { Enbox } from '@enbox/api';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
-import { SESSION_PROTOCOL_URI, SessionProtocol } from '@briand/shared/session-protocol';
+import { SESSION_PROTOCOL_URI, SessionProtocol, sessionConversationKey } from '@briand/shared/session-protocol';
 import { SessionDocument, projectSessionMessages } from '@briand/shared/session-crdt';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import type {
@@ -25,7 +25,6 @@ import {
 } from './mcp/delegated-dwn-store.js';
 import { MemoryMcpServer, type McpModuleRecordPageState } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
-import { sessionConversationKey } from './mcp/session-reader.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
@@ -669,7 +668,7 @@ test('Plan 09: delegated & background session_search find markers after char 600
     'browser projection omits foreign message',
   );
 
-  const conv1Key = sessionConversationKey(OWNER_DID, 'conv-001');
+  const conv1Key = await sessionConversationKey(OWNER_DID, 'conv-001');
   const enbox = createSyntheticEnbox({
     conversations,
     messages: nativeMessages,

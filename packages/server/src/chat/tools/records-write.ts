@@ -6,7 +6,7 @@ import { captureDescriptors, captureReadablePaths, type DirectoryModule } from '
 import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord, validRecordParent } from '@briand/shared/record-schema';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
-import { type CaptureInput, MAX_CAPTURE_BATCH_RECORDS } from '../../capture-service.js';
+import { type CaptureInput, MAX_CAPTURE_BATCH_RECORDS } from '../../capture/index.js';
 import type { InferenceTool } from '../../inference.js';
 import { completeDateTimes } from '../../record-repair.js';
 import { type SchemaValidationResult, validateImportedSchema } from '../../schema-validation.js';

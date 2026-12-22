@@ -20,7 +20,7 @@ import {
 } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { resultText } from './mcp/presentation.js';
-import { extractSaveCardScript } from './mcp/save-card.js';
+import { extractWidgetScript } from './mcp/mcp-app-shell.js';
 import { mountRemoteMcpAndOAuthRoutes } from './mcp/remote-mcp-routes.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { InferenceAuth } from './inference-auth.js';
@@ -30,19 +30,12 @@ import { BackgroundJobRunner } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { until } from './test-support/background-workspace-harness.js';
+import { startHttpServer } from './test-support/http-test-harness.js';
 
 const STOCKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'stock-watchlists')!.definition.module;
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
-
-const until = async (check: () => boolean, explain: () => string, timeoutMs = 30_000) => {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (check()) return;
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting: ${explain()}`);
-};
 
 test('MCP upfront context budget, scope/background tool filtering, and zero duplicate JSON in resultText', async () => {
   assert.equal(MEMORY_MCP_TOOLS.length, 15, 'advertises exactly the 15 consolidated canonical tools');
@@ -641,9 +634,7 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
       res.status(err.status ?? 500).json({ error: err.message ?? 'error', code: err.code });
     },
   );
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     const owner = f.owner.did.uri;
@@ -854,7 +845,7 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     assert.ok(cardContent?.text.includes('window.openai'), 'save-card-v2 includes ChatGPT window.openai bridge');
     assert.deepEqual(cardContent?._meta?.ui?.csp?.connectDomains, [], 'declares empty CSP connectDomains');
     assert.doesNotThrow(
-      () => new Function(extractSaveCardScript(cardContent!.text)),
+      () => new Function(extractWidgetScript(cardContent!.text)),
       'save-card-v2 emitted script compiles cleanly',
     );
 
@@ -862,7 +853,7 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     const legacyCardHtml = (legacyCardRead.result?.contents as Array<{ text: string }>)?.[0]?.text ?? '';
     assert.ok(legacyCardHtml.includes('answer-form'), 'v1 URI remains a transparent alias');
     assert.doesNotThrow(
-      () => new Function(extractSaveCardScript(legacyCardHtml)),
+      () => new Function(extractWidgetScript(legacyCardHtml)),
       'save-card-v1 emitted script compiles cleanly',
     );
 
@@ -878,7 +869,7 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     assert.ok(collectionsJson.categories && Object.keys(collectionsJson.categories).length > 0);
   } finally {
     await registry.close();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await closeServer();
     await f.close();
   }
 });
@@ -1082,9 +1073,7 @@ test('protocol_list and search clarify unauthorized collections vs empty wallet,
       res.status(err.status ?? 500).json({ error: err.message ?? 'error', code: err.code });
     },
   );
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     const { enbox } = await f.acquire();
@@ -1183,7 +1172,7 @@ test('protocol_list and search clarify unauthorized collections vs empty wallet,
     assert.equal(found.records[0].data.title, 'Team Sync');
   } finally {
     await registry.close();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await closeServer();
     runner.close();
     ledger.close();
     dwn.close();

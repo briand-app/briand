@@ -13,7 +13,7 @@ import {
   JobWaitError,
 } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
-import type { CaptureRunOptions } from '../capture-service.js';
+import type { CaptureRunOptions } from '../capture/index.js';
 import { errorOrigin } from '../error-origin.js';
 import type { InferenceEvent, InferenceProvider, InferenceResult } from '../inference.js';
 import { isGuardedInference } from '../policy.js';

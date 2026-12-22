@@ -4,7 +4,7 @@ import { request as httpRequest } from 'node:http';
 import { isIP } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
-import { DwnPacers, type DwnPace } from './dwn-pacing.js';
+import { DwnPacers, type DwnPace } from '@briand/shared/dwn-pacing';
 import { DwnSockets, SocketUnavailable } from './dwn-socket.js';
 import {
   createHttpDwnRpcRequestBody,

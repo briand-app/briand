@@ -1,6 +1,144 @@
-import type { Page } from '@playwright/test';
+import { createServer, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { Page, Route } from '@playwright/test';
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
+
+export interface MockRouteContext {
+  route: Route;
+  url: URL;
+  path: string;
+  method: string;
+  body: any;
+  json: (value: unknown, status?: number) => Promise<void>;
+}
+
+/**
+ * Registers shared `/api/status`, `/api/connectors`, `/api/fleet/proposals`, and `/__dwn-test/*`
+ * route fixtures. Call before `mockBackgroundApi` so `/api/background/*` routes take precedence,
+ * or pass `onRoute` to intercept custom endpoints first.
+ */
+export async function mockStandardApiRoutes(
+  page: Page,
+  records: Record<string, any[]>,
+  options: {
+    status?: Record<string, unknown>;
+    connectors?: Record<string, unknown>;
+    requests?: Array<{ path: string; method: string; body: any }>;
+    onRoute?: (ctx: MockRouteContext) => Promise<boolean | void>;
+    onUnmatched?: (ctx: MockRouteContext) => Promise<void>;
+  } = {},
+) {
+  await page.route(
+    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const path = url.pathname;
+      const method = request.method();
+      const body = request.postData() ? request.postDataJSON() : undefined;
+      options.requests?.push({ path, method, body });
+      const json = (value: unknown, status = 200) =>
+        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
+      const ctx: MockRouteContext = { route, url, path, method, body, json };
+
+      if (options.onRoute) {
+        const handled = await options.onRoute(ctx);
+        if (handled) return;
+      }
+
+      if (path === '/api/status') {
+        return json({
+          authenticated: true,
+          principal: 'did:jwk:browser-delegate',
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2099-01-01T00:00:00Z',
+          inferenceReady: true,
+          ...options.status,
+        });
+      }
+      if (path === '/api/connectors') {
+        return json({
+          connectors: [],
+          serverProposals: [],
+          preparedDrafts: [],
+          ...options.connectors,
+        });
+      }
+      if (path === '/api/fleet/proposals') return json({ proposals: [] });
+      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation ?? [] });
+      if (path === '/__dwn-test/memories') return json({ memories: records.memory ?? [] });
+      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
+
+      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
+      if (history) {
+        const convId = decodeURIComponent(history[1]!);
+        const kind = history[2]!;
+        const list = records[kind === 'messages' ? 'message' : 'run'] ?? [];
+        return json({ [kind]: list.filter(item => item.conversationId === convId) });
+      }
+
+      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+      if (recordPath) {
+        const [, type, id] = recordPath;
+        const collection = (records[type!] ??= []);
+        if (method === 'GET') return json({ records: collection });
+        if (method === 'POST') {
+          const entry = { ...(body?.data ?? {}), id: `${type}-${collection.length + 1}` };
+          collection.push(entry);
+          return json({ record: entry }, 201);
+        }
+        if (method === 'PATCH') {
+          const target = collection.find(item => item.id === id);
+          if (target) Object.assign(target, body?.changes ?? {});
+          return json({ record: target });
+        }
+      }
+
+      if (options.onUnmatched) return options.onUnmatched(ctx);
+      return json({ ok: true });
+    },
+  );
+}
+
+/**
+ * Starts a local HTTP SSE server and routes `**\/api/background/stream` to it so Playwright tests
+ * can push live `change` events (Playwright route mocks cannot keep a streaming response open).
+ */
+export async function createBackgroundSseServer(page: Page) {
+  const clients = new Set<ServerResponse>();
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('event: ready\ndata: {}\n\n');
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  await page.route('**/api/background/stream', route => route.continue({ url: `http://127.0.0.1:${port}/stream` }));
+  return {
+    clients,
+    send: (payload: unknown) => {
+      const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      for (const res of clients) res.write(`event: change\ndata: ${serialized}\n\n`);
+    },
+    close: () => {
+      for (const res of clients) res.end();
+      server.close();
+    },
+  };
+}
+
+/** Stubs `src/workers-client.ts` with a pinned test enclave key so browser sessions seal cleanly. */
+export async function mockWorkersClientModule(page: Page) {
+  await page.route('**/src/workers-client.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: "export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};",
+    }),
+  );
+}
 
 /** The browser submits record references and observes durable cloud results. */
 export async function mockBackgroundApi(

@@ -1,3 +1,4 @@
+import { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
 import type { NotificationPreferences, PushSubscriptionPublic } from '@briand/shared/routines';
 import { backgroundApi } from './background-client';
 
@@ -16,23 +17,6 @@ export function isWebPushSupported(): boolean {
 export function getPushPermissionState(): NotificationPermission | 'unsupported' {
   if (!isWebPushSupported()) return 'unsupported';
   return Notification.permission;
-}
-
-function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
-  const padding = '='.repeat((4 - (base64Url.length % 4)) % 4);
-  const base64 = (base64Url + padding).replace(/-/g, '+').replace(/_/g, '/');
-  const raw = atob(base64);
-  const out = new Uint8Array(new ArrayBuffer(raw.length));
-  for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i);
-  return out;
-}
-
-function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
-  if (!buf) return '';
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 function deviceLabel(): string {
@@ -84,10 +68,12 @@ export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSu
     existing ??
     (await reg.pushManager.subscribe({
       userVisibleOnly: true,
-      applicationServerKey: base64UrlToUint8Array(vapidPublicKey),
+      applicationServerKey: new Uint8Array(fromBase64Url(vapidPublicKey)),
     }));
-  const p256dh = arrayBufferToBase64Url(sub.getKey('p256dh'));
-  const auth = arrayBufferToBase64Url(sub.getKey('auth'));
+  const rawP256dh = sub.getKey('p256dh');
+  const rawAuth = sub.getKey('auth');
+  const p256dh = rawP256dh ? toBase64Url(new Uint8Array(rawP256dh)) : '';
+  const auth = rawAuth ? toBase64Url(new Uint8Array(rawAuth)) : '';
   if (!p256dh || !auth) {
     throw new Error('Your browser returned incomplete push subscription keys.');
   }

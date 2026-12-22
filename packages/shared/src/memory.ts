@@ -361,7 +361,8 @@ export function normalizeSlotKey(value: unknown): string | undefined {
     .toLowerCase()
     .replace(/[^a-z0-9:._-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 120);
+    .slice(0, 120)
+    .replace(/-+$/, '');
   return cleaned.length >= 2 ? cleaned : undefined;
 }
 
@@ -1051,6 +1052,27 @@ export function selectCoreMemories<T extends MemoryRecord>(
     .slice(0, boundedLimit);
 }
 
+/** Computes Reciprocal Rank Fusion (`1 / (k + rank)`) scores blending lexical and semantic rankings over allowed IDs. */
+export function computeRrfScores(
+  lexicalIds: readonly string[],
+  semanticRanked: ReadonlyArray<{ id: string; score: number }>,
+  allowedIds: ReadonlySet<string> | ReadonlyMap<string, unknown>,
+  k = 60,
+): Map<string, number> {
+  const scores = new Map<string, number>();
+  lexicalIds.forEach((id, idx) => {
+    if (!allowedIds.has(id)) return;
+    scores.set(id, (scores.get(id) ?? 0) + 1 / (k + idx + 1));
+  });
+  const sortedSemantic = [...semanticRanked]
+    .filter(item => allowedIds.has(item.id) && Number.isFinite(item.score))
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  sortedSemantic.forEach((item, idx) => {
+    scores.set(item.id, (scores.get(item.id) ?? 0) + 1 / (k + idx + 1));
+  });
+  return scores;
+}
+
 /** Blends lexical and semantic rankings using Reciprocal Rank Fusion while preserving conflict abstention. */
 export function fuseRecallRankings<T extends MemoryRecord>(
   lexical: readonly T[],
@@ -1072,17 +1094,12 @@ export function fuseRecallRankings<T extends MemoryRecord>(
     }
   }
 
-  const rrfScores = new Map<string, number>();
-  lexical.forEach((m, idx) => {
-    if (!byId.has(m.id)) return;
-    rrfScores.set(m.id, (rrfScores.get(m.id) ?? 0) + 1 / (k + idx + 1));
-  });
-  const sortedSemantic = [...semanticRanked]
-    .filter(item => byId.has(item.id) && Number.isFinite(item.score))
-    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-  sortedSemantic.forEach((item, idx) => {
-    rrfScores.set(item.id, (rrfScores.get(item.id) ?? 0) + 1 / (k + idx + 1));
-  });
+  const rrfScores = computeRrfScores(
+    lexical.map(m => m.id),
+    semanticRanked,
+    byId,
+    k,
+  );
 
   const ranked = [...rrfScores.entries()]
     .map(([id, score]) => ({ memory: byId.get(id)!, score }))

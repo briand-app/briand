@@ -60,12 +60,17 @@ function parseIpv6Groups(rawIp: string): number[] | null {
  * DNS-rebinding attacks from `http-webhook` custom capabilities.
  */
 export function isBlockedEgressIp(ip: string, allowLoopbackForTests = false): boolean {
-  if (typeof ip !== 'string' || !ip || ip.includes('%')) {
+  if (typeof ip !== 'string') {
     return true;
   }
-  const family = isIP(ip);
+  const raw = ip.trim();
+  if (!raw || raw.includes('%')) {
+    return true;
+  }
+  const unbracketed = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  const family = isIP(unbracketed);
   if (family === 4) {
-    const [a, b, c, d] = ip.split('.').map(Number);
+    const [a, b, c, d] = unbracketed.split('.').map(Number);
     if (allowLoopbackForTests && a === 127 && b === 0 && c === 0 && d === 1) {
       return false;
     }
@@ -86,7 +91,7 @@ export function isBlockedEgressIp(ip: string, allowLoopbackForTests = false): bo
   }
 
   if (family === 6) {
-    const g = parseIpv6Groups(ip);
+    const g = parseIpv6Groups(unbracketed);
     if (!g) return true;
     const allZeroPrefix5 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
     // Unspecified ::, loopback ::1, and IPv4-compatible ::/96
@@ -99,8 +104,8 @@ export function isBlockedEgressIp(ip: string, allowLoopbackForTests = false): bo
     if (g[0] === 0x0064 && g[1] === 0xff9b) return true;
     // 6to4 2002::/16
     if (g[0] === 0x2002) return true;
-    // Teredo 2001:0000::/32 & Documentation 2001:db8::/32
-    if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8)) return true;
+    // Teredo 2001:0000::/32, Benchmarking 2001:2::/48, & Documentation 2001:db8::/32
+    if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8 || (g[1] === 0x0002 && g[2] === 0x0000))) return true;
     // Unique Local fc00::/7
     if ((g[0] & 0xfe00) === 0xfc00) return true;
     // Link-Local fe80::/10

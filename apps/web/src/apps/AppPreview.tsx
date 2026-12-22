@@ -180,14 +180,12 @@ export default function AppPreview({
   appName = 'App',
   publishedUrl,
   versionIsPublished = false,
-  defaultView = 'live',
 }: {
   appId: string;
   versionId: string;
   appName?: string;
   publishedUrl?: string;
   versionIsPublished?: boolean;
-  defaultView?: 'live' | 'screenshots';
 }) {
   return (
     <AppLiveFrame
@@ -197,7 +195,6 @@ export default function AppPreview({
       publishedUrl={publishedUrl}
       versionIsPublished={versionIsPublished}
       layout="modal"
-      defaultView={defaultView}
     />
   );
 }

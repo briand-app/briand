@@ -21,7 +21,6 @@ import { browserData } from '../enbox-client';
 import { approveJobAccess, cancelJob, jobPermission, needsRenewal, renewJobAccess } from '../job-access';
 import { JobAccessCard, RenewAccessCard } from '../inbox/JobAccessCard';
 import AppPreview from './AppPreview';
-import AppDialog from '../shared/AppDialog';
 import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
 import ShareAppDialog, { buildShareAppUrls } from './ShareAppDialog';
 import { useBackgroundJobs } from '../use-background-jobs';
@@ -35,7 +34,7 @@ import {
 import { useAppAb } from '../app-ab';
 import { refreshSharedApps, useSharedApps } from '../workspace-stores';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
-import { errorText } from '../shared/ui';
+import { Modal, errorText } from '../shared/ui';
 import './apps.css';
 
 type JobViewProps = { owner: string; jobs: BackgroundJob[]; reload: () => void };
@@ -103,11 +102,13 @@ export function AppBuildCard({
   initialJob,
   restart,
   onOpenInPane,
+  onAppDeleted,
 }: JobViewProps & {
   jobId: string;
   initialJob?: BackgroundJob;
   restart?: () => void;
   onOpenInPane?: (pane: ActiveAppPane) => void;
+  onAppDeleted?: (appId: string) => void;
 }) {
   const [activeJobId, setActiveJobId] = useState(jobId);
   const [activeInitial, setActiveInitial] = useState(initialJob);
@@ -191,12 +192,15 @@ export function AppBuildCard({
       setSharingVersion(undefined);
     }
   }, [sharingVersion, shareUrl, liveAppRecord?.publishedVersion]);
+  const onAppDeletedRef = useRef(onAppDeleted);
+  onAppDeletedRef.current = onAppDeleted;
   useEffect(() => {
     if (confirmedDeleted) {
       setPreview(false);
       setReviewingHeldVersion(undefined);
       setEditing(false);
       setSharingVersion(undefined);
+      if (appId) onAppDeletedRef.current?.(appId);
       return;
     }
     if (
@@ -207,7 +211,7 @@ export function AppBuildCard({
     ) {
       setReviewingHeldVersion(undefined);
     }
-  }, [confirmedDeleted, appsStateConfirmed, liveAppRecord?.currentVersion, reviewingHeldVersion]);
+  }, [confirmedDeleted, appId, appsStateConfirmed, liveAppRecord?.currentVersion, reviewingHeldVersion]);
   const openShareDialog = async () => {
     if (!appId || checkingShareRef.current) return;
     checkingShareRef.current = true;
@@ -617,7 +621,8 @@ export function AppBuildCard({
         )}
       </div>
       {preview && appId && version && (
-        <AppDialog
+        <Modal
+          workspace
           title={name}
           className="app-preview-modal"
           closeLabel="Close preview"
@@ -630,15 +635,16 @@ export function AppBuildCard({
             publishedUrl={url}
             versionIsPublished={versionIsPublished}
           />
-        </AppDialog>
+        </Modal>
       )}
       {reviewingHeldVersion && appId && version === reviewingHeldVersion && (
-        <AppDialog
+        <Modal
+          workspace
           title={`Review ${name} before publishing`}
           subtitle="Automated workflow verification could not match a control. Inspect the sample preview before publishing this version."
           className="app-preview-modal"
           closeLabel="Cancel publish review"
-          busy={busy}
+          closeDisabled={busy}
           onClose={() => setReviewingHeldVersion(undefined)}
         >
           {verification?.failedChecks.length ? (
@@ -667,7 +673,7 @@ export function AppBuildCard({
               Confirm &amp; publish this version
             </button>
           </div>
-        </AppDialog>
+        </Modal>
       )}
       {sharingVersion && shareUrl && liveAppRecord?.publishedVersion === sharingVersion && (
         <ShareAppDialog

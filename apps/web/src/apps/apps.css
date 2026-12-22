@@ -1,7 +1,7 @@
 /* Personal micro-apps: library, preview modal, build cards, builder decisions, share QR, and live frame. */
 
 /* Preview modal, screenshot gallery, and external services */
-.app-preview-modal {
+.modal.app-preview-modal {
   width: min(1280px, 96vw);
 }
 .app-preview-modal:focus {
@@ -459,9 +459,7 @@
   color: var(--ink-2);
   font-size: 12px;
 }
-.app-modules-used summary,
-.library-suggestions > summary,
-.preview-options > summary {
+.app-modules-used summary {
   cursor: pointer;
 }
 .app-modules-used p {
@@ -477,6 +475,7 @@
 }
 .library-suggestions > summary,
 .preview-options > summary {
+  cursor: pointer;
   color: var(--ink-2);
   font-size: 14px;
   font-weight: 600;
@@ -869,7 +868,7 @@
 }
 
 /* Share app QR dialog */
-.background-modal.share-app-modal {
+.modal.share-app-modal {
   width: min(100%, 460px);
 }
 .share-app-body {
@@ -1203,7 +1202,7 @@
 }
 
 @media (max-width: 760px) {
-  .app-preview-modal {
+  .modal.app-preview-modal {
     width: 100%;
     max-width: 100%;
   }

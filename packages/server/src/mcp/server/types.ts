@@ -10,12 +10,11 @@ import {
 } from '@briand/shared/memory';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
-import { canonicalJson, type ProtocolBundle, validRecordParent } from '@briand/shared/record-schema';
+import { canonicalJson, validRecordParent } from '@briand/shared/record-schema';
 import type { RecordSortOrder } from '@briand/shared/record-temporal';
 import type { BackgroundWorkspace } from '../../background-workspace.js';
 import type { MemorySemanticIndex } from '../../memory-embeddings.js';
 import type { SafetyChecker } from '../../safety-classifier.js';
-import type { McpScopeRequirement } from '../mcp-prompts.js';
 import type { OpaqueCursorStore } from '../record-cursor.js';
 
 export { scrubSecretFields } from '@briand/shared/memory';
@@ -288,45 +287,6 @@ export function toMcpRecordDto(record: McpModuleRecord) {
   };
 }
 
-export function mergeSessionIntoList(sessions: McpSessionRecord[], incoming: McpSessionRecord): McpSessionRecord {
-  const idx = sessions.findIndex(
-    s => s.id === incoming.id || (Boolean(incoming.externalId) && s.externalId === incoming.externalId),
-  );
-  if (idx === -1) {
-    const created = structuredClone(incoming);
-    sessions.unshift(created);
-    return created;
-  }
-  const existing = sessions[idx];
-  const mergedMessages: McpSessionMessage[] = [...(existing.messages ?? [])];
-  for (const msg of incoming.messages ?? []) {
-    const cleanContent = msg.content.trim();
-    if (!cleanContent) continue;
-    const alreadyExists = mergedMessages.some(
-      m => (msg.id && m.id === msg.id) || (m.role === msg.role && m.content.trim() === cleanContent),
-    );
-    if (!alreadyExists) {
-      mergedMessages.push({
-        ...(msg.id ? { id: msg.id } : {}),
-        role: msg.role,
-        content: msg.content,
-        ...(msg.createdAt ? { createdAt: msg.createdAt } : {}),
-      });
-    }
-  }
-  const updated: McpSessionRecord = {
-    ...existing,
-    title: incoming.title || existing.title,
-    summary: incoming.summary || existing.summary,
-    updatedAt: incoming.updatedAt || new Date().toISOString(),
-    ...(incoming.source ? { source: incoming.source } : {}),
-    ...(incoming.externalId ? { externalId: incoming.externalId } : {}),
-    ...(mergedMessages.length > 0 ? { messages: mergedMessages } : {}),
-  };
-  sessions[idx] = updated;
-  return updated;
-}
-
 export function clipText(text: string, max: number): string {
   const trimmed = text.trim();
   return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max - 1).trimEnd()}…`;
@@ -471,36 +431,6 @@ export interface McpServerContext {
   ): SpiffeActorProvenance & { jevOfflineQuarantined?: boolean };
   checkProposalTextSync(text: string): void;
   screenProposalSafety(text: string): Promise<{ offlineQuarantined: boolean }>;
-
-  loadFilteredMemoriesWithCoverage(entry: ConnectorRegistrationEntry): Promise<FilteredMemoriesResult>;
-  loadFilteredMemories(entry: ConnectorRegistrationEntry): Promise<MemoryRecord[]>;
-  getConfirmedMemoryById(entry: ConnectorRegistrationEntry, memoryId: string): Promise<MemoryRecord | undefined>;
-  readConnectedProfile(
-    entry: ConnectorRegistrationEntry,
-    options?: { useHintCache?: boolean; failOpen?: boolean },
-  ): Promise<McpConnectedProfile | undefined>;
-  buildModuleCapabilitiesSummary(entry: ConnectorRegistrationEntry): Promise<ModuleCapabilitiesSummary | undefined>;
-  directoryBundles(entry: ConnectorRegistrationEntry): Promise<ProtocolBundle[]>;
-  directoryModule(entry: ConnectorRegistrationEntry, protocol: string): Promise<ProtocolBundle>;
-  connectorModuleScopes(entry: ConnectorRegistrationEntry): Promise<Set<string>>;
-  assertAppAccess(entry: ConnectorRegistrationEntry, appId: string): Promise<void>;
-
-  requiredScopeForJob(job: BackgroundJob): McpScopeRequirement | undefined;
-  appLinks(app: PersonalApp, versionId?: string): McpAppLinks;
-  presentAppJob(job: BackgroundJob): BackgroundJob;
-  waitForJob(
-    entry: ConnectorRegistrationEntry,
-    job: BackgroundJob,
-    seconds: number,
-    signal?: AbortSignal,
-  ): Promise<BackgroundJob>;
-  presentJobOutcome(job: BackgroundJob, readResult?: Record<string, unknown>): Record<string, unknown>;
-  getJobForConnector(
-    entry: ConnectorRegistrationEntry,
-    jobId: string,
-    effectiveScopes: readonly string[] | undefined,
-    toolNameForScope: string,
-  ): BackgroundJob;
 
   callTool(
     name: string,

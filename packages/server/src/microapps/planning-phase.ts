@@ -11,7 +11,7 @@ import type { AppPlanningAttemptTrace } from '@briand/shared/traces';
 import { APP_CACHE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { expandAppSource } from '../app-data-sources.js';
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
-import { parseGeneratedJson } from '../capture-service.js';
+import { parseGeneratedJson } from '../capture/index.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import type { InferenceResult, InferenceTool } from '../inference.js';
 import {

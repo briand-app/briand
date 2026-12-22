@@ -244,7 +244,7 @@ test('known deleted parents and switched owners cannot produce new session recor
     await assert.rejects(f.store.rename(owner, conversation, 'Must not resurrect'), /deleted/);
     assert.equal(f.local.size, before);
     f.current = 'did:example:bob';
-    await assert.rejects(f.store.addMessage(owner, conversation, message), /wallet changed/);
+    await assert.rejects(f.store.adopt(owner, conversation, [message]), /wallet changed/);
     assert.equal(f.local.size, before);
     assert.ok(
       [...f.local.values()]

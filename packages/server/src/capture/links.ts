@@ -118,7 +118,7 @@ function extractRecordReferences(
  * references and unauthorized target modules).
  */
 export async function validateRecordReferences(
-  host: CaptureHost,
+  host: Pick<CaptureHost, 'options'>,
   owner: string,
   data: Record<string, unknown>,
   authorizedModules: readonly string[],

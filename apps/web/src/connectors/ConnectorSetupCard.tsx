@@ -2,20 +2,10 @@ import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contr
 import { Check, Copy, Download, ExternalLink } from 'lucide-react';
 import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS } from './connector-helpers';
 
-export function CopyLabel({
-  copiedKey,
-  copyKey,
-  idle,
-  done = 'Copied',
-}: {
-  copiedKey: string | null;
-  copyKey: string;
-  idle: string;
-  done?: string;
-}) {
+export function CopyLabel({ copiedKey, copyKey, idle }: { copiedKey: string | null; copyKey: string; idle: string }) {
   return copiedKey === copyKey ? (
     <>
-      <Check size={14} /> {done}
+      <Check size={14} /> Copied
     </>
   ) : (
     <>

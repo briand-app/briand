@@ -10,7 +10,7 @@ import type { FleetLedger } from '../fleet-ledger.js';
  * These fixtures write that legacy state the way the retired runtime left it.
  */
 
-export type LegacyProposal = WorkerProposalRecord & { id: string };
+type LegacyProposal = WorkerProposalRecord & { id: string };
 
 export function legacyProposal(
   input: Pick<WorkerProposalRecord, 'proposalId' | 'workerDid' | 'slotIndex' | 'title' | 'summary'> &

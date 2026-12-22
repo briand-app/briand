@@ -77,7 +77,6 @@ export type CoreAccessStatus = 'ok' | 'expired' | 'definition-outdated' | 'tenan
 export function isTenantInactiveStatusDetail(detail: unknown): boolean {
   return typeof detail === 'string' && /\b(?:not an active tenant|tenant\b[^.\n]*\bsuspended)\b/i.test(detail);
 }
-export { DEFAULT_WALLET_URL };
 
 function browserRedirectUri(): string | undefined {
   if (typeof location === 'undefined') return undefined;
@@ -295,12 +294,110 @@ export class BrowserDataClient {
         pendingSync: Math.max(0, (this.snapshot.pendingSync ?? 0) + dirty.size - before),
       });
   }
+  private attachPacer(rpc?: { sendDwnRequest?: (req: any) => Promise<any> }) {
+    paceBrowserRpcClient(rpc, this.rpcPacers);
+  }
+  private async readPendingRecordsCount(
+    owner: string,
+    secrets?: { get(key: string): Promise<Uint8Array | undefined> },
+  ): Promise<number> {
+    if (!secrets) return 0;
+    const raw = await secrets.get('enbox:local-assistant:' + (await this.approvalKey(owner)) + ':pending-records');
+    return raw ? (JSON.parse(new TextDecoder().decode(raw)) as unknown[]).length : 0;
+  }
+  private dedupeInFlight<T>(cache: Map<string, Promise<unknown>>, key: string | undefined, run: () => Promise<T>) {
+    if (key) {
+      const existing = cache.get(key);
+      if (existing) return existing as Promise<T>;
+    }
+    const task = run();
+    if (key) cache.set(key, task);
+    return task.finally(() => {
+      if (key && cache.get(key) === task) cache.delete(key);
+    });
+  }
+  private async queryPaginatedRecords<T>(
+    api: Enbox,
+    protocol: typeof AssistantProtocol | typeof BriandProtocol,
+    path: string,
+    owner: string,
+    remote: boolean,
+  ): Promise<
+    Array<{ id: string; contextId?: string; dateCreated: string; timestamp: string; dataCid?: string; value: T }>
+  > {
+    const items: Array<{
+      id: string;
+      contextId?: string;
+      dateCreated: string;
+      timestamp: string;
+      dataCid?: string;
+      value: T;
+    }> = [];
+    let page = await (api.using(protocol as any) as any).records.query(path, {
+      ...(remote ? { from: owner } : {}),
+      pagination: { limit: 100 },
+    });
+    while (page) {
+      const decoded = await mapWithConcurrency<
+        any,
+        {
+          id: string;
+          contextId?: string;
+          dateCreated: string;
+          timestamp: string;
+          dataCid?: string;
+          value: T;
+        }
+      >(page.records, 8, async record => ({
+        id: record.id,
+        contextId: record.contextId,
+        dateCreated: record.dateCreated,
+        timestamp: record.timestamp,
+        dataCid: record.dataCid,
+        value: await this.decodeRecordValue<T>(api, protocol, path, record, owner, remote),
+      }));
+      items.push(...decoded);
+      const next = await page.next();
+      if (!next) break;
+      page = next;
+    }
+    return items;
+  }
+  private async markPredecessorSuperseded(
+    owner: string,
+    predecessor: Memory,
+    supersededById: string,
+    timestamp: string,
+  ): Promise<Memory> {
+    try {
+      return await this.patchMemoryRecord(
+        predecessor.id,
+        { status: 'superseded', supersededById, effectiveUntil: timestamp, updatedAt: timestamp },
+        owner,
+      );
+    } catch {
+      // Offline remote-only predecessors still resolve as superseded via created/confirmed.supersedesId.
+      const fallback: Memory = {
+        ...predecessor,
+        status: 'superseded',
+        supersededById,
+        effectiveUntil: timestamp,
+        updatedAt: timestamp,
+      };
+      this.changed({
+        owner,
+        type: 'memory',
+        id: predecessor.id,
+        record: fallback as unknown as JsonData & { id: string },
+      });
+      return fallback;
+    }
+  }
   private auth() {
     const attach = (pending: Promise<AuthManager>) =>
       pending.then(manager => {
-        paceBrowserRpcClient(
+        this.attachPacer(
           (manager as unknown as { agent?: { rpc?: { sendDwnRequest?: (req: any) => Promise<any> } } })?.agent?.rpc,
-          this.rpcPacers,
         );
         return manager;
       });
@@ -495,9 +592,8 @@ export class BrowserDataClient {
           }
         }
         this.enbox = Enbox.fromSession(session);
-        paceBrowserRpcClient(
+        this.attachPacer(
           (this.enbox.agent as unknown as { rpc?: { sendDwnRequest?: (req: any) => Promise<any> } })?.rpc,
-          this.rpcPacers,
         );
         if (ensuredApp) {
           await this.enbox.modules.ensureReady({ application: ensuredApp });
@@ -522,12 +618,7 @@ export class BrowserDataClient {
             connection = 'definition-outdated';
           }
         }
-        const storedPending = await auth.agent.secrets.get(
-          'enbox:local-assistant:' + (await this.approvalKey(session.did)) + ':pending-records',
-        );
-        const pendingSync = storedPending
-          ? (JSON.parse(new TextDecoder().decode(storedPending)) as unknown[]).length
-          : 0;
+        const pendingSync = await this.readPendingRecordsCount(session.did, auth.agent.secrets);
         // Scrub any expired (>30m) pending record workflow on session restore
         await this.readWorkflowState(session.did).catch(() => {});
         return this.publish({
@@ -714,10 +805,7 @@ export class BrowserDataClient {
           (previous.did && previous.did !== session.did);
         this.enbox?.close();
         this.enbox = next;
-        paceBrowserRpcClient(
-          (next.agent as unknown as { rpc?: { sendDwnRequest?: (req: any) => Promise<any> } })?.rpc,
-          this.rpcPacers,
-        );
+        this.attachPacer((next.agent as unknown as { rpc?: { sendDwnRequest?: (req: any) => Promise<any> } })?.rpc);
         if (ownerChanged) {
           this.clearReadCaches();
           this.lastRemoteGrantSyncAt = 0;
@@ -726,12 +814,7 @@ export class BrowserDataClient {
           this.briandPathInFlight.clear();
         }
         await this.syncRemoteGrants({ api: next, force: true }).catch(() => {});
-        const storedPending = await auth.agent.secrets.get(
-          'enbox:local-assistant:' + (await this.approvalKey(session.did)) + ':pending-records',
-        );
-        const pendingSync = storedPending
-          ? (JSON.parse(new TextDecoder().decode(storedPending)) as unknown[]).length
-          : 0;
+        const pendingSync = await this.readPendingRecordsCount(session.did, auth.agent.secrets);
         return this.publish({
           phase: 'connected',
           did: session.did,
@@ -1413,15 +1496,12 @@ export class BrowserDataClient {
     if (owner && !options?.force) {
       const auth = await this.auth();
       const secrets = auth.agent?.secrets ?? this.enbox?.agent?.secrets;
-      const pendingKey = 'enbox:local-assistant:' + (await this.approvalKey(owner)) + ':pending-records';
-      const rawPending = secrets ? await secrets.get(pendingKey) : undefined;
-      const pending = rawPending ? (JSON.parse(new TextDecoder().decode(rawPending)) as unknown[]) : [];
+      const pendingCount = await this.readPendingRecordsCount(owner, secrets);
       const hasDirtySessions = (this.dirtySessions.get(owner)?.size ?? 0) > 0;
-      if (pending.length || hasDirtySessions) {
+      if (pendingCount || hasDirtySessions) {
         await this.flushPending(owner);
-        const remainingRaw = secrets ? await secrets.get(pendingKey) : undefined;
-        const remaining = remainingRaw ? (JSON.parse(new TextDecoder().decode(remainingRaw)) as unknown[]) : [];
-        if (remaining.length || (this.dirtySessions.get(owner)?.size ?? 0) > 0)
+        const remainingCount = await this.readPendingRecordsCount(owner, secrets);
+        if (remainingCount || (this.dirtySessions.get(owner)?.size ?? 0) > 0)
           throw new BrowserDataError(
             'Some changes are saved only on this device. Sync them before disconnecting.',
             409,
@@ -1451,11 +1531,7 @@ export class BrowserDataClient {
   async list<T extends JsonData = JsonData>(type: RecordType, expectedOwner?: string): Promise<({ id: string } & T)[]> {
     const dedupOwner = expectedOwner ?? this.snapshot.did;
     const inflightKey = dedupOwner ? `${dedupOwner}\0${type}` : undefined;
-    if (inflightKey) {
-      const existing = this.listInFlight.get(inflightKey);
-      if (existing) return existing as Promise<({ id: string } & T)[]>;
-    }
-    const runList = async () => {
+    return this.dedupeInFlight(this.listInFlight, inflightKey, async () => {
       const api = await this.localAccess(expectedOwner);
       const owner = api.connectedDid;
       const records = new Map<string, { id: string } & T>();
@@ -1466,39 +1542,15 @@ export class BrowserDataClient {
       let remoteError: unknown;
       let localQuerySucceeded = false;
       try {
-        let page = await api.using(AssistantProtocol).records.query(type, { from: owner, pagination: { limit: 100 } });
-        while (page) {
-          const decoded = await mapWithConcurrency(page.records, 8, async record => ({
-            id: record.id,
-            timestamp: record.timestamp,
-            dataCid: record.dataCid,
-            value: await this.decodeRecordValue<T>(api, AssistantProtocol, type, record, owner, true),
-          }));
-          for (const item of decoded) {
-            records.set(item.id, { ...item.value, id: item.id });
-            versions.set(item.id, { timestamp: item.timestamp, dataCid: item.dataCid });
-          }
-          const next = await page.next();
-          if (!next) break;
-          page = next;
+        for (const item of await this.queryPaginatedRecords<T>(api, AssistantProtocol, type, owner, true)) {
+          records.set(item.id, { ...item.value, id: item.id });
+          versions.set(item.id, { timestamp: item.timestamp, dataCid: item.dataCid });
         }
       } catch (error) {
         remoteError = error;
         try {
-          let localPage = await api.using(AssistantProtocol).records.query(type, { pagination: { limit: 100 } });
-          while (localPage) {
-            const decoded = await mapWithConcurrency(localPage.records, 8, async record => ({
-              id: record.id,
-              timestamp: record.timestamp,
-              dataCid: record.dataCid,
-              value: await this.decodeRecordValue<T>(api, AssistantProtocol, type, record, owner, false),
-            }));
-            for (const item of decoded) {
-              records.set(item.id, { ...item.value, id: item.id });
-            }
-            const next = await localPage.next();
-            if (!next) break;
-            localPage = next;
+          for (const item of await this.queryPaginatedRecords<T>(api, AssistantProtocol, type, owner, false)) {
+            records.set(item.id, { ...item.value, id: item.id });
           }
           localQuerySucceeded = true;
         } catch {
@@ -1529,14 +1581,7 @@ export class BrowserDataClient {
       if (remoteError && !records.size && !localQuerySucceeded) throw remoteError;
       if (this.enbox !== api) throw new BrowserDataError('The connected wallet changed while loading data.', 409);
       return [...records.values()];
-    };
-    const task = runList();
-    if (inflightKey) this.listInFlight.set(inflightKey, task);
-    try {
-      return await task;
-    } finally {
-      if (inflightKey && this.listInFlight.get(inflightKey) === task) this.listInFlight.delete(inflightKey);
-    }
+    });
   }
   async update<T>(type: RecordType, id: string, changes: JsonData, expectedOwner?: string): Promise<T> {
     const api = await this.access(expectedOwner);
@@ -1736,50 +1781,24 @@ export class BrowserDataClient {
   ): Promise<Array<{ id: string; contextId?: string; createdAt: string; updatedAt: string; data: T }>> {
     const dedupOwner = owner ?? this.snapshot.did;
     const inflightKey = dedupOwner ? `${dedupOwner}\0${path}` : undefined;
-    if (inflightKey) {
-      const existing = this.briandPathInFlight.get(inflightKey);
-      if (existing)
-        return existing as Promise<
-          Array<{ id: string; contextId?: string; createdAt: string; updatedAt: string; data: T }>
-        >;
-    }
-    const run = async () => {
+    return this.dedupeInFlight(this.briandPathInFlight, inflightKey, async () => {
       const api = await this.localAccess(owner);
       const target = api.connectedDid;
-      const rows: Array<{ id: string; contextId?: string; createdAt: string; updatedAt: string; data: T }> = [];
-      const collect = async (remote: boolean) => {
-        let page = await api
-          .using(BriandProtocol)
-          .records.query(path, { ...(remote ? { from: target } : {}), pagination: { limit: 100 } });
-        while (page) {
-          const items = await mapWithConcurrency(page.records, 8, async record => ({
-            id: record.id,
-            contextId: record.contextId,
-            createdAt: record.dateCreated,
-            updatedAt: record.timestamp,
-            data: await this.decodeRecordValue<T>(api, BriandProtocol, path, record, target, remote),
-          }));
-          rows.push(...items);
-          const next = await page.next();
-          if (!next) break;
-          page = next;
-        }
-      };
+      const toRow = (item: { id: string; contextId?: string; dateCreated: string; timestamp: string; value: T }) => ({
+        id: item.id,
+        contextId: item.contextId,
+        createdAt: item.dateCreated,
+        updatedAt: item.timestamp,
+        data: item.value,
+      });
       try {
-        await collect(true);
+        return (await this.queryPaginatedRecords<T>(api, BriandProtocol, path, target, true)).map(toRow);
       } catch {
-        rows.length = 0;
-        await collect(false).catch(() => {});
+        return (await this.queryPaginatedRecords<T>(api, BriandProtocol, path, target, false).catch(() => [])).map(
+          toRow,
+        );
       }
-      return rows;
-    };
-    const task = run();
-    if (inflightKey) this.briandPathInFlight.set(inflightKey, task);
-    try {
-      return await task;
-    } finally {
-      if (inflightKey && this.briandPathInFlight.get(inflightKey) === task) this.briandPathInFlight.delete(inflightKey);
-    }
+    });
   }
   async buildBrowserProvenance(
     owner: string,
@@ -1904,31 +1923,9 @@ export class BrowserDataClient {
         },
         owner,
       );
-      let superseded: Memory | undefined;
-      if (predecessor) {
-        try {
-          superseded = await this.patchMemoryRecord(
-            predecessorId,
-            { status: 'superseded', supersededById: created.id, effectiveUntil: timestamp, updatedAt: timestamp },
-            owner,
-          );
-        } catch {
-          // Offline remote-only predecessors still resolve as superseded via created.supersedesId.
-          superseded = {
-            ...predecessor,
-            status: 'superseded',
-            supersededById: created.id,
-            effectiveUntil: timestamp,
-            updatedAt: timestamp,
-          };
-          this.changed({
-            owner,
-            type: 'memory',
-            id: predecessorId,
-            record: superseded as unknown as JsonData & { id: string },
-          });
-        }
-      }
+      const superseded = predecessor
+        ? await this.markPredecessorSuperseded(owner, predecessor, created.id, timestamp)
+        : undefined;
       return {
         created: normalizeMemoryRecord(created),
         superseded: superseded ? normalizeMemoryRecord(superseded) : undefined,
@@ -1972,27 +1969,7 @@ export class BrowserDataClient {
         ),
       );
       if (predecessor && predecessor.status !== 'hidden') {
-        try {
-          await this.patchMemoryRecord(
-            predecessor.id,
-            { status: 'superseded', supersededById: id, effectiveUntil: timestamp, updatedAt: timestamp },
-            owner,
-          );
-        } catch {
-          // Offline remote-only predecessors still resolve as superseded via confirmed.supersedesId.
-          this.changed({
-            owner,
-            type: 'memory',
-            id: predecessor.id,
-            record: {
-              ...predecessor,
-              status: 'superseded',
-              supersededById: id,
-              effectiveUntil: timestamp,
-              updatedAt: timestamp,
-            } as unknown as JsonData & { id: string },
-          });
-        }
+        await this.markPredecessorSuperseded(owner, predecessor, id, timestamp);
       }
       return updated;
     });

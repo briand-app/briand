@@ -3,18 +3,12 @@ import { File, Film, Image as ImageIcon, LoaderCircle, Paperclip, Sparkles, X } 
 import type { AttachmentRef } from '@briand/shared/attachments';
 import { isImageAttachment } from '@briand/shared/attachments';
 import { inspectAttachmentMimeType } from '../attachment-store';
-import type { PendingAttachment } from '../attachment-analysis';
+import { formatBytes } from '../format';
+import type { DraftAttachment } from './types';
 import './attachments.css';
-export interface DraftAttachment extends PendingAttachment {
-  status: 'ready' | 'saving' | 'saved' | 'error';
-  error?: string;
-}
-export const fileSize = (bytes: number) =>
-  bytes < 1024
-    ? `${bytes} B`
-    : bytes < 1024 * 1024
-      ? `${(bytes / 1024).toFixed(1)} KiB`
-      : `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+
+export type { DraftAttachment };
+export const fileSize = formatBytes;
 function DraftPreview({ file }: { file: File }) {
   const [url, setUrl] = useState<string>();
   useEffect(() => {

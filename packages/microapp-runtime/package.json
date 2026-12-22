@@ -20,13 +20,19 @@
     "@enbox/api": "0.6.103",
     "@enbox/browser": "0.3.98",
     "@enbox/react": "0.0.14",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "esbuild": "0.28.2",
+    "leaflet": "^1.9.4",
+    "lucide-react": "^0.468.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-is": "^19.2.0",
-    "recharts": "^3.11.3"
+    "recharts": "^3.11.3",
+    "typescript": "^5.9.3"
   },
   "devDependencies": {
+    "@types/leaflet": "^1.9.23",
     "@types/react": "^19.2.2",
     "@types/react-dom": "^19.2.2"
   },

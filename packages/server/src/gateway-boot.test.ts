@@ -253,7 +253,6 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       NODE_ENV: 'production',
       APP_ORIGIN: 'https://briand.app',
       BRIAND_CF_WORKERS_URL: '',
-      ENBOX_ALLOW_LOCAL_WORKERS: '1',
     });
     assert.throws(() => assertProductionGatewayConfig(loadGatewayConfig(env), env), /requires BRIAND_CF_WORKERS_URL/);
     env.BRIAND_CF_WORKERS_URL = CF_WORKERS_URL;

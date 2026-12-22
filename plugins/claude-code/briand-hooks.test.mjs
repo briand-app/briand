@@ -12,7 +12,6 @@ import {
   coordinateAccessTokenRefresh,
   flushPendingProposals,
   readTranscriptEntriesDelta,
-  readTranscriptJsonlDelta,
   runHookFromPayload,
 } from './scripts/briand-hooks.mjs';
 
@@ -519,11 +518,15 @@ test('large (>256 KiB) string-content user line extracts markers while oversized
     });
     writeFileSync(transcript, `${largeUser}\n${largeAssistant}\n${largeTool}\n`);
 
-    const delta = readTranscriptJsonlDelta(transcript, 0);
+    const delta = readTranscriptEntriesDelta(transcript, 0);
+    const text = delta.entries
+      .map(e => e.userText)
+      .filter(Boolean)
+      .join('\n');
     assert.equal(delta.messageCount, 1);
-    assert.match(delta.text, /Use SQLite WAL mode for local queues\./);
-    assert.doesNotMatch(delta.text, /Assistant should never be captured/);
-    assert.doesNotMatch(delta.text, /Tool result should never be captured/);
+    assert.match(text, /Use SQLite WAL mode for local queues\./);
+    assert.doesNotMatch(text, /Assistant should never be captured/);
+    assert.doesNotMatch(text, /Tool result should never be captured/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

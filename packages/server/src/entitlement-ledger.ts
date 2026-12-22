@@ -1,8 +1,7 @@
-import { DatabaseSync } from 'node:sqlite';
-import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { BriandUnit, VerifiedBriandToken } from './blind-token-verifier.js';
+import { openSecureSqliteDatabase } from './sqlite.js';
 
 const MS_PER_DAY = 86_400_000;
 
@@ -60,23 +59,11 @@ export class EntitlementLedger {
   private readonly llmReservations = new Map<string, { accountId: string; micros: number; expiresAt: number }>();
 
   constructor(options: { path: string; defaultEnforced?: boolean; now?: () => number }) {
-    if (options.path !== ':memory:') {
-      mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
-    }
-    this.db = new DatabaseSync(options.path);
-    if (options.path !== ':memory:') {
-      try {
-        chmodSync(options.path, 0o600);
-      } catch {
-        /* best-effort on non-POSIX filesystems */
-      }
-    }
+    this.db = openSecureSqliteDatabase(options.path, { foreignKeys: false, secureDelete: false });
     this.now = options.now ?? Date.now;
     this.defaultEnforced = options.defaultEnforced ?? false;
 
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS blind_nullifiers (
         kid TEXT NOT NULL,
         nullifier TEXT NOT NULL,

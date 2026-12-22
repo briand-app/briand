@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi } from './background-api-mock';
+import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
 import { SpeechChunker, markdownToSpeechText, splitSpeechChunks } from '../apps/web/src/voice-speech';
 import {
   AckPhrasePicker,
@@ -256,52 +256,40 @@ async function setupVoiceAssistantFixture(
     speechReady?: boolean;
     ttsReady?: boolean;
     transcript?: string;
+    transcriptDuration?: number;
     answer?: string;
     playbackMs?: number;
+    skipAudioInit?: boolean;
+    holdTurnGate?: Promise<void>;
+    onSpeak?: (body: { text: string; voice: string }) => void;
   } = {},
 ) {
   const {
     speechReady = true,
     ttsReady = true,
     transcript = 'What is on my schedule tomorrow?',
+    transcriptDuration = 1.4,
     answer = 'You have a **design sync** at 10 AM and [lunch notes](https://example.com/lunch).',
     playbackMs = 150,
   } = options;
 
-  await installMockAudioAndMic(page, { playbackMs });
+  if (!options.skipAudioInit) await installMockAudioAndMic(page, { playbackMs });
   await mockBrowserData(page, { connected: true });
 
   const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
   const requests: Array<{ path: string; method: string; body: any }> = [];
   const wavPayload = makeSyntheticWavBytes();
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      const method = request.method();
-      const body = request.postData() ? request.postDataJSON() : undefined;
-      requests.push({ path, method, body });
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          speechReady,
-          ttsReady,
-          ...(ttsReady ? { ttsDefaultVoice: 'en_paul_neutral', ttsVoices: VOICES } : {}),
-        });
-      }
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+  await mockStandardApiRoutes(page, records, {
+    requests,
+    status: {
+      speechReady,
+      ttsReady,
+      ...(ttsReady ? { ttsDefaultVoice: 'en_paul_neutral', ttsVoices: VOICES } : {}),
+    },
+    onRoute: async ({ route, path, body, json }) => {
       if (path === '/api/account/overview') {
-        return json({
+        await json({
           accountId: 'did:jwk:user',
           mintUrl: 'https://mint.enbox.id',
           walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
@@ -332,54 +320,43 @@ async function setupVoiceAssistantFixture(
           },
           storage: { dwnNodes: [] },
         });
+        return true;
       }
       if (path === '/api/inference/transcribe') {
-        return json({
+        await json({
           text: transcript,
           model: 'mistralai/voxtral-mini-transcribe-3-0',
-          durationSeconds: 1.4,
+          durationSeconds: transcriptDuration,
           usage: { promptTokens: 0, completionTokens: 0, totalTokens: 20, cost: 0.0001 },
         });
+        return true;
       }
       if (path === '/api/inference/speak') {
-        return route.fulfill({
+        options.onSpeak?.({ text: body.text, voice: body.voice });
+        await route.fulfill({
           status: 200,
           contentType: 'audio/mpeg',
           body: wavPayload,
         });
+        return true;
       }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (recordPath) {
-        const [, type, id] = recordPath;
-        const collection = records[type];
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
-          collection.push(record);
-          return json({ record });
-        }
-        if (method === 'PATCH') {
-          const record = collection.find(item => item.id === id);
-          Object.assign(record, body.changes);
-          return json({ record });
-        }
-      }
-      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (history) {
-        const [, id, kind] = history;
-        return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
-        });
-      }
-      return json({ error: `Unexpected endpoint ${path}` }, 500);
+      return false;
     },
-  );
+    onUnmatched: async ({ path, json }) => {
+      await json({ error: `Unexpected endpoint ${path}` }, 500);
+    },
+  });
 
   await mockBackgroundApi(page, records, { requests, answer });
+  if (options.holdTurnGate) {
+    const gate = options.holdTurnGate;
+    await page.route('**/api/background/jobs', async route => {
+      if (route.request().method() === 'POST') {
+        await gate;
+      }
+      await route.fallback();
+    });
+  }
   await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
   await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
 
@@ -556,93 +533,19 @@ test('hides Voice Mode trigger and Read Aloud when ttsReady is false', async ({ 
 test('Voice Mode plays gentle thinking sound cue only on slower turns and stops cleanly when speaking starts', async ({
   page,
 }) => {
-  await installMockAudioAndMic(page, { playbackMs: 180 });
-  await mockBrowserData(page, { connected: true });
-
-  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
-  const wavPayload = makeSyntheticWavBytes();
   let releaseTurn!: () => void;
   const turnGate = new Promise<void>(resolve => {
     releaseTurn = resolve;
   });
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      const method = request.method();
-      const body = request.postData() ? request.postDataJSON() : undefined;
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          speechReady: true,
-          ttsReady: true,
-          ttsDefaultVoice: 'en_paul_neutral',
-          ttsVoices: VOICES,
-        });
-      }
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
-      if (path === '/api/inference/transcribe') {
-        return json({
-          text: 'Check my schedule carefully',
-          model: 'mistralai/voxtral-mini-transcribe-3-0',
-          durationSeconds: 1.2,
-          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 15, cost: 0.0001 },
-        });
-      }
-      if (path === '/api/inference/speak') {
-        return route.fulfill({ status: 200, contentType: 'audio/mpeg', body: wavPayload });
-      }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (recordPath) {
-        const [, type, id] = recordPath;
-        const collection = records[type];
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
-          collection.push(record);
-          return json({ record });
-        }
-        if (method === 'PATCH') {
-          const record = collection.find(item => item.id === id);
-          Object.assign(record, body.changes);
-          return json({ record });
-        }
-      }
-      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (history) {
-        const [, id, kind] = history;
-        return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
-        });
-      }
-      return json({ error: `Unexpected endpoint ${path}` }, 500);
-    },
-  );
-
   // Hold the POST /api/background/jobs response briefly so thinking phase exceeds the 550ms onset delay
-  await mockBackgroundApi(page, records, { answer: 'Your schedule looks clear tomorrow.' });
-  await page.route('**/api/background/jobs', async route => {
-    if (route.request().method() === 'POST') {
-      await turnGate;
-    }
-    await route.fallback();
+  await setupVoiceAssistantFixture(page, {
+    playbackMs: 180,
+    transcript: 'Check my schedule carefully',
+    transcriptDuration: 1.2,
+    answer: 'Your schedule looks clear tomorrow.',
+    holdTurnGate: turnGate,
   });
-  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
-  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
 
   await page.goto('/');
   await page.getByRole('button', { name: 'Start voice mode', exact: true }).click();
@@ -816,81 +719,12 @@ test('Voice Mode streams live user caption while speaking and hands off directly
     (window as any).AudioContext = StreamingVoiceModeAudioContext;
   });
 
-  await mockBrowserData(page, { connected: true });
-  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
-  const requests: Array<{ path: string; method: string; body: any }> = [];
-  const wavPayload = makeSyntheticWavBytes();
-
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      const method = request.method();
-      const body = request.postData() ? request.postDataJSON() : undefined;
-      requests.push({ path, method, body });
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          speechReady: true,
-          ttsReady: true,
-          ttsDefaultVoice: 'en_paul_neutral',
-          ttsVoices: VOICES,
-        });
-      }
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
-      if (path === '/api/inference/transcribe') {
-        return json({
-          text: 'How warm is Miami right now?',
-          model: 'mistralai/voxtral-mini-transcribe-3-0',
-          durationSeconds: 1.0,
-          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 14, cost: 0.0001 },
-        });
-      }
-      if (path === '/api/inference/speak') {
-        return route.fulfill({ status: 200, contentType: 'audio/mpeg', body: wavPayload });
-      }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (recordPath) {
-        const [, type, id] = recordPath;
-        const collection = records[type];
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
-          collection.push(record);
-          return json({ record });
-        }
-        if (method === 'PATCH') {
-          const record = collection.find(item => item.id === id);
-          Object.assign(record, body.changes);
-          return json({ record });
-        }
-      }
-      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (history) {
-        const [, id, kind] = history;
-        return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
-        });
-      }
-      return json({ error: `Unexpected endpoint ${path}` }, 500);
-    },
-  );
-  await mockBackgroundApi(page, records, { requests, answer: 'Miami is around 80 degrees and sunny.' });
-  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
-  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
+  const { requests } = await setupVoiceAssistantFixture(page, {
+    skipAudioInit: true,
+    transcript: 'How warm is Miami right now?',
+    transcriptDuration: 1.0,
+    answer: 'Miami is around 80 degrees and sunny.',
+  });
 
   await page.goto('/');
   await page.getByRole('button', { name: 'Start voice mode', exact: true }).click();
@@ -990,96 +824,20 @@ test('VoiceAcknowledgementCoordinator skips fast turns, speaks varied context-aw
 test('Voice Mode speaks an ephemeral acknowledgement during slow thinking without polluting captions or saved chat', async ({
   page,
 }) => {
-  await installMockAudioAndMic(page, { playbackMs: 120 });
-  await mockBrowserData(page, { connected: true });
-
-  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
   const speakBodies: Array<{ text: string; voice: string }> = [];
-  const wavPayload = makeSyntheticWavBytes();
   let releaseTurn!: () => void;
   const turnGate = new Promise<void>(resolve => {
     releaseTurn = resolve;
   });
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      const method = request.method();
-      const body = request.postData() ? request.postDataJSON() : undefined;
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          speechReady: true,
-          ttsReady: true,
-          ttsDefaultVoice: 'en_paul_neutral',
-          ttsVoices: VOICES,
-        });
-      }
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
-      if (path === '/api/inference/transcribe') {
-        return json({
-          text: "I'm going to Miami BitDevs tonight, what are some good topics I can think about?",
-          model: 'mistralai/voxtral-mini-transcribe-3-0',
-          durationSeconds: 2.0,
-          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 20, cost: 0.0001 },
-        });
-      }
-      if (path === '/api/inference/speak') {
-        speakBodies.push({ text: body.text, voice: body.voice });
-        return route.fulfill({ status: 200, contentType: 'audio/mpeg', body: wavPayload });
-      }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (recordPath) {
-        const [, type, id] = recordPath;
-        const collection = records[type];
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
-          collection.push(record);
-          return json({ record });
-        }
-        if (method === 'PATCH') {
-          const record = collection.find(item => item.id === id);
-          Object.assign(record, body.changes);
-          return json({ record });
-        }
-      }
-      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (history) {
-        const [, id, kind] = history;
-        return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
-        });
-      }
-      return json({ error: `Unexpected endpoint ${path}` }, 500);
-    },
-  );
-
-  await mockBackgroundApi(page, records, {
+  await setupVoiceAssistantFixture(page, {
+    playbackMs: 120,
+    transcript: "I'm going to Miami BitDevs tonight, what are some good topics I can think about?",
+    transcriptDuration: 2.0,
     answer: 'You could discuss silent payments, covenants, and Lightning liquidity.',
+    holdTurnGate: turnGate,
+    onSpeak: body => speakBodies.push(body),
   });
-  await page.route('**/api/background/jobs', async route => {
-    if (route.request().method() === 'POST') {
-      await turnGate;
-    }
-    await route.fallback();
-  });
-  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
-  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
 
   await page.goto('/');
   await page.getByRole('button', { name: 'Start voice mode', exact: true }).click();

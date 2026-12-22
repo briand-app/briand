@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -8,27 +7,20 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { createApp } from './app.js';
-import { InferenceAuth } from './inference-auth.js';
 import { InferenceTurns } from './inference-turns.js';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import type { InferenceProvider, InferenceRequest, InferenceResult } from './inference.js';
+import { generateResult, inferenceResult } from './test-support/background-workspace-harness.js';
+import { createTestAppServer } from './test-support/http-test-harness.js';
 
 const execFileAsync = promisify(execFile);
 
 const usage = { promptTokens: 4, completionTokens: 2, totalTokens: 6 };
-const result = (content = 'A browser-owned answer.'): InferenceResult => ({
-  content,
-  reasoningDetails: [{ text: 'Provider trace.' }],
-  usage,
-  subagents: [],
-  toolRuns: [],
-  actions: [],
-  model: 'test-model',
-  durationMs: 1,
-  generationIds: ['synthetic-generation'],
-  finishReason: 'stop',
-});
+const result = (content = 'A browser-owned answer.'): InferenceResult =>
+  inferenceResult(content, {
+    reasoningDetails: [{ text: 'Provider trace.' }],
+    usage,
+    generationIds: ['synthetic-generation'],
+  });
 async function harness(
   options: {
     origin?: string;
@@ -40,12 +32,6 @@ async function harness(
     run?: (input: InferenceRequest) => Promise<InferenceResult>;
   } = {},
 ) {
-  const defaultOrigin = options.origin ?? 'http://localhost:5173';
-  const auth = new InferenceAuth({
-    audience: options.audience ?? defaultOrigin,
-    secure: options.secure ?? options.production ?? false,
-    managementVerifier: async () => !options.managementRevoked?.(),
-  });
   const turns = new InferenceTurns(5000, 2000);
   const calls: InferenceRequest[] = [];
   const provider: InferenceProvider = {
@@ -58,72 +44,30 @@ async function harness(
     },
     async generate(input) {
       assert.match(input.system, /catalogue a personal memory store/);
-      return { content: '{"memories":[]}', reasoningDetails: [], usage, finishReason: 'stop' };
+      return generateResult('{"memories":[]}', { usage });
     },
   };
-  const app = createApp({
-    auth,
+  const started = await createTestAppServer({
     inference: provider,
     turns,
-    origin: defaultOrigin,
+    origin: options.origin,
+    audience: options.audience,
     production: options.production,
+    secure: options.secure,
+    management: options.management,
+    managementVerifier: async () => !options.managementRevoked?.(),
     oauthMasterKey: options.production ? 'test-production-oauth-master-key-32-bytes!' : undefined,
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  const primaryOrigin = defaultOrigin.split(',')[0].trim();
-  function browser(mode: 'cookie' | 'bearer' = 'cookie', clientOrigin = primaryOrigin) {
-    let cookie = '';
-    let bearerToken = '';
-    const keys = generateKeyPairSync('ed25519');
-    const publicJwk = keys.publicKey.export({ format: 'jwk' });
-    const did = 'did:jwk:' + Buffer.from(JSON.stringify(publicJwk)).toString('base64url');
-    const request = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
-      const response = await fetch(url + path, {
-        method: body === undefined ? 'GET' : 'POST',
-        headers: {
-          origin: clientOrigin,
-          'content-type': 'application/json',
-          ...(mode === 'cookie' && cookie ? { cookie } : {}),
-          ...(mode === 'bearer' && bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
-          ...headers,
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
-      if (mode === 'cookie') {
-        const set = response.headers.getSetCookie().find(value => value.startsWith('enbox_inference_v2='));
-        if (set) cookie = set.split(';')[0];
-      }
-      return response;
-    };
-    const association = syntheticAccountGrant(did, { management: options.management });
-    const login = async () => {
-      const challenge = await (await request('/api/auth/challenge', {})).json();
-      const proof = await syntheticAccountProof(challenge, did, await association, async data =>
-        sign(null, data, keys.privateKey),
-      );
-      const response = await request('/api/auth/session', proof);
-      assert.equal(response.status, 200);
-      const body = await response.json();
-      assert.equal(body.principal, did);
-      assert.match(body.token, /^[A-Za-z0-9_-]{43}$/);
-      if (mode === 'bearer') bearerToken = body.token;
-      return body.token as string;
-    };
-    return { request, login, did };
-  }
+  const browser = (mode: 'cookie' | 'bearer' = 'cookie', clientOrigin?: string) =>
+    started.browser({ mode, ...(clientOrigin ? { origin: clientOrigin } : {}) });
   return {
     ...browser(),
     browser,
     calls,
     turns,
-    app,
-    url,
-    close: async () => {
-      app.locals.closeInference();
-      await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
-    },
+    app: started.app,
+    url: started.baseUrl,
+    close: started.close,
   };
 }
 
@@ -638,9 +582,9 @@ test('serves admin UI static JS/CSS assets from adminHtmlPath directory and 404s
   writeFileSync(join(webDist, 'index.html'), '<!doctype html><title>Web</title>');
   writeFileSync(join(webDist, 'assets', 'web-test.js'), 'console.log("web");');
 
-  const auth = new InferenceAuth({ audience: 'https://admin.briand.app' });
-  const app = createApp({
-    auth,
+  const started = await createTestAppServer({
+    audience: 'https://admin.briand.app',
+    secure: false,
     origin: 'https://briand.app',
     production: true,
     oauthMasterKey: 'a'.repeat(32),
@@ -648,9 +592,7 @@ test('serves admin UI static JS/CSS assets from adminHtmlPath directory and 404s
     adminHtmlPath: join(adminDist, 'admin.html'),
     webDistDir: webDist,
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const base = started.baseUrl;
   try {
     const adminHeaders = { 'x-forwarded-host': 'admin.briand.app' };
     const htmlRes = await fetch(`${base}/`, { headers: adminHeaders });
@@ -681,8 +623,7 @@ test('serves admin UI static JS/CSS assets from adminHtmlPath directory and 404s
     assert.equal(webJs.status, 200);
     assert.match(webJs.headers.get('content-type') || '', /javascript/);
   } finally {
-    app.locals.closeInference();
-    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    await started.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

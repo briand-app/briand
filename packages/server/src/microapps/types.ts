@@ -15,12 +15,13 @@ import type {
   PersonalAppVersion,
 } from '@briand/shared/personal-apps';
 import { isRecord, type ProtocolBundle } from '@briand/shared/record-schema';
-import type { AppBuildTrace, AppCodeAttemptTrace, AppPlanningAttemptTrace, TraceUsage } from '@briand/shared/traces';
+import type { AppBuildTrace, AppCodeAttemptTrace, AppPlanningAttemptTrace } from '@briand/shared/traces';
 import type { AppDataSources } from '../app-data-sources.js';
 import type { JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { InferenceTool } from '../inference.js';
 import type { AppDesign, AppWorkflow } from '../microapp-planning.js';
+import { sumUsage } from '../openrouter-http.js';
 
 export interface AppPublication {
   url: string;
@@ -201,19 +202,7 @@ const INFRA_BUILD_CODES = new Set([
 
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 
-export function sumUsageList(items: readonly (TraceUsage | undefined)[]): TraceUsage | undefined {
-  const valid = items.filter((item): item is TraceUsage => Boolean(item));
-  if (!valid.length) return undefined;
-  return valid.reduce<TraceUsage>(
-    (acc, part) => ({
-      promptTokens: acc.promptTokens + part.promptTokens,
-      completionTokens: acc.completionTokens + part.completionTokens,
-      totalTokens: acc.totalTokens + part.totalTokens,
-      ...(acc.cost !== undefined || part.cost !== undefined ? { cost: (acc.cost ?? 0) + (part.cost ?? 0) } : {}),
-    }),
-    { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-  );
-}
+export const sumUsageList = sumUsage;
 
 export function trimDescription(text: string, max = 300): string {
   const cleaned = text.trim().replace(/\s+/g, ' ');
