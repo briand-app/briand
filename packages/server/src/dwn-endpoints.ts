@@ -2,7 +2,7 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 
 /** Compatibility discovery fallback matching the wallet SDK for identities
  * without service metadata. This is not a provider allowlist. */
-export const DEFAULT_DWN_ENDPOINTS = ['https://enbox-dwn.fly.dev'] as const;
+export const DEFAULT_DWN_ENDPOINTS = ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'] as const;
 export const MAX_DWN_ENDPOINTS = 16;
 
 export class DwnEndpointError extends Error {
