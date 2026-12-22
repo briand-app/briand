@@ -1,17 +1,15 @@
 # Browser-owned memory
 
-The browser is the assistant's data plane. Its Enbox delegate can decrypt records allowed by the wallet, materialize local search views, select evidence, execute permitted tools, and save results. The server supplies guarded inference over a bounded request. It cannot independently browse the corpus.
+The browser's Enbox delegate (`apps/web/src/enbox-client.ts`) decrypts records allowed by the wallet and materializes a local IndexedDB + MiniSearch index (`apps/web/src/memory-index.ts`, `apps/web/src/index-data.ts`) for instant local Search (`Cmd/Ctrl+K`) and workspace browsing. Active chat turns execute durably on the per-account background worker (see [`docs/background-workspace.md`](background-workspace.md)), which runs hybrid lexical + ephemeral semantic recall (`packages/server/src/memory-embeddings.ts`) over records permitted by the owner's sealed delegate; the browser never exposes its local IndexedDB index to third parties.
 
 ```mermaid
 flowchart LR
   W[Enbox wallet] -->|browser delegation| B[Browser Enbox client]
   D[User DWN] <-->|encrypted records and sync| B
-  B -->|authorized plaintext| I[Local IndexedDB sources and search indexes]
-  I --> C[Browser context selection]
-  C -->|selected excerpts and conversation| A[Inference API and policy gate]
-  A -->|bounded tool request| B
-  B -->|bounded result| A
-  A -->|checked reply and memory candidates| B
+  B -->|authorized plaintext| I[Local IndexedDB sources and MiniSearch index]
+  I --> S[Local Search Cmd/Ctrl+K and workspace views]
+  B -->|sealed delegate + chat turn| J[Durable background workspace]
+  J <-->|permitted DWN reads & reviewed writes| D
 ```
 
 ## Indexes that answer different questions
@@ -30,16 +28,14 @@ MiniSearch is designed for local in-memory corpora with ranking, prefix and fuzz
 
 An entity index should preserve links rather than collapse names: two people called Alex are not one person. Exact identifiers can help retrieve related records, but inferred identity and relationship edges need provenance and confidence. Current code extracts facets and preserves record/conversation relationships; it does not implement a general knowledge graph.
 
-## Retrieval and inference
+## Local indexing and retrieval
 
-1. The browser verifies its current owner and authorized protocol set.
-2. It refreshes accessible JSON/text paths in the Briand protocol and browser-approved custom/catalog bundles. This does not request new grants or crawl unrelated protocols.
-3. Local retrieval combines durable facts and relevant chunks. Repeated chunks from one source cannot crowd out all other sources. Assistant-authored text is labeled/downweighted and excluded from default factual recall.
-4. A bounded packet contains recent conversation roles/text and selected excerpts with provenance. Trusted prompt, time, model, tools and policy remain server-owned.
-5. If more evidence is needed, the gateway emits a fixed-schema browser tool request. The browser checks owner/grants and runs it locally, returning only a bounded result. A callback belongs to one authenticated principal, turn and call and can be accepted once.
-6. The browser writes the checked answer and run locally, synchronizes to the DWN, and separately requests guarded memory extraction. Model output never acquires wallet authority. Generic record writes still need explicit Save.
+1. The browser verifies its current owner and authorized protocol set (`apps/web/src/index-data.ts`).
+2. It refreshes accessible JSON/text paths in `BriandProtocol` (`https://briand.app/modules/briand/v1`) and wallet-approved personal data modules. This does not request new grants or crawl unrelated protocols.
+3. Local retrieval (`apps/web/src/memory-index.ts`) combines durable facts and relevant chunks with source diversity so repeated chunks from one source cannot crowd out all other sources. Assistant-authored text is labeled and downweighted for default factual recall.
+4. For active chat turns and MCP queries, the durable background workspace (`packages/server/src/chat/`, `packages/server/src/memory-embeddings.ts`) retrieves permitted memories and records directly from the owner's DWN under the sealed delegate, runs guarded inference and policy checks, and writes confirmed replies back to the DWN so the browser receives them via Enbox sync. Model output never acquires wallet authority; sensitive or unopted record writes wait for explicit owner review.
 
-The inference API sees selected plaintext during processing, as do the answering and policy providers. “Client-only index” means the corpus/index is not uploaded or remotely hosted; it does not mean no retrieved evidence ever leaves the browser. Browser-side callbacks retain the server's safety checks without giving the server a DWN key.
+“Client-only index” refers to the browser's IndexedDB/MiniSearch store (which is never uploaded or remotely hosted); during active background turns or MCP queries, only the evidence required for the authorized request is processed by the account worker and hosted model/policy providers.
 
 ## Updates, deletion and incomplete knowledge
 

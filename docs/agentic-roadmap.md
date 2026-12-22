@@ -6,7 +6,7 @@ Tracked in priority order so future sessions preserve what we agreed on without 
 
 ### #2 — Semantic Search Across Structured Collections & Files + Entity Linking *(Shipped `2c1d387`)*
 - Extended per-owner, ephemeral in-memory embeddings (`MemorySemanticIndex.rankItems`) from `MemoryRecord`s to structured collections (Notes, Bookmarks, Events, Tasks, etc.) and `files/v1` metadata (names, descriptions, notes, tags — never raw bytes).
-- Wired hybrid lexical + semantic RRF ranking (`fuseRecordRankings`) into Briand chat (`background-chat.ts` hybrid memory recall, `module_records`, `files_search`), `BackgroundWorkspace.readConnectorRecords`, MCP `record_search`, and MCP unified `search` while preserving strict `[since, until]` windows, credential scrubbing, and the 15-tool MCP budget.
+- Wired hybrid lexical + semantic RRF ranking (`fuseRecordRankings`) into Briand chat (`packages/server/src/chat/` hybrid memory recall, `module_records`, `files_search`), `BackgroundWorkspace.readConnectorRecords`, MCP `record_search`, and MCP unified `search` while preserving strict `[since, until]` windows, credential scrubbing, and the 15-tool MCP budget.
 - Added lightweight entity links (`person:*`, `place:*`, `project:*`) to `MemoryRecord.entities`, extracted during `memory.dream` Pass B with zero extra LLM calls and boosted in `recallMemoriesDetailed`.
 
 ### #3 — Proactive Routines, Watches & Web Push Notifications *(Shipped `2c1d387`)*
@@ -25,7 +25,7 @@ Tracked in priority order so future sessions preserve what we agreed on without 
 - Compact editable plan previews (`TURN_PLAN_PREVIEW` via `POST /api/background/jobs/:id/plan`) before compound multi-step requests (simple turns, single lookups, single saves, voiceMode, and quickCapture stay instant).
 - Memory/record provenance inspector inside `ResponseDetails` with match-reason badges (`Direct match`, `Semantic`, `Entity link`, `Core`), Source chat jump, inline Correct / Forget, Open in Data, and Undo / Restore.
 
-### #5 — Rich Interactive Widgets (Briand Chat & External MCP Hosts) *(Implemented)*
+### #5 — Rich Interactive Widgets (Briand Chat & External MCP Hosts) *(Shipped `bd25be2`)*
 - **Live Interactive Micro-App Preview & Split Pane:** Published apps (`*.on.briand.app`) run live beside Chat (defaulting to **My data** with a 1-click **Sample data** toggle); unpublished drafts run live inside an isolated zero-network `https://preview.on.briand.app/sandbox` iframe via one-time `MessageChannel` handoff (no R2 exposure, no weakened `briand.app` CSP). Includes resizable desktop split pane, **App | Details** tabs keeping the app mounted, Desktop/Mobile width toggle, auto-refresh on rebuild/publish, and seamless **Screenshots** fallback.
 - **Click-to-Edit Approval Cards:** Direct in-place editing on the record title and any simple fact chip in `ReviewRequest` (with `RecordEditor` behind **Edit**, amber `Verify` dismissal after editing, and live synchronous required/format validation via `draftClientIssues`).
 - **Interactive MCP App Widgets:** Shared hardened shell (`mcp-app-shell.ts`) backing `save-card-v2.html`, `records-card-v1.html` (local filter, expandable details, cursor-bound **Load more**, `access_needed` recovery, **Open in Briand**), and `memory-card-v1.html` (kind filters, conflict callout, core context, inline **Suggest edit** via `memory_propose` with chat follow-up fallback) — strictly empty CSP, `textContent`-only, preserving full `content[0].text` JSON and the 15-tool MCP budget.
