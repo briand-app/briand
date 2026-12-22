@@ -35,8 +35,7 @@ export interface AppLiveFrameProps {
   dragging?: boolean;
 }
 
-const SANDBOX_URL =
-  import.meta.env.VITE_APP_PREVIEW_SANDBOX_URL || 'https://preview.on.briand.app/sandbox';
+const SANDBOX_URL = import.meta.env.VITE_APP_PREVIEW_SANDBOX_URL || 'https://preview.on.briand.app/sandbox';
 const SANDBOX_ORIGIN = (() => {
   try {
     return new URL(SANDBOX_URL).origin;
@@ -70,10 +69,7 @@ export function safePublishedAppUrl(url: string | undefined): string | undefined
     if (parsed.protocol === 'https:' && PUBLISHED_APP_HOST_RE.test(parsed.hostname)) {
       return parsed.origin;
     }
-    if (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-    ) {
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
       return parsed.origin;
     }
   } catch {
@@ -127,9 +123,7 @@ export default function AppLiveFrame({
   const artifactKey = `${appId}:${versionId}`;
 
   const [view, setView] = useState<'live' | 'screenshots'>(defaultView);
-  const [dataMode, setDataMode] = useState<'live' | 'sample'>(() =>
-    isPublishedLive ? 'live' : 'sample',
-  );
+  const [dataMode, setDataMode] = useState<'live' | 'sample'>(() => (isPublishedLive ? 'live' : 'sample'));
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [servicesOpen, setServicesOpen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -277,9 +271,10 @@ export default function AppLiveFrame({
           setSandboxError('');
         } else if (msg.type === 'briand:preview-error') {
           window.clearTimeout(mountTimeout);
-          const message = typeof msg.message === 'string' && msg.message.trim()
-            ? msg.message.trim()
-            : 'Interactive preview encountered an error.';
+          const message =
+            typeof msg.message === 'string' && msg.message.trim()
+              ? msg.message.trim()
+              : 'Interactive preview encountered an error.';
           setSandboxError(message);
           setSandboxState('error');
           if (currentArtifact.previews.length > 0) setView('screenshots');
@@ -324,11 +319,7 @@ export default function AppLiveFrame({
     setReloadNonce(n => n + 1);
   };
 
-  const publishedFrameSrc = safeUrl
-    ? dataMode === 'sample'
-      ? `${safeUrl}/?demo=1`
-      : `${safeUrl}/`
-    : undefined;
+  const publishedFrameSrc = safeUrl ? (dataMode === 'sample' ? `${safeUrl}/?demo=1` : `${safeUrl}/`) : undefined;
 
   const externalSources = currentArtifact?.manifest?.dataSources ?? [];
   const isSplit = layout === 'split';
@@ -344,7 +335,10 @@ export default function AppLiveFrame({
                 type="button"
                 className={dataMode === 'live' ? 'is-active' : ''}
                 aria-pressed={dataMode === 'live'}
-                onClick={() => { setView('live'); setDataMode('live'); }}
+                onClick={() => {
+                  setView('live');
+                  setDataMode('live');
+                }}
               >
                 My data
               </button>
@@ -352,7 +346,10 @@ export default function AppLiveFrame({
                 type="button"
                 className={dataMode === 'sample' ? 'is-active' : ''}
                 aria-pressed={dataMode === 'sample'}
-                onClick={() => { setView('live'); setDataMode('sample'); }}
+                onClick={() => {
+                  setView('live');
+                  setDataMode('sample');
+                }}
               >
                 Sample data
               </button>
@@ -416,7 +413,7 @@ export default function AppLiveFrame({
           )}
           {isSplit && onPublish && !isPublishedLive && (
             <button type="button" className="button primary small" disabled={publishBusy} onClick={onPublish}>
-              <UploadCloud size={13} aria-hidden="true" /> {publishBusy ? 'Publishing…' : (publishLabel || 'Publish')}
+              <UploadCloud size={13} aria-hidden="true" /> {publishBusy ? 'Publishing…' : publishLabel || 'Publish'}
             </button>
           )}
           {isSplit && safeUrl && (
@@ -457,7 +454,10 @@ export default function AppLiveFrame({
       {sandboxError && (
         <div className="app-live-notice" role="status">
           <AlertTriangle size={13} aria-hidden="true" />
-          <span>{sandboxError}{view === 'screenshots' ? ' Showing captured screenshots instead.' : ''}</span>
+          <span>
+            {sandboxError}
+            {view === 'screenshots' ? ' Showing captured screenshots instead.' : ''}
+          </span>
           <button type="button" className="text-button" onClick={handleRetryLive}>
             Retry live
           </button>

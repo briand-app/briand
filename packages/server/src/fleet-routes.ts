@@ -26,24 +26,33 @@ const slotParam = (raw: unknown): number => {
   return n;
 };
 
-export function createFleetRouter(options: {
-  auth: InferenceAuth;
-  coordinator: CloudCoordinator;
-}): Router {
+export function createFleetRouter(options: { auth: InferenceAuth; coordinator: CloudCoordinator }): Router {
   const { auth, coordinator } = options;
   const router = Router();
 
   // Worker tasks, workflows, capabilities, schedules and triggers were retired.
   // Old clients get a clear answer instead of a 404.
   router.use((req, _res, next) => {
-    const retired = /^\/(?:schedules|triggers|workflows|capabilities|tier|dwn-read-session)(?:\/|$)/i.test(req.path)
-      || (req.method.toUpperCase() === 'POST' && /^\/(?:workers(?:\/[^/]+\/(?:grants|run))?|connectors)\/?$/i.test(req.path));
-    if (retired) return next(new TurnError(410, 'Worker tasks, workflows and triggers have been retired. Use background jobs and app refresh schedules.'));
+    const retired =
+      /^\/(?:schedules|triggers|workflows|capabilities|tier|dwn-read-session)(?:\/|$)/i.test(req.path) ||
+      (req.method.toUpperCase() === 'POST' &&
+        /^\/(?:workers(?:\/[^/]+\/(?:grants|run))?|connectors)\/?$/i.test(req.path));
+    if (retired)
+      return next(
+        new TurnError(
+          410,
+          'Worker tasks, workflows and triggers have been retired. Use background jobs and app refresh schedules.',
+        ),
+      );
     next();
   });
   router.use(async (req, _res, next) => {
-    try { await auth.requireManagement(req); next(); }
-    catch (error) { next(error); }
+    try {
+      await auth.requireManagement(req);
+      next();
+    } catch (error) {
+      next(error);
+    }
   });
 
   const account = (req: Request): string => {
@@ -71,9 +80,7 @@ export function createFleetRouter(options: {
         if (!object(req.body)) throw new TurnError(400, 'Request body must be a JSON object.');
         exact(req.body, []);
         const machine =
-          action === 'wake'
-            ? await coordinator.wakeMachine(accountId)
-            : await coordinator.suspendMachine(accountId);
+          action === 'wake' ? await coordinator.wakeMachine(accountId) : await coordinator.suspendMachine(accountId);
         const overview = await coordinator.getFleetOverview(accountId);
         res.json({ machine, overview });
       } catch (error) {

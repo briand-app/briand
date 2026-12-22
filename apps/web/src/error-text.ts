@@ -2,7 +2,9 @@ import { ApiError } from './api';
 
 export function isConnectCancelledError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return error.name === 'ConnectDeniedError' || /connect cancelled|user (denied|rejected|cancelled)/i.test(error.message);
+  return (
+    error.name === 'ConnectDeniedError' || /connect cancelled|user (denied|rejected|cancelled)/i.test(error.message)
+  );
 }
 
 export function errorCodeOf(error: unknown): string | undefined {
@@ -80,7 +82,9 @@ export function isTransientWorkspaceConnectError(error: unknown): boolean {
     if (status !== undefined && [400, 401, 402, 403, 404, 409, 422].includes(status)) return false;
     if (status !== undefined && [502, 503, 504].includes(status)) return true;
     if ((error as { cause?: unknown }).cause instanceof TypeError) return true;
-    return /failed to start container|container suddenly disconnected|error proxying request to container|failed internal health check|still starting/i.test(error.message);
+    return /failed to start container|container suddenly disconnected|error proxying request to container|failed internal health check|still starting/i.test(
+      error.message,
+    );
   }
   return false;
 }
@@ -129,7 +133,11 @@ export function errorText(error: unknown): string {
     if (/popup blocked/i.test(error.message)) {
       return 'Your browser blocked the Enbox Wallet window. Allow popups for this site, or connect with your phone instead.';
     }
-    if (/failed to start container|container suddenly disconnected|error proxying request to container/i.test(error.message)) {
+    if (
+      /failed to start container|container suddenly disconnected|error proxying request to container/i.test(
+        error.message,
+      )
+    ) {
       return 'Briand took a moment too long to respond. Please try again.';
     }
     if (/sign in to inference|inference sign-in|authenticate this browser/i.test(error.message)) {

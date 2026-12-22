@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  extractSessionMarkers,
-  selectWorkerConstraintMemories,
-} from '@briand/shared/session-markers';
+import { extractSessionMarkers, selectWorkerConstraintMemories } from '@briand/shared/session-markers';
 
 test('extractSessionMarkers deterministically parses Decision/Preference/Constraint/Correction lines and drops credentials', async () => {
   const input = [

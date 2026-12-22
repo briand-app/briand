@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Download, LoaderCircle, MessageSquare, Send, ShieldAlert, ThumbsDown, ThumbsUp } from 'lucide-react';
+import {
+  CheckCircle2,
+  Download,
+  LoaderCircle,
+  MessageSquare,
+  Send,
+  ShieldAlert,
+  ThumbsDown,
+  ThumbsUp,
+} from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type {
   FeedbackFailureContext,
@@ -70,39 +79,54 @@ export default function FeedbackDialog({
 
   useEffect(() => {
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      setLoadingBundle(true);
-      void assembleConversationBundle({
-        owner,
-        conversation,
-        messages,
-        jobs,
-        briandVersion,
-        rating,
-        note,
-        targetMessageId,
-        targetTraceId,
-        failure,
-        includedSections: sections,
-      })
-        .then(result => {
-          if (!cancelled) {
-            setAssembled(result);
-            setLoadingBundle(false);
-          }
+    const timer = window.setTimeout(
+      () => {
+        setLoadingBundle(true);
+        void assembleConversationBundle({
+          owner,
+          conversation,
+          messages,
+          jobs,
+          briandVersion,
+          rating,
+          note,
+          targetMessageId,
+          targetTraceId,
+          failure,
+          includedSections: sections,
         })
-        .catch(err => {
-          if (!cancelled) {
-            setError(errorText(err));
-            setLoadingBundle(false);
-          }
-        });
-    }, note ? 120 : 0);
+          .then(result => {
+            if (!cancelled) {
+              setAssembled(result);
+              setLoadingBundle(false);
+            }
+          })
+          .catch(err => {
+            if (!cancelled) {
+              setError(errorText(err));
+              setLoadingBundle(false);
+            }
+          });
+      },
+      note ? 120 : 0,
+    );
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [owner, conversation, messages, jobs, briandVersion, rating, note, targetMessageId, targetTraceId, failure, sections]);
+  }, [
+    owner,
+    conversation,
+    messages,
+    jobs,
+    briandVersion,
+    rating,
+    note,
+    targetMessageId,
+    targetTraceId,
+    failure,
+    sections,
+  ]);
 
   const toggleSection = (key: keyof FeedbackIncludedSections) => {
     setSections(prev => ({ ...prev, [key]: !prev[key] }));
@@ -170,7 +194,8 @@ export default function FeedbackDialog({
           <div>
             <strong>Submission {receipt.serverSubmissionId || receipt.feedbackId}</strong>
             <p className="field-hint">
-              {formatBytes(receipt.bytes)} shared · {receipt.summary.traceCount} traces · {receipt.summary.messageCount} messages
+              {formatBytes(receipt.bytes)} shared · {receipt.summary.traceCount} traces · {receipt.summary.messageCount}{' '}
+              messages
             </p>
           </div>
         </div>
@@ -192,9 +217,11 @@ export default function FeedbackDialog({
     <Modal
       wide
       title={failure ? 'Report an issue' : 'Share conversation & traces'}
-      description={failure
-        ? 'Share this failure, its status, and execution traces with Briand, along with any optional notes.'
-        : 'Help improve Briand by sharing this conversation and its DWN execution traces, or download a local JSON copy.'}
+      description={
+        failure
+          ? 'Share this failure, its status, and execution traces with Briand, along with any optional notes.'
+          : 'Help improve Briand by sharing this conversation and its DWN execution traces, or download a local JSON copy.'
+      }
       onClose={onClose}
     >
       <div className="feedback-dialog">
@@ -209,9 +236,13 @@ export default function FeedbackDialog({
               <small>
                 {[
                   failure.jobKind && `Operation: ${failure.jobKind}`,
-                  failure.jobStatus && `Status: ${failure.jobStatus}${failure.jobStage ? ` (${failure.jobStage})` : ''}`,
-                  failure.attempts !== undefined && `Attempt ${failure.attempts}${failure.maxAttempts !== undefined ? ` of ${failure.maxAttempts}` : ''}`,
-                ].filter(Boolean).join(' · ')}
+                  failure.jobStatus &&
+                    `Status: ${failure.jobStatus}${failure.jobStage ? ` (${failure.jobStage})` : ''}`,
+                  failure.attempts !== undefined &&
+                    `Attempt ${failure.attempts}${failure.maxAttempts !== undefined ? ` of ${failure.maxAttempts}` : ''}`,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </small>
             )}
           </div>
@@ -259,9 +290,7 @@ export default function FeedbackDialog({
         <div className="feedback-sections">
           <div className="feedback-sections-head">
             <span>Included from your Enbox DWN</span>
-            <span className="feedback-size">
-              {loadingBundle ? 'Measuring…' : formatBytes(assembled?.bytes ?? 0)}
-            </span>
+            <span className="feedback-size">{loadingBundle ? 'Measuring…' : formatBytes(assembled?.bytes ?? 0)}</span>
           </div>
 
           <label className="feedback-check">
@@ -280,14 +309,23 @@ export default function FeedbackDialog({
             <small>{summary ? `${summary.appCount} apps · ${summary.appVersionCount} versions` : '—'}</small>
           </label>
           <label className="feedback-check">
-            <input type="checkbox" checked={sections.memoriesAndReceipts} onChange={() => toggleSection('memoriesAndReceipts')} />
+            <input
+              type="checkbox"
+              checked={sections.memoriesAndReceipts}
+              onChange={() => toggleSection('memoriesAndReceipts')}
+            />
             <span>Recalled memories, reviews &amp; save receipts</span>
-            <small>{summary ? `${summary.memoryCount} memories · ${summary.reviewCount} reviews · ${summary.receiptCount} receipts` : '—'}</small>
+            <small>
+              {summary
+                ? `${summary.memoryCount} memories · ${summary.reviewCount} reviews · ${summary.receiptCount} receipts`
+                : '—'}
+            </small>
           </label>
         </div>
 
         <p className="feedback-privacy">
-          Selected sections leave your encrypted Enbox DWN and are stored encrypted on Briand for debugging. Raw uploaded file binaries are never included.
+          Selected sections leave your encrypted Enbox DWN and are stored encrypted on Briand for debugging. Raw
+          uploaded file binaries are never included.
         </p>
 
         {nearLimit && (
@@ -308,14 +346,28 @@ export default function FeedbackDialog({
             onToggle={e => setPreviewOpen((e.currentTarget as HTMLDetailsElement).open)}
           >
             <summary>Inspect JSON bundle ({formatBytes(assembled.bytes)})</summary>
-            <pre>{assembled.json.slice(0, 64_000)}{assembled.json.length > 64_000 ? '\n… (truncated in preview; full bundle included on Send/Download)' : ''}</pre>
+            <pre>
+              {assembled.json.slice(0, 64_000)}
+              {assembled.json.length > 64_000
+                ? '\n… (truncated in preview; full bundle included on Send/Download)'
+                : ''}
+            </pre>
           </details>
         )}
 
-        {error && <p className="inline-error" role="alert">{error}</p>}
+        {error && (
+          <p className="inline-error" role="alert">
+            {error}
+          </p>
+        )}
 
         <div className="modal-actions">
-          <button type="button" className="button secondary" disabled={!assembled || loadingBundle} onClick={downloadJson}>
+          <button
+            type="button"
+            className="button secondary"
+            disabled={!assembled || loadingBundle}
+            onClick={downloadJson}
+          >
             <Download size={15} /> Download JSON
           </button>
           <button type="button" className="button ghost" onClick={onClose} disabled={sending}>

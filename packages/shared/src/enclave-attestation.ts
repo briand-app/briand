@@ -41,10 +41,7 @@ export interface EnclaveAttestationVerification {
 
 export interface EnclaveAttestationProvider {
   readonly format: EnclaveAttestationFormat;
-  issueAttestation(options?: {
-    nonce?: string;
-    ttlSeconds?: number;
-  }): Promise<EnclaveAttestationDocument>;
+  issueAttestation(options?: { nonce?: string; ttlSeconds?: number }): Promise<EnclaveAttestationDocument>;
 }
 
 export interface EnclaveAttestationVerifier {
@@ -94,9 +91,7 @@ export async function computeP256JwkThumbprint(jwk: JsonWebKey): Promise<string>
     x: jwk.x,
     y: jwk.y,
   });
-  const digest = new Uint8Array(
-    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical)),
-  );
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical)));
   return toBase64Url(digest);
 }
 
@@ -149,10 +144,7 @@ export class SoftwareEnclaveAttestationProvider implements EnclaveAttestationPro
     },
   ) {}
 
-  async issueAttestation(options?: {
-    nonce?: string;
-    ttlSeconds?: number;
-  }): Promise<EnclaveAttestationDocument> {
+  async issueAttestation(options?: { nonce?: string; ttlSeconds?: number }): Promise<EnclaveAttestationDocument> {
     const nowMs = (this.options.now ?? Date.now)();
     const ttlSeconds = Math.max(30, Math.min(86_400, options?.ttlSeconds ?? 3600));
     const issuedAt = new Date(nowMs).toISOString();
@@ -236,7 +228,12 @@ export class DefaultEnclaveAttestationVerifier implements EnclaveAttestationVeri
       const nowMs = options.now ?? Date.now();
       const issuedMs = Date.parse(doc.issuedAt);
       const expiresMs = Date.parse(doc.expiresAt);
-      if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || expiresMs <= nowMs || issuedMs > nowMs + 60_000) {
+      if (
+        !Number.isFinite(issuedMs) ||
+        !Number.isFinite(expiresMs) ||
+        expiresMs <= nowMs ||
+        issuedMs > nowMs + 60_000
+      ) {
         return {
           valid: false,
           reason: 'Enclave attestation is expired or has an invalid validity window.',
@@ -292,13 +289,9 @@ export class DefaultEnclaveAttestationVerifier implements EnclaveAttestationVeri
       if (sigBytes.length !== 64) {
         return { valid: false, reason: 'Invalid software enclave attestation signature length.' };
       }
-      const pubKey = await crypto.subtle.importKey(
-        'jwk',
-        doc.coordinatorPublicKeyJwk,
-        { name: 'Ed25519' },
-        false,
-        ['verify'],
-      );
+      const pubKey = await crypto.subtle.importKey('jwk', doc.coordinatorPublicKeyJwk, { name: 'Ed25519' }, false, [
+        'verify',
+      ]);
       const signBytes = canonicalSoftwareAttestationBytes({
         machineId: doc.machineId,
         ownerDidHash: doc.ownerDidHash,

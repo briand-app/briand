@@ -12,11 +12,9 @@ import {
 import { BrowserWorkersClient } from '@briand/web/workers-client';
 
 async function generateP256PublicJwk(): Promise<JsonWebKey> {
-  const pair = (await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveKey'],
-  )) as CryptoKeyPair;
+  const pair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+    'deriveKey',
+  ])) as CryptoKeyPair;
   return crypto.subtle.exportKey('jwk', pair.publicKey);
 }
 
@@ -181,52 +179,53 @@ test('EnclaveKeyPinRegistry & BrowserWorkersClient defeat post-TOFU Gateway encl
 
   let serveMitmKey = false;
   const pins = new EnclaveKeyPinRegistry();
-  const clientWith = (enclavePinRegistry: EnclaveKeyPinRegistry) => new BrowserWorkersClient({
-    requireEnclaveAttestation: true,
-    enclavePinRegistry,
-    browserData: {
-      getSnapshot: () => ({ phase: 'connected', did: ownerDid }),
-      createDurable: async () => ({ id: 'mem-1' }) as any,
-    },
-    async apiCall(path) {
-      const currentMachine = serveMitmKey
-        ? {
-            machineId: 'vm-pinned-1',
-            volumeId: 'vol-1',
-            region: 'iad',
-            state: 'awake' as const,
-            vcpus: 2,
-            memoryMb: 2048,
-            volumeGb: 2,
-            enclavePublicKeyJwk: mitmEnclavePub,
-            coordinatorPublicKeyJwk: mitmCoord.publicKeyJwk,
-            enclaveAttestation: mitmAttestation,
-          }
-        : {
-            machineId: 'vm-pinned-1',
-            volumeId: 'vol-1',
-            region: 'iad',
-            state: 'awake' as const,
-            vcpus: 2,
-            memoryMb: 2048,
-            volumeGb: 2,
-            enclavePublicKeyJwk: genuineEnclavePub,
-            coordinatorPublicKeyJwk: genuineCoord.publicKeyJwk,
-            enclaveAttestation: genuineAttestation,
-          };
+  const clientWith = (enclavePinRegistry: EnclaveKeyPinRegistry) =>
+    new BrowserWorkersClient({
+      requireEnclaveAttestation: true,
+      enclavePinRegistry,
+      browserData: {
+        getSnapshot: () => ({ phase: 'connected', did: ownerDid }),
+        createDurable: async () => ({ id: 'mem-1' }) as any,
+      },
+      async apiCall(path) {
+        const currentMachine = serveMitmKey
+          ? {
+              machineId: 'vm-pinned-1',
+              volumeId: 'vol-1',
+              region: 'iad',
+              state: 'awake' as const,
+              vcpus: 2,
+              memoryMb: 2048,
+              volumeGb: 2,
+              enclavePublicKeyJwk: mitmEnclavePub,
+              coordinatorPublicKeyJwk: mitmCoord.publicKeyJwk,
+              enclaveAttestation: mitmAttestation,
+            }
+          : {
+              machineId: 'vm-pinned-1',
+              volumeId: 'vol-1',
+              region: 'iad',
+              state: 'awake' as const,
+              vcpus: 2,
+              memoryMb: 2048,
+              volumeGb: 2,
+              enclavePublicKeyJwk: genuineEnclavePub,
+              coordinatorPublicKeyJwk: genuineCoord.publicKeyJwk,
+              enclaveAttestation: genuineAttestation,
+            };
 
-      if (path === '/fleet/status') {
-        return {
-          machine: currentMachine,
-          cost: {},
-          workers: [],
-          workflows: [],
-          recentCapabilityCalls: [],
-        } as any;
-      }
-      throw new Error(`Unexpected path: ${path}`);
-    },
-  });
+        if (path === '/fleet/status') {
+          return {
+            machine: currentMachine,
+            cost: {},
+            workers: [],
+            workflows: [],
+            recentCapabilityCalls: [],
+          } as any;
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      },
+    });
 
   // 1. The first status read verifies the genuine attestation and pins `vm-pinned-1`
   const workersClient = clientWith(pins);
@@ -237,8 +236,7 @@ test('EnclaveKeyPinRegistry & BrowserWorkersClient defeat post-TOFU Gateway encl
   serveMitmKey = true;
   await assert.rejects(
     () => workersClient.getStatus(),
-    (err: unknown) =>
-      err instanceof EnclaveKeyPinMismatchError && err.code === 'ENCLAVE_KEY_PIN_MISMATCH',
+    (err: unknown) => err instanceof EnclaveKeyPinMismatchError && err.code === 'ENCLAVE_KEY_PIN_MISMATCH',
   );
 
   // 3. Pins last for one page load: a fresh page trusts (and pins) the key it first sees

@@ -446,7 +446,10 @@ export interface FeedbackRecord {
 
 /** Stitches `kind: 'trace.chunk'` overflow records back into full traces while preserving DWN record IDs. */
 export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]): AnyTraceRecord[] {
-  const chunksByParent = new Map<string, Array<{ id?: string; partIndex: number; totalParts?: number; payload: string }>>();
+  const chunksByParent = new Map<
+    string,
+    Array<{ id?: string; partIndex: number; totalParts?: number; payload: string }>
+  >();
   const parents: Record<string, unknown>[] = [];
   for (const row of rows) {
     if (row && typeof row === 'object' && row.kind === 'trace.chunk' && typeof row.parentTraceId === 'string') {
@@ -467,10 +470,13 @@ export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]):
     if (row.chunked === true && typeof row.traceId === 'string') {
       const allChunks = chunksByParent.get(row.traceId);
       if (allChunks?.length) {
-        const expectedIds = Array.isArray(row.chunkIds) ? row.chunkIds.filter((id): id is string => typeof id === 'string') : [];
-        const matched = expectedIds.length && allChunks.some(chunk => chunk.id && expectedIds.includes(chunk.id))
-          ? allChunks.filter(chunk => chunk.id && expectedIds.includes(chunk.id))
-          : allChunks;
+        const expectedIds = Array.isArray(row.chunkIds)
+          ? row.chunkIds.filter((id): id is string => typeof id === 'string')
+          : [];
+        const matched =
+          expectedIds.length && allChunks.some(chunk => chunk.id && expectedIds.includes(chunk.id))
+            ? allChunks.filter(chunk => chunk.id && expectedIds.includes(chunk.id))
+            : allChunks;
         const expectedTotal = expectedIds.length || matched.length;
         const sorted = [...matched].sort((a, b) => a.partIndex - b.partIndex).slice(0, expectedTotal);
         if (sorted.length >= expectedTotal) {
@@ -493,5 +499,9 @@ export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]):
       kind: typeof row.kind === 'string' ? row.kind : 'assistant.turn',
     } as AnyTraceRecord);
   }
-  return output.sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || String(a.id ?? a.traceId ?? '').localeCompare(String(b.id ?? b.traceId ?? '')));
+  return output.sort(
+    (a, b) =>
+      String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) ||
+      String(a.id ?? a.traceId ?? '').localeCompare(String(b.id ?? b.traceId ?? '')),
+  );
 }

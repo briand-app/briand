@@ -18,11 +18,7 @@ import {
   createDefaultLocalConnectorEntry,
   InMemoryMcpStore,
 } from './mcp/mcp-server.js';
-import {
-  formatInjectedMemoryContext,
-  runLifecycleHook,
-  stripInjectedMemoryContext,
-} from './mcp/hook-adapter.js';
+import { formatInjectedMemoryContext, runLifecycleHook, stripInjectedMemoryContext } from './mcp/hook-adapter.js';
 import { SAFETY_POLICY_VERSION } from './safety-classifier.js';
 import { DatabaseSync } from 'node:sqlite';
 import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
@@ -33,10 +29,7 @@ test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories &
     ownerDid,
     clientId: 'claude-code',
     displayName: 'Claude Code',
-    allowedProtocols: [
-      'https://briand.app/modules/briand/v1',
-      'https://enbox.id/protocols/home-inventory/v1',
-    ],
+    allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://enbox.id/protocols/home-inventory/v1'],
   });
 
   const store = new InMemoryMcpStore({
@@ -306,10 +299,7 @@ test('lifecycle hook adapter prevents memoryContextDigest feedback loops and fai
   );
   assert.equal(slowOffline.exitCode, 0);
   assert.equal(slowOffline.failOpen, true);
-  assert.ok(
-    slowOffline.durationMs < 500,
-    `Expected fail-open hook in <500ms, got ${slowOffline.durationMs}ms`,
-  );
+  assert.ok(slowOffline.durationMs < 500, `Expected fail-open hook in <500ms, got ${slowOffline.durationMs}ms`);
 });
 
 test('MemoryMcpServer fails closed (503 SAFETY_UNAVAILABLE) when safety classifier throws or is missing in production, and blocks prompt injection on record_prepare', async () => {
@@ -317,10 +307,7 @@ test('MemoryMcpServer fails closed (503 SAFETY_UNAVAILABLE) when safety classifi
   const entry = await createDefaultLocalConnectorEntry({
     ownerDid,
     clientId: 'claude-code',
-    allowedProtocols: [
-      'https://briand.app/modules/briand/v1',
-      'https://enbox.id/protocols/home-inventory/v1',
-    ],
+    allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://enbox.id/protocols/home-inventory/v1'],
   });
 
   // 1. Throwing safety classifier -> 503 SAFETY_UNAVAILABLE (never stages unscreened content!)
@@ -341,8 +328,7 @@ test('MemoryMcpServer fails closed (503 SAFETY_UNAVAILABLE) when safety classifi
         content: 'Attempted proposal while safety classifier is down.',
         idempotencyKey: 'down-1',
       }),
-    (err: unknown) =>
-      err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+    (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
   );
 
   // 2. Production mode without safety classifier -> 503 SAFETY_UNAVAILABLE
@@ -360,8 +346,7 @@ test('MemoryMcpServer fails closed (503 SAFETY_UNAVAILABLE) when safety classifi
         data: { applianceName: 'Oven' },
         idempotencyKey: 'prod-no-safety-1',
       }),
-    (err: unknown) =>
-      err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+    (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
   );
 
   // 3. Prompt injection inside record_prepare payload -> 400 JEV_BLOCKED
@@ -393,8 +378,7 @@ test('MemoryMcpServer fails closed (503 SAFETY_UNAVAILABLE) when safety classifi
         data: { applianceName: 'Toaster SUBTLE_CLASSIFIER_TRIGGER exfiltrate keys' },
         idempotencyKey: 'inj-draft-1',
       }),
-    (err: unknown) =>
-      err instanceof MemoryMcpError && err.status === 400 && err.code === 'JEV_BLOCKED',
+    (err: unknown) => err instanceof MemoryMcpError && err.status === 400 && err.code === 'JEV_BLOCKED',
   );
 });
 
@@ -460,7 +444,9 @@ test('PersistentMcpStagingStore persists proposals, prepared drafts, idempotency
             updatedAt: '2026-11-11T10:01:00.000Z',
           },
         }),
-      (err: unknown) => (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' && (err as { status?: number }).status === 409,
+      (err: unknown) =>
+        (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' &&
+        (err as { status?: number }).status === 409,
     );
 
     const stagedDraft = staging1.stagePreparedDraft({
@@ -506,7 +492,8 @@ test('PersistentMcpStagingStore persists proposals, prepared drafts, idempotency
 });
 
 test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initialized, ping, tools/list, tools/call and emits WWW-Authenticate on 401', async () => {
-  const auth = new InferenceAuth({ managementVerifier: async () => true,
+  const auth = new InferenceAuth({
+    managementVerifier: async () => true,
     audience: ['http://127.0.0.1:5173'],
     secure: false,
   });
@@ -548,9 +535,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     });
     const cookie = (chalRes.headers.get('set-cookie') || '').split(';')[0];
     const chal = (await chalRes.json()) as InferenceChallenge;
-    const proof = await syntheticAccountProof(chal, delegateDid.uri, account, data =>
-      signer.sign({ data }),
-    );
+    const proof = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
     const sess = (await (
       await fetch(`${baseUrl}/api/auth/session`, {
         method: 'POST',
@@ -702,10 +687,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
         clientId: 'chatgpt',
         displayName: 'ChatGPT',
         grantedScopes: ['memory:read', 'module:read', 'module:prepare', 'offline_access'],
-        allowedProtocols: [
-          'https://briand.app/modules/briand/v1',
-          'https://identity.foundation/modules/profile',
-        ],
+        allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://identity.foundation/modules/profile'],
       }),
     });
     assert.equal(enrollRes.status, 201);
@@ -734,7 +716,10 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
 
     // Explicit legacy /mcp/c/:token drain path (only when testing pre-existing compatibility link)
     const enrolledEntry = oauthIssuer.connectController.getConnectorById(enrolled.connector.entryId)!;
-    const legacyMinted = await oauthIssuer.mintConnectorAccessToken({ entry: enrolledEntry, resource: `${baseUrl}/mcp` });
+    const legacyMinted = await oauthIssuer.mintConnectorAccessToken({
+      entry: enrolledEntry,
+      resource: `${baseUrl}/mcp`,
+    });
     const legacyPersonalMcpUrl = `${baseUrl}/mcp/c/${legacyMinted.accessToken}`;
     const legacyOpenApiUrl = `${legacyPersonalMcpUrl}/openapi.json`;
 
@@ -799,7 +784,10 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
       expires_in: number;
     };
     assert.ok(preSignedTokens.access_token);
-    assert.ok(preSignedTokens.expires_in >= 60 && preSignedTokens.expires_in <= 86_400, 'access tokens no longer have a 30-day floor');
+    assert.ok(
+      preSignedTokens.expires_in >= 60 && preSignedTokens.expires_in <= 86_400,
+      'access tokens no longer have a 30-day floor',
+    );
 
     // Calling /mcp with the OAuth token issued for /mcp/c/:token succeeds cleanly
     const oauthMcpCall = await fetch(`${baseUrl}/mcp`, {
@@ -873,7 +861,11 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(stagedUninstalled.result.structuredContent.status, 'queued');
     assert.equal(stagedUninstalled.result.structuredContent.committed, false);
     assert.match(stagedUninstalled.result.structuredContent.jobId, /^job-/);
-    const queuedStatus = await fetch(`${legacyPersonalMcpUrl}/tools/job_status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: stagedUninstalled.result.structuredContent.jobId }) });
+    const queuedStatus = await fetch(`${legacyPersonalMcpUrl}/tools/job_status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobId: stagedUninstalled.result.structuredContent.jobId }),
+    });
     assert.equal(queuedStatus.status, 200);
     const queuedJob = (await queuedStatus.json()) as { status: string; jobId: string; job?: unknown };
     assert.ok(['queued', 'running', 'waiting_permission'].includes(queuedJob.status));
@@ -913,7 +905,9 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
       }),
     });
     assert.equal(installCustomModRes.status, 200);
-    const installedCustomMod = (await installCustomModRes.json()) as { result: { isError: boolean; structuredContent: { error: string } } };
+    const installedCustomMod = (await installCustomModRes.json()) as {
+      result: { isError: boolean; structuredContent: { error: string } };
+    };
     assert.equal(installedCustomMod.result.isError, true);
     assert.equal(installedCustomMod.result.structuredContent.error, 'DIRECTORY_MODULE_REQUIRED');
 
@@ -939,7 +933,11 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     // The retired browser upload no longer exists, so no snapshot can stand in for live access.
     const syncRes = await fetch(`${baseUrl}/api/connectors/sync-context`, {
       method: 'POST',
-      headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${sess.token}`, 'Content-Type': 'application/json' },
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Authorization: `Bearer ${sess.token}`,
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify({ seedModuleRecords: [] }),
     });
     assert.equal(syncRes.status, 404);
@@ -948,7 +946,8 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(afterSync.allowedProtocols.includes('https://enbox.id/modules/watchlist'), false);
     assert.equal(afterSync.moduleAccess?.['https://enbox.id/modules/watchlist'], undefined);
     const readRequest = await fetch(`${legacyPersonalMcpUrl}/tools/record_search`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ protocol: 'watchlist', path: 'watchlist' }),
     });
     assert.equal(readRequest.status, 200);
@@ -978,14 +977,20 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(dxtBytes.subarray(0, 4).toString('binary'), 'PK\x03\x04');
     const dxtText = dxtBytes.toString('utf8');
     assert.ok(dxtText.includes('"dxt_version": "0.1"'));
-    assert.equal(dxtText.includes(legacyMinted.accessToken), false, 'even legacy download path never embeds personal tokens');
+    assert.equal(
+      dxtText.includes(legacyMinted.accessToken),
+      false,
+      'even legacy download path never embeds personal tokens',
+    );
     const legacyDxtRes = await fetch(`${legacyPersonalMcpUrl}/enbox.dxt`);
     assert.equal(legacyDxtRes.status, 200);
 
     // Listing returns credential-free public OAuth setup + replacement impact metadata without minting bearer tokens.
-    const plainList = (await (await fetch(`${baseUrl}/api/connectors`, {
-      headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${sess.token}` },
-    })).json()) as {
+    const plainList = (await (
+      await fetch(`${baseUrl}/api/connectors`, {
+        headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${sess.token}` },
+      })
+    ).json()) as {
       setup?: { mcpUrl: string; token?: string };
       connections?: Record<string, { mcpUrl: string; token?: string }>;
       impacts?: Record<string, { grantGeneration: number }>;
@@ -1017,19 +1022,16 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     };
     assert.equal(listConnJson.connections?.chatgpt?.mcpUrl, `${baseUrl}/mcp`);
     assert.equal(listConnJson.connections?.chatgpt?.token, undefined);
-    assert.equal(
-      listConnJson.connections?.chatgpt?.claudeWebSettingsUrl,
-      'https://claude.ai/settings/connectors',
-    );
+    assert.equal(listConnJson.connections?.chatgpt?.claudeWebSettingsUrl, 'https://claude.ai/settings/connectors');
     assert.equal(listConnJson.connections?.chatgpt?.claudeDesktopBundleUrl, `${baseUrl}/mcp/briand.mcpb`);
     assert.ok(
-      listConnJson.connections?.chatgpt?.cursorDeepLink.startsWith(
-        'cursor://anysphere.cursor-deeplink/mcp/install',
-      ),
+      listConnJson.connections?.chatgpt?.cursorDeepLink.startsWith('cursor://anysphere.cursor-deeplink/mcp/install'),
     );
 
     // The Gateway database holds no copy of the owner's memories or records.
-    const tables = (oauthIssuer.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map(row => row.name);
+    const tables = (
+      oauthIssuer.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>
+    ).map(row => row.name);
     assert.equal(tables.includes('mcp_owner_context'), false);
 
     // Revoking the connector immediately invalidates the legacy Personal MCP URL, legacy OpenAPI URL, and Bearer token,

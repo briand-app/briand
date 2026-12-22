@@ -11,10 +11,7 @@ export interface McpPromptArgumentSpec {
 }
 
 export type McpScopeRequirement =
-  | string
-  | readonly string[]
-  | { readonly anyOf: readonly string[] }
-  | { readonly allOf: readonly string[] };
+  string | readonly string[] | { readonly anyOf: readonly string[] } | { readonly allOf: readonly string[] };
 
 export interface McpPromptSpec {
   name: string;
@@ -52,7 +49,8 @@ export const BRIAND_DATA_RESOURCES: readonly McpDataResourceSpec[] = [
     uri: BRIAND_PROFILE_URI,
     name: 'briand-profile',
     title: 'Connected Enbox profile',
-    description: 'Read-only identity profile (display name, bio, tagline, location, website, pronouns, links) for the connected Enbox account.',
+    description:
+      'Read-only identity profile (display name, bio, tagline, location, website, pronouns, links) for the connected Enbox account.',
     mimeType: 'application/json',
     requiredScope: ['memory:read', 'module:read', 'module:prepare', 'session:read', 'apps:manage'],
   },
@@ -60,7 +58,8 @@ export const BRIAND_DATA_RESOURCES: readonly McpDataResourceSpec[] = [
     uri: BRIAND_MEMORY_PROFILE_URI,
     name: 'briand-memory-profile',
     title: 'Personal memory profile',
-    description: 'Connected Enbox profile, authorized collections, and confirmed facts, preferences, decisions, and constraints from Briand memory.',
+    description:
+      'Connected Enbox profile, authorized collections, and confirmed facts, preferences, decisions, and constraints from Briand memory.',
     mimeType: 'application/json',
     requiredScope: 'memory:read',
   },
@@ -90,7 +89,8 @@ export const BRIAND_MCP_PROMPTS: readonly McpPromptSpec[] = [
   {
     name: 'recall-context',
     title: 'Recall personal context',
-    description: 'Load the connected Enbox profile, authorized collections, and relevant Briand memories before answering.',
+    description:
+      'Load the connected Enbox profile, authorized collections, and relevant Briand memories before answering.',
     arguments: [
       {
         name: 'topic',
@@ -133,7 +133,9 @@ export const BRIAND_MCP_PROMPTS: readonly McpPromptSpec[] = [
       const canProposeMemory = scopeAllowsRequirement(grantedScopes, 'memory:propose');
       const canSyncConversations = scopeAllowsRequirement(grantedScopes, 'conversation:sync');
       const parts: string[] = [
-        items ? `Save this to Briand: ${items}.` : 'Save the key items or personal facts from our recent messages to Briand.',
+        items
+          ? `Save this to Briand: ${items}.`
+          : 'Save the key items or personal facts from our recent messages to Briand.',
       ];
       if (canPrepareRecords) {
         parts.push(
@@ -146,9 +148,7 @@ export const BRIAND_MCP_PROMPTS: readonly McpPromptSpec[] = [
         );
       }
       if (canSyncConversations) {
-        parts.push(
-          'Only use conversation_sync if I explicitly asked to mirror native conversation messages.',
-        );
+        parts.push('Only use conversation_sync if I explicitly asked to mirror native conversation messages.');
       }
       parts.push(
         'If Briand returns an approvalUrl, share it and wait with job_status(waitSeconds). Only say something was saved when a result confirms it.',
@@ -186,7 +186,9 @@ export const BRIAND_MCP_PROMPTS: readonly McpPromptSpec[] = [
           content: {
             type: 'text',
             text: [
-              idea ? `Build a personal Briand app for: ${idea}.` : 'Help me build a personal Briand app over my Enbox collections.',
+              idea
+                ? `Build a personal Briand app for: ${idea}.`
+                : 'Help me build a personal Briand app over my Enbox collections.',
               `Find the right collections with protocol_list, call app_build with the selected module URIs and requirements, and share previewUrl once ready. ${canPublish ? 'Do not publish unless I explicitly ask.' : 'This connection builds private previews only; publishing happens in Briand.'} If the builder asks a clarifying question, ask me and relay my answer with job_respond.`,
             ].join(' '),
           },
@@ -276,18 +278,13 @@ export function formatInsufficientScopeMessage(
   actionLabel?: string,
 ): string {
   const needed = requiredScope.split(/\s+/).filter(Boolean);
-  const missing = grantedScopes
-    ? needed.filter(scope => !grantedScopes.includes(scope))
-    : needed;
+  const missing = grantedScopes ? needed.filter(scope => !grantedScopes.includes(scope)) : needed;
   const list = (missing.length ? missing : needed).map(s => SCOPE_HUMAN_LABELS[s] ?? s);
   const what = actionLabel ? `${actionLabel} requires` : 'This action requires';
   return `${what} the ${list.join(' and ')} permission scope. Re-authorize your Briand connection in your client to add this permission.`;
 }
 
-export function listVisibleMcpPrompts(options?: {
-  grantedScopes?: readonly string[];
-  background?: boolean;
-}) {
+export function listVisibleMcpPrompts(options?: { grantedScopes?: readonly string[]; background?: boolean }) {
   return BRIAND_MCP_PROMPTS.filter(prompt => {
     if (options?.background === false && prompt.backgroundOnly) return false;
     return scopeAllowsRequirement(options?.grantedScopes, prompt.requiredScope);
@@ -299,10 +296,7 @@ export function listVisibleMcpPrompts(options?: {
   }));
 }
 
-export function listVisibleMcpDataResources(options?: {
-  grantedScopes?: readonly string[];
-  background?: boolean;
-}) {
+export function listVisibleMcpDataResources(options?: { grantedScopes?: readonly string[]; background?: boolean }) {
   return BRIAND_DATA_RESOURCES.filter(resource => {
     if (options?.background === false && resource.backgroundOnly) return false;
     return scopeAllowsRequirement(options?.grantedScopes, resource.requiredScope);

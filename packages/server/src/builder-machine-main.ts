@@ -129,8 +129,7 @@ export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env) {
   return server;
 }
 
-const isMainModule =
-  typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMainModule = typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isMainModule) {
   startBuilderServer()

@@ -46,10 +46,7 @@ async function setupConnectorsMock(page: Page) {
       clientId: 'cimd-claude.ai-11223344',
       displayName: 'Claude',
       verifiedOrigin: 'https://claude.ai',
-      allowedProtocols: [
-        'https://briand.app/modules/briand/v1',
-        'https://enbox.id/protocols/home-inventory/v1',
-      ],
+      allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://enbox.id/protocols/home-inventory/v1'],
       allowedMemoryScopes: ['decision', 'preference', 'session'],
       allowedCapabilities: ['inference', 'validator'],
       fidesPolicy: { allowWithPrivateDwnTaint: true, taintAdded: ['untrusted-external'] },
@@ -149,9 +146,7 @@ async function setupConnectorsMock(page: Page) {
               collections: ['https://briand.app/modules/briand/v1'],
             },
           },
-          unreviewedProposals: records.memory.filter(
-            m => m.status === 'unreviewed' && m.originClass === 'agent',
-          ),
+          unreviewedProposals: records.memory.filter(m => m.status === 'unreviewed' && m.originClass === 'agent'),
         });
       }
       if (path === '/api/background/session' && method === 'GET') {
@@ -218,14 +213,10 @@ test('Connected tools panel distinguishes verified CIMD domains from unverified 
   await expect(unverifiedCard).toContainText('Unverified tool name (self-registered)');
 
   // Recent unreviewed suggestion from connected tool is visible and can be confirmed
-  await expect(
-    panel.getByText('Prefer Playwright role locators over brittle CSS selectors.'),
-  ).toBeVisible();
+  await expect(panel.getByText('Prefer Playwright role locators over brittle CSS selectors.')).toBeVisible();
   await expect(panel.getByText('Suggested from claude.ai (verified)')).toBeVisible();
   await panel.getByRole('button', { name: 'Confirm' }).click();
-  await expect(
-    panel.getByText(/Suggestions awaiting review/),
-  ).toHaveCount(0);
+  await expect(panel.getByText(/Suggestions awaiting review/)).toHaveCount(0);
 
   // One-click Revoke access on the unverified DCR connector
   await unverifiedCard.getByRole('button', { name: 'Revoke access' }).click();
@@ -314,7 +305,5 @@ test('Connected tools panel grants per-collection access inline and guides memor
   await expect(verifiedCard.getByTestId(`connector-module-cimd-claude.ai-11223344-${EVENTS_URI}`)).toContainText(
     'Events (Read)',
   );
-  expect(mock.grantedCalls).toEqual([
-    { entryId: 'conn-verified-claude', module: EVENTS_URI, access: 'read' },
-  ]);
+  expect(mock.grantedCalls).toEqual([{ entryId: 'conn-verified-claude', module: EVENTS_URI, access: 'read' }]);
 });

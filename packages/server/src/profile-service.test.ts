@@ -34,71 +34,95 @@ test('detects placeholder display names and newly-created profiles accurately', 
   assert.equal(isPlaceholderDisplayName('Liran Cohen'), false);
   assert.equal(isPlaceholderDisplayName('Alex Rivera'), false);
 
-  assert.equal(isNewlyCreatedProfile({
-    exists: false,
-    hasAvatar: false,
-    hasHero: false,
-    linkCount: 0,
-  }), true);
+  assert.equal(
+    isNewlyCreatedProfile({
+      exists: false,
+      hasAvatar: false,
+      hasHero: false,
+      linkCount: 0,
+    }),
+    true,
+  );
 
-  assert.equal(isNewlyCreatedProfile({
-    exists: true,
-    data: { displayName: 'Keen Lynx' },
-    hasAvatar: false,
-    hasHero: false,
-    linkCount: 0,
-  }), true);
+  assert.equal(
+    isNewlyCreatedProfile({
+      exists: true,
+      data: { displayName: 'Keen Lynx' },
+      hasAvatar: false,
+      hasHero: false,
+      linkCount: 0,
+    }),
+    true,
+  );
 
-  assert.equal(isNewlyCreatedProfile({
-    exists: true,
-    data: { displayName: 'Keen Lynx', bio: 'Building on Enbox.' },
-    hasAvatar: false,
-    hasHero: false,
-    linkCount: 0,
-  }), false);
+  assert.equal(
+    isNewlyCreatedProfile({
+      exists: true,
+      data: { displayName: 'Keen Lynx', bio: 'Building on Enbox.' },
+      hasAvatar: false,
+      hasHero: false,
+      linkCount: 0,
+    }),
+    false,
+  );
 
   // Enbox Wallet generates avatar & hero images during initial identity creation;
   // those alone must not suppress onboarding when the profile still has a placeholder name.
-  assert.equal(isNewlyCreatedProfile({
-    exists: true,
-    data: { displayName: 'Keen Lynx' },
-    hasAvatar: true,
-    hasHero: false,
-    linkCount: 0,
-  }), true);
+  assert.equal(
+    isNewlyCreatedProfile({
+      exists: true,
+      data: { displayName: 'Keen Lynx' },
+      hasAvatar: true,
+      hasHero: false,
+      linkCount: 0,
+    }),
+    true,
+  );
 
-  assert.equal(isNewlyCreatedProfile({
-    exists: true,
-    data: { displayName: 'Mystic Ember' },
-    hasAvatar: true,
-    hasHero: true,
-    linkCount: 0,
-  }), true);
+  assert.equal(
+    isNewlyCreatedProfile({
+      exists: true,
+      data: { displayName: 'Mystic Ember' },
+      hasAvatar: true,
+      hasHero: true,
+      linkCount: 0,
+    }),
+    true,
+  );
 
-  assert.equal(isNewlyCreatedProfile({
-    exists: true,
-    data: { displayName: 'Mystic Ember' },
-    hasAvatar: true,
-    hasHero: true,
-    linkCount: 1,
-  }), false);
+  assert.equal(
+    isNewlyCreatedProfile({
+      exists: true,
+      data: { displayName: 'Mystic Ember' },
+      hasAvatar: true,
+      hasHero: true,
+      linkCount: 1,
+    }),
+    false,
+  );
 
-  assert.equal(isNewlyCreatedProfile({
-    exists: true,
-    data: { displayName: 'Mystic Ember' },
-    hasAvatar: true,
-    hasHero: true,
-    linkCount: 0,
-    realName: 'Liran Cohen',
-  }), false);
+  assert.equal(
+    isNewlyCreatedProfile({
+      exists: true,
+      data: { displayName: 'Mystic Ember' },
+      hasAvatar: true,
+      hasHero: true,
+      linkCount: 0,
+      realName: 'Liran Cohen',
+    }),
+    false,
+  );
 
-  assert.equal(isNewlyCreatedProfile({
-    exists: true,
-    data: { displayName: 'Liran Cohen' },
-    hasAvatar: false,
-    hasHero: false,
-    linkCount: 0,
-  }), false);
+  assert.equal(
+    isNewlyCreatedProfile({
+      exists: true,
+      data: { displayName: 'Liran Cohen' },
+      hasAvatar: false,
+      hasHero: false,
+      linkCount: 0,
+    }),
+    false,
+  );
 
   assert.equal(extractRealNameFromMemory('Real name: Liran Cohen'), 'Liran Cohen');
   assert.equal(extractRealNameFromMemory(''), '');
@@ -140,9 +164,7 @@ test('validateProfileInput enforces constraints, normalizes URLs, and never leak
     website: 'https://alex.example.com',
     pronouns: 'she/they',
   });
-  assert.deepEqual(valid.links, [
-    { title: 'GitHub', url: 'https://github.com/alex', sortOrder: 0 },
-  ]);
+  assert.deepEqual(valid.links, [{ title: 'GitHub', url: 'https://github.com/alex', sortOrder: 0 }]);
 });
 
 test('BrowserProfileService loads, creates, and updates singleton profile, images, links, and private realName memory', async () => {
@@ -156,11 +178,12 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
     EnboxRpcClient.prototype,
     'sendDwnRequest',
     async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) => {
-      const dataStream = request.data === undefined
-        ? undefined
-        : request.data instanceof Readable
-          ? (Readable.toWeb(request.data) as ReadableStream<Uint8Array>)
-          : new Response(request.data).body!;
+      const dataStream =
+        request.data === undefined
+          ? undefined
+          : request.data instanceof Readable
+            ? (Readable.toWeb(request.data) as ReadableStream<Uint8Array>)
+            : new Response(request.data).body!;
       return harness.dwn.processMessage(request.targetDid, request.message, { dataStream });
     },
   );
@@ -233,18 +256,22 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
 
     const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
     const jpgBytes = new Uint8Array([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
-    const created = await profileService.save(ownerDid, {
-      displayName: 'Alex Rivera',
-      realName: 'Alexandra Rivera',
-      pronouns: 'they/them',
-      tagline: 'Local-first builder',
-      bio: 'Working on portable personal clouds.',
-      location: 'San Francisco',
-      website: 'alex.example.test',
-      avatarFile: new Blob([pngBytes], { type: 'image/png' }),
-      heroFile: new Blob([jpgBytes], { type: 'image/jpeg' }),
-      links: [{ title: 'GitHub', url: 'https://github.com/alex' }],
-    }, initial);
+    const created = await profileService.save(
+      ownerDid,
+      {
+        displayName: 'Alex Rivera',
+        realName: 'Alexandra Rivera',
+        pronouns: 'they/them',
+        tagline: 'Local-first builder',
+        bio: 'Working on portable personal clouds.',
+        location: 'San Francisco',
+        website: 'alex.example.test',
+        avatarFile: new Blob([pngBytes], { type: 'image/png' }),
+        heroFile: new Blob([jpgBytes], { type: 'image/jpeg' }),
+        links: [{ title: 'GitHub', url: 'https://github.com/alex' }],
+      },
+      initial,
+    );
 
     assert.equal(created.exists, true);
     assert.equal(created.isNewlyCreated, false);
@@ -270,15 +297,17 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
 
     // Update singleton profile & avatar in place without violating $recordLimit: { max: 1 }.
     const updatedPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 9, 9, 9]);
-    const updated = await profileService.save(ownerDid, {
-      displayName: 'Alex R.',
-      realName: 'Alexandra Maria Rivera',
-      tagline: 'Updated tagline',
-      avatarFile: new Blob([updatedPng], { type: 'image/png' }),
-      links: [
-        { recordId: reloaded.links[0].recordId, title: 'GitHub Profile', url: 'https://github.com/alex' },
-      ],
-    }, reloaded);
+    const updated = await profileService.save(
+      ownerDid,
+      {
+        displayName: 'Alex R.',
+        realName: 'Alexandra Maria Rivera',
+        tagline: 'Updated tagline',
+        avatarFile: new Blob([updatedPng], { type: 'image/png' }),
+        links: [{ recordId: reloaded.links[0].recordId, title: 'GitHub Profile', url: 'https://github.com/alex' }],
+      },
+      reloaded,
+    );
 
     assert.equal(updated.recordId, created.recordId);
     assert.equal(updated.contextId, created.contextId);
@@ -484,12 +513,16 @@ test('BrowserProfileService observes and syncs wallet-created placeholder profil
       // Updating from Briand updates singletons in place via typed records.set() and pushes back to the wallet.
       const updatedAvatarBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7, 6]);
       const updatedHeroBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 4, 3, 2, 1]);
-      const updated = await profileService.save(ownerDid, {
-        displayName: 'Liran',
-        tagline: 'Building on Enbox',
-        avatarFile: new Blob([updatedAvatarBytes], { type: 'image/png' }),
-        heroFile: new Blob([updatedHeroBytes], { type: 'image/png' }),
-      }, loaded);
+      const updated = await profileService.save(
+        ownerDid,
+        {
+          displayName: 'Liran',
+          tagline: 'Building on Enbox',
+          avatarFile: new Blob([updatedAvatarBytes], { type: 'image/png' }),
+          heroFile: new Blob([updatedHeroBytes], { type: 'image/png' }),
+        },
+        loaded,
+      );
       assert.equal(updated.recordId, loaded.recordId);
       assert.equal(updated.avatarRecordId, createdAvatar.id);
       assert.equal(updated.heroRecordId, createdHero.id);
@@ -500,10 +533,12 @@ test('BrowserProfileService observes and syncs wallet-created placeholder profil
 
       // Explicit push verifies delegated writes sync back to the owner's remote DWN.
       await delegateHarness.agent.sync.sync('push', { did: ownerDid });
-      const ownerView = (await ownerTyped.records.query('profile', {
-        materialize: { children: ['profile/avatar', 'profile/hero'] },
-        pagination: { limit: 1 },
-      })).records[0];
+      const ownerView = (
+        await ownerTyped.records.query('profile', {
+          materialize: { children: ['profile/avatar', 'profile/hero'] },
+          pagination: { limit: 1 },
+        })
+      ).records[0];
       assert.ok(ownerView);
       assert.equal(ownerView.value.displayName, 'Liran');
       assert.deepEqual(new Uint8Array(await ownerView.children.avatar!.value.arrayBuffer()), updatedAvatarBytes);

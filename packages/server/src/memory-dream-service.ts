@@ -28,7 +28,12 @@ import { isReservedModule } from '@briand/shared/reserved-modules';
 import { captureReadablePaths } from '@briand/shared/module-directory';
 import { recordTitle } from '@briand/shared/record-display';
 import { isRecord } from '@briand/shared/record-schema';
-import { reassembleTraceChunks, type MemoryDreamActionRecord, type MemoryDreamTrace, type TraceUsage } from '@briand/shared/traces';
+import {
+  reassembleTraceChunks,
+  type MemoryDreamActionRecord,
+  type MemoryDreamTrace,
+  type TraceUsage,
+} from '@briand/shared/traces';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import type { BackgroundJob, BackgroundSchedule } from '@briand/shared/background-jobs';
 import { InferenceError, type InferenceProvider } from './inference.js';
@@ -82,7 +87,9 @@ function clampConfidence(value: unknown, fallback = 0.7): number {
 }
 
 function clampSalience(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, Number(value.toFixed(3)))) : undefined;
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(1, Number(value.toFixed(3))))
+    : undefined;
 }
 
 function extractNumbers(text: string): string[] {
@@ -109,7 +116,10 @@ function unionEvidence(lists: ReadonlyArray<readonly MemoryEvidence[] | undefine
 function sanitizeConfig(raw: unknown, fallback: MemoryDreamConfig = DEFAULT_MEMORY_DREAM_CONFIG): MemoryDreamConfig {
   const obj = isRecord(raw) ? raw : {};
   const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : fallback.enabled;
-  const rawHours = typeof obj.intervalHours === 'number' && Number.isFinite(obj.intervalHours) ? Math.round(obj.intervalHours) : fallback.intervalHours;
+  const rawHours =
+    typeof obj.intervalHours === 'number' && Number.isFinite(obj.intervalHours)
+      ? Math.round(obj.intervalHours)
+      : fallback.intervalHours;
   const intervalHours = Math.max(1, Math.min(720, rawHours));
   const mode: MemoryDreamMode = obj.mode === 'review' ? 'review' : obj.mode === 'auto' ? 'auto' : fallback.mode;
   return { enabled, intervalHours, mode };
@@ -193,8 +203,13 @@ export class MemoryDreamService {
     };
   }
 
-  private async readState(ownerDid: string, context?: JobExecutionContext): Promise<{ record: BackgroundDataRecord | null; state: MemoryDreamState | null }> {
-    const rows = await this.workspace.capture.records(ownerDid, BRIAND_PROTOCOL_URI, 'opReceipt', context, { key: sha256(DREAM_STATE_KEY) });
+  private async readState(
+    ownerDid: string,
+    context?: JobExecutionContext,
+  ): Promise<{ record: BackgroundDataRecord | null; state: MemoryDreamState | null }> {
+    const rows = await this.workspace.capture.records(ownerDid, BRIAND_PROTOCOL_URI, 'opReceipt', context, {
+      key: sha256(DREAM_STATE_KEY),
+    });
     const row = rows[0] ?? null;
     if (!row || !isRecord(row.data) || !isRecord(row.data.value)) return { record: row, state: null };
     const raw = row.data.value as Record<string, unknown>;
@@ -239,7 +254,10 @@ export class MemoryDreamService {
     );
   }
 
-  async updateSchedule(ownerDid: string, rawConfig: Partial<MemoryDreamConfig>): Promise<{ schedule: BackgroundSchedule; config: MemoryDreamConfig }> {
+  async updateSchedule(
+    ownerDid: string,
+    rawConfig: Partial<MemoryDreamConfig>,
+  ): Promise<{ schedule: BackgroundSchedule; config: MemoryDreamConfig }> {
     const current = this.scheduleConfig(ownerDid).config;
     const config = sanitizeConfig({ ...current, ...rawConfig }, current);
     const id = dreamScheduleId(ownerDid);
@@ -271,14 +289,15 @@ export class MemoryDreamService {
   async getOverview(ownerDid: string): Promise<MemoryDreamOverview> {
     const { schedule, config } = this.scheduleConfig(ownerDid);
     const activeJob =
-      this.workspace.coordinator.jobs
-        .list(ownerDid, { kind: 'memory.dream', activeOnly: true, limit: 5 })[0] ?? null;
+      this.workspace.coordinator.jobs.list(ownerDid, { kind: 'memory.dream', activeOnly: true, limit: 5 })[0] ?? null;
     try {
       const [{ state }, traceRows, purgeRows, memoryRows] = await Promise.all([
         this.readState(ownerDid),
         this.workspace.capture.records(ownerDid, BRIAND_PROTOCOL_URI, 'trace'),
         this.workspace.capture.records(ownerDid, DATA_PROTOCOL_URI, 'purge').catch(() => [] as BackgroundDataRecord[]),
-        this.workspace.capture.records(ownerDid, ASSISTANT_PROTOCOL_URI, 'memory').catch(() => null as BackgroundDataRecord[] | null),
+        this.workspace.capture
+          .records(ownerDid, ASSISTANT_PROTOCOL_URI, 'memory')
+          .catch(() => null as BackgroundDataRecord[] | null),
       ]);
       // Backfill default schedule for existing connected sessions that predate periodic dreaming
       // without overriding any explicit user preference (ensureDefaultSchedule is a no-op if present).
@@ -346,13 +365,10 @@ export class MemoryDreamService {
   runNow(ownerDid: string, requestId: string, modeOverride?: MemoryDreamMode): BackgroundJob {
     const { config } = this.scheduleConfig(ownerDid);
     const mode = modeOverride ?? config.mode;
-    return this.workspace.submit(
-      ownerDid,
-      'memory.dream',
-      { trigger: 'manual', force: true, mode },
-      requestId,
-      { channel: 'site', actorId: ownerDid },
-    );
+    return this.workspace.submit(ownerDid, 'memory.dream', { trigger: 'manual', force: true, mode }, requestId, {
+      channel: 'site',
+      actorId: ownerDid,
+    });
   }
 
   /** Restores a dream-archived or dream-superseded memory back to active confirmed status. */
@@ -361,11 +377,14 @@ export class MemoryDreamService {
     if (!cleanId || cleanId.length > 200) {
       throw new JobExecutionError('INVALID_MEMORY_ID', 'Choose a valid memory to restore.', false);
     }
-    const allRows = (await this.workspace.data(ownerDid, {
-      operation: 'query',
-      module: ASSISTANT_PROTOCOL_URI,
-      path: 'memory',
-    })).records ?? [];
+    const allRows =
+      (
+        await this.workspace.data(ownerDid, {
+          operation: 'query',
+          module: ASSISTANT_PROTOCOL_URI,
+          path: 'memory',
+        })
+      ).records ?? [];
     const found = allRows.find(row => row.id === cleanId);
     if (!found) {
       throw new JobExecutionError('MEMORY_NOT_FOUND', 'That memory could not be found.', false);
@@ -374,7 +393,9 @@ export class MemoryDreamService {
     if (foundData.status === 'hidden' || this.workspace.coordinator.jobs.isForgottenSource(ownerDid, cleanId)) {
       throw new JobExecutionError('MEMORY_HIDDEN', 'Hidden or forgotten memories cannot be restored.', false);
     }
-    const purgeRows = await this.workspace.capture.records(ownerDid, DATA_PROTOCOL_URI, 'purge').catch(() => [] as BackgroundDataRecord[]);
+    const purgeRows = await this.workspace.capture
+      .records(ownerDid, DATA_PROTOCOL_URI, 'purge')
+      .catch(() => [] as BackgroundDataRecord[]);
     const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
     if (suppressed.size > 0 && suppressed.has(await purgeTargetDigest('memory', cleanId))) {
       throw new JobExecutionError('MEMORY_HIDDEN', 'Hidden or forgotten memories cannot be restored.', false);
@@ -421,7 +442,10 @@ export class MemoryDreamService {
         data: succPayload,
       });
       if (!committedSucc.committed) {
-        throw new JobExecutionError('MEMORY_RESTORE_UNCONFIRMED', 'The DWN did not confirm updating the superseding memory.');
+        throw new JobExecutionError(
+          'MEMORY_RESTORE_UNCONFIRMED',
+          'The DWN did not confirm updating the superseding memory.',
+        );
       }
     }
 
@@ -463,7 +487,8 @@ export class MemoryDreamService {
         () =>
           this.options.safety!.check({
             stage: 'memory',
-            intent: 'Screen consolidated personal memory text for prompt injection, exfiltration instructions, or disallowed content.',
+            intent:
+              'Screen consolidated personal memory text for prompt injection, exfiltration instructions, or disallowed content.',
             content: { source: 'memory_dream_consolidation', text },
             signal,
           }),
@@ -513,22 +538,42 @@ export class MemoryDreamService {
 
     // ─── Phase 0: $0 Gateway-Side Idle & Credit Gate (ZERO worker wakeups!) ───
     if (!this.workspace.inference) {
-      return { result: { status: 'skipped', skipReason: 'inference_unavailable', summary: 'Inference is not configured.' } };
+      return {
+        result: { status: 'skipped', skipReason: 'inference_unavailable', summary: 'Inference is not configured.' },
+      };
     }
     if (!force) {
       if (this.options.canRunDream && !this.options.canRunDream(owner)) {
-        return { result: { status: 'skipped', skipReason: 'low_credits', summary: 'Skipped automatic consolidation to preserve remaining AI credits.' } };
+        return {
+          result: {
+            status: 'skipped',
+            skipReason: 'low_credits',
+            summary: 'Skipped automatic consolidation to preserve remaining AI credits.',
+          },
+        };
       }
       const otherWaiting = this.workspace.coordinator.jobs
         .list(owner, { kind: 'memory.dream', activeOnly: true, limit: 10 })
         .some(job => job.id !== traceId && job.status === 'waiting_permission');
       if (otherWaiting) {
-        return { result: { status: 'skipped', skipReason: 'awaiting_permission', summary: 'Waiting for wallet access on a previous consolidation.' } };
+        return {
+          result: {
+            status: 'skipped',
+            skipReason: 'awaiting_permission',
+            summary: 'Waiting for wallet access on a previous consolidation.',
+          },
+        };
       }
       const activity = this.workspace.coordinator.jobs.getOwnerActivity(owner);
       const quietSweepDue = activity.lastDreamAt > 0 && startedMs - activity.lastDreamAt >= QUIET_SWEEP_INTERVAL_MS;
       if (activity.lastDreamAt > 0 && activity.lastActivityAt <= activity.lastDreamAt && !quietSweepDue) {
-        return { result: { status: 'skipped', skipReason: 'no_new_activity', summary: 'No new conversations or memory changes since the last consolidation.' } };
+        return {
+          result: {
+            status: 'skipped',
+            skipReason: 'no_new_activity',
+            summary: 'No new conversations or memory changes since the last consolidation.',
+          },
+        };
       }
     }
 
@@ -540,9 +585,7 @@ export class MemoryDreamService {
       this.workspace.capture.records(owner, DATA_PROTOCOL_URI, 'purge', context),
     ]);
     const effectiveMode: MemoryDreamMode =
-      input.mode === 'review' || input.mode === 'auto'
-        ? requestedMode
-        : prevState?.config?.mode ?? scheduleCfg.mode;
+      input.mode === 'review' || input.mode === 'auto' ? requestedMode : (prevState?.config?.mode ?? scheduleCfg.mode);
 
     const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
     const jobs = this.workspace.coordinator.jobs;
@@ -559,8 +602,9 @@ export class MemoryDreamService {
     const parsedMemories = rawMemoryRows.map(row =>
       normalizeMemoryRecord({ ...row.data, id: row.id } as unknown as MemoryRecord),
     );
-    const visibleMemories = (await filterActiveOwnerMemories(parsedMemories, { suppressedDigests: suppressed, isForgotten }))
-      .filter(mem => mem.status !== 'hidden' && !detectCredentialLeak(mem.content).leaked);
+    const visibleMemories = (
+      await filterActiveOwnerMemories(parsedMemories, { suppressedDigests: suppressed, isForgotten })
+    ).filter(mem => mem.status !== 'hidden' && !detectCredentialLeak(mem.content).leaked);
 
     const watermarkMs = prevState?.watermarkAt ? Date.parse(prevState.watermarkAt) : 0;
     const validWatermark = Number.isFinite(watermarkMs) ? watermarkMs : 0;
@@ -574,7 +618,8 @@ export class MemoryDreamService {
       externalSource?: string;
     }> = [];
     for (const row of rawConvRows) {
-      if (isForgotten(row.id) || isForgotten(typeof row.data.externalId === 'string' ? row.data.externalId : undefined)) continue;
+      if (isForgotten(row.id) || isForgotten(typeof row.data.externalId === 'string' ? row.data.externalId : undefined))
+        continue;
       if (suppressed.size > 0 && suppressed.has(await purgeTargetDigest('conversation', row.id))) continue;
       const updatedAt = typeof row.data.updatedAt === 'string' ? row.data.updatedAt : row.updatedAt;
       const updatedMs = Date.parse(updatedAt);
@@ -595,7 +640,10 @@ export class MemoryDreamService {
     const selectedConversations = eligibleConversations.slice(0, MAX_DREAM_CONVERSATIONS);
     const selectedConvIds = new Set(selectedConversations.map(c => c.id));
 
-    const messagesByConv = new Map<string, Array<{ id: string; role: 'user' | 'assistant'; content: string; createdAt: string }>>();
+    const messagesByConv = new Map<
+      string,
+      Array<{ id: string; role: 'user' | 'assistant'; content: string; createdAt: string }>
+    >();
     for (const row of rawMsgRows) {
       const convId = typeof row.data.conversationId === 'string' ? row.data.conversationId : '';
       if (!convId || !selectedConvIds.has(convId)) continue;
@@ -618,14 +666,23 @@ export class MemoryDreamService {
     }
 
     // Gather read-only summaries of ALREADY-authorized structured modules (never prompting for new access).
-    const structuredSummaries: Array<{ module: string; label: string; path: string; recordId: string; title: string; summary: Record<string, unknown> }> = [];
+    const structuredSummaries: Array<{
+      module: string;
+      label: string;
+      path: string;
+      recordId: string;
+      title: string;
+      summary: Record<string, unknown>;
+    }> = [];
     const authorizedDomainModules = (status.modules ?? []).filter(uri => !isReservedModule(uri));
     if (authorizedDomainModules.length > 0) {
       const directory = await this.workspace.capture.directory(owner, context).catch(() => []);
       for (const moduleUri of authorizedDomainModules.slice(0, MAX_STRUCTURED_MODULES)) {
         const entry = directory.find(item => item.bundle.definition.module === moduleUri);
         if (!entry) continue;
-        const rootPaths = captureReadablePaths(entry.bundle).filter(p => !p.parentPath).slice(0, 2);
+        const rootPaths = captureReadablePaths(entry.bundle)
+          .filter(p => !p.parentPath)
+          .slice(0, 2);
         for (const pathInfo of rootPaths) {
           try {
             const rows = await this.workspace.capture.records(owner, moduleUri, pathInfo.path, context);
@@ -660,9 +717,7 @@ export class MemoryDreamService {
     const nowIso = new Date(this.now()).toISOString();
 
     // Maintain a live mutable view of active memories as the dream cycle progresses.
-    const activeById = new Map<string, MemoryRecord>(
-      visibleMemories.filter(isActiveMemory).map(m => [m.id, { ...m }]),
-    );
+    const activeById = new Map<string, MemoryRecord>(visibleMemories.filter(isActiveMemory).map(m => [m.id, { ...m }]));
     const seenActiveContent = new Set<string>([...activeById.values()].map(m => normalizeText(m.content)));
 
     // ─── Deterministic Pre-Pass: Archive explicitly expired time-bounded facts ───
@@ -724,7 +779,9 @@ export class MemoryDreamService {
 
       // Bound per-conversation prompt strictly under MAX_PROMPT_BYTES (60 KiB << 262 KiB SafetyClassifier cap).
       const promptMsgs: typeof msgs = [];
-      let approxBytes = Buffer.byteLength(JSON.stringify({ conversation: conv, existingMemories: existingCompactForPassA }));
+      let approxBytes = Buffer.byteLength(
+        JSON.stringify({ conversation: conv, existingMemories: existingCompactForPassA }),
+      );
       for (const m of msgs) {
         const entryBytes = Buffer.byteLength(JSON.stringify(m));
         if (approxBytes + entryBytes > MAX_PROMPT_BYTES) break;
@@ -890,13 +947,21 @@ export class MemoryDreamService {
         activeMemories: promptMemories,
         slotConflicts: slotConflicts.map(c => ({
           slotKey: c.slotKey,
-          candidates: c.candidates.map(item => ({ id: item.id, content: item.content.slice(0, 250), originClass: item.originClass, updatedAt: item.updatedAt })),
+          candidates: c.candidates.map(item => ({
+            id: item.id,
+            content: item.content.slice(0, 250),
+            originClass: item.originClass,
+            updatedAt: item.updatedAt,
+          })),
         })),
         structuredRecords: structuredSummaries.slice(0, 60),
       };
       let passBPrompt = JSON.stringify(passBPayloadObj);
       if (Buffer.byteLength(passBPrompt) > MAX_PROMPT_BYTES) {
-        passBPrompt = JSON.stringify({ ...passBPayloadObj, structuredRecords: structuredSummaries.slice(0, 20) }).slice(0, MAX_PROMPT_BYTES);
+        passBPrompt = JSON.stringify({ ...passBPayloadObj, structuredRecords: structuredSummaries.slice(0, 20) }).slice(
+          0,
+          MAX_PROMPT_BYTES,
+        );
       }
 
       let parsedB: Record<string, unknown> = {};
@@ -932,17 +997,22 @@ export class MemoryDreamService {
         if (!mergeTargets.length) continue;
 
         // Anti-MINJA guard: never let an agent/external memory absorb a user-origin confirmed memory.
-        if (keep.originClass !== 'user' && mergeTargets.some(m => m.originClass === 'user' && m.status === 'confirmed')) {
+        if (
+          keep.originClass !== 'user' &&
+          mergeTargets.some(m => m.originClass === 'user' && m.status === 'confirmed')
+        ) {
           continue;
         }
-        const mergedContent = typeof merge.mergedContent === 'string' && merge.mergedContent.trim().length >= 5
-          ? merge.mergedContent.trim().slice(0, 1500)
-          : keep.content;
+        const mergedContent =
+          typeof merge.mergedContent === 'string' && merge.mergedContent.trim().length >= 5
+            ? merge.mergedContent.trim().slice(0, 1500)
+            : keep.content;
         if (!(await this.screenMemoryText(owner, mergedContent, context.signal))) continue;
 
         const keepIsUserConfirmed = keep.originClass === 'user' && keep.status === 'confirmed';
         const touchesProtectedRule = [keep, ...mergeTargets].some(
-          m => m.originClass === 'user' && m.status === 'confirmed' && (m.kind === 'constraint' || m.kind === 'decision'),
+          m =>
+            m.originClass === 'user' && m.status === 'confirmed' && (m.kind === 'constraint' || m.kind === 'decision'),
         );
         const absorbsUntrustedTarget =
           keepIsUserConfirmed && mergeTargets.some(m => m.originClass !== 'user' || m.status !== 'confirmed');
@@ -966,7 +1036,9 @@ export class MemoryDreamService {
             previousContent: keep.content,
             reason:
               effectiveMode === 'review'
-                ? (typeof merge.reason === 'string' ? merge.reason.slice(0, 240) : 'Duplicate memories could be merged.')
+                ? typeof merge.reason === 'string'
+                  ? merge.reason.slice(0, 240)
+                  : 'Duplicate memories could be merged.'
                 : 'Merge proposes changing a confirmed rule, numeric value, or unverified text — review before applying.',
             applied: false,
           });
@@ -999,9 +1071,19 @@ export class MemoryDreamService {
         delete (updatedKeep as { id?: string }).id;
         const keepRow = memoryRowById.get(keep.id);
         if (!keepRow) continue;
-        const committedKeep = await this.commitMemory(owner, updatedKeep, `dream:${traceId}:merge-keep:${idx}:${keep.id}`, context, keepRow);
+        const committedKeep = await this.commitMemory(
+          owner,
+          updatedKeep,
+          `dream:${traceId}:merge-keep:${idx}:${keep.id}`,
+          context,
+          keepRow,
+        );
         activeById.set(keep.id, { ...updatedKeep, id: keep.id });
-        memoryRowById.set(keep.id, { ...keepRow, data: updatedKeep as unknown as Record<string, unknown>, dataCid: committedKeep.dataCid ?? keepRow.dataCid });
+        memoryRowById.set(keep.id, {
+          ...keepRow,
+          data: updatedKeep as unknown as Record<string, unknown>,
+          dataCid: committedKeep.dataCid ?? keepRow.dataCid,
+        });
 
         for (const dup of mergeTargets) {
           const dupRow = memoryRowById.get(dup.id);
@@ -1027,7 +1109,10 @@ export class MemoryDreamService {
           content: mergedContent,
           previousContent: keep.content,
           slotKey: updatedKeep.slotKey,
-          reason: typeof merge.reason === 'string' ? merge.reason.slice(0, 240) : `Merged ${mergeTargets.length} duplicate memory record(s).`,
+          reason:
+            typeof merge.reason === 'string'
+              ? merge.reason.slice(0, 240)
+              : `Merged ${mergeTargets.length} duplicate memory record(s).`,
           applied: true,
         });
       }
@@ -1040,12 +1125,18 @@ export class MemoryDreamService {
         const target = activeById.get(rec.targetId);
         if (!target) continue;
         const newContent = rec.newContent.trim();
-        if (newContent.length < 5 || newContent.length > 1500 || normalizeText(newContent) === normalizeText(target.content)) continue;
+        if (
+          newContent.length < 5 ||
+          newContent.length > 1500 ||
+          normalizeText(newContent) === normalizeText(target.content)
+        )
+          continue;
         if (!(await this.screenMemoryText(owner, newContent, context.signal))) continue;
 
         const backingRecord = typeof rec.recordId === 'string' ? recordSummaryMap.get(rec.recordId) : undefined;
         const confidence = clampConfidence(rec.confidence, 0.7);
-        const isProtectedConstraint = target.originClass === 'user' && target.status === 'confirmed' && target.kind === 'constraint';
+        const isProtectedConstraint =
+          target.originClass === 'user' && target.status === 'confirmed' && target.kind === 'constraint';
         // Anti-MINJA guard: never auto-overwrite user-confirmed constraints, and require verified structured-record backing + high confidence for auto-reconciliation.
         const canAutoApply =
           effectiveMode === 'auto' &&
@@ -1054,9 +1145,16 @@ export class MemoryDreamService {
           Boolean(backingRecord) &&
           !isProtectedConstraint;
 
-        const reason = typeof rec.reason === 'string' ? rec.reason.slice(0, 240) : 'Updated memory to match latest records.';
+        const reason =
+          typeof rec.reason === 'string' ? rec.reason.slice(0, 240) : 'Updated memory to match latest records.';
         const evidence: MemoryEvidence[] = backingRecord
-          ? [{ recordId: backingRecord.recordId, protocol: backingRecord.module, excerpt: `${backingRecord.label}: ${backingRecord.title}`.slice(0, 300) }]
+          ? [
+              {
+                recordId: backingRecord.recordId,
+                protocol: backingRecord.module,
+                excerpt: `${backingRecord.label}: ${backingRecord.title}`.slice(0, 300),
+              },
+            ]
           : [];
 
         if (canAutoApply) {
@@ -1066,7 +1164,9 @@ export class MemoryDreamService {
             kind: target.kind ?? 'fact',
             status: 'confirmed',
             originClass: target.originClass ?? 'user',
-            ...(normalizeSlotKey(rec.slotKey) ?? target.slotKey ? { slotKey: normalizeSlotKey(rec.slotKey) ?? target.slotKey } : {}),
+            ...((normalizeSlotKey(rec.slotKey) ?? target.slotKey)
+              ? { slotKey: normalizeSlotKey(rec.slotKey) ?? target.slotKey }
+              : {}),
             ...(validIsoDate(rec.expiresAt) ? { expiresAt: validIsoDate(rec.expiresAt) } : {}),
             ...(target.keywords ? { keywords: target.keywords } : {}),
             // Keep inverse-dependency/v1 acyclic: supersedesId links to target, NEVER evidence.
@@ -1092,7 +1192,13 @@ export class MemoryDreamService {
               updatedAt: nowIso,
             };
             delete (supersededTarget as { id?: string }).id;
-            await this.commitMemory(owner, supersededTarget, `dream:${traceId}:reconcile-old:${idx}:${target.id}`, context, targetRow);
+            await this.commitMemory(
+              owner,
+              supersededTarget,
+              `dream:${traceId}:reconcile-old:${idx}:${target.id}`,
+              context,
+              targetRow,
+            );
           }
           activeById.delete(target.id);
           activeById.set(created.recordId, { ...successor, id: created.recordId });
@@ -1124,7 +1230,9 @@ export class MemoryDreamService {
             kind: target.kind ?? 'fact',
             status: 'unreviewed',
             originClass: 'agent',
-            ...(normalizeSlotKey(rec.slotKey) ?? target.slotKey ? { slotKey: normalizeSlotKey(rec.slotKey) ?? target.slotKey } : {}),
+            ...((normalizeSlotKey(rec.slotKey) ?? target.slotKey)
+              ? { slotKey: normalizeSlotKey(rec.slotKey) ?? target.slotKey }
+              : {}),
             evidence,
             validFrom: nowIso,
             consolidationId: traceId,
@@ -1132,7 +1240,12 @@ export class MemoryDreamService {
             createdAt: nowIso,
             updatedAt: nowIso,
           };
-          const created = await this.commitMemory(owner, suggestion, `dream:${traceId}:reconcile-review:${idx}`, context);
+          const created = await this.commitMemory(
+            owner,
+            suggestion,
+            `dream:${traceId}:reconcile-review:${idx}`,
+            context,
+          );
           activeById.set(created.recordId, { ...suggestion, id: created.recordId });
           actions.push({
             type: 'staged_review',
@@ -1154,7 +1267,8 @@ export class MemoryDreamService {
         if (!target || target.status !== 'confirmed') continue;
         // Never auto-archive decisions or constraints via LLM archival suggestion.
         if (target.kind === 'decision' || target.kind === 'constraint') continue;
-        const reason = typeof arch.reason === 'string' ? arch.reason.slice(0, 240) : 'Temporary fact is no longer current.';
+        const reason =
+          typeof arch.reason === 'string' ? arch.reason.slice(0, 240) : 'Temporary fact is no longer current.';
         if (effectiveMode === 'auto') {
           const row = memoryRowById.get(target.id);
           if (!row) continue;
@@ -1209,7 +1323,9 @@ export class MemoryDreamService {
         actions.push({
           type: 'flagged_conflict',
           ...(slotKey ? { slotKey } : {}),
-          ...(Array.isArray(item.memoryIds) ? { supersededMemoryIds: item.memoryIds.filter((x): x is string => typeof x === 'string').slice(0, 4) } : {}),
+          ...(Array.isArray(item.memoryIds)
+            ? { supersededMemoryIds: item.memoryIds.filter((x): x is string => typeof x === 'string').slice(0, 4) }
+            : {}),
           reason: item.note.slice(0, 240),
           applied: false,
         });
@@ -1226,14 +1342,20 @@ export class MemoryDreamService {
         if (query.length < 3 || query.length > 300) continue;
         probesRun += 1;
 
-        const beforeRecall = recallMemoriesDetailed(query, currentActive, 5, { alreadyResolved: true, confirmedOnly: true });
+        const beforeRecall = recallMemoriesDetailed(query, currentActive, 5, {
+          alreadyResolved: true,
+          confirmedOnly: true,
+        });
         if (beforeRecall.memories.some(m => m.id === target.id)) continue;
         probesMissed += 1;
 
         const candidateKeywords = sanitizeMemoryKeywords([
           ...(target.keywords ?? []),
           ...(Array.isArray(probe.keywords) ? probe.keywords : []),
-          ...query.split(/\s+/).filter(w => w.length >= 3).slice(0, 6),
+          ...query
+            .split(/\s+/)
+            .filter(w => w.length >= 3)
+            .slice(0, 6),
         ]);
         if (!candidateKeywords || candidateKeywords.length === (target.keywords?.length ?? 0)) continue;
         if (!(await this.screenMemoryText(owner, candidateKeywords.join(' '), context.signal))) continue;
@@ -1266,9 +1388,19 @@ export class MemoryDreamService {
           updatedAt: nowIso,
         };
         delete (enriched as { id?: string }).id;
-        const committed = await this.commitMemory(owner, enriched, `dream:${traceId}:enrich:${idx}:${target.id}`, context, targetRow);
+        const committed = await this.commitMemory(
+          owner,
+          enriched,
+          `dream:${traceId}:enrich:${idx}:${target.id}`,
+          context,
+          targetRow,
+        );
         activeById.set(target.id, { ...enriched, id: target.id });
-        memoryRowById.set(target.id, { ...targetRow, data: enriched as unknown as Record<string, unknown>, dataCid: committed.dataCid ?? targetRow.dataCid });
+        memoryRowById.set(target.id, {
+          ...targetRow,
+          data: enriched as unknown as Record<string, unknown>,
+          dataCid: committed.dataCid ?? targetRow.dataCid,
+        });
         actions.push({
           type: 'enriched',
           memoryId: target.id,
@@ -1302,9 +1434,19 @@ export class MemoryDreamService {
           updatedAt: nowIso,
         };
         delete (enriched as { id?: string }).id;
-        const committed = await this.commitMemory(owner, enriched, `dream:${traceId}:entities:${idx}:${target.id}`, context, targetRow);
+        const committed = await this.commitMemory(
+          owner,
+          enriched,
+          `dream:${traceId}:entities:${idx}:${target.id}`,
+          context,
+          targetRow,
+        );
         activeById.set(target.id, { ...enriched, id: target.id });
-        memoryRowById.set(target.id, { ...targetRow, data: enriched as unknown as Record<string, unknown>, dataCid: committed.dataCid ?? targetRow.dataCid });
+        memoryRowById.set(target.id, {
+          ...targetRow,
+          data: enriched as unknown as Record<string, unknown>,
+          dataCid: committed.dataCid ?? targetRow.dataCid,
+        });
         actions.push({
           type: 'enriched',
           memoryId: target.id,
@@ -1357,7 +1499,7 @@ export class MemoryDreamService {
       ? prevState?.watermarkAt && prevState.watermarkAt.localeCompare(batchMax) > 0
         ? prevState.watermarkAt
         : batchMax
-      : prevState?.watermarkAt ?? nowIso;
+      : (prevState?.watermarkAt ?? nowIso);
     const nextWatermarkMs = Date.parse(nextWatermark);
     const seenAtWatermark = new Set<string>(
       prevState?.watermarkAt && Date.parse(prevState.watermarkAt) === nextWatermarkMs

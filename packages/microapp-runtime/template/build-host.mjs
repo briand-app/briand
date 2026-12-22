@@ -68,32 +68,79 @@ input,select,textarea,button{font:inherit;color:inherit}
 </style><link rel="stylesheet" href="./styles.css"><script type="module" src="./host.js"></script></head><body class="is-disconnected"><main id="runtime-welcome" hidden><section class="welcome-card" aria-labelledby="runtime-name"><div class="welcome-head"><h1 id="runtime-name">${safeName}</h1><p id="runtime-description" hidden></p></div><div id="runtime-welcome-status" class="welcome-status"><span id="runtime-status" role="status">Loading app…</span></div><div class="welcome-actions"><button id="runtime-connect" type="button" disabled>Connect wallet</button><button id="runtime-welcome-disconnect" type="button" class="btn-subtle" hidden>Sign out</button></div><p id="runtime-welcome-sources" class="welcome-sources" hidden></p></section></main><div id="runtime-news" role="region" aria-label="External source link"></div><div id="app" hidden aria-busy="false"></div><aside id="runtime-dock" hidden aria-label="App and wallet controls"><div id="runtime-dock-menu" class="dock-menu" hidden><div class="dock-head"><strong id="runtime-dock-name">${safeName}</strong><span id="runtime-dock-mode" class="dock-mode"></span></div><div id="runtime-did-row" class="dock-did-row" hidden><code id="runtime-did"></code><button id="runtime-copy-did" type="button" class="dock-mini-btn">Copy ID</button></div><p id="runtime-dock-sources" class="dock-sources" hidden></p><div class="dock-actions"><button id="runtime-theme" type="button">Theme</button><button id="runtime-refresh" type="button">Refresh</button><button id="runtime-disconnect" type="button" class="btn-danger" hidden>Disconnect</button></div></div><button id="runtime-dock-toggle" type="button" class="dock-pill" aria-expanded="false" aria-controls="runtime-dock-menu"><span id="runtime-dot" class="status-dot" data-state="idle" aria-hidden="true"></span><span id="runtime-dock-status" class="dock-status"></span></button></aside></body></html>`;
 }
 
-const assets = ['index.html', 'host.js', 'app.js', 'validator.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'icon.svg', 'icon-192.png'];
+const assets = [
+  'index.html',
+  'host.js',
+  'app.js',
+  'validator.js',
+  'manifest.json',
+  'modules.json',
+  'fixtures.json',
+  'styles.css',
+  'icon.svg',
+  'icon-192.png',
+];
 
 // Used by clean app exports and hosting repairs. Only trusted template entries
 // are bundled here; generated code and app data files are opaque static bytes.
 export async function buildHostShell({ directory, templateRoot }) {
-  const options = { bundle: true, platform: 'browser', target: 'es2022', minify: true,
-    conditions: ['browser'], define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'warning' };
+  const options = {
+    bundle: true,
+    platform: 'browser',
+    target: 'es2022',
+    minify: true,
+    conditions: ['browser'],
+    define: { 'process.env.NODE_ENV': '"production"' },
+    logLevel: 'warning',
+  };
   let manifest = {};
-  try { manifest = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8')); } catch { /* default metadata */ }
+  try {
+    manifest = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8'));
+  } catch {
+    /* default metadata */
+  }
   let css = '';
-  try { css = await readFile(join(directory, 'styles.css'), 'utf8'); } catch { /* optional styles */ }
+  try {
+    css = await readFile(join(directory, 'styles.css'), 'utf8');
+  } catch {
+    /* optional styles */
+  }
   const branding = generateAppBranding({ manifest, css });
 
-  await build({ ...options, entryPoints: [join(templateRoot, 'src/bootstrap.ts')], outfile: join(directory, 'host.js'), format: 'esm' });
+  await build({
+    ...options,
+    entryPoints: [join(templateRoot, 'src/bootstrap.ts')],
+    outfile: join(directory, 'host.js'),
+    format: 'esm',
+  });
   await writeFile(join(directory, 'index.html'), renderShellHtml(branding));
   await writeFile(join(directory, 'icon.svg'), branding.iconSvg);
   await writeFile(join(directory, 'icon-192.png'), branding.icon192Png);
   // The wallet popup pins its opener using document.referrer. Send only the origin.
-  await writeFile(join(directory, '_headers'), `/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin\n  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: wss:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; frame-src 'self' https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors https://briand.app\n`);
+  await writeFile(
+    join(directory, '_headers'),
+    `/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin\n  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: wss:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; frame-src 'self' https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors https://briand.app\n`,
+  );
   // Stable filenames support existing links. A new app version gets its own
   // cache when any served file or security policy changes.
   const hash = createHash('sha256');
   for (const name of [...assets, '_headers']) {
-    hash.update(name).update(createHash('sha256').update(await readFile(join(directory, name))).digest());
+    hash.update(name).update(
+      createHash('sha256')
+        .update(await readFile(join(directory, name)))
+        .digest(),
+    );
   }
-  const shellFiles = assets.map(name => name === 'index.html' ? './' : name);
-  await build({ ...options, entryPoints: [join(templateRoot, 'src/sw.ts')], outfile: join(directory, 'sw.js'), format: 'esm',
-    define: { ...options.define, SHELL_REVISION: JSON.stringify(hash.digest('hex')), SHELL_FILES: JSON.stringify(shellFiles) } });
+  const shellFiles = assets.map(name => (name === 'index.html' ? './' : name));
+  await build({
+    ...options,
+    entryPoints: [join(templateRoot, 'src/sw.ts')],
+    outfile: join(directory, 'sw.js'),
+    format: 'esm',
+    define: {
+      ...options.define,
+      SHELL_REVISION: JSON.stringify(hash.digest('hex')),
+      SHELL_FILES: JSON.stringify(shellFiles),
+    },
+  });
 }

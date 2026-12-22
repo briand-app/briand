@@ -10,7 +10,7 @@ import { SafetyClassifierError, type SafetyChecker } from './safety-classifier.j
 
 export const DEFAULT_IMAGE_MODEL = 'google/gemini-3.1-flash-image';
 export const IMAGE_ASPECT_RATIOS = ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'] as const;
-export type ImageAspectRatio = typeof IMAGE_ASPECT_RATIOS[number];
+export type ImageAspectRatio = (typeof IMAGE_ASPECT_RATIOS)[number];
 
 const ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 const MAX_PROMPT_CHARS = 4000;
@@ -61,7 +61,13 @@ export class ImageGenerationError extends Error {
   constructor(
     message: string,
     public readonly code: ImageGenerationErrorCode = 'unavailable',
-    public readonly status = code === 'cancelled' ? 408 : code === 'policy-blocked' ? 403 : code === 'invalid-input' ? 400 : 502,
+    public readonly status = code === 'cancelled'
+      ? 408
+      : code === 'policy-blocked'
+        ? 403
+        : code === 'invalid-input'
+          ? 400
+          : 502,
     public readonly usage: Usage = zeroUsage(),
   ) {
     super(message);
@@ -100,7 +106,9 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
   const decoder = new TextDecoder();
   let bytes = 0;
   let text = '';
-  const abort = () => { void reader.cancel().catch(() => {}); };
+  const abort = () => {
+    void reader.cancel().catch(() => {});
+  };
   signal.addEventListener('abort', abort, { once: true });
   try {
     while (true) {
@@ -116,7 +124,9 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
   } finally {
     signal.removeEventListener('abort', abort);
     void reader.cancel().catch(() => {});
-    try { reader.releaseLock(); } catch {}
+    try {
+      reader.releaseLock();
+    } catch {}
   }
 }
 
@@ -174,7 +184,11 @@ function extractGeneratedPayload(message: Record<string, unknown>): { base64?: s
           base64 = decodeBase64DataUrlOrRaw(urlCandidate);
           if (base64) continue;
         }
-        const inline = isRecord(part.inline_data) ? part.inline_data : isRecord(part.inlineData) ? part.inlineData : undefined;
+        const inline = isRecord(part.inline_data)
+          ? part.inline_data
+          : isRecord(part.inlineData)
+            ? part.inlineData
+            : undefined;
         if (inline && typeof inline.data === 'string' && /^[A-Za-z0-9+/=\s]+$/.test(inline.data)) {
           base64 = inline.data.replace(/\s+/g, '');
         }
@@ -203,19 +217,28 @@ export class OpenRouterImageGenerator implements ImageGenerator {
 
   constructor(private readonly options: OpenRouterImageGeneratorOptions) {
     this.model = options.model || DEFAULT_IMAGE_MODEL;
-    this.protectedValues = options.apiKey.length >= 16
-      ? [options.apiKey, Buffer.from(options.apiKey).toString('base64'), Buffer.from(options.apiKey).toString('hex')]
-      : [];
+    this.protectedValues =
+      options.apiKey.length >= 16
+        ? [options.apiKey, Buffer.from(options.apiKey).toString('base64'), Buffer.from(options.apiKey).toString('hex')]
+        : [];
   }
 
-  async generate(input: ImageGenerationRequest, { signal: userSignal }: { signal: AbortSignal }): Promise<ImageGenerationResult> {
+  async generate(
+    input: ImageGenerationRequest,
+    { signal: userSignal }: { signal: AbortSignal },
+  ): Promise<ImageGenerationResult> {
     let usage = zeroUsage();
     if (userSignal.aborted) {
       throw new ImageGenerationError('Image generation was cancelled.', 'cancelled', 408, usage);
     }
     const prompt = typeof input?.prompt === 'string' ? input.prompt.trim() : '';
     if (!prompt || prompt.length > MAX_PROMPT_CHARS) {
-      throw new ImageGenerationError(`Provide an image prompt of at most ${MAX_PROMPT_CHARS} characters.`, 'invalid-input', 400, usage);
+      throw new ImageGenerationError(
+        `Provide an image prompt of at most ${MAX_PROMPT_CHARS} characters.`,
+        'invalid-input',
+        400,
+        usage,
+      );
     }
     if (input.aspectRatio !== undefined && !IMAGE_ASPECT_RATIOS.includes(input.aspectRatio)) {
       throw new ImageGenerationError('Unsupported image aspect ratio.', 'invalid-input', 400, usage);
@@ -230,17 +253,36 @@ export class OpenRouterImageGenerator implements ImageGenerator {
         ref.data.length > Math.ceil(MAX_ATTACHMENT_ANALYSIS_BYTES / 3) * 4 + 4 ||
         !/^[A-Za-z0-9+/]+={0,2}$/.test(ref.data)
       ) {
-        throw new ImageGenerationError('Reference image must be a valid PNG, JPEG, or WebP attachment.', 'invalid-input', 400, usage);
+        throw new ImageGenerationError(
+          'Reference image must be a valid PNG, JPEG, or WebP attachment.',
+          'invalid-input',
+          400,
+          usage,
+        );
       }
       const refBytes = Buffer.from(ref.data, 'base64');
-      if (!refBytes.length || refBytes.length > MAX_ATTACHMENT_ANALYSIS_BYTES || sniffImageMimeType(refBytes) !== ref.mimeType) {
-        throw new ImageGenerationError('Reference image bytes do not match a supported image format.', 'invalid-input', 400, usage);
+      if (
+        !refBytes.length ||
+        refBytes.length > MAX_ATTACHMENT_ANALYSIS_BYTES ||
+        sniffImageMimeType(refBytes) !== ref.mimeType
+      ) {
+        throw new ImageGenerationError(
+          'Reference image bytes do not match a supported image format.',
+          'invalid-input',
+          400,
+          usage,
+        );
       }
     }
 
     const hasSecret = (text: string) => this.protectedValues.some(secret => text.includes(secret));
     if (hasSecret(prompt)) {
-      throw new ImageGenerationError('This image prompt was blocked by hosted safety checks.', 'policy-blocked', 403, usage);
+      throw new ImageGenerationError(
+        'This image prompt was blocked by hosted safety checks.',
+        'policy-blocked',
+        403,
+        usage,
+      );
     }
 
     const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 90_000)]);
@@ -249,19 +291,34 @@ export class OpenRouterImageGenerator implements ImageGenerator {
       if (this.options.safety) {
         try {
           const decision = await abortable(
-            this.options.safety.check({ stage: 'input', intent: 'generate_image', content: { request: prompt }, signal }),
+            this.options.safety.check({
+              stage: 'input',
+              intent: 'generate_image',
+              content: { request: prompt },
+              signal,
+            }),
             signal,
           );
           usage = addUsage(usage, decision.usage);
           if (!decision.allowed) {
-            throw new ImageGenerationError('That image request did not pass the hosted safety policy.', 'policy-blocked', 403, usage);
+            throw new ImageGenerationError(
+              'That image request did not pass the hosted safety policy.',
+              'policy-blocked',
+              403,
+              usage,
+            );
           }
         } catch (error) {
           if (error instanceof ImageGenerationError || error instanceof EntitlementError) throw error;
           if (error instanceof SafetyClassifierError) {
             usage = addUsage(usage, error.usage);
           }
-          throw new ImageGenerationError('Safety checks are unavailable right now. Please try again.', 'unavailable', 503, usage);
+          throw new ImageGenerationError(
+            'Safety checks are unavailable right now. Please try again.',
+            'unavailable',
+            503,
+            usage,
+          );
         }
       }
 
@@ -273,7 +330,10 @@ export class OpenRouterImageGenerator implements ImageGenerator {
       const messageContent = input.referenceImage
         ? [
             { type: 'text', text: prompt },
-            { type: 'image_url', image_url: { url: `data:${input.referenceImage.mimeType};base64,${input.referenceImage.data}` } },
+            {
+              type: 'image_url',
+              image_url: { url: `data:${input.referenceImage.mimeType};base64,${input.referenceImage.data}` },
+            },
           ]
         : prompt;
 
@@ -302,9 +362,19 @@ export class OpenRouterImageGenerator implements ImageGenerator {
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
         if (response.status === 402 || response.status === 429) {
-          throw new ImageGenerationError('Image generation quota or rate limit was reached. Please try again shortly.', 'unavailable', response.status, usage);
+          throw new ImageGenerationError(
+            'Image generation quota or rate limit was reached. Please try again shortly.',
+            'unavailable',
+            response.status,
+            usage,
+          );
         }
-        throw new ImageGenerationError('The image provider could not generate an image right now.', 'unavailable', 502, usage);
+        throw new ImageGenerationError(
+          'The image provider could not generate an image right now.',
+          'unavailable',
+          502,
+          usage,
+        );
       }
 
       const body = await readBoundedJson(response, signal);
@@ -317,12 +387,19 @@ export class OpenRouterImageGenerator implements ImageGenerator {
 
       const choice = Array.isArray(body.choices) && isRecord(body.choices[0]) ? body.choices[0] : undefined;
       if (choice?.finish_reason === 'content_filter') {
-        throw new ImageGenerationError('The image request was filtered by the provider safety policy.', 'policy-blocked', 403, usage);
+        throw new ImageGenerationError(
+          'The image request was filtered by the provider safety policy.',
+          'policy-blocked',
+          403,
+          usage,
+        );
       }
       const assistantMessage = choice && isRecord(choice.message) ? choice.message : undefined;
       if (!assistantMessage || assistantMessage.refusal) {
         throw new ImageGenerationError(
-          assistantMessage?.refusal ? 'The image provider declined to generate that image.' : 'The image provider returned no image.',
+          assistantMessage?.refusal
+            ? 'The image provider declined to generate that image.'
+            : 'The image provider returned no image.',
           assistantMessage?.refusal ? 'policy-blocked' : 'unavailable',
           assistantMessage?.refusal ? 403 : 502,
           usage,
@@ -335,7 +412,12 @@ export class OpenRouterImageGenerator implements ImageGenerator {
       }
       const decoded = Buffer.from(extracted.base64, 'base64');
       if (!decoded.byteLength || decoded.byteLength > MAX_BACKGROUND_ATTACHMENT_BYTES) {
-        throw new ImageGenerationError('The generated image exceeded the supported size limit.', 'unavailable', 502, usage);
+        throw new ImageGenerationError(
+          'The generated image exceeded the supported size limit.',
+          'unavailable',
+          502,
+          usage,
+        );
       }
       const detectedMime = sniffImageMimeType(decoded);
       if (!detectedMime) {
@@ -355,7 +437,12 @@ export class OpenRouterImageGenerator implements ImageGenerator {
       if (userSignal.aborted) {
         throw new ImageGenerationError('Image generation was cancelled.', 'cancelled', 408, usage);
       }
-      throw new ImageGenerationError('Image generation could not complete. Please try again.', 'unavailable', 503, usage);
+      throw new ImageGenerationError(
+        'Image generation could not complete. Please try again.',
+        'unavailable',
+        503,
+        usage,
+      );
     }
   }
 }

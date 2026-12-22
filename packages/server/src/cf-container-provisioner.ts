@@ -1,11 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
 import { FLEET_TIERS, type FleetTierId } from '@briand/shared/fleet-tiers';
-import {
-  sha256BodyHex,
-  signSplitPlaneAssertion,
-  type GatewayToMachineClaims,
-} from '@briand/shared/split-plane-auth';
+import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 import type {
   EnsureMachineInput,
   LiveMachineInfo,
@@ -156,8 +152,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       ownerDidHash?: string;
     };
     const resolvedHash = wakeJson.ownerDidHash ?? ownerHash;
-    const internalUrl =
-      wakeJson.internalUrl ?? (resolvedHash ? `${this.controlUrl}/proxy/${resolvedHash}` : undefined);
+    const internalUrl = wakeJson.internalUrl ?? (resolvedHash ? `${this.controlUrl}/proxy/${resolvedHash}` : undefined);
     if (!internalUrl) {
       throw new Error(`Worker container ${machineId} did not return an internalUrl.`);
     }

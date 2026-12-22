@@ -1,7 +1,4 @@
-import {
-  fromBase64Url,
-  toBase64Url,
-} from './capability-contract';
+import { fromBase64Url, toBase64Url } from './capability-contract';
 import type { FleetTierId } from './fleet-tiers';
 
 export interface GatewayToMachineClaims {
@@ -45,11 +42,7 @@ function getVerifyKey(x: string): Promise<CryptoKey> {
 
 export async function sha256BodyHex(body: string | Uint8Array | undefined): Promise<string> {
   const bytes =
-    body === undefined
-      ? new Uint8Array(0)
-      : typeof body === 'string'
-        ? new TextEncoder().encode(body)
-        : body;
+    body === undefined ? new Uint8Array(0) : typeof body === 'string' ? new TextEncoder().encode(body) : body;
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource));
   return Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
 }
@@ -60,9 +53,7 @@ export async function signSplitPlaneAssertion<T extends SplitPlaneClaims>(
   kid?: string,
 ): Promise<string> {
   const header = toBase64Url(
-    new TextEncoder().encode(
-      JSON.stringify({ alg: 'EdDSA', typ: 'enbox-split-plane+jwt', ...(kid ? { kid } : {}) }),
-    ),
+    new TextEncoder().encode(JSON.stringify({ alg: 'EdDSA', typ: 'enbox-split-plane+jwt', ...(kid ? { kid } : {}) })),
   );
   const payload = toBase64Url(new TextEncoder().encode(JSON.stringify(claims)));
   const signingInput = new TextEncoder().encode(`${header}.${payload}`);
@@ -108,12 +99,7 @@ export async function verifySplitPlaneAssertion<T extends SplitPlaneClaims>(
     }
     const verifyKey = await getVerifyKey(expectations.trustedPublicKeyJwk.x);
     const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-    const ok = await crypto.subtle.verify(
-      'Ed25519',
-      verifyKey,
-      sigBytes as BufferSource,
-      signingInput as BufferSource,
-    );
+    const ok = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, signingInput as BufferSource);
     if (!ok) {
       return { valid: false, reason: 'Split-plane cryptographic signature verification failed.' };
     }

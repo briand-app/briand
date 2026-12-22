@@ -1,11 +1,4 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  hkdfSync,
-  randomBytes,
-  randomUUID,
-} from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,7 +19,8 @@ const TAG_BYTES = 16;
 const HEADER_BYTES = MAGIC.length + SALT_BYTES + IV_BYTES + TAG_BYTES;
 export const MAX_FEEDBACK_BUNDLE_BYTES = 10 * 1024 * 1024;
 
-const SENSITIVE_FIELD_RE = /^(?:privateKey|privateKeyJwk|secret|secretKey|apiKey|api_key|password|passphrase|pin|accessToken|refreshToken|seedPhrase|recoveryPhrase)$/i;
+const SENSITIVE_FIELD_RE =
+  /^(?:privateKey|privateKeyJwk|secret|secretKey|apiKey|api_key|password|passphrase|pin|accessToken|refreshToken|seedPhrase|recoveryPhrase)$/i;
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g;
 const OPENROUTER_KEY_RE = /\bsk-or-v1-[A-Za-z0-9_-]{12,}/g;
 
@@ -69,7 +63,11 @@ export interface FeedbackStoreOptions {
 }
 
 export class FeedbackValidationError extends Error {
-  constructor(message: string, readonly status = 400, readonly code = 'INVALID_FEEDBACK') {
+  constructor(
+    message: string,
+    readonly status = 400,
+    readonly code = 'INVALID_FEEDBACK',
+  ) {
     super(message);
     this.name = 'FeedbackValidationError';
   }
@@ -126,13 +124,17 @@ function validateBundleInput(raw: unknown): SharedFeedbackBundle {
     apps: Boolean(raw.includedSections.apps),
     memoriesAndReceipts: Boolean(raw.includedSections.memoriesAndReceipts),
   };
-  const feedbackId = typeof raw.feedbackId === 'string' && /^[A-Za-z0-9_-]{4,96}$/.test(raw.feedbackId)
-    ? raw.feedbackId
-    : `fb-${randomUUID()}`;
+  const feedbackId =
+    typeof raw.feedbackId === 'string' && /^[A-Za-z0-9_-]{4,96}$/.test(raw.feedbackId)
+      ? raw.feedbackId
+      : `fb-${randomUUID()}`;
   const rawSummary = isRecord(raw.summary) ? raw.summary : {};
-  const countNum = (val: unknown) => (typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0);
+  const countNum = (val: unknown) =>
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
   const summary: FeedbackBundleSummary = {
-    ...(typeof rawSummary.conversationTitle === 'string' ? { conversationTitle: rawSummary.conversationTitle.slice(0, 200) } : {}),
+    ...(typeof rawSummary.conversationTitle === 'string'
+      ? { conversationTitle: rawSummary.conversationTitle.slice(0, 200) }
+      : {}),
     messageCount: countNum(rawSummary.messageCount),
     traceCount: countNum(rawSummary.traceCount),
     appCount: countNum(rawSummary.appCount),
@@ -338,17 +340,17 @@ export class FeedbackStore {
     }
   }
 
-  async save(accountId: string, rawBundle: unknown): Promise<{
+  async save(
+    accountId: string,
+    rawBundle: unknown,
+  ): Promise<{
     submissionId: string;
     feedbackId: string;
     createdAt: string;
     bytes: number;
   }> {
     const validated = validateBundleInput(rawBundle);
-    const sanitized = redactValue(
-      { ...validated, ownerDid: accountId },
-      this.expandedSecrets,
-    ) as SharedFeedbackBundle;
+    const sanitized = redactValue({ ...validated, ownerDid: accountId }, this.expandedSecrets) as SharedFeedbackBundle;
     const jsonText = JSON.stringify(sanitized);
     const uncompressedBytes = Buffer.byteLength(jsonText, 'utf8');
     if (uncompressedBytes > MAX_FEEDBACK_BUNDLE_BYTES) {
@@ -359,8 +361,12 @@ export class FeedbackStore {
     const bundleDigest = createHash('sha256').update(jsonText).digest('hex');
     const createdAt = new Date().toISOString();
     const convId =
-      (isRecord(sanitized.conversation) && typeof sanitized.conversation.id === 'string' && sanitized.conversation.id) ||
-      (Array.isArray(sanitized.messages) && isRecord(sanitized.messages[0]) && typeof sanitized.messages[0].conversationId === 'string'
+      (isRecord(sanitized.conversation) &&
+        typeof sanitized.conversation.id === 'string' &&
+        sanitized.conversation.id) ||
+      (Array.isArray(sanitized.messages) &&
+      isRecord(sanitized.messages[0]) &&
+      typeof sanitized.messages[0].conversationId === 'string'
         ? sanitized.messages[0].conversationId
         : null);
     const convTitle =
@@ -371,31 +377,33 @@ export class FeedbackStore {
 
     await this.putBlob(id, envelope);
     try {
-      this.db.prepare(`
+      this.db
+        .prepare(`
         INSERT INTO feedback_submissions (
           id, feedback_id, account_id, rating, note, conversation_id, conversation_title,
           target_message_id, target_trace_id, briand_version, message_count, trace_count, app_count,
           uncompressed_bytes, stored_bytes, bundle_digest, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        id,
-        sanitized.feedbackId,
-        accountId,
-        sanitized.rating,
-        sanitized.note ?? null,
-        convId,
-        convTitle,
-        sanitized.targetMessageId ?? null,
-        sanitized.targetTraceId ?? null,
-        sanitized.briandVersion ?? null,
-        Array.isArray(sanitized.messages) ? sanitized.messages.length : sanitized.summary.messageCount,
-        Array.isArray(sanitized.traces) ? sanitized.traces.length : sanitized.summary.traceCount,
-        Array.isArray(sanitized.apps) ? sanitized.apps.length : sanitized.summary.appCount,
-        uncompressedBytes,
-        envelope.byteLength,
-        bundleDigest,
-        createdAt,
-      );
+      `)
+        .run(
+          id,
+          sanitized.feedbackId,
+          accountId,
+          sanitized.rating,
+          sanitized.note ?? null,
+          convId,
+          convTitle,
+          sanitized.targetMessageId ?? null,
+          sanitized.targetTraceId ?? null,
+          sanitized.briandVersion ?? null,
+          Array.isArray(sanitized.messages) ? sanitized.messages.length : sanitized.summary.messageCount,
+          Array.isArray(sanitized.traces) ? sanitized.traces.length : sanitized.summary.traceCount,
+          Array.isArray(sanitized.apps) ? sanitized.apps.length : sanitized.summary.appCount,
+          uncompressedBytes,
+          envelope.byteLength,
+          bundleDigest,
+          createdAt,
+        );
     } catch (err) {
       await this.deleteBlob(id);
       throw err;
@@ -425,13 +433,10 @@ export class FeedbackStore {
     return counts;
   }
 
-  list(filters: {
-    accountId?: string;
-    rating?: FeedbackRating;
-    q?: string;
-    limit?: number;
-    offset?: number;
-  } = {}): { submissions: FeedbackSummaryDto[]; total: number } {
+  list(filters: { accountId?: string; rating?: FeedbackRating; q?: string; limit?: number; offset?: number } = {}): {
+    submissions: FeedbackSummaryDto[];
+    total: number;
+  } {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (filters.accountId) {
@@ -443,14 +448,18 @@ export class FeedbackStore {
       params.push(filters.rating);
     }
     if (filters.q) {
-      clauses.push('(LOWER(COALESCE(conversation_title, \'\')) LIKE ? OR LOWER(COALESCE(note, \'\')) LIKE ? OR LOWER(account_id) LIKE ? OR LOWER(id) LIKE ? OR LOWER(COALESCE(target_trace_id, \'\')) LIKE ?)');
+      clauses.push(
+        "(LOWER(COALESCE(conversation_title, '')) LIKE ? OR LOWER(COALESCE(note, '')) LIKE ? OR LOWER(account_id) LIKE ? OR LOWER(id) LIKE ? OR LOWER(COALESCE(target_trace_id, '')) LIKE ?)",
+      );
       const pat = `%${filters.q.toLowerCase()}%`;
       params.push(pat, pat, pat, pat, pat);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(200, Math.floor(filters.limit ?? 50)));
     const offset = Math.max(0, Math.floor(filters.offset ?? 0));
-    const totalRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM feedback_submissions ${where}`).get(...params) as { cnt: number };
+    const totalRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM feedback_submissions ${where}`).get(...params) as {
+      cnt: number;
+    };
     const rows = this.db
       .prepare(`SELECT * FROM feedback_submissions ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as Array<Record<string, unknown>>;
@@ -462,7 +471,9 @@ export class FeedbackStore {
 
   async get(id: string): Promise<{ summary: FeedbackSummaryDto; bundle: SharedFeedbackBundle } | undefined> {
     if (!/^fb-[A-Za-z0-9-]{4,80}$/.test(id)) return undefined;
-    const row = this.db.prepare('SELECT * FROM feedback_submissions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    const row = this.db.prepare('SELECT * FROM feedback_submissions WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
     if (!row) return undefined;
     const envelope = await this.getBlob(id);
     if (!envelope) return undefined;

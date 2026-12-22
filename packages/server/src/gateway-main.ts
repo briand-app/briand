@@ -119,7 +119,9 @@ export function assertProductionGatewayConfig(cfg: GatewayConfig, env: NodeJS.Pr
     throw new Error('Production requires ENBOX_OAUTH_MASTER_KEY of at least 32 bytes.');
   }
   if (!cfg.cfWorkersControlUrl) {
-    throw new Error('Production requires BRIAND_CF_WORKERS_URL for isolated worker containers. In-process workers are supported only in local development.');
+    throw new Error(
+      'Production requires BRIAND_CF_WORKERS_URL for isolated worker containers. In-process workers are supported only in local development.',
+    );
   }
 }
 
@@ -233,9 +235,7 @@ export async function startGateway(
       )
     : undefined;
   const searchFallbackModel =
-    cfg.models.webSearch === 'deepseek/deepseek-v4.1-flash-1017'
-      ? undefined
-      : 'deepseek/deepseek-v4.1-flash-1017';
+    cfg.models.webSearch === 'deepseek/deepseek-v4.1-flash-1017' ? undefined : 'deepseek/deepseek-v4.1-flash-1017';
   const search =
     cfg.apiKey && cfg.webSearch
       ? new OpenRouterWebSearch({
@@ -315,7 +315,10 @@ export async function startGateway(
       secretKey: cfg.oauthMasterKey,
       context: 'briand-gateway-state-v1',
       initialEtag: deps.initialStateEtag,
-      onError: err => console.warn(JSON.stringify({ event: 'gateway_state_sync_failed', error: err instanceof Error ? err.message : 'unknown' })),
+      onError: err =>
+        console.warn(
+          JSON.stringify({ event: 'gateway_state_sync_failed', error: err instanceof Error ? err.message : 'unknown' }),
+        ),
     });
     stateSync.start();
   }
@@ -359,7 +362,9 @@ export async function startGateway(
     masterSecret: cfg.oauthMasterKey || cfg.adminToken || cfg.apiKey,
     protectedValues,
     ...(cfg.stateSyncUrl ? { blobBaseUrl: new URL('/feedback', cfg.stateSyncUrl).href } : {}),
-    ...(!cfg.stateSyncUrl && cfg.feedbackDatabase !== ':memory:' ? { localBlobDir: resolve(dirname(cfg.feedbackDatabase), 'feedback-blobs') } : {}),
+    ...(!cfg.stateSyncUrl && cfg.feedbackDatabase !== ':memory:'
+      ? { localBlobDir: resolve(dirname(cfg.feedbackDatabase), 'feedback-blobs') }
+      : {}),
     ...(deps.fetch ? { fetchImpl: deps.fetch } : {}),
     onStateDirty: () => stateSync?.markDirty(),
     onStateFlush: () => (stateSync ? stateSync.flushNow() : Promise.resolve()),
@@ -492,25 +497,36 @@ export async function startGateway(
       ? Math.max(2_000, Math.min(40_000, Number.isFinite(rawDrain) ? rawDrain : 25_000))
       : 200_000;
     const idleTimeoutMs = isCloudflareRuntime ? 5_000 : 10_000;
-    return closing ??= shutdownServer(server, app.locals.waitForIdle, async () => {
-      stateSync?.stop();
-      app.locals.closeInference();
-      await coordinator.close();
-      appPublisher?.close?.();
-      await usageMeter.close();
-      oauthIssuer.close();
-      feedbackStore.close();
-      fleetLedger.close();
-      usageLedger.close();
-      entitlementLedger.close();
-      if (stateSync) {
-        try {
-          await stateSync.flushNow();
-        } catch (err) {
-          console.warn(JSON.stringify({ event: 'gateway_state_flush_failed', error: err instanceof Error ? err.message : 'unknown' }));
+    return (closing ??= shutdownServer(
+      server,
+      app.locals.waitForIdle,
+      async () => {
+        stateSync?.stop();
+        app.locals.closeInference();
+        await coordinator.close();
+        appPublisher?.close?.();
+        await usageMeter.close();
+        oauthIssuer.close();
+        feedbackStore.close();
+        fleetLedger.close();
+        usageLedger.close();
+        entitlementLedger.close();
+        if (stateSync) {
+          try {
+            await stateSync.flushNow();
+          } catch (err) {
+            console.warn(
+              JSON.stringify({
+                event: 'gateway_state_flush_failed',
+                error: err instanceof Error ? err.message : 'unknown',
+              }),
+            );
+          }
         }
-      }
-    }, drainTimeoutMs, idleTimeoutMs);
+      },
+      drainTimeoutMs,
+      idleTimeoutMs,
+    ));
   };
 
   return { server, baseUrl, coordinator, fleetLedger, reconciledAccounts, close };

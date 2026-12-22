@@ -124,8 +124,19 @@ async function createTestMint() {
 
     if (url.endsWith('/v1/invites/info')) {
       const entry = invites.get(body.inviteCode);
-      if (!entry) return new Response(JSON.stringify({ valid: false, credits: 0, remainingUses: 0, expiresAt: null }), { status: 200 });
-      return new Response(JSON.stringify({ valid: entry.remainingUses > 0, credits: entry.credits, remainingUses: entry.remainingUses, expiresAt: null }), { status: 200 });
+      if (!entry)
+        return new Response(JSON.stringify({ valid: false, credits: 0, remainingUses: 0, expiresAt: null }), {
+          status: 200,
+        });
+      return new Response(
+        JSON.stringify({
+          valid: entry.remainingUses > 0,
+          credits: entry.credits,
+          remainingUses: entry.remainingUses,
+          expiresAt: null,
+        }),
+        { status: 200 },
+      );
     }
 
     if (url.endsWith('/v1/invites/redeem')) {
@@ -415,7 +426,10 @@ describe('src/mint-client blind invite redemption & allocation', () => {
         const parsed = new URL(url);
         if (parsed.pathname === '/api/onboarding/storage-handoff' && init?.method === 'POST') {
           const created = store.create(JSON.parse(String(init.body)));
-          return new Response(JSON.stringify(created), { status: 201, headers: { 'Content-Type': 'application/json' } });
+          return new Response(JSON.stringify(created), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
         const match = parsed.pathname.match(/^\/api\/onboarding\/storage-handoff\/([^/]+)$/);
         if (match && init?.method === 'DELETE') {
@@ -474,7 +488,10 @@ describe('src/mint-client blind invite redemption & allocation', () => {
         const parsed = new URL(url);
         if (parsed.pathname === '/api/onboarding/storage-handoff' && init?.method === 'POST') {
           const created = store.create(JSON.parse(String(init.body)));
-          return new Response(JSON.stringify(created), { status: 201, headers: { 'Content-Type': 'application/json' } });
+          return new Response(JSON.stringify(created), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
         const match = parsed.pathname.match(/^\/api\/onboarding\/storage-handoff\/([^/]+)$/);
         if (match && init?.method === 'DELETE') {
@@ -521,7 +538,10 @@ describe('src/mint-client blind invite redemption & allocation', () => {
         const parsed = new URL(url);
         if (parsed.pathname === '/api/onboarding/storage-handoff' && init?.method === 'POST') {
           const created = store.create(JSON.parse(String(init.body)));
-          return new Response(JSON.stringify(created), { status: 201, headers: { 'Content-Type': 'application/json' } });
+          return new Response(JSON.stringify(created), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
         const match = parsed.pathname.match(/^\/api\/onboarding\/storage-handoff\/([^/]+)$/);
         if (match && init?.method === 'DELETE') {
@@ -657,7 +677,10 @@ describe('src/mint-client blind invite redemption & allocation', () => {
             fetchFn: mint.fetchFn,
             storage,
             redeemOnGateway: async () => {
-              const err = Object.assign(new Error('Blind token has already been redeemed.'), { status: 409, code: 'TOKEN_ALREADY_SPENT' });
+              const err = Object.assign(new Error('Blind token has already been redeemed.'), {
+                status: 409,
+                code: 'TOKEN_ALREADY_SPENT',
+              });
               throw err;
             },
           }),
@@ -683,7 +706,10 @@ describe('src/mint-client blind invite redemption & allocation', () => {
         const parsed = new URL(url);
         if (parsed.pathname === '/api/onboarding/storage-handoff' && init?.method === 'POST') {
           const created = store.create(JSON.parse(String(init.body)));
-          return new Response(JSON.stringify(created), { status: 201, headers: { 'Content-Type': 'application/json' } });
+          return new Response(JSON.stringify(created), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
         const match = parsed.pathname.match(/^\/api\/onboarding\/storage-handoff\/([^/]+)$/);
         if (match && init?.method === 'DELETE') {
@@ -718,14 +744,22 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(hasUnresolvedOnboardingHandoff(storage), true);
 
     // Transient network failure retains handoff + split and binds owner A
-    const rNet = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:ownerA', storage, fetchFn: routedFetch });
+    const rNet = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:ownerA',
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(rNet.reclaim.unresolved, true);
     assert.equal(hasOnboardingStorageSplit(storage), true);
     assert.equal(hasUnresolvedOnboardingHandoff(storage), true);
 
     // Missing gateway entry (found: false) also stays unresolved and never puts tokens back in pool
     deleteBehavior = 'missing';
-    const rMissing = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:ownerA', storage, fetchFn: routedFetch });
+    const rMissing = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:ownerA',
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(rMissing.reclaim.unresolved, true);
     assert.equal(rMissing.reclaim.reclaimed, false);
     assert.equal(getOnboardingMintTokens(storage).length, 0);
@@ -733,13 +767,21 @@ describe('src/mint-client blind invite redemption & allocation', () => {
 
     // Different wallet B cannot adopt owner A's unresolved attempt
     deleteBehavior = 'ok';
-    const rOther = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:ownerB', storage, fetchFn: routedFetch });
+    const rOther = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:ownerB',
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(rOther.reclaim.unresolved, true);
     assert.equal(rOther.migratedCount, 0);
     assert.equal(getSavedMintChangeCredits('did:dht:ownerB', mint.config, storage), 0);
 
     // Original owner A reconciles and reclaims the 2 credits cleanly into owner A's saved change
-    const rOk = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:ownerA', storage, fetchFn: routedFetch });
+    const rOk = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:ownerA',
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(rOk.reclaim.reclaimed, true);
     assert.equal(rOk.reclaim.unresolved, false);
     assert.equal(rOk.reclaim.restoredCredits, 2);
@@ -790,7 +832,11 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 84);
 
     // 2. Wallet A connects; first reclaim returns 503 -> A receives 84cr, 20cr split/handoff bound to A
-    const aFirst = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage, fetchFn: routedFetch });
+    const aFirst = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:walletA',
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(aFirst.reclaim.unresolved, true);
     assert.equal(aFirst.reclaim.ownerMismatch, undefined);
     assert.equal(getSavedMintChangeCredits('did:dht:walletA', mint.config, storage), 84);
@@ -802,7 +848,11 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     const anonReclaim = await reclaimUnusedOnboardingStorageSplit({ storage, fetchFn: routedFetch });
     assert.equal(anonReclaim.reclaimed, false);
     assert.equal(anonReclaim.ownerMismatch, true);
-    assert.equal(getOnboardingMintTokens(storage).length, 0, 'Anonymous reclaim must never return bound split to shared pool');
+    assert.equal(
+      getOnboardingMintTokens(storage).length,
+      0,
+      'Anonymous reclaim must never return bound split to shared pool',
+    );
 
     //    - prepareOnboardingStorageHandoff MUST NOT hand A's bound split to another anonymous connect!
     const bPrepare = await prepareOnboardingStorageHandoff({
@@ -814,13 +864,21 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(bPrepare, null, 'Must never prepare a handoff from another wallet’s bound split');
 
     //    - Wallet B reconciles on connect -> B receives 0 credits, A's bound split untouched
-    const bConnect = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletB', storage, fetchFn: routedFetch });
+    const bConnect = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:walletB',
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(bConnect.reclaim.ownerMismatch, true);
     assert.equal(bConnect.migratedCount, 0);
     assert.equal(getSavedMintChangeCredits('did:dht:walletB', mint.config, storage), 0);
 
     // 4. Wallet A returns -> unused 20cr split is restored directly to A (84 + 20 = 104cr), once!
-    const aReturn = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage, fetchFn: routedFetch });
+    const aReturn = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:walletA',
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(aReturn.reclaim.reclaimed, true);
     assert.equal(aReturn.reclaim.restoredCredits, 20);
     assert.equal(getSavedMintChangeCredits('did:dht:walletA', mint.config, storage), 104);
@@ -828,7 +886,11 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(getOnboardingMintTokens(storage).length, 0);
 
     // Second reconcile for A does not double-restore
-    const aAgain = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage, fetchFn: routedFetch });
+    const aAgain = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:walletA',
+      storage,
+      fetchFn: routedFetch,
+    });
     assert.equal(aAgain.reclaim.reclaimed, false);
     assert.equal(getSavedMintChangeCredits('did:dht:walletA', mint.config, storage), 104);
 
@@ -859,9 +921,17 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       storage: storage2,
       fetchFn: routedFetch2,
     });
-    await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage: storage2, fetchFn: routedFetch2 });
+    await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:walletA',
+      storage: storage2,
+      fetchFn: routedFetch2,
+    });
     failDelete = false;
-    const aClaimed = await reconcileAndMigrateOnboardingTokens({ ownerDid: 'did:dht:walletA', storage: storage2, fetchFn: routedFetch2 });
+    const aClaimed = await reconcileAndMigrateOnboardingTokens({
+      ownerDid: 'did:dht:walletA',
+      storage: storage2,
+      fetchFn: routedFetch2,
+    });
     assert.equal(aClaimed.reclaim.claimed, true);
     assert.equal(aClaimed.reclaim.reclaimed, false);
     assert.equal(aClaimed.reclaim.restoredCredits, 0);
@@ -874,8 +944,13 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       mode: 'starter',
       mintUrl: 'https://mint.example.test',
       storage: createMemoryStorage(),
-      fetchFn: async () => { mintConfigCalls += 1; throw new Error('Should not call Mint'); },
-      redeemOnGateway: async () => { throw new Error('Should not call gateway'); },
+      fetchFn: async () => {
+        mintConfigCalls += 1;
+        throw new Error('Should not call Mint');
+      },
+      redeemOnGateway: async () => {
+        throw new Error('Should not call gateway');
+      },
     });
     assert.equal(emptyNoOp.applied, false);
     assert.equal(mintConfigCalls, 0);
@@ -971,9 +1046,13 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       let failDelete = true;
       let pauseExchange = order === 'exchange-first';
       let exchangeEntered!: () => void;
-      const exchangeEnteredPromise = new Promise<void>(resolve => { exchangeEntered = resolve; });
+      const exchangeEnteredPromise = new Promise<void>(resolve => {
+        exchangeEntered = resolve;
+      });
       let releaseExchange!: () => void;
-      const releaseExchangePromise = new Promise<void>(resolve => { releaseExchange = resolve; });
+      const releaseExchangePromise = new Promise<void>(resolve => {
+        releaseExchange = resolve;
+      });
 
       try {
         const routedFetch: typeof fetch = async (input, init) => {
@@ -1036,7 +1115,11 @@ describe('src/mint-client blind invite redemption & allocation', () => {
           exchangeResult = exRes;
           assert.equal(recRes.reclaim.reclaimed, true);
           assert.equal(recRes.reclaim.restoredCredits, 20);
-          assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 20, '20 reclaimed credits must survive overlapping 84cr exchange');
+          assert.equal(
+            getSavedMintChangeCredits(ownerDid, mint.config, storage),
+            20,
+            '20 reclaimed credits must survive overlapping 84cr exchange',
+          );
         } else if (order === 'reconcile-first') {
           const recPromise = reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
           const exPromise = redeemInviteForBriand({
@@ -1069,11 +1152,14 @@ describe('src/mint-client blind invite redemption & allocation', () => {
         }
 
         // Total accounting: applied credits + remaining change + claimed split === 104
-        const appliedCredits =
-          (exchangeResult.vmDaysAdded > 0 ? 4 : 0) + Math.round(exchangeResult.llmUsdAdded * 4);
+        const appliedCredits = (exchangeResult.vmDaysAdded > 0 ? 4 : 0) + Math.round(exchangeResult.llmUsdAdded * 4);
         const remainingChange = getSavedMintChangeCredits(ownerDid, mint.config, storage);
         const claimedSplitCredits = order === 'claimed-split' ? 20 : 0;
-        assert.equal(appliedCredits + remainingChange + claimedSplitCredits, 104, `Total credit conservation failed for ${order}`);
+        assert.equal(
+          appliedCredits + remainingChange + claimedSplitCredits,
+          104,
+          `Total credit conservation failed for ${order}`,
+        );
         assert.equal(hasOnboardingStorageSplit(storage), false);
         assert.equal(hasUnresolvedOnboardingHandoff(storage, ownerDid), false);
 
@@ -1103,9 +1189,13 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     let exchangeHoldingOwnerLock = false;
     let pauseExchange = true;
     let exchangeEntered!: () => void;
-    const exchangeEnteredPromise = new Promise<void>(resolve => { exchangeEntered = resolve; });
+    const exchangeEnteredPromise = new Promise<void>(resolve => {
+      exchangeEntered = resolve;
+    });
     let releaseExchange!: () => void;
-    const releaseExchangePromise = new Promise<void>(resolve => { releaseExchange = resolve; });
+    const releaseExchangePromise = new Promise<void>(resolve => {
+      releaseExchange = resolve;
+    });
 
     try {
       const routedFetch: typeof fetch = async (input, init) => {
@@ -1168,7 +1258,11 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       await exchangeEnteredPromise;
       const recLostPromise = reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn: routedFetch });
       await new Promise(resolve => setTimeout(resolve, 25));
-      assert.equal(deleteStartedWhileExchangeHeld, false, 'Reclaim must acquire owner lock BEFORE sending remote DELETE');
+      assert.equal(
+        deleteStartedWhileExchangeHeld,
+        false,
+        'Reclaim must acquire owner lock BEFORE sending remote DELETE',
+      );
       releaseExchange();
       const [exRes, recLost] = await Promise.all([exPromise, recLostPromise]);
       assert.equal(exRes.applied, true);
@@ -1193,7 +1287,9 @@ describe('src/mint-client blind invite redemption & allocation', () => {
             mintUrl: 'https://mint.example.test',
             storage,
             fetchFn: routedFetch,
-            redeemOnGateway: async () => { throw gatewayError; },
+            redeemOnGateway: async () => {
+              throw gatewayError;
+            },
           }),
         /temporary 503/,
       );
@@ -1208,9 +1304,12 @@ describe('src/mint-client blind invite redemption & allocation', () => {
             ownerDid,
             storage,
             now: () => Date.now(),
-            redeemOnGateway: async () => { throw unknownKeyErr; },
+            redeemOnGateway: async () => {
+              throw unknownKeyErr;
+            },
           }),
-        (err: unknown) => !(err instanceof PendingCreditsExpiredError) && (err as { code?: string })?.code === 'UNKNOWN_KEY_ID',
+        (err: unknown) =>
+          !(err instanceof PendingCreditsExpiredError) && (err as { code?: string })?.code === 'UNKNOWN_KEY_ID',
       );
       assert.equal(getPendingBriandTokens(ownerDid, storage).length > 0, true);
 
@@ -1222,7 +1321,9 @@ describe('src/mint-client blind invite redemption & allocation', () => {
             ownerDid,
             storage,
             now: () => Date.now() + 45 * 86_400_000,
-            redeemOnGateway: async () => { throw unknownKeyErr; },
+            redeemOnGateway: async () => {
+              throw unknownKeyErr;
+            },
           }),
         (err: unknown) => {
           assert.ok(err instanceof PendingCreditsExpiredError);

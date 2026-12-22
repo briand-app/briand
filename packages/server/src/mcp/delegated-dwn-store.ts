@@ -4,7 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { Enbox } from '@enbox/api';
-import { DwnInterface, EnboxUserAgent, HdIdentityVault, InMemorySecretStore, ensureDelegateX25519PrivateKey } from '@enbox/agent';
+import {
+  DwnInterface,
+  EnboxUserAgent,
+  HdIdentityVault,
+  InMemorySecretStore,
+  ensureDelegateX25519PrivateKey,
+} from '@enbox/agent';
 import { AuthManager, MemoryStorage, type ConnectHandler, type ModulePermissionRequest } from '@enbox/auth';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetworkConfig } from '@enbox/dids';
@@ -23,7 +29,13 @@ import {
   type McpProfileLink,
 } from '@briand/shared/profile-identity';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
-import { isRecord, canonicalJson, orderBySchema, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import {
+  isRecord,
+  canonicalJson,
+  orderBySchema,
+  protocolPaths,
+  type ProtocolBundle,
+} from '@briand/shared/record-schema';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import {
   compareRecordsByTemporalSort,
@@ -35,7 +47,11 @@ import {
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../protocols.js';
-import type { BackgroundDataOperation, BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
+import type {
+  BackgroundDataOperation,
+  BackgroundDataRecord,
+  BackgroundDataResult,
+} from '@briand/shared/background-data';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../dwn-endpoints.js';
 import { PublicDwnRpcClient } from '../dwn-rpc-client.js';
 import type { SealedDelegatePayload, WorkloadKeySealer } from '../wallet-oauth/workload-sealer.js';
@@ -162,16 +178,13 @@ export class PersistentMcpStagingStore {
   private readonly handleSecret: Buffer;
   private readonly onStateDirty?: () => void;
 
-
   constructor(
     private readonly db: DatabaseSync,
     private readonly now: () => number = Date.now,
     options: { onStateDirty?: () => void; handleSecret?: string | Uint8Array } = {},
   ) {
     this.onStateDirty = options.onStateDirty;
-    this.handleSecret = options.handleSecret
-      ? Buffer.from(options.handleSecret)
-      : randomBytes(32);
+    this.handleSecret = options.handleSecret ? Buffer.from(options.handleSecret) : randomBytes(32);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mcp_memory_proposals (
         proposal_id TEXT PRIMARY KEY,
@@ -451,11 +464,7 @@ export class PersistentMcpStagingStore {
     `);
   }
 
-  putSearchHandle(input: {
-    ownerDid: string;
-    connectorEntryId: string;
-    target: SearchRecordHandleTarget;
-  }): string {
+  putSearchHandle(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string {
     const normalized = normalizeSearchHandleTarget(input.target);
     if (!normalized) throw new Error('Invalid search handle target.');
     const handle = computeSearchHandle(this.handleSecret, input.ownerDid, input.connectorEntryId, normalized);
@@ -480,11 +489,9 @@ export class PersistentMcpStagingStore {
     connectorEntryId: string;
     handle: string;
   }): SearchRecordHandleTarget | undefined {
-    const row = this.selectSearchHandleStmt.get(
-      input.ownerDid,
-      input.connectorEntryId,
-      input.handle.trim(),
-    ) as { target_json?: string } | undefined;
+    const row = this.selectSearchHandleStmt.get(input.ownerDid, input.connectorEntryId, input.handle.trim()) as
+      | { target_json?: string }
+      | undefined;
     if (!row?.target_json) return undefined;
     try {
       return normalizeSearchHandleTarget(JSON.parse(row.target_json));
@@ -522,21 +529,23 @@ export class PersistentMcpStagingStore {
     });
   }
 
-  getInputContinuation(continuationKey: string): {
-    continuationKey: string;
-    ownerDid: string;
-    actorSpiffeId: string;
-    grantGeneration: number;
-    toolName: string;
-    inputDigest: string;
-    jobId: string;
-    decisionType: string;
-    decisionRound: string;
-    status: 'pending' | 'accepted' | 'declined' | 'cancelled';
-    outcome?: Record<string, unknown>;
-    createdAt: string;
-    updatedAt: string;
-  } | undefined {
+  getInputContinuation(continuationKey: string):
+    | {
+        continuationKey: string;
+        ownerDid: string;
+        actorSpiffeId: string;
+        grantGeneration: number;
+        toolName: string;
+        inputDigest: string;
+        jobId: string;
+        decisionType: string;
+        decisionRound: string;
+        status: 'pending' | 'accepted' | 'declined' | 'cancelled';
+        outcome?: Record<string, unknown>;
+        createdAt: string;
+        updatedAt: string;
+      }
+    | undefined {
     const row = this.selectContinuationStmt.get(continuationKey) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     return {
@@ -576,7 +585,11 @@ export class PersistentMcpStagingStore {
       this.db.exec('COMMIT');
       return value;
     } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* ignore */
+      }
       throw error;
     }
   }
@@ -605,7 +618,9 @@ export class PersistentMcpStagingStore {
         }
         return {
           conflict: false,
-          ...(existing.result_json ? { existingResult: JSON.parse(existing.result_json) as Record<string, unknown> } : {}),
+          ...(existing.result_json
+            ? { existingResult: JSON.parse(existing.result_json) as Record<string, unknown> }
+            : {}),
         };
       }
       if (input.result !== undefined) {
@@ -635,9 +650,7 @@ export class PersistentMcpStagingStore {
       ...(typeof row.committed_record_id === 'string' && row.committed_record_id
         ? { committedRecordId: row.committed_record_id }
         : {}),
-      ...(typeof row.verdict_at === 'string' && row.verdict_at
-        ? { verdictAt: row.verdict_at }
-        : {}),
+      ...(typeof row.verdict_at === 'string' && row.verdict_at ? { verdictAt: row.verdict_at } : {}),
       memory: JSON.parse(String(row.memory_json)) as MemoryRecord,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
@@ -658,9 +671,7 @@ export class PersistentMcpStagingStore {
       ...(typeof row.committed_record_id === 'string' && row.committed_record_id
         ? { committedRecordId: row.committed_record_id }
         : {}),
-      ...(typeof row.verdict_at === 'string' && row.verdict_at
-        ? { verdictAt: row.verdict_at }
-        : {}),
+      ...(typeof row.verdict_at === 'string' && row.verdict_at ? { verdictAt: row.verdict_at } : {}),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -692,11 +703,9 @@ export class PersistentMcpStagingStore {
     const generation = input.grantGeneration ?? 0;
 
     const outcome = this.runTx(() => {
-      const existingRow = this.selectProposalByKeyStmt.get(
-        input.ownerDid,
-        input.actorSpiffeId,
-        input.idempotencyKey,
-      ) as Record<string, unknown> | undefined;
+      const existingRow = this.selectProposalByKeyStmt.get(input.ownerDid, input.actorSpiffeId, input.idempotencyKey) as
+        | Record<string, unknown>
+        | undefined;
       if (existingRow) {
         const storedDigest = typeof existingRow.payload_digest === 'string' ? existingRow.payload_digest : '';
         const storedGen = Number(existingRow.grant_generation ?? 0);
@@ -785,10 +794,7 @@ export class PersistentMcpStagingStore {
     return this.mapProposalRow(row);
   }
 
-  listProposalsForOwner(
-    ownerDid: string,
-    options: { status?: StagedVerdictStatus } = {},
-  ): StagedMemoryProposal[] {
+  listProposalsForOwner(ownerDid: string, options: { status?: StagedVerdictStatus } = {}): StagedMemoryProposal[] {
     const rows = this.listProposalsStmt.all(ownerDid) as Array<Record<string, unknown>>;
     const mapped = rows.map(r => this.mapProposalRow(r));
     return options.status ? mapped.filter(p => p.status === options.status) : mapped;
@@ -821,10 +827,7 @@ export class PersistentMcpStagingStore {
       input.proposalId,
     );
     this.changes.emit(input.ownerDid);
-    const nextRow = this.selectProposalByIdStmt.get(input.ownerDid, input.proposalId) as Record<
-      string,
-      unknown
-    >;
+    const nextRow = this.selectProposalByIdStmt.get(input.ownerDid, input.proposalId) as Record<string, unknown>;
     return this.mapProposalRow(nextRow);
   }
 
@@ -847,11 +850,9 @@ export class PersistentMcpStagingStore {
     const generation = input.grantGeneration ?? 0;
 
     const outcome = this.runTx(() => {
-      const existingRow = this.selectDraftByKeyStmt.get(
-        input.ownerDid,
-        input.actorSpiffeId,
-        input.idempotencyKey,
-      ) as Record<string, unknown> | undefined;
+      const existingRow = this.selectDraftByKeyStmt.get(input.ownerDid, input.actorSpiffeId, input.idempotencyKey) as
+        | Record<string, unknown>
+        | undefined;
       if (existingRow) {
         const storedDigest = typeof existingRow.payload_digest === 'string' ? existingRow.payload_digest : '';
         const storedGen = Number(existingRow.grant_generation ?? 0);
@@ -905,10 +906,7 @@ export class PersistentMcpStagingStore {
     return outcome;
   }
 
-  listDraftsForOwner(
-    ownerDid: string,
-    options: { status?: StagedVerdictStatus } = {},
-  ): StagedPreparedDraft[] {
+  listDraftsForOwner(ownerDid: string, options: { status?: StagedVerdictStatus } = {}): StagedPreparedDraft[] {
     const rows = this.listDraftsStmt.all(ownerDid) as Array<Record<string, unknown>>;
     const mapped = rows.map(r => this.mapDraftRow(r));
     return options.status ? mapped.filter(d => d.status === options.status) : mapped;
@@ -920,9 +918,7 @@ export class PersistentMcpStagingStore {
     verdict: 'confirmed' | 'dismissed';
     committedRecordId?: string;
   }): StagedPreparedDraft | undefined {
-    const row = this.selectDraftByIdStmt.get(input.ownerDid, input.draftId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.selectDraftByIdStmt.get(input.ownerDid, input.draftId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     const current = this.mapDraftRow(row);
     const nowIso = new Date(this.now()).toISOString();
@@ -935,17 +931,11 @@ export class PersistentMcpStagingStore {
       input.draftId,
     );
     this.changes.emit(input.ownerDid);
-    const nextRow = this.selectDraftByIdStmt.get(input.ownerDid, input.draftId) as Record<
-      string,
-      unknown
-    >;
+    const nextRow = this.selectDraftByIdStmt.get(input.ownerDid, input.draftId) as Record<string, unknown>;
     return this.mapDraftRow(nextRow);
   }
 
-  private recordObservationInTx(
-    ts: number,
-    options: { markReset?: boolean; incompleteReason?: string } = {},
-  ): void {
+  private recordObservationInTx(ts: number, options: { markReset?: boolean; incompleteReason?: string } = {}): void {
     const dayUtc = new Date(ts).toISOString().slice(0, 10);
     const dayStartMs = Date.parse(`${dayUtc}T00:00:00.000Z`);
     const reason = options.incompleteReason ?? (options.markReset ? 'state_reset' : null);
@@ -987,10 +977,7 @@ export class PersistentMcpStagingStore {
    * Records a telemetry liveness observation for the given UTC timestamp (startup, heartbeat, or traffic).
    * Marks the state dirty after commit so encrypted R2 snapshots preserve coverage windows.
    */
-  recordTelemetryObservation(
-    nowMs?: number,
-    options: { markReset?: boolean; incompleteReason?: string } = {},
-  ): void {
+  recordTelemetryObservation(nowMs?: number, options: { markReset?: boolean; incompleteReason?: string } = {}): void {
     const ts = Math.trunc(nowMs ?? this.now());
     this.runTx(() => {
       this.recordObservationInTx(ts, options);
@@ -1056,7 +1043,9 @@ export class PersistentMcpStagingStore {
     const yesterdayUtc = new Date(todayStartMs - DAY_MS).toISOString().slice(0, 10);
     const oldestUtc = new Date(todayStartMs - streakWindow * DAY_MS).toISOString().slice(0, 10);
 
-    const coverageRows = this.selectTelemetryDaysInRangeStmt.all(oldestUtc, yesterdayUtc) as Array<Record<string, unknown>>;
+    const coverageRows = this.selectTelemetryDaysInRangeStmt.all(oldestUtc, yesterdayUtc) as Array<
+      Record<string, unknown>
+    >;
     const coverageByDay = new Map<string, Record<string, unknown>>();
     for (const row of coverageRows) {
       coverageByDay.set(String(row.day_utc), row);
@@ -1202,7 +1191,11 @@ export class DelegatedDwnSessionPool {
   private async selectedDwnEndpoints(ownerDid: string, candidates: readonly string[] | undefined): Promise<string[]> {
     const options = { fallback: this.options.defaultDwnEndpoints, allowLoopback: !this.production };
     if (candidates?.length) return normalizeDwnEndpoints(candidates, !this.production);
-    const resolver = this.options.didResolver ?? new UniversalResolver({ didResolvers: [this.options.didDhtNetwork ? createDidDhtMethod(this.options.didDhtNetwork) : DidDht, DidJwk] });
+    const resolver =
+      this.options.didResolver ??
+      new UniversalResolver({
+        didResolvers: [this.options.didDhtNetwork ? createDidDhtMethod(this.options.didDhtNetwork) : DidDht, DidJwk],
+      });
     return resolveOwnerDwnEndpoints(ownerDid, resolver, options);
   }
 
@@ -1261,10 +1254,12 @@ export class DelegatedDwnSessionPool {
           if (resolved.inUse === 0) toDestroy.push(this.destroyHandle(resolved));
         } else if (pending) {
           toDestroy.push(
-            pending.then(h => {
-              h.evicted = true;
-              if (h.inUse === 0) return this.destroyHandle(h);
-            }).catch(() => {}),
+            pending
+              .then(h => {
+                h.evicted = true;
+                if (h.inUse === 0) return this.destroyHandle(h);
+              })
+              .catch(() => {}),
           );
         }
       }
@@ -1299,10 +1294,12 @@ export class DelegatedDwnSessionPool {
         resolved.evicted = true;
         if (resolved.inUse === 0) await this.destroyHandle(resolved);
       } else if (pending) {
-        await pending.then(h => {
-          h.evicted = true;
-          if (h.inUse === 0) return this.destroyHandle(h);
-        }).catch(() => {});
+        await pending
+          .then(h => {
+            h.evicted = true;
+            if (h.inUse === 0) return this.destroyHandle(h);
+          })
+          .catch(() => {});
       }
     }
   }
@@ -1316,21 +1313,13 @@ export class DelegatedDwnSessionPool {
     unsealed: SealedDelegatePayload,
     { verify = true }: { verify?: boolean } = {},
   ): Promise<CachedDelegateHandle> {
-    const delegatePortableDid =
-      unsealed.delegatePortableDid ?? unsealed.delegatedSession?.delegatePortableDid;
-    const delegateGrants =
-      unsealed.delegateGrants ?? unsealed.delegatedSession?.delegateGrants;
-    const sessionRevocations =
-      unsealed.sessionRevocations ?? unsealed.delegatedSession?.sessionRevocations ?? [];
-    const rawEndpoints =
-      unsealed.dwnEndpoints ?? unsealed.delegatedSession?.dwnEndpoints;
+    const delegatePortableDid = unsealed.delegatePortableDid ?? unsealed.delegatedSession?.delegatePortableDid;
+    const delegateGrants = unsealed.delegateGrants ?? unsealed.delegatedSession?.delegateGrants;
+    const sessionRevocations = unsealed.sessionRevocations ?? unsealed.delegatedSession?.sessionRevocations ?? [];
+    const rawEndpoints = unsealed.dwnEndpoints ?? unsealed.delegatedSession?.dwnEndpoints;
 
     if (!delegatePortableDid || !delegateGrants || delegateGrants.length === 0) {
-      throw new MemoryMcpError(
-        'Connector does not hold an active delegated DWN session.',
-        401,
-        'NO_DELEGATED_SESSION',
-      );
+      throw new MemoryMcpError('Connector does not hold an active delegated DWN session.', 401, 'NO_DELEGATED_SESSION');
     }
 
     const cacheKey = `${entry.ownerDid}\0${entry.entryId}\0${unsealed.grantGeneration}`;
@@ -1341,11 +1330,7 @@ export class DelegatedDwnSessionPool {
         const status = await existingResolved.auth.getConnectionStatus({ checkRevoked: verify });
         if (!['active', 'expiring-soon'].includes(status.state)) {
           await this.evictForConnector(entry.ownerDid, entry.entryId);
-          throw new MemoryMcpError(
-            'Delegated wallet session was revoked or expired on the owner DWN.',
-            401,
-            'REVOKED',
-          );
+          throw new MemoryMcpError('Delegated wallet session was revoked or expired on the owner DWN.', 401, 'REVOKED');
         }
         return existingResolved;
       }
@@ -1410,15 +1395,21 @@ export class DelegatedDwnSessionPool {
           ...(unsealed.scopeProtocols ?? []),
           ...entry.allowedProtocols,
         ]);
-        const permissions = this.options.backgroundWrites ? ['read', 'write'] as const : ['read'] as const;
+        const permissions = this.options.backgroundWrites ? (['read', 'write'] as const) : (['read'] as const);
         const internalUris = new Set<string>([ASSISTANT_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
-        const catalogModules = [...scopeUris].filter(uri => !internalUris.has(uri)).flatMap(uri => {
-          const known = internalWorkspaceBundle(uri) ?? ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri) ?? legacyReadBundle(uri);
-          return known ? [known] : [];
-        }).map(b => ({
-          module: typedProtocol(b),
-          permissions: this.options.backgroundWrites ? ['read', 'write', 'delete'] as const : permissions,
-        }));
+        const catalogModules = [...scopeUris]
+          .filter(uri => !internalUris.has(uri))
+          .flatMap(uri => {
+            const known =
+              internalWorkspaceBundle(uri) ??
+              ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri) ??
+              legacyReadBundle(uri);
+            return known ? [known] : [];
+          })
+          .map(b => ({
+            module: typedProtocol(b),
+            permissions: this.options.backgroundWrites ? (['read', 'write', 'delete'] as const) : permissions,
+          }));
 
         const defaultsByUri = new Map<string, ModulePermissionRequest>();
         for (const req of [
@@ -1432,15 +1423,19 @@ export class DelegatedDwnSessionPool {
           const uri = String(def.definition?.module ?? def.module ?? '');
           const prev = defaultsByUri.get(uri);
           if (!prev) defaultsByUri.set(uri, { ...req, permissions: [...req.permissions] });
-          else defaultsByUri.set(uri, { ...prev, permissions: [...new Set([...prev.permissions, ...req.permissions])] });
+          else
+            defaultsByUri.set(uri, { ...prev, permissions: [...new Set([...prev.permissions, ...req.permissions])] });
         }
         const defaults = [...defaultsByUri.values()];
         const modules = unsealed.delegatedSession?.moduleRequests ?? defaults;
-        if (modules.some(request => {
-          const definition = 'module' in request ? request.module : request.definition;
-          const uri = 'definition' in definition ? definition.definition.module : definition.module;
-          return typeof uri !== 'string' || !scopeUris.has(uri);
-        })) throw new MemoryMcpError('Background definitions exceed the approved module scope.', 403, 'FORBIDDEN_SCOPE');
+        if (
+          modules.some(request => {
+            const definition = 'module' in request ? request.module : request.definition;
+            const uri = 'definition' in definition ? definition.definition.module : definition.module;
+            return typeof uri !== 'string' || !scopeUris.has(uri);
+          })
+        )
+          throw new MemoryMcpError('Background definitions exceed the approved module scope.', 403, 'FORBIDDEN_SCOPE');
 
         auth = await AuthManager.create({
           agent,
@@ -1455,7 +1450,8 @@ export class DelegatedDwnSessionPool {
         // Derive its existing agreement key inside the worker to recover those
         // approvals without another wallet ceremony or any additional authority.
         const portable = delegatePortableDid.uri.startsWith('did:jwk:')
-          ? (await ensureDelegateX25519PrivateKey(delegatePortableDid)).portableDid : delegatePortableDid;
+          ? (await ensureDelegateX25519PrivateKey(delegatePortableDid)).portableDid
+          : delegatePortableDid;
         const connectHandler: ConnectHandler = {
           requestAccess: async () => ({
             connectedDid: entry.ownerDid,
@@ -1475,11 +1471,7 @@ export class DelegatedDwnSessionPool {
 
         const status = await auth.getConnectionStatus({ checkRevoked: verify });
         if (!['active', 'expiring-soon'].includes(status.state)) {
-          throw new MemoryMcpError(
-            'Delegated wallet session is revoked or expired on the owner DWN.',
-            401,
-            'REVOKED',
-          );
+          throw new MemoryMcpError('Delegated wallet session is revoked or expired on the owner DWN.', 401, 'REVOKED');
         }
 
         const enbox = Enbox.fromSession(session);
@@ -1552,7 +1544,19 @@ export type MachineDelegatedReadOperation =
   | { operation: 'listSessions' }
   | { operation: 'querySessionsPage'; conversationId?: string; state?: McpSessionsPageState; maxConversations?: number }
   | { operation: 'listModuleRecords'; protocol: string; path: string; parentContextId?: string }
-  | { operation: 'queryModuleRecordsPage'; protocol: string; path: string; parentContextId?: string; query?: string; since?: string; until?: string; sort?: RecordSortOrder; limit: number; state?: McpModuleRecordPageState; maxScanRows?: number }
+  | {
+      operation: 'queryModuleRecordsPage';
+      protocol: string;
+      path: string;
+      parentContextId?: string;
+      query?: string;
+      since?: string;
+      until?: string;
+      sort?: RecordSortOrder;
+      limit: number;
+      state?: McpModuleRecordPageState;
+      maxScanRows?: number;
+    }
   | { operation: 'getModuleRecord'; protocol: string; path: string; recordId: string; parentContextId?: string }
   | { operation: 'readProfile' };
 
@@ -1609,9 +1613,7 @@ function projectConnectedProfile(
     if (!url || !title) continue;
     const icon = cleanProfileString(row.data.icon, 64);
     const sortOrder =
-      typeof row.data.sortOrder === 'number' && Number.isFinite(row.data.sortOrder)
-        ? row.data.sortOrder
-        : undefined;
+      typeof row.data.sortOrder === 'number' && Number.isFinite(row.data.sortOrder) ? row.data.sortOrder : undefined;
     links.push({
       title,
       url,
@@ -1696,7 +1698,9 @@ export async function queryProfileFromEnbox(enbox: Enbox): Promise<McpConnectedP
   });
 }
 
-export async function queryMemoriesWithCoverageFromEnbox(enbox: Enbox): Promise<{ memories: MemoryRecord[]; complete: boolean }> {
+export async function queryMemoriesWithCoverageFromEnbox(
+  enbox: Enbox,
+): Promise<{ memories: MemoryRecord[]; complete: boolean }> {
   const collected: MemoryRecord[] = [];
   const page = await enbox
     .using(AssistantProtocol)
@@ -1713,11 +1717,9 @@ export async function queryMemoriesWithCoverageFromEnbox(enbox: Enbox): Promise<
   return { memories: collected, complete };
 }
 
-export async function queryMemoriesFromEnbox(enbox: Enbox): Promise<MemoryRecord[]> {
-  return (await queryMemoriesWithCoverageFromEnbox(enbox)).memories;
-}
-
-export async function queryPurgedDigestsWithCoverageFromEnbox(enbox: Enbox): Promise<{ digests: string[]; complete: boolean }> {
+export async function queryPurgedDigestsWithCoverageFromEnbox(
+  enbox: Enbox,
+): Promise<{ digests: string[]; complete: boolean }> {
   const digests = new Set<string>();
   const page = await enbox
     .using(DataProtocol)
@@ -1739,10 +1741,6 @@ export async function queryPurgedDigestsWithCoverageFromEnbox(enbox: Enbox): Pro
     }
   }
   return { digests: [...digests], complete };
-}
-
-export async function queryPurgedDigestsFromEnbox(enbox: Enbox): Promise<string[]> {
-  return (await queryPurgedDigestsWithCoverageFromEnbox(enbox)).digests;
 }
 
 interface NativeSessionMessage {
@@ -1768,7 +1766,14 @@ export async function querySessionsPageFromEnbox(
   } = {},
 ): Promise<McpSessionsPageResult> {
   const maxConversations = Math.max(1, Math.min(options.maxConversations ?? DEFAULT_CONVERSATIONS_PER_PAGE, 200));
-  const rawConvs: Array<{ id: string; title: string; summary: string; updatedAt: string; source?: McpSessionRecord['source']; externalId?: string }> = [];
+  const rawConvs: Array<{
+    id: string;
+    title: string;
+    summary: string;
+    updatedAt: string;
+    source?: McpSessionRecord['source'];
+    externalId?: string;
+  }> = [];
   let hasMoreConversations = false;
   let nextProviderCursor: unknown;
   const seenCursors = new Set<string>(options.state?.seenProviderCursors ?? []);
@@ -1803,7 +1808,9 @@ export async function querySessionsPageFromEnbox(
       },
     });
     if (readRes.status.code === 401 || readRes.status.code === 403) {
-      throw Object.assign(new Error(readRes.status.detail || 'Unauthorized'), { status: { code: readRes.status.code } });
+      throw Object.assign(new Error(readRes.status.detail || 'Unauthorized'), {
+        status: { code: readRes.status.code },
+      });
     }
     if (readRes.status.code !== 404 && readRes.status.code !== 200) {
       throw new MemoryMcpError('The DWN could not confirm this conversation read.', 503, 'DWN_UNAVAILABLE');
@@ -1833,7 +1840,10 @@ export async function querySessionsPageFromEnbox(
           modulePath: 'conversation',
         },
         dateSort: DateSort.CreatedDescending,
-        pagination: { limit: Math.min(50, maxConversations - rawConvs.length), ...(cursor ? { cursor: cursor as any } : {}) },
+        pagination: {
+          limit: Math.min(50, maxConversations - rawConvs.length),
+          ...(cursor ? { cursor: cursor as any } : {}),
+        },
       });
       if (page.status.code >= 300) {
         if (page.status.code === 401 || page.status.code === 403) {
@@ -1895,7 +1905,10 @@ export async function querySessionsPageFromEnbox(
     const seenMsgCursors = new Set<string>();
     let totalMsgs = 0;
     do {
-      if (options.signal?.aborted) { messagesTruncated = true; break; }
+      if (options.signal?.aborted) {
+        messagesTruncated = true;
+        break;
+      }
       const msgPage = await enbox.dwn.records.query({
         from: enbox.connectedDid,
         filter: {
@@ -1925,7 +1938,10 @@ export async function querySessionsPageFromEnbox(
             conversationId: convId,
             role,
             content,
-            createdAt: typeof val.createdAt === 'string' ? val.createdAt : rec.dateCreated || rec.timestamp || new Date().toISOString(),
+            createdAt:
+              typeof val.createdAt === 'string'
+                ? val.createdAt
+                : rec.dateCreated || rec.timestamp || new Date().toISOString(),
             ...(typeof val.replyTo === 'string' && val.replyTo ? { replyTo: val.replyTo } : {}),
           });
           byConv.set(convId, list);
@@ -1939,7 +1955,10 @@ export async function querySessionsPageFromEnbox(
       msgCursor = msgPage.cursor;
       if (msgCursor) {
         const key = canonicalJson(msgCursor);
-        if (seenMsgCursors.has(key)) { messagesTruncated = true; break; }
+        if (seenMsgCursors.has(key)) {
+          messagesTruncated = true;
+          break;
+        }
         seenMsgCursors.add(key);
       }
     } while (msgCursor);
@@ -2005,7 +2024,7 @@ export async function querySessionsPageFromEnbox(
 
   const coverage: McpSearchCoverage = metadataOnly
     ? 'metadata_only'
-    : (hasMoreConversations || messagesTruncated)
+    : hasMoreConversations || messagesTruncated
       ? 'partial'
       : 'complete';
 
@@ -2036,7 +2055,8 @@ export async function resolveCatalogBundleFromEnbox(
   protocol: string,
   allowDataCatalog: boolean,
 ): Promise<ProtocolBundle | undefined> {
-  const fromCatalog = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol) ?? legacyReadBundle(protocol);
+  const fromCatalog =
+    ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol) ?? legacyReadBundle(protocol);
   if (fromCatalog) return fromCatalog;
   if (!allowDataCatalog) return undefined;
 
@@ -2071,20 +2091,41 @@ function matchesModulePath(recordPath: string, requestedPath: string): boolean {
 }
 
 /** With `verify: false` only what is known here is checked (a grant exists and is in date); the DWN is not asked about revocation. */
-export async function hasCurrentModuleGrants(enbox: Enbox, module: string, modulePath: string | undefined, methods: readonly DwnInterface[], verify = true): Promise<boolean> {
+export async function hasCurrentModuleGrants(
+  enbox: Enbox,
+  module: string,
+  modulePath: string | undefined,
+  methods: readonly DwnInterface[],
+  verify = true,
+): Promise<boolean> {
   const delegateDid = enbox.delegateDid;
   if (!delegateDid) return false;
   const { permissions } = enbox.agent;
   try {
-    const entries = await Promise.all(methods.map(messageType => permissions.getPermissionForRequest({
-      connectedDid: enbox.connectedDid, delegateDid, delegate: true, module, modulePath, messageType,
-    })));
+    const entries = await Promise.all(
+      methods.map(messageType =>
+        permissions.getPermissionForRequest({
+          connectedDid: enbox.connectedDid,
+          delegateDid,
+          delegate: true,
+          module,
+          modulePath,
+          messageType,
+        }),
+      ),
+    );
     const grants = new Map(entries.map(({ grant }) => [grant.id, grant]));
     const now = Date.now();
-    if ([...grants.values()].some(grant => !(Date.parse(grant.dateGranted) <= now && now < Date.parse(grant.dateExpires)))) return false;
+    if (
+      [...grants.values()].some(grant => !(Date.parse(grant.dateGranted) <= now && now < Date.parse(grant.dateExpires)))
+    )
+      return false;
     if (!verify) return true;
-    const revoked = await Promise.all([...grants.keys()].map(grantRecordId =>
-      permissions.isGrantRevoked({ author: delegateDid, target: enbox.connectedDid, grantRecordId, remote: true })));
+    const revoked = await Promise.all(
+      [...grants.keys()].map(grantRecordId =>
+        permissions.isGrantRevoked({ author: delegateDid, target: enbox.connectedDid, grantRecordId, remote: true }),
+      ),
+    );
     return !revoked.includes(true);
   } catch (error) {
     if (error instanceof Error && error.name === 'PermissionGrantNotFoundError') return false;
@@ -2106,13 +2147,19 @@ export async function queryModuleRecordByIdFromEnbox(
   const requestedWildcard = !path || path === '*';
   const pathDesc = requestedWildcard
     ? undefined
-    : allPaths.find(p => p.path === path) ?? allPaths.find(p => matchesModulePath(p.path, path));
+    : (allPaths.find(p => p.path === path) ?? allPaths.find(p => matchesModulePath(p.path, path)));
   if (!requestedWildcard && !pathDesc) return undefined;
   const canonicalPath = pathDesc?.path;
   if (pathDesc?.parentPath && !parentContextId) {
     throw new MemoryMcpError('Choose the parent record for this collection.', 400, 'INVALID_PARENT_CONTEXT');
   }
-  if (enbox.delegateDid && !(await hasCurrentModuleGrants(enbox, protocol, canonicalPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead]))) {
+  if (
+    enbox.delegateDid &&
+    !(await hasCurrentModuleGrants(enbox, protocol, canonicalPath, [
+      DwnInterface.RecordsQuery,
+      DwnInterface.RecordsRead,
+    ]))
+  ) {
     throw new MemoryMcpError('Renew module access in your wallet.', 403, 'REVOKED');
   }
   const readRes = await enbox.dwn.records.read({
@@ -2138,12 +2185,10 @@ export async function queryModuleRecordByIdFromEnbox(
   if (!resolvedPath || isCrdtDeltaPath(protocol, resolvedPath)) return undefined;
   if (!allPaths.some(p => p.path === resolvedPath)) return undefined;
   const derivedParent = rec.parentId && rec.contextId ? rec.contextId.split('/').slice(0, -1).join('/') : undefined;
-  if (parentContextId && derivedParent !== parentContextId && !(rec.contextId?.startsWith(`${parentContextId}/`))) {
+  if (parentContextId && derivedParent !== parentContextId && !rec.contextId?.startsWith(`${parentContextId}/`)) {
     return undefined;
   }
-  const raw = rec.dataFormat === 'text/plain'
-    ? { text: await rec.data.text() }
-    : await rec.data.json();
+  const raw = rec.dataFormat === 'text/plain' ? { text: await rec.data.text() } : await rec.data.json();
   return {
     id: rec.id,
     protocol,
@@ -2188,12 +2233,13 @@ export async function queryModuleRecordsPageFromEnbox(
     return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
   }
   const allPaths = protocolPaths(bundle).filter(p => p.supported && !p.role && !isCrdtDeltaPath(protocol, p.path));
-  const selectedPaths = path === '*'
-    ? allPaths.filter(p => !p.parentPath)
-    : (() => {
-        const match = allPaths.find(p => p.path === path) ?? allPaths.find(p => matchesModulePath(p.path, path));
-        return match ? [match] : [];
-      })();
+  const selectedPaths =
+    path === '*'
+      ? allPaths.filter(p => !p.parentPath)
+      : (() => {
+          const match = allPaths.find(p => p.path === path) ?? allPaths.find(p => matchesModulePath(p.path, path));
+          return match ? [match] : [];
+        })();
   if (!selectedPaths.length) {
     return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
   }
@@ -2217,7 +2263,9 @@ export async function queryModuleRecordsPageFromEnbox(
   // Always re-verify active grants before returning or querying.
   if (enbox.delegateDid) {
     const checkPath = selectedPaths[Math.min(pathIndex, selectedPaths.length - 1)]?.path;
-    if (!(await hasCurrentModuleGrants(enbox, protocol, checkPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead]))) {
+    if (
+      !(await hasCurrentModuleGrants(enbox, protocol, checkPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead]))
+    ) {
       throw new MemoryMcpError('Renew module access in your wallet.', 403, 'REVOKED');
     }
   }
@@ -2233,7 +2281,12 @@ export async function queryModuleRecordsPageFromEnbox(
     const pathDesc = selectedPaths[pathIndex];
     const canonicalPath = pathDesc.path;
     if (enbox.delegateDid && pathIndex > (options.state?.pathIndex ?? 0)) {
-      if (!(await hasCurrentModuleGrants(enbox, protocol, canonicalPath, [DwnInterface.RecordsQuery, DwnInterface.RecordsRead]))) {
+      if (
+        !(await hasCurrentModuleGrants(enbox, protocol, canonicalPath, [
+          DwnInterface.RecordsQuery,
+          DwnInterface.RecordsRead,
+        ]))
+      ) {
         throw new MemoryMcpError('Renew module access in your wallet.', 403, 'REVOKED');
       }
     }
@@ -2260,9 +2313,7 @@ export async function queryModuleRecordsPageFromEnbox(
 
     for (const rec of page.records ?? []) {
       scannedCount++;
-      const raw = rec.dataFormat === 'text/plain'
-        ? { text: await rec.data.text() }
-        : await rec.data.json();
+      const raw = rec.dataFormat === 'text/plain' ? { text: await rec.data.text() } : await rec.data.json();
       let dataCid = typeof rec.dataCid === 'string' && rec.dataCid ? rec.dataCid : undefined;
       if (!dataCid) {
         // When a delegated query row lacks a reliable dataCid, perform an exact read before projection.
@@ -2291,11 +2342,7 @@ export async function queryModuleRecordsPageFromEnbox(
       // Apply the same scrubbed projection before matching/counting.
       const scrubbed = toMcpRecordDto(item);
       const isMatch = !query || matchesSearchQuery(query, [JSON.stringify(scrubbed.data)]);
-      const inWindow = matchesTemporalWindow(
-        extractRecordTimestampMs(scrubbed.data, item.updatedAt),
-        sinceMs,
-        untilMs,
-      );
+      const inWindow = matchesTemporalWindow(extractRecordTimestampMs(scrubbed.data, item.updatedAt), sinceMs, untilMs);
       if (isMatch && inWindow) {
         if (sortCollectAll) collectedForSort.push(item);
         else if (matched.length < limit) matched.push(item);
@@ -2308,7 +2355,11 @@ export async function queryModuleRecordsPageFromEnbox(
       const key = `${pathIndex}:${canonicalJson(nextCursor)}`;
       if (seenCursors.has(key)) {
         // Non-advancing provider cursor: stop rather than looping indefinitely.
-        throw new MemoryMcpError('Record listing cursor did not advance. Restart from the first page.', 400, 'INVALID_CURSOR');
+        throw new MemoryMcpError(
+          'Record listing cursor did not advance. Restart from the first page.',
+          400,
+          'INVALID_CURSOR',
+        );
       }
       seenCursors.add(key);
       providerCursor = nextCursor;
@@ -2428,8 +2479,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     if (unsealed.enclaveDelegatedEnvelope && this.options.enclaveReadExecutor) {
       return { mode: 'enclave', entry, unsealed };
     }
-    const delegateDid =
-      unsealed.delegatePortableDid ?? unsealed.delegatedSession?.delegatePortableDid;
+    const delegateDid = unsealed.delegatePortableDid ?? unsealed.delegatedSession?.delegatePortableDid;
     const grants = unsealed.delegateGrants ?? unsealed.delegatedSession?.delegateGrants;
     if (!delegateDid || !grants || grants.length === 0) {
       return undefined;
@@ -2443,8 +2493,16 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     try {
       return await this.options.readOwnerRecords(module, path);
     } catch (error) {
-      if (['NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'REVOKED'].includes((error as { code?: string }).code ?? '')) {
-        throw new MemoryMcpError('Open Briand and allow background access so connected tools can read your data.', 403, 'NO_DELEGATED_SESSION');
+      if (
+        ['NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'REVOKED'].includes(
+          (error as { code?: string }).code ?? '',
+        )
+      ) {
+        throw new MemoryMcpError(
+          'Open Briand and allow background access so connected tools can read your data.',
+          403,
+          'NO_DELEGATED_SESSION',
+        );
       }
       throw error;
     }
@@ -2463,11 +2521,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       const msg = err instanceof Error ? err.message : String(err);
       if (code === 401 || code === 403 || /unauthorized|forbidden|revoked|grant/i.test(msg)) {
         await this.options.sessionPool.evictForConnector(live.entry.ownerDid, live.entry.entryId);
-        throw new MemoryMcpError(
-          'Remote DWN rejected delegated read grant (revoked or unauthorized).',
-          401,
-          'REVOKED',
-        );
+        throw new MemoryMcpError('Remote DWN rejected delegated read grant (revoked or unauthorized).', 401, 'REVOKED');
       }
       throw err;
     } finally {
@@ -2481,7 +2535,9 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     let complete = true;
     if (!live) {
       const records = await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'memory');
-      stored = records.map(record => normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord));
+      stored = records.map(record =>
+        normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord),
+      );
     } else if (live.mode === 'enclave') {
       const res = await this.options.enclaveReadExecutor!.executeDelegatedRead({
         ownerDid: this.options.ownerDid,
@@ -2559,13 +2615,20 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     return this.withRemoteEnbox(live, enbox => queryProfileFromEnbox(enbox));
   }
 
-  async listPurgedDigestsWithCoverage(): Promise<{ digests: ReadonlySet<string>; complete: boolean; dataAuthorized: boolean }> {
+  async listPurgedDigestsWithCoverage(): Promise<{
+    digests: ReadonlySet<string>;
+    complete: boolean;
+    dataAuthorized: boolean;
+  }> {
     const live = await this.resolveLiveDelegate();
     if (!live) {
       const tombstones = await this.ownerRecords(DATA_PROTOCOL_URI, 'purge');
       const set = new Set(
         tombstones
-          .flatMap(record => [record.data.targetDigest, ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : [])])
+          .flatMap(record => [
+            record.data.targetDigest,
+            ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : []),
+          ])
           .filter((digest): digest is string => typeof digest === 'string' && digest.length > 0),
       );
       return { digests: set, complete: true, dataAuthorized: true };
@@ -2595,12 +2658,14 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     return (await this.listPurgedDigestsWithCoverage()).digests;
   }
 
-  async querySessionsPage(input: {
-    conversationId?: string;
-    state?: McpSessionsPageState;
-    maxConversations?: number;
-    signal?: AbortSignal;
-  } = {}): Promise<McpSessionsPageResult> {
+  async querySessionsPage(
+    input: {
+      conversationId?: string;
+      state?: McpSessionsPageState;
+      maxConversations?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<McpSessionsPageResult> {
     const live = await this.resolveLiveDelegate();
     if (!live) {
       return this.queryOwnerSessionsPage(input);
@@ -2653,8 +2718,16 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
 
     const executeData = this.options.executeOwnerData;
     const mapError = (error: unknown): never => {
-      if (['NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'REVOKED'].includes((error as { code?: string }).code ?? '')) {
-        throw new MemoryMcpError('Open Briand and allow background access so connected tools can read your data.', 403, 'NO_DELEGATED_SESSION');
+      if (
+        ['NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'REVOKED'].includes(
+          (error as { code?: string }).code ?? '',
+        )
+      ) {
+        throw new MemoryMcpError(
+          'Open Briand and allow background access so connected tools can read your data.',
+          403,
+          'NO_DELEGATED_SESSION',
+        );
       }
       throw error;
     };
@@ -2690,7 +2763,10 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
             pages++;
             if (cursor) {
               const key = canonicalJson(cursor);
-              if (seenCursors.has(key)) { cursor = undefined; break; }
+              if (seenCursors.has(key)) {
+                cursor = undefined;
+                break;
+              }
               seenCursors.add(key);
             }
           } while (cursor && convRecords.length < maxConversations && pages < 5);
@@ -2704,9 +2780,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       }
     } else {
       const allConvs = await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'conversation');
-      convRecords = input.conversationId
-        ? allConvs.filter(c => c.id === input.conversationId)
-        : allConvs;
+      convRecords = input.conversationId ? allConvs.filter(c => c.id === input.conversationId) : allConvs;
     }
 
     if (!convRecords.length) {
@@ -2731,7 +2805,10 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
         const seenMsgCursors = new Set<string>();
         let totalMsgs = 0;
         do {
-          if (input.signal?.aborted) { messagesTruncated = true; break; }
+          if (input.signal?.aborted) {
+            messagesTruncated = true;
+            break;
+          }
           const page = await executeData({
             operation: 'query',
             module: ASSISTANT_PROTOCOL_URI,
@@ -2747,7 +2824,9 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
               const list = byConv.get(convId) ?? [];
               list.push({
                 id: msg.id,
-                ...(typeof msg.data.logicalId === 'string' && msg.data.logicalId ? { logicalId: msg.data.logicalId } : {}),
+                ...(typeof msg.data.logicalId === 'string' && msg.data.logicalId
+                  ? { logicalId: msg.data.logicalId }
+                  : {}),
                 conversationId: convId,
                 role,
                 content,
@@ -2765,7 +2844,10 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
           msgCursor = page.cursor;
           if (msgCursor) {
             const key = canonicalJson(msgCursor);
-            if (seenMsgCursors.has(key)) { messagesTruncated = true; break; }
+            if (seenMsgCursors.has(key)) {
+              messagesTruncated = true;
+              break;
+            }
             seenMsgCursors.add(key);
           }
         } while (msgCursor);
@@ -2819,7 +2901,9 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
         ...(typeof record.data.source === 'string' && ['claude', 'chatgpt', 'mcp', 'enbox'].includes(record.data.source)
           ? { source: record.data.source as McpSessionRecord['source'] }
           : {}),
-        ...(typeof record.data.externalId === 'string' && record.data.externalId ? { externalId: record.data.externalId } : {}),
+        ...(typeof record.data.externalId === 'string' && record.data.externalId
+          ? { externalId: record.data.externalId }
+          : {}),
       };
       const snapshot = snapshots[conv.id];
       if (metadataOnly) {
@@ -2858,7 +2942,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
 
     const coverage: McpSearchCoverage = metadataOnly
       ? 'metadata_only'
-      : (hasMoreConvs || messagesTruncated)
+      : hasMoreConvs || messagesTruncated
         ? 'partial'
         : 'complete';
 
@@ -2932,12 +3016,14 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
           ...(input.maxScanRows ? { maxScanRows: input.maxScanRows } : {}),
         },
       });
-      return result.moduleRecordsPage ?? {
-        records: result.moduleRecords ?? [],
-        hasMore: false,
-        coverage: 'complete',
-        scannedCount: result.moduleRecords?.length ?? 0,
-      };
+      return (
+        result.moduleRecordsPage ?? {
+          records: result.moduleRecords ?? [],
+          hasMore: false,
+          coverage: 'complete',
+          scannedCount: result.moduleRecords?.length ?? 0,
+        }
+      );
     }
     return this.withRemoteEnbox(live, enbox =>
       queryModuleRecordsPageFromEnbox(enbox, {
@@ -2983,34 +3069,45 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       return result.moduleRecord;
     }
     return this.withRemoteEnbox(live, enbox =>
-      queryModuleRecordByIdFromEnbox(enbox, protocol, path, recordId, scopes.includes(DATA_PROTOCOL_URI), parentContextId),
+      queryModuleRecordByIdFromEnbox(
+        enbox,
+        protocol,
+        path,
+        recordId,
+        scopes.includes(DATA_PROTOCOL_URI),
+        parentContextId,
+      ),
     );
   }
 
-  async listLiveModuleRecords(protocol: string, path: string, parentContextId?: string): Promise<McpModuleRecord[] | undefined> {
+  async listLiveModuleRecords(
+    protocol: string,
+    path: string,
+    parentContextId?: string,
+  ): Promise<McpModuleRecord[] | undefined> {
     const live = await this.resolveLiveDelegate();
     if (!live) return undefined;
     const scopes = live.unsealed.scopeProtocols ?? live.unsealed.delegatedSession?.scopeProtocols ?? [];
     if (!live.entry.allowedProtocols.includes(protocol) || !scopes.includes(protocol)) return undefined;
     if (live.mode === 'enclave') {
       const result = await this.options.enclaveReadExecutor!.executeDelegatedRead({
-        ownerDid: this.options.ownerDid, entry: live.entry, unsealed: live.unsealed,
+        ownerDid: this.options.ownerDid,
+        entry: live.entry,
+        unsealed: live.unsealed,
         request: { operation: 'listModuleRecords', protocol, path, ...(parentContextId ? { parentContextId } : {}) },
       });
       return result.moduleRecords ?? [];
     }
-    return this.withRemoteEnbox(live, enbox => queryModuleRecordsFromEnbox(enbox, protocol, path, scopes.includes(DATA_PROTOCOL_URI), 500, parentContextId));
+    return this.withRemoteEnbox(live, enbox =>
+      queryModuleRecordsFromEnbox(enbox, protocol, path, scopes.includes(DATA_PROTOCOL_URI), 500, parentContextId),
+    );
   }
 
   async listModuleRecords(protocol: string, path: string): Promise<McpModuleRecord[]> {
-    return await this.listLiveModuleRecords(protocol, path) ?? [];
+    return (await this.listLiveModuleRecords(protocol, path)) ?? [];
   }
 
-  async getModuleRecord(
-    protocol: string,
-    path: string,
-    recordId: string,
-  ): Promise<McpModuleRecord | undefined> {
+  async getModuleRecord(protocol: string, path: string, recordId: string): Promise<McpModuleRecord | undefined> {
     const direct = await this.getLiveModuleRecord(protocol, path, recordId);
     if (direct !== undefined) return direct;
     const live = await this.resolveLiveDelegate();
@@ -3068,11 +3165,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     });
   }
 
-  putSearchHandle(input: {
-    ownerDid: string;
-    connectorEntryId: string;
-    target: SearchRecordHandleTarget;
-  }): string {
+  putSearchHandle(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string {
     return this.options.staging.putSearchHandle(input);
   }
 

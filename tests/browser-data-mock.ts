@@ -6,9 +6,15 @@ const sharedModuleUrl = (file: string) =>
 
 /** Browser-UI fixture only: replace the SDK adapter module with a controlled
  * DWN transport. Production has no injection hook or alternate data endpoint. */
-export async function mockBrowserData(page: Page, options: {connected?: boolean;did?:string;grant?:string;bitemporal?:boolean;profile?:boolean} = {}) {
+export async function mockBrowserData(
+  page: Page,
+  options: { connected?: boolean; did?: string; grant?: string; bitemporal?: boolean; profile?: boolean } = {},
+) {
   if (options.profile) {
-    await page.route('**/src/profile-service.ts*', route => route.fulfill({ contentType: 'application/javascript', body: `
+    await page.route('**/src/profile-service.ts*', route =>
+      route.fulfill({
+        contentType: 'application/javascript',
+        body: `
 import {browserData} from '/src/enbox-client.ts';
 export const PROFILE_PROTOCOL_URI='https://identity.foundation/modules/profile';
 export const ALLOWED_PROFILE_IMAGE_TYPES=['image/png','image/jpeg','image/gif','image/webp'];
@@ -81,20 +87,40 @@ export const browserProfile={
   return{exists:true,recordId:'profile-1',contextId:'profile-1',data:profileData,avatarBlob,heroBlob,links,realName,isNewlyCreated:false,isPlaceholderDisplayName:isPlaceholderDisplayName(displayName)};
  }
 };
-    `}));
+    `,
+      }),
+    );
   }
-  await page.route('**/src/conversation-crdt.ts*',route=>route.fulfill({contentType:'application/javascript',body:`
+  await page.route('**/src/conversation-crdt.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `
 import {browserData} from '/src/enbox-client.ts';
 const calls=window.__enboxCrdtCalls??=[];
 export const browserConversationCrdt={authorized:async()=>true,ensureAccess:async owner=>{await browserData.localAccess(owner);},adopt:async(owner,conversation,messages)=>{await browserData.localAccess(owner);calls.push({type:'adopt',conversationId:conversation.id,count:messages.length});},addMessage:async(owner,conversation,message,options={})=>{await browserData.localAccess(owner);calls.push({type:'append',conversationId:conversation.id,recordId:message.id,logicalId:options.logicalId,role:message.role,afterId:options.afterId,replyTo:options.replyTo});if(message.role==='user'&&window.__enboxCrdtAppendFailures>0){window.__enboxCrdtAppendFailures--;throw new Error('Conversation update was interrupted. Retry the same draft.');}},project:async(owner,conversation,messages)=>{await browserData.localAccess(owner);const view=window.__enboxCrdtViews?.[conversation.id]||{};return{conversation:{...conversation,...(view.title?{title:view.title}:{})},messages:view.deleted?[]:[...new Map(messages.filter(message=>message.conversationId===conversation.id).map(message=>[message.logicalId||message.id,message])).values()],crdtEnabled:true,deleted:view.deleted===true,deletedMessageIds:[]};},drainOwner:async()=>{},closeOwner:async()=>{}};
-`}));
-  const config={connected:options.connected??true,did:options.did||'did:jwk:user',grant:options.grant||'active',bitemporal:options.bitemporal===true};
-  await page.route('**/src/inference-auth.ts*',route=>route.fulfill({contentType:'application/javascript',body:`
+`,
+    }),
+  );
+  const config = {
+    connected: options.connected ?? true,
+    did: options.did || 'did:jwk:user',
+    grant: options.grant || 'active',
+    bitemporal: options.bitemporal === true,
+  };
+  await page.route('**/src/inference-auth.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `
 export const ensureGatewaySession=async enbox=>({authenticated:true,principal:enbox.delegateDid,ownerDid:enbox.connectedDid,canManageWorkspace:true,expiresAt:'2099-01-01T00:00:00Z'});
 export const ensureInferenceSession=ensureGatewaySession;
 export const retrySignInNow=()=>{};
-`}));
-  await page.route('**/src/enbox-client.ts*',route=>route.fulfill({contentType:'application/javascript',body:`
+`,
+    }),
+  );
+  await page.route('**/src/enbox-client.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `
 import {resolveMemorySet,confirmMemoryStatus,normalizeMemoryRecord,computeMemoryRevisionFingerprint} from ${JSON.stringify(sharedModuleUrl('memory.ts'))};
 import {buildCoordinatorSpiffeId,ownerDidHash} from ${JSON.stringify(sharedModuleUrl('capability-contract.ts'))};
 import {purgeTargetDigest} from ${JSON.stringify(sharedModuleUrl('purge-plan.ts'))};
@@ -149,5 +175,7 @@ export const browserProtocols={
  import:async input=>(await q('/protocols/import',input)).protocol,authorize:async id=>q('/protocols/'+id+'/authorize',{}),
  records:async(id,query)=>q('/protocols/'+id+'/records?'+new URLSearchParams(query)),prepare:async(id,input)=>({valid:true,issues:[],protocolId:id,path:input.path,data:input.data,metadata:{},immutable:false,encrypted:true}),save:async(id,input)=>q('/protocols/'+id+'/records',input)
 };
-`}));
+`,
+    }),
+  );
 }

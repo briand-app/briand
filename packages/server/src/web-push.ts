@@ -19,12 +19,7 @@ const P256_ORDER = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b
 const DEFAULT_VAPID_SUBJECT = 'mailto:notifications@briand.app';
 const MAX_PAYLOAD_BYTES = 3_800;
 
-export type PushNotificationCategory =
-  | 'routine_briefing'
-  | 'watch_alert'
-  | 'job_needs_you'
-  | 'app_ready'
-  | 'test';
+export type PushNotificationCategory = 'routine_briefing' | 'watch_alert' | 'job_needs_you' | 'app_ready' | 'test';
 
 export interface WebPushPayload {
   title: string;
@@ -93,9 +88,7 @@ export function resolveVapidKeys(options: {
   }
 
   for (let counter = 0; counter < 100; counter += 1) {
-    const rawD = Buffer.from(
-      hkdfSync('sha256', options.secret, 'briand-web-push-vapid-v1', `p256-d:${counter}`, 32),
-    );
+    const rawD = Buffer.from(hkdfSync('sha256', options.secret, 'briand-web-push-vapid-v1', `p256-d:${counter}`, 32));
     const d = BigInt(`0x${rawD.toString('hex')}`);
     if (d >= 1n && d < P256_ORDER) {
       return keyPairFromRawPrivateBytes(rawD, subject);
@@ -105,11 +98,7 @@ export function resolveVapidKeys(options: {
 }
 
 /** Creates an RFC 8292 ES256 VAPID Authorization header value. */
-export function buildVapidAuthorizationHeader(
-  endpointUrl: string,
-  vapid: VapidKeyPair,
-  nowMs = Date.now(),
-): string {
+export function buildVapidAuthorizationHeader(endpointUrl: string, vapid: VapidKeyPair, nowMs = Date.now()): string {
   const origin = new URL(endpointUrl).origin;
   const header = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256' }), 'utf8').toString('base64url');
   const claims = Buffer.from(
@@ -174,11 +163,7 @@ export function encryptWebPushPayload(
 }
 
 /** Inverse of `encryptWebPushPayload` for RFC 8291 round-trip verification. */
-export function decryptWebPushPayload(
-  body: Buffer,
-  uaPrivateKey: Buffer,
-  subscriberAuth: string,
-): Buffer {
+export function decryptWebPushPayload(body: Buffer, uaPrivateKey: Buffer, subscriberAuth: string): Buffer {
   if (body.byteLength < 21 + 65 + 17) throw new Error('Truncated aes128gcm payload.');
   const salt = body.subarray(0, 16);
   const idlen = body.readUInt8(20);
@@ -359,9 +344,10 @@ export class WebPushService {
     // Validate key formats & lengths early.
     encryptWebPushPayload(Buffer.from('{}', 'utf8'), p256dh, auth);
     await this.resolveSafeAddress(url);
-    const label = typeof input.label === 'string' && input.label.trim()
-      ? input.label.trim().slice(0, 80)
-      : `Browser (${url.hostname})`;
+    const label =
+      typeof input.label === 'string' && input.label.trim()
+        ? input.label.trim().slice(0, 80)
+        : `Browser (${url.hostname})`;
     return this.jobs.upsertPushSubscription(ownerDid, {
       id: `push-${randomUUID()}`,
       endpoint: url.toString(),

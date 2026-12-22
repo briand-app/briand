@@ -65,9 +65,7 @@ async function main() {
   console.log(`Briand Gateway is listening at ${gateway.baseUrl}`);
   console.log(`Inference: ${config.apiKey ? config.model : 'not configured; set OPEN_ROUTER'}`);
   if (gateway.reconciledAccounts.length > 0) {
-    console.log(
-      JSON.stringify({ event: 'machines_reconciled', runningMachines: gateway.reconciledAccounts.length }),
-    );
+    console.log(JSON.stringify({ event: 'machines_reconciled', runningMachines: gateway.reconciledAccounts.length }));
   }
 
   let stopping = false;

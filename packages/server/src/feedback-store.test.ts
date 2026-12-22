@@ -55,7 +55,13 @@ function makeBundle(overrides: Partial<SharedFeedbackBundle> = {}): SharedFeedba
       },
     ],
     apps: [{ appId: 'app-1', name: 'Calendar', status: 'preview' }],
-    appVersions: [{ versionId: 'v-1', appId: 'app-1', source: { tsx: 'export default function App(){return null}', css: 'main{}' } }],
+    appVersions: [
+      {
+        versionId: 'v-1',
+        appId: 'app-1',
+        source: { tsx: 'export default function App(){return null}', css: 'main{}' },
+      },
+    ],
     memories: [],
     reviews: [],
     receipts: [],
@@ -85,13 +91,16 @@ test('FeedbackStore encrypts, compresses, redacts secrets, lists, and deletes lo
     assert.equal(rawBlob.includes('Calendar event test'), false, 'Blob on disk must be encrypted and compressed');
     assert.equal(rawBlob.includes('MY_TOP_SECRET_VALUE'), false);
 
-    await store.save('did:dht:bob', makeBundle({
-      feedbackId: 'fb-test-2',
-      rating: 'up',
-      note: 'Worked nicely',
-      summary: { ...makeBundle().summary, conversationTitle: 'Watchlist' },
-      conversation: { id: 'conv-2', title: 'Watchlist' },
-    }));
+    await store.save(
+      'did:dht:bob',
+      makeBundle({
+        feedbackId: 'fb-test-2',
+        rating: 'up',
+        note: 'Worked nicely',
+        summary: { ...makeBundle().summary, conversationTitle: 'Watchlist' },
+        conversation: { id: 'conv-2', title: 'Watchlist' },
+      }),
+    );
 
     assert.deepEqual(store.count(), { total: 2, up: 1, down: 1, note: 0 });
     assert.equal(store.list({ rating: 'down' }).total, 1);
@@ -103,8 +112,15 @@ test('FeedbackStore encrypts, compresses, redacts secrets, lists, and deletes lo
     assert.equal(loaded.bundle.ownerDid, 'did:dht:alice');
     assert.equal(loaded.bundle.note?.includes('sk-or-v1-'), false);
     assert.equal(loaded.bundle.note?.includes('MY_TOP_SECRET_VALUE'), false);
-    assert.equal((loaded.bundle.traces?.[0] as { systemPrompt?: string }).systemPrompt?.includes('abcdefghijklmnopqrstuvwxyz'), false);
-    assert.equal((loaded.bundle as unknown as { delegatePortableDid: { privateKeys: Array<{ d: string }> } }).delegatePortableDid.privateKeys[0].d, '[redacted]');
+    assert.equal(
+      (loaded.bundle.traces?.[0] as { systemPrompt?: string }).systemPrompt?.includes('abcdefghijklmnopqrstuvwxyz'),
+      false,
+    );
+    assert.equal(
+      (loaded.bundle as unknown as { delegatePortableDid: { privateKeys: Array<{ d: string }> } }).delegatePortableDid
+        .privateKeys[0].d,
+      '[redacted]',
+    );
 
     assert.equal(await store.delete(saved.submissionId), true);
     assert.equal(readdirSync(join(dir, 'blobs')).length, 1);
@@ -125,7 +141,10 @@ test('FeedbackStore persists to remote HTTP R2 endpoint and integrates with /api
   });
   r2App.get('/feedback/:id', (req, res) => {
     const buf = remoteObjects.get(String(req.params.id));
-    if (!buf) { res.status(404).json({ error: 'Not found' }); return; }
+    if (!buf) {
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
     res.setHeader('Content-Type', 'application/octet-stream');
     res.send(buf);
   });
@@ -175,17 +194,26 @@ test('FeedbackStore persists to remote HTTP R2 endpoint and integrates with /api
     assert.equal(unauthRes.status, 401);
 
     // Sign in browser delegate.
-    const chalRes = await fetch(`${base}/api/auth/challenge`, { method: 'POST', headers: { origin: 'http://127.0.0.1:3001' } });
+    const chalRes = await fetch(`${base}/api/auth/challenge`, {
+      method: 'POST',
+      headers: { origin: 'http://127.0.0.1:3001' },
+    });
     const challenge = await chalRes.json();
-    const proof = await syntheticAccountProof(challenge, did, association, async data => sign(null, data, keys.privateKey));
+    const proof = await syntheticAccountProof(challenge, did, association, async data =>
+      sign(null, data, keys.privateKey),
+    );
     const sessRes = await fetch(`${base}/api/auth/session`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3001' },
       body: JSON.stringify(proof),
     });
     assert.equal(sessRes.status, 200);
-    const cookie = sessRes.headers.getSetCookie().find(v => v.startsWith('enbox_inference_v2='))?.split(';')[0] ?? '';
-    const session = await sessRes.json() as { token?: string };
+    const cookie =
+      sessRes.headers
+        .getSetCookie()
+        .find(v => v.startsWith('enbox_inference_v2='))
+        ?.split(';')[0] ?? '';
+    const session = (await sessRes.json()) as { token?: string };
     const authHeaders: Record<string, string> = {
       'content-type': 'application/json',
       origin: 'http://127.0.0.1:3001',
@@ -195,15 +223,17 @@ test('FeedbackStore persists to remote HTTP R2 endpoint and integrates with /api
 
     // 2. Authenticated user submits feedback bundle (> 256 KB general limit to test 10 MB limit).
     const bigNoteBundle = makeBundle({
-      traces: [{
-        schemaVersion: 1,
-        traceId: 'job-big-1',
-        kind: 'assistant.turn',
-        conversationId: 'conv-1',
-        status: 'completed',
-        systemPrompt: 'A'.repeat(350_000),
-        createdAt: '2026-11-25T01:00:00Z',
-      }],
+      traces: [
+        {
+          schemaVersion: 1,
+          traceId: 'job-big-1',
+          kind: 'assistant.turn',
+          conversationId: 'conv-1',
+          status: 'completed',
+          systemPrompt: 'A'.repeat(350_000),
+          createdAt: '2026-11-25T01:00:00Z',
+        },
+      ],
     });
     const submitRes = await fetch(`${base}/api/feedback`, {
       method: 'POST',
@@ -211,7 +241,7 @@ test('FeedbackStore persists to remote HTTP R2 endpoint and integrates with /api
       body: JSON.stringify(bigNoteBundle),
     });
     assert.equal(submitRes.status, 201);
-    const created = await submitRes.json() as { submissionId: string; feedbackId: string; bytes: number };
+    const created = (await submitRes.json()) as { submissionId: string; feedbackId: string; bytes: number };
     assert.equal(remoteObjects.has(created.submissionId), true);
 
     // 3. FeedbackStore lists, inspects encrypted blob, and deletes submission cleanly.

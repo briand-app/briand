@@ -23,10 +23,7 @@ export default function ShareAppDialog({
   hasNewerDraft = false,
   onClose,
 }: ShareAppDialogProps) {
-  const urls = useMemo(
-    () => buildShareAppUrls(publishedUrl, { supportsDemo }),
-    [publishedUrl, supportsDemo],
-  );
+  const urls = useMemo(() => buildShareAppUrls(publishedUrl, { supportsDemo }), [publishedUrl, supportsDemo]);
   const [mode, setMode] = useState<ShareAppMode>(() => (urls?.sampleDataUrl ? 'sample' : 'wallet'));
   const [copied, setCopied] = useState(false);
   const [manualCopyHint, setManualCopyHint] = useState(false);
@@ -35,9 +32,12 @@ export default function ShareAppDialog({
   const initialOwnerRef = useRef(ownerDid);
   const tabIdPrefix = useId();
 
-  useEffect(() => () => {
-    if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current);
-  }, []);
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   // Close cleanly if owner switches or the published URL becomes unavailable.
   useEffect(() => {
@@ -158,7 +158,15 @@ export default function ShareAppDialog({
             onFocus={event => event.currentTarget.select()}
           />
           <button type="button" className="button primary" onClick={() => void handleCopy()}>
-            {copied ? <><Check size={14} aria-hidden="true" /> Copied</> : <><Copy size={14} aria-hidden="true" /> Copy link</>}
+            {copied ? (
+              <>
+                <Check size={14} aria-hidden="true" /> Copied
+              </>
+            ) : (
+              <>
+                <Copy size={14} aria-hidden="true" /> Copy link
+              </>
+            )}
           </button>
           <a className="button secondary" href={activeUrl} target="_blank" rel="noopener noreferrer">
             Open <ExternalLink size={14} aria-hidden="true" />
@@ -167,13 +175,15 @@ export default function ShareAppDialog({
 
         {manualCopyHint && (
           <p className="share-app-copy-fallback" role="status">
-            Automatic copy is unavailable in this browser. The link above is selected — press Ctrl+C (or Cmd+C) to copy it.
+            Automatic copy is unavailable in this browser. The link above is selected — press Ctrl+C (or Cmd+C) to copy
+            it.
           </p>
         )}
 
         {!urls.sampleDataUrl && (
           <p className="share-app-legacy-note">
-            <QrCode size={13} aria-hidden="true" /> Sample-data mode is unavailable for this older release; the QR opens the live wallet sign-in link.
+            <QrCode size={13} aria-hidden="true" /> Sample-data mode is unavailable for this older release; the QR opens
+            the live wallet sign-in link.
           </p>
         )}
       </div>

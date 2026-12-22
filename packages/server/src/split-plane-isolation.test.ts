@@ -5,11 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { generateEd25519KeyPair } from '@briand/shared/capability-contract';
-import {
-  sha256BodyHex,
-  signSplitPlaneAssertion,
-  type GatewayToMachineClaims,
-} from '@briand/shared/split-plane-auth';
+import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
@@ -58,7 +54,10 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       const localProv = coordinator.provisioner as LocalWorkerMachineProvisioner;
       const dataDir = localProv.getMachineDataDir(machine.machineId);
       assert.ok(dataDir);
-      assert.equal(listAllFilesRecursive(rootDir).some(f => f.endsWith('identity.json')), false);
+      assert.equal(
+        listAllFilesRecursive(rootDir).some(f => f.endsWith('identity.json')),
+        false,
+      );
 
       const sealedEnclaveFile = join(dataDir, 'enclave-keys.sealed.json');
       assert.equal(statSync(sealedEnclaveFile).mode & 0o777, 0o600);
@@ -100,10 +99,7 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.notEqual(machineA.coordinatorPublicKeyJwk?.x, machineB.coordinatorPublicKeyJwk?.x);
 
       const localProv = coordinator.provisioner as LocalWorkerMachineProvisioner;
-      assert.notEqual(
-        localProv.getMachineDataDir(machineA.machineId),
-        localProv.getMachineDataDir(machineB.machineId),
-      );
+      assert.notEqual(localProv.getMachineDataDir(machineA.machineId), localProv.getMachineDataDir(machineB.machineId));
 
       const nowSec = Math.floor(Date.now() / 1000);
       const emptyHash = await sha256BodyHex('');
@@ -211,7 +207,15 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
         name: 'Worker ColdBoot',
         role: 'Ops Engineer',
         machineDataDir: localProv.getMachineDataDir(machine.machineId),
-        proposals: [legacyProposal({ proposalId: 'prop-cold', workerDid, slotIndex: 1, title: 'Runbook', summary: 'Rotate logs weekly.' })],
+        proposals: [
+          legacyProposal({
+            proposalId: 'prop-cold',
+            workerDid,
+            slotIndex: 1,
+            title: 'Runbook',
+            summary: 'Rotate logs weekly.',
+          }),
+        ],
       });
 
       const serverBeforeSuspend = localProv.getActiveMachineServer(machine.machineId);
@@ -230,7 +234,11 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.equal(overviewWhileSuspended.machine.state, 'suspended');
       assert.equal(overviewWhileSuspended.workers[0].pendingProposals, 1);
       assert.equal(coordinator.getWorkerNodeState(ownerDid, 1).proposals.length, 1);
-      assert.equal(localProv.getActiveMachineServer(machine.machineId), undefined, 'mirror reads must not wake the machine');
+      assert.equal(
+        localProv.getActiveMachineServer(machine.machineId),
+        undefined,
+        'mirror reads must not wake the machine',
+      );
 
       // A verdict wakes the machine, which cold-boots from /data with the proposal intact.
       const accepted = await coordinator.verifyAndRecordProposalVerdict({
@@ -256,15 +264,18 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
     process.env.OPENROUTER_API_KEY = 'sk-or-super-secret-gateway-only';
     process.env.ENBOX_OAUTH_MASTER_KEY = '0123456789abcdef0123456789abcdef';
 
-    const containersByHash = new Map<string, {
-      machineId: string;
-      volumeId: string;
-      ownerDid: string;
-      ownerDidHash: string;
-      tier: string;
-      gatewayPublicKeyJwk?: unknown;
-      lastEnsureBody: Record<string, unknown>;
-    }>();
+    const containersByHash = new Map<
+      string,
+      {
+        machineId: string;
+        volumeId: string;
+        ownerDid: string;
+        ownerDidHash: string;
+        tier: string;
+        gatewayPublicKeyJwk?: unknown;
+        lastEnsureBody: Record<string, unknown>;
+      }
+    >();
     let ensureCreates = 0;
 
     const mockFetch: typeof fetch = async (input, init) => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ASSISTANT_PROTOCOL_URI, BRIAND_PROTOCOL_URI } from '@briand/shared/protocol';
+import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
@@ -22,7 +22,7 @@ import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceError, type InferenceProvider } from './inference.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import { dreamScheduleId, MemoryDreamService } from './memory-dream-service.js';
+import { dreamScheduleId } from './memory-dream-service.js';
 import { hasPersonalMemorySignal } from './background-chat.js';
 
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
@@ -54,7 +54,11 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
   let nowMs = Date.now();
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'dream-idle-jobs.sqlite'), secret: 'dream-idle-secret-key-at-least-32-bytes', now: () => nowMs });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'dream-idle-jobs.sqlite'),
+    secret: 'dream-idle-secret-key-at-least-32-bytes',
+    now: () => nowMs,
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   let workerCalls = 0;
   let llmCalls = 0;
@@ -63,7 +67,11 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) => {
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      opts?: { assertActive?: () => void },
+    ) => {
       workerCalls += 1;
       return dwn.execute(req, opts?.assertActive);
     },
@@ -73,7 +81,12 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
     model: 'dream-idle-model',
     generate: async () => {
       llmCalls += 1;
-      return { content: '{"candidates":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' };
+      return {
+        content: '{"candidates":[]}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      };
     },
     run: async () => {
       throw new Error('not used');
@@ -93,14 +106,21 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
 
     // Forgetting a conversation must NOT delete the recurring memory.dream schedule!
     ledger.forgetSources(owner, ['conv-forgotten-1']);
-    assert.equal(ledger.listSchedules(owner).some(s => s.id === dreamScheduleId(owner)), true, 'dream schedule survives forgetSources');
+    assert.equal(
+      ledger.listSchedules(owner).some(s => s.id === dreamScheduleId(owner)),
+      true,
+      'dream schedule survives forgetSources',
+    );
 
     // Mark prior dream completed AFTER last activity -> scheduled dream must skip at $0!
     ledger.recordOwnerActivity(owner, nowMs - 60_000);
     ledger.recordDreamCompleted(owner, nowMs);
 
     const skippedIdle = workspace.submit(owner, 'memory.dream', { trigger: 'schedule' }, 'sched-idle-1');
-    await until(() => ledger.get(owner, skippedIdle.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, skippedIdle.id)));
+    await until(
+      () => ledger.get(owner, skippedIdle.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, skippedIdle.id)),
+    );
     assert.equal((ledger.get(owner, skippedIdle.id).result as { skipReason?: string }).skipReason, 'no_new_activity');
     assert.equal(workerCalls, 0, 'idle scheduled dream never wakes worker DWN');
     assert.equal(llmCalls, 0, 'idle scheduled dream makes 0 LLM calls');
@@ -110,7 +130,10 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
     ledger.recordOwnerActivity(owner, nowMs);
     allowCredits = false;
     const skippedCredits = workspace.submit(owner, 'memory.dream', { trigger: 'schedule' }, 'sched-credits-1');
-    await until(() => ledger.get(owner, skippedCredits.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, skippedCredits.id)));
+    await until(
+      () => ledger.get(owner, skippedCredits.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, skippedCredits.id)),
+    );
     assert.equal((ledger.get(owner, skippedCredits.id).result as { skipReason?: string }).skipReason, 'low_credits');
     assert.equal(workerCalls, 0, 'low-credit scheduled dream never wakes worker DWN');
     assert.equal(llmCalls, 0, 'low-credit scheduled dream makes 0 LLM calls');
@@ -131,12 +154,16 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'dream-full-jobs.sqlite'), secret: 'dream-full-secret-key-at-least-32-bytes' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'dream-full-jobs.sqlite'),
+    secret: 'dream-full-secret-key-at-least-32-bytes',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) => dwn.execute(req, opts?.assertActive),
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
+      dwn.execute(req, opts?.assertActive),
   } as unknown as CloudCoordinator;
 
   await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'collaboration')!, false);
@@ -144,17 +171,86 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
 
   // Seed conversations (1 normal first-party, 1 external Claude sync, 1 blocked by safety 403, 1 purged!)
   const nowIso = new Date().toISOString();
-  const c1 = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', operationId: 'c1', data: { title: 'Travel & diet', createdAt: nowIso, updatedAt: nowIso } });
-  const m1 = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'message', operationId: 'm1', data: { conversationId: c1.recordId!, role: 'user', content: 'I am severely allergic to peanuts and prefer window seats when flying.', createdAt: nowIso } });
+  const c1 = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'conversation',
+    operationId: 'c1',
+    data: { title: 'Travel & diet', createdAt: nowIso, updatedAt: nowIso },
+  });
+  const m1 = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'message',
+    operationId: 'm1',
+    data: {
+      conversationId: c1.recordId!,
+      role: 'user',
+      content: 'I am severely allergic to peanuts and prefer window seats when flying.',
+      createdAt: nowIso,
+    },
+  });
 
-  const cExt = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', operationId: 'cext', data: { title: '[Claude] External chat', externalSource: 'claude', externalId: 'ext-1', createdAt: nowIso, updatedAt: nowIso } });
-  const mExt = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'message', operationId: 'mext', data: { conversationId: cExt.recordId!, role: 'user', content: 'Maybe switch to Rust for CLI tools.', createdAt: nowIso } });
+  const cExt = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'conversation',
+    operationId: 'cext',
+    data: {
+      title: '[Claude] External chat',
+      externalSource: 'claude',
+      externalId: 'ext-1',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const mExt = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'message',
+    operationId: 'mext',
+    data: {
+      conversationId: cExt.recordId!,
+      role: 'user',
+      content: 'Maybe switch to Rust for CLI tools.',
+      createdAt: nowIso,
+    },
+  });
 
-  const cBlocked = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', operationId: 'cblk', data: { title: 'Blocked thread', createdAt: nowIso, updatedAt: nowIso } });
-  await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'message', operationId: 'mblk', data: { conversationId: cBlocked.recordId!, role: 'user', content: 'TRIGGER_SAFETY_403_TEST', createdAt: nowIso } });
+  const cBlocked = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'conversation',
+    operationId: 'cblk',
+    data: { title: 'Blocked thread', createdAt: nowIso, updatedAt: nowIso },
+  });
+  await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'message',
+    operationId: 'mblk',
+    data: { conversationId: cBlocked.recordId!, role: 'user', content: 'TRIGGER_SAFETY_403_TEST', createdAt: nowIso },
+  });
 
-  const cPurged = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', operationId: 'cpurge', data: { title: 'Purged secret thread', createdAt: nowIso, updatedAt: nowIso } });
-  await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'message', operationId: 'mpurge', data: { conversationId: cPurged.recordId!, role: 'user', content: 'PURGED_CANARY_MUST_NEVER_APPEAR', createdAt: nowIso } });
+  const cPurged = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'conversation',
+    operationId: 'cpurge',
+    data: { title: 'Purged secret thread', createdAt: nowIso, updatedAt: nowIso },
+  });
+  await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'message',
+    operationId: 'mpurge',
+    data: {
+      conversationId: cPurged.recordId!,
+      role: 'user',
+      content: 'PURGED_CANARY_MUST_NEVER_APPEAR',
+      createdAt: nowIso,
+    },
+  });
   const purgedConvDigest = await purgeTargetDigest('conversation', cPurged.recordId!);
   await dwn.execute({
     operation: 'commit',
@@ -162,7 +258,14 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     path: 'purge',
     operationId: 'purge-c4',
     tags: { key: 'purge-c4' },
-    data: { schemaVersion: 1, purgeId: 'purge-c4', targetType: 'conversation', targetDigest: purgedConvDigest, cascadedDigests: [], createdAt: nowIso },
+    data: {
+      schemaVersion: 1,
+      purgeId: 'purge-c4',
+      targetType: 'conversation',
+      targetDigest: purgedConvDigest,
+      cascadedDigests: [],
+      createdAt: nowIso,
+    },
   });
 
   // Seed existing memories:
@@ -171,26 +274,158 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   // - 1 outdated task fact that structured Tasks record will reconcile
   // - 1 protected user constraint that Pass B tries to overwrite (must stay untouched!)
   // - 1 memory with a lexical blind spot ("allergic to peanuts" missed by "nut allergy food restrictions")
-  const dupA = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: 'dupA', data: { content: 'Prefers TypeScript over plain JavaScript', category: 'preference', kind: 'preference', status: 'confirmed', originClass: 'user', slotKey: 'dev:lang', evidence: [{ conversationId: 'old-c1' }], createdAt: nowIso, updatedAt: nowIso } });
-  const dupB = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: 'dupB', data: { content: 'Likes using TypeScript rather than JavaScript', category: 'preference', kind: 'preference', status: 'confirmed', originClass: 'user', evidence: [{ conversationId: 'old-c2' }], createdAt: nowIso, updatedAt: nowIso } });
-  const expiredMem = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: 'exp1', data: { content: 'Visiting Chicago for a conference this week', category: 'fact', kind: 'fact', status: 'confirmed', originClass: 'user', expiresAt: '2025-01-01T00:00:00.000Z', createdAt: '2024-12-25T00:00:00.000Z', updatedAt: '2024-12-25T00:00:00.000Z' } });
-  const outdatedTaskMem = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: 'taskmem', data: { content: 'Still needs to submit 2025 tax return', category: 'project', kind: 'fact', status: 'confirmed', originClass: 'user', slotKey: 'taxes:2025', createdAt: nowIso, updatedAt: nowIso } });
-  const constraintMem = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: 'cons1', data: { content: 'Never spend more than $500 per night on hotels', category: 'project', kind: 'constraint', status: 'confirmed', originClass: 'user', slotKey: 'travel:hotel-cap', createdAt: nowIso, updatedAt: nowIso } });
-  const allergyMem = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: 'allergy1', data: { content: 'Severely allergic to peanuts', category: 'profile', kind: 'fact', status: 'confirmed', originClass: 'user', createdAt: nowIso, updatedAt: nowIso } });
+  const dupA = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'dupA',
+    data: {
+      content: 'Prefers TypeScript over plain JavaScript',
+      category: 'preference',
+      kind: 'preference',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'dev:lang',
+      evidence: [{ conversationId: 'old-c1' }],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const dupB = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'dupB',
+    data: {
+      content: 'Likes using TypeScript rather than JavaScript',
+      category: 'preference',
+      kind: 'preference',
+      status: 'confirmed',
+      originClass: 'user',
+      evidence: [{ conversationId: 'old-c2' }],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const expiredMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'exp1',
+    data: {
+      content: 'Visiting Chicago for a conference this week',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      expiresAt: '2025-01-01T00:00:00.000Z',
+      createdAt: '2024-12-25T00:00:00.000Z',
+      updatedAt: '2024-12-25T00:00:00.000Z',
+    },
+  });
+  const outdatedTaskMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'taskmem',
+    data: {
+      content: 'Still needs to submit 2025 tax return',
+      category: 'project',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'taxes:2025',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const constraintMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'cons1',
+    data: {
+      content: 'Never spend more than $500 per night on hotels',
+      category: 'project',
+      kind: 'constraint',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'travel:hotel-cap',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const allergyMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'allergy1',
+    data: {
+      content: 'Severely allergic to peanuts',
+      category: 'profile',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
 
   // Seed structured Tasks record showing 2025 tax return is DONE!
-  const taxTask = await dwn.execute({ operation: 'commit', module: TASKS_URI, path: 'task', operationId: 'tax-done', data: { title: 'Submit 2025 tax return', state: 'done' } });
+  const taxTask = await dwn.execute({
+    operation: 'commit',
+    module: TASKS_URI,
+    path: 'task',
+    operationId: 'tax-done',
+    data: { title: 'Submit 2025 tax return', state: 'done' },
+  });
 
   // Confirm pre-dream blind spot: "nut allergy food restrictions" does NOT match "Severely allergic to peanuts" yet!
-  const beforeProbe = recallMemoriesDetailed('nut allergy food restrictions', [
-    { id: allergyMem.recordId!, content: 'Severely allergic to peanuts', category: 'profile', kind: 'fact', status: 'confirmed', originClass: 'user' },
-  ], 5);
+  const beforeProbe = recallMemoriesDetailed(
+    'nut allergy food restrictions',
+    [
+      {
+        id: allergyMem.recordId!,
+        content: 'Severely allergic to peanuts',
+        category: 'profile',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    ],
+    5,
+  );
   assert.equal(beforeProbe.memories.length, 1); // profile gives +1 baseScore — let's test with a non-profile blind spot or rank test!
   // Let's also verify with category: 'fact' so baseScore is strictly 0 without keywords!
-  const blindMem = await dwn.execute({ operation: 'commit', module: ASSISTANT_PROTOCOL_URI, path: 'memory', operationId: 'blind1', data: { content: 'Severe reaction to legumes like peanuts', category: 'fact', kind: 'fact', status: 'confirmed', originClass: 'user', createdAt: nowIso, updatedAt: nowIso } });
-  const beforeBlind = recallMemoriesDetailed('nut allergy food restrictions', [
-    { id: blindMem.recordId!, content: 'Severe reaction to legumes like peanuts', category: 'fact', kind: 'fact', status: 'confirmed', originClass: 'user' },
-  ], 5);
+  const blindMem = await dwn.execute({
+    operation: 'commit',
+    module: ASSISTANT_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'blind1',
+    data: {
+      content: 'Severe reaction to legumes like peanuts',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const beforeBlind = recallMemoriesDetailed(
+    'nut allergy food restrictions',
+    [
+      {
+        id: blindMem.recordId!,
+        content: 'Severe reaction to legumes like peanuts',
+        category: 'fact',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    ],
+    5,
+  );
   assert.equal(beforeBlind.memories.length, 0, 'pre-dream lexical blind spot misses query');
 
   const seenPrompts: string[] = [];
@@ -199,7 +434,11 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     generate: async req => {
       assert.equal(req.purpose, 'memory');
       seenPrompts.push(req.prompt);
-      assert.equal(req.prompt.includes('PURGED_CANARY_MUST_NEVER_APPEAR'), false, 'purged conversation never enters LLM prompt');
+      assert.equal(
+        req.prompt.includes('PURGED_CANARY_MUST_NEVER_APPEAR'),
+        false,
+        'purged conversation never enters LLM prompt',
+      );
 
       if (req.prompt.includes('TRIGGER_SAFETY_403_TEST')) {
         throw new InferenceError('Blocked by safety classifier', 403);
@@ -244,7 +483,12 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
             finishReason: 'stop',
           };
         }
-        return { content: '{"candidates":[]}', reasoningDetails: [], usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 }, finishReason: 'stop' };
+        return {
+          content: '{"candidates":[]}',
+          reasoningDetails: [],
+          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          finishReason: 'stop',
+        };
       }
 
       // Pass B reconciliation + MemDream probes
@@ -314,7 +558,10 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   try {
     workspace.start();
     const job = workspace.memoryDream.runNow(owner, 'full-dream-1', 'auto');
-    await until(() => ledger.get(owner, job.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, job.id)));
+    await until(
+      () => ledger.get(owner, job.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, job.id)),
+    );
 
     const result = ledger.get(owner, job.id).result as {
       status: string;
@@ -329,8 +576,9 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     assert.ok(result.appliedCount >= 4);
 
     // Inspect resulting memories in DWN
-    const allMems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
-      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    const allMems = (
+      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+    ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
 
     // 1. First-party Pass A synthesis auto-confirmed with user origin + conversation evidence
     const seatMem = allMems.find(m => m.content === 'Prefers window seats when flying');
@@ -369,8 +617,15 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     assert.ok(reconciledNew);
     assert.equal(reconciledNew.status, 'confirmed');
     assert.equal(reconciledNew.supersedesId, outdatedTaskMem.recordId);
-    assert.equal(reconciledNew.evidence?.some(e => e.recordId === outdatedTaskMem.recordId), false, 'supersedesId never leaks into evidence');
-    assert.equal(reconciledNew.evidence?.some(e => e.recordId === taxTask.recordId), true);
+    assert.equal(
+      reconciledNew.evidence?.some(e => e.recordId === outdatedTaskMem.recordId),
+      false,
+      'supersedesId never leaks into evidence',
+    );
+    assert.equal(
+      reconciledNew.evidence?.some(e => e.recordId === taxTask.recordId),
+      true,
+    );
     assert.equal(reconciledOld.status, 'superseded');
     assert.equal(reconciledOld.archiveReason, 'reconciled');
 
@@ -394,12 +649,17 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     // 6b. Restoring a reconciled memory unlinks supersedesId on the successor so resolveMemorySet keeps it active!
     const restoredReconciled = await workspace.memoryDream.restoreMemory(owner, outdatedTaskMem.recordId!);
     assert.equal(restoredReconciled.status, 'confirmed');
-    const postRestoreMems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
-      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    const postRestoreMems = (
+      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+    ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     const resolvedPostRestore = resolveMemorySet(postRestoreMems);
     const activeRestored = resolvedPostRestore.find(m => m.id === outdatedTaskMem.recordId)!;
     const unlinkedSuccessor = resolvedPostRestore.find(m => m.id === reconciledNew.id)!;
-    assert.equal(activeRestored.status, 'confirmed', 'restored reconciled memory stays confirmed after resolveMemorySet');
+    assert.equal(
+      activeRestored.status,
+      'confirmed',
+      'restored reconciled memory stays confirmed after resolveMemorySet',
+    );
     assert.equal(isActiveMemory(activeRestored), true);
     assert.equal(unlinkedSuccessor.supersedesId, undefined, 'successor supersedesId link removed on restore');
     assert.equal(unlinkedSuccessor.status, 'superseded', 'dream-generated successor archived cleanly on restore');
@@ -414,7 +674,11 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     // 8. Dream Journal trace persisted and returned by getOverview() with skippedBlockedConversations = 1
     const overview = await workspace.memoryDream.getOverview(owner);
     assert.equal(overview.journals.length, 1);
-    assert.equal(overview.journals[0].skippedBlockedConversations, 1, '403 conversation isolated without failing dream cycle');
+    assert.equal(
+      overview.journals[0].skippedBlockedConversations,
+      1,
+      '403 conversation isolated without failing dream cycle',
+    );
     assert.ok(overview.journals[0].actions.some(a => a.type === 'enriched'));
     assert.ok(overview.state?.lastTraceId === job.id);
   } finally {
@@ -438,12 +702,16 @@ test('Post-turn memory capture saves explicit markers at 0 LLM calls and gated p
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'postturn-jobs.sqlite'), secret: 'postturn-secret-key-at-least-32-bytes' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'postturn-jobs.sqlite'),
+    secret: 'postturn-secret-key-at-least-32-bytes',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) => dwn.execute(req, opts?.assertActive),
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
+      dwn.execute(req, opts?.assertActive),
   } as unknown as CloudCoordinator;
 
   let memoryExtractCalls = 0;
@@ -454,14 +722,26 @@ test('Post-turn memory capture saves explicit markers at 0 LLM calls and gated p
         memoryExtractCalls += 1;
         return {
           content: JSON.stringify({
-            memories: [{ content: 'Prefers dark mode in all editors', category: 'preference', kind: 'preference', slotKey: 'ui:theme' }],
+            memories: [
+              {
+                content: 'Prefers dark mode in all editors',
+                category: 'preference',
+                kind: 'preference',
+                slotKey: 'ui:theme',
+              },
+            ],
           }),
           reasoningDetails: [],
           usage: { promptTokens: 20, completionTokens: 15, totalTokens: 35 },
           finishReason: 'stop',
         };
       }
-      return { content: '{"modules":[]}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' };
+      return {
+        content: '{"modules":[]}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      };
     },
     run: async () => ({
       content: 'Got it, I will remember that you prefer dark mode.',
@@ -483,16 +763,31 @@ test('Post-turn memory capture saves explicit markers at 0 LLM calls and gated p
     const turn = workspace.submit(
       owner,
       'assistant.turn',
-      { text: 'Decision: Use PostgreSQL for analytics.\nRemember that I prefer dark mode in all editors.', conversationKey: 'postturn-conversation-01' },
+      {
+        text: 'Decision: Use PostgreSQL for analytics.\nRemember that I prefer dark mode in all editors.',
+        conversationKey: 'postturn-conversation-01',
+      },
       'postturn-1',
     );
-    await until(() => ledger.get(owner, turn.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, turn.id)));
+    await until(
+      () => ledger.get(owner, turn.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, turn.id)),
+    );
     assert.equal(memoryExtractCalls, 1);
 
-    const memories = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
-      .map(r => r.data as unknown as MemoryRecord);
-    assert.ok(memories.some(m => m.content.includes('PostgreSQL') && m.kind === 'decision'), 'deterministic marker saved');
-    assert.ok(memories.some(m => m.content === 'Prefers dark mode in all editors' && m.status === 'confirmed' && m.originClass === 'user'), 'LLM post-turn preference saved');
+    const memories = (
+      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+    ).records!.map(r => r.data as unknown as MemoryRecord);
+    assert.ok(
+      memories.some(m => m.content.includes('PostgreSQL') && m.kind === 'decision'),
+      'deterministic marker saved',
+    );
+    assert.ok(
+      memories.some(
+        m => m.content === 'Prefers dark mode in all editors' && m.status === 'confirmed' && m.originClass === 'user',
+      ),
+      'LLM post-turn preference saved',
+    );
   } finally {
     await runner.close();
     ledger.close();
@@ -510,12 +805,16 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'dream-review-jobs.sqlite'), secret: 'dream-review-secret-key-at-least-32-bytes' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'dream-review-jobs.sqlite'),
+    secret: 'dream-review-secret-key-at-least-32-bytes',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) => dwn.execute(req, opts?.assertActive),
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
+      dwn.execute(req, opts?.assertActive),
   } as unknown as CloudCoordinator;
 
   const nowIso = new Date().toISOString();
@@ -524,29 +823,53 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
     module: ASSISTANT_PROTOCOL_URI,
     path: 'memory',
     operationId: 'rev-exp',
-    data: { content: 'Temporary Denver trip', category: 'fact', kind: 'fact', status: 'confirmed', originClass: 'user', expiresAt: '2025-01-01T00:00:00.000Z', createdAt: nowIso, updatedAt: nowIso },
+    data: {
+      content: 'Temporary Denver trip',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      expiresAt: '2025-01-01T00:00:00.000Z',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
   });
 
   const inference: InferenceProvider = {
     model: 'dream-review-model',
     generate: async () => ({
-      content: JSON.stringify({ merges: [], reconciliations: [], archivals: [{ memoryId: exp.recordId, reason: 'Trip ended' }], conflicts: [], probes: [] }),
+      content: JSON.stringify({
+        merges: [],
+        reconciliations: [],
+        archivals: [{ memoryId: exp.recordId, reason: 'Trip ended' }],
+        conflicts: [],
+        probes: [],
+      }),
       reasoningDetails: [],
       usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
       finishReason: 'stop',
     }),
-    run: async () => { throw new Error('not used'); },
+    run: async () => {
+      throw new Error('not used');
+    },
   };
   const workspace = new BackgroundWorkspace(coordinator, { inference });
 
   try {
     workspace.start();
-    const updated = await workspace.memoryDream.updateSchedule(owner, { enabled: true, intervalHours: 24, mode: 'review' });
+    const updated = await workspace.memoryDream.updateSchedule(owner, {
+      enabled: true,
+      intervalHours: 24,
+      mode: 'review',
+    });
     assert.equal(updated.config.intervalHours, 24);
     assert.equal(updated.config.mode, 'review');
 
     const job = workspace.memoryDream.runNow(owner, 'review-run-1');
-    await until(() => ledger.get(owner, job.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, job.id)));
+    await until(
+      () => ledger.get(owner, job.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, job.id)),
+    );
 
     const mems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!;
     const stillConfirmed = mems.find(r => r.id === exp.recordId)!;
@@ -556,7 +879,10 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
     assert.equal(overview.config.mode, 'review');
     assert.equal(overview.config.intervalHours, 24);
     assert.equal(overview.journals.length, 1);
-    assert.equal(overview.journals[0].actions.every(a => a.applied === false), true);
+    assert.equal(
+      overview.journals[0].actions.every(a => a.applied === false),
+      true,
+    );
   } finally {
     await runner.close();
     ledger.close();
@@ -583,7 +909,8 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) => dwn.execute(req, opts?.assertActive),
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
+      dwn.execute(req, opts?.assertActive),
   } as unknown as CloudCoordinator;
 
   const baseIso = new Date(nowMs - 60 * 60_000).toISOString();
@@ -683,7 +1010,12 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
             finishReason: 'stop',
           };
         }
-        return { content: '{"candidates":[]}', reasoningDetails: [], usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 }, finishReason: 'stop' };
+        return {
+          content: '{"candidates":[]}',
+          reasoningDetails: [],
+          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          finishReason: 'stop',
+        };
       }
 
       if (phaseMode === 'review') {
@@ -780,7 +1112,10 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     ledger.recordOwnerActivity(owner, nowMs);
     currentRunScanned = [];
     const sched1 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-1');
-    await until(() => ledger.get(owner, sched1.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, sched1.id)));
+    await until(
+      () => ledger.get(owner, sched1.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, sched1.id)),
+    );
     scannedConvIdsByRun.push([...currentRunScanned]);
     assert.equal(scannedConvIdsByRun[0].length, 20, 'first scheduled run scans 20 oldest chats');
     assert.equal(scannedConvIdsByRun[0].includes(convIds[20]), false, 'newest 21st chat remains in backlog');
@@ -788,25 +1123,39 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     // Next scheduled run picks up the 21st chat WITHOUT requiring brand-new user activity!
     currentRunScanned = [];
     const sched2 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-2');
-    await until(() => ledger.get(owner, sched2.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, sched2.id)));
+    await until(
+      () => ledger.get(owner, sched2.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, sched2.id)),
+    );
     scannedConvIdsByRun.push([...currentRunScanned]);
     assert.deepEqual(scannedConvIdsByRun[1], [convIds[20]], 'second scheduled run catches up the remaining 21st chat');
 
     // Third scheduled run with no new activity skips at $0
     currentRunScanned = [];
     const sched3 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-3');
-    await until(() => ledger.get(owner, sched3.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, sched3.id)));
+    await until(
+      () => ledger.get(owner, sched3.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, sched3.id)),
+    );
     assert.equal((ledger.get(owner, sched3.id).result as { skipReason?: string }).skipReason, 'no_new_activity');
 
     // Finding 2: Review mode NEVER mutates existing memory keywords AND unreviewed suggestions do NOT affect chat replies
     phaseMode = 'review';
     currentRunScanned = [];
     const reviewJob = workspace.memoryDream.runNow(owner, 'reg-review-1', 'review');
-    await until(() => ledger.get(owner, reviewJob.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, reviewJob.id)));
-    const memsAfterReview = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
-      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    await until(
+      () => ledger.get(owner, reviewJob.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, reviewJob.id)),
+    );
+    const memsAfterReview = (
+      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+    ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     const blindAfterReview = memsAfterReview.find(m => m.id === blindMem.recordId)!;
-    assert.equal(blindAfterReview.keywords, undefined, 'review mode does not auto-write keywords onto existing memories');
+    assert.equal(
+      blindAfterReview.keywords,
+      undefined,
+      'review mode does not auto-write keywords onto existing memories',
+    );
     const unrevSuggestion = memsAfterReview.find(m => m.content.includes('aisle seats'))!;
     assert.ok(unrevSuggestion);
     assert.equal(unrevSuggestion.status, 'unreviewed');
@@ -815,19 +1164,35 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
       0,
       'confirmedOnly recall excludes unreviewed suggestions',
     );
-    const chatTurn = workspace.submit(owner, 'assistant.turn', { text: 'What are my aisle seats preferences?', conversationKey: 'reg-chat-turn-0001' }, 'reg-chat-1');
-    await until(() => ledger.get(owner, chatTurn.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, chatTurn.id)));
+    const chatTurn = workspace.submit(
+      owner,
+      'assistant.turn',
+      { text: 'What are my aisle seats preferences?', conversationKey: 'reg-chat-turn-0001' },
+      'reg-chat-1',
+    );
+    await until(
+      () => ledger.get(owner, chatTurn.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, chatTurn.id)),
+    );
 
     // Finding 3: Auto-mode duplicate merge CANNOT rewrite confirmed user constraint ($500 -> $2,000)
     phaseMode = 'auto-merge';
     currentRunScanned = [];
     const mergeJob = workspace.memoryDream.runNow(owner, 'reg-merge-1', 'auto');
-    await until(() => ledger.get(owner, mergeJob.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, mergeJob.id)));
-    const memsAfterMerge = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
-      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    await until(
+      () => ledger.get(owner, mergeJob.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, mergeJob.id)),
+    );
+    const memsAfterMerge = (
+      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+    ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     const ruleAfterMerge = memsAfterMerge.find(m => m.id === ruleMem.recordId)!;
     const dupAfterMerge = memsAfterMerge.find(m => m.id === dupNote.recordId)!;
-    assert.equal(ruleAfterMerge.content, 'Never spend more than $500 per night on hotels', 'confirmed rule preserved verbatim');
+    assert.equal(
+      ruleAfterMerge.content,
+      'Never spend more than $500 per night on hotels',
+      'confirmed rule preserved verbatim',
+    );
     assert.equal(dupAfterMerge.status, 'confirmed', 'duplicate not archived when merge was staged for review');
 
     // Finding 1: Permanently deleting a memory scrubs its full text from Dream Journal immediately!
@@ -840,8 +1205,13 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     // Permanently delete via the owner wallet (matching browser executeCleanForget), then confirm storage + journal are clean!
     await f.ownerEnbox.dwn.records.delete({ from: owner, recordId: blindMem.recordId!, prune: true });
     await f.ownerEnbox.dwn.records.delete({ recordId: blindMem.recordId!, prune: true }).catch(() => undefined);
-    const remainingMems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!;
-    assert.equal(remainingMems.some(r => r.id === blindMem.recordId), false, 'memory is gone from DWN storage');
+    const remainingMems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' }))
+      .records!;
+    assert.equal(
+      remainingMems.some(r => r.id === blindMem.recordId),
+      false,
+      'memory is gone from DWN storage',
+    );
     const postDeleteOverview = await workspace.memoryDream.getOverview(owner);
     assert.equal(
       JSON.stringify(postDeleteOverview.journals).includes('FORGOTTEN_PRIVATE_CANARY_TEXT'),
@@ -865,12 +1235,16 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'dream-pending-jobs.sqlite'), secret: 'dream-pending-secret-key-at-least-32-bytes' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'dream-pending-jobs.sqlite'),
+    secret: 'dream-pending-secret-key-at-least-32-bytes',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) => dwn.execute(req, opts?.assertActive),
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
+      dwn.execute(req, opts?.assertActive),
   } as unknown as CloudCoordinator;
 
   const nowIso = new Date().toISOString();
@@ -956,22 +1330,33 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
           finishReason: 'stop',
         };
       }
-      return { content: '{"candidates":[]}', reasoningDetails: [], usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 }, finishReason: 'stop' };
+      return {
+        content: '{"candidates":[]}',
+        reasoningDetails: [],
+        usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+        finishReason: 'stop',
+      };
     },
-    run: async () => { throw new Error('not used'); },
+    run: async () => {
+      throw new Error('not used');
+    },
   };
 
   const workspace = new BackgroundWorkspace(coordinator, { inference });
   try {
     workspace.start();
     const job = workspace.memoryDream.runNow(owner, 'pend-dream-1', 'auto');
-    await until(() => ledger.get(owner, job.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, job.id)));
+    await until(
+      () => ledger.get(owner, job.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, job.id)),
+    );
 
     assert.equal(sawDublinInPassB, true, 'confirmed Dublin remains active in Dream inputs while Galway awaits review');
     assert.equal(sawSlotConflictInPassB, false, 'pending supersession proposal does not create a false slot conflict');
 
-    const rowsAfter = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
-      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    const rowsAfter = (
+      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+    ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     assert.equal(rowsAfter.find(m => m.id === dublin.recordId)!.status, 'confirmed', 'Dublin stays confirmed');
     const galwayAfter = rowsAfter.find(m => m.id === galway.recordId)!;
     assert.equal(galwayAfter.status, 'unreviewed', 'pending Galway proposal is never auto-merged or auto-archived');
@@ -979,9 +1364,14 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
 
     // Restoring Dublin must NOT unlink the pending Galway proposal
     await workspace.memoryDream.restoreMemory(owner, dublin.recordId!);
-    const rowsAfterRestore = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!
-      .map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
-    assert.equal(rowsAfterRestore.find(m => m.id === galway.recordId)!.supersedesId, dublin.recordId, 'restore preserves pending proposal link');
+    const rowsAfterRestore = (
+      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+    ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+    assert.equal(
+      rowsAfterRestore.find(m => m.id === galway.recordId)!.supersedesId,
+      dublin.recordId,
+      'restore preserves pending proposal link',
+    );
     assert.equal(rowsAfterRestore.find(m => m.id === galway.recordId)!.status, 'unreviewed');
 
     // Restoring a hidden memory is refused

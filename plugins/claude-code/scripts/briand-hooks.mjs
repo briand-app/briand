@@ -35,7 +35,6 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import {
   computeHookItemIdempotencyKey,
-  computeMarkerDigest,
   createJsonlUserLineScanner,
   detectSecretLeak,
   extractHookMemoryMarkers,
@@ -435,7 +434,9 @@ export async function coordinateAccessTokenRefresh(authPath, expectedAuth, optio
             scope: data.scope || claims.scope || diskAuth.scope,
             ownerDid: claims.sub || diskAuth.ownerDid,
             connectorEntryId: claims.entry_id || diskAuth.connectorEntryId,
-            grantGeneration: Number.isInteger(claims.grant_generation) ? claims.grant_generation : diskAuth.grantGeneration,
+            grantGeneration: Number.isInteger(claims.grant_generation)
+              ? claims.grant_generation
+              : diskAuth.grantGeneration,
             reconnectRequired: false,
             reconnectReason: undefined,
           });
@@ -479,7 +480,9 @@ export async function coordinateAccessTokenRefresh(authPath, expectedAuth, optio
 }
 
 export function computeMemoryContextDigest(text) {
-  return createHash('sha256').update(`enbox:mcp-hook-context:v1\0${String(text || '').trim()}`).digest('hex');
+  return createHash('sha256')
+    .update(`enbox:mcp-hook-context:v1\0${String(text || '').trim()}`)
+    .digest('hex');
 }
 
 export function computeScopedRecallCacheKey(scope, queryDigest) {
@@ -506,7 +509,11 @@ function buildHookProfileLine(profile) {
   if (!profile || !profile.exists) return undefined;
   const clean = (val, max) => {
     if (typeof val !== 'string') return undefined;
-    const flat = val.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+    const flat = val
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+      .replace(/[<>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!flat) return undefined;
     return flat.length <= max ? flat : `${flat.slice(0, max - 1).trimEnd()}…`;
   };
@@ -537,8 +544,16 @@ function buildHookCollectionsLine(collections) {
   const items = [];
   for (const col of collections) {
     if (!col || typeof col.label !== 'string' || typeof col.uri !== 'string') continue;
-    const label = col.label.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
-    const uri = col.uri.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+    const label = col.label
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+      .replace(/[<>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const uri = col.uri
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+      .replace(/[<>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!label || !uri) continue;
     items.push(`${label} (${uri})`);
     if (items.length >= 12) break;
@@ -568,7 +583,9 @@ export function formatInjectedMemoryContext(memories, maxChars = MAX_INJECTED_CO
   const collectionsLine = buildHookCollectionsLine(extras?.authorizedCollections);
   if (collectionsLine) pushLine(collectionsLine);
   for (const m of memories) {
-    const rawLine = `- [${String(m.kind || 'fact').toUpperCase()}] (${m.id}): ${String(m.content || '').replace(/\s+/g, ' ').trim()}`;
+    const rawLine = `- [${String(m.kind || 'fact').toUpperCase()}] (${m.id}): ${String(m.content || '')
+      .replace(/\s+/g, ' ')
+      .trim()}`;
     const line = rawLine.length > 600 ? `${rawLine.slice(0, 599)}…` : rawLine;
     if (!pushLine(line)) break;
   }
@@ -1055,7 +1072,9 @@ function appendMarkersToPending(sessionId, cur, markers, nowMs) {
 function enqueueMarkersFromEntries(sessionId, currentState, entries, nowMs) {
   const capturedSet = new Set(Array.isArray(currentState?.capturedDigests) ? currentState.capturedDigests : []);
   const rejectedSet = new Set(
-    (Array.isArray(currentState?.rejectedProposals) ? currentState.rejectedProposals : []).map(r => r?.digest).filter(Boolean),
+    (Array.isArray(currentState?.rejectedProposals) ? currentState.rejectedProposals : [])
+      .map(r => r?.digest)
+      .filter(Boolean),
   );
   const pending = Array.isArray(currentState?.pendingProposals) ? [...currentState.pendingProposals] : [];
   const pendingKeys = new Set(pending.map(p => p.itemKey));
@@ -1183,14 +1202,7 @@ function toRejectedProposalEntry(item, reason, nowMs) {
   };
 }
 
-async function deliverPendingProposals({
-  sessionId,
-  connectionKey,
-  stateStore,
-  callTool,
-  signal,
-  nowFn,
-}) {
+async function deliverPendingProposals({ sessionId, connectionKey, stateStore, callTool, signal, nowFn }) {
   const initial = stateStore.getSession(sessionId, connectionKey);
   if (!initial?.pendingProposals?.length) {
     return { stagedCount: 0, remainingCount: 0, rejectedCount: 0, rateLimited: false };
@@ -1390,7 +1402,9 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
         fetchImpl: options.fetchImpl,
       }));
 
-  const sessionId = String(payload?.session_id || payload?.sessionId || 'default-session').trim().slice(0, 160);
+  const sessionId = String(payload?.session_id || payload?.sessionId || 'default-session')
+    .trim()
+    .slice(0, 160);
   const cwd = typeof payload?.cwd === 'string' && payload.cwd.trim() ? payload.cwd.trim() : process.cwd();
   const isBackgroundCapture = eventName === 'SessionEnd' || eventName === 'PreCompact';
   const timeoutMs = options.timeoutMs ?? (isBackgroundCapture ? 8_000 : 1_200);
@@ -1410,7 +1424,12 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
         const promptAt = typeof payload?.timestamp === 'number' ? payload.timestamp : nowFn();
         await stateStore.updateSessionAtomic(
           sessionId,
-          cur => mergeSessionState(cur, { lastPrompt: cleaned.slice(0, 16_000), lastPromptAt: promptAt, updatedAt: nowFn() }),
+          cur =>
+            mergeSessionState(cur, {
+              lastPrompt: cleaned.slice(0, 16_000),
+              lastPromptAt: promptAt,
+              updatedAt: nowFn(),
+            }),
           connectionKey,
         );
       }
@@ -1443,15 +1462,11 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
       const recalled = await callTool('memory_recall', { query, mode: 'current', limit: 6 }, controller.signal);
       const rawMemories = Array.isArray(recalled?.memories) ? recalled.memories : [];
       const coreMemories = Array.isArray(recalled?.coreContext) ? recalled.coreContext : [];
-      const memories =
-        rawMemories.length > 0
-          ? rawMemories
-          : eventName === 'SessionStart'
-            ? coreMemories
-            : [];
-      const profile = recalled?.profile && typeof recalled.profile === 'object' && !Array.isArray(recalled.profile)
-        ? recalled.profile
-        : undefined;
+      const memories = rawMemories.length > 0 ? rawMemories : eventName === 'SessionStart' ? coreMemories : [];
+      const profile =
+        recalled?.profile && typeof recalled.profile === 'object' && !Array.isArray(recalled.profile)
+          ? recalled.profile
+          : undefined;
       const authorizedCollections = Array.isArray(recalled?.authorizedCollections)
         ? recalled.authorizedCollections
         : [];
@@ -1521,9 +1536,7 @@ export async function runHookFromPayload(eventName, payload, options = {}) {
                   : undefined;
               const delta = readTranscriptEntriesDelta(cleanPath, cur?.transcriptOffset ?? 0, priorId);
               if (delta.clipped) clipped = true;
-              const baseState = delta.reset
-                ? { ...cur, transcriptOffset: 0, lineMarkerOffset: 0 }
-                : cur;
+              const baseState = delta.reset ? { ...cur, transcriptOffset: 0, lineMarkerOffset: 0 } : cur;
               const queued = enqueueMarkersFromEntries(sessionId, baseState, delta.entries, nowFn());
               return mergeSessionState(cur, {
                 pendingProposals: queued.pendingProposals,
@@ -1756,7 +1769,8 @@ export function computeStatus(stateDir, nowMs = Date.now()) {
   } else if (!recallReady && !captureReady) {
     nextStep = 'Granted permissions lack memory:read and memory:propose. Run: briand-hooks login';
   } else if (recallReady && !captureReady) {
-    nextStep = 'Recall-only mode (memory:propose not granted). Re-run "briand-hooks login" and check memory:propose to enable capture.';
+    nextStep =
+      'Recall-only mode (memory:propose not granted). Re-run "briand-hooks login" and check memory:propose to enable capture.';
   } else if (pendingProposalCount > 0) {
     nextStep = `Run "briand-hooks flush" to deliver ${pendingProposalCount} pending proposal(s).`;
   } else if (rejectedProposalCount > 0) {

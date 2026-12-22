@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -24,7 +24,6 @@ import { PublicDwnRpcClient } from './dwn-rpc-client.js';
 import { BackgroundDwnError, BackgroundDwnStore } from './background-dwn-store.js';
 import { CaptureService } from './capture-service.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import { canonicalJson } from '@briand/shared/record-schema';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
@@ -135,7 +134,8 @@ test('cf-state-sync snapshots live SQLite WAL writes off-thread and enforces ETa
         expectedEtag: '"stale-etag"',
         fetchImpl,
       }),
-      (err: unknown) => err instanceof StateSyncSupersededError && err.status === 412 && err.code === 'STATE_SYNC_SUPERSEDED',
+      (err: unknown) =>
+        err instanceof StateSyncSupersededError && err.status === 412 && err.code === 'STATE_SYNC_SUPERSEDED',
     );
 
     // Simulate another writer claiming the R2 lease while this scheduler holds "v1".
@@ -443,7 +443,11 @@ test('POST /api/entitlements/redeem awaits onStateFlush before responding', asyn
     active: true,
   };
   const msgBytes = randomBytes(64);
-  const sigBuf = await crypto.subtle.sign({ name: 'RSA-PSS', saltLength: 48 }, pair.privateKey, new Uint8Array(msgBytes).buffer);
+  const sigBuf = await crypto.subtle.sign(
+    { name: 'RSA-PSS', saltLength: 48 },
+    pair.privateKey,
+    new Uint8Array(msgBytes).buffer,
+  );
   const signedToken = {
     kid,
     msg: msgBytes.toString('base64url'),
@@ -485,7 +489,9 @@ test('POST /api/entitlements/redeem awaits onStateFlush before responding', asyn
     });
     const challenge = await challengeRes.json();
     const association = await syntheticAccountGrant(did);
-    const proof = await syntheticAccountProof(challenge, did, association, async data => sign(null, data, keys.privateKey));
+    const proof = await syntheticAccountProof(challenge, did, association, async data =>
+      sign(null, data, keys.privateKey),
+    );
     const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
       method: 'POST',
       headers: { origin: 'https://briand.pages.dev', 'content-type': 'application/json' },

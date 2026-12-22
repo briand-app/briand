@@ -53,8 +53,7 @@ async function setupMemoryReviewMock(page: Page) {
         status: 'unreviewed',
         originClass: 'agent',
         provenance: {
-          spiffeId:
-            'spiffe://enbox.id/owner/0123456789abcdef0123456789abcdef/connector/claude-code',
+          spiffeId: 'spiffe://enbox.id/owner/0123456789abcdef0123456789abcdef/connector/claude-code',
           workloadKind: 'connector',
           originClass: 'agent',
           displayName: 'Claude',
@@ -71,8 +70,7 @@ async function setupMemoryReviewMock(page: Page) {
         status: 'confirmed',
         originClass: 'agent',
         provenance: {
-          spiffeId:
-            'spiffe://enbox.id/owner/0123456789abcdef0123456789abcdef/connector/client-9f8a1b',
+          spiffeId: 'spiffe://enbox.id/owner/0123456789abcdef0123456789abcdef/connector/client-9f8a1b',
           workloadKind: 'connector',
           originClass: 'agent',
           displayName: 'Custom Remodel Helper',
@@ -132,9 +130,7 @@ async function setupMemoryReviewMock(page: Page) {
       if (convData) {
         const [, id, kind] = convData;
         return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(
-            entry => entry.conversationId === id,
-          ),
+          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(entry => entry.conversationId === id),
         });
       }
       if (path === '/__dwn-test/memories' && method === 'GET') {

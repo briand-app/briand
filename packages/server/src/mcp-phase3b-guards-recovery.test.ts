@@ -43,13 +43,19 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'p3b-jobs.sqlite'), secret: 'p3b-ledger-secret-32-bytes-long-abc' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'p3b-jobs.sqlite'),
+    secret: 'p3b-ledger-secret-32-bytes-long-abc',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
-      dwn.execute(req, options?.assertActive),
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(req, options?.assertActive),
   } as unknown as CloudCoordinator;
   const issuer = new OAuthIssuer({ masterKey: 'p3b-issuer-secret-at-least-32-bytes-long' });
   const grants = issuer.connectController;
@@ -62,41 +68,69 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
   });
   const versionSecret = 'durable-gateway-version-secret-32-bytes';
   const workspace = new BackgroundWorkspace(coordinator, { connectorAccess: grants });
-  const makeMcp = () => new MemoryMcpServer({
-    ownerDid: owner,
-    connectorEntry: () => grants.getConnectorById(entry.entryId),
-    background: workspace,
-    store: new InMemoryMcpStore(),
-    siteOrigin: 'https://briand.example',
-    versionSecret,
-  });
+  const makeMcp = () =>
+    new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => grants.getConnectorById(entry.entryId),
+      background: workspace,
+      store: new InMemoryMcpStore(),
+      siteOrigin: 'https://briand.example',
+      versionSecret,
+    });
   let mcp = makeMcp();
 
   try {
     workspace.start();
     await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'tasks')!, 'delete');
     await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'notebook')!);
-    grants.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [TASKS_URI, NOTEBOOK_PROTOCOL_URI], 'write');
+    grants.approveConnectorModules(
+      owner,
+      entry.spiffeId,
+      entry.grantGeneration,
+      [TASKS_URI, NOTEBOOK_PROTOCOL_URI],
+      'write',
+    );
 
     // 1. Create a task and verify receipt projection (Plan 14)
     const createRes = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'p15-create-1',
       sourceText: 'Add a task to buy espresso beans.',
-      items: [{ protocol: TASKS_URI, path: 'task', data: { title: 'Buy espresso beans', state: 'todo', notes: 'Light roast' } }],
+      items: [
+        {
+          protocol: TASKS_URI,
+          path: 'task',
+          data: { title: 'Buy espresso beans', state: 'todo', notes: 'Light roast' },
+        },
+      ],
     })) as { jobId: string };
-    await until(() => ledger.get(owner, createRes.jobId).status === 'succeeded', () => JSON.stringify(ledger.get(owner, createRes.jobId)));
+    await until(
+      () => ledger.get(owner, createRes.jobId).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, createRes.jobId)),
+    );
     const createStatus = (await mcp.callTool('job_status', { jobId: createRes.jobId })) as {
       saved: number;
       duplicate: number;
       skipped: number;
-      records: Array<{ recordId: string; status: string; operationId?: string; operation?: string; label?: string; receiptUrl?: string; before?: unknown; after?: unknown }>;
+      records: Array<{
+        recordId: string;
+        status: string;
+        operationId?: string;
+        operation?: string;
+        label?: string;
+        receiptUrl?: string;
+        before?: unknown;
+        after?: unknown;
+      }>;
     };
     assert.equal(createStatus.saved, 1);
     const taskId = createStatus.records[0].recordId;
     const createOpId = createStatus.records[0].operationId;
     assert.ok(createOpId);
     assert.equal(createStatus.records[0].operation, 'create');
-    assert.equal(createStatus.records[0].receiptUrl, `https://briand.example/?view=activity&receipt=${encodeURIComponent(createOpId)}`);
+    assert.equal(
+      createStatus.records[0].receiptUrl,
+      `https://briand.example/?view=activity&receipt=${encodeURIComponent(createOpId)}`,
+    );
     assert.equal(createStatus.records[0].before, undefined, 'never leaks before values to connector');
     assert.equal(createStatus.records[0].after, undefined, 'never leaks after values to connector');
 
@@ -112,9 +146,14 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
     const edit1 = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'p15-edit-1',
       sourceText: 'Update espresso task notes to Medium roast.',
-      items: [{ protocol: TASKS_URI, path: 'task', recordId: taskId, expectedVersion: v1, data: { notes: 'Medium roast' } }],
+      items: [
+        { protocol: TASKS_URI, path: 'task', recordId: taskId, expectedVersion: v1, data: { notes: 'Medium roast' } },
+      ],
     })) as { jobId: string };
-    await until(() => ledger.get(owner, edit1.jobId).status === 'succeeded', () => JSON.stringify(ledger.get(owner, edit1.jobId)));
+    await until(
+      () => ledger.get(owner, edit1.jobId).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, edit1.jobId)),
+    );
     const edit1Status = (await mcp.callTool('job_status', { jobId: edit1.jobId })) as {
       records: Array<{ operationId?: string; operation?: string; receiptUrl?: string }>;
     };
@@ -137,16 +176,22 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
         mcp.callTool('record_prepare', {
           idempotencyKey: 'p15-stale-before-submit',
           sourceText: 'Update espresso task to Dark roast.',
-          items: [{ protocol: TASKS_URI, path: 'task', recordId: taskId, expectedVersion: v1, data: { notes: 'Dark roast' } }],
+          items: [
+            { protocol: TASKS_URI, path: 'task', recordId: taskId, expectedVersion: v1, data: { notes: 'Dark roast' } },
+          ],
         }),
-      (err: unknown) => (err as { code?: string; status?: number }).code === 'STALE_RECORD_VERSION' && (err as { status?: number }).status === 409,
+      (err: unknown) =>
+        (err as { code?: string; status?: number }).code === 'STALE_RECORD_VERSION' &&
+        (err as { status?: number }).status === 409,
     );
 
     // 5. Replaying settled key `p15-edit-1` (even though record is now at v2!) returns its receipt with no second write
     const replayEdit1 = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'p15-edit-1',
       sourceText: 'Update espresso task notes to Medium roast.',
-      items: [{ protocol: TASKS_URI, path: 'task', recordId: taskId, expectedVersion: v1, data: { notes: 'Medium roast' } }],
+      items: [
+        { protocol: TASKS_URI, path: 'task', recordId: taskId, expectedVersion: v1, data: { notes: 'Medium roast' } },
+      ],
     })) as { jobId: string; records?: Array<{ operationId?: string }> };
     assert.equal(replayEdit1.jobId, edit1.jobId);
     assert.equal(replayEdit1.records?.[0]?.operationId, edit1OpId);
@@ -167,7 +212,10 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
       sourceText: 'Mark espresso task done.',
       items: [{ protocol: TASKS_URI, path: 'task', recordId: taskId, expectedVersion: v2, data: { state: 'done' } }],
     })) as { jobId: string };
-    await until(() => ledger.get(owner, edit2.jobId).status === 'succeeded', () => JSON.stringify(ledger.get(owner, edit2.jobId)));
+    await until(
+      () => ledger.get(owner, edit2.jobId).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, edit2.jobId)),
+    );
     const edit2Status = (await mcp.callTool('job_status', { jobId: edit2.jobId })) as {
       records: Array<{ operationId?: string; receiptUrl?: string }>;
     };
@@ -181,11 +229,18 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
       idempotencyKey: 'p14-mixed-batch',
       sourceText: 'Add tasks: Buy espresso beans (done, Medium roast) and Buy oat milk.',
       items: [
-        { protocol: TASKS_URI, path: 'task', data: { title: 'Buy espresso beans', state: 'done', notes: 'Medium roast' } },
+        {
+          protocol: TASKS_URI,
+          path: 'task',
+          data: { title: 'Buy espresso beans', state: 'done', notes: 'Medium roast' },
+        },
         { protocol: TASKS_URI, path: 'task', data: { title: 'Buy oat milk', state: 'todo' } },
       ],
     })) as { jobId: string };
-    await until(() => ledger.get(owner, mixed.jobId).status === 'succeeded', () => JSON.stringify(ledger.get(owner, mixed.jobId)));
+    await until(
+      () => ledger.get(owner, mixed.jobId).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, mixed.jobId)),
+    );
     const mixedStatus = (await mcp.callTool('job_status', { jobId: mixed.jobId })) as {
       saved: number;
       duplicate: number;
@@ -208,14 +263,26 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
     const reviewEdit = (await mcp.callTool('record_prepare', {
       idempotencyKey: 'p15-edit-during-review',
       sourceText: 'Rename espresso task to Buy decaf.',
-      items: [{ protocol: TASKS_URI, path: 'task', recordId: taskId, expectedVersion: preReviewRead.record.expectedVersion, data: { title: 'Buy decaf' } }],
+      items: [
+        {
+          protocol: TASKS_URI,
+          path: 'task',
+          recordId: taskId,
+          expectedVersion: preReviewRead.record.expectedVersion,
+          data: { title: 'Buy decaf' },
+        },
+      ],
     })) as { jobId: string };
-    await until(() => ledger.get(owner, reviewEdit.jobId).status === 'waiting_review', () => JSON.stringify(ledger.get(owner, reviewEdit.jobId)));
+    await until(
+      () => ledger.get(owner, reviewEdit.jobId).status === 'waiting_review',
+      () => JSON.stringify(ledger.get(owner, reviewEdit.jobId)),
+    );
     const pendingReview = (await workspace.capture.reviews(owner)).find(r => r.jobId === reviewEdit.jobId)!;
     assert.ok(pendingReview.reviewedDataCid, 'review captures authoritative reviewedDataCid');
 
     // Concurrently mutate the record directly in DWN before owner approves the stale review!
-    const liveTaskRow = (await dwn.execute({ operation: 'query', module: TASKS_URI, path: 'task', recordId: taskId })).records![0];
+    const liveTaskRow = (await dwn.execute({ operation: 'query', module: TASKS_URI, path: 'task', recordId: taskId }))
+      .records![0];
     await dwn.execute({
       operation: 'commit',
       module: TASKS_URI,
@@ -227,7 +294,11 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
     });
 
     // Owner approves the review created BEFORE the concurrent edit -> job MUST detect conflict and re-pause in waiting_review!
-    await workspace.decideReviews(owner, [{ reviewId: pendingReview.reviewId, verdict: 'approved' }], 'approve-stale-review');
+    await workspace.decideReviews(
+      owner,
+      [{ reviewId: pendingReview.reviewId, verdict: 'approved' }],
+      'approve-stale-review',
+    );
     await until(
       () => {
         const j = ledger.get(owner, reviewEdit.jobId);
@@ -237,7 +308,11 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
     );
     const refreshedReview = (await workspace.capture.reviews(owner)).find(r => r.reviewId === pendingReview.reviewId)!;
     assert.equal(refreshedReview.status, 'pending', 'review reopened against latest version');
-    assert.notEqual(refreshedReview.reviewedDataCid, pendingReview.reviewedDataCid, 'reviewedDataCid updated to new version');
+    assert.notEqual(
+      refreshedReview.reviewedDataCid,
+      pendingReview.reviewedDataCid,
+      'reviewedDataCid updated to new version',
+    );
     assert.equal((refreshedReview.before as { notes?: string })?.notes, 'Edited in another tab');
 
     // 9. Notebook guard: collaborative Notebook text/deltas cannot be edited via record_prepare or queried via /delta
@@ -250,12 +325,14 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
         mcp.callTool('record_prepare', {
           idempotencyKey: 'p15-notebook-body-block',
           sourceText: 'Replace my Weekly Notes body text.',
-          items: [{
-            protocol: NOTEBOOK_PROTOCOL_URI,
-            path: 'notebook/page',
-            recordId: 'nb-page-1',
-            data: { title: 'Weekly Notes', body: 'Overwritten collaborative text' },
-          }],
+          items: [
+            {
+              protocol: NOTEBOOK_PROTOCOL_URI,
+              path: 'notebook/page',
+              recordId: 'nb-page-1',
+              data: { title: 'Weekly Notes', body: 'Overwritten collaborative text' },
+            },
+          ],
         }),
       (err: unknown) => (err as { code?: string }).code === 'SPECIALIZED_MODULE_REQUIRED',
     );
@@ -275,14 +352,27 @@ test('Plan 15 & Plan 14: guarded record edits (before submission, during review,
     assert.equal((freshDetail.live.currentData as { title?: string })?.title, 'Buy oat milk');
 
     // Undo Buy oat milk using capture.undo with stable key `undo:<opId>`
-    const undoJob = workspace.submit(owner, 'capture.undo', { operationId: savedRow.operationId! }, `undo:${savedRow.operationId!}`);
-    await until(() => ledger.get(owner, undoJob.id).status === 'succeeded', () => JSON.stringify(ledger.get(owner, undoJob.id)));
+    const undoJob = workspace.submit(
+      owner,
+      'capture.undo',
+      { operationId: savedRow.operationId! },
+      `undo:${savedRow.operationId!}`,
+    );
+    await until(
+      () => ledger.get(owner, undoJob.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, undoJob.id)),
+    );
     const afterUndoDetail = await workspace.receiptDetail(owner, savedRow.operationId!);
     assert.ok(afterUndoDetail?.receipt.undoneAt, 'receipt marked undone');
     assert.equal(afterUndoDetail?.live.canUndo, false);
     assert.equal(afterUndoDetail?.live.existsNow, false, 'created record removed by undo');
     // Repeating same undo key returns settled job without duplicate write
-    const repeatUndo = workspace.submit(owner, 'capture.undo', { operationId: savedRow.operationId! }, `undo:${savedRow.operationId!}`);
+    const repeatUndo = workspace.submit(
+      owner,
+      'capture.undo',
+      { operationId: savedRow.operationId! },
+      `undo:${savedRow.operationId!}`,
+    );
     assert.equal(repeatUndo.id, undoJob.id);
   } finally {
     await runner.close();
@@ -332,7 +422,7 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
     listMemoriesWithCoverage: async () => ({ memories: structuredClone(memories), complete: memComplete }),
     listPurgedDigests: async () => new Set(purged),
     listPurgedDigestsWithCoverage: async () => ({ digests: new Set(purged), complete: purgeComplete, dataAuthorized }),
-    createMemory: async (record) => {
+    createMemory: async record => {
       const created: MemoryRecord = { ...record, id: `staged-${staged.length + 1}` };
       staged.push(created);
       memories.push(created);
@@ -355,7 +445,10 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
   };
   assert.equal(recall1.coverage, 'complete');
   const recalledA = recall1.memories.find(m => m.id === 'mem-a')!;
-  assert.ok(recalledA.expectedVersion?.startsWith('mv1_'), 'issues opaque mv1_ expectedVersion when coverage is complete');
+  assert.ok(
+    recalledA.expectedVersion?.startsWith('mv1_'),
+    'issues opaque mv1_ expectedVersion when coverage is complete',
+  );
   const vA1 = recalledA.expectedVersion!;
 
   // 2. Partial coverage / unauthorized Data permission -> withholds expectedVersion & reports partial
@@ -365,7 +458,11 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
     memories: Array<{ id: string; expectedVersion?: string }>;
   };
   assert.equal(partialRecall.coverage, 'partial');
-  assert.equal(partialRecall.memories.find(m => m.id === 'mem-a')?.expectedVersion, undefined, 'withholds handle when suppression coverage is unauthorized');
+  assert.equal(
+    partialRecall.memories.find(m => m.id === 'mem-a')?.expectedVersion,
+    undefined,
+    'withholds handle when suppression coverage is unauthorized',
+  );
   dataAuthorized = true;
   memComplete = false;
   const partialMemRecall = (await mcp.callTool('memory_recall', { query: 'espresso' })) as {
@@ -405,7 +502,9 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
         supersedesId: 'mem-a',
         expectedVersion: vA1,
       }),
-    (err: unknown) => (err as { code?: string; status?: number }).code === 'STALE_MEMORY_VERSION' && (err as { status?: number }).status === 409,
+    (err: unknown) =>
+      (err as { code?: string; status?: number }).code === 'STALE_MEMORY_VERSION' &&
+      (err as { status?: number }).status === 409,
   );
   assert.equal(staged.length, 0, 'stale correction was not staged');
 
@@ -437,7 +536,13 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
         idempotencyKey: 'p16-batch-atomic',
         items: [
           { content: 'Fresh unrelated fact that must NOT partially stage.', kind: 'fact' },
-          { content: 'Stale correction in item 2.', kind: 'preference', slotKey: 'coffee-roast', supersedesId: 'mem-a', expectedVersion: vA1 },
+          {
+            content: 'Stale correction in item 2.',
+            kind: 'preference',
+            slotKey: 'coffee-roast',
+            supersedesId: 'mem-a',
+            expectedVersion: vA1,
+          },
         ],
       }),
     (err: unknown) => (err as { code?: string }).code === 'STALE_MEMORY_VERSION',
@@ -470,8 +575,16 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
   const recallAfterForget = (await mcp.callTool('memory_recall', { query: 'espresso', mode: 'history' })) as {
     memories: Array<{ id: string; content: string }>;
   };
-  assert.equal(recallAfterForget.memories.some(m => m.id === 'mem-a'), false, 'forgotten memory disappears from recall');
-  assert.equal(recallAfterForget.memories.some(m => m.id === proposed.memory.id), true, 'independently supported correction remains');
+  assert.equal(
+    recallAfterForget.memories.some(m => m.id === 'mem-a'),
+    false,
+    'forgotten memory disappears from recall',
+  );
+  assert.equal(
+    recallAfterForget.memories.some(m => m.id === proposed.memory.id),
+    true,
+    'independently supported correction remains',
+  );
 
   // Verify Dream Journal filtering hides actions matching either memoryId OR supersededMemoryIds
   const dreamLedger = new BackgroundJobLedger({ path: ':memory:', secret: 'p16-dream-secret-32-bytes-long-abc' });
@@ -493,9 +606,21 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
       probesRun: 0,
       summary: 'Consolidated coffee preferences.',
       actions: [
-        { type: 'merged', applied: true, memoryId: 'mem-other', supersededMemoryIds: ['mem-a'], reason: 'Merged old note' },
+        {
+          type: 'merged',
+          applied: true,
+          memoryId: 'mem-other',
+          supersededMemoryIds: ['mem-a'],
+          reason: 'Merged old note',
+        },
         { type: 'archived', applied: true, memoryId: 'mem-a', reason: 'Archived forgotten note' },
-        { type: 'added', applied: true, memoryId: proposed.memory.id, content: 'Light roast', reason: 'Kept independent note' },
+        {
+          type: 'added',
+          applied: true,
+          memoryId: proposed.memory.id,
+          content: 'Light roast',
+          reason: 'Kept independent note',
+        },
       ],
     },
   };
@@ -507,8 +632,24 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
         if (mod === BRIAND_PROTOCOL_URI && p === 'trace') return [journalRow];
         if (mod === ASSISTANT_PROTOCOL_URI && p === 'memory') {
           return [
-            { id: 'mem-other', module: ASSISTANT_PROTOCOL_URI, path: 'memory', dataCid: 'cid-o', createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', data: { status: 'confirmed', content: 'Other' } },
-            { id: proposed.memory.id, module: ASSISTANT_PROTOCOL_URI, path: 'memory', dataCid: 'cid-p', createdAt: '2026-12-03T00:00:00Z', updatedAt: '2026-12-03T00:00:00Z', data: { status: 'confirmed', content: proposed.memory.content } },
+            {
+              id: 'mem-other',
+              module: ASSISTANT_PROTOCOL_URI,
+              path: 'memory',
+              dataCid: 'cid-o',
+              createdAt: '2026-12-01T00:00:00Z',
+              updatedAt: '2026-12-01T00:00:00Z',
+              data: { status: 'confirmed', content: 'Other' },
+            },
+            {
+              id: proposed.memory.id,
+              module: ASSISTANT_PROTOCOL_URI,
+              path: 'memory',
+              dataCid: 'cid-p',
+              createdAt: '2026-12-03T00:00:00Z',
+              updatedAt: '2026-12-03T00:00:00Z',
+              data: { status: 'confirmed', content: proposed.memory.content },
+            },
           ];
         }
         return [];
@@ -519,7 +660,11 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
   const overview = await dreamService.getOverview(ownerDid);
   dreamLedger.close();
   assert.equal(overview.journals.length, 1);
-  assert.deepEqual(overview.journals[0].actions.map(a => a.memoryId), [proposed.memory.id], 'Dream journal filters both memoryId and supersededMemoryIds');
+  assert.deepEqual(
+    overview.journals[0].actions.map(a => a.memoryId),
+    [proposed.memory.id],
+    'Dream journal filters both memoryId and supersededMemoryIds',
+  );
 });
 
 test('Plan 13: transactional job_respond retry (single budget, replay rejection on later failure, waiting guard, scope/registration isolation, event-driven wait)', async () => {
@@ -531,14 +676,20 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'p13-jobs.sqlite'), secret: 'p13-ledger-secret-32-bytes-long-xyz' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'p13-jobs.sqlite'),
+    secret: 'p13-ledger-secret-32-bytes-long-xyz',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 50 });
 
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
-      dwn.execute(req, options?.assertActive),
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(req, options?.assertActive),
   } as unknown as CloudCoordinator;
   const issuer = new OAuthIssuer({ masterKey: 'p13-issuer-secret-at-least-32-bytes-long' });
   const grants = issuer.connectController;
@@ -565,10 +716,16 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
   runner.register('capture.records', async (_input, context) => {
     failCount += 1;
     context.checkpoint('step', { preservedCheckpoints: failCount });
-    if (mode === 'retryable_fail') throw new JobExecutionError('TRANSIENT_UPSTREAM', 'Temporary upstream outage.', true);
+    if (mode === 'retryable_fail')
+      throw new JobExecutionError('TRANSIENT_UPSTREAM', 'Temporary upstream outage.', true);
     if (mode === 'permanent_fail') throw new JobExecutionError('BAD_INPUT', 'Permanent invalid request.', false);
-    if (mode === 'wait_owner') throw new JobWaitError('waiting_review', 'CAPTURE_REVIEW_REQUIRED', 'Owner must review.', { reviewIds: ['rev-1'] });
-    return { result: { saved: 1, records: [{ module: TASKS_URI, status: 'saved', recordId: 'rec-1', operationId: 'op-1' }] } };
+    if (mode === 'wait_owner')
+      throw new JobWaitError('waiting_review', 'CAPTURE_REVIEW_REQUIRED', 'Owner must review.', {
+        reviewIds: ['rev-1'],
+      });
+    return {
+      result: { saved: 1, records: [{ module: TASKS_URI, status: 'saved', recordId: 'rec-1', operationId: 'op-1' }] },
+    };
   });
   const mcpA = new MemoryMcpServer({
     ownerDid: owner,
@@ -594,10 +751,18 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
       input: { source: 'mcp', candidates: [] },
       idempotencyKey: 'p13-job-1',
       maxAttempts: 1,
-      origin: { channel: 'mcp', actorId: entryA.spiffeId, grantGeneration: entryA.grantGeneration, grantedScopes: ['module:prepare'] },
+      origin: {
+        channel: 'mcp',
+        actorId: entryA.spiffeId,
+        grantGeneration: entryA.grantGeneration,
+        grantedScopes: ['module:prepare'],
+      },
     });
     runner.tick();
-    await until(() => ledger.get(owner, job.id).status === 'failed', () => JSON.stringify(ledger.get(owner, job.id)));
+    await until(
+      () => ledger.get(owner, job.id).status === 'failed',
+      () => JSON.stringify(ledger.get(owner, job.id)),
+    );
 
     const failedStatus = (await mcpA.callTool('job_status', { jobId: job.id })) as {
       status: string;
@@ -612,48 +777,103 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
     // Different registration CANNOT read status or retry
     await assert.rejects(
       () => mcpB.callTool('job_status', { jobId: job.id }),
-      (err: unknown) => (err as { code?: string; status?: number }).code === 'NOT_FOUND' && (err as { status?: number }).status === 404,
+      (err: unknown) =>
+        (err as { code?: string; status?: number }).code === 'NOT_FOUND' && (err as { status?: number }).status === 404,
     );
     // Missing originating scope (`module:prepare`) CANNOT read status or retry
     await assert.rejects(
       () => mcpA.callTool('job_status', { jobId: job.id }, { grantedScopes: ['module:read'] }),
-      (err: unknown) => (err as { code?: string; status?: number }).code === 'INSUFFICIENT_SCOPE' && (err as { status?: number }).status === 403,
+      (err: unknown) =>
+        (err as { code?: string; status?: number }).code === 'INSUFFICIENT_SCOPE' &&
+        (err as { status?: number }).status === 403,
     );
     // Retry without userConfirmed: true is rejected
     await assert.rejects(
-      () => mcpA.callTool('job_respond', { jobId: job.id, action: 'retry', expectedAttempt: 1, idempotencyKey: 'rk-no-confirm' }),
+      () =>
+        mcpA.callTool('job_respond', {
+          jobId: job.id,
+          action: 'retry',
+          expectedAttempt: 1,
+          idempotencyKey: 'rk-no-confirm',
+        }),
       (err: unknown) => (err as { status?: number }).status === 400,
     );
 
     // Two simultaneous retry calls with same key allocate ONLY ONE retry budget
     const [r1, r2] = await Promise.all([
-      mcpA.callTool('job_respond', { jobId: job.id, action: 'retry', expectedAttempt: 1, idempotencyKey: 'rk-1', userConfirmed: true }),
-      mcpA.callTool('job_respond', { jobId: job.id, action: 'retry', expectedAttempt: 1, idempotencyKey: 'rk-1', userConfirmed: true }),
+      mcpA.callTool('job_respond', {
+        jobId: job.id,
+        action: 'retry',
+        expectedAttempt: 1,
+        idempotencyKey: 'rk-1',
+        userConfirmed: true,
+      }),
+      mcpA.callTool('job_respond', {
+        jobId: job.id,
+        action: 'retry',
+        expectedAttempt: 1,
+        idempotencyKey: 'rk-1',
+        userConfirmed: true,
+      }),
     ]);
-    assert.equal([r1.retried === true, r2.retried === true].filter(Boolean).length, 1, 'exactly one call allocates retry budget');
-    assert.equal([r1.replayed === true, r2.replayed === true].filter(Boolean).length, 1, 'second simultaneous call replays cleanly');
+    assert.equal(
+      [r1.retried === true, r2.retried === true].filter(Boolean).length,
+      1,
+      'exactly one call allocates retry budget',
+    );
+    assert.equal(
+      [r1.replayed === true, r2.replayed === true].filter(Boolean).length,
+      1,
+      'second simultaneous call replays cleanly',
+    );
 
     // Attempt 2 runs and fails again (attempts === 2)
-    await until(() => {
-      const cur = ledger.get(owner, job.id);
-      return cur.status === 'failed' && cur.attempts === 2;
-    }, () => JSON.stringify(ledger.get(owner, job.id)));
+    await until(
+      () => {
+        const cur = ledger.get(owner, job.id);
+        return cur.status === 'failed' && cur.attempts === 2;
+      },
+      () => JSON.stringify(ledger.get(owner, job.id)),
+    );
 
     // Replaying `rk-1` CANNOT retry the later failure (neither with expectedAttempt 1 nor 2)
     await assert.rejects(
-      () => mcpA.callTool('job_respond', { jobId: job.id, action: 'retry', expectedAttempt: 1, idempotencyKey: 'rk-1', userConfirmed: true }),
+      () =>
+        mcpA.callTool('job_respond', {
+          jobId: job.id,
+          action: 'retry',
+          expectedAttempt: 1,
+          idempotencyKey: 'rk-1',
+          userConfirmed: true,
+        }),
       (err: unknown) => (err as { code?: string }).code === 'RETRY_KEY_ALREADY_USED',
     );
     await assert.rejects(
-      () => mcpA.callTool('job_respond', { jobId: job.id, action: 'retry', expectedAttempt: 2, idempotencyKey: 'rk-1', userConfirmed: true }),
+      () =>
+        mcpA.callTool('job_respond', {
+          jobId: job.id,
+          action: 'retry',
+          expectedAttempt: 2,
+          idempotencyKey: 'rk-1',
+          userConfirmed: true,
+        }),
       (err: unknown) => (err as { code?: string }).code === 'RETRY_KEY_ALREADY_USED',
     );
 
     // New key `rk-2` with expectedAttempt: 2 retries and now succeeds; event-driven waitForJob wakes immediately (<500ms)
     mode = 'succeed';
     const startWait = Date.now();
-    await mcpA.callTool('job_respond', { jobId: job.id, action: 'retry', expectedAttempt: 2, idempotencyKey: 'rk-2', userConfirmed: true });
-    const done = (await mcpA.callTool('job_status', { jobId: job.id, waitSeconds: 10 })) as { status: string; committed: boolean };
+    await mcpA.callTool('job_respond', {
+      jobId: job.id,
+      action: 'retry',
+      expectedAttempt: 2,
+      idempotencyKey: 'rk-2',
+      userConfirmed: true,
+    });
+    const done = (await mcpA.callTool('job_status', { jobId: job.id, waitSeconds: 10 })) as {
+      status: string;
+      committed: boolean;
+    };
     assert.equal(done.status, 'succeeded');
     assert.equal(done.committed, true);
     assert.ok(Date.now() - startWait < 2000, 'event-driven wait woke promptly on ledger transition');
@@ -667,12 +887,27 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
       input: { source: 'mcp', candidates: [] },
       idempotencyKey: 'p13-job-wait',
       maxAttempts: 1,
-      origin: { channel: 'mcp', actorId: entryA.spiffeId, grantGeneration: entryA.grantGeneration, grantedScopes: ['module:prepare'] },
+      origin: {
+        channel: 'mcp',
+        actorId: entryA.spiffeId,
+        grantGeneration: entryA.grantGeneration,
+        grantedScopes: ['module:prepare'],
+      },
     });
     runner.tick();
-    await until(() => ledger.get(owner, waitJob.id).status === 'waiting_review', () => JSON.stringify(ledger.get(owner, waitJob.id)));
+    await until(
+      () => ledger.get(owner, waitJob.id).status === 'waiting_review',
+      () => JSON.stringify(ledger.get(owner, waitJob.id)),
+    );
     await assert.rejects(
-      () => mcpA.callTool('job_respond', { jobId: waitJob.id, action: 'retry', expectedAttempt: 1, idempotencyKey: 'rk-bypass', userConfirmed: true }),
+      () =>
+        mcpA.callTool('job_respond', {
+          jobId: waitJob.id,
+          action: 'retry',
+          expectedAttempt: 1,
+          idempotencyKey: 'rk-bypass',
+          userConfirmed: true,
+        }),
       (err: unknown) => (err as { code?: string }).code === 'JOB_NOT_RETRYABLE',
     );
 
@@ -685,21 +920,40 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
       input: { source: 'mcp', candidates: [] },
       idempotencyKey: 'p13-job-perm',
       maxAttempts: 1,
-      origin: { channel: 'mcp', actorId: entryA.spiffeId, grantGeneration: entryA.grantGeneration, grantedScopes: ['module:prepare'] },
+      origin: {
+        channel: 'mcp',
+        actorId: entryA.spiffeId,
+        grantGeneration: entryA.grantGeneration,
+        grantedScopes: ['module:prepare'],
+      },
     });
     runner.tick();
-    await until(() => ledger.get(owner, permJob.id).status === 'failed', () => JSON.stringify(ledger.get(owner, permJob.id)));
+    await until(
+      () => ledger.get(owner, permJob.id).status === 'failed',
+      () => JSON.stringify(ledger.get(owner, permJob.id)),
+    );
     const permStatus = (await mcpA.callTool('job_status', { jobId: permJob.id })) as { retryable: boolean };
     assert.equal(permStatus.retryable, false);
     await assert.rejects(
-      () => mcpA.callTool('job_respond', { jobId: permJob.id, action: 'retry', expectedAttempt: 1, idempotencyKey: 'rk-perm', userConfirmed: true }),
+      () =>
+        mcpA.callTool('job_respond', {
+          jobId: permJob.id,
+          action: 'retry',
+          expectedAttempt: 1,
+          idempotencyKey: 'rk-perm',
+          userConfirmed: true,
+        }),
       (err: unknown) => (err as { code?: string }).code === 'JOB_NOT_RETRYABLE',
     );
 
     // waitForJob releases listener cleanly when AbortSignal fires
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 30);
-    const abortedRes = (await mcpA.callTool('job_status', { jobId: waitJob.id, waitSeconds: 10 }, { signal: ac.signal })) as { status: string };
+    const abortedRes = (await mcpA.callTool(
+      'job_status',
+      { jobId: waitJob.id, waitSeconds: 10 },
+      { signal: ac.signal },
+    )) as { status: string };
     assert.equal(abortedRes.status, 'waiting_review');
   } finally {
     await runner.close();

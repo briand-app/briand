@@ -4,13 +4,14 @@ import { createTypedProtocol } from '@briand/shared/typed-module';
 
 export { canonical };
 
-export const ALL_SERVER_DIRECTORY_BUNDLES: ProtocolBundle[] = [
-  ...PROTOCOL_CATALOG,
-];
+export const ALL_SERVER_DIRECTORY_BUNDLES: ProtocolBundle[] = [...PROTOCOL_CATALOG];
 
 export class ProtocolInputError extends Error {
   readonly status = 400;
-  constructor(message: string, readonly issues: FieldIssue[] = []) {
+  constructor(
+    message: string,
+    readonly issues: FieldIssue[] = [],
+  ) {
     super(message);
   }
 }

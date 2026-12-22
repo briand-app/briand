@@ -5,7 +5,10 @@ export const PERSONAL_APP_RUNTIME_VERSION = 1;
 /** Paths the standalone app bridge can bind, including those in private imports. */
 export function appBindingPaths(bundle: ProtocolBundle): string[] {
   return protocolPaths(bundle)
-    .filter(path => path.supported && path.encrypted && !path.role && path.schema && path.dataFormats.includes('application/json'))
+    .filter(
+      path =>
+        path.supported && path.encrypted && !path.role && path.schema && path.dataFormats.includes('application/json'),
+    )
     .map(path => path.path);
 }
 
@@ -66,14 +69,20 @@ export function appModuleParentOptions(bundle: ProtocolBundle, directory: readon
   return options;
 }
 
-export function appModuleSelectionIssue(selected: readonly ProtocolBundle[], directory: readonly ProtocolBundle[]): string | undefined {
+export function appModuleSelectionIssue(
+  selected: readonly ProtocolBundle[],
+  directory: readonly ProtocolBundle[],
+): string | undefined {
   const selection = new Set(selected.map(bundle => bundle.definition.module));
   for (const bundle of selected) {
     const options = appModuleParentOptions(bundle, directory);
-    if (!options.length) return `${bundle.label} has no encrypted JSON record path the app can access. Choose another module.`;
+    if (!options.length)
+      return `${bundle.label} has no encrypted JSON record path the app can access. Choose another module.`;
     const missing = options.map(option => option.filter(uri => !selection.has(uri)));
     if (missing.some(option => !option.length)) continue;
-    const labels = missing.map(option => option.map(uri => directory.find(item => item.definition.module === uri)?.label ?? uri).join(' and '));
+    const labels = missing.map(option =>
+      option.map(uri => directory.find(item => item.definition.module === uri)?.label ?? uri).join(' and '),
+    );
     return `Select ${[...new Set(labels)].join(' or ')} alongside ${bundle.label} to access its parent records.`;
   }
 }
@@ -110,18 +119,6 @@ export interface PersonalAppSchemaUpdate {
   reasons?: string[];
 }
 
-export interface AppRefreshStatus {
-  hasCachedSources: boolean;
-  mode?: 'direct_wallet' | 'cached_sources';
-  enabled?: boolean;
-  intervalMinutes?: number;
-  lastCompletedAt?: string;
-  nextDueEstimateAt?: string;
-  cadenceNote?: string;
-  ownerScheduleNote?: string;
-  scheduleUrl?: string;
-  note?: string;
-}
 export interface PersonalApp {
   schemaVersion: 1;
   appId: string;

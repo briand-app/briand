@@ -22,12 +22,21 @@ const UNSUPPORTED_RETRY_MS = 5 * 60_000;
 /** Job progress arrives in bursts; views update once per burst. */
 const DEBOUNCE_MS = 120;
 
-const sleep = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
-  const timer = setTimeout(resolve, ms);
-  signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
-});
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+  });
 const waitUntilOnline = (signal: AbortSignal) => {
-  if (typeof window === 'undefined' || typeof navigator === 'undefined' || navigator.onLine !== false) return Promise.resolve();
+  if (typeof window === 'undefined' || typeof navigator === 'undefined' || navigator.onLine !== false)
+    return Promise.resolve();
   return new Promise<void>(resolve => {
     const done = () => {
       window.removeEventListener('online', done);
@@ -56,7 +65,7 @@ class ChangeStream {
 
   watch(owner: string, topic: ChangeTopic, listener: Listener): () => void {
     let set = this.listeners.get(topic);
-    if (!set) this.listeners.set(topic, set = new Set());
+    if (!set) this.listeners.set(topic, (set = new Set()));
     set.add(listener);
     if (owner !== this.owner) this.start(owner);
     return () => {
@@ -92,7 +101,7 @@ class ChangeStream {
       this.debounce.delete(topic);
       const gathered = this.gathered.get(topic) ?? undefined;
       this.gathered.delete(topic);
-      for (const listener of [...this.listeners.get(topic) ?? []]) listener(gathered);
+      for (const listener of [...(this.listeners.get(topic) ?? [])]) listener(gathered);
     };
     // Deliver live answer text and terminal job completions immediately without debounce lag.
     const urgent =
@@ -115,7 +124,7 @@ class ChangeStream {
 
   private async run(owner: string, signal: AbortSignal): Promise<void> {
     let reconnecting = false;
-    for (let failures = 0; !signal.aborted;) {
+    for (let failures = 0; !signal.aborted; ) {
       await waitUntilOnline(signal);
       if (signal.aborted) return;
       let retryMs: number;
@@ -125,20 +134,23 @@ class ChangeStream {
           retryMs = UNSUPPORTED_RETRY_MS;
         } else if (response.status === 429 || response.status === 503) {
           const after = Number(response.headers.get('retry-after'));
-          retryMs = Number.isFinite(after) && after > 0
-            ? Math.max(1000, Math.min(60_000, after * 1000))
-            : Math.min(MAX_BACKOFF_MS, 1500 * 2 ** failures++) * (0.6 + Math.random() * 0.4);
+          retryMs =
+            Number.isFinite(after) && after > 0
+              ? Math.max(1000, Math.min(60_000, after * 1000))
+              : Math.min(MAX_BACKOFF_MS, 1500 * 2 ** failures++) * (0.6 + Math.random() * 0.4);
         } else {
-          if (response.ok && response.body && await this.read(response.body, signal, reconnecting)) failures = 0;
-          retryMs = failures === 0
-            ? 1500 + Math.random() * 2500
-            : Math.min(MAX_BACKOFF_MS, 1500 * 2 ** failures) * (0.6 + Math.random() * 0.4);
+          if (response.ok && response.body && (await this.read(response.body, signal, reconnecting))) failures = 0;
+          retryMs =
+            failures === 0
+              ? 1500 + Math.random() * 2500
+              : Math.min(MAX_BACKOFF_MS, 1500 * 2 ** failures) * (0.6 + Math.random() * 0.4);
           failures++;
         }
       } catch {
-        retryMs = failures === 0
-          ? 1500 + Math.random() * 2500
-          : Math.min(MAX_BACKOFF_MS, 1500 * 2 ** failures) * (0.6 + Math.random() * 0.4);
+        retryMs =
+          failures === 0
+            ? 1500 + Math.random() * 2500
+            : Math.min(MAX_BACKOFF_MS, 1500 * 2 ** failures) * (0.6 + Math.random() * 0.4);
         failures++;
       }
       if (signal.aborted) return;
@@ -152,7 +164,8 @@ class ChangeStream {
   private async read(body: ReadableStream<Uint8Array>, signal: AbortSignal, reconnecting: boolean): Promise<boolean> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
-    let buffer = '', live = false;
+    let buffer = '',
+      live = false;
     let stall = setTimeout(() => void reader.cancel(), STALL_MS);
     const cancel = () => void reader.cancel();
     signal.addEventListener('abort', cancel, { once: true });
@@ -175,10 +188,15 @@ class ChangeStream {
             live = true;
             this.fallback?.abort();
             this.fallback = undefined;
-            for (const topic of reconnecting ? TOPICS : ['jobs', 'connectors'] as const) this.emit(topic);
+            for (const topic of reconnecting ? TOPICS : (['jobs', 'connectors'] as const)) this.emit(topic);
           } else if (event === 'change' && data) {
-            const { topic, ...detail } = JSON.parse(data) as { topic?: ChangeTopic; jobs?: BackgroundJob[]; reviews?: unknown[] };
-            if (topic && TOPICS.includes(topic)) this.emit(topic, Array.isArray(detail.jobs) || Array.isArray(detail.reviews) ? detail : undefined);
+            const { topic, ...detail } = JSON.parse(data) as {
+              topic?: ChangeTopic;
+              jobs?: BackgroundJob[];
+              reviews?: unknown[];
+            };
+            if (topic && TOPICS.includes(topic))
+              this.emit(topic, Array.isArray(detail.jobs) || Array.isArray(detail.reviews) ? detail : undefined);
           }
         }
       }
@@ -193,17 +211,21 @@ class ChangeStream {
   /** Polls in visible tabs until the stream is live again. */
   private startFallback(signal: AbortSignal): void {
     if (this.fallback && !this.fallback.signal.aborted) return;
-    const fallback = this.fallback = new AbortController();
+    const fallback = (this.fallback = new AbortController());
     const stopped = () => signal.aborted || fallback.signal.aborted;
     let cursor: number | undefined;
     /** 'changed' when job events arrived; 'unknown' without a cursor yet, or when the check failed. */
     const jobsChanged = async (): Promise<'changed' | 'unknown' | 'same'> => {
       try {
-        const page = await backgroundApi<{ events: unknown[]; cursor?: number }>(cursor === undefined ? '/events' : `/events?after=${cursor}`);
+        const page = await backgroundApi<{ events: unknown[]; cursor?: number }>(
+          cursor === undefined ? '/events' : `/events?after=${cursor}`,
+        );
         const known = cursor !== undefined;
         if (typeof page.cursor === 'number') cursor = page.cursor;
         return !known ? 'unknown' : page.events.length > 0 ? 'changed' : 'same';
-      } catch { return 'unknown'; }
+      } catch {
+        return 'unknown';
+      }
     };
     for (const topic of ['jobs', 'connectors'] as const) {
       void (async () => {
@@ -216,7 +238,8 @@ class ChangeStream {
             // through jobs, so they are read only when job events actually arrived.
             const jobs = await jobsChanged();
             if (jobs !== 'same') this.emit('jobs');
-            if (jobs === 'changed') for (const topic of ['reviews', 'receipts', 'apps', 'directory'] as const) this.emit(topic);
+            if (jobs === 'changed')
+              for (const topic of ['reviews', 'receipts', 'apps', 'directory'] as const) this.emit(topic);
           }
         }
       })();
@@ -235,7 +258,11 @@ export function watchChanges(owner: string, topic: ChangeTopic, listener: Listen
 }
 
 /** Merges pushed jobs into a list, keeping whichever copy of each job is newer. */
-export function mergeJobs(current: readonly BackgroundJob[], incoming: readonly BackgroundJob[], limit = 50): BackgroundJob[] {
+export function mergeJobs(
+  current: readonly BackgroundJob[],
+  incoming: readonly BackgroundJob[],
+  limit = 50,
+): BackgroundJob[] {
   const jobs = new Map(current.map(job => [job.id, job]));
   for (const job of incoming) {
     const known = jobs.get(job.id);
@@ -250,7 +277,9 @@ export function mergeJobs(current: readonly BackgroundJob[], incoming: readonly 
  * `maxWaitMs`, as a safety net), it reads the job instead.
  */
 export function followJob(owner: string, jobId: string) {
-  let latest: BackgroundJob | undefined, stale = false, wake: (() => void) | undefined;
+  let latest: BackgroundJob | undefined,
+    stale = false,
+    wake: (() => void) | undefined;
   const unwatch = watchChanges(owner, 'jobs', detail => {
     if (!detail?.jobs) stale = true;
     else {
@@ -265,8 +294,17 @@ export function followJob(owner: string, jobId: string) {
       signal.throwIfAborted();
       if (!latest && !stale) {
         await new Promise<void>((resolve, reject) => {
-          const done = () => { clearTimeout(timer); signal.removeEventListener('abort', abort); wake = undefined; resolve(); };
-          const abort = () => { clearTimeout(timer); wake = undefined; reject(signal.reason); };
+          const done = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', abort);
+            wake = undefined;
+            resolve();
+          };
+          const abort = () => {
+            clearTimeout(timer);
+            wake = undefined;
+            reject(signal.reason);
+          };
           const timer = setTimeout(done, maxWaitMs);
           wake = done;
           signal.addEventListener('abort', abort, { once: true });

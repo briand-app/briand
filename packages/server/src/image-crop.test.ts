@@ -26,7 +26,9 @@ test('cropNormalizedPortrait extracts padded JPEG from PNG and honors EXIF orien
       raw[idx + 2] = 20;
     }
   }
-  const png = await sharp(raw, { raw: { width: w, height: h, channels: 3 } }).png().toBuffer();
+  const png = await sharp(raw, { raw: { width: w, height: h, channels: 3 } })
+    .png()
+    .toBuffer();
   const cropped = await cropNormalizedPortrait(png, { ymin: 500, xmin: 600, ymax: 900, xmax: 900 });
   assert.equal(cropped.mimeType, 'image/jpeg');
   assert.equal(cropped.bytes[0], 0xff);
@@ -39,7 +41,10 @@ test('cropNormalizedPortrait extracts padded JPEG from PNG and honors EXIF orien
   const cx = Math.floor(center.info.width / 2);
   const cy = Math.floor(center.info.height / 2);
   const offset = (cy * center.info.width + cx) * center.info.channels;
-  assert.ok(center.data[offset] > 180 && center.data[offset + 1] < 80, 'expected cropped region to contain the target pixels');
+  assert.ok(
+    center.data[offset] > 180 && center.data[offset + 1] < 80,
+    'expected cropped region to contain the target pixels',
+  );
 
   // Verify EXIF orientation 6 (rotate 90deg CW: stored 160x100 becomes visual 100x160).
   // Put a blue block at stored top-right (x: 110..150, y: 10..80), which visually lands at bottom-half right after 90CW rotation.
@@ -57,15 +62,25 @@ test('cropNormalizedPortrait extracts padded JPEG from PNG and honors EXIF orien
     .withMetadata({ orientation: 6 })
     .toBuffer();
   // Visually (100x160), stored x:110..150 maps to y:687..937 and stored y:10..80 maps to x:200..900.
-  const orientCropped = await cropNormalizedPortrait(rotatedJpeg, { ymin: 688, xmin: 200, ymax: 938, xmax: 900 }, { padFraction: 0 });
+  const orientCropped = await cropNormalizedPortrait(
+    rotatedJpeg,
+    { ymin: 688, xmin: 200, ymax: 938, xmax: 900 },
+    { padFraction: 0 },
+  );
   const orientPixels = await sharp(orientCropped.bytes).raw().toBuffer({ resolveWithObject: true });
   const ocx = Math.floor(orientPixels.info.width / 2);
   const ocy = Math.floor(orientPixels.info.height / 2);
   const oIdx = (ocy * orientPixels.info.width + ocx) * orientPixels.info.channels;
-  assert.ok(orientPixels.data[oIdx + 2] > 180 && orientPixels.data[oIdx] < 80, 'expected EXIF-oriented portrait crop to sample rotated visual coordinates');
+  assert.ok(
+    orientPixels.data[oIdx + 2] > 180 && orientPixels.data[oIdx] < 80,
+    'expected EXIF-oriented portrait crop to sample rotated visual coordinates',
+  );
 });
 
 test('portraitFilename generates clean JPEG filenames', () => {
-  assert.equal(portraitFilename('drivers-license.png', 'drivers-licence'), 'drivers-license-drivers-licence-portrait.jpg');
+  assert.equal(
+    portraitFilename('drivers-license.png', 'drivers-licence'),
+    'drivers-license-drivers-licence-portrait.jpg',
+  );
   assert.equal(portraitFilename('my-portrait.webp'), 'my-portrait.jpg');
 });

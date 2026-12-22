@@ -1,9 +1,5 @@
 import { AssistantProtocol } from '@briand/shared/protocol';
-import {
-  computePurgePreview,
-  type WorkerNodePurgeSnapshot,
-  type PurgePreviewPlan,
-} from '@briand/shared/purge-plan';
+import { computePurgePreview, type WorkerNodePurgeSnapshot, type PurgePreviewPlan } from '@briand/shared/purge-plan';
 import { browserData } from './enbox-client';
 import { LocalMemoryIndex } from './memory-index';
 import { browserWorkers } from './workers-client';
@@ -19,10 +15,7 @@ export async function previewCleanForget(
   let runs: { id: string; conversationId?: string; recalledMemoryIds?: string[] }[] = [];
   if (target.type === 'conversation' && owner) {
     try {
-      const [m, r] = await Promise.all([
-        browserData.messages(target.id, owner),
-        browserData.runs(target.id, owner),
-      ]);
+      const [m, r] = await Promise.all([browserData.messages(target.id, owner), browserData.runs(target.id, owner)]);
       messages = m.map(item => ({ id: item.id, conversationId: item.conversationId || target.id }));
       runs = r.map(item => ({ id: item.id, conversationId: target.id, recalledMemoryIds: item.recalledMemoryIds }));
     } catch {
@@ -68,10 +61,7 @@ export async function previewCleanForget(
   });
 }
 
-export async function executeCleanForget(
-  plan: PurgePreviewPlan,
-  expectedOwner?: string,
-): Promise<void> {
+export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?: string): Promise<void> {
   const snap = browserData.getSnapshot();
   const owner = expectedOwner || snap.did;
   if (!owner) throw new Error('Connect your wallet before forgetting records.');
@@ -116,9 +106,7 @@ export async function executeCleanForget(
   }
 
   // 4. Delete derived memories and the primary target from the user's DWN
-  await Promise.allSettled(
-    plan.derivedMemoryIds.map(derivedId => browserData.forgetMemory(derivedId)),
-  );
+  await Promise.allSettled(plan.derivedMemoryIds.map(derivedId => browserData.forgetMemory(derivedId)));
   if (plan.target.type === 'memory') {
     await browserData.forgetMemory(plan.target.id);
   } else {

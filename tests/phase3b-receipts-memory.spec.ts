@@ -61,7 +61,12 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
         return json({ authenticated: true, ownerDid: 'did:jwk:user', inferenceReady: true });
       }
       if (path === '/api/auth/session') {
-        return json({ authenticated: true, ownerDid: 'did:jwk:user', expiresAt: '2027-01-01T00:00:00.000Z', management: true });
+        return json({
+          authenticated: true,
+          ownerDid: 'did:jwk:user',
+          expiresAt: '2027-01-01T00:00:00.000Z',
+          management: true,
+        });
       }
       if (path === '/api/background/session') {
         return json({ ready: true, modules: [TASKS_URI] });
@@ -71,7 +76,12 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
       }
       if (path === '/api/background/jobs' && req.method() === 'GET') return json({ jobs: [] });
       if (path === '/api/background/jobs' && req.method() === 'POST') {
-        const body = req.postDataJSON() as { kind?: string; input?: { operationId?: string }; requestId?: string; idempotencyKey?: string };
+        const body = req.postDataJSON() as {
+          kind?: string;
+          input?: { operationId?: string };
+          requestId?: string;
+          idempotencyKey?: string;
+        };
         if (body.kind === 'capture.undo' && body.input?.operationId === 'op-old-45') {
           undoSubmittedKey = body.requestId ?? body.idempotencyKey;
           undoSubmittedCount += 1;
@@ -91,7 +101,20 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
             },
           });
         }
-        return json({ job: { id: 'job-generic', kind: body.kind ?? 'capture.undo', title: 'Job', status: 'succeeded', stage: 'completed', attempts: 1, maxAttempts: 3, createdAt: '2026-12-18T12:00:00.000Z', updatedAt: '2026-12-18T12:00:00.000Z', nextAttemptAt: '2026-12-18T12:00:00.000Z' } });
+        return json({
+          job: {
+            id: 'job-generic',
+            kind: body.kind ?? 'capture.undo',
+            title: 'Job',
+            status: 'succeeded',
+            stage: 'completed',
+            attempts: 1,
+            maxAttempts: 3,
+            createdAt: '2026-12-18T12:00:00.000Z',
+            updatedAt: '2026-12-18T12:00:00.000Z',
+            nextAttemptAt: '2026-12-18T12:00:00.000Z',
+          },
+        });
       }
       if (path === '/api/background/reviews') return json({ reviews: [] });
       if (path === '/api/background/policies') return json({ policies: [] });
@@ -113,7 +136,9 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
           },
           live: {
             existsNow: true,
-            currentData: undone ? { title: 'Renew passport', state: 'todo' } : { title: 'Renew passport', state: 'done' },
+            currentData: undone
+              ? { title: 'Renew passport', state: 'todo' }
+              : { title: 'Renew passport', state: 'done' },
             changedSinceSave: false,
             canUndo: !undone,
           },
@@ -146,7 +171,14 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
         return json({ error: 'Receipt not found.' }, 404);
       }
       if (path === '/api/background/memory/dream') {
-        return json({ schedule: null, config: { enabled: false }, state: null, activeJob: null, journals: [], backgroundConnected: false });
+        return json({
+          schedule: null,
+          config: { enabled: false },
+          state: null,
+          activeJob: null,
+          journals: [],
+          backgroundConnected: false,
+        });
       }
       if (path === '/api/connectors') return json({ connectors: [], unreviewedProposals: [] });
       if (path === '/__dwn-test/sync') return json({ remaining: 0 });
@@ -170,7 +202,9 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
   };
 }
 
-test('Plan 14: old receipt (>30) opens directly after sign-in, shows live comparison, confirms undo, and refreshes', async ({ page }) => {
+test('Plan 14: old receipt (>30) opens directly after sign-in, shows live comparison, confirms undo, and refreshes', async ({
+  page,
+}) => {
   const state = await setupPhase3bMock(page, { connected: false });
 
   await page.goto('/?view=activity&receipt=op-old-45');
@@ -181,7 +215,9 @@ test('Plan 14: old receipt (>30) opens directly after sign-in, shows live compar
   await expect(page.getByTestId('receipt-comparison')).toContainText('Renew passport');
   await expect(page.getByTestId('receipt-comparison')).toContainText('todo');
   await expect(page.getByTestId('receipt-comparison')).toContainText('done');
-  await expect(page.getByTestId('receipt-detail')).toContainText('Linked files stored in your Files collection remain separate objects');
+  await expect(page.getByTestId('receipt-detail')).toContainText(
+    'Linked files stored in your Files collection remain separate objects',
+  );
 
   await page.getByTestId('receipt-undo-button').click();
   await expect(page.getByTestId('receipt-detail')).toContainText('Undone');
@@ -193,7 +229,9 @@ test('Plan 14: old receipt (>30) opens directly after sign-in, shows live compar
   expect(s.undoSubmittedCount).toBe(1);
 });
 
-test('Plan 14: receipt changed since save blocks undo and unknown/wrong-account receipt prevents disclosure', async ({ page }) => {
+test('Plan 14: receipt changed since save blocks undo and unknown/wrong-account receipt prevents disclosure', async ({
+  page,
+}) => {
   await setupPhase3bMock(page, { connected: true });
 
   await page.goto('/?view=activity&receipt=op-changed');

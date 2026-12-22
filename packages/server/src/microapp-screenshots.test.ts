@@ -10,7 +10,14 @@ import { protocolPaths } from '@briand/shared/record-schema';
 import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { extractFixtureDisplayTokens, runAppIntentChecks } from './microapp-intent-checks.js';
-import { captureAppPreviewsWithReport, closeWithTimeout, DESKTOP_VIEWPORT, formatRuntimeIssuesForRepair, MOBILE_VIEWPORT, sanitizePreviewScreenshots } from './microapp-screenshots.js';
+import {
+  captureAppPreviewsWithReport,
+  closeWithTimeout,
+  DESKTOP_VIEWPORT,
+  formatRuntimeIssuesForRepair,
+  MOBILE_VIEWPORT,
+  sanitizePreviewScreenshots,
+} from './microapp-screenshots.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
 function createMapTabsBuildPackage(): AppBuildPackage {
@@ -23,12 +30,14 @@ function createMapTabsBuildPackage(): AppBuildPackage {
       name: 'Trip Map Planner',
       description: 'Plan stops on a map and switch views.',
       runtimeVersion: 1,
-      bindings: [{
-        module: STOCKS_PROTOCOL_URI,
-        fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
-        paths: ['holding'],
-        permissions: ['read'],
-      }],
+      bindings: [
+        {
+          module: STOCKS_PROTOCOL_URI,
+          fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
+          paths: ['holding'],
+          permissions: ['read'],
+        },
+      ],
       dataSources: [
         {
           id: 'tiles',
@@ -118,10 +127,41 @@ test('sanitizePreviewScreenshots drops invalid entries, preserves viewport metad
   const cleaned = sanitizePreviewScreenshots([
     null,
     { id: '../bad', caption: 'Bad', width: 100, height: 100, mimeType: 'image/jpeg', data: jpegData },
-    { id: 'desktop-overview', caption: 'Desktop · Overview (sample data)', width: 1280, height: 800, viewport: 'desktop', mimeType: 'image/jpeg', data: jpegData },
-    { id: 'mobile-overview', caption: 'Mobile · Overview (sample data)', width: 390, height: 844, viewport: 'mobile', mimeType: 'image/jpeg', data: jpegData },
-    { id: 'unknown-vp', caption: 'Legacy shot', width: 1280, height: 800, viewport: 'tablet', mimeType: 'image/jpeg', data: jpegData },
-    { id: 'too-big', caption: 'Too Big', width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.alloc(410_000, 1).toString('base64') },
+    {
+      id: 'desktop-overview',
+      caption: 'Desktop · Overview (sample data)',
+      width: 1280,
+      height: 800,
+      viewport: 'desktop',
+      mimeType: 'image/jpeg',
+      data: jpegData,
+    },
+    {
+      id: 'mobile-overview',
+      caption: 'Mobile · Overview (sample data)',
+      width: 390,
+      height: 844,
+      viewport: 'mobile',
+      mimeType: 'image/jpeg',
+      data: jpegData,
+    },
+    {
+      id: 'unknown-vp',
+      caption: 'Legacy shot',
+      width: 1280,
+      height: 800,
+      viewport: 'tablet',
+      mimeType: 'image/jpeg',
+      data: jpegData,
+    },
+    {
+      id: 'too-big',
+      caption: 'Too Big',
+      width: 1280,
+      height: 800,
+      mimeType: 'image/jpeg',
+      data: Buffer.alloc(410_000, 1).toString('base64'),
+    },
   ]);
   assert.equal(cleaned.length, 3);
   assert.equal(cleaned[0]?.id, 'desktop-overview');
@@ -146,7 +186,10 @@ test('MicroAppArtifactStore captures desktop, mobile, interactive view, dark mod
     assert.equal(plain.previews, undefined);
     assert.equal(withShots.digest, plain.digest);
     assert.equal(withShots.versionId, plain.versionId);
-    assert.ok((withShots.previews?.length ?? 0) >= 4, `Expected >= 4 preview screenshots, got ${withShots.previews?.length ?? 0}`);
+    assert.ok(
+      (withShots.previews?.length ?? 0) >= 4,
+      `Expected >= 4 preview screenshots, got ${withShots.previews?.length ?? 0}`,
+    );
 
     for (const shot of withShots.previews!) {
       assert.equal(shot.mimeType, 'image/jpeg');
@@ -159,11 +202,26 @@ test('MicroAppArtifactStore captures desktop, mobile, interactive view, dark mod
       assert.equal(bytes[1], 0xd8);
     }
 
-    assert.ok(withShots.previews!.some(shot => shot.id === 'desktop-overview' && shot.viewport === 'desktop'), 'Expected desktop overview screenshot');
-    assert.ok(withShots.previews!.some(shot => shot.id === 'mobile-overview' && shot.viewport === 'mobile'), 'Expected mobile overview screenshot');
-    assert.ok(withShots.previews!.some(shot => /map/i.test(shot.caption) && shot.viewport === 'desktop'), 'Expected interactive Map View screenshot');
-    assert.ok(withShots.previews!.some(shot => shot.id === 'desktop-dark'), 'Expected dark mode screenshot');
-    assert.ok(withShots.previews!.some(shot => shot.id === 'connect-screen'), 'Expected connect/splash screen screenshot');
+    assert.ok(
+      withShots.previews!.some(shot => shot.id === 'desktop-overview' && shot.viewport === 'desktop'),
+      'Expected desktop overview screenshot',
+    );
+    assert.ok(
+      withShots.previews!.some(shot => shot.id === 'mobile-overview' && shot.viewport === 'mobile'),
+      'Expected mobile overview screenshot',
+    );
+    assert.ok(
+      withShots.previews!.some(shot => /map/i.test(shot.caption) && shot.viewport === 'desktop'),
+      'Expected interactive Map View screenshot',
+    );
+    assert.ok(
+      withShots.previews!.some(shot => shot.id === 'desktop-dark'),
+      'Expected dark mode screenshot',
+    );
+    assert.ok(
+      withShots.previews!.some(shot => shot.id === 'connect-screen'),
+      'Expected connect/splash screen screenshot',
+    );
 
     const persisted = await shotStore.read(withShots.appId, withShots.versionId);
     assert.equal(persisted.previews?.length, withShots.previews!.length);
@@ -176,7 +234,11 @@ test('MicroAppArtifactStore captures desktop, mobile, interactive view, dark mod
 test('formatRuntimeIssuesForRepair highlights blocking runtime diagnostics cleanly', () => {
   const formatted = formatRuntimeIssuesForRepair([
     { severity: 'error', code: 'PAGE_ERROR', message: 'Uncaught TypeError: Cannot read properties of undefined' },
-    { severity: 'error', code: 'RUNAWAY_FETCH_LOOP', message: 'Runaway network loop detected: https://photon.komoot.io/api/?q=Miami was requested 9 times' },
+    {
+      severity: 'error',
+      code: 'RUNAWAY_FETCH_LOOP',
+      message: 'Runaway network loop detected: https://photon.komoot.io/api/?q=Miami was requested 9 times',
+    },
   ]);
   assert.match(formatted, /failed headless runtime verification/i);
   assert.match(formatted, /1\. \[PAGE_ERROR\]/);
@@ -241,18 +303,15 @@ export default function App() {
       },
     };
 
-    await assert.rejects(
-      store.build(buggyLayoutAndLoop),
-      (err: unknown) => {
-        assert.ok(err instanceof MicroAppBuildError, `Expected MicroAppBuildError, got ${String(err)}`);
-        assert.equal(err.code, 'APP_RUNTIME_INVALID');
-        assert.equal(err.status, 422);
-        assert.match(err.message, /\[RUNAWAY_FETCH_LOOP\]/);
-        assert.match(err.message, /\[COLLAPSED_MAP\]/);
-        assert.match(err.message, /\[MOBILE_OVERFLOW\]/);
-        return true;
-      },
-    );
+    await assert.rejects(store.build(buggyLayoutAndLoop), (err: unknown) => {
+      assert.ok(err instanceof MicroAppBuildError, `Expected MicroAppBuildError, got ${String(err)}`);
+      assert.equal(err.code, 'APP_RUNTIME_INVALID');
+      assert.equal(err.status, 422);
+      assert.match(err.message, /\[RUNAWAY_FETCH_LOOP\]/);
+      assert.match(err.message, /\[COLLAPSED_MAP\]/);
+      assert.match(err.message, /\[MOBILE_OVERFLOW\]/);
+      return true;
+    });
 
     // 2. Uncaught runtime crash + blank render.
     const crashingApp: AppBuildPackage = {
@@ -273,16 +332,13 @@ export default function App() {
       },
     };
 
-    await assert.rejects(
-      store.build(crashingApp),
-      (err: unknown) => {
-        assert.ok(err instanceof MicroAppBuildError, `Expected MicroAppBuildError, got ${String(err)}`);
-        assert.equal(err.code, 'APP_RUNTIME_INVALID');
-        assert.equal(err.status, 422);
-        assert.match(err.message, /\[PAGE_ERROR\]/);
-        return true;
-      },
-    );
+    await assert.rejects(store.build(crashingApp), (err: unknown) => {
+      assert.ok(err instanceof MicroAppBuildError, `Expected MicroAppBuildError, got ${String(err)}`);
+      assert.equal(err.code, 'APP_RUNTIME_INVALID');
+      assert.equal(err.status, 422);
+      assert.match(err.message, /\[PAGE_ERROR\]/);
+      return true;
+    });
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }
@@ -361,7 +417,10 @@ test('sanitizeAppVerificationChecks clamps limits, deduplicates IDs, and extract
       expect: [{ kind: 'no_alert_error' }],
     },
   ]);
-  assert.deepEqual(isolatedChecks.map(c => c.id), ['create_task', 'self_contained_create_and_open']);
+  assert.deepEqual(
+    isolatedChecks.map(c => c.id),
+    ['create_task', 'self_contained_create_and_open'],
+  );
 
   const extracted = extractFixtureDisplayTokens({
     'https://enbox.id/modules/events/v1#event': [
@@ -389,7 +448,10 @@ test('MicroAppArtifactStore executes app-specific intent checks (map pins, filte
     const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'lots'), useBwrap: false });
     const store = new MicroAppArtifactStore({ rootDir: join(baseDir, 'shots'), sandbox, capturePreviews: true });
     const base = createMapTabsBuildPackage();
-    const writableBindings = base.manifest.bindings.map(binding => ({ ...binding, permissions: ['read', 'write'] as Array<'read' | 'write'> }));
+    const writableBindings = base.manifest.bindings.map(binding => ({
+      ...binding,
+      permissions: ['read', 'write'] as Array<'read' | 'write'>,
+    }));
 
     const interactivePkg: AppBuildPackage = {
       ...base,
@@ -422,10 +484,7 @@ test('MicroAppArtifactStore executes app-specific intent checks (map pins, filte
             { action: 'fill', target: 'Shares', value: '15' },
             { action: 'click', target: 'Save Holding', role: 'button' },
           ],
-          expect: [
-            { kind: 'text_visible', text: 'NVDA' },
-            { kind: 'no_alert_error' },
-          ],
+          expect: [{ kind: 'text_visible', text: 'NVDA' }, { kind: 'no_alert_error' }],
         },
       ],
       source: {
@@ -562,17 +621,14 @@ export default function App() {
       },
     };
 
-    await assert.rejects(
-      store.build(emptyMapAndDataPkg),
-      (err: unknown) => {
-        assert.ok(err instanceof MicroAppBuildError);
-        assert.equal(err.code, 'APP_RUNTIME_INVALID');
-        assert.equal(err.status, 422);
-        assert.match(err.message, /\[EMPTY_MAP\]/);
-        assert.match(err.message, /\[MISSING_DEMO_DATA\]/);
-        return true;
-      },
-    );
+    await assert.rejects(store.build(emptyMapAndDataPkg), (err: unknown) => {
+      assert.ok(err instanceof MicroAppBuildError);
+      assert.equal(err.code, 'APP_RUNTIME_INVALID');
+      assert.equal(err.status, 422);
+      assert.match(err.message, /\[EMPTY_MAP\]/);
+      assert.match(err.message, /\[MISSING_DEMO_DATA\]/);
+      return true;
+    });
 
     // 3. Broken write form violating Ajv JSON schema fails its intent check with exact alert diagnostics.
     const brokenFormPkg: AppBuildPackage = {
@@ -585,18 +641,15 @@ export default function App() {
       },
     };
 
-    await assert.rejects(
-      store.build(brokenFormPkg),
-      (err: unknown) => {
-        assert.ok(err instanceof MicroAppBuildError);
-        assert.equal(err.code, 'APP_RUNTIME_INVALID');
-        assert.equal(err.status, 422);
-        assert.match(err.message, /\[INTENT_CHECK_FAILED\]/);
-        assert.match(err.message, /add-holding/);
-        assert.match(err.message, /alert|allowed values/i);
-        return true;
-      },
-    );
+    await assert.rejects(store.build(brokenFormPkg), (err: unknown) => {
+      assert.ok(err instanceof MicroAppBuildError);
+      assert.equal(err.code, 'APP_RUNTIME_INVALID');
+      assert.equal(err.status, 422);
+      assert.match(err.message, /\[INTENT_CHECK_FAILED\]/);
+      assert.match(err.message, /add-holding/);
+      assert.match(err.message, /alert|allowed values/i);
+      return true;
+    });
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }
@@ -604,8 +657,18 @@ export default function App() {
 
 test('closeWithTimeout bounds hung teardown promises and swallows sync and async cleanup errors without hanging', async () => {
   assert.equal(await closeWithTimeout(async () => {}, 100), true);
-  assert.equal(await closeWithTimeout(async () => { throw new Error('already closed'); }, 100), true);
-  assert.equal(await closeWithTimeout(() => { throw new Error('sync throw'); }, 100), true);
+  assert.equal(
+    await closeWithTimeout(async () => {
+      throw new Error('already closed');
+    }, 100),
+    true,
+  );
+  assert.equal(
+    await closeWithTimeout(() => {
+      throw new Error('sync throw');
+    }, 100),
+    true,
+  );
   const started = performance.now();
   const settled = await closeWithTimeout(() => new Promise(() => {}), 30);
   const elapsed = performance.now() - started;
@@ -644,12 +707,14 @@ test('captureAppPreviewsWithReport never passes on Chromium launch failure or pa
       store.build({
         ...base,
         manifest: { ...base.manifest, appId: 'app-verifier-target-miss' },
-        verificationChecks: [{
-          id: 'missing-btn',
-          description: 'Click nonexistent button',
-          steps: [{ action: 'click', target: 'Completely Nonexistent Action', role: 'button' }],
-          expect: [{ kind: 'dom_changed' }],
-        }],
+        verificationChecks: [
+          {
+            id: 'missing-btn',
+            description: 'Click nonexistent button',
+            steps: [{ action: 'click', target: 'Completely Nonexistent Action', role: 'button' }],
+            expect: [{ kind: 'dom_changed' }],
+          },
+        ],
       }),
       (err: unknown) => {
         assert.ok(err instanceof MicroAppBuildError);
@@ -667,22 +732,27 @@ test('captureAppPreviewsWithReport never passes on Chromium launch failure or pa
       manifest: {
         ...base.manifest,
         appId: 'app-verifier-7step-create',
-        bindings: base.manifest.bindings.map(b => ({ ...b, permissions: ['read', 'write'] as Array<'read' | 'write'> })),
+        bindings: base.manifest.bindings.map(b => ({
+          ...b,
+          permissions: ['read', 'write'] as Array<'read' | 'write'>,
+        })),
       },
-      verificationChecks: [{
-        id: 'seven-step-create',
-        description: 'Open form, fill 5 fields, and save',
-        steps: [
-          { action: 'click', target: 'Add holding', role: 'button' },
-          { action: 'fill', target: 'Symbol', value: 'SEVN' },
-          { action: 'fill', target: 'Company', value: 'Seven Corp' },
-          { action: 'fill', target: 'Sector', value: 'Cloud' },
-          { action: 'fill', target: 'Notes', value: 'Verified seven-step flow' },
-          { action: 'select', target: 'Status', value: 'watching' },
-          { action: 'click', target: 'Save holding', role: 'button' },
-        ],
-        expect: [{ kind: 'text_visible', text: 'SEVN' }, { kind: 'no_alert_error' }],
-      }],
+      verificationChecks: [
+        {
+          id: 'seven-step-create',
+          description: 'Open form, fill 5 fields, and save',
+          steps: [
+            { action: 'click', target: 'Add holding', role: 'button' },
+            { action: 'fill', target: 'Symbol', value: 'SEVN' },
+            { action: 'fill', target: 'Company', value: 'Seven Corp' },
+            { action: 'fill', target: 'Sector', value: 'Cloud' },
+            { action: 'fill', target: 'Notes', value: 'Verified seven-step flow' },
+            { action: 'select', target: 'Status', value: 'watching' },
+            { action: 'click', target: 'Save holding', role: 'button' },
+          ],
+          expect: [{ kind: 'text_visible', text: 'SEVN' }, { kind: 'no_alert_error' }],
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -766,7 +836,11 @@ export default function App() {
         },
       ],
     });
-    assert.equal(partialTimeoutReport.verification.status, 'unavailable', 'Timeout must always classify as unavailable');
+    assert.equal(
+      partialTimeoutReport.verification.status,
+      'unavailable',
+      'Timeout must always classify as unavailable',
+    );
     assert.equal(partialTimeoutReport.verification.timedOut, true);
     assert.equal(partialTimeoutReport.verification.infrastructureError?.code, 'APP_VERIFICATION_TIMEOUT');
 
@@ -841,9 +915,16 @@ export default function App() {
       ],
     });
     assert.equal(mixedReport.verification.timedOut, true, 'Second check must hit verifier deadline');
-    assert.equal(mixedReport.verification.status, 'unavailable', 'Mixed earlier failure + later timeout must classify as unavailable, never failed/workflow_unverified');
+    assert.equal(
+      mixedReport.verification.status,
+      'unavailable',
+      'Mixed earlier failure + later timeout must classify as unavailable, never failed/workflow_unverified',
+    );
     assert.equal(mixedReport.verification.infrastructureError?.code, 'APP_VERIFICATION_TIMEOUT');
-    assert.ok(mixedReport.verification.failedChecks.some(c => c.id === 'fails-first'), 'Earlier failed check diagnostic is preserved alongside unavailable status');
+    assert.ok(
+      mixedReport.verification.failedChecks.some(c => c.id === 'fails-first'),
+      'Earlier failed check diagnostic is preserved alongside unavailable status',
+    );
   } finally {
     if (prevExec === undefined) delete process.env.ENBOX_SCREENSHOT_CHROMIUM;
     else process.env.ENBOX_SCREENSHOT_CHROMIUM = prevExec;
@@ -877,18 +958,20 @@ test('intent checks verify demo-store writes independently of dom_changed and di
     const inlineResetPkg = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-write-inline-reset' },
-      verificationChecks: [{
-        id: 'create-inline-reset',
-        description: 'Create holding in inline form and reset required field',
-        expectedOperation: 'create' as const,
-        expectedModule: MOD,
-        expectedPath: 'holding',
-        steps: [
-          { action: 'fill' as const, target: 'Symbol', value: 'ACME' },
-          { action: 'click' as const, target: 'Save holding', role: 'button' as const },
-        ],
-        expect: plannerExpect('ACME'),
-      }],
+      verificationChecks: [
+        {
+          id: 'create-inline-reset',
+          description: 'Create holding in inline form and reset required field',
+          expectedOperation: 'create' as const,
+          expectedModule: MOD,
+          expectedPath: 'holding',
+          steps: [
+            { action: 'fill' as const, target: 'Symbol', value: 'ACME' },
+            { action: 'click' as const, target: 'Save holding', role: 'button' as const },
+          ],
+          expect: plannerExpect('ACME'),
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -937,19 +1020,21 @@ export default function App() {
     const validUpdatePkg = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-write-valid-update' },
-      verificationChecks: [{
-        id: 'update-holding',
-        description: 'Update an existing holding symbol',
-        expectedOperation: 'update' as const,
-        expectedModule: MOD,
-        expectedPath: 'holding',
-        steps: [
-          { action: 'click' as const, target: 'Edit first', role: 'button' as const },
-          { action: 'fill' as const, target: 'Symbol', value: 'UPD1' },
-          { action: 'click' as const, target: 'Save changes', role: 'button' as const },
-        ],
-        expect: plannerExpect('UPD1'),
-      }],
+      verificationChecks: [
+        {
+          id: 'update-holding',
+          description: 'Update an existing holding symbol',
+          expectedOperation: 'update' as const,
+          expectedModule: MOD,
+          expectedPath: 'holding',
+          steps: [
+            { action: 'click' as const, target: 'Edit first', role: 'button' as const },
+            { action: 'fill' as const, target: 'Symbol', value: 'UPD1' },
+            { action: 'click' as const, target: 'Save changes', role: 'button' as const },
+          ],
+          expect: plannerExpect('UPD1'),
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -996,16 +1081,18 @@ export default function App() {
     const optimisticPkg = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-write-optimistic-fake' },
-      verificationChecks: [{
-        id: 'create-optimistic',
-        description: 'Submit create form that must actually persist',
-        expectedOperation: 'create' as const,
-        steps: [
-          { action: 'fill' as const, target: 'Symbol', value: 'FAKE' },
-          { action: 'click' as const, target: 'Save holding', role: 'button' as const },
-        ],
-        expect: plannerExpect('FAKE'),
-      }],
+      verificationChecks: [
+        {
+          id: 'create-optimistic',
+          description: 'Submit create form that must actually persist',
+          expectedOperation: 'create' as const,
+          steps: [
+            { action: 'fill' as const, target: 'Symbol', value: 'FAKE' },
+            { action: 'click' as const, target: 'Save holding', role: 'button' as const },
+          ],
+          expect: plannerExpect('FAKE'),
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1057,18 +1144,20 @@ export default function App() {
     const unrelatedWritePkg = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-write-unrelated-payload' },
-      verificationChecks: [{
-        id: 'create-unrelated',
-        description: 'Submit create form with specific symbol',
-        expectedOperation: 'create' as const,
-        expectedModule: MOD,
-        expectedPath: 'holding',
-        steps: [
-          { action: 'fill' as const, target: 'Symbol', value: 'REAL1' },
-          { action: 'click' as const, target: 'Save holding', role: 'button' as const },
-        ],
-        expect: plannerExpect('REAL1'),
-      }],
+      verificationChecks: [
+        {
+          id: 'create-unrelated',
+          description: 'Submit create form with specific symbol',
+          expectedOperation: 'create' as const,
+          expectedModule: MOD,
+          expectedPath: 'holding',
+          steps: [
+            { action: 'fill' as const, target: 'Symbol', value: 'REAL1' },
+            { action: 'click' as const, target: 'Save holding', role: 'button' as const },
+          ],
+          expect: plannerExpect('REAL1'),
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1122,15 +1211,15 @@ export default function App() {
     const blockedValidationPkg = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-write-blocked-validation' },
-      verificationChecks: [{
-        id: 'create-blocked-validation',
-        description: 'Submit form without required symbol',
-        expectedOperation: 'create' as const,
-        steps: [
-          { action: 'click' as const, target: 'Save holding', role: 'button' as const },
-        ],
-        expect: plannerExpect('ANY'),
-      }],
+      verificationChecks: [
+        {
+          id: 'create-blocked-validation',
+          description: 'Submit form without required symbol',
+          expectedOperation: 'create' as const,
+          steps: [{ action: 'click' as const, target: 'Save holding', role: 'button' as const }],
+          expect: plannerExpect('ANY'),
+        },
+      ],
       source: inlineResetPkg.source,
     };
     await assert.rejects(
@@ -1147,18 +1236,20 @@ export default function App() {
     const prefixCollisionPkg = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-write-prefix-collision' },
-      verificationChecks: [{
-        id: 'create-prefix-collision',
-        description: 'Save symbol SEVN without accepting SEVNX',
-        expectedOperation: 'create' as const,
-        expectedModule: MOD,
-        expectedPath: 'holding',
-        steps: [
-          { action: 'fill' as const, target: 'Symbol', value: 'SEVN' },
-          { action: 'click' as const, target: 'Save holding', role: 'button' as const },
-        ],
-        expect: plannerExpect('SEVN'),
-      }],
+      verificationChecks: [
+        {
+          id: 'create-prefix-collision',
+          description: 'Save symbol SEVN without accepting SEVNX',
+          expectedOperation: 'create' as const,
+          expectedModule: MOD,
+          expectedPath: 'holding',
+          steps: [
+            { action: 'fill' as const, target: 'Symbol', value: 'SEVN' },
+            { action: 'click' as const, target: 'Save holding', role: 'button' as const },
+          ],
+          expect: plannerExpect('SEVN'),
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1207,18 +1298,20 @@ export default function App() {
     const wrongFieldPkg = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-write-wrong-field' },
-      verificationChecks: [{
-        id: 'create-wrong-field',
-        description: 'Save symbol SEVN in symbol field, not unrelated notes',
-        expectedOperation: 'create' as const,
-        expectedModule: MOD,
-        expectedPath: 'holding',
-        steps: [
-          { action: 'fill' as const, target: 'Symbol', value: 'SEVN' },
-          { action: 'click' as const, target: 'Save holding', role: 'button' as const },
-        ],
-        expect: plannerExpect('SEVN'),
-      }],
+      verificationChecks: [
+        {
+          id: 'create-wrong-field',
+          description: 'Save symbol SEVN in symbol field, not unrelated notes',
+          expectedOperation: 'create' as const,
+          expectedModule: MOD,
+          expectedPath: 'holding',
+          steps: [
+            { action: 'fill' as const, target: 'Symbol', value: 'SEVN' },
+            { action: 'click' as const, target: 'Save holding', role: 'button' as const },
+          ],
+          expect: plannerExpect('SEVN'),
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1266,54 +1359,64 @@ export default function App() {
     const normalizedPkg = {
       ...inlineResetPkg,
       manifest: { ...writableBase.manifest, appId: 'app-write-normalized-ok' },
-      verificationChecks: [{
-        id: 'create-normalized-ok',
-        description: 'Save normalized symbol',
-        expectedOperation: 'create' as const,
-        expectedModule: MOD,
-        expectedPath: 'holding',
-        steps: [
-          { action: 'fill' as const, target: 'Symbol', value: '  sevn  ' },
-          { action: 'click' as const, target: 'Save holding', role: 'button' as const },
-        ],
-        expect: plannerExpect('SEVN'),
-      }],
+      verificationChecks: [
+        {
+          id: 'create-normalized-ok',
+          description: 'Save normalized symbol',
+          expectedOperation: 'create' as const,
+          expectedModule: MOD,
+          expectedPath: 'holding',
+          steps: [
+            { action: 'fill' as const, target: 'Symbol', value: '  sevn  ' },
+            { action: 'click' as const, target: 'Save holding', role: 'button' as const },
+          ],
+          expect: plannerExpect('SEVN'),
+        },
+      ],
     };
     const normalizedBuilt = await store.build(normalizedPkg);
-    assert.equal(normalizedBuilt.verification?.status, 'verified', 'Legitimate case/whitespace normalization must pass');
+    assert.equal(
+      normalizedBuilt.verification?.status,
+      'verified',
+      'Legitimate case/whitespace normalization must pass',
+    );
 
     // 9. Finding #5: Events Starts at timestamp verification — reject same-day wrong time & wrong day,
     //    accept exact UTC instant AND equivalent instant in another offset!
     const eventsBundle = findModule('events')!.bundle;
     const EVENTS_MOD = eventsBundle.definition.module;
     const eventsModules = [{ ...eventsBundle, paths: protocolPaths(eventsBundle) }];
-    const eventsBindings = [{
-      module: EVENTS_MOD,
-      fingerprint: createHash('sha256').update(moduleFingerprintSource(eventsBundle)).digest('hex'),
-      paths: ['event'],
-      permissions: ['read', 'write'] as Array<'read' | 'write'>,
-    }];
+    const eventsBindings = [
+      {
+        module: EVENTS_MOD,
+        fingerprint: createHash('sha256').update(moduleFingerprintSource(eventsBundle)).digest('hex'),
+        paths: ['event'],
+        permissions: ['read', 'write'] as Array<'read' | 'write'>,
+      },
+    ];
     const makeTimestampPkg = (appId: string, persistedStartsAt: string) => ({
       ...writableBase,
       modules: eventsModules,
       manifest: { ...writableBase.manifest, appId, bindings: eventsBindings },
-      verificationChecks: [{
-        id: 'create-event-time',
-        description: 'Save event at 09:00 UTC without accepting wrong same-day time',
-        expectedOperation: 'create' as const,
-        expectedModule: EVENTS_MOD,
-        expectedPath: 'event',
-        steps: [
-          { action: 'fill' as const, target: 'Title', value: 'Morning Keynote' },
-          { action: 'fill' as const, target: 'Starts at', value: '2026-12-20T09:00:00Z' },
-          { action: 'click' as const, target: 'Save event', role: 'button' as const },
-        ],
-        expect: [
-          { kind: 'text_visible' as const, text: 'Morning Keynote' },
-          { kind: 'text_visible' as const, text: '2026-12-20T09:00:00Z' },
-          { kind: 'no_alert_error' as const },
-        ],
-      }],
+      verificationChecks: [
+        {
+          id: 'create-event-time',
+          description: 'Save event at 09:00 UTC without accepting wrong same-day time',
+          expectedOperation: 'create' as const,
+          expectedModule: EVENTS_MOD,
+          expectedPath: 'event',
+          steps: [
+            { action: 'fill' as const, target: 'Title', value: 'Morning Keynote' },
+            { action: 'fill' as const, target: 'Starts at', value: '2026-12-20T09:00:00Z' },
+            { action: 'click' as const, target: 'Save event', role: 'button' as const },
+          ],
+          expect: [
+            { kind: 'text_visible' as const, text: 'Morning Keynote' },
+            { kind: 'text_visible' as const, text: '2026-12-20T09:00:00Z' },
+            { kind: 'no_alert_error' as const },
+          ],
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1377,23 +1480,25 @@ export default function App() {
       ...writableBase,
       modules: eventsModules,
       manifest: { ...writableBase.manifest, appId: 'app-datetime-local-ok', bindings: eventsBindings },
-      verificationChecks: [{
-        id: 'create-datetime-local-event',
-        description: 'Save event via datetime-local input with human-formatted UI date',
-        expectedOperation: 'create' as const,
-        expectedModule: EVENTS_MOD,
-        expectedPath: 'event',
-        steps: [
-          { action: 'fill' as const, target: 'Title', value: 'Launch Party' },
-          { action: 'fill' as const, target: 'Starts at', value: '2026-12-20T09:00:00-05:00' },
-          { action: 'click' as const, target: 'Save event', role: 'button' as const },
-        ],
-        expect: [
-          { kind: 'text_visible' as const, text: 'Launch Party' },
-          { kind: 'text_visible' as const, text: '2026-12-20T09:00:00-05:00' },
-          { kind: 'no_alert_error' as const },
-        ],
-      }],
+      verificationChecks: [
+        {
+          id: 'create-datetime-local-event',
+          description: 'Save event via datetime-local input with human-formatted UI date',
+          expectedOperation: 'create' as const,
+          expectedModule: EVENTS_MOD,
+          expectedPath: 'event',
+          steps: [
+            { action: 'fill' as const, target: 'Title', value: 'Launch Party' },
+            { action: 'fill' as const, target: 'Starts at', value: '2026-12-20T09:00:00-05:00' },
+            { action: 'click' as const, target: 'Save event', role: 'button' as const },
+          ],
+          expect: [
+            { kind: 'text_visible' as const, text: 'Launch Party' },
+            { kind: 'text_visible' as const, text: '2026-12-20T09:00:00-05:00' },
+            { kind: 'no_alert_error' as const },
+          ],
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1437,27 +1542,28 @@ export default function App() {
       },
     };
     const dtLocalBuilt = await store.build(datetimeLocalPkg);
-    assert.equal(dtLocalBuilt.verification?.status, 'verified', 'datetime-local with offset planner value and human-formatted date must pass');
+    assert.equal(
+      dtLocalBuilt.verification?.status,
+      'verified',
+      'datetime-local with offset planner value and human-formatted date must pass',
+    );
 
     // 11. Legitimate upsert (updateRecord on pre-seeded demo fixture) satisfies expectedOperation:"create"
     //     on the exact expected module + path (e.g. Events RSVP update on event/response)!
     const upsertCheckPkg = {
       ...writableBase,
       manifest: { ...writableBase.manifest, appId: 'app-upsert-create-ok' },
-      verificationChecks: [{
-        id: 'upsert-holding',
-        description: 'Upsert holding record when demo fixture already exists',
-        expectedOperation: 'create' as const,
-        expectedModule: MOD,
-        expectedPath: 'holding',
-        steps: [
-          { action: 'click' as const, target: 'Mark watching', role: 'button' as const },
-        ],
-        expect: [
-          { kind: 'text_visible' as const, text: 'Saved status' },
-          { kind: 'no_alert_error' as const },
-        ],
-      }],
+      verificationChecks: [
+        {
+          id: 'upsert-holding',
+          description: 'Upsert holding record when demo fixture already exists',
+          expectedOperation: 'create' as const,
+          expectedModule: MOD,
+          expectedPath: 'holding',
+          steps: [{ action: 'click' as const, target: 'Mark watching', role: 'button' as const }],
+          expect: [{ kind: 'text_visible' as const, text: 'Saved status' }, { kind: 'no_alert_error' as const }],
+        },
+      ],
       source: {
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
@@ -1491,7 +1597,11 @@ export default function App() {
       },
     };
     const upsertBuilt = await store.build(upsertCheckPkg);
-    assert.equal(upsertBuilt.verification?.status, 'verified', 'Upsert updateRecord on exact expected module/path must satisfy create check');
+    assert.equal(
+      upsertBuilt.verification?.status,
+      'verified',
+      'Upsert updateRecord on exact expected module/path must satisfy create check',
+    );
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }

@@ -61,7 +61,8 @@ test('validateSpeechInput accepts valid audio containers and rejects spoofed or 
 
   // Spoofed magic bytes
   assert.throws(
-    () => validateSpeechInput({ audio: Buffer.from('not-a-wav-file-at-all-'.repeat(4)).toString('base64'), format: 'wav' }),
+    () =>
+      validateSpeechInput({ audio: Buffer.from('not-a-wav-file-at-all-'.repeat(4)).toString('base64'), format: 'wav' }),
     (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'invalid-input' && err.status === 400,
   );
   // Unsupported format
@@ -146,7 +147,8 @@ test('OpenRouterSpeechTranscriber propagates EntitlementError and maps aborts/pr
     },
   });
   await assert.rejects(
-    () => entitlementTranscriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
+    () =>
+      entitlementTranscriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
     (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
   );
 

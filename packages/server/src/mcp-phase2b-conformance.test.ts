@@ -53,8 +53,11 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     jobRunner: runner,
     close: () => runner.close(),
     evictMachineDelegatedSession: async () => undefined,
-    executeBackgroundData: async (_account: string, op: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
-      dwn.execute(op, opts?.assertActive),
+    executeBackgroundData: async (
+      _account: string,
+      op: BackgroundDataOperation,
+      opts?: { assertActive?: () => void },
+    ) => dwn.execute(op, opts?.assertActive),
   } as unknown as CloudCoordinator;
 
   let clockMs = Date.UTC(2026, 11, 15, 12, 0, 0);
@@ -90,45 +93,76 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     const signer = await (await delegate.agent.did.get({ didUri: delegate.delegateDid! }))!.getSigner();
     const management = f.sessionPayload.delegateGrants.find(message => {
       const grant = DwnPermissionGrant.parse(message);
-      return grant.scope.interface === 'Records' && grant.scope.method === 'Write' && grant.scope.module === WORKSPACE_PROTOCOL_URI;
+      return (
+        grant.scope.interface === 'Records' &&
+        grant.scope.method === 'Write' &&
+        grant.scope.module === WORKSPACE_PROTOCOL_URI
+      );
     })!;
-    const chal = await (await fetch(`${baseUrl}/api/auth/challenge`, { method: 'POST', headers: { Origin: origin } })).json();
-    const proof = await syntheticAccountProof(chal, delegate.delegateDid!, { ownerDid: owner, grant: management }, data => signer.sign({ data }));
-    const { token } = (await (await fetch(`${baseUrl}/api/auth/session`, {
-      method: 'POST',
-      headers: { Origin: origin, 'Content-Type': 'application/json' },
-      body: JSON.stringify(proof),
-    })).json()) as { token: string };
+    const chal = await (
+      await fetch(`${baseUrl}/api/auth/challenge`, { method: 'POST', headers: { Origin: origin } })
+    ).json();
+    const proof = await syntheticAccountProof(
+      chal,
+      delegate.delegateDid!,
+      { ownerDid: owner, grant: management },
+      data => signer.sign({ data }),
+    );
+    const { token } = (await (
+      await fetch(`${baseUrl}/api/auth/session`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify(proof),
+      })
+    ).json()) as { token: string };
     return token;
   };
 
-  const enrollOAuthClient = async (mgmtToken: string, name: string, scopes: string[], memoryScopes = ['fact', 'preference', 'decision', 'constraint', 'session']) => {
-    const dcr = (await (await fetch(`${baseUrl}/oauth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_name: name, redirect_uris: ['http://127.0.0.1:9922/cb'] }),
-    })).json()) as { client_id: string };
+  const enrollOAuthClient = async (
+    mgmtToken: string,
+    name: string,
+    scopes: string[],
+    memoryScopes = ['fact', 'preference', 'decision', 'constraint', 'session'],
+  ) => {
+    const dcr = (await (
+      await fetch(`${baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_name: name, redirect_uris: ['http://127.0.0.1:9922/cb'] }),
+      })
+    ).json()) as { client_id: string };
     const verifier = `pkce-${Math.random().toString(36).slice(2)}-${'a'.repeat(40)}`;
-    const tx = (await (await fetch(`${baseUrl}/oauth/authorize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_id: dcr.client_id,
-        redirect_uri: 'http://127.0.0.1:9922/cb',
-        code_challenge: s256(verifier),
-        code_challenge_method: 'S256',
-        resource: `${baseUrl}/mcp`,
-        scope: scopes.join(' '),
-      }),
-    })).json()) as { transaction_id: string };
-    const pinObj = (await (await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-      headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
-    })).json()) as { pin: string };
-    const approved = (await (await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
-      method: 'POST',
-      headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin: pinObj.pin, owner_did: owner, approved_scopes: scopes, allowed_memory_scopes: memoryScopes }),
-    })).json()) as { code: string; entry_id: string };
+    const tx = (await (
+      await fetch(`${baseUrl}/oauth/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_id: dcr.client_id,
+          redirect_uri: 'http://127.0.0.1:9922/cb',
+          code_challenge: s256(verifier),
+          code_challenge_method: 'S256',
+          resource: `${baseUrl}/mcp`,
+          scope: scopes.join(' '),
+        }),
+      })
+    ).json()) as { transaction_id: string };
+    const pinObj = (await (
+      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
+        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
+      })
+    ).json()) as { pin: string };
+    const approved = (await (
+      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
+        method: 'POST',
+        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pin: pinObj.pin,
+          owner_did: owner,
+          approved_scopes: scopes,
+          allowed_memory_scopes: memoryScopes,
+        }),
+      })
+    ).json()) as { code: string; entry_id: string };
     const tokRes = await fetch(`${baseUrl}/oauth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -142,7 +176,12 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       }),
     });
     assert.equal(tokRes.status, 200);
-    const tokens = (await tokRes.json()) as { access_token: string; refresh_token: string; expires_in: number; scope: string };
+    const tokens = (await tokRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      expires_in: number;
+      scope: string;
+    };
     return { clientId: dcr.client_id, entryId: approved.entry_id, ...tokens };
   };
 
@@ -153,7 +192,13 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
 
     // Two independent registrations for the same owner
     const regA = await enrollOAuthClient(mgmtToken, 'SDK Client A', [
-      'memory:read', 'memory:propose', 'conversation:sync', 'session:read', 'module:read', 'module:prepare', 'offline_access',
+      'memory:read',
+      'memory:propose',
+      'conversation:sync',
+      'session:read',
+      'module:read',
+      'module:prepare',
+      'offline_access',
     ]);
     const regB = await enrollOAuthClient(mgmtToken, 'SDK Client B', ['memory:read', 'module:read', 'offline_access']);
     assert.equal(regA.expires_in, 300, 'access token lifetime honors short configurable TTL without 30-day floor');
@@ -180,7 +225,9 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       sourceText: 'Add a task to renew passport.',
       idempotencyKey: 'sdk-renew-passport',
     };
-    const firstPrep = await sdkClientA.callTool({ name: 'record_prepare', arguments: taskArgs }) as unknown as { structuredContent: { jobId: string } };
+    const firstPrep = (await sdkClientA.callTool({ name: 'record_prepare', arguments: taskArgs })) as unknown as {
+      structuredContent: { jobId: string };
+    };
     const firstJobId = firstPrep.structuredContent.jobId;
     await sdkClientA.close();
 
@@ -190,20 +237,32 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     });
     const sdkClientA2 = new Client({ name: 'conformance-client-a-reconnect', version: '1.0.0' });
     await sdkClientA2.connect(transportA2);
-    const secondPrep = await sdkClientA2.callTool({ name: 'record_prepare', arguments: taskArgs }) as unknown as { structuredContent: { jobId: string } };
-    assert.equal(secondPrep.structuredContent.jobId, firstJobId, 'duplicate request after disconnect maps to the same job');
+    const secondPrep = (await sdkClientA2.callTool({ name: 'record_prepare', arguments: taskArgs })) as unknown as {
+      structuredContent: { jobId: string };
+    };
+    assert.equal(
+      secondPrep.structuredContent.jobId,
+      firstJobId,
+      'duplicate request after disconnect maps to the same job',
+    );
 
     // Approve & verify single independently decrypted record in DWN
-    await until(() => ledger.get(owner, firstJobId).status === 'waiting_permission', () => JSON.stringify(ledger.get(owner, firstJobId)));
+    await until(
+      () => ledger.get(owner, firstJobId).status === 'waiting_permission',
+      () => JSON.stringify(ledger.get(owner, firstJobId)),
+    );
     await instance.workspace.authorizeJob(owner, firstJobId, [TASKS_URI], 'write');
-    await until(() => ledger.get(owner, firstJobId).status === 'succeeded', () => JSON.stringify(ledger.get(owner, firstJobId)));
+    await until(
+      () => ledger.get(owner, firstJobId).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, firstJobId)),
+    );
     const taskRows = await instance.workspace.capture.records(owner, TASKS_URI, 'task');
     assert.equal(taskRows.length, 1, 'duplicate request after disconnect creates exactly one decrypted record');
     assert.equal(taskRows[0].data.title, 'Renew passport');
 
     // --- Plan 08: Two proposed decisions create ZERO conversation messages & distinguish saved_for_review vs confirmed ---
     const messagesBefore = (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).length;
-    const batchProposed = await sdkClientA2.callTool({
+    const batchProposed = (await sdkClientA2.callTool({
       name: 'memory_propose',
       arguments: {
         idempotencyKey: 'two-decisions-1',
@@ -212,24 +271,41 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
           { content: 'Prefer dark mode on desktop.', kind: 'preference', category: 'preference' },
         ],
       },
-    }) as unknown as { content: Array<{ text: string }>; structuredContent: { results: Array<{ jobId: string }> } };
+    })) as unknown as { content: Array<{ text: string }>; structuredContent: { results: Array<{ jobId: string }> } };
     assert.equal(batchProposed.structuredContent.results.length, 2);
     const [memJob1, memJob2] = batchProposed.structuredContent.results.map(r => r.jobId);
     assert.ok(batchProposed.content[0].text.includes(memJob1), 'text-only host sees first item jobId');
     assert.ok(batchProposed.content[0].text.includes(memJob2), 'text-only host sees second item jobId');
-    await until(() => ledger.get(owner, memJob1).status === 'succeeded' && ledger.get(owner, memJob2).status === 'succeeded', () => 'memory jobs finish');
-    assert.equal((await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).length, messagesBefore, 'proposed decisions create zero conversation messages');
+    await until(
+      () => ledger.get(owner, memJob1).status === 'succeeded' && ledger.get(owner, memJob2).status === 'succeeded',
+      () => 'memory jobs finish',
+    );
+    assert.equal(
+      (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).length,
+      messagesBefore,
+      'proposed decisions create zero conversation messages',
+    );
 
-    const statusBeforeConfirm = await sdkClientA2.callTool({ name: 'job_status', arguments: { jobId: memJob1 } }) as unknown as {
+    const statusBeforeConfirm = (await sdkClientA2.callTool({
+      name: 'job_status',
+      arguments: { jobId: memJob1 },
+    })) as unknown as {
       content: Array<{ text: string }>;
       structuredContent: { memoryState: string; memoryId: string; reviewUrl?: string };
     };
     assert.equal(statusBeforeConfirm.structuredContent.memoryState, 'saved_for_review');
-    assert.ok(statusBeforeConfirm.structuredContent.reviewUrl?.includes(statusBeforeConfirm.structuredContent.memoryId));
-    assert.match(resultText(statusBeforeConfirm.structuredContent as Record<string, unknown>), /Saved for owner review/);
+    assert.ok(
+      statusBeforeConfirm.structuredContent.reviewUrl?.includes(statusBeforeConfirm.structuredContent.memoryId),
+    );
+    assert.match(
+      resultText(statusBeforeConfirm.structuredContent as Record<string, unknown>),
+      /Saved for owner review/,
+    );
 
     // Owner confirms memory 1 in DWN -> job_status now distinguishes confirmed with citationUrl
-    const memRow1 = (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory')).find(r => r.id === statusBeforeConfirm.structuredContent.memoryId)!;
+    const memRow1 = (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory')).find(
+      r => r.id === statusBeforeConfirm.structuredContent.memoryId,
+    )!;
     await coordinator.executeBackgroundData(owner, {
       operation: 'commit',
       module: ASSISTANT_PROTOCOL_URI,
@@ -239,36 +315,52 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       expectedDataCid: memRow1.dataCid,
       data: { ...memRow1.data, status: 'confirmed' },
     });
-    const statusAfterConfirm = await sdkClientA2.callTool({ name: 'job_status', arguments: { jobId: memJob1 } }) as unknown as {
+    const statusAfterConfirm = (await sdkClientA2.callTool({
+      name: 'job_status',
+      arguments: { jobId: memJob1 },
+    })) as unknown as {
       structuredContent: { memoryState: string; citationUrl?: string };
     };
     assert.equal(statusAfterConfirm.structuredContent.memoryState, 'confirmed');
-    assert.ok(statusAfterConfirm.structuredContent.citationUrl?.includes(`?view=memory&memory=${encodeURIComponent(memRow1.id)}`));
+    assert.ok(
+      statusAfterConfirm.structuredContent.citationUrl?.includes(
+        `?view=memory&memory=${encodeURIComponent(memRow1.id)}`,
+      ),
+    );
 
     // --- Plan 08: Identically titled threads stay distinct; replayed chunk creates zero duplicates ---
-    const syncThread1 = await sdkClientA2.callTool({
+    const syncThread1 = (await sdkClientA2.callTool({
       name: 'conversation_sync',
       arguments: {
         title: 'Weekly Sync',
         idempotencyKey: 'thread-key-1',
         messages: [{ id: 'msg-1', role: 'user', content: 'First weekly sync agenda.' }],
       },
-    }) as unknown as { structuredContent: { jobId: string; externalId: string } };
-    const syncThread2 = await sdkClientA2.callTool({
+    })) as unknown as { structuredContent: { jobId: string; externalId: string } };
+    const syncThread2 = (await sdkClientA2.callTool({
       name: 'conversation_sync',
       arguments: {
         title: 'Weekly Sync',
         idempotencyKey: 'thread-key-2',
         messages: [{ id: 'msg-1', role: 'user', content: 'Second weekly sync agenda.' }],
       },
-    }) as unknown as { structuredContent: { jobId: string; externalId: string } };
-    assert.notEqual(syncThread1.structuredContent.externalId, syncThread2.structuredContent.externalId, 'identically titled threads receive distinct IDs');
-    await until(() => ledger.get(owner, syncThread1.structuredContent.jobId).status === 'succeeded' && ledger.get(owner, syncThread2.structuredContent.jobId).status === 'succeeded', () => 'sync threads finish');
+    })) as unknown as { structuredContent: { jobId: string; externalId: string } };
+    assert.notEqual(
+      syncThread1.structuredContent.externalId,
+      syncThread2.structuredContent.externalId,
+      'identically titled threads receive distinct IDs',
+    );
+    await until(
+      () =>
+        ledger.get(owner, syncThread1.structuredContent.jobId).status === 'succeeded' &&
+        ledger.get(owner, syncThread2.structuredContent.jobId).status === 'succeeded',
+      () => 'sync threads finish',
+    );
     const convs = await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'conversation');
     assert.equal(convs.length, 2, 'two identically titled threads remain two distinct DWN conversations');
 
     // Replay chunk with duplicate message ID -> zero duplicate message written
-    const replayChunk = await sdkClientA2.callTool({
+    const replayChunk = (await sdkClientA2.callTool({
       name: 'conversation_sync',
       arguments: {
         externalId: syncThread1.structuredContent.externalId,
@@ -279,15 +371,24 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
           { id: 'msg-2', role: 'assistant', content: 'Noted the agenda.' },
         ],
       },
-    }) as unknown as { structuredContent: { jobId: string; acceptedCount: number; duplicateCount: number } };
+    })) as unknown as { structuredContent: { jobId: string; acceptedCount: number; duplicateCount: number } };
     assert.equal(replayChunk.structuredContent.duplicateCount, 1);
-    await until(() => ledger.get(owner, replayChunk.structuredContent.jobId).status === 'succeeded', () => 'chunk replay finishes');
-    const thread1Id = (ledger.get(owner, syncThread1.structuredContent.jobId).result as { conversationId: string }).conversationId;
-    const thread1Messages = (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).filter(m => m.data.conversationId === thread1Id);
+    await until(
+      () => ledger.get(owner, replayChunk.structuredContent.jobId).status === 'succeeded',
+      () => 'chunk replay finishes',
+    );
+    const thread1Id = (ledger.get(owner, syncThread1.structuredContent.jobId).result as { conversationId: string })
+      .conversationId;
+    const thread1Messages = (await instance.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message')).filter(
+      m => m.data.conversationId === thread1Id,
+    );
     assert.equal(thread1Messages.length, 2, 'replaying chunk creates zero duplicate messages');
 
     // --- Plan 05: Durable inputResponses continuation across decline & restart ---
-    const modernMeta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': { elicitation: { url: {} } } };
+    const modernMeta = {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': { elicitation: { url: {} } },
+    };
     const declineArgs = {
       protocol: f.stockBundle.definition.module,
       path: 'watchlist',
@@ -295,35 +396,8 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       sourceText: 'Create watchlist Decline Test.',
       idempotencyKey: 'p05-decline-test',
     };
-    const elicit1 = (await (await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${regA.access_token}`,
-        'Content-Type': 'application/json',
-        'MCP-Protocol-Version': '2026-07-28',
-        'Mcp-Method': 'tools/call',
-        'Mcp-Name': 'record_prepare',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 30, method: 'tools/call', params: { name: 'record_prepare', arguments: declineArgs, _meta: modernMeta } }),
-    })).json()) as { result: { resultType: string; inputRequests?: { approve?: { params?: { url?: string } } } } };
-    const declineJobId = new URL(elicit1.result.inputRequests?.approve?.params?.url ?? 'https://briand.app/?job=missing').searchParams.get('job');
-    if (elicit1.result.resultType !== 'input_required') {
-      // Wait for job to enter waiting_permission then re-call stateless to capture input_required
-      const jid = ((elicit1.result as { structuredContent?: { jobId?: string } }).structuredContent?.jobId)!;
-      await until(() => ledger.get(owner, jid).status === 'waiting_permission', () => JSON.stringify(ledger.get(owner, jid)));
-      const elicitWaiting = (await (await fetch(`${baseUrl}/mcp`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${regA.access_token}`,
-          'Content-Type': 'application/json',
-          'MCP-Protocol-Version': '2026-07-28',
-          'Mcp-Method': 'tools/call',
-          'Mcp-Name': 'record_prepare',
-        },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'record_prepare', arguments: declineArgs, _meta: modernMeta } }),
-      })).json()) as { result: { resultType: string; inputRequests: { approve: { params: { url: string } } } } };
-      assert.equal(elicitWaiting.result.resultType, 'input_required');
-      const declined = (await (await fetch(`${baseUrl}/mcp`, {
+    const elicit1 = (await (
+      await fetch(`${baseUrl}/mcp`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${regA.access_token}`,
@@ -334,14 +408,71 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
         },
         body: JSON.stringify({
           jsonrpc: '2.0',
-          id: 32,
+          id: 30,
           method: 'tools/call',
-          params: { name: 'record_prepare', arguments: declineArgs, inputResponses: { approve: { action: 'decline' } }, _meta: modernMeta },
+          params: { name: 'record_prepare', arguments: declineArgs, _meta: modernMeta },
         }),
-      })).json()) as { result: { resultType: string; structuredContent: { declinedPrompt: boolean; jobId: string } } };
+      })
+    ).json()) as { result: { resultType: string; inputRequests?: { approve?: { params?: { url?: string } } } } };
+    const declineJobId = new URL(
+      elicit1.result.inputRequests?.approve?.params?.url ?? 'https://briand.app/?job=missing',
+    ).searchParams.get('job');
+    if (elicit1.result.resultType !== 'input_required') {
+      // Wait for job to enter waiting_permission then re-call stateless to capture input_required
+      const jid = (elicit1.result as { structuredContent?: { jobId?: string } }).structuredContent?.jobId!;
+      await until(
+        () => ledger.get(owner, jid).status === 'waiting_permission',
+        () => JSON.stringify(ledger.get(owner, jid)),
+      );
+      const elicitWaiting = (await (
+        await fetch(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${regA.access_token}`,
+            'Content-Type': 'application/json',
+            'MCP-Protocol-Version': '2026-07-28',
+            'Mcp-Method': 'tools/call',
+            'Mcp-Name': 'record_prepare',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 31,
+            method: 'tools/call',
+            params: { name: 'record_prepare', arguments: declineArgs, _meta: modernMeta },
+          }),
+        })
+      ).json()) as { result: { resultType: string; inputRequests: { approve: { params: { url: string } } } } };
+      assert.equal(elicitWaiting.result.resultType, 'input_required');
+      const declined = (await (
+        await fetch(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${regA.access_token}`,
+            'Content-Type': 'application/json',
+            'MCP-Protocol-Version': '2026-07-28',
+            'Mcp-Method': 'tools/call',
+            'Mcp-Name': 'record_prepare',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 32,
+            method: 'tools/call',
+            params: {
+              name: 'record_prepare',
+              arguments: declineArgs,
+              inputResponses: { approve: { action: 'decline' } },
+              _meta: modernMeta,
+            },
+          }),
+        })
+      ).json()) as { result: { resultType: string; structuredContent: { declinedPrompt: boolean; jobId: string } } };
       assert.equal(declined.result.resultType, 'complete');
       assert.equal(declined.result.structuredContent.declinedPrompt, true);
-      assert.equal(ledger.get(owner, jid).status, 'waiting_permission', 'declining prompt leaves unsettled job visible in Inbox');
+      assert.equal(
+        ledger.get(owner, jid).status,
+        'waiting_permission',
+        'declining prompt leaves unsettled job visible in Inbox',
+      );
     } else {
       assert.ok(declineJobId);
     }
@@ -352,7 +483,11 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     clockMs += 305_000;
     const expiredRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${regA.access_token}`, 'Content-Type': 'application/json', Connection: 'close' },
+      headers: {
+        Authorization: `Bearer ${regA.access_token}`,
+        'Content-Type': 'application/json',
+        Connection: 'close',
+      },
       body: JSON.stringify({ jsonrpc: '2.0', id: 40, method: 'ping' }),
     });
     assert.equal(expiredRes.status, 401, 'expired short-lived access token rejected after clock advance');
@@ -397,23 +532,34 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
     });
     assert.equal(rotARes.status, 200);
     const rotA = (await rotARes.json()) as { access_token: string; refresh_token: string };
-    const dupDecline = (await (await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${rotA.access_token}`,
-        'Content-Type': 'application/json',
-        'MCP-Protocol-Version': '2026-07-28',
-        'Mcp-Method': 'tools/call',
-        'Mcp-Name': 'record_prepare',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 41,
-        method: 'tools/call',
-        params: { name: 'record_prepare', arguments: declineArgs, inputResponses: { approve: { action: 'decline' } }, _meta: modernMeta },
-      }),
-    })).json()) as { result: { structuredContent: { declinedPrompt: boolean } } };
-    assert.equal(dupDecline.result.structuredContent.declinedPrompt, true, 'durable continuation persists across restart');
+    const dupDecline = (await (
+      await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${rotA.access_token}`,
+          'Content-Type': 'application/json',
+          'MCP-Protocol-Version': '2026-07-28',
+          'Mcp-Method': 'tools/call',
+          'Mcp-Name': 'record_prepare',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 41,
+          method: 'tools/call',
+          params: {
+            name: 'record_prepare',
+            arguments: declineArgs,
+            inputResponses: { approve: { action: 'decline' } },
+            _meta: modernMeta,
+          },
+        }),
+      })
+    ).json()) as { result: { structuredContent: { declinedPrompt: boolean } } };
+    assert.equal(
+      dupDecline.result.structuredContent.declinedPrompt,
+      true,
+      'durable continuation persists across restart',
+    );
 
     // Revoking regA blocks regA immediately without disrupting regB
     mgmtToken = await signInOwner();

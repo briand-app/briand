@@ -7,11 +7,7 @@ import {
   type NormalizedMemoryRecord,
 } from './memory';
 import { sha256Hex } from './capability-contract';
-import {
-  EXPLICIT_MARKER_LINE_RE,
-  markerMapping,
-  normalizeSlotKey,
-} from './memory-extraction-rules.mjs';
+import { EXPLICIT_MARKER_LINE_RE, markerMapping, normalizeSlotKey } from './memory-extraction-rules.mjs';
 
 export type SessionMarkerType = 'decision' | 'preference' | 'constraint' | 'correction';
 

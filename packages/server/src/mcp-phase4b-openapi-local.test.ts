@@ -15,25 +15,13 @@ import {
   SAVE_CARD_URI,
   createDefaultLocalConnectorEntry,
 } from './mcp/mcp-server.js';
-import {
-  BRIAND_APPS_URI,
-  BRIAND_COLLECTIONS_URI,
-  BRIAND_MEMORY_PROFILE_URI,
-} from './mcp/mcp-prompts.js';
+import { BRIAND_APPS_URI, BRIAND_COLLECTIONS_URI, BRIAND_MEMORY_PROFILE_URI } from './mcp/mcp-prompts.js';
 import { CANONICAL_MCP_TOOL_NAMES } from './mcp/tool-contracts.js';
 import type { buildPublicOpenApiSpec } from './mcp/remote-mcp-routes.js';
-import {
-  formatInjectedMemoryContext,
-  parseBoundedHookStdin,
-  runLifecycleHook,
-} from './mcp/hook-adapter.js';
+import { formatInjectedMemoryContext, parseBoundedHookStdin, runLifecycleHook } from './mcp/hook-adapter.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { InferenceAuth } from './inference-auth.js';
-import {
-  openLocalSqliteMcpStore,
-  pairLocalMcpClient,
-  verifyLocalMcpPairing,
-} from '../bin/enbox-mcp.js';
+import { openLocalSqliteMcpStore, pairLocalMcpClient, verifyLocalMcpPairing } from '../bin/enbox-mcp.js';
 
 const s256 = (verifier: string) => createHash('sha256').update(verifier).digest('base64url');
 
@@ -110,7 +98,10 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
     }
     for (const [pathKey, pathItem] of Object.entries(spec.paths as Record<string, { post: Record<string, unknown> }>)) {
       const op = pathItem.post;
-      assert.ok(typeof op.operationId === 'string' && (CANONICAL_MCP_TOOL_NAMES as readonly string[]).includes(op.operationId), `${pathKey} has stable canonical operationId`);
+      assert.ok(
+        typeof op.operationId === 'string' && (CANONICAL_MCP_TOOL_NAMES as readonly string[]).includes(op.operationId),
+        `${pathKey} has stable canonical operationId`,
+      );
       assert.ok(Array.isArray(op.security) && op.security.length > 0, `${pathKey} declares OAuth security`);
       const responses = op.responses as Record<string, unknown>;
       for (const code of ['200', '400', '401', '403', '409', '429', '503']) {
@@ -133,37 +124,45 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
     // 3. Issue a real OAuth 2.1 access + refresh token via DCR + PKCE authorization_code flow
     const { ownerDid: aliceDid, token: mgmtToken } = await mintBrowserToken(baseUrl, origin);
 
-    const dcr = (await (await fetch(`${baseUrl}/oauth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_name: 'OpenAPI Action Client', redirect_uris: ['http://127.0.0.1:9933/cb'] }),
-    })).json()) as { client_id: string };
+    const dcr = (await (
+      await fetch(`${baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_name: 'OpenAPI Action Client', redirect_uris: ['http://127.0.0.1:9933/cb'] }),
+      })
+    ).json()) as { client_id: string };
     const verifier = `pkce-openapi-${'b'.repeat(40)}`;
-    const tx = (await (await fetch(`${baseUrl}/oauth/authorize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_id: dcr.client_id,
-        redirect_uri: 'http://127.0.0.1:9933/cb',
-        code_challenge: s256(verifier),
-        code_challenge_method: 'S256',
-        resource: `${baseUrl}/mcp`,
-        scope: 'memory:read memory:propose module:read offline_access',
-      }),
-    })).json()) as { transaction_id: string };
-    const pinObj = (await (await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-      headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
-    })).json()) as { pin: string };
-    const approved = (await (await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
-      method: 'POST',
-      headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        pin: pinObj.pin,
-        owner_did: aliceDid,
-        approved_scopes: ['memory:read', 'memory:propose', 'module:read', 'offline_access'],
-        allowed_memory_scopes: ['fact', 'preference', 'decision', 'constraint'],
-      }),
-    })).json()) as { code: string; entry_id: string };
+    const tx = (await (
+      await fetch(`${baseUrl}/oauth/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_id: dcr.client_id,
+          redirect_uri: 'http://127.0.0.1:9933/cb',
+          code_challenge: s256(verifier),
+          code_challenge_method: 'S256',
+          resource: `${baseUrl}/mcp`,
+          scope: 'memory:read memory:propose module:read offline_access',
+        }),
+      })
+    ).json()) as { transaction_id: string };
+    const pinObj = (await (
+      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
+        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
+      })
+    ).json()) as { pin: string };
+    const approved = (await (
+      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
+        method: 'POST',
+        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pin: pinObj.pin,
+          owner_did: aliceDid,
+          approved_scopes: ['memory:read', 'memory:propose', 'module:read', 'offline_access'],
+          allowed_memory_scopes: ['fact', 'preference', 'decision', 'constraint'],
+        }),
+      })
+    ).json()) as { code: string; entry_id: string };
     const tokRes = await fetch(`${baseUrl}/oauth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -223,7 +222,9 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
     });
     assert.equal(mcpCallRes.status, 200);
     const mcpJson = (await mcpCallRes.json()) as { result: { structuredContent: { jobId: string; status: string } } };
-    assert.ok(typeof mcpJson.result.structuredContent.jobId === 'string' && mcpJson.result.structuredContent.jobId.length > 0);
+    assert.ok(
+      typeof mcpJson.result.structuredContent.jobId === 'string' && mcpJson.result.structuredContent.jobId.length > 0,
+    );
     const createdJobId = mcpJson.result.structuredContent.jobId;
 
     // Replay the EXACT SAME payload via REST /mcp/tools/memory_propose
@@ -237,7 +238,11 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
     });
     assert.equal(restReplayRes.status, 200);
     const restReplayJson = (await restReplayRes.json()) as { jobId: string; status: string };
-    assert.equal(restReplayJson.jobId, createdJobId, 'identical retry across MCP and REST has one effect (same background job)');
+    assert.equal(
+      restReplayJson.jobId,
+      createdJobId,
+      'identical retry across MCP and REST has one effect (same background job)',
+    );
 
     // Replay SAME key with CHANGED payload via REST -> 409 IDEMPOTENCY_CONFLICT
     const restConflictRes = await fetch(`${baseUrl}/mcp/tools/memory_propose`, {
@@ -306,7 +311,11 @@ test('Plan 23: local SQLite MCP surface aligns strictly with actual capabilities
   try {
     // 1. Pairing still works and verifies cleanly
     const paired = await pairLocalMcpClient({ stateDir: dir, clientId: 'claude-code', ownerDid });
-    const verified = await verifyLocalMcpPairing({ stateDir: dir, clientId: 'claude-code', pairingToken: paired.pairingToken });
+    const verified = await verifyLocalMcpPairing({
+      stateDir: dir,
+      clientId: 'claude-code',
+      pairingToken: paired.pairingToken,
+    });
     assert.equal(verified.ownerDid, ownerDid);
 
     const entry = await createDefaultLocalConnectorEntry({ ownerDid, clientId: 'claude-code' });
@@ -335,17 +344,45 @@ test('Plan 23: local SQLite MCP surface aligns strictly with actual capabilities
       }
 
       const resources = localMcp.listResources();
-      assert.deepEqual(resources.map(r => r.uri), [BRIAND_COLLECTIONS_URI]);
-      await assert.rejects(() => localMcp.readResource(SAVE_CARD_URI), (e: any) => e.code === 'RESOURCE_NOT_FOUND');
-      await assert.rejects(() => localMcp.readResource(BRIAND_MEMORY_PROFILE_URI), (e: any) => e.code === 'RESOURCE_NOT_FOUND');
-      await assert.rejects(() => localMcp.readResource(BRIAND_APPS_URI), (e: any) => e.code === 'RESOURCE_NOT_FOUND');
+      assert.deepEqual(
+        resources.map(r => r.uri),
+        [BRIAND_COLLECTIONS_URI],
+      );
+      await assert.rejects(
+        () => localMcp.readResource(SAVE_CARD_URI),
+        (e: any) => e.code === 'RESOURCE_NOT_FOUND',
+      );
+      await assert.rejects(
+        () => localMcp.readResource(BRIAND_MEMORY_PROFILE_URI),
+        (e: any) => e.code === 'RESOURCE_NOT_FOUND',
+      );
+      await assert.rejects(
+        () => localMcp.readResource(BRIAND_APPS_URI),
+        (e: any) => e.code === 'RESOURCE_NOT_FOUND',
+      );
 
       const prompts = localMcp.listPrompts();
-      assert.equal(prompts.some(p => p.name === 'briand_build_app' || p.name === 'briand_recall_context' || p.name === 'briand_save_structured'), false);
-      assert.throws(() => localMcp.getPrompt('briand_recall_context'), (e: any) => e.code === 'UNKNOWN_PROMPT');
+      assert.equal(
+        prompts.some(
+          p =>
+            p.name === 'briand_build_app' || p.name === 'briand_recall_context' || p.name === 'briand_save_structured',
+        ),
+        false,
+      );
+      assert.throws(
+        () => localMcp.getPrompt('briand_recall_context'),
+        (e: any) => e.code === 'UNKNOWN_PROMPT',
+      );
 
       // Direct invocation of unsupported tools produces NO wallet claim
-      for (const unsupported of ['memory_recall', 'record_prepare', 'module_install', 'record_search', 'conversation_sync', 'session_search']) {
+      for (const unsupported of [
+        'memory_recall',
+        'record_prepare',
+        'module_install',
+        'record_search',
+        'conversation_sync',
+        'session_search',
+      ]) {
         await assert.rejects(
           () => localMcp.callTool(unsupported, { idempotencyKey: 'k1', query: 'x', protocol: 'tasks', data: {} }),
           (err: any) => err.code === 'UNSUPPORTED_OPERATION' && !/wallet approved/i.test(String(err.message)),
@@ -362,12 +399,14 @@ test('Plan 23: local SQLite MCP surface aligns strictly with actual capabilities
       assert.match(single.message ?? '', /local draft/i);
 
       // 2. Hook stdin parsing handles Claude Code / Codex payloads and rejects malformed/oversized safely
-      const parsed = parseBoundedHookStdin(JSON.stringify({
-        hook_event_name: 'Stop',
-        session_id: 'sess-99',
-        event_id: 'evt-42',
-        transcript_text: 'Decision: Use Bun for workspace scripts.\nConstraint: Never log raw tokens.',
-      }));
+      const parsed = parseBoundedHookStdin(
+        JSON.stringify({
+          hook_event_name: 'Stop',
+          session_id: 'sess-99',
+          event_id: 'evt-42',
+          transcript_text: 'Decision: Use Bun for workspace scripts.\nConstraint: Never log raw tokens.',
+        }),
+      );
       assert.equal(parsed.event, 'Stop');
       assert.equal(parsed.sessionId, 'sess-99');
       assert.equal(parsed.eventId, 'evt-42');
@@ -394,7 +433,10 @@ test('Plan 23: local SQLite MCP surface aligns strictly with actual capabilities
       assert.equal(emptyStop.stagedCount, 0);
 
       // Build 25 distinct decision markers -> triggers 2 batches (20 + 5)!
-      const lines25 = Array.from({ length: 25 }, (_, i) => `Decision: Keep architecture invariant number ${i + 1} enforced in CI.`).join('\n');
+      const lines25 = Array.from(
+        { length: 25 },
+        (_, i) => `Decision: Keep architecture invariant number ${i + 1} enforced in CI.`,
+      ).join('\n');
       const stop1 = await runLifecycleHook(localMcp, {
         event: 'Stop',
         sessionId: 'sess-batch',
@@ -436,10 +478,19 @@ test('Plan 23: local SQLite MCP surface aligns strictly with actual capabilities
       const remoteRecall = (await remoteMcp.callTool('memory_recall', { query: 'Cloudflare' })) as {
         memories: Array<{ id: string; content: string }>;
       };
-      assert.equal(remoteRecall.memories.some(m => m.content.includes('Cloudflare')), true);
-      assert.equal(remoteRecall.memories.some(m => m.content.includes('invariant number')), false, 'local SQLite drafts stay local and never leak to remote');
+      assert.equal(
+        remoteRecall.memories.some(m => m.content.includes('Cloudflare')),
+        true,
+      );
+      assert.equal(
+        remoteRecall.memories.some(m => m.content.includes('invariant number')),
+        false,
+        'local SQLite drafts stay local and never leak to remote',
+      );
 
-      const injected = formatInjectedMemoryContext([{ id: confirmedMem.id, content: confirmedMem.content, kind: 'decision' }]);
+      const injected = formatInjectedMemoryContext([
+        { id: confirmedMem.id, content: confirmedMem.content, kind: 'decision' },
+      ]);
       const loopSkip = await runLifecycleHook(remoteMcp, {
         event: 'UserPromptSubmit',
         sessionId: 'sess-remote',

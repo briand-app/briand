@@ -51,15 +51,26 @@ export function reviewHasSchemaIssue(review: CaptureReview): boolean {
   return reviewValidationIssues(review).length > 0 || /schema|Correct the/i.test(review.reason);
 }
 
-export function reviewNeedsChoice(review: CaptureReview, draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>): boolean {
+export function reviewNeedsChoice(
+  review: CaptureReview,
+  draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>,
+): boolean {
   return Boolean(
     (review.recordChoices?.length && !(draft?.recordId ?? review.candidate.recordId)) ||
-    (review.parentChoices?.length && !(draft?.parentContextId ?? review.candidate.parentContextId)),
+      (review.parentChoices?.length && !(draft?.parentContextId ?? review.candidate.parentContextId)),
   );
 }
 
-export function reviewNeedsAttention(review: CaptureReview, draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>): boolean {
-  return reviewHasSchemaIssue(review) || reviewUncertainFields(review).length > 0 || reviewNeedsChoice(review, draft) || review.candidate.operation === 'delete';
+export function reviewNeedsAttention(
+  review: CaptureReview,
+  draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>,
+): boolean {
+  return (
+    reviewHasSchemaIssue(review) ||
+    reviewUncertainFields(review).length > 0 ||
+    reviewNeedsChoice(review, draft) ||
+    review.candidate.operation === 'delete'
+  );
 }
 
 /**
@@ -127,11 +138,12 @@ export function canOneClickSaveAll(
 ): boolean {
   const selected = reviews.filter(review => drafts[review.reviewId]?.selected !== false);
   if (selected.length < 2) return false;
-  return selected.every(review =>
-    review.candidate.operation !== 'delete'
-    && !reviewHasSchemaIssue(review)
-    && reviewUncertainFields(review).length === 0
-    && !reviewNeedsChoice(review, drafts[review.reviewId]),
+  return selected.every(
+    review =>
+      review.candidate.operation !== 'delete' &&
+      !reviewHasSchemaIssue(review) &&
+      reviewUncertainFields(review).length === 0 &&
+      !reviewNeedsChoice(review, drafts[review.reviewId]),
   );
 }
 
@@ -220,10 +232,7 @@ const CURRENCY_CODE_RE = /^[A-Za-z]{3}$/;
 const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** Lightweight synchronous validation for inline edits inside approval cards. */
-export function draftClientIssues(
-  data: Record<string, unknown>,
-  schema: JsonSchema,
-): CaptureValidationIssue[] {
+export function draftClientIssues(data: Record<string, unknown>, schema: JsonSchema): CaptureValidationIssue[] {
   const resolved = resolveSchema(schema, schema);
   if (!resolved || typeof resolved !== 'object') return [];
   const props = resolved.properties ?? {};

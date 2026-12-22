@@ -5,7 +5,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { BriandUnit, VerifiedBriandToken } from './blind-token-verifier.js';
 
 const MS_PER_DAY = 86_400_000;
-const MICROS_PER_USD = 1_000_000;
 
 export class EntitlementError extends Error {
   constructor(
@@ -49,13 +48,6 @@ export function coarsenIsoToUtcDay(nowMs: number = Date.now()): string {
 export function coarsenEndOfUtcDay(nowMs: number = Date.now()): string {
   const d = new Date(nowMs);
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 59, 59, 0)).toISOString();
-}
-
-export function decimalUsdToMicros(decimalStr: string | null | undefined): number {
-  if (!decimalStr) return 0;
-  const parsed = Number(decimalStr);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-  return Math.round(parsed * MICROS_PER_USD);
 }
 
 export class EntitlementLedger {
@@ -139,9 +131,9 @@ export class EntitlementLedger {
   }
 
   isEnforcementEnabled(): boolean {
-    const row = this.db
-      .prepare(`SELECT value FROM gateway_settings WHERE key = 'entitlements_enforced'`)
-      .get() as { value: string } | undefined;
+    const row = this.db.prepare(`SELECT value FROM gateway_settings WHERE key = 'entitlements_enforced'`).get() as
+      | { value: string }
+      | undefined;
     if (!row) {
       return this.defaultEnforced;
     }
@@ -160,16 +152,16 @@ export class EntitlementLedger {
   }
 
   private getOrCreateRow(accountId: string) {
-    const existing = this.db
-      .prepare(`SELECT * FROM account_entitlements WHERE account_id = ?`)
-      .get(accountId) as {
-      account_id: string;
-      vm_seat_expires_at: string | null;
-      llm_granted_micros: number;
-      suspended: number;
-      notes: string | null;
-      updated_at: string;
-    } | undefined;
+    const existing = this.db.prepare(`SELECT * FROM account_entitlements WHERE account_id = ?`).get(accountId) as
+      | {
+          account_id: string;
+          vm_seat_expires_at: string | null;
+          llm_granted_micros: number;
+          suspended: number;
+          notes: string | null;
+          updated_at: string;
+        }
+      | undefined;
     if (existing) return existing;
     const nowIso = new Date(this.now()).toISOString();
     this.db
@@ -216,12 +208,14 @@ export class EntitlementLedger {
           `SELECT added_vm_days, added_llm_micros, vm_seat_expires_at, llm_granted_micros
            FROM redeem_receipts WHERE batch_hash = ? AND expires_at > ? LIMIT 1`,
         )
-        .get(batchHash, nowIso) as {
-        added_vm_days: number;
-        added_llm_micros: number;
-        vm_seat_expires_at: string | null;
-        llm_granted_micros: number;
-      } | undefined;
+        .get(batchHash, nowIso) as
+        | {
+            added_vm_days: number;
+            added_llm_micros: number;
+            vm_seat_expires_at: string | null;
+            llm_granted_micros: number;
+          }
+        | undefined;
       if (priorReceipt) {
         return {
           addedVmDays: Number(priorReceipt.added_vm_days),
@@ -236,11 +230,7 @@ export class EntitlementLedger {
           .prepare(`SELECT 1 FROM blind_nullifiers WHERE kid = ? AND nullifier = ? LIMIT 1`)
           .get(t.kid, t.nullifier);
         if (existing) {
-          throw new EntitlementError(
-            `Blind token for ${t.kid} has already been redeemed.`,
-            409,
-            'TOKEN_ALREADY_SPENT',
-          );
+          throw new EntitlementError(`Blind token for ${t.kid} has already been redeemed.`, 409, 'TOKEN_ALREADY_SPENT');
         }
       }
 
@@ -368,8 +358,7 @@ export class EntitlementLedger {
           .run(randomUUID(), accountId, deltaMicros, nowIso);
       }
 
-      const nextSuspended =
-        typeof input.suspended === 'boolean' ? (input.suspended ? 1 : 0) : row.suspended;
+      const nextSuspended = typeof input.suspended === 'boolean' ? (input.suspended ? 1 : 0) : row.suspended;
       const nextNotes = input.notes !== undefined ? input.notes : row.notes;
 
       this.db
@@ -385,16 +374,16 @@ export class EntitlementLedger {
   }
 
   getAccountStatus(accountId: string, spentMicros = 0, includeGrants = false): AccountEntitlementStatus {
-    const row = this.db
-      .prepare(`SELECT * FROM account_entitlements WHERE account_id = ?`)
-      .get(accountId) as {
-      account_id: string;
-      vm_seat_expires_at: string | null;
-      llm_granted_micros: number;
-      suspended: number;
-      notes: string | null;
-      updated_at: string;
-    } | undefined;
+    const row = this.db.prepare(`SELECT * FROM account_entitlements WHERE account_id = ?`).get(accountId) as
+      | {
+          account_id: string;
+          vm_seat_expires_at: string | null;
+          llm_granted_micros: number;
+          suspended: number;
+          notes: string | null;
+          updated_at: string;
+        }
+      | undefined;
 
     const nowMs = this.now();
     const vmSeatExpiresAt = row?.vm_seat_expires_at ?? null;
@@ -416,7 +405,7 @@ export class EntitlementLedger {
         source: EntitlementGrantRecord['source'];
         created_at: string;
       }>;
-      grants = grantRows.map((g) => ({
+      grants = grantRows.map(g => ({
         grantId: g.grant_id,
         accountId: g.account_id,
         kind: g.kind,
@@ -442,15 +431,16 @@ export class EntitlementLedger {
     };
   }
 
-  listAccounts(knownAccountIds: readonly string[], spentByAccount: ReadonlyMap<string, number>): AccountEntitlementStatus[] {
-    const rows = this.db
-      .prepare(`SELECT account_id FROM account_entitlements`)
-      .all() as Array<{ account_id: string }>;
-    const allIds = new Set<string>([...knownAccountIds, ...rows.map((r) => r.account_id)]);
+  listAccounts(
+    knownAccountIds: readonly string[],
+    spentByAccount: ReadonlyMap<string, number>,
+  ): AccountEntitlementStatus[] {
+    const rows = this.db.prepare(`SELECT account_id FROM account_entitlements`).all() as Array<{ account_id: string }>;
+    const allIds = new Set<string>([...knownAccountIds, ...rows.map(r => r.account_id)]);
     return [...allIds]
-      .filter((id) => !id.startsWith('system:'))
+      .filter(id => !id.startsWith('system:'))
       .sort()
-      .map((id) => this.getAccountStatus(id, spentByAccount.get(id) ?? 0, false));
+      .map(id => this.getAccountStatus(id, spentByAccount.get(id) ?? 0, false));
   }
 
   assertVmSeatAllowed(accountId: string): void {
@@ -525,10 +515,6 @@ export class EntitlementLedger {
         this.llmReservations.delete(reservationId);
       },
     };
-  }
-
-  releaseLlmReservation(reservationId: string): void {
-    this.llmReservations.delete(reservationId);
   }
 
   assertLlmAllowed(accountId: string, spentMicros: number): void {

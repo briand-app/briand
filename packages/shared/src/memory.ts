@@ -119,12 +119,7 @@ export interface RecallMemoriesResult<T extends MemoryRecord = MemoryRecord> {
   conflicts: MemorySlotConflict<T>[];
 }
 
-export type CredentialLeakKind =
-  | 'api-key'
-  | 'bearer-token'
-  | 'private-key'
-  | 'seed-phrase'
-  | 'password-assignment';
+export type CredentialLeakKind = 'api-key' | 'bearer-token' | 'private-key' | 'seed-phrase' | 'password-assignment';
 
 const categories = new Set<MemoryCategory>(MEMORY_CATEGORIES);
 const kinds = new Set<MemoryKind>(MEMORY_KINDS);
@@ -270,14 +265,7 @@ export function detectCredentialLeak(text: string): {
 const SECRET_FIELD_EXACT_RE = /^(?:pin|pin[_-]?code|passcode)$/i;
 const SECRET_FIELD_COMPOUND_RE =
   /(?:api|private|secret|recovery|signing|encryption|master)[_-]?key(?:jwk)?|(?:access|refresh|auth|bearer|session|id)[_-]?token|(?:seed|recovery)[_-]?phrase/i;
-const SECRET_FIELD_TOKENS = new Set([
-  'password',
-  'passphrase',
-  'passwd',
-  'secret',
-  'mnemonic',
-  'authorization',
-]);
+const SECRET_FIELD_TOKENS = new Set(['password', 'passphrase', 'passwd', 'secret', 'mnemonic', 'authorization']);
 
 /** Matches authentication-secret field names without flagging benign words or ID document numbers. */
 export function isSecretFieldKey(keyOrPath: string): boolean {
@@ -396,10 +384,7 @@ function resolveKind(kind: unknown, category: unknown): MemoryKind {
   return 'fact';
 }
 
-function resolveOriginClass(
-  originClass: unknown,
-  validProvenance?: SpiffeActorProvenance,
-): MemoryOriginClass {
+function resolveOriginClass(originClass: unknown, validProvenance?: SpiffeActorProvenance): MemoryOriginClass {
   if (originClasses.has(originClass as MemoryOriginClass)) return originClass as MemoryOriginClass;
   if (validProvenance) return validProvenance.originClass;
   return 'user';
@@ -411,7 +396,13 @@ export function sanitizeMemoryKeywords(raw: unknown): string[] | undefined {
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string') continue;
-    const cleaned = item.trim().toLowerCase().replace(/[^\p{L}\p{N}\s:._-]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+    const cleaned = item
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s:._-]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 40);
     if (cleaned.length < 2 || seen.has(cleaned) || detectCredentialLeak(cleaned).leaked) continue;
     seen.add(cleaned);
     out.push(cleaned);
@@ -452,9 +443,7 @@ export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): Normal
     ? (record.status as MemoryStatus)
     : 'confirmed';
   const validProvenance =
-    record.provenance && validateSpiffeActorProvenance(record.provenance).valid
-      ? record.provenance
-      : undefined;
+    record.provenance && validateSpiffeActorProvenance(record.provenance).valid ? record.provenance : undefined;
   const resolvedOrigin = resolveOriginClass(record.originClass, validProvenance);
 
   const slotKey = normalizeSlotKey(record.slotKey);
@@ -581,35 +570,246 @@ export function stemWord(word: string): string {
 export const PERSONAL_CONCEPT_CLUSTERS: ReadonlyArray<{ id: string; terms: ReadonlySet<string> }> = [
   {
     id: 'dining_diet',
-    terms: new Set(['dinner', 'lunch', 'breakfast', 'meal', 'eat', 'eating', 'food', 'restaurant', 'restaurants', 'diet', 'dietary', 'vegetarian', 'vegan', 'gluten', 'allergy', 'allergic', 'allergies', 'dairy', 'peanut', 'nut', 'kosher', 'halal', 'coffee', 'tea', 'recipe', 'cook', 'cooking']),
+    terms: new Set([
+      'dinner',
+      'lunch',
+      'breakfast',
+      'meal',
+      'eat',
+      'eating',
+      'food',
+      'restaurant',
+      'restaurants',
+      'diet',
+      'dietary',
+      'vegetarian',
+      'vegan',
+      'gluten',
+      'allergy',
+      'allergic',
+      'allergies',
+      'dairy',
+      'peanut',
+      'nut',
+      'kosher',
+      'halal',
+      'coffee',
+      'tea',
+      'recipe',
+      'cook',
+      'cooking',
+    ]),
   },
   {
     id: 'location_travel',
-    terms: new Set(['city', 'live', 'lives', 'living', 'home', 'neighborhood', 'wynwood', 'miami', 'austin', 'nyc', 'brooklyn', 'travel', 'trip', 'flight', 'flights', 'airport', 'hotel', 'hotels', 'airline', 'seat', 'window', 'aisle', 'weekend', 'destination', 'timezone', 'local', 'near', 'nearby', 'commute', 'drive']),
+    terms: new Set([
+      'city',
+      'live',
+      'lives',
+      'living',
+      'home',
+      'neighborhood',
+      'wynwood',
+      'miami',
+      'austin',
+      'nyc',
+      'brooklyn',
+      'travel',
+      'trip',
+      'flight',
+      'flights',
+      'airport',
+      'hotel',
+      'hotels',
+      'airline',
+      'seat',
+      'window',
+      'aisle',
+      'weekend',
+      'destination',
+      'timezone',
+      'local',
+      'near',
+      'nearby',
+      'commute',
+      'drive',
+    ]),
   },
   {
     id: 'schedule_time',
-    terms: new Set(['schedule', 'calendar', 'meeting', 'meetings', 'event', 'events', 'appointment', 'morning', 'afternoon', 'evening', 'night', 'tonight', 'today', 'tomorrow', 'weekend', 'week', 'month', 'deadline', 'reminder', 'time', 'available', 'availability', 'busy', 'free']),
+    terms: new Set([
+      'schedule',
+      'calendar',
+      'meeting',
+      'meetings',
+      'event',
+      'events',
+      'appointment',
+      'morning',
+      'afternoon',
+      'evening',
+      'night',
+      'tonight',
+      'today',
+      'tomorrow',
+      'weekend',
+      'week',
+      'month',
+      'deadline',
+      'reminder',
+      'time',
+      'available',
+      'availability',
+      'busy',
+      'free',
+    ]),
   },
   {
     id: 'finance_money',
-    terms: new Set(['budget', 'cost', 'price', 'spend', 'spending', 'money', 'bill', 'bills', 'rent', 'invoice', 'tax', 'taxes', 'salary', 'bank', 'credit', 'card', 'invest', 'investment', 'stock', 'stocks', 'portfolio', 'watchlist', 'expense', 'expenses', 'subscription', 'payment']),
+    terms: new Set([
+      'budget',
+      'cost',
+      'price',
+      'spend',
+      'spending',
+      'money',
+      'bill',
+      'bills',
+      'rent',
+      'invoice',
+      'tax',
+      'taxes',
+      'salary',
+      'bank',
+      'credit',
+      'card',
+      'invest',
+      'investment',
+      'stock',
+      'stocks',
+      'portfolio',
+      'watchlist',
+      'expense',
+      'expenses',
+      'subscription',
+      'payment',
+    ]),
   },
   {
     id: 'work_code',
-    terms: new Set(['work', 'project', 'projects', 'code', 'coding', 'repo', 'typescript', 'javascript', 'python', 'react', 'node', 'bun', 'test', 'tests', 'deploy', 'deployment', 'architecture', 'database', 'sql', 'sqlite', 'postgres', 'api', 'server', 'client', 'editor', 'git', 'branch', 'lockfile', 'package']),
+    terms: new Set([
+      'work',
+      'project',
+      'projects',
+      'code',
+      'coding',
+      'repo',
+      'typescript',
+      'javascript',
+      'python',
+      'react',
+      'node',
+      'bun',
+      'test',
+      'tests',
+      'deploy',
+      'deployment',
+      'architecture',
+      'database',
+      'sql',
+      'sqlite',
+      'postgres',
+      'api',
+      'server',
+      'client',
+      'editor',
+      'git',
+      'branch',
+      'lockfile',
+      'package',
+    ]),
   },
   {
     id: 'health_fitness',
-    terms: new Set(['health', 'workout', 'workouts', 'gym', 'run', 'running', 'exercise', 'sleep', 'medical', 'doctor', 'medication', 'vitamin', 'weight', 'calorie', 'calories', 'injury', 'pain', 'therapy', 'wellness']),
+    terms: new Set([
+      'health',
+      'workout',
+      'workouts',
+      'gym',
+      'run',
+      'running',
+      'exercise',
+      'sleep',
+      'medical',
+      'doctor',
+      'medication',
+      'vitamin',
+      'weight',
+      'calorie',
+      'calories',
+      'injury',
+      'pain',
+      'therapy',
+      'wellness',
+    ]),
   },
   {
     id: 'people_family',
-    terms: new Set(['family', 'wife', 'husband', 'partner', 'spouse', 'kid', 'kids', 'child', 'children', 'son', 'daughter', 'mom', 'mother', 'dad', 'father', 'brother', 'sister', 'friend', 'friends', 'colleague', 'team', 'manager', 'birthday', 'dog', 'cat', 'pet']),
+    terms: new Set([
+      'family',
+      'wife',
+      'husband',
+      'partner',
+      'spouse',
+      'kid',
+      'kids',
+      'child',
+      'children',
+      'son',
+      'daughter',
+      'mom',
+      'mother',
+      'dad',
+      'father',
+      'brother',
+      'sister',
+      'friend',
+      'friends',
+      'colleague',
+      'team',
+      'manager',
+      'birthday',
+      'dog',
+      'cat',
+      'pet',
+    ]),
   },
   {
     id: 'style_communication',
-    terms: new Set(['tone', 'style', 'concise', 'brief', 'briefing', 'short', 'detailed', 'format', 'summary', 'bullet', 'bullets', 'email', 'write', 'writing', 'draft', 'voice', 'formal', 'casual', 'emoji', 'language', 'pronoun', 'pronouns']),
+    terms: new Set([
+      'tone',
+      'style',
+      'concise',
+      'brief',
+      'briefing',
+      'short',
+      'detailed',
+      'format',
+      'summary',
+      'bullet',
+      'bullets',
+      'email',
+      'write',
+      'writing',
+      'draft',
+      'voice',
+      'formal',
+      'casual',
+      'emoji',
+      'language',
+      'pronoun',
+      'pronouns',
+    ]),
   },
 ];
 
@@ -657,9 +857,7 @@ export function detectSlotConflicts<T extends MemoryRecord>(
     conflicts.push({
       conflict: true,
       slotKey,
-      candidates: [...group].sort(
-        (a, b) => memoryDate(b).localeCompare(memoryDate(a)) || a.id.localeCompare(b.id),
-      ),
+      candidates: [...group].sort((a, b) => memoryDate(b).localeCompare(memoryDate(a)) || a.id.localeCompare(b.id)),
     });
   }
   return conflicts;
@@ -683,9 +881,7 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
   const resolvedBase = options?.alreadyResolved
     ? (sourceMemories as readonly NormalizedMemoryRecord<T>[])
     : resolveMemorySet(sourceMemories);
-  const resolved = options?.confirmedOnly
-    ? resolvedBase.filter(memory => memory.status === 'confirmed')
-    : resolvedBase;
+  const resolved = options?.confirmedOnly ? resolvedBase.filter(memory => memory.status === 'confirmed') : resolvedBase;
   const terms = new Set(words(query));
   const termStems = new Set([...terms].map(stemWord));
   const generalRecall = /\b(remember|know)\b.{0,30}\b(me|myself|about me)\b/i.test(query);
@@ -845,11 +1041,12 @@ export function selectCoreMemories<T extends MemoryRecord>(
       if (detectCredentialLeak(m.content).leaked) return false;
       return priorityOf(m) > 0;
     })
-    .sort((a, b) =>
-      priorityOf(b) - priorityOf(a) ||
-      (b.salience ?? 0.5) - (a.salience ?? 0.5) ||
-      memoryDate(b).localeCompare(memoryDate(a)) ||
-      a.id.localeCompare(b.id),
+    .sort(
+      (a, b) =>
+        priorityOf(b) - priorityOf(a) ||
+        (b.salience ?? 0.5) - (a.salience ?? 0.5) ||
+        memoryDate(b).localeCompare(memoryDate(a)) ||
+        a.id.localeCompare(b.id),
     )
     .slice(0, boundedLimit);
 }
@@ -889,11 +1086,12 @@ export function fuseRecallRankings<T extends MemoryRecord>(
 
   const ranked = [...rrfScores.entries()]
     .map(([id, score]) => ({ memory: byId.get(id)!, score }))
-    .sort((a, b) =>
-      b.score - a.score ||
-      (b.memory.salience ?? 0.5) - (a.memory.salience ?? 0.5) ||
-      memoryDate(b.memory).localeCompare(memoryDate(a.memory)) ||
-      a.memory.id.localeCompare(b.memory.id),
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        (b.memory.salience ?? 0.5) - (a.memory.salience ?? 0.5) ||
+        memoryDate(b.memory).localeCompare(memoryDate(a.memory)) ||
+        a.memory.id.localeCompare(b.memory.id),
     );
 
   const allConflicts = detectSlotConflicts(resolved, undefined, { alreadyResolved: true });
@@ -939,7 +1137,10 @@ export function parseMemoryCandidates(output: string, existing: MemoryRecord[]):
   if (typeof output !== 'string' || output.length > 65536) {
     throw new Error('Memory extraction returned an oversized catalogue.');
   }
-  const cleaned = output.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  const cleaned = output
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '');
   let data: unknown;
   try {
     data = JSON.parse(cleaned);
@@ -1109,27 +1310,25 @@ export async function computeMemoryRevisionFingerprint(
         }))
     : [];
 
-  const lineageNodes = [...visited]
-    .sort()
-    .map(id => {
-      const item = byId.get(id)!;
-      return {
-        id: item.id,
-        content: item.content,
-        category: item.category ?? null,
-        kind: item.kind,
-        status: item.status,
-        slotKey: item.slotKey ?? null,
-        supersedesId: item.supersedesId ?? null,
-        supersededById: item.supersededById ?? null,
-        mergedFromIds: item.mergedFromIds ? [...item.mergedFromIds].sort() : [],
-        archiveReason: item.archiveReason ?? null,
-        consolidationId: item.consolidationId ?? null,
-        lastConsolidatedAt: item.lastConsolidatedAt ?? null,
-        effectiveUntil: item.effectiveUntil ?? null,
-        updatedAt: item.updatedAt ?? null,
-      };
-    });
+  const lineageNodes = [...visited].sort().map(id => {
+    const item = byId.get(id)!;
+    return {
+      id: item.id,
+      content: item.content,
+      category: item.category ?? null,
+      kind: item.kind,
+      status: item.status,
+      slotKey: item.slotKey ?? null,
+      supersedesId: item.supersedesId ?? null,
+      supersededById: item.supersededById ?? null,
+      mergedFromIds: item.mergedFromIds ? [...item.mergedFromIds].sort() : [],
+      archiveReason: item.archiveReason ?? null,
+      consolidationId: item.consolidationId ?? null,
+      lastConsolidatedAt: item.lastConsolidatedAt ?? null,
+      effectiveUntil: item.effectiveUntil ?? null,
+      updatedAt: item.updatedAt ?? null,
+    };
+  });
 
   const digest = await sha256Hex(
     JSON.stringify({

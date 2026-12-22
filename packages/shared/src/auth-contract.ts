@@ -26,33 +26,43 @@ export interface InferenceSessionEstablished {
   token: string;
   canManageWorkspace?: true;
 }
-export type InferenceSessionStatus = { authenticated: false } | {
-  authenticated: true;
-  principal: string;
-  ownerDid: string;
-  expiresAt: string;
-  token?: string;
-  canManageWorkspace?: true;
-};
+export type InferenceSessionStatus =
+  | { authenticated: false }
+  | {
+      authenticated: true;
+      principal: string;
+      ownerDid: string;
+      expiresAt: string;
+      token?: string;
+      canManageWorkspace?: true;
+    };
 
 /** Fixed field order and purpose separation prevent this signature from being
  * interpreted as a DWN message, wallet approval, or a proof for another site. */
-export function inferenceChallengeBytes(challenge: InferenceChallenge, delegateDid: string, ownerDid: string, grantDigest: string): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify({
-    purpose: INFERENCE_AUTH_PURPOSE,
-    audience: challenge.audience,
-    challengeId: challenge.id,
-    nonce: challenge.nonce,
-    delegateDid,
-    ownerDid,
-    grantDigest,
-    expiresAt: challenge.expiresAt,
-  }));
+export function inferenceChallengeBytes(
+  challenge: InferenceChallenge,
+  delegateDid: string,
+  ownerDid: string,
+  grantDigest: string,
+): Uint8Array {
+  return new TextEncoder().encode(
+    JSON.stringify({
+      purpose: INFERENCE_AUTH_PURPOSE,
+      audience: challenge.audience,
+      challengeId: challenge.id,
+      nonce: challenge.nonce,
+      delegateDid,
+      ownerDid,
+      grantDigest,
+      expiresAt: challenge.expiresAt,
+    }),
+  );
 }
 
 export function serializeAccountGrant(grant: unknown): string {
   const serialized = JSON.stringify(grant);
-  if (!serialized || new TextEncoder().encode(serialized).length > 32768) throw new Error('Invalid or oversized public account proof.');
+  if (!serialized || new TextEncoder().encode(serialized).length > 32768)
+    throw new Error('Invalid or oversized public account proof.');
   return serialized;
 }
 export async function accountGrantDigest(grant: unknown): Promise<string> {

@@ -210,14 +210,20 @@ export interface CompiledModuleProposal {
 }
 
 export type ModuleCompileResult =
-  | { ok: true; compiled: CompiledModuleProposal }
-  | { ok: false; diagnostics: ModuleDraftDiagnostic[] };
+  { ok: true; compiled: CompiledModuleProposal } | { ok: false; diagnostics: ModuleDraftDiagnostic[] };
 
 const cleanSingleLine = (value: string, max: number) =>
-  value.replace(/[\u0000-\u001F\u007F\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  value
+    .replace(/[\u0000-\u001F\u007F\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
 
 const cleanMultiline = (value: string, max: number) =>
-  value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g, ' ').trim().slice(0, max);
+  value
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g, ' ')
+    .trim()
+    .slice(0, max);
 
 /** Generate a random opaque ID independent of owner DID and private title. */
 export function generateOpaqueModuleId(): string {
@@ -251,7 +257,8 @@ export function buildProvenanceSchema(): JsonSchema {
   return {
     type: 'object',
     additionalProperties: false,
-    description: 'Source provenance and observation timestamp. Web/import sources require an https:// URI; personal user-statement entries may omit uri.',
+    description:
+      'Source provenance and observation timestamp. Web/import sources require an https:// URI; personal user-statement entries may omit uri.',
     properties: {
       kind: {
         type: 'string',
@@ -445,7 +452,9 @@ function compileFieldSchema(field: DraftField): JsonSchema {
             type: 'string',
             minLength: 1,
             maxLength: 32,
-            description: field.unit ? `Explicit measurement unit (default: ${field.unit}).` : 'Explicit measurement unit (e.g. g, ml, km).',
+            description: field.unit
+              ? `Explicit measurement unit (default: ${field.unit}).`
+              : 'Explicit measurement unit (e.g. g, ml, km).',
           },
         },
         required: ['value', 'unit'],
@@ -534,7 +543,8 @@ function defaultExampleValue(
       return field.enum![rowIndex % field.enum!.length];
     case 'integer': {
       const min = field.minimum ?? (field.exclusiveMinimum !== undefined ? Math.floor(field.exclusiveMinimum) + 1 : 1);
-      const max = field.maximum ?? (field.exclusiveMaximum !== undefined ? Math.ceil(field.exclusiveMaximum) - 1 : min + 100);
+      const max =
+        field.maximum ?? (field.exclusiveMaximum !== undefined ? Math.ceil(field.exclusiveMaximum) - 1 : min + 100);
       return Math.min(max, Math.max(min, min + rowIndex));
     }
     case 'number': {
@@ -551,7 +561,9 @@ function defaultExampleValue(
     case 'https-url':
       return `https://example.org/${type.name}/${rowIndex + 1}`;
     case 'sha256':
-      return String(rowIndex + 1).repeat(64).slice(0, 64);
+      return String(rowIndex + 1)
+        .repeat(64)
+        .slice(0, 64);
     case 'string-array':
       return [`sample-${rowIndex + 1}`];
     case 'id-array':
@@ -577,9 +589,7 @@ function defaultExampleValue(
   }
 }
 
-function generatePreviewRowsAndNegatives(
-  draft: ModuleDraft,
-): {
+function generatePreviewRowsAndNegatives(draft: ModuleDraft): {
   previewRows: Record<string, Record<string, unknown>[]>;
   negativeExamples: Array<{ type: string } & DraftNegativeExample>;
 } {
@@ -589,7 +599,9 @@ function generatePreviewRowsAndNegatives(
   const placed = new Set<string>();
   while (remaining.length) {
     const idx = remaining.findIndex(type =>
-      type.fields.every(field => !field.references || field.references.type === type.name || placed.has(field.references.type)),
+      type.fields.every(
+        field => !field.references || field.references.type === type.name || placed.has(field.references.type),
+      ),
     );
     const next = remaining.splice(idx >= 0 ? idx : 0, 1)[0];
     ordered.push(next);
@@ -628,8 +640,12 @@ function generatePreviewRowsAndNegatives(
         const matchedCase = rule.cases.find(c => c.unit === row[rule.unitField]) ?? rule.cases[0];
         if (matchedCase) {
           row[rule.unitField] = matchedCase.unit;
-          const lo = matchedCase.minimum ?? (matchedCase.exclusiveMinimum !== undefined ? matchedCase.exclusiveMinimum + 0.1 : 0);
-          const hi = matchedCase.maximum ?? (matchedCase.exclusiveMaximum !== undefined ? matchedCase.exclusiveMaximum - 0.1 : lo + 10);
+          const lo =
+            matchedCase.minimum ??
+            (matchedCase.exclusiveMinimum !== undefined ? matchedCase.exclusiveMinimum + 0.1 : 0);
+          const hi =
+            matchedCase.maximum ??
+            (matchedCase.exclusiveMaximum !== undefined ? matchedCase.exclusiveMaximum - 0.1 : lo + 10);
           const val = Number((lo + (hi - lo) * (i === 0 ? 0.6 : 0.8)).toFixed(2));
           const targetField = type.fields.find(f => f.name === valueField);
           row[valueField] = targetField?.kind === 'integer' ? Math.round(val) : val;
@@ -663,7 +679,8 @@ function generatePreviewRowsAndNegatives(
       const base = structuredClone(previewRows[type.name][0]);
       // Generate a deterministic negative example: missing required identity field OR out-of-bounds rule violation.
       const unitRule = (type.rules ?? []).find(
-        (r): r is Extract<DraftConditionalRule, { kind: 'unit_bounds' }> => r.kind === 'unit_bounds' && r.cases.some(c => c.maximum !== undefined),
+        (r): r is Extract<DraftConditionalRule, { kind: 'unit_bounds' }> =>
+          r.kind === 'unit_bounds' && r.cases.some(c => c.maximum !== undefined),
       );
       if (unitRule) {
         const boundedCase = unitRule.cases.find(c => c.maximum !== undefined)!;
@@ -710,15 +727,24 @@ export function diffModuleDrafts(previous: ModuleDraft, next: ModuleDraft): Modu
       if (pf && canonicalJson(pf) !== canonicalJson(f)) changedFields.push(f.name);
     }
     const identityChanged = canonicalJson(prevType.identity) !== canonicalJson(nextType.identity);
-    const sizeChanged = (prevType.maxSizeBytes ?? MAX_DRAFT_RECORD_SIZE_BYTES) !== (nextType.maxSizeBytes ?? MAX_DRAFT_RECORD_SIZE_BYTES);
-    const descriptionChanged = prevType.description !== nextType.description || prevType.oneRecord !== nextType.oneRecord;
+    const sizeChanged =
+      (prevType.maxSizeBytes ?? MAX_DRAFT_RECORD_SIZE_BYTES) !== (nextType.maxSizeBytes ?? MAX_DRAFT_RECORD_SIZE_BYTES);
+    const descriptionChanged =
+      prevType.description !== nextType.description || prevType.oneRecord !== nextType.oneRecord;
     const rulesChanged =
       canonicalJson(prevType.rules ?? []) !== canonicalJson(nextType.rules ?? []) ||
       Boolean(prevType.immutable) !== Boolean(nextType.immutable) ||
       sizeChanged ||
       descriptionChanged;
     if (addedFields.length || removedFields.length || changedFields.length || identityChanged || rulesChanged) {
-      changedTypes.push({ name: nextType.name, addedFields, removedFields, changedFields, identityChanged, rulesChanged });
+      changedTypes.push({
+        name: nextType.name,
+        addedFields,
+        removedFields,
+        changedFields,
+        identityChanged,
+        rulesChanged,
+      });
     }
   }
 
@@ -760,7 +786,10 @@ export async function compileModuleDraft(
 
   for (const key of Object.keys(raw)) {
     if (FORBIDDEN_DRAFT_KEYS.has(key)) {
-      fail(`/${key}`, `Draft cannot specify "${key}"; maintained compiler controls permissions, sharing, URIs, and capture policy.`);
+      fail(
+        `/${key}`,
+        `Draft cannot specify "${key}"; maintained compiler controls permissions, sharing, URIs, and capture policy.`,
+      );
     }
   }
 
@@ -775,16 +804,28 @@ export async function compileModuleDraft(
   if (!purpose || purpose.length < 10) fail('/purpose', 'Provide a clear collection purpose (10–500 characters).');
 
   const notFor = typeof raw.notFor === 'string' ? cleanSingleLine(raw.notFor, 500) : '';
-  if (!notFor || notFor.length < 10) fail('/notFor', 'Provide boundary notes describing what does not belong in this collection.');
+  if (!notFor || notFor.length < 10)
+    fail('/notFor', 'Provide boundary notes describing what does not belong in this collection.');
 
   const provenance: 'required' | 'optional' =
-    raw.provenance === undefined ? 'required' : raw.provenance === 'required' || raw.provenance === 'optional' ? raw.provenance : 'required';
+    raw.provenance === undefined
+      ? 'required'
+      : raw.provenance === 'required' || raw.provenance === 'optional'
+        ? raw.provenance
+        : 'required';
   if (raw.provenance !== undefined && raw.provenance !== 'required' && raw.provenance !== 'optional') {
     fail('/provenance', 'Provenance must be "required" or "optional".');
   }
 
   const keywords = Array.isArray(raw.keywords)
-    ? [...new Set(raw.keywords.filter((k): k is string => typeof k === 'string').map(k => cleanSingleLine(k, 80)).filter(Boolean))].slice(0, 30)
+    ? [
+        ...new Set(
+          raw.keywords
+            .filter((k): k is string => typeof k === 'string')
+            .map(k => cleanSingleLine(k, 80))
+            .filter(Boolean),
+        ),
+      ].slice(0, 30)
     : [];
   if (raw.keywords !== undefined && !Array.isArray(raw.keywords)) {
     fail('/keywords', 'Keywords must be an array of strings.');
@@ -825,7 +866,10 @@ export async function compileModuleDraft(
       }
       const name = typeof rawType.name === 'string' ? rawType.name.trim() : '';
       if (!TYPE_NAME_RE.test(name)) {
-        fail(`${tPath}/name`, 'Type name must start with a lowercase letter and contain only letters and digits (1–48 chars).');
+        fail(
+          `${tPath}/name`,
+          'Type name must start with a lowercase letter and contain only letters and digits (1–48 chars).',
+        );
       } else if (FORBIDDEN_TYPE_NAMES.has(name)) {
         fail(`${tPath}/name`, `Type name "${name}" is forbidden.`);
       } else if (seenTypeNames.has(name)) {
@@ -835,10 +879,12 @@ export async function compileModuleDraft(
       }
 
       const oneRecord = typeof rawType.oneRecord === 'string' ? cleanSingleLine(rawType.oneRecord, 240) : '';
-      if (!oneRecord || oneRecord.length < 5) fail(`${tPath}/oneRecord`, 'Explain what one record of this type represents.');
+      if (!oneRecord || oneRecord.length < 5)
+        fail(`${tPath}/oneRecord`, 'Explain what one record of this type represents.');
 
       const description = typeof rawType.description === 'string' ? cleanSingleLine(rawType.description, 400) : '';
-      if (!description || description.length < 5) fail(`${tPath}/description`, 'Provide a description for this record type.');
+      if (!description || description.length < 5)
+        fail(`${tPath}/description`, 'Provide a description for this record type.');
 
       const identityKind = rawType.identityKind;
       if (identityKind !== 'entity' && identityKind !== 'observation') {
@@ -846,12 +892,19 @@ export async function compileModuleDraft(
       }
 
       const updateRule = typeof rawType.updateRule === 'string' ? cleanSingleLine(rawType.updateRule, 300) : '';
-      if (!updateRule || updateRule.length < 5) fail(`${tPath}/updateRule`, 'Specify how updates vs new history work for this type.');
+      if (!updateRule || updateRule.length < 5)
+        fail(`${tPath}/updateRule`, 'Specify how updates vs new history work for this type.');
 
-      const missingValueRule = typeof rawType.missingValueRule === 'string' ? cleanSingleLine(rawType.missingValueRule, 300) : '';
-      if (!missingValueRule || missingValueRule.length < 5) fail(`${tPath}/missingValueRule`, 'Specify explicit missing-value behavior for optional fields.');
+      const missingValueRule =
+        typeof rawType.missingValueRule === 'string' ? cleanSingleLine(rawType.missingValueRule, 300) : '';
+      if (!missingValueRule || missingValueRule.length < 5)
+        fail(`${tPath}/missingValueRule`, 'Specify explicit missing-value behavior for optional fields.');
 
-      if (!Array.isArray(rawType.fields) || rawType.fields.length < 1 || rawType.fields.length > MAX_DRAFT_FIELDS_PER_TYPE) {
+      if (
+        !Array.isArray(rawType.fields) ||
+        rawType.fields.length < 1 ||
+        rawType.fields.length > MAX_DRAFT_FIELDS_PER_TYPE
+      ) {
         fail(`${tPath}/fields`, `Provide between 1 and ${MAX_DRAFT_FIELDS_PER_TYPE} fields.`);
         continue;
       }
@@ -868,7 +921,12 @@ export async function compileModuleDraft(
         if (!FIELD_NAME_RE.test(fName)) {
           fail(`${fPath}/name`, 'Field name must be camelCase starting with a lowercase letter (1–64 chars).');
         } else if (FORBIDDEN_FIELD_NAMES.has(fName)) {
-          fail(`${fPath}/name`, fName === 'source' ? 'Field "source" is automatically supplied by the compiler for provenance.' : `Field name "${fName}" is forbidden.`);
+          fail(
+            `${fPath}/name`,
+            fName === 'source'
+              ? 'Field "source" is automatically supplied by the compiler for provenance.'
+              : `Field name "${fName}" is forbidden.`,
+          );
         } else if (SECRET_FIELD_RE.test(fName)) {
           fail(`${fPath}/name`, `Credential or secret field "${fName}" is not allowed in collection schemas.`);
         } else if (seenFields.has(fName)) {
@@ -884,11 +942,17 @@ export async function compileModuleDraft(
         }
 
         const fDesc = typeof rawField.description === 'string' ? cleanSingleLine(rawField.description, 300) : '';
-        if (!fDesc || fDesc.length < 3) fail(`${fPath}/description`, `Field "${fName || fIndex}" requires a clear description.`);
+        if (!fDesc || fDesc.length < 3)
+          fail(`${fPath}/description`, `Field "${fName || fIndex}" requires a clear description.`);
 
         let enumValues: string[] | undefined;
         if (kind === 'enum') {
-          if (!Array.isArray(rawField.enum) || rawField.enum.length < 2 || rawField.enum.length > 64 || rawField.enum.some(v => typeof v !== 'string' || !v.trim() || v.length > 100)) {
+          if (
+            !Array.isArray(rawField.enum) ||
+            rawField.enum.length < 2 ||
+            rawField.enum.length > 64 ||
+            rawField.enum.some(v => typeof v !== 'string' || !v.trim() || v.length > 100)
+          ) {
             fail(`${fPath}/enum`, `Enum field "${fName}" must list 2–64 non-empty string values.`);
           } else {
             const cleaned = rawField.enum.map(v => v.trim());
@@ -904,34 +968,55 @@ export async function compileModuleDraft(
 
         for (const boundKey of ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum'] as const) {
           if (rawField[boundKey] !== undefined) {
-            if (!NUMERIC_KINDS.has(kind)) fail(`${fPath}/${boundKey}`, `${boundKey} is only valid on integer or number fields.`);
-            else if (typeof rawField[boundKey] !== 'number' || !Number.isFinite(rawField[boundKey])) fail(`${fPath}/${boundKey}`, `${boundKey} must be a finite number.`);
+            if (!NUMERIC_KINDS.has(kind))
+              fail(`${fPath}/${boundKey}`, `${boundKey} is only valid on integer or number fields.`);
+            else if (typeof rawField[boundKey] !== 'number' || !Number.isFinite(rawField[boundKey]))
+              fail(`${fPath}/${boundKey}`, `${boundKey} must be a finite number.`);
           }
         }
-        if (typeof rawField.minimum === 'number' && typeof rawField.maximum === 'number' && rawField.minimum > rawField.maximum) {
+        if (
+          typeof rawField.minimum === 'number' &&
+          typeof rawField.maximum === 'number' &&
+          rawField.minimum > rawField.maximum
+        ) {
           fail(`${fPath}/minimum`, 'minimum cannot exceed maximum.');
         }
-        if (typeof rawField.exclusiveMinimum === 'number' && typeof rawField.exclusiveMaximum === 'number' && rawField.exclusiveMinimum >= rawField.exclusiveMaximum) {
+        if (
+          typeof rawField.exclusiveMinimum === 'number' &&
+          typeof rawField.exclusiveMaximum === 'number' &&
+          rawField.exclusiveMinimum >= rawField.exclusiveMaximum
+        ) {
           fail(`${fPath}/exclusiveMinimum`, 'exclusiveMinimum must be less than exclusiveMaximum.');
         }
 
         for (const lenKey of ['minLength', 'maxLength'] as const) {
           if (rawField[lenKey] !== undefined) {
-            if (!STRING_KINDS.has(kind) && !ARRAY_KINDS.has(kind)) fail(`${fPath}/${lenKey}`, `${lenKey} is only valid on string or string-array fields.`);
-            else if (!Number.isInteger(rawField[lenKey]) || rawField[lenKey] < 1 || rawField[lenKey] > 2048) fail(`${fPath}/${lenKey}`, `${lenKey} must be an integer between 1 and 2048.`);
+            if (!STRING_KINDS.has(kind) && !ARRAY_KINDS.has(kind))
+              fail(`${fPath}/${lenKey}`, `${lenKey} is only valid on string or string-array fields.`);
+            else if (!Number.isInteger(rawField[lenKey]) || rawField[lenKey] < 1 || rawField[lenKey] > 2048)
+              fail(`${fPath}/${lenKey}`, `${lenKey} must be an integer between 1 and 2048.`);
           }
         }
-        if (typeof rawField.minLength === 'number' && typeof rawField.maxLength === 'number' && rawField.minLength > rawField.maxLength) {
+        if (
+          typeof rawField.minLength === 'number' &&
+          typeof rawField.maxLength === 'number' &&
+          rawField.minLength > rawField.maxLength
+        ) {
           fail(`${fPath}/minLength`, 'minLength cannot exceed maxLength.');
         }
 
         for (const itemKey of ['minItems', 'maxItems'] as const) {
           if (rawField[itemKey] !== undefined) {
             if (!ARRAY_KINDS.has(kind)) fail(`${fPath}/${itemKey}`, `${itemKey} is only valid on array fields.`);
-            else if (!Number.isInteger(rawField[itemKey]) || rawField[itemKey] < 1 || rawField[itemKey] > 64) fail(`${fPath}/${itemKey}`, `${itemKey} must be an integer between 1 and 64.`);
+            else if (!Number.isInteger(rawField[itemKey]) || rawField[itemKey] < 1 || rawField[itemKey] > 64)
+              fail(`${fPath}/${itemKey}`, `${itemKey} must be an integer between 1 and 64.`);
           }
         }
-        if (typeof rawField.minItems === 'number' && typeof rawField.maxItems === 'number' && rawField.minItems > rawField.maxItems) {
+        if (
+          typeof rawField.minItems === 'number' &&
+          typeof rawField.maxItems === 'number' &&
+          rawField.minItems > rawField.maxItems
+        ) {
           fail(`${fPath}/minItems`, 'minItems cannot exceed maxItems.');
         }
 
@@ -948,7 +1033,11 @@ export async function compileModuleDraft(
         if (rawField.references !== undefined) {
           if (kind !== 'id' && kind !== 'id-array') {
             fail(`${fPath}/references`, 'Only "id" or "id-array" fields may reference another record type.');
-          } else if (!isRecord(rawField.references) || typeof rawField.references.type !== 'string' || typeof rawField.references.field !== 'string') {
+          } else if (
+            !isRecord(rawField.references) ||
+            typeof rawField.references.type !== 'string' ||
+            typeof rawField.references.field !== 'string'
+          ) {
             fail(`${fPath}/references`, 'references must specify { type, field } in this module.');
           } else {
             references = { type: rawField.references.type.trim(), field: rawField.references.field.trim() };
@@ -959,7 +1048,11 @@ export async function compileModuleDraft(
         if (rawField.targetModule !== undefined) {
           if (kind !== 'record-ref') {
             fail(`${fPath}/targetModule`, 'targetModule is only valid on "record-ref" fields.');
-          } else if (typeof rawField.targetModule !== 'string' || !/^https:\/\/\S+$/.test(rawField.targetModule.trim()) || rawField.targetModule.trim().length > 512) {
+          } else if (
+            typeof rawField.targetModule !== 'string' ||
+            !/^https:\/\/\S+$/.test(rawField.targetModule.trim()) ||
+            rawField.targetModule.trim().length > 512
+          ) {
             fail(`${fPath}/targetModule`, 'targetModule must be a valid https:// module URI (at most 512 chars).');
           } else if (isReservedModule(rawField.targetModule.trim())) {
             fail(`${fPath}/targetModule`, 'targetModule cannot point to a reserved internal workspace module.');
@@ -1017,7 +1110,10 @@ export async function compileModuleDraft(
           } else if (!declared.required) {
             fail(`${tPath}/identity`, `Identity field "${cleanId}" must be marked required: true.`);
           } else if (!SCALAR_IDENTITY_KINDS.has(declared.kind)) {
-            fail(`${tPath}/identity`, `Identity field "${cleanId}" must be a scalar kind (id, text, enum, integer, date, or sha256), not "${declared.kind}".`);
+            fail(
+              `${tPath}/identity`,
+              `Identity field "${cleanId}" must be a scalar kind (id, text, enum, integer, date, or sha256), not "${declared.kind}".`,
+            );
           } else {
             identity.push(cleanId);
           }
@@ -1033,19 +1129,30 @@ export async function compileModuleDraft(
           const fieldMap = new Map(normalizedFields.map(f => [f.name, f]));
           for (const [rIndex, rawRule] of rawType.rules.entries()) {
             const rPath = `${tPath}/rules/${rIndex}`;
-            if (!isRecord(rawRule)) { fail(rPath, 'Rule must be an object.'); continue; }
+            if (!isRecord(rawRule)) {
+              fail(rPath, 'Rule must be an object.');
+              continue;
+            }
             if (rawRule.kind === 'unit_bounds') {
               const unitField = typeof rawRule.unitField === 'string' ? rawRule.unitField : '';
               const valueField = typeof rawRule.valueField === 'string' ? rawRule.valueField : '';
               const uf = fieldMap.get(unitField);
               const vf = fieldMap.get(valueField);
-              if (!uf || !STRING_KINDS.has(uf.kind)) fail(`${rPath}/unitField`, `unitField "${unitField}" must name a string/enum field in "${name}".`);
-              if (!vf || !SCALAR_NUMERIC_KINDS.has(vf.kind)) fail(`${rPath}/valueField`, `valueField "${valueField}" must name a numeric field in "${name}".`);
+              if (!uf || !STRING_KINDS.has(uf.kind))
+                fail(`${rPath}/unitField`, `unitField "${unitField}" must name a string/enum field in "${name}".`);
+              if (!vf || !SCALAR_NUMERIC_KINDS.has(vf.kind))
+                fail(`${rPath}/valueField`, `valueField "${valueField}" must name a numeric field in "${name}".`);
               if (!Array.isArray(rawRule.cases) || !rawRule.cases.length || rawRule.cases.length > 8) {
                 fail(`${rPath}/cases`, 'unit_bounds requires 1–8 unit cases.');
                 continue;
               }
-              const cases: Array<{ unit: string; minimum?: number; maximum?: number; exclusiveMinimum?: number; exclusiveMaximum?: number }> = [];
+              const cases: Array<{
+                unit: string;
+                minimum?: number;
+                maximum?: number;
+                exclusiveMinimum?: number;
+                exclusiveMaximum?: number;
+              }> = [];
               for (const [cIdx, rawCase] of rawRule.cases.entries()) {
                 if (!isRecord(rawCase) || typeof rawCase.unit !== 'string' || !rawCase.unit.trim()) {
                   fail(`${rPath}/cases/${cIdx}`, 'Each unit_bounds case requires a non-empty unit string.');
@@ -1055,30 +1162,49 @@ export async function compileModuleDraft(
                 if (uf?.kind === 'enum' && uf.enum && !uf.enum.includes(unitVal)) {
                   fail(`${rPath}/cases/${cIdx}/unit`, `Unit "${unitVal}" is not in ${unitField}'s declared enum.`);
                 }
-                if (rawCase.minimum === undefined && rawCase.maximum === undefined && rawCase.exclusiveMinimum === undefined && rawCase.exclusiveMaximum === undefined) {
+                if (
+                  rawCase.minimum === undefined &&
+                  rawCase.maximum === undefined &&
+                  rawCase.exclusiveMinimum === undefined &&
+                  rawCase.exclusiveMaximum === undefined
+                ) {
                   fail(`${rPath}/cases/${cIdx}`, 'Each unit_bounds case must specify at least one numeric bound.');
                 }
-                if (typeof rawCase.minimum === 'number' && typeof rawCase.maximum === 'number' && rawCase.minimum > rawCase.maximum) {
+                if (
+                  typeof rawCase.minimum === 'number' &&
+                  typeof rawCase.maximum === 'number' &&
+                  rawCase.minimum > rawCase.maximum
+                ) {
                   fail(`${rPath}/cases/${cIdx}`, 'minimum cannot exceed maximum.');
                 }
                 cases.push({
                   unit: unitVal,
                   ...(typeof rawCase.minimum === 'number' ? { minimum: rawCase.minimum } : {}),
                   ...(typeof rawCase.maximum === 'number' ? { maximum: rawCase.maximum } : {}),
-                  ...(typeof rawCase.exclusiveMinimum === 'number' ? { exclusiveMinimum: rawCase.exclusiveMinimum } : {}),
-                  ...(typeof rawCase.exclusiveMaximum === 'number' ? { exclusiveMaximum: rawCase.exclusiveMaximum } : {}),
+                  ...(typeof rawCase.exclusiveMinimum === 'number'
+                    ? { exclusiveMinimum: rawCase.exclusiveMinimum }
+                    : {}),
+                  ...(typeof rawCase.exclusiveMaximum === 'number'
+                    ? { exclusiveMaximum: rawCase.exclusiveMaximum }
+                    : {}),
                 });
               }
               normalizedRules.push({ kind: 'unit_bounds', unitField, valueField, cases });
             } else if (rawRule.kind === 'require_any_of') {
-              const fields = Array.isArray(rawRule.fields) ? rawRule.fields.filter((f): f is string => typeof f === 'string') : [];
+              const fields = Array.isArray(rawRule.fields)
+                ? rawRule.fields.filter((f): f is string => typeof f === 'string')
+                : [];
               if (!fields.length || fields.some(f => !fieldMap.has(f))) {
                 fail(`${rPath}/fields`, 'require_any_of.fields must reference declared fields on this type.');
                 continue;
               }
               let whenAllMissing: string[] | undefined;
               if (rawRule.whenAllMissing !== undefined) {
-                if (!Array.isArray(rawRule.whenAllMissing) || !rawRule.whenAllMissing.length || rawRule.whenAllMissing.some(f => typeof f !== 'string' || !fieldMap.has(f))) {
+                if (
+                  !Array.isArray(rawRule.whenAllMissing) ||
+                  !rawRule.whenAllMissing.length ||
+                  rawRule.whenAllMissing.some(f => typeof f !== 'string' || !fieldMap.has(f))
+                ) {
                   fail(`${rPath}/whenAllMissing`, 'whenAllMissing must reference declared fields on this type.');
                   continue;
                 }
@@ -1095,9 +1221,17 @@ export async function compileModuleDraft(
       const maxSizeBytes =
         rawType.maxSizeBytes === undefined
           ? MAX_DRAFT_RECORD_SIZE_BYTES
-          : Number.isInteger(rawType.maxSizeBytes) && rawType.maxSizeBytes >= 1024 && rawType.maxSizeBytes <= MAX_DRAFT_RECORD_SIZE_BYTES
+          : Number.isInteger(rawType.maxSizeBytes) &&
+              rawType.maxSizeBytes >= 1024 &&
+              rawType.maxSizeBytes <= MAX_DRAFT_RECORD_SIZE_BYTES
             ? rawType.maxSizeBytes
-            : (() => { fail(`${tPath}/maxSizeBytes`, `maxSizeBytes must be an integer between 1024 and ${MAX_DRAFT_RECORD_SIZE_BYTES}.`); return MAX_DRAFT_RECORD_SIZE_BYTES; })();
+            : (() => {
+                fail(
+                  `${tPath}/maxSizeBytes`,
+                  `maxSizeBytes must be an integer between 1024 and ${MAX_DRAFT_RECORD_SIZE_BYTES}.`,
+                );
+                return MAX_DRAFT_RECORD_SIZE_BYTES;
+              })();
 
       normalizedTypes.push({
         name,
@@ -1111,16 +1245,25 @@ export async function compileModuleDraft(
         ...(normalizedRules.length ? { rules: normalizedRules } : {}),
         ...(rawType.immutable === true ? { immutable: true } : {}),
         maxSizeBytes,
-        ...(isRecord(rawType.examples) ? {
-          examples: {
-            ...(Array.isArray(rawType.examples.valid) ? { valid: rawType.examples.valid.filter(isRecord).slice(0, 5) } : {}),
-            ...(Array.isArray(rawType.examples.invalid) ? {
-              invalid: rawType.examples.invalid
-                .filter((item): item is DraftNegativeExample => isRecord(item) && typeof item.description === 'string' && isRecord(item.data))
-                .slice(0, 5),
-            } : {}),
-          },
-        } : {}),
+        ...(isRecord(rawType.examples)
+          ? {
+              examples: {
+                ...(Array.isArray(rawType.examples.valid)
+                  ? { valid: rawType.examples.valid.filter(isRecord).slice(0, 5) }
+                  : {}),
+                ...(Array.isArray(rawType.examples.invalid)
+                  ? {
+                      invalid: rawType.examples.invalid
+                        .filter(
+                          (item): item is DraftNegativeExample =>
+                            isRecord(item) && typeof item.description === 'string' && isRecord(item.data),
+                        )
+                        .slice(0, 5),
+                    }
+                  : {}),
+              },
+            }
+          : {}),
       });
     }
   }
@@ -1133,20 +1276,32 @@ export async function compileModuleDraft(
       if (!field.references) continue;
       const targetType = typeByName.get(field.references.type);
       if (!targetType) {
-        fail(`/types/${tIndex}/fields/${fIndex}/references`, `Dangling link: target type "${field.references.type}" does not exist in this module.`);
+        fail(
+          `/types/${tIndex}/fields/${fIndex}/references`,
+          `Dangling link: target type "${field.references.type}" does not exist in this module.`,
+        );
         continue;
       }
       const targetField = targetType.fields.find(f => f.name === field.references!.field);
       if (!targetField) {
-        fail(`/types/${tIndex}/fields/${fIndex}/references`, `Dangling link: target field "${field.references.type}.${field.references.field}" does not exist.`);
+        fail(
+          `/types/${tIndex}/fields/${fIndex}/references`,
+          `Dangling link: target field "${field.references.type}.${field.references.field}" does not exist.`,
+        );
         continue;
       }
       if (!targetType.identity.includes(targetField.name) || targetField.kind !== 'id') {
-        fail(`/types/${tIndex}/fields/${fIndex}/references`, `Link target "${field.references.type}.${field.references.field}" must be a required scalar "id" identity field on "${targetType.name}".`);
+        fail(
+          `/types/${tIndex}/fields/${fIndex}/references`,
+          `Link target "${field.references.type}.${field.references.field}" must be a required scalar "id" identity field on "${targetType.name}".`,
+        );
         continue;
       }
       if (targetType.name === type.name && targetField.name === field.name) {
-        fail(`/types/${tIndex}/fields/${fIndex}/references`, `Field "${type.name}.${field.name}" cannot reference itself.`);
+        fail(
+          `/types/${tIndex}/fields/${fIndex}/references`,
+          `Field "${type.name}.${field.name}" cannot reference itself.`,
+        );
         continue;
       }
       links.push({
@@ -1168,7 +1323,10 @@ export async function compileModuleDraft(
       if (idParts.every(v => v !== undefined && v !== null && v !== '')) {
         const key = idParts.map(String).join('\u001f');
         if (seenExampleIds.has(key)) {
-          fail(`/types/${type.name}/examples/valid/${eIdx}`, `Duplicate identity key "${key}" in valid examples for "${type.name}".`);
+          fail(
+            `/types/${type.name}/examples/valid/${eIdx}`,
+            `Duplicate identity key "${key}" in valid examples for "${type.name}".`,
+          );
         }
         seenExampleIds.add(key);
       }
@@ -1184,21 +1342,29 @@ export async function compileModuleDraft(
     return { ok: false, diagnostics: [{ path: '/opaqueId', message: 'Invalid opaque module ID.' }] };
   }
   const schemaVersion = options.schemaVersion ?? 1;
-  const moduleUri = options.moduleUriOverride && isPrivateModuleUri(options.moduleUriOverride)
-    ? options.moduleUriOverride
-    : derivePrivateModuleUri(opaqueId, schemaVersion);
+  const moduleUri =
+    options.moduleUriOverride && isPrivateModuleUri(options.moduleUriOverride)
+      ? options.moduleUriOverride
+      : derivePrivateModuleUri(opaqueId, schemaVersion);
   if (isReservedModule(moduleUri)) {
-    return { ok: false, diagnostics: [{ path: '/moduleUri', message: 'Derived URI collides with a reserved workspace module.' }] };
+    return {
+      ok: false,
+      diagnostics: [{ path: '/moduleUri', message: 'Derived URI collides with a reserved workspace module.' }],
+    };
   }
 
   // Keep user-editable guidance separate from derived per-type guidance so recompiling a normalized draft is strictly idempotent.
-  const editableGuidance = typeof raw.agentGuidance === 'string' && raw.agentGuidance.trim()
-    ? cleanMultiline(raw.agentGuidance.trim(), 2000)
-    : undefined;
+  const editableGuidance =
+    typeof raw.agentGuidance === 'string' && raw.agentGuidance.trim()
+      ? cleanMultiline(raw.agentGuidance.trim(), 2000)
+      : undefined;
   const composedGuidance = cleanMultiline(
     [
       editableGuidance ?? `${purpose} Not for: ${notFor}`,
-      ...normalizedTypes.map(t => `${t.name}: ${t.oneRecord}. Identity: ${t.identity.join(', ')} (${t.identityKind}). Updates: ${t.updateRule}. Missing values: ${t.missingValueRule}.`),
+      ...normalizedTypes.map(
+        t =>
+          `${t.name}: ${t.oneRecord}. Identity: ${t.identity.join(', ')} (${t.identityKind}). Updates: ${t.updateRule}. Missing values: ${t.missingValueRule}.`,
+      ),
     ].join(' '),
     4000,
   );
@@ -1308,19 +1474,33 @@ export async function compileModuleDraft(
   };
 
   // Enforce BrowserProtocolService upper bounds BEFORE offering approval!
-  const bounds = measureJsonBounds({ definition, schemas, capture: captureHints, label: bundle.label, description: bundle.description });
+  const bounds = measureJsonBounds({
+    definition,
+    schemas,
+    capture: captureHints,
+    label: bundle.label,
+    description: bundle.description,
+  });
   if (bounds.bytes > MAX_BUNDLE_JSON_BYTES) {
-    fail('', `Compiled module bundle is ${bounds.bytes} bytes, exceeding the ${MAX_BUNDLE_JSON_BYTES}-byte browser ceiling.`);
+    fail(
+      '',
+      `Compiled module bundle is ${bounds.bytes} bytes, exceeding the ${MAX_BUNDLE_JSON_BYTES}-byte browser ceiling.`,
+    );
   }
   if (bounds.nodes > MAX_BUNDLE_NODES || bounds.maxDepth > MAX_BUNDLE_DEPTH) {
-    fail('', `Compiled module bundle exceeds complexity limits (nodes: ${bounds.nodes}/${MAX_BUNDLE_NODES}, depth: ${bounds.maxDepth}/${MAX_BUNDLE_DEPTH}).`);
+    fail(
+      '',
+      `Compiled module bundle exceeds complexity limits (nodes: ${bounds.nodes}/${MAX_BUNDLE_NODES}, depth: ${bounds.maxDepth}/${MAX_BUNDLE_DEPTH}).`,
+    );
   }
   if (Object.keys(definition.types).length > 64 || Object.keys(schemas).length > 64) {
     fail('', 'Compiled module exceeds the 64-type / 64-schema limit.');
   }
 
   // Verify every compiled path is capture-eligible and app-reachable.
-  const actualCapturePaths = captureDescriptors(bundle).map(p => p.path).sort();
+  const actualCapturePaths = captureDescriptors(bundle)
+    .map(p => p.path)
+    .sort();
   const expectedCapturePaths = [...compiledPaths].sort();
   if (canonicalJson(actualCapturePaths) !== canonicalJson(expectedCapturePaths)) {
     fail('/types', 'Not all compiled paths are eligible for encrypted JSON capture.');
@@ -1339,12 +1519,14 @@ export async function compileModuleDraft(
 
   const { previewRows, negativeExamples } = generatePreviewRowsAndNegatives(normalizedDraft);
   const contractHash = await sha256Hex(moduleFingerprintSource(bundle));
-  const proposalHash = await sha256Hex(canonicalJson({
-    draft: normalizedDraft,
-    bundle,
-    previewRows,
-    negativeExamples,
-  }));
+  const proposalHash = await sha256Hex(
+    canonicalJson({
+      draft: normalizedDraft,
+      bundle,
+      previewRows,
+      negativeExamples,
+    }),
+  );
   const diffFromPrevious = options.previousDraft ? diffModuleDrafts(options.previousDraft, normalizedDraft) : undefined;
 
   return {
@@ -1376,7 +1558,10 @@ export async function verifyCompiledModule(
     schemas: Record<string, JsonSchema>,
     value: unknown,
     compileOnly?: boolean,
-  ) => Promise<{ valid: boolean; errors: ReadonlyArray<{ instancePath?: string; message?: string; keyword?: string }> }>,
+  ) => Promise<{
+    valid: boolean;
+    errors: ReadonlyArray<{ instancePath?: string; message?: string; keyword?: string }>;
+  }>,
 ): Promise<{ valid: boolean; diagnostics: ModuleDraftDiagnostic[] }> {
   const diagnostics: ModuleDraftDiagnostic[] = [];
   const { bundle, previewRows, negativeExamples } = compiled;
@@ -1403,7 +1588,10 @@ export async function verifyCompiledModule(
       const res = await validateSchema(desc.schema, bundle.schemas, row);
       if (!res.valid) {
         const msg = res.errors.map(e => `${e.instancePath || '(record)'} ${e.message ?? e.keyword}`).join('; ');
-        diagnostics.push({ path: `/${typeName}/examples/valid/${idx}`, message: `Preview row failed schema validation: ${msg}` });
+        diagnostics.push({
+          path: `/${typeName}/examples/valid/${idx}`,
+          message: `Preview row failed schema validation: ${msg}`,
+        });
       }
     }
   }
@@ -1414,7 +1602,10 @@ export async function verifyCompiledModule(
       const res = await validateSchema(desc.schema, bundle.schemas, row);
       if (!res.valid) {
         const msg = res.errors.map(e => `${e.instancePath || '(record)'} ${e.message ?? e.keyword}`).join('; ');
-        diagnostics.push({ path: `/${type.name}/examples/valid/${idx}`, message: `Supplied example failed schema validation: ${msg}` });
+        diagnostics.push({
+          path: `/${type.name}/examples/valid/${idx}`,
+          message: `Supplied example failed schema validation: ${msg}`,
+        });
       }
     }
   }

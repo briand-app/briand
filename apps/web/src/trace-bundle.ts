@@ -13,11 +13,19 @@ export function jobConversationId(job: BackgroundJob): string | undefined {
   if (typeof job.appContext?.conversationId === 'string' && job.appContext.conversationId) {
     return job.appContext.conversationId;
   }
-  if (isRecord(job.progress?.conversation) && typeof job.progress.conversation.id === 'string' && job.progress.conversation.id) {
+  if (
+    isRecord(job.progress?.conversation) &&
+    typeof job.progress.conversation.id === 'string' &&
+    job.progress.conversation.id
+  ) {
     return job.progress.conversation.id;
   }
   if (isRecord(job.result)) {
-    if (isRecord(job.result.conversation) && typeof job.result.conversation.id === 'string' && job.result.conversation.id) {
+    if (
+      isRecord(job.result.conversation) &&
+      typeof job.result.conversation.id === 'string' &&
+      job.result.conversation.id
+    ) {
       return job.result.conversation.id;
     }
     if (typeof job.result.conversationId === 'string' && job.result.conversationId) {
@@ -31,10 +39,19 @@ export function jobUserMessageId(job: BackgroundJob): string | undefined {
   if (typeof job.appContext?.messageId === 'string' && job.appContext.messageId) {
     return job.appContext.messageId;
   }
-  if (isRecord(job.progress?.userMessage) && typeof job.progress.userMessage.id === 'string' && job.progress.userMessage.id) {
+  if (
+    isRecord(job.progress?.userMessage) &&
+    typeof job.progress.userMessage.id === 'string' &&
+    job.progress.userMessage.id
+  ) {
     return job.progress.userMessage.id;
   }
-  if (isRecord(job.result) && isRecord(job.result.userMessage) && typeof job.result.userMessage.id === 'string' && job.result.userMessage.id) {
+  if (
+    isRecord(job.result) &&
+    isRecord(job.result.userMessage) &&
+    typeof job.result.userMessage.id === 'string' &&
+    job.result.userMessage.id
+  ) {
     return job.result.userMessage.id;
   }
   return undefined;
@@ -72,7 +89,9 @@ export async function collectConversationTraces(
   extraTraceIds: readonly string[] = [],
 ): Promise<AnyTraceRecord[]> {
   const [convRuns, globalTraces] = await Promise.all([
-    conversationId ? (browserData.runs(conversationId, owner).catch(() => []) as Promise<AnyTraceRecord[]>) : Promise.resolve([] as AnyTraceRecord[]),
+    conversationId
+      ? (browserData.runs(conversationId, owner).catch(() => []) as Promise<AnyTraceRecord[]>)
+      : Promise.resolve([] as AnyTraceRecord[]),
     typeof browserData.allTraces === 'function'
       ? browserData.allTraces(owner).catch(() => [] as AnyTraceRecord[])
       : Promise.resolve([] as AnyTraceRecord[]),
@@ -205,11 +224,8 @@ export async function assembleConversationBundle(params: {
   const feedbackId = params.feedbackId ?? `fb-${crypto.randomUUID()}`;
   const submittedAt = new Date().toISOString();
   const extraTraceIds = [params.targetTraceId, params.failure?.jobId].filter((id): id is string => Boolean(id));
-  const safeList = async <T extends Record<string, unknown>>(
-    path: 'app' | 'appVersion' | 'review' | 'receipt',
-  ) => (typeof browserData.listBriandPath === 'function'
-    ? browserData.listBriandPath<T>(path, owner).catch(() => [])
-    : []);
+  const safeList = async <T extends Record<string, unknown>>(path: 'app' | 'appVersion' | 'review' | 'receipt') =>
+    typeof browserData.listBriandPath === 'function' ? browserData.listBriandPath<T>(path, owner).catch(() => []) : [];
 
   const [traces, appRows, appVersionRows, allMemories, reviewRows, receiptRows] = await Promise.all([
     collectConversationTraces(owner, conversationId, messages, jobs, extraTraceIds),
@@ -239,7 +255,10 @@ export async function assembleConversationBundle(params: {
       Boolean(jobMsgId && messageIds.has(jobMsgId)) ||
       traceIds.has(job.id) ||
       Boolean(job.publicationJob?.id && traceIds.has(job.publicationJob.id)) ||
-      (isRecord(job.result) && isRecord(job.result.app) && typeof job.result.app.appId === 'string' && linkedAppIds.has(job.result.app.appId))
+      (isRecord(job.result) &&
+        isRecord(job.result.app) &&
+        typeof job.result.app.appId === 'string' &&
+        linkedAppIds.has(job.result.app.appId))
     );
   });
   for (const job of linkedJobs) {
@@ -253,8 +272,14 @@ export async function assembleConversationBundle(params: {
   const linkedApps = appRows
     .map(row => ({ id: row.id, ...row.data }))
     .filter(row => {
-      const appId = typeof (row as Record<string, unknown>).appId === 'string' ? String((row as Record<string, unknown>).appId) : undefined;
-      const buildJobId = typeof (row as Record<string, unknown>).buildJobId === 'string' ? String((row as Record<string, unknown>).buildJobId) : undefined;
+      const appId =
+        typeof (row as Record<string, unknown>).appId === 'string'
+          ? String((row as Record<string, unknown>).appId)
+          : undefined;
+      const buildJobId =
+        typeof (row as Record<string, unknown>).buildJobId === 'string'
+          ? String((row as Record<string, unknown>).buildJobId)
+          : undefined;
       return (appId && linkedAppIds.has(appId)) || (buildJobId && traceIds.has(buildJobId));
     });
   for (const app of linkedApps) {
@@ -265,7 +290,10 @@ export async function assembleConversationBundle(params: {
   const linkedAppVersions = appVersionRows
     .map(row => ({ id: row.id, ...row.data }))
     .filter(row => {
-      const appId = typeof (row as Record<string, unknown>).appId === 'string' ? String((row as Record<string, unknown>).appId) : '';
+      const appId =
+        typeof (row as Record<string, unknown>).appId === 'string'
+          ? String((row as Record<string, unknown>).appId)
+          : '';
       return linkedAppIds.has(appId);
     });
 
@@ -282,7 +310,8 @@ export async function assembleConversationBundle(params: {
     const ev = isRecord(rec.evidence) ? rec.evidence : undefined;
     if (!ev) return false;
     if (conversationId && ev.conversationId === conversationId) return true;
-    if (conversationId && Array.isArray(ev.sourceConversationIds) && ev.sourceConversationIds.includes(conversationId)) return true;
+    if (conversationId && Array.isArray(ev.sourceConversationIds) && ev.sourceConversationIds.includes(conversationId))
+      return true;
     return false;
   });
 
@@ -311,7 +340,10 @@ export async function assembleConversationBundle(params: {
   const trimmedNote = params.note?.trim();
 
   const summary: FeedbackBundleSummary = {
-    conversationTitle: conversation?.title || params.failure?.title || (params.failure?.jobKind ? `Failed ${params.failure.jobKind}` : 'Issue report'),
+    conversationTitle:
+      conversation?.title ||
+      params.failure?.title ||
+      (params.failure?.jobKind ? `Failed ${params.failure.jobKind}` : 'Issue report'),
     messageCount: includedSections.messages ? safeMessages.length : 0,
     traceCount: includedSections.traces ? traces.length : 0,
     appCount: includedSections.apps ? linkedApps.length : 0,
@@ -336,23 +368,31 @@ export async function assembleConversationBundle(params: {
     ...(params.failure ? { failure: params.failure } : {}),
     includedSections,
     summary,
-    ...(includedSections.messages ? {
-      ...(conversation ? { conversation: conversation as unknown as Record<string, unknown> } : {}),
-      messages: safeMessages,
-    } : {}),
-    ...(includedSections.traces ? {
-      traces,
-      jobs: linkedJobs as unknown as Array<Record<string, unknown>>,
-    } : {}),
-    ...(includedSections.apps ? {
-      apps: linkedApps,
-      appVersions: linkedAppVersions,
-    } : {}),
-    ...(includedSections.memoriesAndReceipts ? {
-      memories: linkedMemories as unknown as Array<Record<string, unknown>>,
-      reviews: linkedReviews,
-      receipts: linkedReceipts,
-    } : {}),
+    ...(includedSections.messages
+      ? {
+          ...(conversation ? { conversation: conversation as unknown as Record<string, unknown> } : {}),
+          messages: safeMessages,
+        }
+      : {}),
+    ...(includedSections.traces
+      ? {
+          traces,
+          jobs: linkedJobs as unknown as Array<Record<string, unknown>>,
+        }
+      : {}),
+    ...(includedSections.apps
+      ? {
+          apps: linkedApps,
+          appVersions: linkedAppVersions,
+        }
+      : {}),
+    ...(includedSections.memoriesAndReceipts
+      ? {
+          memories: linkedMemories as unknown as Array<Record<string, unknown>>,
+          reviews: linkedReviews,
+          receipts: linkedReceipts,
+        }
+      : {}),
   };
 
   bundle.summary.approxBytes = new TextEncoder().encode(JSON.stringify(bundle)).byteLength;

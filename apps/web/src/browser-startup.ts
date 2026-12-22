@@ -1,7 +1,11 @@
 import { prepareBrowser } from '@enbox/browser';
 import { Workbox } from 'workbox-window';
 
-export interface ServiceWorkerUpdateState { available: boolean; updating: boolean; error?: string }
+export interface ServiceWorkerUpdateState {
+  available: boolean;
+  updating: boolean;
+  error?: string;
+}
 let snapshot: ServiceWorkerUpdateState = { available: false, updating: false };
 const listeners = new Set<() => void>();
 let registration: ServiceWorkerRegistration | undefined;
@@ -18,7 +22,12 @@ function publish(next: ServiceWorkerUpdateState) {
  * wallet ceremony, or draft merely because a new deployment became available. */
 export const serviceWorkerUpdates = {
   getSnapshot: () => snapshot,
-  subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+  subscribe: (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  },
   async applyUpdate(beforeUpdate: () => Promise<void>): Promise<void> {
     if (snapshot.updating) return;
     if (!registration || !workbox || !snapshot.available) return;
@@ -29,13 +38,19 @@ export const serviceWorkerUpdates = {
       approved = true;
       if (registration.waiting) {
         workbox.messageSkipWaiting();
-        setTimeout(() => { if (approved) location.reload(); }, 5000);
+        setTimeout(() => {
+          if (approved) location.reload();
+        }, 5000);
       } else {
         location.reload(); // Another tab may already have approved this revision.
       }
     } catch (error) {
       approved = false;
-      publish({ available: true, updating: false, error: error instanceof Error ? error.message : 'The app could not update yet.' });
+      publish({
+        available: true,
+        updating: false,
+        error: error instanceof Error ? error.message : 'The app could not update yet.',
+      });
       throw error;
     }
   },
@@ -44,8 +59,11 @@ export const serviceWorkerUpdates = {
 /** Await worker control and Enbox page polyfills before importing the app, which
  * initializes the browser wallet/connection store. Failure stays visible. */
 export function prepareBrowserStartup(onStage?: (status: string) => void): Promise<ServiceWorkerRegistration> {
-  return startup ??= (async () => {
-    if (!('serviceWorker' in navigator)) throw new Error('Briand needs a service worker, which this browser cannot run. Use an HTTPS connection and a supported browser.');
+  return (startup ??= (async () => {
+    if (!('serviceWorker' in navigator))
+      throw new Error(
+        'Briand needs a service worker, which this browser cannot run. Use an HTTPS connection and a supported browser.',
+      );
     onStage?.('Registering offline support…');
     const base = import.meta.env.BASE_URL;
     workbox = new Workbox(`${base}${import.meta.env.DEV ? 'dev-sw.js?dev-sw' : 'sw.js'}`, {
@@ -73,7 +91,12 @@ export function prepareBrowserStartup(onStage?: (status: string) => void): Promi
     }
     if (result.waiting) publish({ available: true, updating: false });
     // This only discovers updates; activation still requires explicit approval.
-    const interval = setInterval(() => { void result.update().catch(() => {}); }, 60 * 60 * 1000);
+    const interval = setInterval(
+      () => {
+        void result.update().catch(() => {});
+      },
+      60 * 60 * 1000,
+    );
     let lastVisibleCheck = 0;
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
@@ -82,10 +105,14 @@ export function prepareBrowserStartup(onStage?: (status: string) => void): Promi
       void result.update().catch(() => {});
     };
     document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('pagehide', () => {
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', onVisible);
-    }, { once: true });
+    window.addEventListener(
+      'pagehide',
+      () => {
+        clearInterval(interval);
+        document.removeEventListener('visibilitychange', onVisible);
+      },
+      { once: true },
+    );
     return result;
-  })();
+  })());
 }

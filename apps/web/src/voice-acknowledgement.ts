@@ -12,16 +12,7 @@
  */
 
 export type AckCategory =
-  | 'web'
-  | 'reading_page'
-  | 'records'
-  | 'saving'
-  | 'calculating'
-  | 'image'
-  | 'app'
-  | 'thinking'
-  | 'wrapping_up'
-  | 'wait';
+  'web' | 'reading_page' | 'records' | 'saving' | 'calculating' | 'image' | 'app' | 'thinking' | 'wrapping_up' | 'wait';
 
 const POOLS: Record<AckCategory, readonly string[]> = {
   web: [
@@ -30,34 +21,21 @@ const POOLS: Record<AckCategory, readonly string[]> = {
     'One sec, pulling that up.',
     'Let me check on that for you.',
   ],
-  reading_page: [
-    'Taking a quick look at what I found.',
-    'Reading through the details now.',
-  ],
+  reading_page: ['Taking a quick look at what I found.', 'Reading through the details now.'],
   records: [
     'Let me check what I have on that.',
     'Checking your notes and records.',
     'One sec, pulling that up for you.',
     'Let me look through your records.',
   ],
-  saving: [
-    'Got it, saving that now.',
-    'On it — updating that for you.',
-    'Sure thing, putting that in now.',
-  ],
+  saving: ['Got it, saving that now.', 'On it — updating that for you.', 'Sure thing, putting that in now.'],
   calculating: [
     'Crunching the numbers on that.',
     'Working through the details now.',
     'Running the numbers real quick.',
   ],
-  image: [
-    'Sketching that up for you.',
-    'Putting that image together now.',
-  ],
-  app: [
-    'Starting on that app for you.',
-    'Putting that app together now.',
-  ],
+  image: ['Sketching that up for you.', 'Putting that image together now.'],
+  app: ['Starting on that app for you.', 'Putting that app together now.'],
   thinking: [
     'Good question — give me a second.',
     'Let me think through a few angles.',
@@ -69,11 +47,7 @@ const POOLS: Record<AckCategory, readonly string[]> = {
     'Got what I need, putting it together now.',
     'Almost there — wrapping this up.',
   ],
-  wait: [
-    'One sec, thinking on that.',
-    'Give me just a moment.',
-    'Hang on, almost got it.',
-  ],
+  wait: ['One sec, thinking on that.', 'Give me just a moment.', 'Hang on, almost got it.'],
 };
 
 const LIVE_WEB_CUE =
@@ -82,8 +56,7 @@ const LIVE_WEB_CUE =
 const PERSONAL_RECORDS_CUE =
   /\b(my|mine|remember|recall|saved|notes?|schedule|calendar|events?|meetings?|appointments?|watchlist|stocks?|portfolio|holdings?|budget|expenses?|bills?|tasks?|todos?|goals?|habits?|profile|what did i|what did we)\b/i;
 
-const SAVE_ACTION_CUE =
-  /\b(save|add|track|log|remind|update|edit|change|delete|remove|forget|keep track)\b/i;
+const SAVE_ACTION_CUE = /\b(save|add|track|log|remind|update|edit|change|delete|remove|forget|keep track)\b/i;
 
 const BRAINSTORM_OR_COMPLEX_CUE =
   /\b(topics?|ideas?|brainstorm|suggest|recommend|plan|compare|contrast|explain|help me|think about|should i|advice|strategy|tradeoffs?|pros and cons|outline|draft|write|summarize|analyze|analyse)\b/i;
@@ -119,7 +92,11 @@ export function classifyStatusLabel(rawLabel: string): ParsedStatusCue | null {
 
   if (lower.includes('searching the web')) return { category: 'web' };
   if (lower.includes('reading web page')) return { category: 'reading_page' };
-  if (lower.includes('gathering context') || lower.includes('reading your records') || lower.includes('checking your collections')) {
+  if (
+    lower.includes('gathering context') ||
+    lower.includes('reading your records') ||
+    lower.includes('checking your collections')
+  ) {
     return { category: 'records' };
   }
   const checkingMatch = /^Checking\s+([A-Za-z0-9 &'-]{2,28})$/.exec(label);

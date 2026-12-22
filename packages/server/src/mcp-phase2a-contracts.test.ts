@@ -14,7 +14,6 @@ import { createApp } from './app.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
-import type { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
 import { PersistentMcpStagingStore } from './mcp/delegated-dwn-store.js';
@@ -53,8 +52,11 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     jobs: ledger,
     jobRunner: runner,
     close: () => runner.close(),
-    executeBackgroundData: async (_account: string, op: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
-      dwn.execute(op, opts?.assertActive),
+    executeBackgroundData: async (
+      _account: string,
+      op: BackgroundDataOperation,
+      opts?: { assertActive?: () => void },
+    ) => dwn.execute(op, opts?.assertActive),
   } as unknown as CloudCoordinator;
   const issuer = new OAuthIssuer({ masterKey: 'phase2a-oauth-master-key-at-least-32-bytes' });
   const origin = 'http://127.0.0.1:5173';
@@ -66,7 +68,6 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     didResolver: f.harness.agent.did,
     dwnRpcClient: f.rpc,
   });
-  const workspace: BackgroundWorkspace = app.locals.backgroundWorkspace;
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -77,40 +78,63 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     const signer = await (await delegate.agent.did.get({ didUri: delegate.delegateDid! }))!.getSigner();
     const management = f.sessionPayload.delegateGrants.find(message => {
       const grant = DwnPermissionGrant.parse(message);
-      return grant.scope.interface === 'Records' && grant.scope.method === 'Write' && grant.scope.module === WORKSPACE_PROTOCOL_URI;
+      return (
+        grant.scope.interface === 'Records' &&
+        grant.scope.method === 'Write' &&
+        grant.scope.module === WORKSPACE_PROTOCOL_URI
+      );
     })!;
-    const chal = await (await fetch(`${baseUrl}/api/auth/challenge`, { method: 'POST', headers: { Origin: origin } })).json();
-    const proof = await syntheticAccountProof(chal, delegate.delegateDid!, { ownerDid: owner, grant: management }, data => signer.sign({ data }));
-    const { token: mgmtToken } = (await (await fetch(`${baseUrl}/api/auth/session`, {
-      method: 'POST',
-      headers: { Origin: origin, 'Content-Type': 'application/json' },
-      body: JSON.stringify(proof),
-    })).json()) as { token: string };
+    const chal = await (
+      await fetch(`${baseUrl}/api/auth/challenge`, { method: 'POST', headers: { Origin: origin } })
+    ).json();
+    const proof = await syntheticAccountProof(
+      chal,
+      delegate.delegateDid!,
+      { ownerDid: owner, grant: management },
+      data => signer.sign({ data }),
+    );
+    const { token: mgmtToken } = (await (
+      await fetch(`${baseUrl}/api/auth/session`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify(proof),
+      })
+    ).json()) as { token: string };
 
     // Register DCR client
-    const dcr = (await (await fetch(`${baseUrl}/oauth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_name: 'Phase2A Client', redirect_uris: ['http://127.0.0.1:9911/cb'] }),
-    })).json()) as { client_id: string };
-
-    const issueToken = async (opts: { requestedScope?: string; approvedScopes?: string[]; memoryScopes?: string[] }) => {
-      const verifier = `verifier-${Math.random().toString(36).slice(2)}-${'x'.repeat(40)}`;
-      const tx = (await (await fetch(`${baseUrl}/oauth/authorize`, {
+    const dcr = (await (
+      await fetch(`${baseUrl}/oauth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: dcr.client_id,
-          redirect_uri: 'http://127.0.0.1:9911/cb',
-          code_challenge: s256(verifier),
-          code_challenge_method: 'S256',
-          resource: `${baseUrl}/mcp`,
-          ...(opts.requestedScope ? { scope: opts.requestedScope } : {}),
-        }),
-      })).json()) as { transaction_id: string };
-      const pinObj = (await (await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-        headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
-      })).json()) as { pin: string };
+        body: JSON.stringify({ client_name: 'Phase2A Client', redirect_uris: ['http://127.0.0.1:9911/cb'] }),
+      })
+    ).json()) as { client_id: string };
+
+    const issueToken = async (opts: {
+      requestedScope?: string;
+      approvedScopes?: string[];
+      memoryScopes?: string[];
+    }) => {
+      const verifier = `verifier-${Math.random().toString(36).slice(2)}-${'x'.repeat(40)}`;
+      const tx = (await (
+        await fetch(`${baseUrl}/oauth/authorize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id: dcr.client_id,
+            redirect_uri: 'http://127.0.0.1:9911/cb',
+            code_challenge: s256(verifier),
+            code_challenge_method: 'S256',
+            resource: `${baseUrl}/mcp`,
+            ...(opts.requestedScope ? { scope: opts.requestedScope } : {}),
+          }),
+        })
+      ).json()) as { transaction_id: string };
+      const pinObj = (await (
+        await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
+          headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}` },
+        })
+      ).json()) as { pin: string };
       const appRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
         method: 'POST',
         headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
@@ -136,7 +160,10 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
         }),
       });
       assert.equal(tokRes.status, 200);
-      return { ...(await tokRes.json() as { access_token: string; refresh_token?: string; scope: string }), entryId: approved.entry_id };
+      return {
+        ...((await tokRes.json()) as { access_token: string; refresh_token?: string; scope: string }),
+        entryId: approved.entry_id,
+      };
     };
 
     // --- Plan 01: Omitted scope & request-every-scope both honor owner selection ---
@@ -150,16 +177,18 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     assert.equal(narrowedTok.scope, 'memory:read', 'requesting every scope honors owner narrowing to memory:read');
 
     // Refresh preserves narrowed owner selection
-    const refreshed = (await (await fetch(`${baseUrl}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'refresh_token',
-        refresh_token: narrowedTok.refresh_token,
-        client_id: dcr.client_id,
-        resource: `${baseUrl}/mcp`,
-      }),
-    })).json()) as { access_token: string; scope: string };
+    const refreshed = (await (
+      await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: narrowedTok.refresh_token,
+          client_id: dcr.client_id,
+          resource: `${baseUrl}/mcp`,
+        }),
+      })
+    ).json()) as { access_token: string; scope: string };
     assert.equal(refreshed.scope, 'memory:read');
 
     // --- Plan 03: Handshake revisions + stateless 2026-07-28 + header/method/CORS/Origin validation ---
@@ -201,7 +230,10 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
       }),
     });
     assert.equal(discoverRes.status, 200);
-    const discoverBody = (await discoverRes.json()) as { id: number; result: { resultType: string; supportedVersions: string[] } };
+    const discoverBody = (await discoverRes.json()) as {
+      id: number;
+      result: { resultType: string; supportedVersions: string[] };
+    };
     assert.equal(discoverBody.id, 0);
     assert.equal(discoverBody.result.resultType, 'complete');
     assert.ok(discoverBody.result.supportedVersions.includes('2026-07-28'));
@@ -243,7 +275,10 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
       body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'ping' }),
     });
     assert.equal(badVersionRes.status, 400);
-    const badVersionBody = (await badVersionRes.json()) as { id: number; error: { code: number; data: { requested: string; supported: string[] } } };
+    const badVersionBody = (await badVersionRes.json()) as {
+      id: number;
+      error: { code: number; data: { requested: string; supported: string[] } };
+    };
     assert.equal(badVersionBody.id, 9);
     assert.equal(badVersionBody.error.code, -32022);
     assert.equal(badVersionBody.error.data.requested, '2099-01-01');
@@ -260,7 +295,10 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
       body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ping' }),
     });
     assert.equal(methodMismatch.status, 400);
-    assert.equal(((await methodMismatch.json()) as { error: { code: number; data: { reason: string } } }).error.data.reason, 'HeaderMismatch');
+    assert.equal(
+      ((await methodMismatch.json()) as { error: { code: number; data: { reason: string } } }).error.data.reason,
+      'HeaderMismatch',
+    );
 
     const nameMismatch = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
@@ -270,7 +308,12 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
         'Mcp-Method': 'tools/call',
         'Mcp-Name': 'memory_propose',
       },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'memory_recall', arguments: { query: 'hi' } } }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'memory_recall', arguments: { query: 'hi' } },
+      }),
     });
     assert.equal(nameMismatch.status, 400);
     assert.equal(((await nameMismatch.json()) as { error: { code: number } }).error.code, -32020);
@@ -284,7 +327,12 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
         'Mcp-Method': 'resources/read',
         'Mcp-Name': encodeURIComponent('briand://collections'),
       },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'resources/read', params: { uri: 'briand://collections' } }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'resources/read',
+        params: { uri: 'briand://collections' },
+      }),
     });
     assert.equal(encodedResRead.status, 200);
 
@@ -325,7 +373,15 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
         jsonrpc: '2.0',
         id: 20,
         method: 'tools/call',
-        params: { name: 'app_build', arguments: { request: 'Build a tracker', modules: [f.stockBundle.definition.module], publish: true, idempotencyKey: 'no-publish' } },
+        params: {
+          name: 'app_build',
+          arguments: {
+            request: 'Build a tracker',
+            modules: [f.stockBundle.definition.module],
+            publish: true,
+            idempotencyKey: 'no-publish',
+          },
+        },
       }),
     });
     assert.equal(pubDeny.status, 403);
@@ -356,8 +412,14 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     });
     assert.equal(syncRes.status, 200);
     const syncBody = (await syncRes.json()) as { result: { structuredContent: { jobId: string } } };
-    await until(() => ledger.get(owner, syncBody.result.structuredContent.jobId).status === 'succeeded', () => JSON.stringify(ledger.get(owner, syncBody.result.structuredContent.jobId)));
-    const newCaptureJobs = ledger.list(owner).slice(0, ledger.list(owner).length - jobsBeforeSync).filter(j => j.kind === 'capture.records');
+    await until(
+      () => ledger.get(owner, syncBody.result.structuredContent.jobId).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, syncBody.result.structuredContent.jobId)),
+    );
+    const newCaptureJobs = ledger
+      .list(owner)
+      .slice(0, ledger.list(owner).length - jobsBeforeSync)
+      .filter(j => j.kind === 'capture.records');
     assert.equal(newCaptureJobs.length, 0, 'sync-only connection spawns zero capture.records follow-up jobs');
 
     // --- Plan 04: Pure read miss for read-only caller omits module_install & creates zero jobs ---
@@ -374,7 +436,8 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
       }),
     });
     assert.equal(missRes.status, 200);
-    const miss = ((await missRes.json()) as { result: { structuredContent: Record<string, unknown> } }).result.structuredContent;
+    const miss = ((await missRes.json()) as { result: { structuredContent: Record<string, unknown> } }).result
+      .structuredContent;
     assert.equal(miss.status, 'access_needed');
     assert.equal(miss.nextTool, undefined, 'read-only caller without module:prepare is not offered module_install');
     assert.equal(ledger.list(owner).length, jobsBeforeRead, 'pure read miss creates zero jobs');
@@ -383,9 +446,19 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     await f.approveModule(f.stockBundle);
     const writerTok = await issueToken({ approvedScopes: ['module:read', 'module:prepare', 'memory:read'] });
     const writerEntry = issuer.connectController.getConnectorById(writerTok.entryId)!;
-    issuer.connectController.approveConnectorModules(owner, writerEntry.spiffeId, writerEntry.grantGeneration, [f.stockBundle.definition.module], 'write');
+    issuer.connectController.approveConnectorModules(
+      owner,
+      writerEntry.spiffeId,
+      writerEntry.grantGeneration,
+      [f.stockBundle.definition.module],
+      'write',
+    );
     // Revoke the single module without bumping grantGeneration
-    const revokedMod = issuer.connectController.revokeConnectorModule(owner, writerEntry.entryId, f.stockBundle.definition.module)!;
+    const revokedMod = issuer.connectController.revokeConnectorModule(
+      owner,
+      writerEntry.entryId,
+      f.stockBundle.definition.module,
+    )!;
     assert.equal(revokedMod.grantGeneration, writerEntry.grantGeneration);
     const prepAfterRevoke = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
@@ -407,11 +480,18 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
       }),
     });
     assert.equal(prepAfterRevoke.status, 200);
-    const prepJobId = ((await prepAfterRevoke.json()) as { result: { structuredContent: { jobId: string } } }).result.structuredContent.jobId;
-    await until(() => ledger.get(owner, prepJobId).status === 'waiting_permission', () => JSON.stringify(ledger.get(owner, prepJobId)));
+    const prepJobId = ((await prepAfterRevoke.json()) as { result: { structuredContent: { jobId: string } } }).result
+      .structuredContent.jobId;
+    await until(
+      () => ledger.get(owner, prepJobId).status === 'waiting_permission',
+      () => JSON.stringify(ledger.get(owner, prepJobId)),
+    );
     const waitedJob = ledger.get(owner, prepJobId);
     assert.equal(waitedJob.error?.code, 'CAPTURE_MODULE_ACCESS_REQUIRED');
-    assert.equal((waitedJob.result as { permissionRequest?: { connectorName?: string } })?.permissionRequest?.connectorName, writerEntry.displayName);
+    assert.equal(
+      (waitedJob.result as { permissionRequest?: { connectorName?: string } })?.permissionRequest?.connectorName,
+      writerEntry.displayName,
+    );
 
     // --- Plan 04: module_install access-only requires stable idempotencyKey ---
     const missingKeyInstall = await fetch(`${baseUrl}/mcp`, {
@@ -489,7 +569,9 @@ test('Plan 04: canonical payload digest detects changed text, appended items, sh
         { kind: 'preference', content: 'Prefers concise answers.', category: 'preference' },
       ],
     }),
-    (err: unknown) => (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' && (err as { status?: number }).status === 409,
+    (err: unknown) =>
+      (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' &&
+      (err as { status?: number }).status === 409,
   );
   // Appended item conflicts before mutating
   await assert.rejects(
@@ -501,7 +583,9 @@ test('Plan 04: canonical payload digest detects changed text, appended items, sh
         { kind: 'decision', content: 'Chose SQLite.', category: 'project' },
       ],
     }),
-    (err: unknown) => (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' && (err as { status?: number }).status === 409,
+    (err: unknown) =>
+      (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' &&
+      (err as { status?: number }).status === 409,
   );
   // Shorter batch conflicts before mutating
   await assert.rejects(
@@ -509,7 +593,9 @@ test('Plan 04: canonical payload digest detects changed text, appended items, sh
       idempotencyKey: 'batch-1',
       items: [{ kind: 'fact', content: 'Uses Bun for scripts.', category: 'project' }],
     }),
-    (err: unknown) => (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' && (err as { status?: number }).status === 409,
+    (err: unknown) =>
+      (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' &&
+      (err as { status?: number }).status === 409,
   );
   assert.equal(store.memories.length, 2, 'zero additional records mutated on conflicting batch replays');
 

@@ -49,10 +49,7 @@ export const OAUTH_ADVERTISED_SCOPES = [
   'apps:publish',
 ] as const;
 
-export const OAUTH_SUPPORTED_SCOPES = [
-  ...OAUTH_ADVERTISED_SCOPES,
-  'offline_access',
-] as const;
+export const OAUTH_SUPPORTED_SCOPES = [...OAUTH_ADVERTISED_SCOPES, 'offline_access'] as const;
 
 export const DEFAULT_OAUTH_SCOPES = OAUTH_ADVERTISED_SCOPES;
 
@@ -81,16 +78,10 @@ export const ALLOWED_NATIVE_REDIRECT_SCHEMES = new Set([
 ]);
 
 export function isLoopbackHttpUrl(parsed: URL): boolean {
-  return (
-    parsed.protocol === 'http:' &&
-    ['localhost', '127.0.0.1', '[::1]', '::1'].includes(parsed.hostname)
-  );
+  return parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]', '::1'].includes(parsed.hostname);
 }
 
-export function matchesRegisteredRedirectUri(
-  registeredUris: readonly string[],
-  candidate: string,
-): boolean {
+export function matchesRegisteredRedirectUri(registeredUris: readonly string[], candidate: string): boolean {
   if (registeredUris.includes(candidate)) return true;
   let candUrl: URL;
   try {
@@ -102,11 +93,7 @@ export function matchesRegisteredRedirectUri(
   return registeredUris.some(reg => {
     try {
       const regUrl = new URL(reg);
-      return (
-        isLoopbackHttpUrl(regUrl) &&
-        regUrl.hostname === candUrl.hostname &&
-        regUrl.pathname === candUrl.pathname
-      );
+      return isLoopbackHttpUrl(regUrl) && regUrl.hostname === candUrl.hostname && regUrl.pathname === candUrl.pathname;
     } catch {
       return false;
     }
@@ -197,11 +184,7 @@ export function resolveOwnerApprovedOAuthScopes(input: {
   }
   const dataScopes = [...set].filter(scope => scope !== 'offline_access');
   if (dataScopes.length === 0) {
-    throw new OAuthEnrollmentError(
-      'Select at least one Briand permission before connecting.',
-      400,
-      'invalid_scope',
-    );
+    throw new OAuthEnrollmentError('Select at least one Briand permission before connecting.', 400, 'invalid_scope');
   }
   return set.has('offline_access') ? [...dataScopes, 'offline_access'] : dataScopes;
 }
@@ -247,9 +230,7 @@ export interface EnrollmentTransaction {
   createdAt: string;
 }
 
-export type DnsLookupFn = (
-  hostname: string,
-) => Promise<ReadonlyArray<{ address: string; family: number }>>;
+export type DnsLookupFn = (hostname: string) => Promise<ReadonlyArray<{ address: string; family: number }>>;
 
 export function mapCimdUrlToClientIdSlug(metadataUrl: string): string {
   let parsed: URL;
@@ -266,10 +247,7 @@ export function mapCimdUrlToClientIdSlug(metadataUrl: string): string {
     .replace(/[^a-z0-9.-]/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 32);
-  const digest = createHash('sha256')
-    .update(`enbox:cimd-client:v1\0${parsed.href}`)
-    .digest('hex')
-    .slice(0, 16);
+  const digest = createHash('sha256').update(`enbox:cimd-client:v1\0${parsed.href}`).digest('hex').slice(0, 16);
   return assertValidConnectorClientId(`cimd-${hostSlug || 'client'}-${digest}`);
 }
 
@@ -355,8 +333,7 @@ function parseIpv6Words(rawIp: string): Uint16Array | undefined {
 export function isPrivateOrReservedIp(ip: string): boolean {
   const raw = ip.trim();
   if (!raw) return true;
-  const unbracketed =
-    raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  const unbracketed = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
 
   const v4 = parseIpv4Octets(unbracketed);
   if (v4) {
@@ -367,8 +344,7 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   if (!w) return true;
 
   // Unspecified ::/128 and loopback ::1/128
-  const first7Zero =
-    w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0 && w[6] === 0;
+  const first7Zero = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0 && w[6] === 0;
   if (first7Zero && (w[7] === 0 || w[7] === 1)) return true;
 
   // IPv4-compatible ::/96 (deprecated; block entirely)
@@ -469,11 +445,7 @@ async function fetchPinnedHttpsJson(
         if (status >= 300 && status < 400) {
           res.resume();
           finishErr(
-            new OAuthEnrollmentError(
-              'CIMD metadata fetch rejected redirect response.',
-              400,
-              'invalid_client_metadata',
-            ),
+            new OAuthEnrollmentError('CIMD metadata fetch rejected redirect response.', 400, 'invalid_client_metadata'),
           );
           return;
         }
@@ -486,11 +458,7 @@ async function fetchPinnedHttpsJson(
           if (total > CIMD_MAX_RESPONSE_BYTES) {
             req.destroy();
             finishErr(
-              new OAuthEnrollmentError(
-                'CIMD metadata document exceeds 64 KiB limit.',
-                400,
-                'invalid_client_metadata',
-              ),
+              new OAuthEnrollmentError('CIMD metadata document exceeds 64 KiB limit.', 400, 'invalid_client_metadata'),
             );
             return;
           }
@@ -504,11 +472,7 @@ async function fetchPinnedHttpsJson(
         });
         res.on('error', err => {
           finishErr(
-            new OAuthEnrollmentError(
-              `CIMD metadata response error: ${err.message}`,
-              400,
-              'invalid_client_metadata',
-            ),
+            new OAuthEnrollmentError(`CIMD metadata response error: ${err.message}`, 400, 'invalid_client_metadata'),
           );
         });
       },
@@ -517,22 +481,14 @@ async function fetchPinnedHttpsJson(
     const timer = setTimeout(() => {
       req.destroy();
       finishErr(
-        new OAuthEnrollmentError(
-          'CIMD metadata fetch timed out after 5,000 ms.',
-          400,
-          'invalid_client_metadata',
-        ),
+        new OAuthEnrollmentError('CIMD metadata fetch timed out after 5,000 ms.', 400, 'invalid_client_metadata'),
       );
     }, CIMD_FETCH_TIMEOUT_MS);
     timer.unref?.();
 
     req.on('error', err => {
       finishErr(
-        new OAuthEnrollmentError(
-          `CIMD metadata network error: ${err.message}`,
-          400,
-          'invalid_client_metadata',
-        ),
+        new OAuthEnrollmentError(`CIMD metadata network error: ${err.message}`, 400, 'invalid_client_metadata'),
       );
     });
     req.end();
@@ -543,11 +499,7 @@ async function readBoundedFetchBody(res: Response, maxBytes: number): Promise<st
   if (!res.body) {
     const text = await res.text();
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-      throw new OAuthEnrollmentError(
-        'CIMD metadata document exceeds 64 KiB limit.',
-        400,
-        'invalid_client_metadata',
-      );
+      throw new OAuthEnrollmentError('CIMD metadata document exceeds 64 KiB limit.', 400, 'invalid_client_metadata');
     }
     return text;
   }
@@ -616,14 +568,9 @@ export class WalletConnectController {
     this.db = options.db;
     this.now = options.now ?? Date.now;
     this.customFetch = options.fetchImpl ?? options.fetchFn;
-    this.lookupImpl =
-      options.lookupImpl ??
-      (async (hostname: string) => defaultDnsLookup(hostname, { all: true }));
+    this.lookupImpl = options.lookupImpl ?? (async (hostname: string) => defaultDnsLookup(hostname, { all: true }));
 
-    const rawWrap =
-      options.pinWrappingKey ??
-      options.sealer.getMasterKeyBytes?.() ??
-      randomBytes(32);
+    const rawWrap = options.pinWrappingKey ?? options.sealer.getMasterKeyBytes?.() ?? randomBytes(32);
     this.pinSealKey = Buffer.from(
       hkdfSync(
         'sha256',
@@ -675,9 +622,7 @@ export class WalletConnectController {
     `);
 
     // Ensure forward migration if table existed without owner_did or sealed_pin
-    const txCols = this.db
-      .prepare(`PRAGMA table_info(oauth_enrollment_tx)`)
-      .all() as Array<{ name: string }>;
+    const txCols = this.db.prepare(`PRAGMA table_info(oauth_enrollment_tx)`).all() as Array<{ name: string }>;
     const colNames = new Set(txCols.map(c => c.name));
     if (!colNames.has('owner_did')) {
       this.db.exec(`ALTER TABLE oauth_enrollment_tx ADD COLUMN owner_did TEXT`);
@@ -715,9 +660,7 @@ export class WalletConnectController {
         pin_hash, sealed_pin, pin_attempts, max_pin_attempts, status, expires_at, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 5, 'pending', ?, ?)
     `);
-    this.selectTxStmt = this.db.prepare(
-      `SELECT * FROM oauth_enrollment_tx WHERE transaction_id = ?`,
-    );
+    this.selectTxStmt = this.db.prepare(`SELECT * FROM oauth_enrollment_tx WHERE transaction_id = ?`);
     this.bindTxOwnerStmt = this.db.prepare(
       `UPDATE oauth_enrollment_tx SET owner_did = ? WHERE transaction_id = ? AND owner_did IS NULL`,
     );
@@ -730,9 +673,7 @@ export class WalletConnectController {
     this.approveTxStmt = this.db.prepare(
       `UPDATE oauth_enrollment_tx SET pin_attempts = ?, status = 'approved', owner_did = COALESCE(owner_did, ?), sealed_pin = NULL WHERE transaction_id = ?`,
     );
-    this.pruneExpiredTxStmt = this.db.prepare(
-      `DELETE FROM oauth_enrollment_tx WHERE expires_at <= ?`,
-    );
+    this.pruneExpiredTxStmt = this.db.prepare(`DELETE FROM oauth_enrollment_tx WHERE expires_at <= ?`);
     this.upsertConnectorStmt = this.db.prepare(`
       INSERT INTO connector_entries (entry_id, owner_did, client_id, entry_json, updated_at)
       VALUES (?, ?, ?, ?, ?)
@@ -740,9 +681,7 @@ export class WalletConnectController {
         entry_json = excluded.entry_json,
         updated_at = excluded.updated_at
     `);
-    this.selectConnectorByIdStmt = this.db.prepare(
-      `SELECT entry_json FROM connector_entries WHERE entry_id = ?`,
-    );
+    this.selectConnectorByIdStmt = this.db.prepare(`SELECT entry_json FROM connector_entries WHERE entry_id = ?`);
     this.selectConnectorByClientStmt = this.db.prepare(
       `SELECT entry_json FROM connector_entries WHERE owner_did = ? AND client_id = ?`,
     );
@@ -847,9 +786,7 @@ export class WalletConnectController {
       );
     }
     const cleanHost =
-      parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
-        ? parsed.hostname.slice(1, -1)
-        : parsed.hostname;
+      parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']') ? parsed.hostname.slice(1, -1) : parsed.hostname;
     if (isIP(cleanHost) !== 0 && isPrivateOrReservedIp(cleanHost)) {
       throw new OAuthEnrollmentError(
         'CIMD metadata_url cannot target private or loopback IP addresses.',
@@ -926,11 +863,7 @@ export class WalletConnectController {
       }
       doc = parsedJson as Record<string, unknown>;
     } catch {
-      throw new OAuthEnrollmentError(
-        'CIMD metadata response was not valid JSON.',
-        400,
-        'invalid_client_metadata',
-      );
+      throw new OAuthEnrollmentError('CIMD metadata response was not valid JSON.', 400, 'invalid_client_metadata');
     }
 
     if (doc.client_id !== parsed.href) {
@@ -940,14 +873,12 @@ export class WalletConnectController {
         'invalid_client_metadata',
       );
     }
-    const displayName = String(doc.client_name || parsed.hostname).trim().slice(0, 120);
+    const displayName = String(doc.client_name || parsed.hostname)
+      .trim()
+      .slice(0, 120);
     const rawRedirects = Array.isArray(doc.redirect_uris) ? doc.redirect_uris.map(String) : [];
     if (!rawRedirects.length) {
-      throw new OAuthEnrollmentError(
-        'CIMD document must include redirect_uris.',
-        400,
-        'invalid_client_metadata',
-      );
+      throw new OAuthEnrollmentError('CIMD document must include redirect_uris.', 400, 'invalid_client_metadata');
     }
     const redirectUris = rawRedirects.map(u => {
       let rp: URL;
@@ -1007,9 +938,7 @@ export class WalletConnectController {
     return {
       clientId: String(row.client_id),
       displayName: String(row.display_name),
-      ...(registrationKind === 'cimd' && row.verified_origin
-        ? { verifiedOrigin: String(row.verified_origin) }
-        : {}),
+      ...(registrationKind === 'cimd' && row.verified_origin ? { verifiedOrigin: String(row.verified_origin) } : {}),
       ...(row.metadata_url ? { metadataUrl: String(row.metadata_url) } : {}),
       redirectUris: JSON.parse(String(row.redirect_uris_json)) as string[],
       registrationKind,
@@ -1027,10 +956,7 @@ export class WalletConnectController {
       return true;
     }
     const storedRecord = this.getClient(stored);
-    if (
-      storedRecord &&
-      (storedRecord.clientId === supplied || storedRecord.metadataUrl === supplied)
-    ) {
+    if (storedRecord && (storedRecord.clientId === supplied || storedRecord.metadataUrl === supplied)) {
       return true;
     }
     return false;
@@ -1062,13 +988,11 @@ export class WalletConnectController {
       );
     }
     if (input.codeChallengeMethod !== 'S256' || !input.codeChallenge || input.codeChallenge.length < 32) {
-      throw new OAuthEnrollmentError(
-        'OAuth 2.1 requires S256 PKCE code_challenge.',
-        400,
-        'invalid_request',
-      );
+      throw new OAuthEnrollmentError('OAuth 2.1 requires S256 PKCE code_challenge.', 400, 'invalid_request');
     }
-    const normalizedResource = String(input.resource || '').trim().replace(/\/+$/, '');
+    const normalizedResource = String(input.resource || '')
+      .trim()
+      .replace(/\/+$/, '');
     let parsedResource: URL | undefined;
     try {
       parsedResource = new URL(normalizedResource);
@@ -1076,11 +1000,7 @@ export class WalletConnectController {
       parsedResource = undefined;
     }
     if (!parsedResource || !normalizedResource.endsWith('/mcp')) {
-      throw new OAuthEnrollmentError(
-        'RFC 8707 resource indicator targeting /mcp is required.',
-        400,
-        'invalid_target',
-      );
+      throw new OAuthEnrollmentError('RFC 8707 resource indicator targeting /mcp is required.', 400, 'invalid_target');
     }
     const requestedScopes = normalizeAndValidateOAuthScopes(input.requestedScopes, {
       fallback: MINIMAL_INITIAL_OAUTH_SCOPES,
@@ -1091,8 +1011,7 @@ export class WalletConnectController {
     const createdAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + 10 * 60_000).toISOString();
     const transactionId = `tx-${randomUUID()}`;
-    const verifiedOrigin =
-      client.registrationKind === 'cimd' ? client.verifiedOrigin : undefined;
+    const verifiedOrigin = client.registrationKind === 'cimd' ? client.verifiedOrigin : undefined;
 
     const tx: EnrollmentTransaction = {
       transactionId,
@@ -1156,19 +1075,11 @@ export class WalletConnectController {
       throw new OAuthEnrollmentError('Enrollment transaction has expired.', 400, 'expired_token');
     }
     if (row.status !== 'pending') {
-      throw new OAuthEnrollmentError(
-        `Enrollment transaction is already ${String(row.status)}.`,
-        400,
-        'invalid_grant',
-      );
+      throw new OAuthEnrollmentError(`Enrollment transaction is already ${String(row.status)}.`, 400, 'invalid_grant');
     }
     const existingOwner = typeof row.owner_did === 'string' && row.owner_did ? row.owner_did : undefined;
     if (existingOwner && existingOwner !== callerOwnerDid) {
-      throw new OAuthEnrollmentError(
-        'Enrollment transaction is bound to a different account.',
-        403,
-        'access_denied',
-      );
+      throw new OAuthEnrollmentError('Enrollment transaction is bound to a different account.', 403, 'access_denied');
     }
     if (!existingOwner) {
       this.bindTxOwnerStmt.run(callerOwnerDid, transactionId);
@@ -1235,11 +1146,7 @@ export class WalletConnectController {
       throw new OAuthEnrollmentError('Enrollment transaction has expired.', 400, 'expired_token');
     }
     if (tx.ownerDid && tx.ownerDid !== input.ownerDid) {
-      throw new OAuthEnrollmentError(
-        'Authenticated account does not match transaction owner.',
-        403,
-        'access_denied',
-      );
+      throw new OAuthEnrollmentError('Authenticated account does not match transaction owner.', 403, 'access_denied');
     }
     if (!tx.ownerDid) {
       this.bindTxOwnerStmt.run(input.ownerDid, tx.transactionId);
@@ -1252,11 +1159,7 @@ export class WalletConnectController {
       );
     }
     if (tx.status !== 'pending') {
-      throw new OAuthEnrollmentError(
-        `Enrollment transaction is already ${tx.status}.`,
-        400,
-        'invalid_grant',
-      );
+      throw new OAuthEnrollmentError(`Enrollment transaction is already ${tx.status}.`, 400, 'invalid_grant');
     }
 
     const rawPin = String(input.pin || '');
@@ -1342,18 +1245,10 @@ export class WalletConnectController {
       throw new OAuthEnrollmentError('Enrollment transaction has expired.', 400, 'expired_token');
     }
     if (tx.ownerDid && tx.ownerDid !== input.ownerDid) {
-      throw new OAuthEnrollmentError(
-        'Verified wallet owner does not match transaction owner.',
-        403,
-        'access_denied',
-      );
+      throw new OAuthEnrollmentError('Verified wallet owner does not match transaction owner.', 403, 'access_denied');
     }
     if (tx.status !== 'pending') {
-      throw new OAuthEnrollmentError(
-        `Enrollment transaction is already ${tx.status}.`,
-        400,
-        'invalid_grant',
-      );
+      throw new OAuthEnrollmentError(`Enrollment transaction is already ${tx.status}.`, 400, 'invalid_grant');
     }
     this.approveTxStmt.run(tx.pinAttempts, input.ownerDid, tx.transactionId);
 
@@ -1419,9 +1314,7 @@ export class WalletConnectController {
     const existing = this.getConnectorByClient(input.ownerDid, validClientId);
     const grantGeneration = existing ? existing.grantGeneration + 1 : 1;
     const isUpgrade = input.mode === 'upgrade' && Boolean(existing) && !existing!.revokedAt;
-    const lineageGeneration = isUpgrade
-      ? connectorLineageGeneration(existing!)
-      : grantGeneration;
+    const lineageGeneration = isUpgrade ? connectorLineageGeneration(existing!) : grantGeneration;
     const entryId = existing?.entryId ?? `conn-${hash.slice(0, 10)}-${validClientId}`;
     const grantedScopes = input.grantedScopes
       ? resolveOwnerApprovedOAuthScopes({
@@ -1432,12 +1325,9 @@ export class WalletConnectController {
     const allowedProtocols = isUpgrade
       ? Array.from(new Set([...existing!.allowedProtocols, ...input.allowedProtocols]))
       : [...input.allowedProtocols];
-    const allowedMemoryScopes = isUpgrade && !input.explicitMemoryScopes
-      ? [...existing!.allowedMemoryScopes]
-      : [...input.allowedMemoryScopes];
-    const moduleAccess = isUpgrade && existing!.moduleAccess
-      ? { ...existing!.moduleAccess }
-      : undefined;
+    const allowedMemoryScopes =
+      isUpgrade && !input.explicitMemoryScopes ? [...existing!.allowedMemoryScopes] : [...input.allowedMemoryScopes];
+    const moduleAccess = isUpgrade && existing!.moduleAccess ? { ...existing!.moduleAccess } : undefined;
 
     const entry: ConnectorRegistrationEntry = {
       entryId,
@@ -1481,13 +1371,7 @@ export class WalletConnectController {
       sealedAt: nowIso,
     });
 
-    this.upsertConnectorStmt.run(
-      entry.entryId,
-      input.ownerDid,
-      validClientId,
-      JSON.stringify(entry),
-      nowIso,
-    );
+    this.upsertConnectorStmt.run(entry.entryId, input.ownerDid, validClientId, JSON.stringify(entry), nowIso);
     this.changes.emit(input.ownerDid);
 
     return entry;
@@ -1495,21 +1379,12 @@ export class WalletConnectController {
 
   getConnectorById(entryId: string): ConnectorRegistrationEntry | undefined {
     const row = this.selectConnectorByIdStmt.get(entryId) as { entry_json?: string } | undefined;
-    return row?.entry_json
-      ? (JSON.parse(row.entry_json) as ConnectorRegistrationEntry)
-      : undefined;
+    return row?.entry_json ? (JSON.parse(row.entry_json) as ConnectorRegistrationEntry) : undefined;
   }
 
-  getConnectorByClient(
-    ownerDid: string,
-    clientId: string,
-  ): ConnectorRegistrationEntry | undefined {
-    const row = this.selectConnectorByClientStmt.get(ownerDid, clientId) as
-      | { entry_json?: string }
-      | undefined;
-    return row?.entry_json
-      ? (JSON.parse(row.entry_json) as ConnectorRegistrationEntry)
-      : undefined;
+  getConnectorByClient(ownerDid: string, clientId: string): ConnectorRegistrationEntry | undefined {
+    const row = this.selectConnectorByClientStmt.get(ownerDid, clientId) as { entry_json?: string } | undefined;
+    return row?.entry_json ? (JSON.parse(row.entry_json) as ConnectorRegistrationEntry) : undefined;
   }
 
   listConnectorsForOwner(ownerDid: string): ConnectorRegistrationEntry[] {
@@ -1518,10 +1393,11 @@ export class WalletConnectController {
   }
 
   private activeConnector(owner: string, actorId: string, lineage: number): ConnectorRegistrationEntry | undefined {
-    return this.listConnectorsForOwner(owner).find(entry =>
-      entry.spiffeId === actorId &&
-      !entry.revokedAt &&
-      (connectorLineageGeneration(entry) === lineage || entry.grantGeneration === lineage),
+    return this.listConnectorsForOwner(owner).find(
+      entry =>
+        entry.spiffeId === actorId &&
+        !entry.revokedAt &&
+        (connectorLineageGeneration(entry) === lineage || entry.grantGeneration === lineage),
     );
   }
 
@@ -1538,10 +1414,25 @@ export class WalletConnectController {
   }
 
   /** Invoked only after the owner accepts the pending job and its DWN permission is verified. */
-  approveConnectorModules(owner: string, actorId: string, lineage: number, modules: string[], access: 'read' | 'write'): void {
+  approveConnectorModules(
+    owner: string,
+    actorId: string,
+    lineage: number,
+    modules: string[],
+    access: 'read' | 'write',
+  ): void {
     const entry = this.activeConnector(owner, actorId, lineage);
-    if (!entry) throw new OAuthEnrollmentError('This connector registration has changed. Reconnect to continue.', 403, 'access_denied');
-    if (!['read', 'write'].includes(access) || !modules.length || modules.some(uri => !uri.startsWith('https://') || isReservedModule(uri))) {
+    if (!entry)
+      throw new OAuthEnrollmentError(
+        'This connector registration has changed. Reconnect to continue.',
+        403,
+        'access_denied',
+      );
+    if (
+      !['read', 'write'].includes(access) ||
+      !modules.length ||
+      modules.some(uri => !uri.startsWith('https://') || isReservedModule(uri))
+    ) {
       throw new OAuthEnrollmentError('Choose a personal data module.', 400);
     }
     const moduleAccess = { ...entry.moduleAccess };
@@ -1572,10 +1463,7 @@ export class WalletConnectController {
     return updated;
   }
 
-  revokeConnectorEntry(
-    ownerDid: string,
-    entryId: string,
-  ): ConnectorRegistrationEntry | undefined {
+  revokeConnectorEntry(ownerDid: string, entryId: string): ConnectorRegistrationEntry | undefined {
     const existing = this.getConnectorById(entryId);
     if (!existing || existing.ownerDid !== ownerDid) return undefined;
     const nowIso = new Date(this.now()).toISOString();

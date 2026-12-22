@@ -60,7 +60,11 @@ export type ProfileStoreAdapters = {
   writeAccess?: (ownerDid: string) => Promise<Enbox>;
   memories?: (ownerDid: string) => Promise<Memory[]>;
   createMemory?: (data: Record<string, unknown>, ownerDid: string) => Promise<Memory>;
-  supersedeMemory?: (predecessorId: string, nextData: Record<string, unknown>, ownerDid: string) => Promise<{ created: Memory }>;
+  supersedeMemory?: (
+    predecessorId: string,
+    nextData: Record<string, unknown>,
+    ownerDid: string,
+  ) => Promise<{ created: Memory }>;
   hideMemory?: (id: string, ownerDid: string) => Promise<Memory>;
   flushPending?: (ownerDid: string) => Promise<unknown>;
   buildProvenance?: (ownerDid: string) => Promise<Record<string, unknown>>;
@@ -82,14 +86,9 @@ export function isNewlyCreatedProfile(input: {
 }): boolean {
   if (!input.exists) return true;
   const data = input.data ?? {};
-  const hasSecondaryFields = [
-    data.tagline,
-    data.bio,
-    data.location,
-    data.website,
-    data.pronouns,
-    input.realName,
-  ].some(value => typeof value === 'string' && value.trim().length > 0);
+  const hasSecondaryFields = [data.tagline, data.bio, data.location, data.website, data.pronouns, input.realName].some(
+    value => typeof value === 'string' && value.trim().length > 0,
+  );
   if (hasSecondaryFields || input.linkCount > 0) {
     return false;
   }
@@ -118,15 +117,17 @@ function normalizeHttpUrl(raw: string, fieldLabel: string): string {
   return candidate;
 }
 
-export function validateProfileInput(input: ProfileSaveInput): {
-  valid: true;
-  profileData: ProfileData;
-  links: ProfileLinkItem[];
-  realName: string;
-} | {
-  valid: false;
-  error: string;
-} {
+export function validateProfileInput(input: ProfileSaveInput):
+  | {
+      valid: true;
+      profileData: ProfileData;
+      links: ProfileLinkItem[];
+      realName: string;
+    }
+  | {
+      valid: false;
+      error: string;
+    } {
   try {
     const displayName = (input.displayName ?? '').trim();
     if (!displayName) {
@@ -233,9 +234,7 @@ export async function prepareImageBlob(
   }
 
   const canCanvasConvert =
-    typeof document !== 'undefined' &&
-    typeof createImageBitmap === 'function' &&
-    desiredMime !== 'image/gif';
+    typeof document !== 'undefined' && typeof createImageBitmap === 'function' && desiredMime !== 'image/gif';
 
   if (!canCanvasConvert) {
     if (!isAllowedInput) {
@@ -532,7 +531,9 @@ export class BrowserProfileService {
             }
             linksContextId = contextId;
             linksView = nextView;
-            linksUnsub = nextView.subscribe(() => { void publish(); });
+            linksUnsub = nextView.subscribe(() => {
+              void publish();
+            });
             await nextView.ready({ signal: controller.signal }).catch(() => {});
           } catch {
             if (openingLinksFor === contextId) openingLinksFor = undefined;
@@ -561,7 +562,9 @@ export class BrowserProfileService {
         };
 
         closers.push(
-          profileView.subscribe(() => { void publish(); }),
+          profileView.subscribe(() => {
+            void publish();
+          }),
           () => closeLinksView(),
           () => profileView.close(),
         );
@@ -583,7 +586,10 @@ export class BrowserProfileService {
 
   async load(ownerDid: string): Promise<UserProfile | null> {
     const api = await this.accessLocal(ownerDid);
-    if (!api || typeof (api as unknown as { dwn?: { records?: { query?: unknown } } }).dwn?.records?.query !== 'function') {
+    if (
+      !api ||
+      typeof (api as unknown as { dwn?: { records?: { query?: unknown } } }).dwn?.records?.query !== 'function'
+    ) {
       return null;
     }
     if (api.connectedDid !== ownerDid) return null;
@@ -600,18 +606,16 @@ export class BrowserProfileService {
 
       const root = profilePage.records[0] as unknown as MaterializedProfileEntry | undefined;
       const linksPage = root?.record.contextId
-        ? await typed.records.query('profile/link', {
-            within: root.record.contextId,
-            materialize: true,
-            pagination: { limit: 50 },
-          }).catch(() => ({ records: [] }))
+        ? await typed.records
+            .query('profile/link', {
+              within: root.record.contextId,
+              materialize: true,
+              pagination: { limit: 50 },
+            })
+            .catch(() => ({ records: [] }))
         : { records: [] };
 
-      return buildUserProfile(
-        root,
-        linksPage.records as unknown as MaterializedLinkEntry[],
-        realName,
-      );
+      return buildUserProfile(root, linksPage.records as unknown as MaterializedLinkEntry[], realName);
     } catch {
       return null;
     }
@@ -637,10 +641,13 @@ export class BrowserProfileService {
         published: true,
       });
     } catch (error) {
-      const statusCode = (error as { status?: { code?: number }; code?: number } | null)?.status?.code
-        ?? (error as { statusCode?: number } | null)?.statusCode;
+      const statusCode =
+        (error as { status?: { code?: number }; code?: number } | null)?.status?.code ??
+        (error as { statusCode?: number } | null)?.statusCode;
       if (statusCode === 401 || statusCode === 403) {
-        throw new Error('Briand needs permission to update your profile in Enbox Wallet. Reconnect your wallet in Settings and try again.');
+        throw new Error(
+          'Briand needs permission to update your profile in Enbox Wallet. Reconnect your wallet in Settings and try again.',
+        );
       }
       throw error;
     }
@@ -651,8 +658,13 @@ export class BrowserProfileService {
     let nextAvatarRecordId = current?.avatarRecordId;
     let nextAvatarFormat = current?.avatarFormat;
     if (input.avatarFile) {
-      const existingFormat = current?.avatarFormat
-        ?? (await typed.records.query('profile/avatar', { within: contextId, pagination: { limit: 1 } }).catch(() => ({ records: [] }))).records[0]?.dataFormat;
+      const existingFormat =
+        current?.avatarFormat ??
+        (
+          await typed.records
+            .query('profile/avatar', { within: contextId, pagination: { limit: 1 } })
+            .catch(() => ({ records: [] }))
+        ).records[0]?.dataFormat;
       const prepared = await prepareImageBlob(input.avatarFile, {
         maxDimension: 1024,
         maxBytes: MAX_AVATAR_BYTES,
@@ -672,8 +684,13 @@ export class BrowserProfileService {
     let nextHeroRecordId = current?.heroRecordId;
     let nextHeroFormat = current?.heroFormat;
     if (input.heroFile) {
-      const existingFormat = current?.heroFormat
-        ?? (await typed.records.query('profile/hero', { within: contextId, pagination: { limit: 1 } }).catch(() => ({ records: [] }))).records[0]?.dataFormat;
+      const existingFormat =
+        current?.heroFormat ??
+        (
+          await typed.records
+            .query('profile/hero', { within: contextId, pagination: { limit: 1 } })
+            .catch(() => ({ records: [] }))
+        ).records[0]?.dataFormat;
       const prepared = await prepareImageBlob(input.heroFile, {
         maxDimension: 2400,
         maxBytes: MAX_HERO_BYTES,
@@ -691,7 +708,9 @@ export class BrowserProfileService {
 
     let finalLinks = current?.links ?? [];
     if (input.links !== undefined) {
-      const existingLinks = (await typed.records.query('profile/link', { within: contextId, pagination: { limit: 50 } })).records;
+      const existingLinks = (
+        await typed.records.query('profile/link', { within: contextId, pagination: { limit: 50 } })
+      ).records;
       const byId = new Map(existingLinks.map(rec => [rec.id, rec]));
       const keptLinks: ProfileLinkItem[] = [];
 
@@ -701,7 +720,9 @@ export class BrowserProfileService {
           try {
             await typed.records.delete('profile/link', { recordId: removeId });
           } catch {
-            throw new Error('Removing saved links requires delete permission in Enbox Wallet. You can edit the link URL or title instead.');
+            throw new Error(
+              'Removing saved links requires delete permission in Enbox Wallet. You can edit the link URL or title instead.',
+            );
           }
         }
       }
@@ -751,8 +772,10 @@ export class BrowserProfileService {
       if (realName) {
         const content = `${REAL_NAME_PREFIX}${realName}`;
         if (existingRealNameMem) {
-          const doSupersede = this.adapters.supersedeMemory
-            ?? ((id, next, owner) => browserData.supersedeMemory(id, next as Parameters<typeof browserData.supersedeMemory>[1], owner));
+          const doSupersede =
+            this.adapters.supersedeMemory ??
+            ((id, next, owner) =>
+              browserData.supersedeMemory(id, next as Parameters<typeof browserData.supersedeMemory>[1], owner));
           await doSupersede(
             existingRealNameMem.id,
             {
@@ -769,8 +792,10 @@ export class BrowserProfileService {
           const provenance = this.adapters.buildProvenance
             ? await this.adapters.buildProvenance(ownerDid)
             : await browserData.buildBrowserProvenance(ownerDid, 'user');
-          const doCreate = this.adapters.createMemory
-            ?? ((data, owner) => browserData.createDurable('memory', data as Parameters<typeof browserData.createDurable>[1], owner));
+          const doCreate =
+            this.adapters.createMemory ??
+            ((data, owner) =>
+              browserData.createDurable('memory', data as Parameters<typeof browserData.createDurable>[1], owner));
           await doCreate(
             {
               content,

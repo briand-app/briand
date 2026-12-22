@@ -17,9 +17,7 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     appPlanning: env.OPENROUTER_APP_PLANNING_MODEL || appPlanningFallback,
     appCode: env.OPENROUTER_APP_CODE_MODEL || appCodeFallback,
     appVisualQa:
-      env.ENBOX_APP_VISUAL_QA === 'off'
-        ? null
-        : (env.OPENROUTER_APP_VISUAL_QA_MODEL || DEFAULT_APP_VISUAL_QA_MODEL),
+      env.ENBOX_APP_VISUAL_QA === 'off' ? null : env.OPENROUTER_APP_VISUAL_QA_MODEL || DEFAULT_APP_VISUAL_QA_MODEL,
     specialist: env.OPENROUTER_SPECIALIST_MODEL || defaultModel,
     webSearch: env.OPENROUTER_SEARCH_MODEL || defaultModel,
   };
@@ -52,9 +50,7 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     ttsModel: env.ENBOX_TTS_MODEL || 'mistralai/voxtral-mini-tts-3-0',
     ttsVoice: env.ENBOX_TTS_VOICE || '',
     embeddingModel:
-      env.ENBOX_EMBEDDING_MODEL === 'off'
-        ? null
-        : (env.ENBOX_EMBEDDING_MODEL || 'openai/text-embedding-3-small'),
+      env.ENBOX_EMBEDDING_MODEL === 'off' ? null : env.ENBOX_EMBEDDING_MODEL || 'openai/text-embedding-3-small',
     vapidPublicKey: (env.ENBOX_VAPID_PUBLIC_KEY || '').trim(),
     vapidPrivateKey: (env.ENBOX_VAPID_PRIVATE_KEY || '').trim(),
     vapidSubject: (env.ENBOX_VAPID_SUBJECT || '').trim() || 'mailto:notifications@briand.app',

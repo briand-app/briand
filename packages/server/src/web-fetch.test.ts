@@ -47,7 +47,11 @@ test('web_fetch rejects private IPs, credentialed URLs, custom ports, and binary
     'ftp://example.com/file',
   ]) {
     const tool = createWebFetchTool({ dnsLookup: publicDns });
-    await assert.rejects(tool.execute({ url: blockedUrl }, ctx), /valid public|standard HTTP|credentials|query parameters/i, blockedUrl);
+    await assert.rejects(
+      tool.execute({ url: blockedUrl }, ctx),
+      /valid public|standard HTTP|credentials|query parameters/i,
+      blockedUrl,
+    );
   }
 
   for (const privateIp of ['127.0.0.1', '10.1.2.3', '169.254.169.254', '192.168.1.1', 'fc00::1', '::ffff:127.0.0.1']) {
@@ -57,7 +61,11 @@ test('web_fetch rejects private IPs, credentialed URLs, custom ports, and binary
         throw new Error('transport must not be called for blocked IP');
       },
     });
-    await assert.rejects(tool.execute({ url: 'https://public.example.test/page' }, ctx), /private or local/i, privateIp);
+    await assert.rejects(
+      tool.execute({ url: 'https://public.example.test/page' }, ctx),
+      /private or local/i,
+      privateIp,
+    );
   }
 
   const binaryTool = createWebFetchTool({
@@ -68,7 +76,10 @@ test('web_fetch rejects private IPs, credentialed URLs, custom ports, and binary
       body: Buffer.from('%PDF-1.5'),
     }),
   });
-  await assert.rejects(binaryTool.execute({ url: 'https://example.com/doc.pdf' }, ctx), /Unsupported web content type/i);
+  await assert.rejects(
+    binaryTool.execute({ url: 'https://example.com/doc.pdf' }, ctx),
+    /Unsupported web content type/i,
+  );
 });
 
 test('web_fetch follows bounded public redirects, blocks redirects to private hosts, caches URLs, and enforces MAX_WEB_FETCHES', async () => {
@@ -76,7 +87,10 @@ test('web_fetch follows bounded public redirects, blocks redirects to private ho
   let transportCalls = 0;
 
   const tool = createWebFetchTool({
-    dnsLookup: async host => (host === 'ssrf-hop.example.test' ? [{ address: '169.254.169.254', family: 4 }] : [{ address: '93.184.216.34', family: 4 }]),
+    dnsLookup: async host =>
+      host === 'ssrf-hop.example.test'
+        ? [{ address: '169.254.169.254', family: 4 }]
+        : [{ address: '93.184.216.34', family: 4 }],
     transport: async url => {
       transportCalls++;
       if (url.hostname === 'short.example.test') {
@@ -110,7 +124,9 @@ test('web_fetch follows bounded public redirects, blocks redirects to private ho
       return {
         statusCode: 200,
         headers: { 'content-type': 'text/html; charset=utf-8' },
-        body: Buffer.from('<html><head><title>Article Page</title></head><body><p>' + 'A'.repeat(17_000) + '</p></body></html>'),
+        body: Buffer.from(
+          '<html><head><title>Article Page</title></head><body><p>' + 'A'.repeat(17_000) + '</p></body></html>',
+        ),
       };
     },
   });
@@ -143,5 +159,8 @@ test('web_fetch follows bounded public redirects, blocks redirects to private ho
     assert.equal(res.status, 'ok');
     assert.match(res.content, /"symbol": "NVDA"/);
   }
-  await assert.rejects(tool.execute({ url: 'https://dest.example.test/overflow.json' }, ctx), /limit for this reply has been reached/i);
+  await assert.rejects(
+    tool.execute({ url: 'https://dest.example.test/overflow.json' }, ctx),
+    /limit for this reply has been reached/i,
+  );
 });

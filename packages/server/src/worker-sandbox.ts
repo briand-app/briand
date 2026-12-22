@@ -3,12 +3,14 @@ import { closeSync, existsSync, openSync, realpathSync, writeFileSync } from 'no
 import { chmod, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import {
-  type FidesTaintLabel,
-} from '@briand/shared/capability-contract';
+import { type FidesTaintLabel } from '@briand/shared/capability-contract';
 
 export class WorkerSandboxSecurityError extends Error {
-  constructor(message: string, public readonly code = 'SANDBOX_POLICY_VIOLATION', public readonly status = 403) {
+  constructor(
+    message: string,
+    public readonly code = 'SANDBOX_POLICY_VIOLATION',
+    public readonly status = 403,
+  ) {
     super(message);
   }
 }
@@ -175,9 +177,7 @@ export function resolveWorkerLotLayout(
   const lotRootDir = resolve(baseLotsDir, `slot-${padded}`);
   const workDir = join(lotRootDir, 'work');
   const vaultDir = join(lotRootDir, 'vault');
-  const socketDir = runSocketDir
-    ? join(resolve(runSocketDir), `slot-${padded}`)
-    : join(lotRootDir, 'run');
+  const socketDir = runSocketDir ? join(resolve(runSocketDir), `slot-${padded}`) : join(lotRootDir, 'run');
   return {
     lotRootDir,
     slotIndex,
@@ -242,7 +242,11 @@ export function buildWorkerBwrapArgs(
   for (const extraRo of options.extraReadOnlyPaths ?? []) {
     const resolvedRo = resolve(extraRo);
     if (resolvedRo === layout.vaultDir || resolvedRo.startsWith(`${layout.vaultDir}/`)) {
-      throw new WorkerSandboxSecurityError('Cannot mount worker vault directory inside sandbox.', 'VAULT_MOUNT_FORBIDDEN', 403);
+      throw new WorkerSandboxSecurityError(
+        'Cannot mount worker vault directory inside sandbox.',
+        'VAULT_MOUNT_FORBIDDEN',
+        403,
+      );
     }
     if (existsSync(resolvedRo)) {
       args.push('--ro-bind', resolvedRo, resolvedRo);
@@ -255,21 +259,45 @@ export function buildWorkerBwrapArgs(
     : `/usr/local/bin:/usr/bin:/bin:${execDir}`;
 
   args.push(
-    '--proc', '/proc',
-    '--dev', '/dev',
-    '--tmpfs', '/tmp',
-    '--bind', layout.workDir, '/workspace',
-    '--bind', layout.socketDir, '/run/lot',
-    '--chdir', '/workspace',
+    '--proc',
+    '/proc',
+    '--dev',
+    '/dev',
+    '--tmpfs',
+    '/tmp',
+    '--bind',
+    layout.workDir,
+    '/workspace',
+    '--bind',
+    layout.socketDir,
+    '/run/lot',
+    '--chdir',
+    '/workspace',
     '--clearenv',
-    '--setenv', 'HOME', '/workspace',
-    '--setenv', 'TMPDIR', '/tmp',
-    '--setenv', 'PATH', pathEnv,
-    '--setenv', 'ENBOX_WORKER_DID', layout.workerDid,
-    '--setenv', 'ENBOX_SLOT_INDEX', String(layout.slotIndex),
-    '--setenv', 'ENBOX_COORDINATOR_SOCKET', '/run/lot/coordinator.sock',
-    '--setenv', 'ENBOX_DWN_SOCKET', '/run/lot/dwn.sock',
-    '--setenv', 'ENBOX_CAPABILITY_SOCKET', '/run/lot/capability.sock',
+    '--setenv',
+    'HOME',
+    '/workspace',
+    '--setenv',
+    'TMPDIR',
+    '/tmp',
+    '--setenv',
+    'PATH',
+    pathEnv,
+    '--setenv',
+    'ENBOX_WORKER_DID',
+    layout.workerDid,
+    '--setenv',
+    'ENBOX_SLOT_INDEX',
+    String(layout.slotIndex),
+    '--setenv',
+    'ENBOX_COORDINATOR_SOCKET',
+    '/run/lot/coordinator.sock',
+    '--setenv',
+    'ENBOX_DWN_SOCKET',
+    '/run/lot/dwn.sock',
+    '--setenv',
+    'ENBOX_CAPABILITY_SOCKET',
+    '/run/lot/capability.sock',
   );
 
   if (options.ipcToken) {
@@ -376,7 +404,12 @@ function lotSlotKey(lotRootDir: string, slotIndex: number): string {
   return `${resolve(lotRootDir)}::${slotIndex}`;
 }
 
-function registerActiveLotChildPid(lotRootDir: string, slotIndex: number, pid: number | undefined, extraSet?: Set<number>): () => void {
+function registerActiveLotChildPid(
+  lotRootDir: string,
+  slotIndex: number,
+  pid: number | undefined,
+  extraSet?: Set<number>,
+): () => void {
   if (!pid || pid <= 0) return () => {};
   const key = lotSlotKey(lotRootDir, slotIndex);
   let set = globalActiveLotChildren.get(key);
@@ -537,13 +570,17 @@ export async function executeWorkerLotCommand(
     child.on('error', err => {
       clearTimeout(timer);
       cleanup();
-      rejectPromise(new WorkerSandboxSecurityError(`Sandbox process failed to start: ${err.message}`, 'SANDBOX_EXEC_ERROR', 500));
+      rejectPromise(
+        new WorkerSandboxSecurityError(`Sandbox process failed to start: ${err.message}`, 'SANDBOX_EXEC_ERROR', 500),
+      );
     });
     child.on('close', code => {
       clearTimeout(timer);
       cleanup();
       if (timedOut) {
-        rejectPromise(new WorkerSandboxSecurityError(`Worker lot command timed out after ${timeoutMs}ms.`, 'SANDBOX_TIMEOUT', 408));
+        rejectPromise(
+          new WorkerSandboxSecurityError(`Worker lot command timed out after ${timeoutMs}ms.`, 'SANDBOX_TIMEOUT', 408),
+        );
         return;
       }
       if (outputOverflow) {

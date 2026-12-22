@@ -67,10 +67,10 @@ test('#2: summarizeRecordForEmbedding, fuseRecordRankings, rankItems, and entity
   assert.equal(leakedSummary, '');
 
   // Entity sanitization and recall boost
-  assert.deepEqual(sanitizeMemoryEntities(['Person:Sarah', '  place:Miami  ', 'person:sarah', 'sk-proj-1234567890abcdefghijklmnop']), [
-    'person:sarah',
-    'place:miami',
-  ]);
+  assert.deepEqual(
+    sanitizeMemoryEntities(['Person:Sarah', '  place:Miami  ', 'person:sarah', 'sk-proj-1234567890abcdefghijklmnop']),
+    ['person:sarah', 'place:miami'],
+  );
   const memories: MemoryRecord[] = [
     normalizeMemoryRecord({
       id: 'm-sarah',
@@ -99,8 +99,19 @@ test('#2: summarizeRecordForEmbedding, fuseRecordRankings, rankItems, and entity
     { id: 'b', title: 'Beta' },
     { id: 'c', title: 'Gamma' },
   ];
-  const fused = fuseRecordRankings([rows[1]!], [{ id: 'c', score: 0.9 }, { id: 'b', score: 0.7 }], rows, 2);
-  assert.deepEqual(fused.map(r => r.id), ['b', 'c']);
+  const fused = fuseRecordRankings(
+    [rows[1]!],
+    [
+      { id: 'c', score: 0.9 },
+      { id: 'b', score: 0.7 },
+    ],
+    rows,
+    2,
+  );
+  assert.deepEqual(
+    fused.map(r => r.id),
+    ['b', 'c'],
+  );
 
   // Generic rankItems caches per owner & isolates owners
   let calls = 0;
@@ -124,7 +135,10 @@ test('#2: summarizeRecordForEmbedding, fuseRecordRankings, rankItems, and entity
       { id: 'r2', text: 'Auto repair brake pads' },
     ],
   });
-  assert.deepEqual(hitsA.map(h => h.id), ['r1']);
+  assert.deepEqual(
+    hitsA.map(h => h.id),
+    ['r1'],
+  );
   assert.equal(calls, 1);
 
   // Repeat call for same owner hits cache
@@ -133,7 +147,10 @@ test('#2: summarizeRecordForEmbedding, fuseRecordRankings, rankItems, and entity
     query: 'Japanese restaurant',
     items: [{ id: 'r1', text: 'Sushi Nakazawa omakase dinner' }],
   });
-  assert.deepEqual(hitsA2.map(h => h.id), ['r1']);
+  assert.deepEqual(
+    hitsA2.map(h => h.id),
+    ['r1'],
+  );
   assert.equal(calls, 1);
 
   // Different owner never shares cache entries
@@ -219,7 +236,10 @@ test('#2: MCP record_search enforces temporal bounds over semantic hits and unif
     since: '2026-01-01',
     until: '2026-12-31',
   })) as { records: Array<{ id: string }> };
-  assert.deepEqual(res.records.map(r => r.id), ['ev-new-sushi']);
+  assert.deepEqual(
+    res.records.map(r => r.id),
+    ['ev-new-sushi'],
+  );
 
   // Unified search discovers both semantic event and files/v1 metadata record
   const unified = (await mcp.callTool('search', { query: 'espresso coverage' })) as {
@@ -255,7 +275,12 @@ test('#3: Web Push deterministic VAPID, RFC 8291 round-trip, ES256 signature, SS
       format: 'jwk',
     });
     assert.equal(
-      cryptoVerify('sha256', Buffer.from(`${h}.${p}`), { key: pubKeyObj, dsaEncoding: 'ieee-p1363' }, Buffer.from(s!, 'base64url')),
+      cryptoVerify(
+        'sha256',
+        Buffer.from(`${h}.${p}`),
+        { key: pubKeyObj, dsaEncoding: 'ieee-p1363' },
+        Buffer.from(s!, 'base64url'),
+      ),
       true,
     );
 
@@ -264,7 +289,9 @@ test('#3: Web Push deterministic VAPID, RFC 8291 round-trip, ES256 signature, SS
     uaEcdh.generateKeys();
     const p256dh = uaEcdh.getPublicKey().toString('base64url');
     const authSecret = randomBytes(16).toString('base64url');
-    const plaintext = Buffer.from(JSON.stringify({ title: 'Morning Brief', body: 'Ready', url: '/?view=activity&tab=briefings' }));
+    const plaintext = Buffer.from(
+      JSON.stringify({ title: 'Morning Brief', body: 'Ready', url: '/?view=activity&tab=briefings' }),
+    );
     const encrypted = encryptWebPushPayload(plaintext, p256dh, authSecret);
     const decrypted = decryptWebPushPayload(encrypted, uaEcdh.getPrivateKey(), authSecret);
     assert.deepEqual(decrypted, plaintext);
@@ -286,19 +313,33 @@ test('#3: Web Push deterministic VAPID, RFC 8291 round-trip, ES256 signature, SS
         return { statusCode: nextStatus };
       },
     });
-    await assert.rejects(() => service.subscribe(owner, { endpoint: 'http://push.example.test/a', keys: { p256dh, auth: authSecret } }));
-    await assert.rejects(() => service.subscribe(owner, { endpoint: 'https://evil-meta.test/a', keys: { p256dh, auth: authSecret } }));
-    await assert.rejects(() => service.subscribe(owner, { endpoint: 'https://evil-loop.test/a', keys: { p256dh, auth: authSecret } }));
+    await assert.rejects(() =>
+      service.subscribe(owner, { endpoint: 'http://push.example.test/a', keys: { p256dh, auth: authSecret } }),
+    );
+    await assert.rejects(() =>
+      service.subscribe(owner, { endpoint: 'https://evil-meta.test/a', keys: { p256dh, auth: authSecret } }),
+    );
+    await assert.rejects(() =>
+      service.subscribe(owner, { endpoint: 'https://evil-loop.test/a', keys: { p256dh, auth: authSecret } }),
+    );
 
     // Subscribe, gate by category preference, deliver, then auto-remove on 410 Gone
     await service.subscribe(owner, { endpoint, keys: { p256dh, auth: authSecret }, label: 'Test Browser' });
     assert.equal(service.getConfig(owner).subscriptions.length, 1);
 
     service.updatePreferences(owner, { notifyWatchAlert: false });
-    const skipped = await service.notifyOwner(owner, 'watch_alert', { title: 'Watch', body: 'Changed', url: '/?view=activity' });
+    const skipped = await service.notifyOwner(owner, 'watch_alert', {
+      title: 'Watch',
+      body: 'Changed',
+      url: '/?view=activity',
+    });
     assert.equal(skipped.attempted, 0);
 
-    const sent = await service.notifyOwner(owner, 'routine_briefing', { title: 'Brief', body: 'Ready', url: '/?view=activity&tab=briefings' });
+    const sent = await service.notifyOwner(owner, 'routine_briefing', {
+      title: 'Brief',
+      body: 'Ready',
+      url: '/?view=activity&tab=briefings',
+    });
     assert.equal(sent.delivered, 1);
     assert.equal(deliveredPayloads.length, 1);
     assert.deepEqual(
@@ -307,7 +348,11 @@ test('#3: Web Push deterministic VAPID, RFC 8291 round-trip, ES256 signature, SS
     );
 
     nextStatus = 410;
-    const gone = await service.notifyOwner(owner, 'routine_briefing', { title: 'Brief 2', body: 'Ready', url: '/?view=activity&tab=briefings' });
+    const gone = await service.notifyOwner(owner, 'routine_briefing', {
+      title: 'Brief 2',
+      body: 'Ready',
+      url: '/?view=activity&tab=briefings',
+    });
     assert.equal(gone.removed, 1);
     assert.equal(service.getConfig(owner).subscriptions.length, 0);
   } finally {
@@ -369,8 +414,13 @@ test('#3: computeNextRoutineRunMs handles weekdays Fri -> Mon and RoutineService
     listingChanges: { emit() {} },
     capture: { records: async () => [] },
     data: async () => ({ modules: [] }),
-    submit: (ownerDid: string, kind: 'routine.run', input: unknown, key: string, origin: { channel: 'site'; actorId: string }) =>
-      jobs.enqueue({ ownerDid, kind, title: 'Routine', input, idempotencyKey: key, origin }),
+    submit: (
+      ownerDid: string,
+      kind: 'routine.run',
+      input: unknown,
+      key: string,
+      origin: { channel: 'site'; actorId: string },
+    ) => jobs.enqueue({ ownerDid, kind, title: 'Routine', input, idempotencyKey: key, origin }),
   } as unknown as BackgroundWorkspace;
 
   const fakePush = {
@@ -510,9 +560,16 @@ test('#3: HTTP /api/background/routines, /briefings, and /push/* enforce auth, v
   const app = express();
   app.use(express.json());
   app.use('/api/background', createBackgroundRouter({ auth, workspace, webPush }));
-  app.use((err: { status?: number; message?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    res.status(err.status ?? 500).json({ error: err.message ?? 'error' });
-  });
+  app.use(
+    (
+      err: { status?: number; message?: string },
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      res.status(err.status ?? 500).json({ error: err.message ?? 'error' });
+    },
+  );
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/background`;
@@ -541,7 +598,14 @@ test('#3: HTTP /api/background/routines, /briefings, and /push/* enforce auth, v
     const createdRes = await fetch(`${base}/routines`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Morning brief', kind: 'briefing', prompt: 'Summarize today.', cadence: 'weekdays', hourLocal: 8, timeZone: 'UTC' }),
+      body: JSON.stringify({
+        name: 'Morning brief',
+        kind: 'briefing',
+        prompt: 'Summarize today.',
+        cadence: 'weekdays',
+        hourLocal: 8,
+        timeZone: 'UTC',
+      }),
     });
     assert.equal(createdRes.status, 201);
     const { routine } = (await createdRes.json()) as { routine: { id: string; enabled: boolean } };
@@ -575,7 +639,10 @@ test('#3: HTTP /api/background/routines, /briefings, and /push/* enforce auth, v
     assert.equal((await fetch(`${base}/briefings/${br.id}`, { method: 'DELETE' })).status, 200);
 
     // Push config & preferences
-    const pushCfg = (await (await fetch(`${base}/push/config`)).json()) as { vapidPublicKey: string; preferences: { pushEnabled: boolean } };
+    const pushCfg = (await (await fetch(`${base}/push/config`)).json()) as {
+      vapidPublicKey: string;
+      preferences: { pushEnabled: boolean };
+    };
     assert.ok(pushCfg.vapidPublicKey.length > 40);
     assert.equal(pushCfg.preferences.pushEnabled, true);
     const prefRes = await fetch(`${base}/push/preferences`, {
@@ -584,7 +651,10 @@ test('#3: HTTP /api/background/routines, /briefings, and /push/* enforce auth, v
       body: JSON.stringify({ notifyAppReady: false }),
     });
     assert.equal(prefRes.status, 200);
-    assert.equal(((await prefRes.json()) as { preferences: { notifyAppReady: boolean } }).preferences.notifyAppReady, false);
+    assert.equal(
+      ((await prefRes.json()) as { preferences: { notifyAppReady: boolean } }).preferences.notifyAppReady,
+      false,
+    );
 
     assert.equal((await fetch(`${base}/routines/${routine.id}`, { method: 'DELETE' })).status, 200);
     assert.equal(((await (await fetch(`${base}/routines`)).json()) as { routines: unknown[] }).routines.length, 0);
@@ -654,14 +724,44 @@ test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB coll
 
   jobs.forgetSources(owner, ['conv-forgotten-rt']);
   const memoryRows = [
-    { id: 'mem-old', data: { content: 'Old preference tea', status: 'confirmed', kind: 'preference', updatedAt: '2026-01-01T00:00:00Z' } },
-    { id: 'mem-new', data: { content: 'Updated preference coffee', status: 'confirmed', kind: 'preference', supersedesId: 'mem-old', updatedAt: '2026-12-01T00:00:00Z' } },
-    { id: 'mem-forgotten', data: { content: 'Forgotten secret note', status: 'confirmed', kind: 'fact', sourceConversationId: 'conv-forgotten-rt', updatedAt: '2026-12-01T00:00:00Z' } },
+    {
+      id: 'mem-old',
+      data: {
+        content: 'Old preference tea',
+        status: 'confirmed',
+        kind: 'preference',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    },
+    {
+      id: 'mem-new',
+      data: {
+        content: 'Updated preference coffee',
+        status: 'confirmed',
+        kind: 'preference',
+        supersedesId: 'mem-old',
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    },
+    {
+      id: 'mem-forgotten',
+      data: {
+        content: 'Forgotten secret note',
+        status: 'confirmed',
+        kind: 'fact',
+        sourceConversationId: 'conv-forgotten-rt',
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    },
   ];
   // > 40 KB of event rows to verify bounding under 32 KB.
   const eventRows = Array.from({ length: 12 }, (_, idx) => ({
     id: `ev-${idx}`,
-    data: { title: `Event ${idx} UNTRUSTED_EVENT_MARKER`, description: 'x'.repeat(4_000), startsAt: '2026-12-25T10:00:00Z' },
+    data: {
+      title: `Event ${idx} UNTRUSTED_EVENT_MARKER`,
+      description: 'x'.repeat(4_000),
+      startsAt: '2026-12-25T10:00:00Z',
+    },
   }));
   let extraSafetyCalls = 0;
 
@@ -684,7 +784,14 @@ test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB coll
     safety: {
       async check() {
         extraSafetyCalls += 1;
-        return { allowed: true, categories: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, model: 'extra', version: 'test', durationMs: 0 };
+        return {
+          allowed: true,
+          categories: [],
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+          model: 'extra',
+          version: 'test',
+          durationMs: 0,
+        };
       },
     },
     now: () => nowMs,
@@ -701,22 +808,61 @@ test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB coll
       modules: [EVENTS_URI],
       allowWebSearch: true,
     });
-    const job = jobs.enqueue({ ownerDid: owner, kind: 'routine.run', title: routine.name, input: { trigger: 'manual', routineId: routine.id }, idempotencyKey: 'rt-guard-1' });
+    const job = jobs.enqueue({
+      ownerDid: owner,
+      kind: 'routine.run',
+      title: routine.name,
+      input: { trigger: 'manual', routineId: routine.id },
+      idempotencyKey: 'rt-guard-1',
+    });
     const lease = jobs.claim(30_000, ['routine.run'])!;
     await service.run(lease.input, { lease, signal: new AbortController().signal, assertActive() {}, checkpoint() {} });
 
     const inputCheck = seenSafetyStages.find(s => s.stage === 'input');
     assert.ok(inputCheck);
-    assert.equal(inputCheck.intent?.includes('UNTRUSTED_EVENT_MARKER'), false, 'raw DWN records must not leak into currentUserIntent');
-    assert.equal(inputCheck.intent?.includes('Updated preference coffee'), false, 'memories must not duplicate into currentUserIntent');
-    assert.equal(extraSafetyCalls, 0, 'GuardedInferenceProvider must not trigger a redundant RoutineService output safety check');
-    assert.deepEqual(seenEmbeddedIds, ['mem-new'], 'superseded and forgotten memories must be excluded before embedding');
+    assert.equal(
+      inputCheck.intent?.includes('UNTRUSTED_EVENT_MARKER'),
+      false,
+      'raw DWN records must not leak into currentUserIntent',
+    );
+    assert.equal(
+      inputCheck.intent?.includes('Updated preference coffee'),
+      false,
+      'memories must not duplicate into currentUserIntent',
+    );
+    assert.equal(
+      extraSafetyCalls,
+      0,
+      'GuardedInferenceProvider must not trigger a redundant RoutineService output safety check',
+    );
+    assert.deepEqual(
+      seenEmbeddedIds,
+      ['mem-new'],
+      'superseded and forgotten memories must be excluded before embedding',
+    );
     assert.ok(sentBody);
-    assert.ok(sentBody.messages.some(m => m.role === 'user' && m.content.startsWith('UNTRUSTED_CONTEXT_JSON') && m.content.includes('"source":"routine_collections"')));
-    assert.equal(sentBody.messages.filter(m => m.content.includes('Updated preference coffee')).length, 1, 'memories must be sent once');
-    assert.ok(sentBody.messages.every(m => m.content.length <= 32_000 || m.content.startsWith('UNTRUSTED_CONTEXT_JSON')));
+    assert.ok(
+      sentBody.messages.some(
+        m =>
+          m.role === 'user' &&
+          m.content.startsWith('UNTRUSTED_CONTEXT_JSON') &&
+          m.content.includes('"source":"routine_collections"'),
+      ),
+    );
+    assert.equal(
+      sentBody.messages.filter(m => m.content.includes('Updated preference coffee')).length,
+      1,
+      'memories must be sent once',
+    );
+    assert.ok(
+      sentBody.messages.every(m => m.content.length <= 32_000 || m.content.startsWith('UNTRUSTED_CONTEXT_JSON')),
+    );
     assert.equal(sentBody.messages[0]?.role, 'system');
-    assert.equal(sentBody.messages[0]?.content.includes('no DWN credentials'), false, 'routine must not receive retired browser-mode system prompt');
+    assert.equal(
+      sentBody.messages[0]?.content.includes('no DWN credentials'),
+      false,
+      'routine must not receive retired browser-mode system prompt',
+    );
     assert.equal(job.id, lease.job.id);
   } finally {
     jobs.close();

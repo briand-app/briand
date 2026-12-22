@@ -16,13 +16,21 @@ import { withApprovalReason } from './wallet-approval';
 import { watchChanges } from './change-stream';
 
 /** A record type, and the types stored beneath each of its records. */
-interface Level { detail: ProtocolDetail; path: string; children: Level[] }
+interface Level {
+  detail: ProtocolDetail;
+  path: string;
+  children: Level[];
+}
 type Row = { id: string; contextId?: string; updatedAt?: string; createdAt?: string; data: unknown };
 type Page = { records: Row[]; nextCursor?: string };
 
-const browsable = (detail: ProtocolDetail) => new Set(detail.paths.filter(path => path.supported && !path.role).map(path => path.path));
+const browsable = (detail: ProtocolDetail) =>
+  new Set(detail.paths.filter(path => path.supported && !path.role).map(path => path.path));
 function nested(detail: ProtocolDetail, path: string, own: Set<string>): Level {
-  const children = [...own].filter(child => { const parent = appPathParent(detail, child); return parent?.module === detail.protocol && parent.path === path; });
+  const children = [...own].filter(child => {
+    const parent = appPathParent(detail, child);
+    return parent?.module === detail.protocol && parent.path === path;
+  });
   return { detail, path, children: children.map(child => nested(detail, child, own)) };
 }
 
@@ -39,7 +47,8 @@ async function recordTree(detail: ProtocolDetail): Promise<Level[]> {
     if (parent?.module === detail.protocol && own.has(parent.path)) continue;
     let level: Level | undefined = nested(detail, path, own);
     for (let hops = 0; parent && level && hops < 4; hops++) {
-      const owner: ProtocolDetail = parent.module === detail.protocol ? detail : await browserProtocols.describe(parent.module);
+      const owner: ProtocolDetail =
+        parent.module === detail.protocol ? detail : await browserProtocols.describe(parent.module);
       level = browsable(owner).has(parent.path) ? { detail: owner, path: parent.path, children: [level] } : undefined;
       parent = appPathParent(owner, parent.path);
     }
@@ -54,11 +63,37 @@ function collectLevelProtocols(level: Level, acc = new Set<string>()): string[] 
   return [...acc];
 }
 
-function Collection({ level, owner, parentContextId, openGroups = false, targetDetail, focusedRecordId, focusedRecordPath, focusedRecordParent, onFocusedRecordResolved, onAuthorized, onOpenModule, onEditModule }: { level: Level; owner: string; parentContextId?: string; openGroups?: boolean; targetDetail?: ProtocolDetail; focusedRecordId?: string; focusedRecordPath?: string; focusedRecordParent?: string; onFocusedRecordResolved?(found: boolean): void; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
+function Collection({
+  level,
+  owner,
+  parentContextId,
+  openGroups = false,
+  targetDetail,
+  focusedRecordId,
+  focusedRecordPath,
+  focusedRecordParent,
+  onFocusedRecordResolved,
+  onAuthorized,
+  onOpenModule,
+  onEditModule,
+}: {
+  level: Level;
+  owner: string;
+  parentContextId?: string;
+  openGroups?: boolean;
+  targetDetail?: ProtocolDetail;
+  focusedRecordId?: string;
+  focusedRecordPath?: string;
+  focusedRecordParent?: string;
+  onFocusedRecordResolved?(found: boolean): void;
+  onAuthorized?(): void;
+  onOpenModule?(protocol: string): void;
+  onEditModule?(id?: string): void;
+}) {
   const { detail, path } = level;
   const connection = useBackgroundConnection();
   const [local, setLocal] = useState(detail.authorized);
-  const hasAccess = local || connection.owner === owner && connection.modules.includes(detail.protocol);
+  const hasAccess = local || (connection.owner === owner && connection.modules.includes(detail.protocol));
   const [denied, setDenied] = useState(false);
   const [error, setError] = useState('');
   const [page, setPage] = useState<Page>();
@@ -68,9 +103,8 @@ function Collection({ level, owner, parentContextId, openGroups = false, targetD
   const label = typeLabel(path);
   const foreignParent = Boolean(targetDetail && targetDetail.protocol !== detail.protocol);
   const matchesTargetPath = !focusedRecordPath || focusedRecordPath === path;
-  const targetRecordMatch = focusedRecordId && matchesTargetPath
-    ? page?.records.find(row => row.id === focusedRecordId)
-    : undefined;
+  const targetRecordMatch =
+    focusedRecordId && matchesTargetPath ? page?.records.find(row => row.id === focusedRecordId) : undefined;
 
   // Auto-advance pages (bounded to 10 pages) when a deep-linked record isn't on page 1 yet.
   useEffect(() => {
@@ -100,7 +134,12 @@ function Collection({ level, owner, parentContextId, openGroups = false, targetD
           const records: Row[] = [];
           let cursor: string | undefined;
           for (let i = 0; i < pages; i++) {
-            const next = await browserProtocols.records(detail.id, { path, limit: 100, ...(parentContextId ? { parentContextId } : {}), ...(cursor ? { cursor } : {}) });
+            const next = await browserProtocols.records(detail.id, {
+              path,
+              limit: 100,
+              ...(parentContextId ? { parentContextId } : {}),
+              ...(cursor ? { cursor } : {}),
+            });
             if (!active) return;
             records.push(...next.records);
             cursor = next.nextCursor;
@@ -112,11 +151,17 @@ function Collection({ level, owner, parentContextId, openGroups = false, targetD
           if (parentContextId) query.set('parentContextId', parentContextId);
           result = await backgroundApi<Page>('/records?' + query.toString());
         }
-        if (active) { setPage(result); setError(''); }
+        if (active) {
+          setPage(result);
+          setError('');
+        }
       } catch (problem) {
         if (!active) return;
         setPage(undefined);
-        if ([401, 403].includes(Number((problem as { status?: number })?.status))) { setDenied(true); return; }
+        if ([401, 403].includes(Number((problem as { status?: number })?.status))) {
+          setDenied(true);
+          return;
+        }
         setError(errorText(problem));
       }
     };
@@ -126,13 +171,21 @@ function Collection({ level, owner, parentContextId, openGroups = false, targetD
     // the user comes back to the tab (another app may have changed the collection).
     let hiddenAt = 0;
     const visible = () => {
-      if (document.hidden) { hiddenAt = Date.now(); return; }
+      if (document.hidden) {
+        hiddenAt = Date.now();
+        return;
+      }
       if (hiddenAt && Date.now() - hiddenAt > 30_000) void load();
       hiddenAt = 0;
     };
     const unwatch = watchChanges(owner, 'receipts', () => void load());
     document.addEventListener('visibilitychange', visible);
-    return () => { active = false; clearTimeout(first); unwatch(); document.removeEventListener('visibilitychange', visible); };
+    return () => {
+      active = false;
+      clearTimeout(first);
+      unwatch();
+      document.removeEventListener('visibilitychange', visible);
+    };
   }, [local, hasAccess, denied, detail.id, detail.protocol, path, parentContextId, pages, attempt, owner]);
 
   useEffect(() => {
@@ -140,46 +193,118 @@ function Collection({ level, owner, parentContextId, openGroups = false, targetD
   }, [detail.authorized, detail.protocol]);
 
   async function authorize() {
-    setApproving(true); setError('');
+    setApproving(true);
+    setError('');
     try {
       const uris = collectLevelProtocols(level);
-      await withApprovalReason({ purpose: `Show your ${detail.label} records here in Data.` }, () => browserBackground.authorize(uris, true, 'read'));
+      await withApprovalReason({ purpose: `Show your ${detail.label} records here in Data.` }, () =>
+        browserBackground.authorize(uris, true, 'read'),
+      );
       setLocal((await browserProtocols.describe(detail.id)).authorized);
-      setDenied(false); setAttempt(value => value + 1);
+      setDenied(false);
+      setAttempt(value => value + 1);
       onAuthorized?.();
-    } catch (problem) { setError(errorText(problem)); }
-    finally { setApproving(false); }
+    } catch (problem) {
+      setError(errorText(problem));
+    } finally {
+      setApproving(false);
+    }
   }
-  if (!hasAccess || denied) return <div className="background-empty data-access">
-    <h3>{foreignParent ? `Start with ${detail.label} first` : `Allow access to ${detail.label}`}</h3>
-    <p>{foreignParent
-      ? `${targetDetail!.label} records live under a ${label.toLowerCase()} in ${detail.label}. Choose or create a ${label.toLowerCase()} in ${detail.label}, or allow reading both collections together.`
-      : detail.installed === true
-        ? `${detail.label} is installed on your Enbox Node. Allow access so Briand can display your saved records here.`
-        : `Your wallet needs to let Briand read ${detail.label} before these records can be shown.`}</p>
-    <div className="review-actions">
-      {foreignParent && onOpenModule && <button type="button" className="button secondary" onClick={() => onOpenModule(detail.protocol)}>Open {detail.label}</button>}
-      <button className="button primary" disabled={approving} onClick={() => void authorize()}>{foreignParent ? `Allow ${detail.label} and ${targetDetail!.label}` : 'Allow reading'}</button>
+  if (!hasAccess || denied)
+    return (
+      <div className="background-empty data-access">
+        <h3>{foreignParent ? `Start with ${detail.label} first` : `Allow access to ${detail.label}`}</h3>
+        <p>
+          {foreignParent
+            ? `${targetDetail!.label} records live under a ${label.toLowerCase()} in ${detail.label}. Choose or create a ${label.toLowerCase()} in ${detail.label}, or allow reading both collections together.`
+            : detail.installed === true
+              ? `${detail.label} is installed on your Enbox Node. Allow access so Briand can display your saved records here.`
+              : `Your wallet needs to let Briand read ${detail.label} before these records can be shown.`}
+        </p>
+        <div className="review-actions">
+          {foreignParent && onOpenModule && (
+            <button type="button" className="button secondary" onClick={() => onOpenModule(detail.protocol)}>
+              Open {detail.label}
+            </button>
+          )}
+          <button className="button primary" disabled={approving} onClick={() => void authorize()}>
+            {foreignParent ? `Allow ${detail.label} and ${targetDetail!.label}` : 'Allow reading'}
+          </button>
+        </div>
+        {error && (
+          <p className="background-error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    );
+  if (error)
+    return (
+      <p className="background-error" role="alert">
+        {error}{' '}
+        <button className="text-button" onClick={() => setAttempt(value => value + 1)}>
+          Retry
+        </button>
+      </p>
+    );
+  if (!page)
+    return (
+      <p className="record-note" role="status">
+        <LoaderCircle className="spin" size={14} /> Loading {plural(label).toLowerCase()}…
+      </p>
+    );
+  if (!page.records.length)
+    return parentContextId ? (
+      <p className="record-note">No {plural(label).toLowerCase()} yet.</p>
+    ) : (
+      <div className="background-empty data-access">
+        <h3>No {plural(label).toLowerCase()} yet</h3>
+        <p>
+          {foreignParent
+            ? `Add a ${label.toLowerCase()} in ${detail.label} first, then attach ${targetDetail!.label.toLowerCase()} records beneath it.`
+            : 'Ask Briand to save something here, or use Edit records.'}
+        </p>
+        {foreignParent && (onOpenModule || onEditModule) && (
+          <div className="review-actions">
+            {onOpenModule && (
+              <button type="button" className="button secondary" onClick={() => onOpenModule(detail.protocol)}>
+                Open {detail.label}
+              </button>
+            )}
+            {onEditModule && (
+              <button type="button" className="button primary" onClick={() => onEditModule(detail.id)}>
+                Create {label.toLowerCase()} in {detail.label}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  return (
+    <div className="record-list">
+      {page.records.map(row => (
+        <RecordCard
+          key={row.id}
+          level={level}
+          row={row}
+          owner={owner}
+          defaultOpen={openGroups}
+          focusedRecordId={focusedRecordId}
+          focusedRecordPath={focusedRecordPath}
+          focusedRecordParent={focusedRecordParent}
+          onFocusedRecordResolved={onFocusedRecordResolved}
+          onAuthorized={onAuthorized}
+          onOpenModule={onOpenModule}
+          onEditModule={onEditModule}
+        />
+      ))}
+      {page.nextCursor && (
+        <button className="text-button" onClick={() => setPages(count => count + 1)}>
+          Show more
+        </button>
+      )}
     </div>
-    {error && <p className="background-error" role="alert">{error}</p>}
-  </div>;
-  if (error) return <p className="background-error" role="alert">{error} <button className="text-button" onClick={() => setAttempt(value => value + 1)}>Retry</button></p>;
-  if (!page) return <p className="record-note" role="status"><LoaderCircle className="spin" size={14}/> Loading {plural(label).toLowerCase()}…</p>;
-  if (!page.records.length) return parentContextId
-    ? <p className="record-note">No {plural(label).toLowerCase()} yet.</p>
-    : <div className="background-empty data-access"><h3>No {plural(label).toLowerCase()} yet</h3>
-      <p>{foreignParent
-        ? `Add a ${label.toLowerCase()} in ${detail.label} first, then attach ${targetDetail!.label.toLowerCase()} records beneath it.`
-        : 'Ask Briand to save something here, or use Edit records.'}</p>
-      {foreignParent && (onOpenModule || onEditModule) && <div className="review-actions">
-        {onOpenModule && <button type="button" className="button secondary" onClick={() => onOpenModule(detail.protocol)}>Open {detail.label}</button>}
-        {onEditModule && <button type="button" className="button primary" onClick={() => onEditModule(detail.id)}>Create {label.toLowerCase()} in {detail.label}</button>}
-      </div>}
-    </div>;
-  return <div className="record-list">
-    {page.records.map(row => <RecordCard key={row.id} level={level} row={row} owner={owner} defaultOpen={openGroups} focusedRecordId={focusedRecordId} focusedRecordPath={focusedRecordPath} focusedRecordParent={focusedRecordParent} onFocusedRecordResolved={onFocusedRecordResolved} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>)}
-    {page.nextCursor && <button className="text-button" onClick={() => setPages(count => count + 1)}>Show more</button>}
-  </div>;
+  );
 }
 
 type LinkedFileRef = { recordId: string; kind: 'files-v1' | 'attachment' };
@@ -191,9 +316,15 @@ function linkedFileRefs(data: unknown): LinkedFileRef[] {
   const inspect = (candidate: unknown) => {
     if (!isRecord(candidate) || !validAttachmentId(candidate.recordId)) return;
     let kind: 'files-v1' | 'attachment' | undefined;
-    if (candidate.moduleUri === FILES_PROTOCOL_URI && (candidate.modulePath === undefined || candidate.modulePath === 'file')) {
+    if (
+      candidate.moduleUri === FILES_PROTOCOL_URI &&
+      (candidate.modulePath === undefined || candidate.modulePath === 'file')
+    ) {
       kind = 'files-v1';
-    } else if (candidate.moduleUri === ATTACHMENT_PROTOCOL_URI && (candidate.modulePath === undefined || candidate.modulePath === 'attachment')) {
+    } else if (
+      candidate.moduleUri === ATTACHMENT_PROTOCOL_URI &&
+      (candidate.modulePath === undefined || candidate.modulePath === 'attachment')
+    ) {
       kind = 'attachment';
     }
     if (!kind) return;
@@ -202,7 +333,18 @@ function linkedFileRefs(data: unknown): LinkedFileRef[] {
     seen.add(key);
     refs.push({ recordId: candidate.recordId, kind });
   };
-  const fields = ['sources', 'files', 'attachments', 'photos', 'images', 'documents', 'receiptFile', 'documentFile', 'file', 'geometryFile'];
+  const fields = [
+    'sources',
+    'files',
+    'attachments',
+    'photos',
+    'images',
+    'documents',
+    'receiptFile',
+    'documentFile',
+    'file',
+    'geometryFile',
+  ];
   for (const field of fields) {
     const val = data[field];
     if (Array.isArray(val)) {
@@ -219,20 +361,29 @@ function linkedFileRefs(data: unknown): LinkedFileRef[] {
 }
 
 function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonly LinkedFileRef[] }) {
-  const [items, setItems] = useState<Array<{ recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean }>>([]);
+  const [items, setItems] = useState<
+    Array<{ recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean }>
+  >([]);
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
     const createdUrls: string[] = [];
     void (async () => {
       try {
-        const loaded: Array<{ recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean }> = [];
+        const loaded: Array<{
+          recordId: string;
+          filename: string;
+          mimeType: string;
+          url: string;
+          inlineImage: boolean;
+        }> = [];
         for (const ref of refs) {
           if (!active) break;
           try {
-            const file = ref.kind === 'files-v1'
-              ? await browserAttachments.readPortableFile(owner, ref.recordId, controller.signal)
-              : await browserAttachments.read(owner, ref.recordId, controller.signal);
+            const file =
+              ref.kind === 'files-v1'
+                ? await browserAttachments.readPortableFile(owner, ref.recordId, controller.signal)
+                : await browserAttachments.read(owner, ref.recordId, controller.signal);
             if (!active) break;
             const inlineImage = isSafeInlineImageMime(file.mimeType);
             // Non-raster files (PDF, SVG, HTML, binaries) use octet-stream blob URLs for download only (prevents stored XSS).
@@ -257,27 +408,59 @@ function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonl
   }, [owner, refs.map(r => `${r.kind}:${r.recordId}`).join(',')]);
 
   if (!items.length) return null;
-  return <div className="record-linked-media" aria-label="Linked files">
-    {items.map(item => (
-      <figure key={item.recordId} className="record-linked-item">
-        {item.inlineImage ? <img src={item.url} alt={item.filename} /> : null}
-        <figcaption>
-          <span>{item.filename}</span>
-          <a href={item.url} download={item.filename} rel="noopener noreferrer"><Download size={13}/>Download</a>
-        </figcaption>
-      </figure>
-    ))}
-  </div>;
+  return (
+    <div className="record-linked-media" aria-label="Linked files">
+      {items.map(item => (
+        <figure key={item.recordId} className="record-linked-item">
+          {item.inlineImage ? <img src={item.url} alt={item.filename} /> : null}
+          <figcaption>
+            <span>{item.filename}</span>
+            <a href={item.url} download={item.filename} rel="noopener noreferrer">
+              <Download size={13} />
+              Download
+            </a>
+          </figcaption>
+        </figure>
+      ))}
+    </div>
+  );
 }
 
-function RecordCard({ level, row, owner, defaultOpen, focusedRecordId, focusedRecordPath, focusedRecordParent, onFocusedRecordResolved, onAuthorized, onOpenModule, onEditModule }: { level: Level; row: Row; owner: string; defaultOpen: boolean; focusedRecordId?: string; focusedRecordPath?: string; focusedRecordParent?: string; onFocusedRecordResolved?(found: boolean): void; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
-  const isCited = Boolean(focusedRecordId && row.id === focusedRecordId && (!focusedRecordPath || focusedRecordPath === level.path));
+function RecordCard({
+  level,
+  row,
+  owner,
+  defaultOpen,
+  focusedRecordId,
+  focusedRecordPath,
+  focusedRecordParent,
+  onFocusedRecordResolved,
+  onAuthorized,
+  onOpenModule,
+  onEditModule,
+}: {
+  level: Level;
+  row: Row;
+  owner: string;
+  defaultOpen: boolean;
+  focusedRecordId?: string;
+  focusedRecordPath?: string;
+  focusedRecordParent?: string;
+  onFocusedRecordResolved?(found: boolean): void;
+  onAuthorized?(): void;
+  onOpenModule?(protocol: string): void;
+  onEditModule?(id?: string): void;
+}) {
+  const isCited = Boolean(
+    focusedRecordId && row.id === focusedRecordId && (!focusedRecordPath || focusedRecordPath === level.path),
+  );
   const isParentOfCited = Boolean(
     row.contextId &&
-    focusedRecordParent &&
-    (row.contextId === focusedRecordParent || focusedRecordParent.startsWith(`${row.contextId}/`)),
+      focusedRecordParent &&
+      (row.contextId === focusedRecordParent || focusedRecordParent.startsWith(`${row.contextId}/`)),
   );
-  const shouldOpenForCitation = isCited || isParentOfCited || Boolean(focusedRecordId && level.children.length > 0 && !focusedRecordParent);
+  const shouldOpenForCitation =
+    isCited || isParentOfCited || Boolean(focusedRecordId && level.children.length > 0 && !focusedRecordParent);
   const [open, setOpen] = useState(defaultOpen || shouldOpenForCitation);
   useEffect(() => {
     if (shouldOpenForCitation) setOpen(true);
@@ -295,37 +478,98 @@ function RecordCard({ level, row, owner, defaultOpen, focusedRecordId, focusedRe
   }, [isCited, row.id]);
   const schema = level.detail.paths.find(path => path.path === level.path)?.schema;
   const when = row.updatedAt ?? row.createdAt;
-  const title = recordTitle(row.data) ?? `${typeLabel(level.path)}${when ? ' from ' + new Date(when).toLocaleDateString() : ''}`;
+  const title =
+    recordTitle(row.data) ?? `${typeLabel(level.path)}${when ? ' from ' + new Date(when).toLocaleDateString() : ''}`;
   const facts = recordFacts(row.data, schema, { summary: true, limit: 4 });
   // The card's title already names the record, so its field isn't repeated below it.
   const fields = open ? recordFacts(row.data, schema).filter(fact => fact.value !== title) : [];
   const linkedRefs = open ? linkedFileRefs(row.data) : [];
-  return <article
-    className={'record-card' + (open ? ' is-open' : '') + (isCited ? ' is-cited' : '')}
-    data-record-id={row.id}
-    data-cited={isCited ? 'true' : undefined}
-    tabIndex={isCited ? -1 : undefined}
-  >
-    <button type="button" className="record-card-head" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-      <span className="record-card-title">
-        <strong>{title}</strong>
-        {facts.length > 0 && <span className="review-facts">{facts.map(fact => <span key={fact.key} title={fact.label}>{fact.value}</span>)}</span>}
-      </span>
-      <span className="record-card-meta">{when && timeAgo(when)}<ChevronRight size={15}/></span>
-    </button>
-    {open && <div className="record-card-body">
-      {linkedRefs.length > 0 && <LinkedAttachmentGallery owner={owner} refs={linkedRefs}/>}
-      {fields.length > 0 && <dl className="record-fields">{fields.map(fact => <div key={fact.key}><dt>{fact.label}</dt><dd>{fact.value}</dd></div>)}</dl>}
-      {row.contextId && level.children.map(child => <section key={child.detail.protocol + child.path} className="record-children">
-        <h4>{child.detail.protocol === level.detail.protocol ? plural(typeLabel(child.path)) : `${plural(typeLabel(child.path))} in ${child.detail.label}`}</h4>
-        <Collection level={child} owner={owner} parentContextId={row.contextId} focusedRecordId={focusedRecordId} focusedRecordPath={focusedRecordPath} focusedRecordParent={focusedRecordParent} onFocusedRecordResolved={onFocusedRecordResolved} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>
-      </section>)}
-    </div>}
-  </article>;
+  return (
+    <article
+      className={'record-card' + (open ? ' is-open' : '') + (isCited ? ' is-cited' : '')}
+      data-record-id={row.id}
+      data-cited={isCited ? 'true' : undefined}
+      tabIndex={isCited ? -1 : undefined}
+    >
+      <button type="button" className="record-card-head" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+        <span className="record-card-title">
+          <strong>{title}</strong>
+          {facts.length > 0 && (
+            <span className="review-facts">
+              {facts.map(fact => (
+                <span key={fact.key} title={fact.label}>
+                  {fact.value}
+                </span>
+              ))}
+            </span>
+          )}
+        </span>
+        <span className="record-card-meta">
+          {when && timeAgo(when)}
+          <ChevronRight size={15} />
+        </span>
+      </button>
+      {open && (
+        <div className="record-card-body">
+          {linkedRefs.length > 0 && <LinkedAttachmentGallery owner={owner} refs={linkedRefs} />}
+          {fields.length > 0 && (
+            <dl className="record-fields">
+              {fields.map(fact => (
+                <div key={fact.key}>
+                  <dt>{fact.label}</dt>
+                  <dd>{fact.value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {row.contextId &&
+            level.children.map(child => (
+              <section key={child.detail.protocol + child.path} className="record-children">
+                <h4>
+                  {child.detail.protocol === level.detail.protocol
+                    ? plural(typeLabel(child.path))
+                    : `${plural(typeLabel(child.path))} in ${child.detail.label}`}
+                </h4>
+                <Collection
+                  level={child}
+                  owner={owner}
+                  parentContextId={row.contextId}
+                  focusedRecordId={focusedRecordId}
+                  focusedRecordPath={focusedRecordPath}
+                  focusedRecordParent={focusedRecordParent}
+                  onFocusedRecordResolved={onFocusedRecordResolved}
+                  onAuthorized={onAuthorized}
+                  onOpenModule={onOpenModule}
+                  onEditModule={onEditModule}
+                />
+              </section>
+            ))}
+        </div>
+      )}
+    </article>
+  );
 }
 
 /** Every record in a module, organised the way the module nests them. */
-export default function DataRecords({ detail, owner, focusedRecordId, focusedRecordPath, focusedRecordParent, onAuthorized, onOpenModule, onEditModule }: { detail: ProtocolDetail; owner: string; focusedRecordId?: string; focusedRecordPath?: string; focusedRecordParent?: string; onAuthorized?(): void; onOpenModule?(protocol: string): void; onEditModule?(id?: string): void }) {
+export default function DataRecords({
+  detail,
+  owner,
+  focusedRecordId,
+  focusedRecordPath,
+  focusedRecordParent,
+  onAuthorized,
+  onOpenModule,
+  onEditModule,
+}: {
+  detail: ProtocolDetail;
+  owner: string;
+  focusedRecordId?: string;
+  focusedRecordPath?: string;
+  focusedRecordParent?: string;
+  onAuthorized?(): void;
+  onOpenModule?(protocol: string): void;
+  onEditModule?(id?: string): void;
+}) {
   const [roots, setRoots] = useState<Level[]>();
   const [error, setError] = useState('');
   const [citationState, setCitationState] = useState<'idle' | 'found' | 'missing'>('idle');
@@ -335,31 +579,74 @@ export default function DataRecords({ detail, owner, focusedRecordId, focusedRec
   }, [detail.protocol, focusedRecordId, focusedRecordPath, focusedRecordParent]);
   useEffect(() => {
     let active = true;
-    setRoots(undefined); setError('');
-    recordTree(detail).then(tree => { if (active) setRoots(tree); },
-      problem => { if (active) setError(errorText(problem)); });
-    return () => { active = false; };
+    setRoots(undefined);
+    setError('');
+    recordTree(detail).then(
+      tree => {
+        if (active) setRoots(tree);
+      },
+      problem => {
+        if (active) setError(errorText(problem));
+      },
+    );
+    return () => {
+      active = false;
+    };
   }, [detail]);
   const handleResolved = (found: boolean) => {
     setCitationState(prev => (found ? 'found' : prev === 'found' ? 'found' : 'missing'));
   };
-  if (error) return <p className="background-error" role="alert">{error}</p>;
-  if (!roots) return <p className="record-note" role="status"><LoaderCircle className="spin" size={14}/> Loading records…</p>;
-  if (!roots.length) return <p className="background-muted">These records need a dedicated editor. Use Edit records to inspect them.</p>;
-  return <div className="record-tree">
-    {focusedRecordId && citationState === 'missing' && (
-      <div className="inline-warning" role="status" data-testid="citation-unavailable">
-        <strong>This cited record is no longer available.</strong>
-        <p className="field-hint">It may have been deleted, belongs to a different collection, or requires wallet access.</p>
-      </div>
-    )}
-    {!parentSetup.hasOwnRoot && parentSetup.summary && <p className="background-muted">{parentSetup.summary}</p>}
-    {roots.map(root => {
-    const foreign = root.detail.protocol !== detail.protocol;
-    const heading = foreign ? `${detail.label} is organised by ${typeLabel(root.path).toLowerCase()} in ${root.detail.label}` : roots.length > 1 ? plural(typeLabel(root.path)) : '';
-    return <section key={root.detail.protocol + root.path} className="record-root">
-      {heading && <h4>{heading}</h4>}
-      <Collection level={root} owner={owner} openGroups={foreign} targetDetail={detail} focusedRecordId={focusedRecordId} focusedRecordPath={focusedRecordPath} focusedRecordParent={focusedRecordParent} onFocusedRecordResolved={handleResolved} onAuthorized={onAuthorized} onOpenModule={onOpenModule} onEditModule={onEditModule}/>
-    </section>;
-  })}</div>;
+  if (error)
+    return (
+      <p className="background-error" role="alert">
+        {error}
+      </p>
+    );
+  if (!roots)
+    return (
+      <p className="record-note" role="status">
+        <LoaderCircle className="spin" size={14} /> Loading records…
+      </p>
+    );
+  if (!roots.length)
+    return <p className="background-muted">These records need a dedicated editor. Use Edit records to inspect them.</p>;
+  return (
+    <div className="record-tree">
+      {focusedRecordId && citationState === 'missing' && (
+        <div className="inline-warning" role="status" data-testid="citation-unavailable">
+          <strong>This cited record is no longer available.</strong>
+          <p className="field-hint">
+            It may have been deleted, belongs to a different collection, or requires wallet access.
+          </p>
+        </div>
+      )}
+      {!parentSetup.hasOwnRoot && parentSetup.summary && <p className="background-muted">{parentSetup.summary}</p>}
+      {roots.map(root => {
+        const foreign = root.detail.protocol !== detail.protocol;
+        const heading = foreign
+          ? `${detail.label} is organised by ${typeLabel(root.path).toLowerCase()} in ${root.detail.label}`
+          : roots.length > 1
+            ? plural(typeLabel(root.path))
+            : '';
+        return (
+          <section key={root.detail.protocol + root.path} className="record-root">
+            {heading && <h4>{heading}</h4>}
+            <Collection
+              level={root}
+              owner={owner}
+              openGroups={foreign}
+              targetDetail={detail}
+              focusedRecordId={focusedRecordId}
+              focusedRecordPath={focusedRecordPath}
+              focusedRecordParent={focusedRecordParent}
+              onFocusedRecordResolved={handleResolved}
+              onAuthorized={onAuthorized}
+              onOpenModule={onOpenModule}
+              onEditModule={onEditModule}
+            />
+          </section>
+        );
+      })}
+    </div>
+  );
 }

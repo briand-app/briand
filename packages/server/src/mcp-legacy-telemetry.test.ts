@@ -128,7 +128,11 @@ test('PR3b: all 5 legacy routes map into 2 categories; spoofed headers stay real
 
   const app = createApp({
     origin: 'http://127.0.0.1:5173',
-    auth: new InferenceAuth({ managementVerifier: async () => true, audience: ['http://127.0.0.1:5173'], secure: false }),
+    auth: new InferenceAuth({
+      managementVerifier: async () => true,
+      audience: ['http://127.0.0.1:5173'],
+      secure: false,
+    }),
     oauthIssuer: issuer,
     syntheticSmokeActors: [synthOwner],
     telemetryHeartbeatMs: 0,
@@ -205,7 +209,9 @@ test('PR3b: all 5 legacy routes map into 2 categories; spoofed headers stay real
     const todayStartMs = Date.parse(`${todayUtc}T00:00:00.000Z`);
     recordFullDay(staging, todayStartMs);
 
-    const report = (app.locals.getLegacyMcpTelemetryReport as (opts: { days: number; nowMs: number }) => LegacyMcpTelemetryReport)({
+    const report = (
+      app.locals.getLegacyMcpTelemetryReport as (opts: { days: number; nowMs: number }) => LegacyMcpTelemetryReport
+    )({
       days: 1,
       nowMs: todayStartMs + DAY_MS + 60_000,
     });
@@ -276,17 +282,41 @@ test('PR3b: injected-clock coverage proves idle, synthetic-only, midnight rollov
     store.recordLegacyUrlUsage('real-today', 'mcp', 'real');
 
     const report = store.getLegacyTelemetryReport({ days: 7, nowMs: clockMs });
-    assert.equal(report.rows.some(r => r.dayUtc === '2026-11-08'), false, 'current UTC day excluded');
-    const byDay = (day: string) =>
-      report.rows.filter(r => r.dayUtc === day).map(r => [r.routeCategory, r.requests]);
+    assert.equal(
+      report.rows.some(r => r.dayUtc === '2026-11-08'),
+      false,
+      'current UTC day excluded',
+    );
+    const byDay = (day: string) => report.rows.filter(r => r.dayUtc === day).map(r => [r.routeCategory, r.requests]);
 
-    assert.deepEqual(byDay('2026-11-01'), [['legacy_connector_url', 0], ['presigned_authorize', 0]]);
-    assert.deepEqual(byDay('2026-11-02'), [['legacy_connector_url', 0], ['presigned_authorize', 0]]);
-    assert.deepEqual(byDay('2026-11-03'), [['legacy_connector_url', 0], ['presigned_authorize', 0]]);
-    assert.deepEqual(byDay('2026-11-04'), [['legacy_connector_url', null], ['presigned_authorize', null]]);
-    assert.deepEqual(byDay('2026-11-05'), [['legacy_connector_url', null], ['presigned_authorize', null]]);
-    assert.deepEqual(byDay('2026-11-06'), [['legacy_connector_url', null], ['presigned_authorize', null]]);
-    assert.deepEqual(byDay('2026-11-07'), [['legacy_connector_url', 0], ['presigned_authorize', 0]]);
+    assert.deepEqual(byDay('2026-11-01'), [
+      ['legacy_connector_url', 0],
+      ['presigned_authorize', 0],
+    ]);
+    assert.deepEqual(byDay('2026-11-02'), [
+      ['legacy_connector_url', 0],
+      ['presigned_authorize', 0],
+    ]);
+    assert.deepEqual(byDay('2026-11-03'), [
+      ['legacy_connector_url', 0],
+      ['presigned_authorize', 0],
+    ]);
+    assert.deepEqual(byDay('2026-11-04'), [
+      ['legacy_connector_url', null],
+      ['presigned_authorize', null],
+    ]);
+    assert.deepEqual(byDay('2026-11-05'), [
+      ['legacy_connector_url', null],
+      ['presigned_authorize', null],
+    ]);
+    assert.deepEqual(byDay('2026-11-06'), [
+      ['legacy_connector_url', null],
+      ['presigned_authorize', null],
+    ]);
+    assert.deepEqual(byDay('2026-11-07'), [
+      ['legacy_connector_url', 0],
+      ['presigned_authorize', 0],
+    ]);
     assert.equal(report.qualifyingConsecutiveDays, 1);
     assert.equal(report.retirementRecommended, false);
     assert.ok(LEGACY_TELEMETRY_MAX_GAP_MS > LEGACY_TELEMETRY_HEARTBEAT_MS);
@@ -304,7 +334,11 @@ test('PR3b: telemetry coverage and counts survive encrypted R2 snapshot backup a
     const key = req.url || '/';
     if (req.method === 'GET') {
       const hit = blobs.get(key);
-      if (!hit) { res.writeHead(404); res.end(); return; }
+      if (!hit) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       res.writeHead(200, { ETag: hit.etag });
       res.end(hit.data);
       return;
@@ -335,7 +369,9 @@ test('PR3b: telemetry coverage and counts survive encrypted R2 snapshot backup a
     const issuer = new OAuthIssuer({ dbPath, masterKey: TEST_MASTER_KEY });
     let clockMs = dayStartMs;
     const staging = new PersistentMcpStagingStore(issuer.db, () => clockMs, {
-      onStateDirty: () => { dirtyCount += 1; },
+      onStateDirty: () => {
+        dirtyCount += 1;
+      },
     });
     recordFullDay(staging, dayStartMs);
     clockMs = dayStartMs + 6 * 3_600_000;
@@ -345,8 +381,18 @@ test('PR3b: telemetry coverage and counts survive encrypted R2 snapshot backup a
     assert.ok(dirtyCount > 0, 'telemetry writes mark state dirty');
 
     const before = staging.getLegacyTelemetryReport({ days: 1, nowMs: nextDayNow });
-    await backupEncryptedStateDir({ dir, url: stateUrl, secretKey: TEST_MASTER_KEY, context: 'briand-gateway-state-v1' });
-    await restoreEncryptedStateDir({ dir: restoreDir, url: stateUrl, secretKey: TEST_MASTER_KEY, context: 'briand-gateway-state-v1' });
+    await backupEncryptedStateDir({
+      dir,
+      url: stateUrl,
+      secretKey: TEST_MASTER_KEY,
+      context: 'briand-gateway-state-v1',
+    });
+    await restoreEncryptedStateDir({
+      dir: restoreDir,
+      url: stateUrl,
+      secretKey: TEST_MASTER_KEY,
+      context: 'briand-gateway-state-v1',
+    });
 
     const restoredDb = new DatabaseSync(join(restoreDir, 'oauth.sqlite'));
     const restoredStaging = new PersistentMcpStagingStore(restoredDb, () => nextDayNow);

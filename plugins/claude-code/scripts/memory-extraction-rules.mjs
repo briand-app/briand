@@ -52,7 +52,11 @@ export function detectSecretLeak(text) {
 
 export function normalizeSlotKey(raw) {
   if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim().toLowerCase().replace(/[^a-z0-9:._-]+/g, '-').replace(/^-+|-+$/g, '');
+  const trimmed = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9:._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
   if (!trimmed || trimmed.length > 120) return undefined;
   return trimmed;
 }
@@ -140,13 +144,17 @@ export function extractUserTextFromTranscriptEntry(entry) {
     return undefined;
   }
   const topType = String(entry.type ?? '').toLowerCase();
-  if (topType === 'summary' || topType === 'system' || topType === 'assistant' || topType === 'tool' || topType === 'tool_result') {
+  if (
+    topType === 'summary' ||
+    topType === 'system' ||
+    topType === 'assistant' ||
+    topType === 'tool' ||
+    topType === 'tool_result'
+  ) {
     return undefined;
   }
   const nested =
-    entry.message && typeof entry.message === 'object' && !Array.isArray(entry.message)
-      ? entry.message
-      : undefined;
+    entry.message && typeof entry.message === 'object' && !Array.isArray(entry.message) ? entry.message : undefined;
   const nestedRole = nested && nested.role !== undefined ? String(nested.role).toLowerCase() : undefined;
   const topRole = entry.role !== undefined ? String(entry.role).toLowerCase() : undefined;
   if (nestedRole !== undefined) {
@@ -157,7 +165,7 @@ export function extractUserTextFromTranscriptEntry(entry) {
     return undefined;
   }
 
-  const content = nested ? nested.content : entry.content ?? entry.text;
+  const content = nested ? nested.content : (entry.content ?? entry.text);
   if (typeof content === 'string') {
     const trimmed = content.trim();
     return trimmed || undefined;
@@ -167,7 +175,13 @@ export function extractUserTextFromTranscriptEntry(entry) {
     for (const part of content) {
       if (typeof part === 'string') {
         if (part.trim()) parts.push(part.trim());
-      } else if (part && typeof part === 'object' && !Array.isArray(part) && part.type === 'text' && typeof part.text === 'string') {
+      } else if (
+        part &&
+        typeof part === 'object' &&
+        !Array.isArray(part) &&
+        part.type === 'text' &&
+        typeof part.text === 'string'
+      ) {
         if (part.text.trim()) parts.push(part.text.trim());
       }
     }
@@ -550,15 +564,16 @@ export function createJsonlUserLineScanner(maxUserTextBytes = 2 * 1024 * 1024) {
     if (kind === 'obj') {
       let role = 'skip';
       let owner;
-      if (!rejected && parent.kind === 'obj' && parent.expect === 'value' && parent.role === 'root' && parent.key === 'message') {
+      if (
+        !rejected &&
+        parent.kind === 'obj' &&
+        parent.expect === 'value' &&
+        parent.role === 'root' &&
+        parent.key === 'message'
+      ) {
         role = 'message';
         hasMessageObj = true;
-      } else if (
-        !rejected &&
-        parent.kind === 'arr' &&
-        parent.expect === 'valueOrEnd' &&
-        parent.role === 'content'
-      ) {
+      } else if (!rejected && parent.kind === 'arr' && parent.expect === 'valueOrEnd' && parent.role === 'content') {
         role = 'block';
         owner = parent.owner;
       }
@@ -720,11 +735,7 @@ export function createJsonlUserLineScanner(maxUserTextBytes = 2 * 1024 * 1024) {
     if (!isUser) {
       return { complete: true, userText: undefined, clipped: false };
     }
-    const parts = hasMessageObj
-      ? messageContentParts
-      : rootContentParts.length > 0
-        ? rootContentParts
-        : rootTextParts;
+    const parts = hasMessageObj ? messageContentParts : rootContentParts.length > 0 ? rootContentParts : rootTextParts;
     const joined = parts.join('\n').trim();
     return { complete: true, userText: joined || undefined, clipped };
   };

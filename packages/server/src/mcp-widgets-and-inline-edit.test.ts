@@ -20,16 +20,28 @@ import { SAVE_CARD_HTML } from './mcp/save-card.js';
 function createStubStore() {
   return {
     listMemories: async () => [],
-    saveMemory: async () => { throw new Error('unused'); },
+    saveMemory: async () => {
+      throw new Error('unused');
+    },
     listSessions: async () => [],
-    upsertSession: async () => { throw new Error('unused'); },
+    upsertSession: async () => {
+      throw new Error('unused');
+    },
   } as any;
 }
 
 test('MCP #5 widgets: tool metadata, 15-tool budget, intact text fallback, and compiled scripts with zero innerHTML', async () => {
   assert.equal(MEMORY_MCP_TOOLS.length, 15, 'keeps the exact 15-tool MCP budget');
-  assert.equal(UI_CARD_TOOLS.has('record_search'), false, 'record_search stays outside write UI_CARD_TOOLS so text JSON stays intact');
-  assert.equal(UI_CARD_TOOLS.has('memory_recall'), false, 'memory_recall stays outside write UI_CARD_TOOLS so text JSON stays intact');
+  assert.equal(
+    UI_CARD_TOOLS.has('record_search'),
+    false,
+    'record_search stays outside write UI_CARD_TOOLS so text JSON stays intact',
+  );
+  assert.equal(
+    UI_CARD_TOOLS.has('memory_recall'),
+    false,
+    'memory_recall stays outside write UI_CARD_TOOLS so text JSON stays intact',
+  );
 
   const recordTool = MEMORY_MCP_TOOLS.find(t => t.name === 'record_search') as any;
   const memoryTool = MEMORY_MCP_TOOLS.find(t => t.name === 'memory_recall') as any;
@@ -48,11 +60,20 @@ test('MCP #5 widgets: tool metadata, 15-tool budget, intact text fallback, and c
   assert.ok(memoryTool?._meta?.['openai/toolInvocation/invoking']);
 
   assert.equal(proposeTool?._meta?.ui?.resourceUri, undefined, 'memory_propose keeps no forced card template');
-  assert.deepEqual(proposeTool?._meta?.ui?.visibility, ['model', 'app'], 'memory_propose is callable from memory widget');
+  assert.deepEqual(
+    proposeTool?._meta?.ui?.visibility,
+    ['model', 'app'],
+    'memory_propose is callable from memory widget',
+  );
   assert.equal(proposeTool?._meta?.['openai/widgetAccessible'], true);
 
   // Full JSON text fallback stays untouched for read tools
-  const sampleRecordsOut = { authority: 'data-only', records: [{ id: 'r1', data: { title: 'Rent' } }], hasMore: true, nextCursor: 'c1' };
+  const sampleRecordsOut = {
+    authority: 'data-only',
+    records: [{ id: 'r1', data: { title: 'Rent' } }],
+    hasMore: true,
+    nextCursor: 'c1',
+  };
   const sampleText = resultText(sampleRecordsOut, { uiCard: UI_CARD_TOOLS.has('record_search') });
   assert.deepEqual(JSON.parse(sampleText), sampleRecordsOut);
 
@@ -129,7 +150,10 @@ test('inline approval helpers: recordTitleField and draftClientIssues', () => {
   };
 
   assert.deepEqual(
-    draftClientIssues({ title: 'Rent', amount: { amount: '2400', currency: 'USD' }, email: 'a@b.co', website: 'https://briand.app' }, schema),
+    draftClientIssues(
+      { title: 'Rent', amount: { amount: '2400', currency: 'USD' }, email: 'a@b.co', website: 'https://briand.app' },
+      schema,
+    ),
     [],
   );
 

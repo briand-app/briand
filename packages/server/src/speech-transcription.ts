@@ -30,10 +30,7 @@ export interface SpeechTranscriptionResult {
  * transcription without changing routes, auth, metering, or browser capture. */
 export interface SpeechTranscriptionProvider {
   readonly model: string;
-  transcribe(
-    input: SpeechTranscriptionInput,
-    options: { signal: AbortSignal },
-  ): Promise<SpeechTranscriptionResult>;
+  transcribe(input: SpeechTranscriptionInput, options: { signal: AbortSignal }): Promise<SpeechTranscriptionResult>;
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -47,9 +44,8 @@ function usageOf(value: unknown): Usage {
   const promptTokens = finite(value.prompt_tokens);
   const completionTokens = finite(value.completion_tokens);
   const totalTokens = finite(value.total_tokens) || promptTokens + completionTokens;
-  const cost = typeof value.cost === 'number' && Number.isFinite(value.cost) && value.cost >= 0
-    ? value.cost
-    : undefined;
+  const cost =
+    typeof value.cost === 'number' && Number.isFinite(value.cost) && value.cost >= 0 ? value.cost : undefined;
   return {
     promptTokens,
     completionTokens,
@@ -115,9 +111,7 @@ export function validateSpeechInput(input: SpeechTranscriptionInput): {
   let matches = false;
   if (format === 'wav') {
     matches =
-      bytes.length >= 44 &&
-      bytes.toString('ascii', 0, 4) === 'RIFF' &&
-      bytes.toString('ascii', 8, 12) === 'WAVE';
+      bytes.length >= 44 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WAVE';
   } else if (format === 'webm') {
     matches =
       bytes.length >= 8 &&
@@ -186,9 +180,7 @@ async function readJsonResponse(response: Response, signal: AbortSignal): Promis
 }
 
 function sanitizeTranscript(raw: string, expandedSecrets: readonly string[]): string {
-  const cleaned = raw
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-    .trim();
+  const cleaned = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
   const redacted = expandedSecrets.length ? redactProtectedSecrets(cleaned, expandedSecrets) : cleaned;
   return redacted.length > MAX_TRANSCRIPT_CHARS ? redacted.slice(0, MAX_TRANSCRIPT_CHARS) : redacted;
 }
@@ -266,9 +258,7 @@ export class OpenRouterSpeechTranscriber implements SpeechTranscriptionProvider 
       const text = sanitizeTranscript(body.text, this.expandedSecrets);
       const secondsRaw = isObject(body.usage) ? body.usage.seconds : undefined;
       const durationSeconds =
-        typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0
-          ? secondsRaw
-          : undefined;
+        typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0 ? secondsRaw : undefined;
       const actualModel =
         typeof body.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 200) : this.model;
 

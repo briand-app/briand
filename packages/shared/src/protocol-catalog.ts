@@ -11,9 +11,10 @@ const walletPins: readonly ProtocolDefinition[] = [ConnectDefinition, Preference
 function normalizeCatalogBundle(raw: Record<string, unknown>): ProtocolBundle {
   const { capturePaths: _capturePaths, capture: rawCapture, ...rest } = raw;
   const bundle = rest as unknown as ProtocolBundle;
-  const rawHints = rawCapture && typeof rawCapture === 'object' && !Array.isArray(rawCapture)
-    ? rawCapture as Record<string, unknown>
-    : undefined;
+  const rawHints =
+    rawCapture && typeof rawCapture === 'object' && !Array.isArray(rawCapture)
+      ? (rawCapture as Record<string, unknown>)
+      : undefined;
   // Ignore Enbox-side identityFields / publicLookupFields sidecars: Briand owns
   // record lookup, deduplication, and external-sharing consent directly.
   const cleanCapture = rawHints
@@ -34,14 +35,22 @@ function normalizeCatalogBundle(raw: Record<string, unknown>): ProtocolBundle {
   };
   const pin = walletPins.find(definition => definition.module === normalized.definition.module);
   if (!pin || authoredModuleDefinitionsEqual(pin, normalized.definition)) return normalized;
-  const supportedSchemas = new Set<string>(Object.values(pin.types).map(type => type.schema).filter((schema): schema is string => typeof schema === 'string'));
+  const supportedSchemas = new Set<string>(
+    Object.values(pin.types)
+      .map(type => type.schema)
+      .filter((schema): schema is string => typeof schema === 'string'),
+  );
   return {
     ...normalized,
     definition: pin,
     schemas: Object.fromEntries(Object.entries(normalized.schemas).filter(([uri]) => supportedSchemas.has(uri))),
     workflow: normalized.workflow ?? 'Manage wallet preferences in your wallet.',
-    ...(pin === PreferencesDefinition ? { description: pin.metadata?.description ?? normalized.description, capture: {} } : {}),
+    ...(pin === PreferencesDefinition
+      ? { description: pin.metadata?.description ?? normalized.description, capture: {} }
+      : {}),
   };
 }
 
-export const PROTOCOL_CATALOG: readonly ProtocolBundle[] = (authoredModules as unknown as Record<string, unknown>[]).map(normalizeCatalogBundle);
+export const PROTOCOL_CATALOG: readonly ProtocolBundle[] = (
+  authoredModules as unknown as Record<string, unknown>[]
+).map(normalizeCatalogBundle);

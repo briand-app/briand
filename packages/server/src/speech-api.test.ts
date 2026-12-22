@@ -49,12 +49,14 @@ const sampleVoices: readonly SpeechVoiceOption[] = [
 ];
 const sampleAudio = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x10, 0x20, 0x30]);
 
-async function harness(options: {
-  transcribe?: (input: SpeechTranscriptionInput, ctx: { signal: AbortSignal }) => Promise<SpeechTranscriptionResult>;
-  synthesize?: (input: SpeechSynthesisInput, ctx: { signal: AbortSignal }) => Promise<SpeechSynthesisResult>;
-  usageLedger?: UsageLedger;
-  entitlementLedger?: EntitlementLedger;
-} = {}) {
+async function harness(
+  options: {
+    transcribe?: (input: SpeechTranscriptionInput, ctx: { signal: AbortSignal }) => Promise<SpeechTranscriptionResult>;
+    synthesize?: (input: SpeechSynthesisInput, ctx: { signal: AbortSignal }) => Promise<SpeechSynthesisResult>;
+    usageLedger?: UsageLedger;
+    entitlementLedger?: EntitlementLedger;
+  } = {},
+) {
   const auth = new InferenceAuth({ audience: 'http://localhost:5173' });
   const app = createApp({
     auth,
@@ -78,7 +80,8 @@ async function harness(options: {
   async function browser() {
     let cookie = '';
     const keys = generateKeyPairSync('ed25519');
-    const delegateDid = 'did:jwk:' + Buffer.from(JSON.stringify(keys.publicKey.export({ format: 'jwk' }))).toString('base64url');
+    const delegateDid =
+      'did:jwk:' + Buffer.from(JSON.stringify(keys.publicKey.export({ format: 'jwk' }))).toString('base64url');
     const account = await syntheticAccountGrant(delegateDid);
     const request = async (path: string, body?: unknown, extraHeaders?: Record<string, string>) => {
       const response = await fetch(origin + path, {
@@ -97,7 +100,9 @@ async function harness(options: {
     };
     const login = async () => {
       const challenge = await (await request('/api/auth/challenge', {})).json();
-      const proof = await syntheticAccountProof(challenge, delegateDid, account, async data => sign(null, data, keys.privateKey));
+      const proof = await syntheticAccountProof(challenge, delegateDid, account, async data =>
+        sign(null, data, keys.privateKey),
+      );
       assert.equal((await request('/api/auth/session', proof)).status, 200);
     };
     return { request, login, owner: account.ownerDid };
@@ -204,9 +209,16 @@ test('speech endpoint enforces entitlements and isolates its 9 MiB body limit fr
     assert.equal(length, bigAudio.length);
 
     // Ordinary inference keeps its small 256kb body limit
-    assert.equal((await browser.request('/api/inference', { messages: [{ role: 'user', content: bigAudio }] })).status, 413);
+    assert.equal(
+      (await browser.request('/api/inference', { messages: [{ role: 'user', content: bigAudio }] })).status,
+      413,
+    );
     // Oversized speech body (>9 MiB) returns 413 and releases its admission slot cleanly
-    assert.equal((await browser.request('/api/inference/transcribe', { audio: 'A'.repeat(10 * 1024 * 1024), format: 'wav' })).status, 413);
+    assert.equal(
+      (await browser.request('/api/inference/transcribe', { audio: 'A'.repeat(10 * 1024 * 1024), format: 'wav' }))
+        .status,
+      413,
+    );
     assert.equal((await browser.request('/api/inference/transcribe', sampleInput)).status, 200);
   } finally {
     await h.close();
@@ -258,10 +270,14 @@ test('POST /api/inference/transcribe?replace=1 preempts a stale in-flight stream
       if (calls === 1) {
         await new Promise<void>(resolve => {
           releaseFirst = resolve;
-          signal.addEventListener('abort', () => {
-            firstAborted = true;
-            resolve();
-          }, { once: true });
+          signal.addEventListener(
+            'abort',
+            () => {
+              firstAborted = true;
+              resolve();
+            },
+            { once: true },
+          );
         });
         return { ...sampleResult, text: 'stale partial' };
       }
@@ -306,7 +322,10 @@ test('speech calls record purpose=speech usage and cost without persisting audio
       const response = await meter.fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
         method: 'POST',
         headers: { 'x-enbox-usage-purpose': 'speech' },
-        body: JSON.stringify({ model: 'mistralai/voxtral-mini-transcribe-3-0', input_audio: { data: body.audio, format: 'wav' } }),
+        body: JSON.stringify({
+          model: 'mistralai/voxtral-mini-transcribe-3-0',
+          input_audio: { data: body.audio, format: 'wav' },
+        }),
       });
       await response.json();
       return sampleResult;
@@ -374,7 +393,12 @@ test('speak endpoint enforces auth, exact fields, entitlements, exposes tts stat
     assert.equal((await browser.request('/api/inference/speak', { text: 'Hello' })).status, 402);
 
     entitlementLedger.adminAdjustAccount(browser.owner, { llmUsdCents: 50, notes: 'test' });
-    for (const bad of [{ text: '' }, { text: 'Hello', model: 'bad' }, { text: 'Hello', speed: 9 }, { text: 'Hello', format: 'wav' }]) {
+    for (const bad of [
+      { text: '' },
+      { text: 'Hello', model: 'bad' },
+      { text: 'Hello', speed: 9 },
+      { text: 'Hello', format: 'wav' },
+    ]) {
       assert.equal((await browser.request('/api/inference/speak', bad)).status, 400);
     }
     assert.equal(received.length, 0);

@@ -14,7 +14,15 @@ import {
 import { chatModuleDirectory, combinedWait } from './background-chat.js';
 import { JobWaitError } from './background-job-runner.js';
 
-function makeReview(overrides: Partial<CaptureReview> & { module: string; path?: string; data?: Record<string, unknown>; operation?: 'save' | 'update' | 'delete'; parentCandidateId?: string }): CaptureReview {
+function makeReview(
+  overrides: Partial<CaptureReview> & {
+    module: string;
+    path?: string;
+    data?: Record<string, unknown>;
+    operation?: 'save' | 'update' | 'delete';
+    parentCandidateId?: string;
+  },
+): CaptureReview {
   const id = overrides.reviewId ?? `capture-${Math.random().toString(36).slice(2, 10)}`;
   const candidateId = overrides.candidate?.id ?? id.replace(/^capture-/, '');
   return {
@@ -57,7 +65,9 @@ test('review wizard adapts between compact card and stepped wizard, orders paren
   assert.equal(canOneClickSaveAll(small, {}), true);
 
   // 4+ items in 1 collection OR 2+ collections trigger the stepped wizard.
-  const fourEvents = [1, 2, 3, 4].map(n => makeReview({ reviewId: `capture-ev-${n}`, module: EVENTS, data: { title: `Event ${n}` } }));
+  const fourEvents = [1, 2, 3, 4].map(n =>
+    makeReview({ reviewId: `capture-ev-${n}`, module: EVENTS, data: { title: `Event ${n}` } }),
+  );
   assert.equal(shouldUseReviewWizard(fourEvents, groupReviewsByCollection(fourEvents)), true);
 
   // Attention items sort to the front and disable 1-click Save All.
@@ -75,20 +85,50 @@ test('review wizard adapts between compact card and stepped wizard, orders paren
   assert.equal(shouldUseReviewWizard(mixed, mixedGroups), true);
   assert.equal(mixedGroups[0].module, EVENTS, 'Collection with validation issues comes first');
   assert.equal(canOneClickSaveAll(mixed, {}), false, 'Schema errors disable 1-click Save All');
-  assert.equal(formatValidationIssue({ path: 'startsAt', message: 'must match format "date-time"' }), 'Starts at: must match format "date-time"');
+  assert.equal(
+    formatValidationIssue({ path: 'startsAt', message: 'must match format "date-time"' }),
+    'Starts at: must match format "date-time"',
+  );
 
   // Parent collection stays ahead of child collection even if child has more items.
-  const parent = makeReview({ reviewId: 'capture-acct', module: ACCOUNTS, path: 'account', data: { name: 'Brokerage' } });
-  const child1 = makeReview({ reviewId: 'capture-pos1', module: HOLDINGS, path: 'account/position', parentCandidateId: parent.candidate.id, data: { symbol: 'AAPL' } });
-  const child2 = makeReview({ reviewId: 'capture-pos2', module: HOLDINGS, path: 'account/position', parentCandidateId: parent.candidate.id, data: { symbol: 'NVDA' } });
+  const parent = makeReview({
+    reviewId: 'capture-acct',
+    module: ACCOUNTS,
+    path: 'account',
+    data: { name: 'Brokerage' },
+  });
+  const child1 = makeReview({
+    reviewId: 'capture-pos1',
+    module: HOLDINGS,
+    path: 'account/position',
+    parentCandidateId: parent.candidate.id,
+    data: { symbol: 'AAPL' },
+  });
+  const child2 = makeReview({
+    reviewId: 'capture-pos2',
+    module: HOLDINGS,
+    path: 'account/position',
+    parentCandidateId: parent.candidate.id,
+    data: { symbol: 'NVDA' },
+  });
   const composedGroups = groupReviewsByCollection([child1, child2, parent]);
   assert.equal(composedGroups[0].module, ACCOUNTS);
   assert.equal(composedGroups[1].module, HOLDINGS);
 
   // Delete reviews disable 1-click Save All and emit a danger badge without Enbox Node jargon.
   const deletes = [
-    makeReview({ reviewId: 'capture-d1', module: EVENTS, operation: 'delete', reason: 'Confirm before removing this record from your Enbox Node.' }),
-    makeReview({ reviewId: 'capture-d2', module: EVENTS, operation: 'delete', reason: 'Confirm before removing this record from your Enbox Node.' }),
+    makeReview({
+      reviewId: 'capture-d1',
+      module: EVENTS,
+      operation: 'delete',
+      reason: 'Confirm before removing this record from your Enbox Node.',
+    }),
+    makeReview({
+      reviewId: 'capture-d2',
+      module: EVENTS,
+      operation: 'delete',
+      reason: 'Confirm before removing this record from your Enbox Node.',
+    }),
   ];
   assert.equal(canOneClickSaveAll(deletes, {}), false);
   assert.ok(reviewBadges(deletes).some(b => b.tone === 'danger'));
@@ -118,12 +158,39 @@ test('sensitive catalog policy narrows review enforcement to genuinely sensitive
   const isSensitive = (id: string) => dir.find(m => m.bundle.id === id)?.capture.sensitive;
 
   // Everyday collections save directly on explicit requests with inline Undo.
-  for (const everyday of ['events', 'trips', 'workouts', 'goals', 'subscriptions', 'bookmarks', 'budgets', 'reservations', 'tasks', 'places']) {
+  for (const everyday of [
+    'events',
+    'trips',
+    'workouts',
+    'goals',
+    'subscriptions',
+    'bookmarks',
+    'budgets',
+    'reservations',
+    'tasks',
+    'places',
+  ]) {
     assert.equal(isSensitive(everyday), false, `Expected ${everyday} to be non-sensitive`);
     assert.equal(SENSITIVE_CATALOG_MODULE_IDS.has(everyday), false);
   }
   // Genuinely sensitive collections always stay sensitive.
-  for (const sensitive of ['identity-documents', 'documents', 'income', 'medical-records', 'medications', 'symptoms', 'cycle-tracking', 'financial-accounts', 'transactions', 'insurance', 'debts-loans', 'bills', 'online-accounts', 'contacts', 'housing']) {
+  for (const sensitive of [
+    'identity-documents',
+    'documents',
+    'income',
+    'medical-records',
+    'medications',
+    'symptoms',
+    'cycle-tracking',
+    'financial-accounts',
+    'transactions',
+    'insurance',
+    'debts-loans',
+    'bills',
+    'online-accounts',
+    'contacts',
+    'housing',
+  ]) {
     assert.equal(isSensitive(sensitive), true, `Expected ${sensitive} to stay sensitive`);
   }
 });
@@ -133,14 +200,26 @@ test('chatModuleDirectory inlines schemas for 1-2 writable path modules and comb
   const expensesUri = dir.find(m => m.bundle.id === 'expenses')!.bundle.definition.module;
   const eventsUri = dir.find(m => m.bundle.id === 'events')!.bundle.definition.module;
   const tasksUri = dir.find(m => m.bundle.id === 'tasks')!.bundle.definition.module;
-  const expensesDetail = chatModuleDirectory(dir, [], { module: expensesUri }) as { paths: Array<{ path: string; schema?: unknown }> };
-  assert.ok(expensesDetail.paths.some(p => p.path === 'expense' && p.schema), 'Single-path module inlines schema in module_directory({ module })');
+  const expensesDetail = chatModuleDirectory(dir, [], { module: expensesUri }) as {
+    paths: Array<{ path: string; schema?: unknown }>;
+  };
+  assert.ok(
+    expensesDetail.paths.some(p => p.path === 'expense' && p.schema),
+    'Single-path module inlines schema in module_directory({ module })',
+  );
 
   // Mixed delete + write wait emits per-module moduleAccess instead of over-escalating Events to delete.
-  const mixedWait = combinedWait([
-    new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Tasks delete.', { permissionRequest: { modules: [tasksUri], access: 'delete' } }),
-    new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events write.', { permissionRequest: { modules: [eventsUri], access: 'write' } }),
-  ], dir);
+  const mixedWait = combinedWait(
+    [
+      new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Tasks delete.', {
+        permissionRequest: { modules: [tasksUri], access: 'delete' },
+      }),
+      new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events write.', {
+        permissionRequest: { modules: [eventsUri], access: 'write' },
+      }),
+    ],
+    dir,
+  );
   assert.equal(mixedWait.status, 'waiting_permission');
   assert.deepEqual(mixedWait.result, {
     permissionRequest: {

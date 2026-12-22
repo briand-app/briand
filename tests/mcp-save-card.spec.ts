@@ -100,17 +100,24 @@ const host = (
 </script></body></html>`;
 };
 
-test('the save card shows the request, opens approval through the host, uses <=5s waitSeconds, and reports the outcome to the model', async ({ page }) => {
+test('the save card shows the request, opens approval through the host, uses <=5s waitSeconds, and reports the outcome to the model', async ({
+  page,
+}) => {
   await page.setContent(host(SAVE_CARD_HTML));
   const card = page.frameLocator('#card');
   await expect(card.getByRole('heading', { name: 'Save 2 bills and a budget' })).toBeVisible();
   await expect(card.getByText('$3,350.00')).toBeVisible();
-  await expect(card.getByText('Waiting for you to let Briand use Bills and Budgets in their Enbox wallet.')).toBeVisible();
+  await expect(
+    card.getByText('Waiting for you to let Briand use Bills and Budgets in their Enbox wallet.'),
+  ).toBeVisible();
   await expect(card.locator('body')).toHaveCSS('background-color', 'rgb(20, 24, 22)');
 
   await card.getByRole('button', { name: 'Allow in Briand' }).click();
-  const calls = () => page.evaluate(() => (window as unknown as { calls: Array<{ method?: string; params?: any }> }).calls);
-  await expect.poll(async () => (await calls()).find(call => call.method === 'ui/open-link')?.params.url).toBe('https://briand.app/?view=activity&job=job-1');
+  const calls = () =>
+    page.evaluate(() => (window as unknown as { calls: Array<{ method?: string; params?: any }> }).calls);
+  await expect
+    .poll(async () => (await calls()).find(call => call.method === 'ui/open-link')?.params.url)
+    .toBe('https://briand.app/?view=activity&job=job-1');
 
   // The card checks progress itself with waitSeconds <= 5; once saved it tells the model without typing anything.
   await expect(card.getByText('Saved 3 records.')).toBeVisible({ timeout: 10_000 });
@@ -121,7 +128,9 @@ test('the save card shows the request, opens approval through the host, uses <=5
   await expect(card.getByRole('button', { name: 'Allow in Briand' })).toBeHidden();
 
   await card.getByRole('button', { name: 'Tell the assistant' }).click();
-  await expect.poll(async () => (await calls()).find(call => call.method === 'ui/message')?.params.content.text).toBe('Done in Briand. Saved 3 records.');
+  await expect
+    .poll(async () => (await calls()).find(call => call.method === 'ui/message')?.params.content.text)
+    .toBe('Done in Briand. Saved 3 records.');
   expect((await calls()).some(call => call.method === 'ui/notifications/size-changed')).toBe(true);
 });
 
@@ -145,7 +154,9 @@ test('moduleProposal and sharingApprovals render owner links only (never an inli
   await expect(card.locator('#answer-form')).toBeHidden();
 });
 
-test('ordinary builder questions reconcile lost job_respond responses via job_status without allowing duplicate answers', async ({ page }) => {
+test('ordinary builder questions reconcile lost job_respond responses via job_status without allowing duplicate answers', async ({
+  page,
+}) => {
   await page.setContent(
     host(SAVE_CARD_HTML, {
       initial: {
@@ -176,7 +187,9 @@ test('ordinary builder questions reconcile lost job_respond responses via job_st
   // Reconciled via job_status -> transitions to succeeded without allowing a second answer
   await expect(card.getByText('Done.')).toBeVisible({ timeout: 5_000 });
   await expect(card.locator('#answer-form')).toBeHidden();
-  const calls = await page.evaluate(() => (window as unknown as { calls: Array<{ method?: string; params?: any }> }).calls);
+  const calls = await page.evaluate(
+    () => (window as unknown as { calls: Array<{ method?: string; params?: any }> }).calls,
+  );
   const respondCall = calls.find(c => c.method === 'tools/call' && c.params?.name === 'job_respond');
   expect(respondCall?.params.arguments).toEqual({
     jobId: 'job-q1',
@@ -185,11 +198,15 @@ test('ordinary builder questions reconcile lost job_respond responses via job_st
     expectedQuestion: 'Which exchange should prices come from?',
     expectedRound: 1,
   });
-  const reconcileCall = calls.find(c => c.method === 'tools/call' && c.params?.name === 'job_status' && c.params?.arguments?.waitSeconds === 0);
+  const reconcileCall = calls.find(
+    c => c.method === 'tools/call' && c.params?.name === 'job_status' && c.params?.arguments?.waitSeconds === 0,
+  );
   expect(reconcileCall).toBeTruthy();
 });
 
-test('unresponsive host releases controls with working activity link, teardown stops timers, and late previous-job updates are discarded', async ({ page }) => {
+test('unresponsive host releases controls with working activity link, teardown stops timers, and late previous-job updates are discarded', async ({
+  page,
+}) => {
   await page.clock.install();
   await page.setContent(
     host(SAVE_CARD_HTML, {
@@ -247,16 +264,20 @@ test('unresponsive host releases controls with working activity link, teardown s
     const send = (window as unknown as { sendToCard: (m: unknown) => void }).sendToCard;
     send({ id: 999, method: 'ui/resource-teardown', params: {} });
   });
-  await expect.poll(async () =>
-    page.evaluate(() => (window as unknown as { calls: Array<{ id?: number }> }).calls.some(c => c.id === 999)),
-  ).toBe(true);
+  await expect
+    .poll(async () =>
+      page.evaluate(() => (window as unknown as { calls: Array<{ id?: number }> }).calls.some(c => c.id === 999)),
+    )
+    .toBe(true);
   const countAfterTeardown = await page.evaluate(() => (window as unknown as { calls: unknown[] }).calls.length);
   await page.clock.runFor(30_000);
   const countLater = await page.evaluate(() => (window as unknown as { calls: unknown[] }).calls.length);
   expect(countLater).toBe(countAfterTeardown);
 });
 
-test('window.openai Skybridge fallback supports inline question answer, cancel, and external links', async ({ page }) => {
+test('window.openai Skybridge fallback supports inline question answer, cancel, and external links', async ({
+  page,
+}) => {
   await page.setContent(
     host(SAVE_CARD_HTML, {
       skybridge: true,
@@ -286,5 +307,7 @@ test('window.openai Skybridge fallback supports inline question answer, cancel, 
     const iframe = document.getElementById('card') as HTMLIFrameElement;
     return (iframe.contentWindow as unknown as { __calls: Array<{ kind: string; name?: string; args?: any }> }).__calls;
   });
-  expect(skyCalls.some(c => c.kind === 'callTool' && c.name === 'job_respond' && c.args?.action === 'cancel')).toBe(true);
+  expect(skyCalls.some(c => c.kind === 'callTool' && c.name === 'job_respond' && c.args?.action === 'cancel')).toBe(
+    true,
+  );
 });

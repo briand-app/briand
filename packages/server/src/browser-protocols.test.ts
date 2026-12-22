@@ -10,7 +10,11 @@ import { ProfileDefinition } from '@enbox/modules';
 import { EnboxUserAgent, createGrantKeyRecordsForGrants } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { EnboxRpcClient } from '@enbox/dwn-clients';
-import { BrowserProtocolService, browserTypedProtocol, type BrowserProtocolOptions } from '@briand/web/browser-protocols';
+import {
+  BrowserProtocolService,
+  browserTypedProtocol,
+  type BrowserProtocolOptions,
+} from '@briand/web/browser-protocols';
 import { BrowserDataClient, BrowserDataError } from '@briand/web/enbox-client';
 import {
   classifyRecordWorkflowError,
@@ -20,7 +24,6 @@ import {
 } from '@briand/web/record-workflow';
 import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/protocol';
 import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { DataProtocol } from '@briand/shared/data-protocol';
 import type { ModuleAccess, ProtocolBundle } from '@briand/shared/record-schema';
 import { validateImportedSchema } from './schema-validation.js';
@@ -28,135 +31,334 @@ import { captureDescriptors, captureReadablePaths, moduleDirectory } from '@bria
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { RESERVED_MODULE_URIS } from '@briand/shared/reserved-modules';
 
-async function harness(onRecordChanged?:BrowserProtocolOptions['onRecordChanged']) {
+async function harness(onRecordChanged?: BrowserProtocolOptions['onRecordChanged']) {
   const directory = await mkdtemp(join(tmpdir(), 'enbox-browser-records-'));
-  const harness = await PlatformAgentTestHarness.setup({ agentClass: EnboxUserAgent, agentStores: 'memory', testDataLocation: directory });
+  const harness = await PlatformAgentTestHarness.setup({
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: directory,
+  });
   await harness.createAgentDid({ publish: false });
-  const identity = await harness.createIdentity({ name: 'Browser owner', publish: false, testDwnUrls: ['https://dwn.browser.test'] });
+  const identity = await harness.createIdentity({
+    name: 'Browser owner',
+    publish: false,
+    testDwnUrls: ['https://dwn.browser.test'],
+  });
   const owner = new Enbox({ agent: harness.agent, connectedDid: identity.did.uri });
   const api = new Enbox({ agent: harness.agent, connectedDid: identity.did.uri, delegateDid: identity.did.uri });
   const allowed = new Set<string>();
-  let targetWrites = 0, loseReply = false;
-  const rpc = mock.method(EnboxRpcClient.prototype, 'sendDwnRequest', async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) => {
-    assert.equal(new URL(request.dwnUrl).host, 'dwn.browser.test', 'Record traffic must target the DWN, never a server API.');
-    const targetWrite = request.message.descriptor.interface === 'Records' && request.message.descriptor.method === 'Write'
-      && (request.message.descriptor as any).module !== DataProtocol.definition.module;
-    if (targetWrite) targetWrites++;
-    const dataStream = request.data === undefined ? undefined : request.data instanceof Readable ? Readable.toWeb(request.data) as ReadableStream<Uint8Array> : new Response(request.data).body!;
-    const result = await harness.dwn.processMessage(request.targetDid, request.message, { dataStream });
-    if (targetWrite && loseReply) { loseReply = false; throw new Error('Accepted remote write whose network response was lost.'); }
-    return result;
-  });
+  let targetWrites = 0,
+    loseReply = false;
+  const rpc = mock.method(
+    EnboxRpcClient.prototype,
+    'sendDwnRequest',
+    async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) => {
+      assert.equal(
+        new URL(request.dwnUrl).host,
+        'dwn.browser.test',
+        'Record traffic must target the DWN, never a server API.',
+      );
+      const targetWrite =
+        request.message.descriptor.interface === 'Records' &&
+        request.message.descriptor.method === 'Write' &&
+        (request.message.descriptor as any).module !== DataProtocol.definition.module;
+      if (targetWrite) targetWrites++;
+      const dataStream =
+        request.data === undefined
+          ? undefined
+          : request.data instanceof Readable
+            ? (Readable.toWeb(request.data) as ReadableStream<Uint8Array>)
+            : new Response(request.data).body!;
+      const result = await harness.dwn.processMessage(request.targetDid, request.message, { dataStream });
+      if (targetWrite && loseReply) {
+        loseReply = false;
+        throw new Error('Accepted remote write whose network response was lost.');
+      }
+      return result;
+    },
+  );
   async function approveMethods(bundle: ProtocolBundle, methods: readonly ModuleAccess[]) {
     const grants: any[] = [];
-    const recordMethods = { read:'Read', write:'Write', delete:'Delete' } as const;
+    const recordMethods = { read: 'Read', write: 'Write', delete: 'Delete' } as const;
     const scopes = [['Modules', 'Query'], ...methods.map(permission => ['Records', recordMethods[permission]])];
     for (const [interfaceName, method] of scopes) {
-      const grant = await harness.agent.permissions.createGrant({ author: identity.did.uri, grantedTo: identity.did.uri, delegated: true, store: true,
-        dateExpires: new Date(Date.now() + 3600000).toISOString().replace('Z', '000Z'), scope: { interface: interfaceName, method, module: bundle.definition.module } as any });
+      const grant = await harness.agent.permissions.createGrant({
+        author: identity.did.uri,
+        grantedTo: identity.did.uri,
+        delegated: true,
+        store: true,
+        dateExpires: new Date(Date.now() + 3600000).toISOString().replace('Z', '000Z'),
+        scope: { interface: interfaceName, method, module: bundle.definition.module } as any,
+      });
       grants.push(grant.message);
     }
     const configured = await owner.dwn.modules.configure({ definition: browserTypedProtocol(bundle).definition });
     assert.equal(configured.status.code, 202);
     const remote = await harness.dwn.processMessage(identity.did.uri, configured.module!.toJSON());
     assert.ok([202, 409].includes(remote.status.code));
-    const publicKey = identity.did.document.verificationMethod!.find(method => method.publicKeyJwk?.crv === 'X25519')!.publicKeyJwk!;
-    await createGrantKeyRecordsForGrants({ agent: harness.agent, ownerDid: identity.did.uri, granteeDid: identity.did.uri,
-      granteeRootPublicKey: publicKey as any, grantMessages: grants, moduleDefinitions: [configured.module!.definition] });
+    const publicKey = identity.did.document.verificationMethod!.find(method => method.publicKeyJwk?.crv === 'X25519')!
+      .publicKeyJwk!;
+    await createGrantKeyRecordsForGrants({
+      agent: harness.agent,
+      ownerDid: identity.did.uri,
+      granteeDid: identity.did.uri,
+      granteeRootPublicKey: publicKey as any,
+      grantMessages: grants,
+      moduleDefinitions: [configured.module!.definition],
+    });
     allowed.add(bundle.definition.module);
   }
   const authorize = (bundle: ProtocolBundle) => approveMethods(bundle, ['read', 'write']);
-  await authorize({ id: 'browser-data', label: 'Browser metadata', description: '', source: 'catalog', definition: DataProtocol.definition, schemas: {} });
-  const options = { getEnbox: async () => api, authorizeProtocol: authorize, isAuthorized: async (uri: string) => allowed.has(uri), validateSchema: validateImportedSchema, onRecordChanged };
-  return { options, owner, identity, dwn: harness.dwn, approveMethods, service: new BrowserProtocolService(options), recreate: () => new BrowserProtocolService(options), api,
-    targetWrites: () => targetWrites, loseNextTargetReply: () => { loseReply = true; },
-    close: async () => { rpc.mock.restore(); await harness.closeStorage(); await rm(directory, { recursive: true, force: true }); } };
+  await authorize({
+    id: 'browser-data',
+    label: 'Browser metadata',
+    description: '',
+    source: 'catalog',
+    definition: DataProtocol.definition,
+    schemas: {},
+  });
+  const options = {
+    getEnbox: async () => api,
+    authorizeProtocol: authorize,
+    isAuthorized: async (uri: string) => allowed.has(uri),
+    validateSchema: validateImportedSchema,
+    onRecordChanged,
+  };
+  return {
+    options,
+    owner,
+    identity,
+    dwn: harness.dwn,
+    approveMethods,
+    service: new BrowserProtocolService(options),
+    recreate: () => new BrowserProtocolService(options),
+    api,
+    targetWrites: () => targetWrites,
+    loseNextTargetReply: () => {
+      loseReply = true;
+    },
+    close: async () => {
+      rpc.mock.restore();
+      await harness.closeStorage();
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
 }
 
 test('browser catalog saves use encrypted user-DWN receipts, survive a new client, and reconcile uncertain writes', async () => {
-  const changes:Parameters<NonNullable<BrowserProtocolOptions['onRecordChanged']>>[0][]=[];
-  const h = await harness(event=>{changes.push(event);throw new Error('A failed search cache must not undo a successful DWN save.');});
+  const changes: Parameters<NonNullable<BrowserProtocolOptions['onRecordChanged']>>[0][] = [];
+  const h = await harness(event => {
+    changes.push(event);
+    throw new Error('A failed search cache must not undo a successful DWN save.');
+  });
   try {
     assert.equal((await h.service.describe('contact_v1')).authorized, false);
     await h.service.authorize('contact_v1');
-    const input = { path: 'record', data: { emails: ['browser@example.test'], name: 'Browser contact' }, idempotencyKey: 'browser-contact-create-1' };
+    const input = {
+      path: 'record',
+      data: { emails: ['browser@example.test'], name: 'Browser contact' },
+      idempotencyKey: 'browser-contact-create-1',
+    };
     const saved = await h.service.save('contact_v1', input);
-    assert.equal(saved.committed, true); if (!saved.committed) return;
+    assert.equal(saved.committed, true);
+    if (!saved.committed) return;
     assert.equal(saved.record.encrypted, true);
-    assert.equal(changes.length,1);assert.equal(changes[0].owner,h.api.connectedDid);assert.equal(changes[0].record.id,saved.record.id);
+    assert.equal(changes.length, 1);
+    assert.equal(changes[0].owner, h.api.connectedDid);
+    assert.equal(changes[0].record.id, saved.record.id);
     const writes = h.targetWrites();
     const reopened = h.recreate();
     const retry = await reopened.save('contact_v1', input);
-    assert.equal(retry.committed, true); if (retry.committed) assert.equal(retry.record.id, saved.record.id);
+    assert.equal(retry.committed, true);
+    if (retry.committed) assert.equal(retry.record.id, saved.record.id);
     assert.equal(h.targetWrites(), writes, 'A reloaded client must reuse the DWN receipt.');
     const receipts = await h.api.using(DataProtocol).records.query('opReceipt', { from: h.api.connectedDid });
-    assert.equal(receipts.records.length, 1); assert.ok(receipts.records[0].encryption);
-    assert.equal((await receipts.records[0].value()).value && ((await receipts.records[0].value()).value as any).state, 'committed');
+    assert.equal(receipts.records.length, 1);
+    assert.ok(receipts.records[0].encryption);
+    assert.equal(
+      (await receipts.records[0].value()).value && ((await receipts.records[0].value()).value as any).state,
+      'committed',
+    );
     h.loseNextTargetReply();
-    const uncertain = { path: 'record', data: { name: 'Uncertain browser contact' }, idempotencyKey: 'browser-uncertain-save-1' };
-    const changesBefore=changes.length;
+    const uncertain = {
+      path: 'record',
+      data: { name: 'Uncertain browser contact' },
+      idempotencyKey: 'browser-uncertain-save-1',
+    };
+    const changesBefore = changes.length;
     assert.equal((await reopened.save('contact_v1', uncertain)).committed, false);
-    assert.equal(changes.length,changesBefore,'Unconfirmed writes must not enter the search cache.');
+    assert.equal(changes.length, changesBefore, 'Unconfirmed writes must not enter the search cache.');
     const afterUncertain = h.targetWrites();
     assert.equal((await h.recreate().save('contact_v1', uncertain)).committed, true);
     assert.equal(h.targetWrites(), afterUncertain);
-  } finally { await h.close(); }
+  } finally {
+    await h.close();
+  }
 });
 
 test('internal control modules cannot enter capture, generated-app bindings or the generic record editor', async () => {
   const h = await harness();
   try {
-    const bundles: ProtocolBundle[] = RESERVED_MODULE_URIS.flatMap((uri, i) => [uri, uri + '/?imported=true#alias'].map((module, j) => ({
-      id: `custom_control_${i}_${j}`, label: 'Imported data', description: '', source: 'imported' as const,
-      definition: { module, published: false, types: { record: { dataFormats: ['application/json'] } }, structure: { record: {} } }, schemas: {},
-    })));
-    assert.deepEqual(moduleDirectory(bundles).map(item => item.bundle.id), moduleDirectory().map(item => item.bundle.id));
+    const bundles: ProtocolBundle[] = RESERVED_MODULE_URIS.flatMap((uri, i) =>
+      [uri, uri + '/?imported=true#alias'].map((module, j) => ({
+        id: `custom_control_${i}_${j}`,
+        label: 'Imported data',
+        description: '',
+        source: 'imported' as const,
+        definition: {
+          module,
+          published: false,
+          types: { record: { dataFormats: ['application/json'] } },
+          structure: { record: {} },
+        },
+        schemas: {},
+      })),
+    );
+    assert.deepEqual(
+      moduleDirectory(bundles).map(item => item.bundle.id),
+      moduleDirectory().map(item => item.bundle.id),
+    );
     for (const bundle of bundles) await assert.rejects(h.service.import(bundle), /managed by the workspace/);
-    assert.equal((await h.api.using(DataProtocol).records.query('catalog', { from: h.api.connectedDid })).records.length, 0);
+    assert.equal(
+      (await h.api.using(DataProtocol).records.query('catalog', { from: h.api.connectedDid })).records.length,
+      0,
+    );
     // Also ignore an old or externally inserted import, while retaining its DWN record.
     const legacy = bundles[0];
-    await h.api.using(DataProtocol).records.create('catalog', { from: h.api.connectedDid, tags: { key: 'legacy-control' }, data: { key: 'legacy-control', value: legacy, updatedAt: new Date().toISOString() } });
-    assert.equal((await h.recreate().list()).some(item => item.id === legacy.id), false);
+    await h.api.using(DataProtocol).records.create('catalog', {
+      from: h.api.connectedDid,
+      tags: { key: 'legacy-control' },
+      data: { key: 'legacy-control', value: legacy, updatedAt: new Date().toISOString() },
+    });
+    assert.equal(
+      (await h.recreate().list()).some(item => item.id === legacy.id),
+      false,
+    );
     await assert.rejects(h.recreate().bundle(legacy.id), /not found/);
-    assert.equal((await h.api.using(DataProtocol).records.query('catalog', { from: h.api.connectedDid })).records.length, 1);
-  } finally { await h.close(); }
+    assert.equal(
+      (await h.api.using(DataProtocol).records.query('catalog', { from: h.api.connectedDid })).records.length,
+      1,
+    );
+  } finally {
+    await h.close();
+  }
 });
 
 test('browser imports and generic nested edits are remote and usable without any server data API', async () => {
   const h = await harness();
   try {
-    const detail = await h.service.import({ label: 'Browser notebook',
-      definition: { module: 'https://example.test/browser/notebook/v1', published: false,
-        types: { notebook: { schema: 'https://example.test/browser/notebook/schema', dataFormats: ['application/json'], encryptionRequired: true }, note: { schema: 'https://example.test/browser/note/schema', dataFormats: ['application/json'], encryptionRequired: true } },
-        structure: { notebook: { note: { $immutable: true, $tags: { $requiredTags: ['kind'], kind: { type: 'string', enum: ['note'] } } } } } },
+    const detail = await h.service.import({
+      label: 'Browser notebook',
+      definition: {
+        module: 'https://example.test/browser/notebook/v1',
+        published: false,
+        types: {
+          notebook: {
+            schema: 'https://example.test/browser/notebook/schema',
+            dataFormats: ['application/json'],
+            encryptionRequired: true,
+          },
+          note: {
+            schema: 'https://example.test/browser/note/schema',
+            dataFormats: ['application/json'],
+            encryptionRequired: true,
+          },
+        },
+        structure: {
+          notebook: {
+            note: { $immutable: true, $tags: { $requiredTags: ['kind'], kind: { type: 'string', enum: ['note'] } } },
+          },
+        },
+      },
       schemas: {
-        'https://example.test/browser/notebook/schema': { type: 'object', properties: { title: { type: 'string', minLength: 1 } }, required: ['title'], additionalProperties: false },
-        'https://example.test/browser/note/schema': { type: 'object', properties: { body: { type: 'string', minLength: 1 } }, required: ['body'], additionalProperties: false },
+        'https://example.test/browser/notebook/schema': {
+          type: 'object',
+          properties: { title: { type: 'string', minLength: 1 } },
+          required: ['title'],
+          additionalProperties: false,
+        },
+        'https://example.test/browser/note/schema': {
+          type: 'object',
+          properties: { body: { type: 'string', minLength: 1 } },
+          required: ['body'],
+          additionalProperties: false,
+        },
       },
     });
     const reopened = h.recreate();
     assert.equal((await reopened.describe(detail.id)).label, 'Browser notebook');
     const choices = await reopened.appModules();
     const belongings = choices.find(choice => choice.protocol.endsWith('/belongings/v1'))!;
-    assert.deepEqual(choices.find(choice => choice.protocol.endsWith('/warranties/v1'))?.parentOptions, [[belongings.protocol]]);
-    assert.equal(choices.find(choice => choice.protocol.endsWith('/tasks/v1'))?.parentOptions, undefined, 'Root tasks can be used without collaboration spaces.');
-    assert.ok(choices.some(choice => choice.protocol === detail.protocol && choice.label === 'Browser notebook'), 'An imported encrypted collection can be selected before granting access to its data.');
-    assert.ok(!choices.some(choice => choice.protocol === ProfileDefinition.module), 'The app bridge cannot read public-only Profile paths.');
+    assert.deepEqual(choices.find(choice => choice.protocol.endsWith('/warranties/v1'))?.parentOptions, [
+      [belongings.protocol],
+    ]);
+    assert.equal(
+      choices.find(choice => choice.protocol.endsWith('/tasks/v1'))?.parentOptions,
+      undefined,
+      'Root tasks can be used without collaboration spaces.',
+    );
+    assert.ok(
+      choices.some(choice => choice.protocol === detail.protocol && choice.label === 'Browser notebook'),
+      'An imported encrypted collection can be selected before granting access to its data.',
+    );
+    assert.ok(
+      !choices.some(choice => choice.protocol === ProfileDefinition.module),
+      'The app bridge cannot read public-only Profile paths.',
+    );
     const catalog = await h.api.using(DataProtocol).records.query('catalog', { from: h.api.connectedDid });
-    assert.equal(catalog.records.length, 1); assert.ok(catalog.records[0].encryption);
+    assert.equal(catalog.records.length, 1);
+    assert.ok(catalog.records[0].encryption);
     await reopened.authorize(detail.id);
-    const parent = await reopened.save(detail.id, { path: 'notebook', data: { title: 'Initial' }, idempotencyKey: 'browser-notebook-parent' });
-    assert.equal(parent.committed, true); if (!parent.committed) return;
-    const updated = await reopened.save(detail.id, { path: 'notebook', recordId: parent.record.id, data: { title: 'Remote edit' }, idempotencyKey: 'browser-notebook-update' });
-    assert.equal(updated.committed, true); if (updated.committed) assert.equal((updated.record.data as any).title, 'Remote edit');
-    const invalid = await reopened.prepare(detail.id, { path: 'notebook/note', parentContextId: parent.record.contextId, tags: { kind: 'note', extra: 'forbidden' }, data: { body: 'Note' } });
-    assert.equal(invalid.valid, false); assert.ok(invalid.issues.some(issue => issue.path.startsWith('/tags')));
-    const child = await reopened.save(detail.id, { path: 'notebook/note', parentContextId: parent.record.contextId, tags: { kind: 'note' }, data: { body: 'Encrypted child' }, idempotencyKey: 'browser-notebook-child' });
-    assert.equal(child.committed, true); if (!child.committed) return;
+    const parent = await reopened.save(detail.id, {
+      path: 'notebook',
+      data: { title: 'Initial' },
+      idempotencyKey: 'browser-notebook-parent',
+    });
+    assert.equal(parent.committed, true);
+    if (!parent.committed) return;
+    const updated = await reopened.save(detail.id, {
+      path: 'notebook',
+      recordId: parent.record.id,
+      data: { title: 'Remote edit' },
+      idempotencyKey: 'browser-notebook-update',
+    });
+    assert.equal(updated.committed, true);
+    if (updated.committed) assert.equal((updated.record.data as any).title, 'Remote edit');
+    const invalid = await reopened.prepare(detail.id, {
+      path: 'notebook/note',
+      parentContextId: parent.record.contextId,
+      tags: { kind: 'note', extra: 'forbidden' },
+      data: { body: 'Note' },
+    });
+    assert.equal(invalid.valid, false);
+    assert.ok(invalid.issues.some(issue => issue.path.startsWith('/tags')));
+    const child = await reopened.save(detail.id, {
+      path: 'notebook/note',
+      parentContextId: parent.record.contextId,
+      tags: { kind: 'note' },
+      data: { body: 'Encrypted child' },
+      idempotencyKey: 'browser-notebook-child',
+    });
+    assert.equal(child.committed, true);
+    if (!child.committed) return;
     assert.equal(child.record.parentContextId, parent.record.contextId);
-    assert.equal((await h.recreate().getRecord(detail.id, { path: 'notebook/note', recordId: child.record.id })).encrypted, true);
-    await assert.rejects(reopened.save(detail.id, { path: 'notebook/note', recordId: child.record.id, data: { body: 'Cannot edit' }, tags: { kind: 'note' }, idempotencyKey: 'browser-immutable-edit' }), /highlighted/);
-  } finally { await h.close(); }
+    assert.equal(
+      (await h.recreate().getRecord(detail.id, { path: 'notebook/note', recordId: child.record.id })).encrypted,
+      true,
+    );
+    await assert.rejects(
+      reopened.save(detail.id, {
+        path: 'notebook/note',
+        recordId: child.record.id,
+        data: { body: 'Cannot edit' },
+        tags: { kind: 'note' },
+        idempotencyKey: 'browser-immutable-edit',
+      }),
+      /highlighted/,
+    );
+  } finally {
+    await h.close();
+  }
 });
 
 test('browser operations cannot switch owners while a schema check is in progress', async () => {
@@ -165,14 +367,28 @@ test('browser operations cannot switch owners while a schema check is in progres
     await h.service.authorize('contact_v1');
     let switched = false;
     const other = { connectedDid: 'did:jwk:other-owner', delegateDid: 'did:jwk:other-delegate' } as Enbox;
-    const service = new BrowserProtocolService({ ...h.options,
-      getEnbox: async () => switched ? other : h.api,
-      validateSchema: async (...args) => { const result = await validateImportedSchema(...args); switched = true; return result; },
+    const service = new BrowserProtocolService({
+      ...h.options,
+      getEnbox: async () => (switched ? other : h.api),
+      validateSchema: async (...args) => {
+        const result = await validateImportedSchema(...args);
+        switched = true;
+        return result;
+      },
     });
     const before = h.targetWrites();
-    await assert.rejects(service.save('contact_v1', { path: 'record', data: { name: 'Original owner only' }, idempotencyKey: 'browser-owner-switch-1' }), /wallet changed/);
+    await assert.rejects(
+      service.save('contact_v1', {
+        path: 'record',
+        data: { name: 'Original owner only' },
+        idempotencyKey: 'browser-owner-switch-1',
+      }),
+      /wallet changed/,
+    );
     assert.equal(h.targetWrites(), before);
-  } finally { await h.close(); }
+  } finally {
+    await h.close();
+  }
 });
 
 test('session-bound PendingRecordWorkflow persists across expired grants, enforces 30m TTL & owner isolation, and classifies transient vs auth errors', async () => {
@@ -239,11 +455,29 @@ test('session-bound PendingRecordWorkflow persists across expired grants, enforc
     assert.equal(await loadPendingRecordWorkflow(client, ownerDid), undefined);
 
     // Error classification distinguishes transient failures from wallet auth expiry
-    assert.equal(classifyRecordWorkflowError(new BrowserDataError('DWN node timeout', 503), 'active'), 'temporary-failure');
+    assert.equal(
+      classifyRecordWorkflowError(new BrowserDataError('DWN node timeout', 503), 'active'),
+      'temporary-failure',
+    );
     assert.equal(classifyRecordWorkflowError(new TypeError('Failed to fetch'), 'active'), 'temporary-failure');
-    assert.equal(classifyRecordWorkflowError(new BrowserDataError('Renew access', 401), 'expired'), 'authorization-expired');
-    assert.equal(classifyRecordWorkflowError(new BrowserDataError('Approve this browser’s access to the protocol', 403), 'active'), 'authorization-required');
-    assert.equal(classifyRecordWorkflowError(Object.assign(new Error('Invalid field'), { status: 400, issues: [{ path: '/price', message: 'must be number' }] }), 'active'), 'validation-error');
+    assert.equal(
+      classifyRecordWorkflowError(new BrowserDataError('Renew access', 401), 'expired'),
+      'authorization-expired',
+    );
+    assert.equal(
+      classifyRecordWorkflowError(new BrowserDataError('Approve this browser’s access to the protocol', 403), 'active'),
+      'authorization-required',
+    );
+    assert.equal(
+      classifyRecordWorkflowError(
+        Object.assign(new Error('Invalid field'), {
+          status: 400,
+          issues: [{ path: '/price', message: 'must be number' }],
+        }),
+        'active',
+      ),
+      'validation-error',
+    );
   } finally {
     await h.close();
   }
@@ -345,49 +579,89 @@ test('incremental BrowserDataClient.connect(additions) requests only newly added
     await client.connect([watchlistBundle], false, 'read');
     assert.equal(await client.isAuthorized(watchlistBundle.definition.module, 'write'), true);
     assert.equal(await client.isAuthorized(watchlistBundle.definition.module, 'delete'), false);
-    assert.deepEqual(refreshRequests.map(request => request.map(({definition, permissions}) => [definition.module, permissions])), [
-      [[watchlistBundle.definition.module, ['read']]],
-      [[watchlistBundle.definition.module, ['write']]],
-    ], 'A later save asks only for the missing write grant. Repeat reads need no approval.');
-    assert.equal((await client.approvedBundles()).find(bundle => bundle.definition.module === watchlistBundle.definition.module)?.walletAccess, 'write');
-    const directory = new BrowserProtocolService({ ...h.options, getEnbox: () => client.access(), isAuthorized: (uri, access) => client.isAuthorized(uri, access) });
+    assert.deepEqual(
+      refreshRequests.map(request => request.map(({ definition, permissions }) => [definition.module, permissions])),
+      [[[watchlistBundle.definition.module, ['read']]], [[watchlistBundle.definition.module, ['write']]]],
+      'A later save asks only for the missing write grant. Repeat reads need no approval.',
+    );
+    assert.equal(
+      (await client.approvedBundles()).find(bundle => bundle.definition.module === watchlistBundle.definition.module)
+        ?.walletAccess,
+      'write',
+    );
+    const directory = new BrowserProtocolService({
+      ...h.options,
+      getEnbox: () => client.access(),
+      isAuthorized: (uri, access) => client.isAuthorized(uri, access),
+    });
     const summary = (await directory.list()).find(item => item.protocol === watchlistBundle.definition.module);
     assert.equal(summary?.installed, true);
-    assert.equal((await directory.describe('contact_v1')).installed, null, 'An ungranted private protocol cannot be classified as absent.');
+    assert.equal(
+      (await directory.describe('contact_v1')).installed,
+      null,
+      'An ungranted private protocol cannot be classified as absent.',
+    );
   } finally {
     await h.close();
   }
 });
 
-
 test('a fresh connection grants only Briand and Profile as core modules, and renewing upgrades an older read-only grant', async () => {
   const h = await harness();
   const requests: Array<Array<{ definition: { module: string }; permissions: ModuleAccess[] }>> = [];
-  const capture = async ({modules}: { modules: Array<{ definition: { module: string }; permissions: ModuleAccess[] }> }) => {
+  const capture = async ({
+    modules,
+  }: {
+    modules: Array<{ definition: { module: string }; permissions: ModuleAccess[] }>;
+  }) => {
     requests.push(modules);
     throw new Error('Wallet closed for inspection');
   };
   try {
-    const initial = new BrowserDataClient({ createAuth: async () => ({
-      agent: h.api.agent, restoreSession: async () => undefined, connect: capture,
-    }) as any });
+    const initial = new BrowserDataClient({
+      createAuth: async () =>
+        ({
+          agent: h.api.agent,
+          restoreSession: async () => undefined,
+          connect: capture,
+        }) as any,
+    });
     await assert.rejects(initial.connect(), /Wallet closed for inspection/);
     assert.equal(requests[0].length, 2, 'Initial connect requests only Briand and Profile');
     const profile = requests[0].find(entry => entry.definition.module === ProfileDefinition.module);
-    assert.ok(profile?.definition && authoredModuleDefinitionsEqual(profile.definition as any, ProfileDefinition), 'The first wallet request must match the released Profile policy definition.');
-    assert.deepEqual(requests[0].find(entry => entry.definition.module === APPS_PROTOCOL_URI)?.permissions, ['read', 'write', 'delete'], 'Briand core module grants read/write/delete');
+    assert.ok(
+      profile?.definition && authoredModuleDefinitionsEqual(profile.definition as any, ProfileDefinition),
+      'The first wallet request must match the released Profile policy definition.',
+    );
+    assert.deepEqual(
+      requests[0].find(entry => entry.definition.module === APPS_PROTOCOL_URI)?.permissions,
+      ['read', 'write', 'delete'],
+      'Briand core module grants read/write/delete',
+    );
     await h.approveMethods(internalWorkspaceBundle(APPS_PROTOCOL_URI)!, ['read']);
     const owner = h.api.connectedDid;
-    const previous = new BrowserDataClient({ createAuth: async () => ({
-      session: { did: owner, delegateDid: owner }, agent: h.api.agent, getConnectionStatus: async () => ({state:'active'}), refresh: capture,
-    }) as any });
+    const previous = new BrowserDataClient({
+      createAuth: async () =>
+        ({
+          session: { did: owner, delegateDid: owner },
+          agent: h.api.agent,
+          getConnectionStatus: async () => ({ state: 'active' }),
+          refresh: capture,
+        }) as any,
+    });
     (previous as any).enbox = h.api;
-    (previous as any).snapshot = {phase:'connected',did:owner,delegateDid:owner,connection:'active'};
+    (previous as any).snapshot = { phase: 'connected', did: owner, delegateDid: owner, connection: 'active' };
     (previous as any).initialized = Promise.resolve(previous.getSnapshot());
     await assert.rejects(previous.renew(), /Wallet closed for inspection/);
     assert.equal(requests[1].length, 2);
-    assert.deepEqual(requests[1].find(entry => entry.definition.module === APPS_PROTOCOL_URI)?.permissions, ['read', 'write', 'delete']);
-  } finally { await h.close(); }
+    assert.deepEqual(requests[1].find(entry => entry.definition.module === APPS_PROTOCOL_URI)?.permissions, [
+      'read',
+      'write',
+      'delete',
+    ]);
+  } finally {
+    await h.close();
+  }
 });
 
 test('the directory reports when each readable module was last written, for ordering', async () => {
@@ -398,17 +672,26 @@ test('the directory reports when each readable module was last written, for orde
     assert.equal((await entry())?.lastWrite, undefined, 'unreadable modules carry no timestamp');
     await h.service.authorize('bookmarks');
     assert.equal((await entry())?.lastWrite, undefined, 'an empty module has no writes yet');
-    const saved = await h.service.save('bookmarks', { path: 'bookmark', data: { title: 'Directory order', url: 'https://example.com/directory' }, idempotencyKey: 'directory-last-write-1' });
-    assert.equal(saved.committed, true); if (!saved.committed) return;
+    const saved = await h.service.save('bookmarks', {
+      path: 'bookmark',
+      data: { title: 'Directory order', url: 'https://example.com/directory' },
+      idempotencyKey: 'directory-last-write-1',
+    });
+    assert.equal(saved.committed, true);
+    if (!saved.committed) return;
     // The module's newest message: the saved record or a later version of it.
     const lastWrite = (await entry())?.lastWrite ?? '';
     assert.ok(lastWrite >= saved.record.updatedAt && Date.parse(lastWrite) > Date.now() - 60_000, lastWrite);
-  } finally { await h.close(); }
+  } finally {
+    await h.close();
+  }
 });
 
 test('appModules keeps packaged collections available if imports fail and marks approved wallet modules', async () => {
   const service = new BrowserProtocolService({
-    getEnbox: async () => { throw new Error('Network temporarily unavailable'); },
+    getEnbox: async () => {
+      throw new Error('Network temporarily unavailable');
+    },
     authorizeProtocol: async () => {},
     approvedProtocols: async () => ['https://enbox.id/modules/stock-watchlists/v1'],
   });
@@ -444,7 +727,11 @@ test('list, describe, and appModules discover published modules installed on the
     assert.equal(identityDocs.authorized, false);
     assert.equal(identityDocs.installed, true);
     assert.equal(preferences.authorized, false);
-    assert.equal(preferences.installed, null, 'Private published:false module must never leak via unsigned ModulesQuery.');
+    assert.equal(
+      preferences.installed,
+      null,
+      'Private published:false module must never leak via unsigned ModulesQuery.',
+    );
     assert.equal(bookmarks.authorized, false);
     assert.equal(bookmarks.installed, false);
 
@@ -585,8 +872,14 @@ test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized gr
       /Inspect incremental refresh payload/,
     );
     assert.equal(requestedModules.length, 1);
-    assert.ok(requestedModules[0]!.includes(BRIAND_PROTOCOL_URI), 'Expected expiring core Briand access to be renewed alongside the new collection.');
-    assert.ok(requestedModules[0]!.includes(watchlistBundle.definition.module), 'Expected the newly requested collection to be included.');
+    assert.ok(
+      requestedModules[0]!.includes(BRIAND_PROTOCOL_URI),
+      'Expected expiring core Briand access to be renewed alongside the new collection.',
+    );
+    assert.ok(
+      requestedModules[0]!.includes(watchlistBundle.definition.module),
+      'Expected the newly requested collection to be included.',
+    );
   } finally {
     await h.close();
   }
@@ -598,7 +891,12 @@ test('importing a bare ModuleDefinition uses definition.metadata defaults and ac
     const uri = 'https://example.org/modules/book-club/v1';
     const schemaUri = 'https://example.org/modules/book-club/v1/schemas/pick';
     const schemas = {
-      [schemaUri]: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'], additionalProperties: false },
+      [schemaUri]: {
+        type: 'object',
+        properties: { title: { type: 'string' } },
+        required: ['title'],
+        additionalProperties: false,
+      },
     };
     const definitionV1 = {
       module: uri,
@@ -643,7 +941,12 @@ test('Finding #14a: chat capture eligibility requires application/json explicitl
     const entrySchemaUri = `${uri}/schemas/entry`;
     const schemas = {
       [noteSchemaUri]: { type: 'string', minLength: 1, maxLength: 500 },
-      [entrySchemaUri]: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'], additionalProperties: false },
+      [entrySchemaUri]: {
+        type: 'object',
+        properties: { title: { type: 'string' } },
+        required: ['title'],
+        additionalProperties: false,
+      },
     };
     const definition = {
       module: uri,
@@ -660,8 +963,14 @@ test('Finding #14a: chat capture eligibility requires application/json explicitl
     //    while derived JSON chat capture excludes `note` and exposes ONLY `entry`!
     const imported = await h.service.import({ definition, schemas });
     const stored = await h.service.bundle(imported.id);
-    assert.deepEqual(captureDescriptors(stored).map(p => p.path), ['entry']);
-    assert.deepEqual(captureReadablePaths(stored).map(p => p.path), ['entry']);
+    assert.deepEqual(
+      captureDescriptors(stored).map(p => p.path),
+      ['entry'],
+    );
+    assert.deepEqual(
+      captureReadablePaths(stored).map(p => p.path),
+      ['entry'],
+    );
 
     // Manual save + read of the encrypted text/plain `note` path still works cleanly!
     await h.service.authorize(imported.id);
@@ -694,7 +1003,10 @@ test('Finding #14a: chat capture eligibility requires application/json explicitl
         [legacySchemaUri]: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
       },
     };
-    assert.deepEqual(captureDescriptors(legacyBundle).map(p => p.path), ['item']);
+    assert.deepEqual(
+      captureDescriptors(legacyBundle).map(p => p.path),
+      ['item'],
+    );
   } finally {
     await h.close();
   }
@@ -706,7 +1018,12 @@ test('Recheck #2 & #S4: concurrent browser importers collapse identical catalog 
     const uri = 'https://briand.app/modules/private/mconcurrent0000000000001/v1';
     const schemaUri = `${uri}/schemas/entry`;
     const schemas = {
-      [schemaUri]: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+      [schemaUri]: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+        required: ['id'],
+        additionalProperties: false,
+      },
     };
     const definition = {
       module: uri,
@@ -733,11 +1050,18 @@ test('Recheck #2 & #S4: concurrent browser importers collapse identical catalog 
       filter: { tags: { key: hashed } },
       pagination: { limit: 10 },
     });
-    assert.equal(physical.records.length, 1, 'concurrent identical imports must leave exactly one physical catalog entry');
+    assert.equal(
+      physical.records.length,
+      1,
+      'concurrent identical imports must leave exactly one physical catalog entry',
+    );
 
     // A subsequent metadata-only edit succeeds cleanly without 409 conflict!
     const edited = await tabB.import({
-      definition: { ...definition, metadata: { title: 'Concurrent Catalog Renamed', description: 'Updated description.' } },
+      definition: {
+        ...definition,
+        metadata: { title: 'Concurrent Catalog Renamed', description: 'Updated description.' },
+      },
       schemas,
     });
     assert.equal(edited.label, 'Concurrent Catalog Renamed');

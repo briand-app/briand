@@ -7,19 +7,14 @@ import {
   verifySplitPlaneAssertion,
   type GatewayToMachineClaims,
 } from '@briand/shared/split-plane-auth';
-import type {
-  SealedMachineDelegatedSessionEnvelope,
-} from '@briand/shared/capability-contract';
+import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
 import type { MachineDelegatedReadOperation } from './mcp/delegated-dwn-store.js';
 import { MemoryMcpError } from './mcp/mcp-server.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BackgroundDwnError } from './background-dwn-store.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';
 import { MAX_APP_BUILD_BYTES, type AppBuildPackage } from '@briand/shared/app-artifacts';
-import {
-  MachineJevViolationError,
-  WorkerMachineRuntime,
-} from './worker-machine-runtime.js';
+import { MachineJevViolationError, WorkerMachineRuntime } from './worker-machine-runtime.js';
 import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const MAX_MACHINE_REQ_BYTES = 524_288; // 512 KiB
@@ -142,7 +137,10 @@ export class WorkerMachineServer {
     try {
       const isAppBuild = method === 'POST' && reqPath === '/internal/worker/background/apps/build';
       const isBackgroundData = method === 'POST' && reqPath === '/internal/worker/background/data';
-      rawBytes = await readRawBody(req, isAppBuild ? MAX_APP_BUILD_BYTES : isBackgroundData ? MAX_BACKGROUND_DATA_REQ_BYTES : MAX_MACHINE_REQ_BYTES);
+      rawBytes = await readRawBody(
+        req,
+        isAppBuild ? MAX_APP_BUILD_BYTES : isBackgroundData ? MAX_BACKGROUND_DATA_REQ_BYTES : MAX_MACHINE_REQ_BYTES,
+      );
     } catch (err) {
       sendJsonResponse(res, 413, { ok: false, error: err instanceof Error ? err.message : 'Payload too large.' });
       return;
@@ -246,26 +244,36 @@ export class WorkerMachineServer {
       if (method === 'POST' && reqPath === '/internal/worker/background/data') {
         const body = parseBody<{ request: BackgroundDataOperation; expiresAt: number }>();
         // Durations only, so the gateway can say where a slow operation spent its time.
-        const timing: { sessionMs?: number } = {}, received = Date.now();
+        const timing: { sessionMs?: number } = {},
+          received = Date.now();
         const result = await this.runtime.executeBackgroundData(body.request, body.expiresAt, timing);
-        sendJsonResponse(res, 200, { ok: true, result, timing: { workerMs: Date.now() - received, sessionMs: timing.sessionMs } });
+        sendJsonResponse(res, 200, {
+          ok: true,
+          result,
+          timing: { workerMs: Date.now() - received, sessionMs: timing.sessionMs },
+        });
         return;
       }
       if (method === 'POST' && reqPath === '/internal/worker/background/apps/build') {
         const abort = new AbortController();
-        res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+        res.once('close', () => {
+          if (!res.writableEnded) abort.abort();
+        });
         const artifact = await this.runtime.appArtifacts.build(parseBody<AppBuildPackage>(), { signal: abort.signal });
-        sendJsonResponse(res, 200, { ok: true, artifact }); return;
+        sendJsonResponse(res, 200, { ok: true, artifact });
+        return;
       }
       if (method === 'POST' && reqPath === '/internal/worker/background/apps/read') {
         const body = parseBody<{ appId: string; versionId: string }>();
         const artifact = await this.runtime.appArtifacts.read(body.appId, body.versionId);
-        sendJsonResponse(res, 200, { ok: true, artifact }); return;
+        sendJsonResponse(res, 200, { ok: true, artifact });
+        return;
       }
       if (method === 'POST' && reqPath === '/internal/worker/background/apps/delete') {
         const body = parseBody<{ appId: string }>();
         await this.runtime.appArtifacts.deleteApp(body.appId);
-        sendJsonResponse(res, 200, { ok: true }); return;
+        sendJsonResponse(res, 200, { ok: true });
+        return;
       }
 
       if (method === 'POST' && reqPath === '/internal/worker/dwn/delegated-read') {
@@ -339,7 +347,8 @@ export class WorkerMachineServer {
       if (
         error instanceof WorkerSandboxSecurityError ||
         error instanceof MemoryMcpError ||
-        error instanceof BackgroundDwnError || error instanceof MicroAppBuildError
+        error instanceof BackgroundDwnError ||
+        error instanceof MicroAppBuildError
       ) {
         sendJsonResponse(res, error.status, {
           ok: false,
@@ -353,8 +362,9 @@ export class WorkerMachineServer {
       const message = error instanceof Error ? error.message : 'Worker machine request failed.';
       const status = /not found|No worker is registered/.test(message)
         ? 404
-        : (error as { status?: number })?.status ?? 500;
-      const at = errorOrigin(error), transport = transportReasons(error);
+        : ((error as { status?: number })?.status ?? 500);
+      const at = errorOrigin(error),
+        transport = transportReasons(error);
       sendJsonResponse(res, status >= 400 && status <= 599 ? status : 500, {
         ok: false,
         error: message,

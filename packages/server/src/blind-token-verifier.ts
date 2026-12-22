@@ -61,8 +61,7 @@ export interface VerifiedBriandToken {
 }
 
 export type BriandBatchValidationResult =
-  | { isValid: true; verified: VerifiedBriandToken[] }
-  | { isValid: false; status: number; code: string; detail: string };
+  { isValid: true; verified: VerifiedBriandToken[] } | { isValid: false; status: number; code: string; detail: string };
 
 function fromBase64Url(input: string): Uint8Array {
   if (typeof input !== 'string' || !BASE64URL_REGEX.test(input) || input.length % 4 === 1) {
@@ -117,7 +116,12 @@ export class BriandBlindTokenVerifier {
     if (!forceRefresh && this.cachedKeys?.config && now - this.cachedKeys.fetchedAt < JWKS_CACHE_TTL_MS) {
       return this.cachedKeys.config;
     }
-    if (forceRefresh && this.cachedKeys?.config && this.lastForceRefreshAt !== undefined && now - this.lastForceRefreshAt < BriandBlindTokenVerifier.FORCE_REFRESH_COOLDOWN_MS) {
+    if (
+      forceRefresh &&
+      this.cachedKeys?.config &&
+      this.lastForceRefreshAt !== undefined &&
+      now - this.lastForceRefreshAt < BriandBlindTokenVerifier.FORCE_REFRESH_COOLDOWN_MS
+    ) {
       return this.cachedKeys.config;
     }
     if (forceRefresh) {
@@ -230,7 +234,7 @@ export class BriandBlindTokenVerifier {
     let keys: BlindIssuerJwk[];
     try {
       keys = await this.getKeys(false);
-      if (tokens.some((t) => !keys.some((k) => k.kid === t.kid))) {
+      if (tokens.some(t => !keys.some(k => k.kid === t.kid))) {
         keys = await this.getKeys(true);
       }
     } catch (error) {
@@ -242,7 +246,7 @@ export class BriandBlindTokenVerifier {
       };
     }
 
-    const keyMap = new Map(keys.map((k) => [k.kid, k]));
+    const keyMap = new Map(keys.map(k => [k.kid, k]));
     const allowedUnits = new Set<string>(BRIAND_ALLOWED_UNITS);
     const seen = new Set<string>();
     const verified: VerifiedBriandToken[] = [];

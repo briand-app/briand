@@ -36,14 +36,25 @@ describe('U2: Workload Account Proofs and Fleet Quota & Machine Ledger', () => {
 
     // Any number of legacy workers may run at once; there is no concurrency allowance.
     for (let slot = 1; slot <= 6; slot++) {
-      ledger.registerWorker(accountId, { slotIndex: slot, workerDid: `did:dht:worker-${slot}`, name: `Worker #${slot}`, role: 'Data Processor' });
+      ledger.registerWorker(accountId, {
+        slotIndex: slot,
+        workerDid: `did:dht:worker-${slot}`,
+        name: `Worker #${slot}`,
+        role: 'Data Processor',
+      });
       ledger.setWorkerStatus(accountId, slot, 'running');
     }
     assert.equal(ledger.getMachine(accountId)?.status, 'running');
 
     // Lot numbers stay bounded by the machine size.
     assert.throws(
-      () => ledger.registerWorker(accountId, { slotIndex: 21, workerDid: 'did:dht:worker-21', name: 'Worker #21', role: 'Extra' }),
+      () =>
+        ledger.registerWorker(accountId, {
+          slotIndex: 21,
+          workerDid: 'did:dht:worker-21',
+          name: 'Worker #21',
+          role: 'Extra',
+        }),
       (err: unknown) => err instanceof FleetQuotaError && err.code === 'MAX_LOTS_EXCEEDED',
     );
 
@@ -62,4 +73,3 @@ describe('U2: Workload Account Proofs and Fleet Quota & Machine Ledger', () => {
     ledger.close();
   });
 });
-

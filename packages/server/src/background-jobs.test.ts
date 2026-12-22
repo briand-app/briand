@@ -10,14 +10,25 @@ const secret = 'background-job-test-secret-at-least-32-bytes';
 const alice = 'did:jwk:alice-background';
 const bob = 'did:jwk:bob-background';
 const request = (key: string, ownerDid = alice): EnqueueJob => ({
-  ownerDid, kind: 'capture.records', title: 'Private capture title',
-  input: { message: 'PRIVATE-PAYLOAD-728341', records: [{ symbol: 'EXAMPLE' }] }, idempotencyKey: key,
+  ownerDid,
+  kind: 'capture.records',
+  title: 'Private capture title',
+  input: { message: 'PRIVATE-PAYLOAD-728341', records: [{ symbol: 'EXAMPLE' }] },
+  idempotencyKey: key,
 });
 async function fixture(now?: () => number) {
   const dir = await mkdtemp(join(tmpdir(), 'enbox-background-test-'));
   const path = join(dir, 'jobs.sqlite');
   const ledger = new BackgroundJobLedger({ path, secret, now });
-  return { dir, path, ledger, close: async () => { ledger.close(); await rm(dir, { recursive: true, force: true }); } };
+  return {
+    dir,
+    path,
+    ledger,
+    close: async () => {
+      ledger.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
 }
 async function until(predicate: () => boolean, timeout = 3000): Promise<void> {
   const deadline = Date.now() + timeout;
@@ -34,13 +45,19 @@ test('accepted jobs survive reopening, keep private content encrypted, and isola
     const job = f.ledger.enqueue(request('source-message-1'));
     const duplicate = f.ledger.enqueue({ ...request('source-message-1'), title: 'A different display title' });
     assert.equal(duplicate.id, job.id);
-    assert.throws(() => f.ledger.enqueue({ ...request('source-message-1'), input: { changed: true } }), /different work/);
+    assert.throws(
+      () => f.ledger.enqueue({ ...request('source-message-1'), input: { changed: true } }),
+      /different work/,
+    );
     const other = f.ledger.enqueue(request('source-message-1', bob));
     assert.notEqual(other.id, job.id);
     assert.throws(() => f.ledger.get(bob, job.id), /not found/);
     assert.throws(() => f.ledger.cancel(bob, job.id), /not found/);
     assert.equal(f.ledger.list(bob).length, 1);
-    assert.equal(f.ledger.events(bob).every(event => event.jobId === other.id), true);
+    assert.equal(
+      f.ledger.events(bob).every(event => event.jobId === other.id),
+      true,
+    );
     f.ledger.close();
     const stored = (await readFile(f.path)).toString('utf8');
     assert.equal(stored.includes('PRIVATE-PAYLOAD-728341'), false);
@@ -49,7 +66,10 @@ test('accepted jobs survive reopening, keep private content encrypted, and isola
     assert.equal(reopened.get(alice, job.id).status, 'queued');
     const lease = reopened.claim(5000)!;
     assert.deepEqual(lease.input, request('ignored').input);
-  } finally { reopened?.close(); await f.close(); }
+  } finally {
+    reopened?.close();
+    await f.close();
+  }
 });
 
 test('expired claims are recovered across processes and fenced from committing, while same-owner execution is serialized', async () => {
@@ -78,7 +98,10 @@ test('expired claims are recovered across processes and fenced from committing, 
     assert.deepEqual(f.ledger.get(alice, recovered.job.id).result, { recordId: 'actual-dwn-receipt' });
     assert.equal(f.ledger.list(alice).filter(job => job.status === 'succeeded').length, 1);
     assert.equal([first.id, queued.id].includes(recovered.job.id), true);
-  } finally { second.close(); await f.close(); }
+  } finally {
+    second.close();
+    await f.close();
+  }
 });
 
 test('cancel invalidates running effects immediately; waits and errors persist and resume only for their owner', async () => {
@@ -87,7 +110,10 @@ test('cancel invalidates running effects immediately; waits and errors persist a
     const job = f.ledger.enqueue(request('permission'));
     const lease = f.ledger.claim(5000)!;
     f.ledger.checkpoint(lease, 'prepared', { operation: 'stable-write-key' });
-    f.ledger.wait(lease, 'waiting_permission', { code: 'GRANT_REQUIRED', message: 'Connect your wallet to allow capture.' });
+    f.ledger.wait(lease, 'waiting_permission', {
+      code: 'GRANT_REQUIRED',
+      message: 'Connect your wallet to allow capture.',
+    });
     assert.equal(f.ledger.claim(5000), undefined);
     assert.throws(() => f.ledger.resume(bob, job.id), /not found/);
     assert.equal(f.ledger.resume(alice, job.id).status, 'queued');
@@ -98,9 +124,14 @@ test('cancel invalidates running effects immediately; waits and errors persist a
     assert.equal(f.ledger.get(alice, job.id).status, 'cancelled');
     assert.throws(() => f.ledger.resume(alice, job.id), /cannot be resumed/);
     const events = f.ledger.events(alice, 0, job.id);
-    assert.deepEqual(events.map(event => event.status), ['queued', 'running', 'running', 'waiting_permission', 'queued', 'running', 'cancelled']);
+    assert.deepEqual(
+      events.map(event => event.status),
+      ['queued', 'running', 'running', 'waiting_permission', 'queued', 'running', 'cancelled'],
+    );
     assert.equal(f.ledger.events(alice, events.at(-1)!.sequence).length, 0);
-  } finally { await f.close(); }
+  } finally {
+    await f.close();
+  }
 });
 
 test('completion and downstream work commit atomically, and conflicting follow-ups roll back completion', async () => {
@@ -109,14 +140,19 @@ test('completion and downstream work commit atomically, and conflicting follow-u
     const first = f.ledger.enqueue(request('capture'));
     const lease = f.ledger.claim(5000)!;
     const { ownerDid: _, ...followup } = request('capture');
-    assert.throws(() => f.ledger.complete(lease, { saved: true }, [{ ...followup, kind: 'apps.suggest' }]), /different work/);
+    assert.throws(
+      () => f.ledger.complete(lease, { saved: true }, [{ ...followup, kind: 'apps.suggest' }]),
+      /different work/,
+    );
     assert.equal(f.ledger.get(alice, first.id).status, 'running');
     f.ledger.complete(lease, { saved: true }, [{ ...followup, idempotencyKey: 'after-capture', kind: 'apps.suggest' }]);
     assert.equal(f.ledger.get(alice, first.id).status, 'succeeded');
     const next = f.ledger.claim(5000)!;
     assert.equal(next.job.kind, 'apps.suggest');
     assert.equal(f.ledger.list(alice).length, 2);
-  } finally { await f.close(); }
+  } finally {
+    await f.close();
+  }
 });
 
 test('recurring jobs are enqueued exactly once per occurrence across queue connections and coalesce downtime', async () => {
@@ -124,8 +160,28 @@ test('recurring jobs are enqueued exactly once per occurrence across queue conne
   const f = await fixture(() => now);
   const other = new BackgroundJobLedger({ path: f.path, secret, now: () => now });
   try {
-    f.ledger.upsertSchedule({ ownerDid: alice, id: 'watchlist-refresh', kind: 'apps.refresh', title: 'Refresh watchlist', input: { appId: 'watchlist' }, intervalMs: 60_000, enabled: true });
-    assert.throws(() => other.upsertSchedule({ ownerDid: bob, id: 'watchlist-refresh', kind: 'apps.refresh', title: 'Steal schedule', input: {}, intervalMs: 60_000, enabled: true }), /not found/);
+    f.ledger.upsertSchedule({
+      ownerDid: alice,
+      id: 'watchlist-refresh',
+      kind: 'apps.refresh',
+      title: 'Refresh watchlist',
+      input: { appId: 'watchlist' },
+      intervalMs: 60_000,
+      enabled: true,
+    });
+    assert.throws(
+      () =>
+        other.upsertSchedule({
+          ownerDid: bob,
+          id: 'watchlist-refresh',
+          kind: 'apps.refresh',
+          title: 'Steal schedule',
+          input: {},
+          intervalMs: 60_000,
+          enabled: true,
+        }),
+      /not found/,
+    );
     assert.equal(f.ledger.enqueueDueSchedules(), 0);
     now += 3 * 60_000;
     assert.equal(other.enqueueDueSchedules(), 1);
@@ -136,7 +192,10 @@ test('recurring jobs are enqueued exactly once per occurrence across queue conne
     assert.equal(f.ledger.enqueueDueSchedules(), 1);
     assert.equal(other.enqueueDueSchedules(), 0);
     assert.equal(f.ledger.list(alice).length, 2);
-  } finally { other.close(); await f.close(); }
+  } finally {
+    other.close();
+    await f.close();
+  }
 });
 
 test('bounded retries end interrupted executions and explicit retry retains checkpoint/history', async () => {
@@ -156,14 +215,18 @@ test('bounded retries end interrupted executions and explicit retry retains chec
     assert.equal(third.job.attempts, 3);
     assert.deepEqual(third.checkpoint, { source: 'artifact-reference' });
     f.ledger.complete(third, { recovered: true });
-  } finally { await f.close(); }
+  } finally {
+    await f.close();
+  }
 });
 
 test('generic runner continues independently of submitters and persists permission waits', async () => {
   const f = await fixture();
   const runner = new BackgroundJobRunner(f.ledger, { pollMs: 10 });
   let release!: () => void;
-  const work = new Promise<void>(resolve => { release = resolve; });
+  const work = new Promise<void>(resolve => {
+    release = resolve;
+  });
   let started = false;
   runner.register('capture.records', async (_input, context) => {
     started = true;
@@ -172,7 +235,9 @@ test('generic runner continues independently of submitters and persists permissi
     context.assertActive();
     return { result: { recordId: 'confirmed-record' } };
   });
-  runner.register('apps.build', async () => { throw new JobWaitError('waiting_permission', 'APP_GRANT', 'Authorize this app module.'); });
+  runner.register('apps.build', async () => {
+    throw new JobWaitError('waiting_permission', 'APP_GRANT', 'Authorize this app module.');
+  });
   try {
     const job = f.ledger.enqueue(request('submitted-and-left'));
     runner.start();
@@ -185,18 +250,29 @@ test('generic runner continues independently of submitters and persists permissi
     const needsGrant = f.ledger.enqueue({ ...request('build'), kind: 'apps.build' });
     await until(() => f.ledger.get(alice, needsGrant.id).status === 'waiting_permission');
     assert.equal(f.ledger.get(alice, needsGrant.id).error?.code, 'APP_GRANT');
-  } finally { release(); await runner.close(); await f.close(); }
+  } finally {
+    release();
+    await runner.close();
+    await f.close();
+  }
 });
 
-test('a long app build never blocks the same owner\'s chat, while chat turns stay in order', async () => {
+test("a long app build never blocks the same owner's chat, while chat turns stay in order", async () => {
   const f = await fixture();
   const runner = new BackgroundJobRunner(f.ledger, { pollMs: 10 });
   let finishBuild!: () => void;
-  const build = new Promise<void>(resolve => { finishBuild = resolve; });
+  const build = new Promise<void>(resolve => {
+    finishBuild = resolve;
+  });
   let releaseFirstTurn!: () => void;
-  const firstTurn = new Promise<void>(resolve => { releaseFirstTurn = resolve; });
+  const firstTurn = new Promise<void>(resolve => {
+    releaseFirstTurn = resolve;
+  });
   const turnsStarted: string[] = [];
-  runner.register('apps.build', async () => { await build; return { result: {} }; });
+  runner.register('apps.build', async () => {
+    await build;
+    return { result: {} };
+  });
   runner.register('assistant.turn', async input => {
     const key = (input as { key: string }).key;
     turnsStarted.push(key);
@@ -216,16 +292,37 @@ test('a long app build never blocks the same owner\'s chat, while chat turns sta
     await until(() => f.ledger.get(alice, second.id).status === 'succeeded');
     assert.equal(f.ledger.get(alice, first.id).status, 'succeeded');
     assert.equal(f.ledger.get(alice, app.id).status, 'running');
-  } finally { releaseFirstTurn(); finishBuild(); await runner.close(); await f.close(); }
+  } finally {
+    releaseFirstTurn();
+    finishBuild();
+    await runner.close();
+    await f.close();
+  }
 });
 
 test('forgetting a source redacts its jobs and descendants, fences running work, and suppresses transcript replay for only its owner', async () => {
   const f = await fixture();
   try {
-    const root = f.ledger.enqueue({ ...request('sync-source'), kind: 'conversation.sync', input: { session: { externalId: 'external-thread-1', messages: [{ id: 'external-message-1', content: 'PRIVATE TRANSCRIPT' }] } } });
+    const root = f.ledger.enqueue({
+      ...request('sync-source'),
+      kind: 'conversation.sync',
+      input: {
+        session: {
+          externalId: 'external-thread-1',
+          messages: [{ id: 'external-message-1', content: 'PRIVATE TRANSCRIPT' }],
+        },
+      },
+    });
     const lease = f.ledger.claim(5000)!;
     f.ledger.checkpoint(lease, 'saved', { conversationId: 'dwn-conversation-1' });
-    f.ledger.complete(lease, { conversationId: 'dwn-conversation-1' }, [{ kind: 'capture.records', title: 'Private child title', input: { conversationId: 'dwn-conversation-1', text: 'PRIVATE CHILD' }, idempotencyKey: 'derived' }]);
+    f.ledger.complete(lease, { conversationId: 'dwn-conversation-1' }, [
+      {
+        kind: 'capture.records',
+        title: 'Private child title',
+        input: { conversationId: 'dwn-conversation-1', text: 'PRIVATE CHILD' },
+        idempotencyKey: 'derived',
+      },
+    ]);
     const child = f.ledger.claim(5000)!;
     const forgotten = f.ledger.forgetSources(alice, ['dwn-conversation-1']);
     assert.deepEqual(new Set(forgotten), new Set([root.id, child.job.id]));
@@ -233,9 +330,21 @@ test('forgetting a source redacts its jobs and descendants, fences running work,
     assert.equal(f.ledger.get(alice, root.id).title, 'Forgotten work');
     assert.equal(f.ledger.get(alice, root.id).result, undefined);
     assert.throws(() => f.ledger.resume(alice, root.id), /cannot be resumed/);
-    assert.throws(() => f.ledger.enqueue({ ...request('replayed-source'), input: { session: { externalId: 'external-thread-1', messages: ['Even edited text'] } } }), /forgotten/);
-    assert.equal(f.ledger.enqueue({ ...request('other-owner', bob), input: { conversationId: 'dwn-conversation-1' } }).status, 'queued');
-  } finally { await f.close(); }
+    assert.throws(
+      () =>
+        f.ledger.enqueue({
+          ...request('replayed-source'),
+          input: { session: { externalId: 'external-thread-1', messages: ['Even edited text'] } },
+        }),
+      /forgotten/,
+    );
+    assert.equal(
+      f.ledger.enqueue({ ...request('other-owner', bob), input: { conversationId: 'dwn-conversation-1' } }).status,
+      'queued',
+    );
+  } finally {
+    await f.close();
+  }
 });
 
 test('dependent work survives a full account queue without blocking parent completion', async () => {
@@ -244,14 +353,26 @@ test('dependent work survives a full account queue without blocking parent compl
     const root = f.ledger.enqueue(request('parent'));
     const lease = f.ledger.claim(5000)!;
     for (let index = 0; index < 99; index++) f.ledger.enqueue(request(`full-${index}`));
-    f.ledger.complete(lease, { saved: true }, [1, 2].map(index => ({ kind: 'apps.suggest' as const, title: 'Suggest apps', input: { modules: [] }, idempotencyKey: `child-${index}`, origin: { channel: 'mcp' as const, actorId: 'connector-to-revoke' } })));
+    f.ledger.complete(
+      lease,
+      { saved: true },
+      [1, 2].map(index => ({
+        kind: 'apps.suggest' as const,
+        title: 'Suggest apps',
+        input: { modules: [] },
+        idempotencyKey: `child-${index}`,
+        origin: { channel: 'mcp' as const, actorId: 'connector-to-revoke' },
+      })),
+    );
     assert.equal(f.ledger.get(alice, root.id).status, 'succeeded');
     assert.equal(f.ledger.enqueuePendingFollowups(), 0);
     const next = f.ledger.claim(5000)!;
     f.ledger.complete(next, {});
     assert.equal(f.ledger.enqueuePendingFollowups(), 1);
     assert.equal(f.ledger.actorJobs(alice, 'connector-to-revoke').length, 2);
-  } finally { await f.close(); }
+  } finally {
+    await f.close();
+  }
 });
 
 test('failed assistant.turn exposes fallback conversation and userMessage unless forgotten', async () => {
@@ -266,7 +387,11 @@ test('failed assistant.turn exposes fallback conversation and userMessage unless
       maxAttempts: 1,
     });
     const lease = f.ledger.claim(5000)!;
-    f.ledger.fail(lease, { code: 'INSUFFICIENT_CREDITS', message: 'Not enough credits to run inference.' }, { retryable: false });
+    f.ledger.fail(
+      lease,
+      { code: 'INSUFFICIENT_CREDITS', message: 'Not enough credits to run inference.' },
+      { retryable: false },
+    );
 
     const view = f.ledger.get(alice, failedJob.id);
     assert.equal(view.status, 'failed');
@@ -279,7 +404,9 @@ test('failed assistant.turn exposes fallback conversation and userMessage unless
     f.ledger.forgetSources(alice, ['conv-123']);
     const forgottenView = f.ledger.get(alice, failedJob.id);
     assert.equal(forgottenView.progress, undefined);
-  } finally { await f.close(); }
+  } finally {
+    await f.close();
+  }
 });
 
 test('apps.build checkpoints expose only numeric repair progress and never leak source or diagnostics', async () => {
@@ -309,14 +436,18 @@ test('apps.build checkpoints expose only numeric repair progress and never leak 
     });
     assert.equal(JSON.stringify(view).includes('SECRET_SOURCE_CODE'), false);
     assert.equal(JSON.stringify(view).includes('SECRET_DIAGNOSTICS'), false);
-  } finally { await f.close(); }
+  } finally {
+    await f.close();
+  }
 });
 
-test('passive background jobs never block the same owner\'s interactive assistant.turn', async () => {
+test("passive background jobs never block the same owner's interactive assistant.turn", async () => {
   const f = await fixture();
   const runner = new BackgroundJobRunner(f.ledger, { pollMs: 10 });
   let releasePassive!: () => void;
-  const passiveWork = new Promise<void>(resolve => { releasePassive = resolve; });
+  const passiveWork = new Promise<void>(resolve => {
+    releasePassive = resolve;
+  });
   let passiveStarted = false;
   runner.register('capture.records', async () => {
     passiveStarted = true;
@@ -336,5 +467,9 @@ test('passive background jobs never block the same owner\'s interactive assistan
 
     releasePassive();
     await until(() => f.ledger.get(alice, passive.id).status === 'succeeded');
-  } finally { releasePassive(); await runner.close(); await f.close(); }
+  } finally {
+    releasePassive();
+    await runner.close();
+    await f.close();
+  }
 });

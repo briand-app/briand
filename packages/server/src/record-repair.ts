@@ -2,15 +2,37 @@ import type { JsonSchema } from '@briand/shared/record-schema';
 
 /** An IANA zone the runtime knows, or undefined. Anything else from a browser or a model is dropped, not trusted. */
 export function knownTimeZone(value: unknown): string | undefined {
-  if (typeof value !== 'string' || value.length > 64 || !/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){0,2}$/.test(value)) return undefined;
-  try { new Intl.DateTimeFormat('en-US', { timeZone: value }); return value; } catch { return undefined; }
+  if (
+    typeof value !== 'string' ||
+    value.length > 64 ||
+    !/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){0,2}$/.test(value)
+  )
+    return undefined;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return value;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The offset, in minutes, that a zone has at an instant. */
 function offsetMinutes(zone: string, instant: number): number {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(instant));
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: zone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(instant));
   const part = (type: string) => Number(parts.find(item => item.type === type)!.value);
-  return Math.round((Date.UTC(part('year'), part('month') - 1, part('day'), part('hour'), part('minute'), part('second')) - instant) / 60000);
+  return Math.round(
+    (Date.UTC(part('year'), part('month') - 1, part('day'), part('hour'), part('minute'), part('second')) - instant) /
+      60000,
+  );
 }
 
 /**
@@ -28,7 +50,8 @@ export function wallClockInZone(value: string, zone: string): string | undefined
   // settles the hours either side of a daylight-saving change.
   let offset = offsetMinutes(zone, wall);
   offset = offsetMinutes(zone, wall - offset * 60000);
-  const sign = offset < 0 ? '-' : '+', size = Math.abs(offset);
+  const sign = offset < 0 ? '-' : '+',
+    size = Math.abs(offset);
   return `${year}-${month}-${day}T${hour}:${minute}:${second}${sign}${String(Math.floor(size / 60)).padStart(2, '0')}:${String(size % 60).padStart(2, '0')}`;
 }
 
@@ -36,7 +59,11 @@ export function wallClockInZone(value: string, zone: string): string | undefined
  * Completes wall-clock times in a record's date-time fields with the offset of the record's own `timeZone`, or
  * failing that the owner's. Fields already carrying an offset, and records with no usable zone, are left as given.
  */
-export function completeDateTimes(data: Record<string, unknown>, schema: JsonSchema | undefined, ownerZone?: string): Record<string, unknown> {
+export function completeDateTimes(
+  data: Record<string, unknown>,
+  schema: JsonSchema | undefined,
+  ownerZone?: string,
+): Record<string, unknown> {
   const properties = (schema as { properties?: Record<string, { format?: string }> } | undefined)?.properties;
   if (!properties) return data;
   const zone = knownTimeZone(data.timeZone) ?? ownerZone;

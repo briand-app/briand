@@ -3,20 +3,32 @@ import type { WebSource } from './web-sources.js';
 
 /** Public job contract. Queue leases and sealed inputs never cross this boundary. */
 export const BACKGROUND_JOB_KINDS = [
-  'assistant.turn', 'capture.records', 'capture.undo', 'apps.suggest', 'apps.build',
-  'apps.publish', 'apps.refresh', 'conversation.sync', 'memory.propose', 'memory.dream', 'routine.run', 'records.read', 'module.access',
+  'assistant.turn',
+  'capture.records',
+  'capture.undo',
+  'apps.suggest',
+  'apps.build',
+  'apps.publish',
+  'apps.refresh',
+  'conversation.sync',
+  'memory.propose',
+  'memory.dream',
+  'routine.run',
+  'records.read',
+  'module.access',
 ] as const;
-export type BackgroundJobKind = typeof BACKGROUND_JOB_KINDS[number];
+export type BackgroundJobKind = (typeof BACKGROUND_JOB_KINDS)[number];
 export type BackgroundJobStatus =
-  | 'queued' | 'running' | 'waiting_permission' | 'waiting_review' | 'waiting_configuration'
-  | 'succeeded' | 'failed' | 'cancelled';
+  | 'queued'
+  | 'running'
+  | 'waiting_permission'
+  | 'waiting_review'
+  | 'waiting_configuration'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
 
-export type AppPublicationState =
-  | 'not_requested'
-  | 'pending'
-  | 'held'
-  | 'published'
-  | 'failed';
+export type AppPublicationState = 'not_requested' | 'pending' | 'held' | 'published' | 'failed';
 
 /** Where an app request should appear when its initiating view is reopened.
  * These references are for navigation. They confer no access to an app or job. */
@@ -70,7 +82,13 @@ export interface BackgroundJob {
   completedAt?: string;
   error?: { code: string; message: string; retryable?: boolean };
   result?: unknown;
-  origin?: { channel: 'site' | 'mcp' | 'system'; actorId: string; grantGeneration?: number; lineageGeneration?: number; grantedScopes?: readonly string[] };
+  origin?: {
+    channel: 'site' | 'mcp' | 'system';
+    actorId: string;
+    grantGeneration?: number;
+    lineageGeneration?: number;
+    grantedScopes?: readonly string[];
+  };
   appContext?: AppJobContext;
   publicationJob?: BackgroundJob;
   progress?: {

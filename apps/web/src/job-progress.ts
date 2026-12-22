@@ -42,25 +42,25 @@ export function jobStep(job: Pick<BackgroundJob, 'status' | 'stage' | 'progress'
   if (job.stage === 'repairing_source' && typeof job.progress?.repairs === 'number' && job.progress.repairs > 0) {
     return `${base} (attempt ${job.progress.repairs} of ${job.progress.maxRepairs ?? 3})`;
   }
-  if (job.stage === 'repairing_source_format' && typeof job.progress?.formatRepairs === 'number' && job.progress.formatRepairs > 0) {
+  if (
+    job.stage === 'repairing_source_format' &&
+    typeof job.progress?.formatRepairs === 'number' &&
+    job.progress.formatRepairs > 0
+  ) {
     return `${base} (retry ${job.progress.formatRepairs} of ${job.progress.maxFormatRepairs ?? 2})`;
   }
-  if (job.stage === 'polishing_app_visuals' && typeof job.progress?.visualRepairs === 'number' && job.progress.visualRepairs > 0) {
+  if (
+    job.stage === 'polishing_app_visuals' &&
+    typeof job.progress?.visualRepairs === 'number' &&
+    job.progress.visualRepairs > 0
+  ) {
     return `${base} (pass ${job.progress.visualRepairs} of ${job.progress.maxVisualRepairs ?? 1})`;
   }
   return base;
 }
 
 export type AppBuildStepId =
-  | 'plan'
-  | 'questions'
-  | 'sources'
-  | 'write'
-  | 'test'
-  | 'repair'
-  | 'visual'
-  | 'save'
-  | 'publish';
+  'plan' | 'questions' | 'sources' | 'write' | 'test' | 'repair' | 'visual' | 'save' | 'publish';
 
 export interface AppBuildStepItem {
   id: AppBuildStepId;
@@ -68,14 +68,20 @@ export interface AppBuildStepItem {
   state: 'done' | 'current' | 'pending' | 'warning';
 }
 
-export function extractJobVerification(job: Pick<BackgroundJob, 'progress' | 'result'> | undefined): AppVerificationSummary | undefined {
+export function extractJobVerification(
+  job: Pick<BackgroundJob, 'progress' | 'result'> | undefined,
+): AppVerificationSummary | undefined {
   if (!job) return undefined;
   if (job.progress?.verification) return job.progress.verification;
   if (isRecord(job.result)) {
     if (isRecord(job.result.verification) && typeof job.result.verification.status === 'string') {
       return job.result.verification as unknown as AppVerificationSummary;
     }
-    if (isRecord(job.result.app) && isRecord(job.result.app.verification) && typeof job.result.app.verification.status === 'string') {
+    if (
+      isRecord(job.result.app) &&
+      isRecord(job.result.app.verification) &&
+      typeof job.result.app.verification.status === 'string'
+    ) {
       return job.result.app.verification as unknown as AppVerificationSummary;
     }
   }
@@ -138,14 +144,17 @@ export function describeVerification(verification: AppVerificationSummary | unde
     return {
       tone: 'warn',
       label: 'Workflow not verified',
-      detail: 'The preview rendered cleanly, but an automated workflow check could not match a control. Review the preview before publishing.',
+      detail:
+        'The preview rendered cleanly, but an automated workflow check could not match a control. Review the preview before publishing.',
     };
   }
   if (verification.status === 'unavailable') {
     return {
       tone: 'warn',
       label: verification.timedOut ? 'Verification timed out' : 'Verification interrupted',
-      detail: verification.infrastructureError?.message || 'App verification could not complete. Retry to finish checking the existing build.',
+      detail:
+        verification.infrastructureError?.message ||
+        'App verification could not complete. Retry to finish checking the existing build.',
     };
   }
   return {
@@ -173,13 +182,11 @@ export function appBuildSteps(
     stage === 'researching_sources' ||
     stage === 'checking_sources' ||
     (Array.isArray(appManifest?.dataSources) && appManifest.dataSources.length > 0);
-  const usedQuestions =
-    build?.status === 'waiting_review' || stage === 'needs_app_clarification';
+  const usedQuestions = build?.status === 'waiting_review' || stage === 'needs_app_clarification';
   const sourceRepairs = build?.progress?.repairs ?? 0;
   const formatRepairs = build?.progress?.formatRepairs ?? 0;
   const repairsCount = sourceRepairs + formatRepairs;
-  const usedRepairs =
-    repairsCount > 0 || stage === 'repairing_source' || stage === 'repairing_source_format';
+  const usedRepairs = repairsCount > 0 || stage === 'repairing_source' || stage === 'repairing_source_format';
   const formatOnlyRepair = stage === 'repairing_source_format' && sourceRepairs === 0;
   const visualQaStatus = verification?.visualQaStatus;
   const usedVisual =
@@ -187,7 +194,8 @@ export function appBuildSteps(
     stage === 'polishing_app_visuals' ||
     (build?.progress?.visualRepairs ?? 0) > 0 ||
     (visualQaStatus !== undefined && visualQaStatus !== 'not_run' && visualQaStatus !== 'skipped');
-  const includePublish = pub !== undefined || pubState === 'pending' || pubState === 'published' || pubState === 'failed';
+  const includePublish =
+    pub !== undefined || pubState === 'pending' || pubState === 'published' || pubState === 'failed';
 
   const repairItem = { id: 'repair' as const, label: repairsCount > 0 ? `Fixing (${repairsCount})` : 'Fixing' };
   const ordered: Array<{ id: AppBuildStepId; label: string }> = [
@@ -235,7 +243,10 @@ export function appBuildSteps(
       if (item.id === 'test' && verification?.status === 'workflow_unverified') {
         return { ...item, state: 'warning' };
       }
-      if (item.id === 'visual' && (visualQaStatus === 'failed' || visualQaStatus === 'timeout' || visualQaStatus === 'skipped')) {
+      if (
+        item.id === 'visual' &&
+        (visualQaStatus === 'failed' || visualQaStatus === 'timeout' || visualQaStatus === 'skipped')
+      ) {
         return { ...item, state: 'warning' };
       }
       return { ...item, state: 'done' };
@@ -243,13 +254,19 @@ export function appBuildSteps(
     if (idx < currentIndex) {
       // During source/runtime repair — or a format repair following a failed source repair —
       // Testing failed and triggered the repair; never mark it green/done.
-      if (item.id === 'test' && (stage === 'repairing_source' || (stage === 'repairing_source_format' && sourceRepairs > 0))) {
+      if (
+        item.id === 'test' &&
+        (stage === 'repairing_source' || (stage === 'repairing_source_format' && sourceRepairs > 0))
+      ) {
         return { ...item, state: 'warning' };
       }
       if (item.id === 'test' && verification?.status === 'workflow_unverified') {
         return { ...item, state: 'warning' };
       }
-      if (item.id === 'visual' && (visualQaStatus === 'failed' || visualQaStatus === 'timeout' || visualQaStatus === 'skipped')) {
+      if (
+        item.id === 'visual' &&
+        (visualQaStatus === 'failed' || visualQaStatus === 'timeout' || visualQaStatus === 'skipped')
+      ) {
         return { ...item, state: 'warning' };
       }
       return { ...item, state: 'done' };
@@ -283,32 +300,6 @@ export function appLibraryStatus(app: PersonalApp, job: BackgroundJob | undefine
   if (app.publishedVersion && app.publishedVersion !== app.currentVersion) return 'New preview';
   if (app.publishedUrl) return 'Published';
   return 'Preview ready';
-}
-
-const APP_BUILD_STAGES = new Set([
-  'app_specified',
-  'app_started',
-  'writing_app',
-  'source_generated',
-  'checking_app',
-  'verification_interrupted',
-  'reviewing_app_visuals',
-  'polishing_app_visuals',
-  'repairing_source',
-  'repairing_source_format',
-  'saving_app',
-  'app_built',
-  'publishing',
-  'published',
-]);
-
-export function appBuildPhase(
-  job: Pick<BackgroundJob, 'status' | 'stage' | 'result'> | undefined,
-): 'plan' | 'questions' | 'build' | 'ready' {
-  if (job?.status === 'succeeded') return 'ready';
-  if (job?.status === 'waiting_review' || job?.stage === 'needs_app_clarification') return 'questions';
-  if (job?.stage && APP_BUILD_STAGES.has(job.stage)) return 'build';
-  return 'plan';
 }
 
 /** A chat turn that is working on your request: saving records, thinking, or finishing up. */

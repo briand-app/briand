@@ -5,10 +5,20 @@ import type { SafetyChecker } from './safety-classifier.js';
 import { UsageLedger } from './usage-ledger.js';
 import { UsageMeter, withUsageScope } from './usage-meter.js';
 
-const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=', 'base64');
+const pngBytes = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=',
+  'base64',
+);
 const allowSafety = (): SafetyChecker => ({
   async check() {
-    return { allowed: true, categories: [], usage: { promptTokens: 2, completionTokens: 1, totalTokens: 3, cost: 0.0005 }, model: 'guard', version: 'test', durationMs: 1 };
+    return {
+      allowed: true,
+      categories: [],
+      usage: { promptTokens: 2, completionTokens: 1, totalTokens: 3, cost: 0.0005 },
+      model: 'guard',
+      version: 'test',
+      durationMs: 1,
+    };
   },
 });
 
@@ -25,14 +35,18 @@ test('OpenRouterImageGenerator parses message.images, forwards image_config, and
       return Response.json({
         id: 'gen-img-1',
         model: 'google/gemini-3.1-flash-image',
-        choices: [{
-          finish_reason: 'stop',
-          message: {
-            role: 'assistant',
-            content: 'Generated artwork ready.',
-            images: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${pngBytes.toString('base64')}` } }],
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: 'Generated artwork ready.',
+              images: [
+                { type: 'image_url', image_url: { url: `data:image/png;base64,${pngBytes.toString('base64')}` } },
+              ],
+            },
           },
-        }],
+        ],
         usage: { prompt_tokens: 15, completion_tokens: 120, total_tokens: 135, cost: 0.025 },
       });
     }) as typeof fetch,
@@ -46,8 +60,13 @@ test('OpenRouterImageGenerator parses message.images, forwards image_config, and
     });
     assert.equal(gen.model, DEFAULT_IMAGE_MODEL);
 
-    const out = await withUsageScope({ accountId: 'did:example:img-owner', operationId: 'op-img-1', purpose: 'answer' }, () =>
-      gen.generate({ prompt: 'A cozy library at dusk', aspectRatio: '16:9' }, { signal: new AbortController().signal }),
+    const out = await withUsageScope(
+      { accountId: 'did:example:img-owner', operationId: 'op-img-1', purpose: 'answer' },
+      () =>
+        gen.generate(
+          { prompt: 'A cozy library at dusk', aspectRatio: '16:9' },
+          { signal: new AbortController().signal },
+        ),
     );
     assert.equal(out.mimeType, 'image/png');
     assert.deepEqual(Buffer.from(out.bytes), pngBytes);
@@ -70,18 +89,21 @@ test('OpenRouterImageGenerator parses message.images, forwards image_config, and
 test('OpenRouterImageGenerator parses content inline_data parts and rejects non-data remote URLs or invalid bytes', async () => {
   const inlineGen = new OpenRouterImageGenerator({
     apiKey: 'key',
-    fetch: (async () => Response.json({
-      id: 'gen-img-2',
-      choices: [{
-        finish_reason: 'stop',
-        message: {
-          content: [
-            { type: 'text', text: 'Here it is' },
-            { inline_data: { mime_type: 'image/png', data: pngBytes.toString('base64') } },
-          ],
-        },
-      }],
-    })) as typeof fetch,
+    fetch: (async () =>
+      Response.json({
+        id: 'gen-img-2',
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: [
+                { type: 'text', text: 'Here it is' },
+                { inline_data: { mime_type: 'image/png', data: pngBytes.toString('base64') } },
+              ],
+            },
+          },
+        ],
+      })) as typeof fetch,
   });
   const res = await inlineGen.generate({ prompt: 'Minimalist sketch' }, { signal: new AbortController().signal });
   assert.equal(res.mimeType, 'image/png');
@@ -90,9 +112,15 @@ test('OpenRouterImageGenerator parses content inline_data parts and rejects non-
   // Remote HTTPS URL must be rejected without fetching
   const remoteGen = new OpenRouterImageGenerator({
     apiKey: 'key',
-    fetch: (async () => Response.json({
-      choices: [{ finish_reason: 'stop', message: { images: [{ type: 'image_url', image_url: { url: 'https://169.254.169.254/latest' } }] } }],
-    })) as typeof fetch,
+    fetch: (async () =>
+      Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { images: [{ type: 'image_url', image_url: { url: 'https://169.254.169.254/latest' } }] },
+          },
+        ],
+      })) as typeof fetch,
   });
   await assert.rejects(
     remoteGen.generate({ prompt: 'Test remote reject' }, { signal: new AbortController().signal }),
@@ -102,9 +130,22 @@ test('OpenRouterImageGenerator parses content inline_data parts and rejects non-
   // Invalid binary bytes must be rejected
   const corruptGen = new OpenRouterImageGenerator({
     apiKey: 'key',
-    fetch: (async () => Response.json({
-      choices: [{ finish_reason: 'stop', message: { images: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${Buffer.from('<svg></svg>').toString('base64')}` } }] } }],
-    })) as typeof fetch,
+    fetch: (async () =>
+      Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              images: [
+                {
+                  type: 'image_url',
+                  image_url: { url: `data:image/png;base64,${Buffer.from('<svg></svg>').toString('base64')}` },
+                },
+              ],
+            },
+          },
+        ],
+      })) as typeof fetch,
   });
   await assert.rejects(
     corruptGen.generate({ prompt: 'Test invalid image' }, { signal: new AbortController().signal }),
@@ -116,13 +157,23 @@ test('OpenRouterImageGenerator enforces safety checks and blocks leaked secrets'
   let fetched = 0;
   const blockedSafety: SafetyChecker = {
     async check() {
-      return { allowed: false, categories: ['violence'], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: 'guard', version: 'test', durationMs: 1 };
+      return {
+        allowed: false,
+        categories: ['violence'],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        model: 'guard',
+        version: 'test',
+        durationMs: 1,
+      };
     },
   };
   const gen = new OpenRouterImageGenerator({
     apiKey: 'top-secret-openrouter-key-12345',
     safety: blockedSafety,
-    fetch: async () => { fetched++; return new Response(); },
+    fetch: async () => {
+      fetched++;
+      return new Response();
+    },
   });
   await assert.rejects(
     gen.generate({ prompt: 'Draw something blocked' }, { signal: new AbortController().signal }),

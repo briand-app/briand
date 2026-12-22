@@ -60,7 +60,10 @@ export function issueFileSelectionHandle(
 ): { handle: string; expiresAt: string } {
   const now = input.nowMs ?? Date.now();
   const ttl = Math.max(10_000, Math.min(MAX_TTL_MS, Math.floor(input.ttlMs ?? DEFAULT_TTL_MS)));
-  if (input.byteLength !== undefined && (!Number.isInteger(input.byteLength) || input.byteLength <= 0 || input.byteLength > MAX_BACKGROUND_FILE_BYTES)) {
+  if (
+    input.byteLength !== undefined &&
+    (!Number.isInteger(input.byteLength) || input.byteLength <= 0 || input.byteLength > MAX_BACKGROUND_FILE_BYTES)
+  ) {
     throw new Error('File exceeds the 16 MiB background binary size ceiling.');
   }
   const expiresAtMs = now + ttl;
@@ -101,11 +104,20 @@ export function verifyFileSelectionHandle(
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Record<string, unknown>;
     const kind = parsed.k === 'a' ? 'attachment' : parsed.k === 'f' ? 'file' : undefined;
-    const targetRecordId = typeof parsed.id === 'string' && parsed.id.trim().length > 0 && parsed.id.length <= 256 ? parsed.id.trim() : undefined;
+    const targetRecordId =
+      typeof parsed.id === 'string' && parsed.id.trim().length > 0 && parsed.id.length <= 256
+        ? parsed.id.trim()
+        : undefined;
     const expiresAt = typeof parsed.exp === 'number' && Number.isFinite(parsed.exp) ? parsed.exp : undefined;
     if (!kind || !targetRecordId || expiresAt === undefined) return { ok: false, reason: 'invalid' };
     if (nowMs >= expiresAt) return { ok: false, reason: 'expired' };
-    const byteLength = typeof parsed.b === 'number' && Number.isInteger(parsed.b) && parsed.b > 0 && parsed.b <= MAX_BACKGROUND_FILE_BYTES ? parsed.b : undefined;
+    const byteLength =
+      typeof parsed.b === 'number' &&
+      Number.isInteger(parsed.b) &&
+      parsed.b > 0 &&
+      parsed.b <= MAX_BACKGROUND_FILE_BYTES
+        ? parsed.b
+        : undefined;
     return {
       ok: true,
       selection: {

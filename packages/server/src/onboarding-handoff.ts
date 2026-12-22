@@ -73,9 +73,15 @@ function parseTokens(raw: unknown): HandoffBlindToken[] {
     if (!isRecord(item)) throw new OnboardingHandoffError('Invalid blind token entry.');
     const { kid, msg, sig } = item;
     if (
-      typeof kid !== 'string' || !kid.startsWith('mint:') || kid.length > 256 ||
-      typeof msg !== 'string' || !msg || msg.length > 4096 ||
-      typeof sig !== 'string' || !sig || sig.length > 4096
+      typeof kid !== 'string' ||
+      !kid.startsWith('mint:') ||
+      kid.length > 256 ||
+      typeof msg !== 'string' ||
+      !msg ||
+      msg.length > 4096 ||
+      typeof sig !== 'string' ||
+      !sig ||
+      sig.length > 4096
     ) {
       throw new OnboardingHandoffError('Only aud=mint blind storage tokens are accepted.');
     }
@@ -131,16 +137,22 @@ export class OnboardingStorageHandoffStore {
     const tokens = parseTokens(input.tokens);
     const blocksPerEndpoint = input.blocksPerEndpoint;
     const storageMbPerNode = input.storageMbPerNode;
-    if (!Number.isInteger(blocksPerEndpoint) || (blocksPerEndpoint as number) < 1 || (blocksPerEndpoint as number) > 10) {
+    if (
+      !Number.isInteger(blocksPerEndpoint) ||
+      (blocksPerEndpoint as number) < 1 ||
+      (blocksPerEndpoint as number) > 10
+    ) {
       throw new OnboardingHandoffError('blocksPerEndpoint must be an integer between 1 and 10.');
     }
-    if (!Number.isInteger(storageMbPerNode) || (storageMbPerNode as number) < 1 || (storageMbPerNode as number) > 1000) {
+    if (
+      !Number.isInteger(storageMbPerNode) ||
+      (storageMbPerNode as number) < 1 ||
+      (storageMbPerNode as number) > 1000
+    ) {
       throw new OnboardingHandoffError('storageMbPerNode must be an integer between 1 and 1000.');
     }
     const rawCredits = input.credits;
-    const credits = rawCredits === undefined
-      ? (blocksPerEndpoint as number) * 2
-      : rawCredits;
+    const credits = rawCredits === undefined ? (blocksPerEndpoint as number) * 2 : rawCredits;
     if (!Number.isInteger(credits) || (credits as number) < 1 || (credits as number) > 24) {
       throw new OnboardingHandoffError('credits must be an integer between 1 and 24.');
     }
@@ -170,14 +182,16 @@ export class OnboardingStorageHandoffStore {
     return { handoffId, reclaimSecret, expiresAt };
   }
 
-  peek(id: string): {
-    available: true;
-    claimed: boolean;
-    credits: number;
-    blocksPerEndpoint: number;
-    storageMbPerNode: number;
-    expiresAt: string;
-  } | undefined {
+  peek(id: string):
+    | {
+        available: true;
+        claimed: boolean;
+        credits: number;
+        blocksPerEndpoint: number;
+        storageMbPerNode: number;
+        expiresAt: string;
+      }
+    | undefined {
     this.prune();
     if (!HANDOFF_ID_PATTERN.test(id)) return undefined;
     const entry = this.entries.get(id);
@@ -192,12 +206,14 @@ export class OnboardingStorageHandoffStore {
     };
   }
 
-  claim(id: string): {
-    mintUrl: string;
-    tokens: HandoffBlindToken[];
-    blocksPerEndpoint: number;
-    storageMbPerNode: number;
-  } | undefined {
+  claim(id: string):
+    | {
+        mintUrl: string;
+        tokens: HandoffBlindToken[];
+        blocksPerEndpoint: number;
+        storageMbPerNode: number;
+      }
+    | undefined {
     this.prune();
     if (!HANDOFF_ID_PATTERN.test(id)) return undefined;
     const entry = this.entries.get(id);

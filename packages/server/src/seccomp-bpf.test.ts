@@ -47,10 +47,10 @@ function evaluateSeccompCbpf(program: Buffer, syscallNr: number, arch: number): 
       pc += 1;
     } else if (code === 0x15) {
       // BPF_JMP | BPF_JEQ | BPF_K
-      pc += (acc >>> 0) === (k >>> 0) ? 1 + jt : 1 + jf;
+      pc += acc >>> 0 === k >>> 0 ? 1 + jt : 1 + jf;
     } else if (code === 0x35) {
       // BPF_JMP | BPF_JGE | BPF_K
-      pc += (acc >>> 0) >= (k >>> 0) ? 1 + jt : 1 + jf;
+      pc += acc >>> 0 >= k >>> 0 ? 1 + jt : 1 + jf;
     } else if (code === 0x06) {
       // BPF_RET | BPF_K
       return k >>> 0;
@@ -139,11 +139,10 @@ test('executeWorkerLotCommand attaches live kernel SECCOMP_MODE_FILTER (--seccom
     await mkdir(layout.socketDir, { recursive: true });
 
     // Read /proc/self/status inside the bwrap container to verify kernel Seccomp: 2 (SECCOMP_MODE_FILTER)
-    const res = await executeWorkerLotCommand(
-      layout,
-      ['cat', '/proc/self/status'],
-      { useBwrap: 'required', timeoutMs: 5_000 },
-    );
+    const res = await executeWorkerLotCommand(layout, ['cat', '/proc/self/status'], {
+      useBwrap: 'required',
+      timeoutMs: 5_000,
+    });
 
     assert.equal(res.exitCode, 0, `Expected exit 0, stderr: ${res.stderr}`);
     assert.equal(res.isolationMode, 'bwrap-5-layer');

@@ -4,7 +4,13 @@ import type { PersonalApp, PersonalAppSuggestion } from '@briand/shared/personal
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { buildShareAppUrls } from '@briand/web/share-app-urls';
 import { deriveReceiptAppIdeas, EVENTS_MODULE_URI, TASKS_MODULE_URI } from '@briand/web/app-ideas';
-import { appBuildSteps, appLibraryStatus, describeVerification, extractPublicationState, jobStep } from '@briand/web/job-progress';
+import {
+  appBuildSteps,
+  appLibraryStatus,
+  describeVerification,
+  extractPublicationState,
+  jobStep,
+} from '@briand/web/job-progress';
 
 const WATCHLIST_MODULE_URI = 'https://enbox.id/modules/stock-watchlists/v1';
 
@@ -91,7 +97,10 @@ test('deriveReceiptAppIdeas suggests up to 2 schema-driven editable ideas withou
     dismissedIds: [],
   });
   assert.equal(eventsResult.existingApp, undefined);
-  assert.deepEqual(eventsResult.ideas.map(i => i.label), ['My itinerary', 'Event map']);
+  assert.deepEqual(
+    eventsResult.ideas.map(i => i.label),
+    ['My itinerary', 'Event map'],
+  );
   assert.equal(eventsResult.ideas[0]?.suggestionId, 'sug-events-1');
   assert.equal(eventsResult.ideas[1]?.suggestionId, undefined);
 
@@ -102,7 +111,10 @@ test('deriveReceiptAppIdeas suggests up to 2 schema-driven editable ideas withou
     suggestions: [],
     dismissedIds: [],
   });
-  assert.deepEqual(tasksResult.ideas.map(i => i.label), ['Today and upcoming']);
+  assert.deepEqual(
+    tasksResult.ideas.map(i => i.label),
+    ['Today and upcoming'],
+  );
   assert.equal(tasksResult.ideas[0]?.suggestionId, undefined);
 
   // Existing usable app covering Events -> prefers opening existing app and suppresses new ideas
@@ -151,10 +163,20 @@ test('job-progress renders truthful steps, repair attempts, held publication, an
   };
   assert.equal(jobStep(repairingJob), 'Fixing a problem it found (attempt 1 of 3)');
   const repairSteps = appBuildSteps(repairingJob);
-  assert.deepEqual(repairSteps.map(s => s.id), ['plan', 'write', 'test', 'repair', 'save']);
-  assert.equal(repairSteps.find(s => s.id === 'test')?.state, 'warning', 'Testing must NOT look green/done while source repair is fixing a failure');
+  assert.deepEqual(
+    repairSteps.map(s => s.id),
+    ['plan', 'write', 'test', 'repair', 'save'],
+  );
+  assert.equal(
+    repairSteps.find(s => s.id === 'test')?.state,
+    'warning',
+    'Testing must NOT look green/done while source repair is fixing a failure',
+  );
   assert.equal(repairSteps.find(s => s.id === 'repair')?.state, 'current');
-  assert.equal(repairSteps.some(s => s.id === 'questions' || s.id === 'sources' || s.id === 'visual' || s.id === 'publish'), false);
+  assert.equal(
+    repairSteps.some(s => s.id === 'questions' || s.id === 'sources' || s.id === 'visual' || s.id === 'publish'),
+    false,
+  );
 
   // Format repair occurs BEFORE compilation/testing -> Testing must remain pending, never done!
   const formatRepairJob: BackgroundJob = {
@@ -163,9 +185,16 @@ test('job-progress renders truthful steps, repair attempts, held publication, an
     progress: { appName: 'My itinerary', formatRepairs: 1, maxFormatRepairs: 2 },
   };
   const formatSteps = appBuildSteps(formatRepairJob);
-  assert.deepEqual(formatSteps.map(s => s.id), ['plan', 'write', 'repair', 'test', 'save']);
+  assert.deepEqual(
+    formatSteps.map(s => s.id),
+    ['plan', 'write', 'repair', 'test', 'save'],
+  );
   assert.equal(formatSteps.find(s => s.id === 'repair')?.state, 'current');
-  assert.equal(formatSteps.find(s => s.id === 'test')?.state, 'pending', 'Format repair must never mark Testing complete before compilation');
+  assert.equal(
+    formatSteps.find(s => s.id === 'test')?.state,
+    'pending',
+    'Format repair must never mark Testing complete before compilation',
+  );
 
   // Restored fallback candidate after failed visual polish retains failed visual review notice!
   const restoredFallbackBadge = describeVerification({
@@ -207,7 +236,10 @@ test('job-progress renders truthful steps, repair attempts, held publication, an
   assert.equal(describeVerification(heldBuild.progress?.verification)?.label, 'Workflow not verified');
   const heldSteps = appBuildSteps(heldBuild);
   assert.equal(heldSteps.find(s => s.id === 'test')?.state, 'warning');
-  assert.equal(heldSteps.some(s => s.id === 'publish'), false);
+  assert.equal(
+    heldSteps.some(s => s.id === 'publish'),
+    false,
+  );
 
   // Legacy historical app without verification summary stays clean ("Published", never "unverified")
   const legacyApp = sampleApp({ verification: undefined });
@@ -263,7 +295,11 @@ test('job-progress renders truthful steps, repair attempts, held publication, an
     progress: { appName: 'My itinerary', repairs: 1, maxRepairs: 3, formatRepairs: 1, maxFormatRepairs: 2 },
   };
   const formatAfterSteps = appBuildSteps(formatAfterSourceRepair);
-  assert.equal(formatAfterSteps.find(s => s.id === 'test')?.state, 'warning', 'Format repair after a failed source repair must not mark Testing green/done');
+  assert.equal(
+    formatAfterSteps.find(s => s.id === 'test')?.state,
+    'warning',
+    'Format repair after a failed source repair must not mark Testing green/done',
+  );
   assert.equal(formatAfterSteps.find(s => s.id === 'repair')?.state, 'current');
 
   // Visual review skipped during saving must NOT appear as green/done

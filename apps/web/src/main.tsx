@@ -14,7 +14,9 @@ window.addEventListener('vite:preloadError', event => {
     const last = Number(sessionStorage.getItem(key) || '0');
     if (Date.now() - last < 60_000) return;
     sessionStorage.setItem(key, String(Date.now()));
-  } catch { /* Proceed cleanly when sessionStorage is restricted */ }
+  } catch {
+    /* Proceed cleanly when sessionStorage is restricted */
+  }
   location.reload();
 });
 
@@ -25,20 +27,31 @@ const setBootStatus = (status: string) => {
   if (label) label.textContent = status;
 };
 
-void prepareBrowserStartup(setBootStatus).then(async () => {
-  setBootStatus('Loading Briand…');
-  // Import only after control: importing App also creates the browser data client.
-  const { default: App } = await import('./App');
-  container.replaceChildren();
-  ReactDOM.createRoot(container).render(<React.StrictMode><ErrorBoundary><App /></ErrorBoundary></React.StrictMode>);
-}).catch(error => {
-  const boot = container.querySelector('.boot') ?? container.appendChild(Object.assign(document.createElement('div'), { className: 'boot' }));
-  boot.setAttribute('role', 'alert');
-  const message = document.createElement('p');
-  message.textContent = error instanceof Error ? error.message : 'Briand could not start.';
-  const retry = document.createElement('button');
-  retry.type = 'button'; retry.textContent = 'Reload and retry';
-  retry.addEventListener('click', () => location.reload());
-  boot.querySelector('p')?.remove();
-  boot.append(message, retry);
-});
+void prepareBrowserStartup(setBootStatus)
+  .then(async () => {
+    setBootStatus('Loading Briand…');
+    // Import only after control: importing App also creates the browser data client.
+    const { default: App } = await import('./App');
+    container.replaceChildren();
+    ReactDOM.createRoot(container).render(
+      <React.StrictMode>
+        <ErrorBoundary>
+          <App />
+        </ErrorBoundary>
+      </React.StrictMode>,
+    );
+  })
+  .catch(error => {
+    const boot =
+      container.querySelector('.boot') ??
+      container.appendChild(Object.assign(document.createElement('div'), { className: 'boot' }));
+    boot.setAttribute('role', 'alert');
+    const message = document.createElement('p');
+    message.textContent = error instanceof Error ? error.message : 'Briand could not start.';
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.textContent = 'Reload and retry';
+    retry.addEventListener('click', () => location.reload());
+    boot.querySelector('p')?.remove();
+    boot.append(message, retry);
+  });

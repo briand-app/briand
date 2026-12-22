@@ -53,10 +53,7 @@ const CURATED_PUBLIC_SERVICE_HOSTS = new Set([
   'api.sunrise-sunset.org',
 ]);
 
-const CURATED_PUBLIC_SERVICE_SUFFIXES = [
-  '.tile.openstreetmap.fr',
-  '.wikipedia.org',
-];
+const CURATED_PUBLIC_SERVICE_SUFFIXES = ['.tile.openstreetmap.fr', '.wikipedia.org'];
 
 const modules = JSON.parse(await readFile('modules.json', 'utf8'));
 const manifest = JSON.parse(await readFile('manifest.json', 'utf8'));
@@ -82,7 +79,8 @@ const appLines = appText.split('\n');
 const generatedSource = ts.createSourceFile('App.tsx', appText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const lineOf = node => generatedSource.getLineAndCharacterOfPosition(node.getStart(generatedSource)).line + 1;
 /** "line 12: message" with the source line beneath, which is what a repair needs to find the spot. */
-const located = (line, message) => `App.tsx line ${line}: ${message}\n    > ${(appLines[line - 1] ?? '').trim().slice(0, 160)}`;
+const located = (line, message) =>
+  `App.tsx line ${line}: ${message}\n    > ${(appLines[line - 1] ?? '').trim().slice(0, 160)}`;
 function report(problems, more = 0) {
   throw new AppSourceError(problems.join('\n') + (more > 0 ? `\n…and ${more} more of the same kind.` : ''));
 }
@@ -118,7 +116,8 @@ const blockedMapTileRules = [
     reason: 'Wikimedia map tiles block external browser requests (HTTP 403)',
   },
 ];
-const KEYLESS_TILE_HINT = 'Use keyless Esri ArcGIS tiles (https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x} — note {z}/{y}/{x} order) or OpenStreetMap HOT tiles (https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png) instead, and apply a CSS filter on .leaflet-tile-pane for dark mode.';
+const KEYLESS_TILE_HINT =
+  'Use keyless Esri ArcGIS tiles (https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x} — note {z}/{y}/{x} order) or OpenStreetMap HOT tiles (https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png) instead, and apply a CSS filter on .leaflet-tile-pane for dark mode.';
 let usesLeaflet = false;
 const reportedTileProblems = new Set();
 
@@ -140,7 +139,12 @@ function inspectUrlLiteral(node, text, problems) {
     const key = `${line}:esri-zxy`;
     if (!reportedTileProblems.has(key)) {
       reportedTileProblems.add(key);
-      problems.push(located(line, 'Esri ArcGIS tile URLs use {z}/{y}/{x} (row then column), not {z}/{x}/{y}. Change the tile URL to .../MapServer/tile/{z}/{y}/{x}.'));
+      problems.push(
+        located(
+          line,
+          'Esri ArcGIS tile URLs use {z}/{y}/{x} (row then column), not {z}/{x}/{y}. Change the tile URL to .../MapServer/tile/{z}/{y}/{x}.',
+        ),
+      );
     }
   }
   if (/geocode\.arcgis\.com/i.test(text) && /forStorage=true/i.test(text)) {
@@ -148,7 +152,12 @@ function inspectUrlLiteral(node, text, problems) {
     const key = `${line}:arcgis-for-storage`;
     if (!reportedTileProblems.has(key)) {
       reportedTileProblems.add(key);
-      problems.push(located(line, 'Keyless ArcGIS World Geocoder requests must use forStorage=false and keep coordinates in memory only (never persist to localStorage or DWN).'));
+      problems.push(
+        located(
+          line,
+          'Keyless ArcGIS World Geocoder requests must use forStorage=false and keep coordinates in memory only (never persist to localStorage or DWN).',
+        ),
+      );
     }
   }
 }
@@ -159,7 +168,12 @@ function extractUrlString(expr) {
   if (ts.isTemplateExpression(expr)) {
     return expr.head.text + expr.templateSpans.map(span => 'placeholder' + span.literal.text).join('');
   }
-  if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'URL' && expr.arguments?.length) {
+  if (
+    ts.isNewExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === 'URL' &&
+    expr.arguments?.length
+  ) {
     return extractUrlString(expr.arguments[0]);
   }
   return undefined;
@@ -238,7 +252,10 @@ function inspectSource(node, problems) {
       const prop = ts.isJsxAttribute(attribute) ? attribute.name.getText(generatedSource) : '';
       if (prop === 'dangerouslySetInnerHTML') {
         problems.push(
-          located(lineOf(attribute), 'dangerouslySetInnerHTML is not allowed in generated app code. Render text and React elements directly.'),
+          located(
+            lineOf(attribute),
+            'dangerouslySetInnerHTML is not allowed in generated app code. Render text and React elements directly.',
+          ),
         );
       }
     }
@@ -270,7 +287,9 @@ for (const module of modules) {
     for (const [id, candidate] of Object.entries(module.schemas)) {
       if (id !== schema.$id && id !== path.schemaUri) ajv.addSchema(candidate, id);
     }
-    validators.push(`(()=>{const module={exports:{}};${standalone(ajv, ajv.compile(schema))};return module.exports;})()`);
+    validators.push(
+      `(()=>{const module={exports:{}};${standalone(ajv, ajv.compile(schema))};return module.exports;})()`,
+    );
     keys.push(`${module.definition.module}#${path.path}`);
   }
 }
@@ -329,24 +348,34 @@ await writeFile(
 
 const appPath = resolve('src/App.tsx');
 const breakingCodes = new Set([
-  2304, 2552, 2580, 2581, 2582, 2583, 2584, 2591, 2593, 2503, 2307, 2305, 2306, 2614, 2724,
-  2349, 2351, 2448, 2449, 2450, 2451, 2300, 2393, 2604, 2657, 2693,
+  2304, 2552, 2580, 2581, 2582, 2583, 2584, 2591, 2593, 2503, 2307, 2305, 2306, 2614, 2724, 2349, 2351, 2448, 2449,
+  2450, 2451, 2300, 2393, 2604, 2657, 2693,
 ]);
 const disallowedGlobals = new Set(['eval', 'Function', 'importScripts']);
 function breaks(diagnostic) {
   if (diagnostic.category !== ts.DiagnosticCategory.Error) return false;
   const code = diagnostic.code;
   if (code < 2000 || (code >= 17000 && code < 18000) || breakingCodes.has(code)) return true;
-  return code === 2339 && /does not exist on type 'typeof /.test(ts.flattenDiagnosticMessageText(diagnostic.messageText, ' '));
+  return (
+    code === 2339 &&
+    /does not exist on type 'typeof /.test(ts.flattenDiagnosticMessageText(diagnostic.messageText, ' '))
+  );
 }
 
 function checkTypes(requiredWrites, checkWalletUi) {
-  const config = ts.parseJsonConfigFileContent(JSON.parse(ts.sys.readFile(resolve('tsconfig.json'))), ts.sys, resolve('.'));
+  const config = ts.parseJsonConfigFileContent(
+    JSON.parse(ts.sys.readFile(resolve('tsconfig.json'))),
+    ts.sys,
+    resolve('.'),
+  );
   const program = ts.createProgram(config.fileNames, { ...config.options, noEmit: true });
   const appFile = program.getSourceFile(appPath);
   const diagnostics = [...config.errors, ...ts.getPreEmitDiagnostics(program)];
   const message = diagnostic =>
-    ts.flattenDiagnosticMessageText(diagnostic.messageText, ' ').replace(/\s*(?:Do you need to|Try `npm)[\s\S]*$/, '').slice(0, 300);
+    ts
+      .flattenDiagnosticMessageText(diagnostic.messageText, ' ')
+      .replace(/\s*(?:Do you need to|Try `npm)[\s\S]*$/, '')
+      .slice(0, 300);
 
   if (
     diagnostics.some(
@@ -357,7 +386,9 @@ function checkTypes(requiredWrites, checkWalletUi) {
         /App/.test(message(diagnostic)),
     )
   ) {
-    report(['App.tsx must be a module whose default export is the React component, for example: export default function App() { … }']);
+    report([
+      'App.tsx must be a module whose default export is the React component, for example: export default function App() { … }',
+    ]);
   }
   const outside = diagnostics.filter(
     diagnostic => diagnostic.file !== appFile && diagnostic.category === ts.DiagnosticCategory.Error,
@@ -395,7 +426,7 @@ function checkTypes(requiredWrites, checkWalletUi) {
           ts.isParameter(parent) ||
           ts.isVariableDeclaration(parent)) &&
           parent.name === node);
-      const declarations = named ? [] : checker.getSymbolAtLocation(node)?.declarations ?? [];
+      const declarations = named ? [] : (checker.getSymbolAtLocation(node)?.declarations ?? []);
       if (declarations.length && declarations.every(declaration => declaration.getSourceFile() !== appFile)) {
         reported.add(node.text);
         problems.push(
@@ -420,9 +451,12 @@ function checkTypes(requiredWrites, checkWalletUi) {
 
   let unmet = requiredWrites;
   const canMatch = (type, value) =>
-    type.isUnion() ? type.types.some(member => canMatch(member, value)) : !type.isStringLiteral() || type.value === value;
+    type.isUnion()
+      ? type.types.some(member => canMatch(member, value))
+      : !type.isStringLiteral() || type.value === value;
   const literalString = type => (type.isStringLiteral() ? type.value : undefined);
-  const isNestedPath = type => (type.isUnion() ? type.types.every(isNestedPath) : type.isStringLiteral() && type.value.includes('/'));
+  const isNestedPath = type =>
+    type.isUnion() ? type.types.every(isNestedPath) : type.isStringLiteral() && type.value.includes('/');
 
   // Track variable bindings, props, destructuring, and helper returns pointing to collections/families:
   // const col = app.collection(mod, path) [.within(...)], <Modal eventsCol={eventsCol} />, props.eventsCol, etc.
@@ -587,7 +621,11 @@ function checkTypes(requiredWrites, checkWalletUi) {
       const isMemo =
         (ts.isIdentifier(callee) && callee.text === 'useMemo') ||
         (ts.isPropertyAccessExpression(callee) && callee.name.text === 'useMemo');
-      if (isMemo && expr.arguments[0] && (ts.isArrowFunction(expr.arguments[0]) || ts.isFunctionExpression(expr.arguments[0]))) {
+      if (
+        isMemo &&
+        expr.arguments[0] &&
+        (ts.isArrowFunction(expr.arguments[0]) || ts.isFunctionExpression(expr.arguments[0]))
+      ) {
         const merged = [];
         for (const retExpr of collectReturnExpressions(expr.arguments[0].body)) {
           addMetas(merged, resolveCollectionExprs(retExpr, depth + 1));
@@ -599,14 +637,16 @@ function checkTypes(requiredWrites, checkWalletUi) {
         if (method === 'collection' && expr.arguments.length >= 2) {
           const modType = checker.getTypeAtLocation(expr.arguments[0]);
           const pathType = checker.getTypeAtLocation(expr.arguments[1]);
-          return [{
-            modType,
-            pathType,
-            mod: literalString(modType),
-            path: literalString(pathType),
-            isNested: isNestedPath(pathType),
-            hasWithin: false,
-          }];
+          return [
+            {
+              modType,
+              pathType,
+              mod: literalString(modType),
+              path: literalString(pathType),
+              isNested: isNestedPath(pathType),
+              hasWithin: false,
+            },
+          ];
         }
         if (method === 'within') {
           const bases = resolveCollectionExprs(callee.expression, depth + 1);
@@ -664,7 +704,11 @@ function checkTypes(requiredWrites, checkWalletUi) {
       const isMemo =
         (ts.isIdentifier(callee) && callee.text === 'useMemo') ||
         (ts.isPropertyAccessExpression(callee) && callee.name.text === 'useMemo');
-      if (isMemo && expr.arguments[0] && (ts.isArrowFunction(expr.arguments[0]) || ts.isFunctionExpression(expr.arguments[0]))) {
+      if (
+        isMemo &&
+        expr.arguments[0] &&
+        (ts.isArrowFunction(expr.arguments[0]) || ts.isFunctionExpression(expr.arguments[0]))
+      ) {
         for (const retExpr of collectReturnExpressions(expr.arguments[0].body)) {
           for (const [k, v] of resolveObjectProps(retExpr, depth + 1)) mergeProp(k, v);
         }
@@ -725,17 +769,26 @@ function checkTypes(requiredWrites, checkWalletUi) {
               addMetas(retDirect, resolveCollectionExprs(retExpr));
               for (const [k, v] of resolveObjectProps(retExpr)) {
                 let list = retProps.get(k);
-                if (!list) { list = []; retProps.set(k, list); }
+                if (!list) {
+                  list = [];
+                  retProps.set(k, list);
+                }
                 addMetas(list, v);
               }
             }
             if (retDirect.length || retProps.size) {
               let entry = functionReturnMeta.get(sym);
-              if (!entry) { entry = { direct: [], props: new Map() }; functionReturnMeta.set(sym, entry); }
+              if (!entry) {
+                entry = { direct: [], props: new Map() };
+                functionReturnMeta.set(sym, entry);
+              }
               if (addMetas(entry.direct, retDirect)) changed = true;
               for (const [k, v] of retProps) {
                 let list = entry.props.get(k);
-                if (!list) { list = []; entry.props.set(k, list); }
+                if (!list) {
+                  list = [];
+                  entry.props.set(k, list);
+                }
                 if (addMetas(list, v)) changed = true;
               }
             }
@@ -754,17 +807,26 @@ function checkTypes(requiredWrites, checkWalletUi) {
             addMetas(retDirect, resolveCollectionExprs(retExpr));
             for (const [k, v] of resolveObjectProps(retExpr)) {
               let list = retProps.get(k);
-              if (!list) { list = []; retProps.set(k, list); }
+              if (!list) {
+                list = [];
+                retProps.set(k, list);
+              }
               addMetas(list, v);
             }
           }
           if (retDirect.length || retProps.size) {
             let entry = functionReturnMeta.get(sym);
-            if (!entry) { entry = { direct: [], props: new Map() }; functionReturnMeta.set(sym, entry); }
+            if (!entry) {
+              entry = { direct: [], props: new Map() };
+              functionReturnMeta.set(sym, entry);
+            }
             if (addMetas(entry.direct, retDirect)) changed = true;
             for (const [k, v] of retProps) {
               let list = entry.props.get(k);
-              if (!list) { list = []; entry.props.set(k, list); }
+              if (!list) {
+                list = [];
+                entry.props.set(k, list);
+              }
               if (addMetas(list, v)) changed = true;
             }
           }
@@ -778,11 +840,19 @@ function checkTypes(requiredWrites, checkWalletUi) {
           const mergeJsxProp = (name, items) => {
             if (!name || !items.length) return;
             let list = jsxProps.get(name);
-            if (!list) { list = []; jsxProps.set(name, list); }
+            if (!list) {
+              list = [];
+              jsxProps.set(name, list);
+            }
             addMetas(list, items);
           };
           for (const attr of node.attributes.properties) {
-            if (ts.isJsxAttribute(attr) && attr.initializer && ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
+            if (
+              ts.isJsxAttribute(attr) &&
+              attr.initializer &&
+              ts.isJsxExpression(attr.initializer) &&
+              attr.initializer.expression
+            ) {
               const attrName = ts.isIdentifier(attr.name) ? attr.name.text : attr.name.getText(appFile);
               mergeJsxProp(attrName, resolveCollectionExprs(attr.initializer.expression));
             } else if (ts.isJsxSpreadAttribute(attr)) {
@@ -822,7 +892,10 @@ function checkTypes(requiredWrites, checkWalletUi) {
     if (ts.isObjectLiteralExpression(dataArg) && allowedKeys) {
       for (const property of dataArg.properties) {
         let fieldName;
-        if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+        if (
+          ts.isPropertyAssignment(property) &&
+          (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+        ) {
           fieldName = property.name.text;
         } else if (ts.isShorthandPropertyAssignment(property)) {
           fieldName = property.name.text;
@@ -872,8 +945,12 @@ function checkTypes(requiredWrites, checkWalletUi) {
           if (mod !== undefined && p !== undefined) {
             const binding = bindingByModule.get(mod);
             if (!binding || !binding.paths.has(p)) {
-              const available = [...bindingByModule.entries()].map(([m, b]) => `${m}: ${[...b.paths].join(', ')}`).join('; ');
-              callProblems.push(located(callLine, `Unknown collection binding ('${mod}', '${p}'). Declared bindings: ${available}.`));
+              const available = [...bindingByModule.entries()]
+                .map(([m, b]) => `${m}: ${[...b.paths].join(', ')}`)
+                .join('; ');
+              callProblems.push(
+                located(callLine, `Unknown collection binding ('${mod}', '${p}'). Declared bindings: ${available}.`),
+              );
             }
           }
         }
@@ -887,12 +964,18 @@ function checkTypes(requiredWrites, checkWalletUi) {
               if (meta.mod && meta.path && binding?.paths.has(meta.path)) {
                 if ((opName === 'create' || opName === 'patch') && !binding.writable) {
                   callProblems.push(
-                    located(callLine, `Collection ('${meta.mod}', '${meta.path}') is read-only; remove ${opName}.run() or use a writable collection.`),
+                    located(
+                      callLine,
+                      `Collection ('${meta.mod}', '${meta.path}') is read-only; remove ${opName}.run() or use a writable collection.`,
+                    ),
                   );
                 }
                 if (opName === 'delete' && !binding.deletable) {
                   callProblems.push(
-                    located(callLine, `Collection ('${meta.mod}', '${meta.path}') does not grant delete permission; remove delete.run().`),
+                    located(
+                      callLine,
+                      `Collection ('${meta.mod}', '${meta.path}') does not grant delete permission; remove delete.run().`,
+                    ),
                   );
                 }
                 if (opName === 'create' && node.arguments[0]) {
@@ -912,14 +995,21 @@ function checkTypes(requiredWrites, checkWalletUi) {
               }
               const expectedOp = opName === 'patch' ? 'update' : opName;
               unmet = unmet.filter(
-                use => use.operation !== expectedOp || !canMatch(meta.modType, use.module) || !canMatch(meta.pathType, use.path),
+                use =>
+                  use.operation !== expectedOp ||
+                  !canMatch(meta.modType, use.module) ||
+                  !canMatch(meta.pathType, use.path),
               );
             }
           }
         }
       }
 
-      if (declFile === resolve('src/runtime.ts') && node.arguments.length >= 1 && ['useDataSource', 'fetchDataSource', 'openSourceLink'].includes(declName ?? '')) {
+      if (
+        declFile === resolve('src/runtime.ts') &&
+        node.arguments.length >= 1 &&
+        ['useDataSource', 'fetchDataSource', 'openSourceLink'].includes(declName ?? '')
+      ) {
         const sourceId = literalString(checker.getTypeAtLocation(node.arguments[0]));
         if (sourceId !== undefined && !sourceIds.has(sourceId)) {
           callProblems.push(
@@ -945,7 +1035,10 @@ function checkTypes(requiredWrites, checkWalletUi) {
     report([
       'Implement the planned user action with ModuleStore: ' +
         unmet
-          .map(use => `${use.operation === 'update' ? 'patch' : use.operation}.run(...) on ('${use.module}', '${use.path}')`)
+          .map(
+            use =>
+              `${use.operation === 'update' ? 'patch' : use.operation}.run(...) on ('${use.module}', '${use.path}')`,
+          )
           .join(', ') +
         '. Call it from the control the user activates.',
     ]);
@@ -1005,7 +1098,8 @@ const options = {
 await mkdir('dist', { recursive: true });
 await build({ ...options, entryPoints: ['src/app-entry.tsx'], outfile: 'dist/app.js', format: 'esm' });
 await build({ ...options, entryPoints: ['src/validator.ts'], outfile: 'dist/validator.js', format: 'iife' });
-for (const name of ['manifest.json', 'modules.json', 'fixtures.json']) await writeFile(`dist/${name}`, await readFile(name));
+for (const name of ['manifest.json', 'modules.json', 'fixtures.json'])
+  await writeFile(`dist/${name}`, await readFile(name));
 const stylesCss = await readFile('styles.css', 'utf8');
 if (usesLeaflet) {
   const leafletCss = (await readFile(resolve('node_modules/leaflet/dist/leaflet.css'), 'utf8')).replace(

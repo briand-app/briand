@@ -5,11 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  backupEncryptedStateDir,
-  restoreEncryptedStateDir,
-  StateSyncScheduler,
-} from './cf-state-sync.js';
+import { backupEncryptedStateDir, restoreEncryptedStateDir, StateSyncScheduler } from './cf-state-sync.js';
 
 describe('cf-state-sync encrypted R2 snapshots', () => {
   it('handles 404 cold boots cleanly and restores consistent live-WAL SQLite + secret files', async () => {

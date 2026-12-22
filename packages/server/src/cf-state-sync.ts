@@ -1,18 +1,6 @@
 import { spawn } from 'node:child_process';
-import {
-  createCipheriv,
-  createDecipheriv,
-  hkdfSync,
-  randomBytes,
-} from 'node:crypto';
-import {
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-} from 'node:fs';
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -74,12 +62,7 @@ function deriveKey(secret: string | Uint8Array, salt: Buffer, context: string): 
   return Buffer.from(hkdfSync('sha256', secretBuf, salt, Buffer.from(context, 'utf8'), 32));
 }
 
-function runProcess(
-  command: string,
-  args: string[],
-  input?: Buffer,
-  timeoutMs = 30_000,
-): Promise<Buffer> {
+function runProcess(command: string, args: string[], input?: Buffer, timeoutMs = 30_000): Promise<Buffer> {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     const stdoutChunks: Buffer[] = [];
@@ -126,14 +109,26 @@ function tightenPermissions(rootDir: string): void {
       const fullPath = join(current, entry.name);
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
-        try { chmodSync(fullPath, 0o700); } catch { /* ignore */ }
+        try {
+          chmodSync(fullPath, 0o700);
+        } catch {
+          /* ignore */
+        }
         walk(fullPath);
       } else if (entry.isFile()) {
-        try { chmodSync(fullPath, 0o600); } catch { /* ignore */ }
+        try {
+          chmodSync(fullPath, 0o600);
+        } catch {
+          /* ignore */
+        }
       }
     }
   };
-  try { chmodSync(rootDir, 0o700); } catch { /* ignore */ }
+  try {
+    chmodSync(rootDir, 0o700);
+  } catch {
+    /* ignore */
+  }
   walk(rootDir);
 }
 
@@ -204,10 +199,18 @@ async function stageDurableDirectory(srcRoot: string, dstRoot: string): Promise<
           const st = lstatSync(srcPath);
           if (st.size === 0) continue;
           await vacuumSqliteOffThread(srcPath, dstPath);
-          try { chmodSync(dstPath, 0o600); } catch { /* ignore */ }
+          try {
+            chmodSync(dstPath, 0o600);
+          } catch {
+            /* ignore */
+          }
         } else {
           copyFileSync(srcPath, dstPath);
-          try { chmodSync(dstPath, 0o600); } catch { /* ignore */ }
+          try {
+            chmodSync(dstPath, 0o600);
+          } catch {
+            /* ignore */
+          }
         }
         count += 1;
       }

@@ -9,10 +9,7 @@ export interface PushConfigResponse {
 
 export function isWebPushSupported(): boolean {
   return (
-    typeof window !== 'undefined' &&
-    'serviceWorker' in navigator &&
-    'PushManager' in window &&
-    'Notification' in window
+    typeof window !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
   );
 }
 
@@ -77,8 +74,7 @@ export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSu
   if (!isWebPushSupported()) {
     throw new Error('This browser does not support Web Push notifications.');
   }
-  const permission =
-    Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+  const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
   if (permission !== 'granted') {
     throw new Error('Notification permission was not granted.');
   }

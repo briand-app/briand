@@ -60,9 +60,7 @@ const SPEECH_ONSET_HOLD_MS = 140;
 
 /** Zero-dependency, CSP-clean Web Audio adaptive VAD + turn recorder built on
  * the browser's native WebRTC AEC / NS / AGC pipeline. */
-export async function startVoiceMonitor(
-  options: VoiceMonitorOptions,
-): Promise<VoiceMonitorController> {
+export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<VoiceMonitorController> {
   if (!isVoiceCaptureSupported()) {
     throw new VoiceCaptureError('unsupported', 'Voice mode is not supported in this browser.');
   }
@@ -222,10 +220,7 @@ export async function startVoiceMonitor(
     const peak = segmentPeakRms;
     const hadFrames = sawAnalyserFrames;
     const useLiveStream = Boolean(
-      liveTranscriber &&
-      livePcmActive &&
-      liveTranscriber.hasAudio &&
-      (liveTranscriber.hasSpeech || allowManualShort),
+      liveTranscriber && livePcmActive && liveTranscriber.hasAudio && (liveTranscriber.hasSpeech || allowManualShort),
     );
     activeSegment = undefined;
     speechCandidateSince = 0;
@@ -253,9 +248,7 @@ export async function startVoiceMonitor(
               options.onSpeechDiscard?.();
             }
           } else {
-            options.onError?.(
-              new VoiceCaptureError('empty-audio', 'No speech was detected. Try speaking again.'),
-            );
+            options.onError?.(new VoiceCaptureError('empty-audio', 'No speech was detected. Try speaking again.'));
           }
           return;
         }
@@ -361,7 +354,10 @@ export async function startVoiceMonitor(
       source.connect(analyser);
 
       const timeData = new Uint8Array(analyser.fftSize);
-      const hasFreq = typeof analyser.getByteFrequencyData === 'function' && typeof analyser.frequencyBinCount === 'number' && analyser.frequencyBinCount > 0;
+      const hasFreq =
+        typeof analyser.getByteFrequencyData === 'function' &&
+        typeof analyser.frequencyBinCount === 'number' &&
+        analyser.frequencyBinCount > 0;
       const freqData = hasFreq ? new Uint8Array(analyser.frequencyBinCount) : undefined;
       const sampleRate = ctx.sampleRate || 48_000;
       const binHz = hasFreq ? sampleRate / analyser.fftSize : 0;

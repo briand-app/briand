@@ -78,11 +78,18 @@ test('validateSpeechSynthesisInput enforces exact fields, bounds, voice allowlis
     { text: 'hello', speed: 5 },
     { text: 'hello', speed: 0.1 },
   ]) {
-    assert.throws(() => validateSpeechSynthesisInput(bad, { defaultVoice: 'en_paul_neutral', allowedVoices: allowed }), SpeechSynthesisError);
+    assert.throws(
+      () => validateSpeechSynthesisInput(bad, { defaultVoice: 'en_paul_neutral', allowedVoices: allowed }),
+      SpeechSynthesisError,
+    );
   }
 
   assert.throws(
-    () => validateSpeechSynthesisInput({ text: 'hello', voice: 'attacker_voice' }, { defaultVoice: 'en_paul_neutral', allowedVoices: allowed }),
+    () =>
+      validateSpeechSynthesisInput(
+        { text: 'hello', voice: 'attacker_voice' },
+        { defaultVoice: 'en_paul_neutral', allowedVoices: allowed },
+      ),
     (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unsupported-voice' && err.status === 400,
   );
 });
@@ -100,15 +107,25 @@ test('OpenRouterSpeechSynthesizer streams audio, omits unsupported speed for Vox
   };
 
   const voxtral = new OpenRouterSpeechSynthesizer({ apiKey: 'test-key-12345678', fetch: mockFetch });
-  const res1 = await voxtral.synthesize({ text: 'Hello from Briand.', speed: 1.2 }, { signal: new AbortController().signal });
+  const res1 = await voxtral.synthesize(
+    { text: 'Hello from Briand.', speed: 1.2 },
+    { signal: new AbortController().signal },
+  );
   assert.equal(res1.model, DEFAULT_TTS_MODEL);
   assert.equal(res1.voice, DEFAULT_TTS_VOICE);
   assert.equal(res1.contentType, 'audio/mpeg');
   assert.deepEqual(await readStream(res1.audio), fakeMp3);
   assert.equal(seenBodies[0].speed, undefined);
 
-  const kokoro = new OpenRouterSpeechSynthesizer({ apiKey: 'test-key-12345678', model: 'hexgrad/kokoro-82m', fetch: mockFetch });
-  const res2 = await kokoro.synthesize({ text: 'Faster reply.', voice: 'af_heart', speed: 1.25 }, { signal: new AbortController().signal });
+  const kokoro = new OpenRouterSpeechSynthesizer({
+    apiKey: 'test-key-12345678',
+    model: 'hexgrad/kokoro-82m',
+    fetch: mockFetch,
+  });
+  const res2 = await kokoro.synthesize(
+    { text: 'Faster reply.', voice: 'af_heart', speed: 1.25 },
+    { signal: new AbortController().signal },
+  );
   assert.deepEqual(await readStream(res2.audio), fakeMp3);
   assert.equal(seenBodies[1].speed, 1.25);
   assert.equal(seenBodies[1].voice, 'af_heart');
@@ -117,19 +134,27 @@ test('OpenRouterSpeechSynthesizer streams audio, omits unsupported speed for Vox
 test('OpenRouterSpeechSynthesizer rejects non-audio responses, oversized bodies, and aborts cleanly', async () => {
   const synthJsonError = new OpenRouterSpeechSynthesizer({
     apiKey: 'test-key-12345678',
-    fetch: async () => new Response(JSON.stringify({ error: 'PRIVATE_PROVIDER_ERR' }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    fetch: async () =>
+      new Response(JSON.stringify({ error: 'PRIVATE_PROVIDER_ERR' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
   });
   await assert.rejects(
     synthJsonError.synthesize({ text: 'Hi' }, { signal: new AbortController().signal }),
-    (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unavailable' && !err.message.includes('PRIVATE_PROVIDER_ERR'),
+    (err: unknown) =>
+      err instanceof SpeechSynthesisError &&
+      err.code === 'unavailable' &&
+      !err.message.includes('PRIVATE_PROVIDER_ERR'),
   );
 
   const synthOversized = new OpenRouterSpeechSynthesizer({
     apiKey: 'test-key-12345678',
-    fetch: async () => new Response(streamFromChunks([new Uint8Array(10)]), {
-      status: 200,
-      headers: { 'content-type': 'audio/mpeg', 'content-length': String(MAX_TTS_AUDIO_BYTES + 1) },
-    }),
+    fetch: async () =>
+      new Response(streamFromChunks([new Uint8Array(10)]), {
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg', 'content-length': String(MAX_TTS_AUDIO_BYTES + 1) },
+      }),
   });
   await assert.rejects(
     synthOversized.synthesize({ text: 'Hi' }, { signal: new AbortController().signal }),
@@ -164,10 +189,11 @@ test('OpenRouterSpeechSynthesizer rejects non-audio responses, oversized bodies,
   // Unexpected/malformed audio content-type falls back safely to audio/mpeg
   const synthWeirdMime = new OpenRouterSpeechSynthesizer({
     apiKey: 'test-key-12345678',
-    fetch: async () => new Response(streamFromChunks([new Uint8Array([1, 2, 3])]), {
-      status: 200,
-      headers: { 'content-type': 'audio/x-untrusted; weird="value"' },
-    }),
+    fetch: async () =>
+      new Response(streamFromChunks([new Uint8Array([1, 2, 3])]), {
+        status: 200,
+        headers: { 'content-type': 'audio/x-untrusted; weird="value"' },
+      }),
   });
   const weirdRes = await synthWeirdMime.synthesize({ text: 'Hi' }, { signal: new AbortController().signal });
   assert.equal(weirdRes.contentType, 'audio/mpeg');
@@ -220,10 +246,16 @@ test('UsageMeter streams binary audio/mpeg cleanly, reconciles OpenRouter api_ty
 
   try {
     const synth = new OpenRouterSpeechSynthesizer({ apiKey: 'test-key-12345678', fetch: meter.fetch });
-    const out = await withUsageScope({ accountId: 'did:example:tts', operationId: 'op-tts-1', purpose: 'speech' }, async () => {
-      const res = await synth.synthesize({ text: 'Check my calendar for tomorrow.' }, { signal: new AbortController().signal });
-      return readStream(res.audio);
-    });
+    const out = await withUsageScope(
+      { accountId: 'did:example:tts', operationId: 'op-tts-1', purpose: 'speech' },
+      async () => {
+        const res = await synth.synthesize(
+          { text: 'Check my calendar for tomorrow.' },
+          { signal: new AbortController().signal },
+        );
+        return readStream(res.audio);
+      },
+    );
     assert.deepEqual(out, audioBytes);
     await meter.drain();
 
@@ -241,10 +273,13 @@ test('UsageMeter streams binary audio/mpeg cleanly, reconciles OpenRouter api_ty
     assert.equal(ledger.accountSpentMicros('did:example:tts'), 450);
 
     // Binary audio response without X-Generation-Id must be marked 'unknown', never completed at $0
-    await withUsageScope({ accountId: 'did:example:tts-noid', operationId: 'op-tts-2', purpose: 'speech' }, async () => {
-      const res = await synth.synthesize({ text: 'No generation header.' }, { signal: new AbortController().signal });
-      return readStream(res.audio);
-    });
+    await withUsageScope(
+      { accountId: 'did:example:tts-noid', operationId: 'op-tts-2', purpose: 'speech' },
+      async () => {
+        const res = await synth.synthesize({ text: 'No generation header.' }, { signal: new AbortController().signal });
+        return readStream(res.audio);
+      },
+    );
     await meter.drain();
     const noIdRows = ledger.list('did:example:tts-noid').entries;
     assert.equal(noIdRows.length, 1);
@@ -256,7 +291,11 @@ test('UsageMeter streams binary audio/mpeg cleanly, reconciles OpenRouter api_ty
 });
 
 test('validateBackgroundChat and OpenRouterClient adapt prompt only when voiceMode is true', async () => {
-  const valid = validateBackgroundChat({ text: 'What is on my schedule?', conversationKey: 'a'.repeat(24), voiceMode: true });
+  const valid = validateBackgroundChat({
+    text: 'What is on my schedule?',
+    conversationKey: 'a'.repeat(24),
+    voiceMode: true,
+  });
   assert.equal(valid.voiceMode, true);
   assert.throws(() => validateBackgroundChat({ text: 'Hi', conversationKey: 'a'.repeat(24), voiceMode: 'yes' }));
 

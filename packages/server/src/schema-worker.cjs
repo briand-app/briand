@@ -33,8 +33,7 @@ function getCompiledValidator(schema, schemas) {
   addFormats(engine);
   for (const [uri, item] of Object.entries(schemas || {})) engine.addSchema(item, uri);
   const check =
-    engine.getSchema(typeof schema === 'object' && schema ? schema.$id || '' : '') ||
-    engine.compile(schema);
+    engine.getSchema(typeof schema === 'object' && schema ? schema.$id || '' : '') || engine.compile(schema);
   compiledCache.set(key, check);
   if (compiledCache.size > MAX_CACHE_ENTRIES) {
     const oldest = compiledCache.keys().next().value;

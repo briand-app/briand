@@ -23,21 +23,28 @@ function isValidIdentifier(value: unknown): value is string {
 }
 
 export function sessionConversationKey(ownerDid: string, conversationId: string): string {
-  return createHash('sha256').update(JSON.stringify([ownerDid, conversationId])).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify([ownerDid, conversationId]))
+    .digest('hex');
 }
 
 export function isPermissionError(error: unknown): boolean {
-  const err = error as { status?: { code?: number } | number; statusCode?: number; code?: string; name?: string } | undefined;
-  const numericStatus = typeof err?.status === 'number'
-    ? err.status
-    : typeof err?.status?.code === 'number'
-      ? err.status.code
-      : typeof err?.statusCode === 'number'
-        ? err.statusCode
-        : undefined;
+  const err = error as
+    | { status?: { code?: number } | number; statusCode?: number; code?: string; name?: string }
+    | undefined;
+  const numericStatus =
+    typeof err?.status === 'number'
+      ? err.status
+      : typeof err?.status?.code === 'number'
+        ? err.status.code
+        : typeof err?.statusCode === 'number'
+          ? err.statusCode
+          : undefined;
   if (numericStatus === 401 || numericStatus === 403) return true;
   if (err?.name === 'PermissionGrantNotFoundError') return true;
-  if (['REVOKED', 'NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'FORBIDDEN_SCOPE'].includes(err?.code ?? '')) {
+  if (
+    ['REVOKED', 'NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'FORBIDDEN_SCOPE'].includes(err?.code ?? '')
+  ) {
     return true;
   }
   const msg = error instanceof Error ? error.message : String(error ?? '');
@@ -64,7 +71,11 @@ export async function readSessionSnapshotsFromEnbox(
     return { snapshots: {}, crdtAuthorized: true };
   }
 
-  interface Anchor { id: string; contextId: string; conversationId: string }
+  interface Anchor {
+    id: string;
+    contextId: string;
+    conversationId: string;
+  }
   const grouped = new Map<string, Map<string, Anchor>>();
   const assigned = new Map<string, string>();
   const keys = new Map<string, string>();
@@ -176,7 +187,10 @@ export async function readSessionSnapshotsFromEnbox(
     }
 
     // Apply in deterministic order matching durable replay.
-    frames.sort((a, b) => (a.messageTimestamp ?? '').localeCompare(b.messageTimestamp ?? '') || a.recordId.localeCompare(b.recordId));
+    frames.sort(
+      (a, b) =>
+        (a.messageTimestamp ?? '').localeCompare(b.messageTimestamp ?? '') || a.recordId.localeCompare(b.recordId),
+    );
     for (const frame of frames) {
       try {
         doc.applyDurable(frame.data, {
@@ -215,7 +229,12 @@ export function projectConversationForSearch<T extends SessionMessageLike>(
     };
   }
   const local = nativeMessages
-    .filter(item => item.conversationId === conversation.id && (item.role === 'user' || item.role === 'assistant') && isValidIdentifier(item.id))
+    .filter(
+      item =>
+        item.conversationId === conversation.id &&
+        (item.role === 'user' || item.role === 'assistant') &&
+        isValidIdentifier(item.id),
+    )
     .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id));
   return {
     title: conversation.title,

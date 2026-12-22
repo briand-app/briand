@@ -20,21 +20,32 @@ test('memory recall ranks relevant facts ahead of general preferences and exclud
     { id: '2', content: 'The user is building a garden shed.', category: 'project' },
     { id: '3', content: 'The user is planning a trip to Japan.', category: 'project' },
   ];
-  assert.deepEqual(recallMemories('Help with my garden shed', memories).map(memory => memory.id), ['2', '1']);
-  assert.deepEqual(recallMemories('What do you remember about me?', memories).map(memory => memory.id), ['1', '2', '3']);
+  assert.deepEqual(
+    recallMemories('Help with my garden shed', memories).map(memory => memory.id),
+    ['2', '1'],
+  );
+  assert.deepEqual(
+    recallMemories('What do you remember about me?', memories).map(memory => memory.id),
+    ['1', '2', '3'],
+  );
   assert.deepEqual(recallMemories('garden', memories, 0), []);
 });
 
 test('extracted memories deduplicate, validate categories, reject credentials, and constrain corrections to existing IDs', () => {
-  const result = parseMemoryCandidates(JSON.stringify({ memories: [
-    { content: 'Likes tea!', category: 'preference' },
-    { content: 'Now prefers coffee.', category: 'preference', replacesId: 'tea' },
-    { content: 'Now prefers espresso.', category: 'preference', replacesId: 'tea' },
-    { content: 'Lives in London.', category: 'profile', replacesId: 'made-up' },
-    { content: 'Lives in London!', category: 'profile' },
-    { content: 'Has API_KEY=abcdef1234567890', category: 'fact' },
-    { content: 'Miscellaneous thing.', category: 'invalid' },
-  ] }), [{ id: 'tea', content: 'Likes tea.', category: 'preference' }]);
+  const result = parseMemoryCandidates(
+    JSON.stringify({
+      memories: [
+        { content: 'Likes tea!', category: 'preference' },
+        { content: 'Now prefers coffee.', category: 'preference', replacesId: 'tea' },
+        { content: 'Now prefers espresso.', category: 'preference', replacesId: 'tea' },
+        { content: 'Lives in London.', category: 'profile', replacesId: 'made-up' },
+        { content: 'Lives in London!', category: 'profile' },
+        { content: 'Has API_KEY=abcdef1234567890', category: 'fact' },
+        { content: 'Miscellaneous thing.', category: 'invalid' },
+      ],
+    }),
+    [{ id: 'tea', content: 'Likes tea.', category: 'preference' }],
+  );
   assert.deepEqual(result, [
     { content: 'Now prefers coffee.', category: 'preference', replacesId: 'tea' },
     { content: 'Lives in London.', category: 'profile' },
@@ -49,14 +60,35 @@ test('malformed model memory output fails instead of silently declaring memories
 
 test('memory extraction calls configured provider with bounded source data and retains usage and traces', async () => {
   let request: any;
-  const client = new OpenRouterClient({ apiKey: 'test', model: 'test', fetch: (async (_url, init) => {
-    request = JSON.parse(String(init?.body));
-    return new Response('data: ' + JSON.stringify({ id: 'gen-memory', choices: [{ delta: {
-      content: '{"memories":[{"content":"The user prefers tea.","category":"preference"}]}',
-      reasoning_details: [{ index: 0, type: 'reasoning.text', text: 'Durable preference.' }],
-    }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } }) + '\n\ndata: [DONE]\n\n');
-  }) as typeof fetch });
-  const result = await extractMemories(client, { userMessage: 'I prefer tea.', assistantMessage: 'I understand.', existing: [] });
+  const client = new OpenRouterClient({
+    apiKey: 'test',
+    model: 'test',
+    fetch: (async (_url, init) => {
+      request = JSON.parse(String(init?.body));
+      return new Response(
+        'data: ' +
+          JSON.stringify({
+            id: 'gen-memory',
+            choices: [
+              {
+                delta: {
+                  content: '{"memories":[{"content":"The user prefers tea.","category":"preference"}]}',
+                  reasoning_details: [{ index: 0, type: 'reasoning.text', text: 'Durable preference.' }],
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          }) +
+          '\n\ndata: [DONE]\n\n',
+      );
+    }) as typeof fetch,
+  });
+  const result = await extractMemories(client, {
+    userMessage: 'I prefer tea.',
+    assistantMessage: 'I understand.',
+    existing: [],
+  });
   assert.equal(result.memories[0]?.content, 'The user prefers tea.');
   assert.equal(result.usage.totalTokens, 30);
   assert.equal(result.reasoningDetails.length, 1);
@@ -68,15 +100,29 @@ test('memory extraction calls configured provider with bounded source data and r
 });
 
 test('invalid extraction output still retains provider accounting', async () => {
-  const client = new OpenRouterClient({ apiKey: 'test', model: 'test', fetch: (async () => new Response('data: '
-    + JSON.stringify({ id: 'gen-invalid-memory', choices: [{ delta: { content: 'not JSON' }, finish_reason: 'stop' }], usage: { prompt_tokens: 11, completion_tokens: 2, total_tokens: 13 } })
-    + '\n\ndata: [DONE]\n\n')) as typeof fetch });
-  await assert.rejects(extractMemories(client, { userMessage: 'Tea please', assistantMessage: 'Okay', existing: [] }), (error: unknown) => {
-    assert.ok(error instanceof MemoryExtractionError);
-    assert.equal(error.telemetry.usage.totalTokens, 13);
-    assert.equal(error.telemetry.generationId, 'gen-invalid-memory');
-    return true;
+  const client = new OpenRouterClient({
+    apiKey: 'test',
+    model: 'test',
+    fetch: (async () =>
+      new Response(
+        'data: ' +
+          JSON.stringify({
+            id: 'gen-invalid-memory',
+            choices: [{ delta: { content: 'not JSON' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 11, completion_tokens: 2, total_tokens: 13 },
+          }) +
+          '\n\ndata: [DONE]\n\n',
+      )) as typeof fetch,
   });
+  await assert.rejects(
+    extractMemories(client, { userMessage: 'Tea please', assistantMessage: 'Okay', existing: [] }),
+    (error: unknown) => {
+      assert.ok(error instanceof MemoryExtractionError);
+      assert.equal(error.telemetry.usage.totalTokens, 13);
+      assert.equal(error.telemetry.generationId, 'gen-invalid-memory');
+      return true;
+    },
+  );
 });
 
 test('normalizeMemoryRecord and resolveMemorySet handle legacy records, offline supersession edges, and immutable originClass', () => {
@@ -117,7 +163,10 @@ test('normalizeMemoryRecord and resolveMemorySet handle legacy records, offline 
   assert.deepEqual(detectSlotConflicts(resolved, 'profile:city'), []);
 
   // Active recall excludes superseded Seattle, returns Austin, and switching back to Seattle is allowed
-  assert.deepEqual(recallMemories('Where do I live? Austin or Seattle?', resolved).map(item => item.id), ['austin']);
+  assert.deepEqual(
+    recallMemories('Where do I live? Austin or Seattle?', resolved).map(item => item.id),
+    ['austin'],
+  );
   const switchBack = parseMemoryCandidates(
     JSON.stringify({
       memories: [{ content: 'Lives in Seattle.', category: 'profile', replacesId: 'austin', slotKey: 'profile:city' }],
@@ -179,13 +228,18 @@ test('detectCredentialLeak blocks raw secrets and seed phrases while admitting p
   assert.equal(detectCredentialLeak('Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def').leaked, true);
   assert.equal(detectCredentialLeak('-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjE=').leaked, true);
   assert.equal(
-    detectCredentialLeak('Wallet recovery seed phrase: abandon ability able about above absent absorb abstract absurd abuse access accident').leaked,
+    detectCredentialLeak(
+      'Wallet recovery seed phrase: abandon ability able about above absent absorb abstract absurd abuse access accident',
+    ).leaked,
     true,
   );
   assert.equal(detectCredentialLeak('Home Wi-Fi password is CorrectHorseBatteryStaple99!').leaked, true);
 
   // Legitimate personal, health, and financial budget context must NOT be blocked
-  assert.equal(detectCredentialLeak('Training for a half marathon in April despite a mild left knee injury.').leaked, false);
+  assert.equal(
+    detectCredentialLeak('Training for a half marathon in April despite a mild left knee injury.').leaked,
+    false,
+  );
   assert.equal(detectCredentialLeak('Keep bathroom remodel budget under $12,000 and avoid glass tile.').leaked, false);
 
   const candidates = parseMemoryCandidates(
@@ -197,7 +251,10 @@ test('detectCredentialLeak blocks raw secrets and seed phrases while admitting p
     }),
     [],
   );
-  assert.deepEqual(candidates.map(item => item.content), ['Training for a half marathon despite a knee injury.']);
+  assert.deepEqual(
+    candidates.map(item => item.content),
+    ['Training for a half marathon despite a knee injury.'],
+  );
 });
 
 test('recallMemories boosts confirmed and decision/constraint memories above unreviewed items', () => {
@@ -220,7 +277,10 @@ test('recallMemories boosts confirmed and decision/constraint memories above unr
     },
   ];
   const ranked = recallMemories('trip lodging options', items);
-  assert.deepEqual(ranked.map(item => item.id), ['conf-constraint', 'unrev']);
+  assert.deepEqual(
+    ranked.map(item => item.id),
+    ['conf-constraint', 'unrev'],
+  );
 });
 
 test('unreviewed supersession proposal keeps confirmed memory active until confirmed or dismissed, and preserves multi-hop confirmed chains', () => {
@@ -253,7 +313,10 @@ test('unreviewed supersession proposal keeps confirmed memory active until confi
   assert.equal(pendingResolved.find(m => m.id === 'galway')!.status, 'unreviewed');
   assert.deepEqual(detectSlotConflicts(pendingResolved, 'profile:city', { alreadyResolved: true }), []);
   assert.deepEqual(
-    recallMemories('Which city do I prefer? Dublin or Galway?', pendingResolved, 8, { alreadyResolved: true, confirmedOnly: true }).map(m => m.id),
+    recallMemories('Which city do I prefer? Dublin or Galway?', pendingResolved, 8, {
+      alreadyResolved: true,
+      confirmedOnly: true,
+    }).map(m => m.id),
     ['dublin'],
   );
 
@@ -263,7 +326,10 @@ test('unreviewed supersession proposal keeps confirmed memory active until confi
   assert.equal(confirmedResolved.find(m => m.id === 'dublin')!.status, 'superseded');
   assert.equal(confirmedResolved.find(m => m.id === 'dublin')!.supersededById, 'galway');
   assert.deepEqual(
-    recallMemories('Which city do I prefer? Dublin or Galway?', confirmedResolved, 8, { alreadyResolved: true, confirmedOnly: true }).map(m => m.id),
+    recallMemories('Which city do I prefer? Dublin or Galway?', confirmedResolved, 8, {
+      alreadyResolved: true,
+      confirmedOnly: true,
+    }).map(m => m.id),
     ['galway'],
   );
 
@@ -274,9 +340,32 @@ test('unreviewed supersession proposal keeps confirmed memory active until confi
 
   // Partial-sync multi-hop confirmed chain: A(stale confirmed) <- B(superseded) <- C(confirmed)
   const chain = resolveMemorySet([
-    { id: 'city-a', content: 'Lives in Cork.', category: 'profile', slotKey: 'profile:city', status: 'confirmed' as const, updatedAt: '2026-01-01T00:00:00Z' },
-    { id: 'city-b', content: 'Lives in Dublin.', category: 'profile', slotKey: 'profile:city', status: 'superseded' as const, supersedesId: 'city-a', updatedAt: '2026-06-01T00:00:00Z' },
-    { id: 'city-c', content: 'Lives in Galway.', category: 'profile', slotKey: 'profile:city', status: 'confirmed' as const, supersedesId: 'city-b', updatedAt: '2026-11-01T00:00:00Z' },
+    {
+      id: 'city-a',
+      content: 'Lives in Cork.',
+      category: 'profile',
+      slotKey: 'profile:city',
+      status: 'confirmed' as const,
+      updatedAt: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'city-b',
+      content: 'Lives in Dublin.',
+      category: 'profile',
+      slotKey: 'profile:city',
+      status: 'superseded' as const,
+      supersedesId: 'city-a',
+      updatedAt: '2026-06-01T00:00:00Z',
+    },
+    {
+      id: 'city-c',
+      content: 'Lives in Galway.',
+      category: 'profile',
+      slotKey: 'profile:city',
+      status: 'confirmed' as const,
+      supersedesId: 'city-b',
+      updatedAt: '2026-11-01T00:00:00Z',
+    },
   ]);
   assert.equal(chain.find(m => m.id === 'city-a')!.status, 'superseded');
   assert.equal(chain.find(m => m.id === 'city-b')!.status, 'superseded');
@@ -284,8 +373,21 @@ test('unreviewed supersession proposal keeps confirmed memory active until confi
 
   // Hidden predecessor stays hidden even when referenced by a confirmed successor's supersedesId
   const hiddenPred = resolveMemorySet([
-    { id: 'hidden-a', content: 'Old hidden fact.', category: 'fact', status: 'hidden' as const, updatedAt: '2026-01-01T00:00:00Z' },
-    { id: 'conf-b', content: 'New confirmed fact.', category: 'fact', status: 'confirmed' as const, supersedesId: 'hidden-a', updatedAt: '2026-02-01T00:00:00Z' },
+    {
+      id: 'hidden-a',
+      content: 'Old hidden fact.',
+      category: 'fact',
+      status: 'hidden' as const,
+      updatedAt: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'conf-b',
+      content: 'New confirmed fact.',
+      category: 'fact',
+      status: 'confirmed' as const,
+      supersedesId: 'hidden-a',
+      updatedAt: '2026-02-01T00:00:00Z',
+    },
   ]);
   assert.equal(hiddenPred.find(m => m.id === 'hidden-a')!.status, 'hidden');
 });

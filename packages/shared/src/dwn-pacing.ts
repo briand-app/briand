@@ -22,7 +22,9 @@ export interface DwnPace {
 /** Under the server's default account limit (20 a second, bursts of 50), with room for clocks and other clients. */
 export const DEFAULT_DWN_PACE: DwnPace = { perSecond: 16, burst: 40, inFlight: 8 };
 
-interface Waiting { start: () => void; }
+interface Waiting {
+  start: () => void;
+}
 
 export class DwnPacer {
   private tokens: number;
@@ -33,13 +35,18 @@ export class DwnPacer {
   private readonly waiting: Waiting[] = [];
   lastUsed: number;
 
-  constructor(private readonly pace: DwnPace = DEFAULT_DWN_PACE, private readonly now: () => number = Date.now) {
+  constructor(
+    private readonly pace: DwnPace = DEFAULT_DWN_PACE,
+    private readonly now: () => number = Date.now,
+  ) {
     this.tokens = pace.burst;
     this.refilledAt = this.lastUsed = now();
   }
 
   /** Whether nothing is waiting or under way, so the pacer can be forgotten. */
-  get idle(): boolean { return this.active === 0 && this.waiting.length === 0; }
+  get idle(): boolean {
+    return this.active === 0 && this.waiting.length === 0;
+  }
 
   /**
    * Resolves when a request may be sent, in the order asked. The function it resolves with must be called once the
@@ -47,12 +54,23 @@ export class DwnPacer {
    */
   take(signal?: AbortSignal | null): Promise<() => void> {
     return new Promise((resolve, reject) => {
-      if (signal?.aborted) { reject(signal.reason ?? new Error('The request was cancelled.')); return; }
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error('The request was cancelled.'));
+        return;
+      }
       let released = false;
-      const entry: Waiting = { start: () => {
-        signal?.removeEventListener('abort', abandon);
-        resolve(() => { if (released) return; released = true; this.active--; this.lastUsed = this.now(); this.pump(); });
-      } };
+      const entry: Waiting = {
+        start: () => {
+          signal?.removeEventListener('abort', abandon);
+          resolve(() => {
+            if (released) return;
+            released = true;
+            this.active--;
+            this.lastUsed = this.now();
+            this.pump();
+          });
+        },
+      };
       const abandon = () => {
         const index = this.waiting.indexOf(entry);
         if (index < 0) return;
@@ -78,9 +96,15 @@ export class DwnPacer {
   }
 
   private pump(): void {
-    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
     const now = this.now();
-    this.tokens = Math.min(this.pace.burst, this.tokens + Math.max(0, now - this.refilledAt) / 1000 * this.pace.perSecond);
+    this.tokens = Math.min(
+      this.pace.burst,
+      this.tokens + (Math.max(0, now - this.refilledAt) / 1000) * this.pace.perSecond,
+    );
     this.refilledAt = now;
     while (this.waiting.length && this.active < this.pace.inFlight && now >= this.pausedUntil && this.tokens >= 1) {
       this.tokens -= 1;
@@ -89,24 +113,40 @@ export class DwnPacer {
     }
     // A request finishing starts the next; otherwise wake when the pause ends or the next token is due.
     if (!this.waiting.length || this.active >= this.pace.inFlight) return;
-    const wait = now < this.pausedUntil ? this.pausedUntil - now : Math.ceil((1 - this.tokens) / this.pace.perSecond * 1000);
-    this.timer = setTimeout(() => { this.timer = undefined; this.pump(); }, Math.max(1, wait));
+    const wait =
+      now < this.pausedUntil ? this.pausedUntil - now : Math.ceil(((1 - this.tokens) / this.pace.perSecond) * 1000);
+    this.timer = setTimeout(
+      () => {
+        this.timer = undefined;
+        this.pump();
+      },
+      Math.max(1, wait),
+    );
   }
 }
 
 /** One pacer for each account at each DWN, shared by every session in the process (the server counts them together). */
 export class DwnPacers {
   private readonly pacers = new Map<string, DwnPacer>();
-  constructor(private readonly pace: DwnPace = DEFAULT_DWN_PACE, private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly pace: DwnPace = DEFAULT_DWN_PACE,
+    private readonly now: () => number = Date.now,
+  ) {}
   for(endpoint: string, account: string): DwnPacer {
     let host: string;
-    try { host = new URL(endpoint).host; } catch { host = endpoint; }
+    try {
+      host = new URL(endpoint).host;
+    } catch {
+      host = endpoint;
+    }
     const key = `${host}\0${account}`;
     let pacer = this.pacers.get(key);
     if (!pacer) {
       // Forget accounts that have been quiet, so a long-lived process does not keep one for everyone it ever served.
-      if (this.pacers.size >= 256) for (const [other, candidate] of this.pacers) if (candidate.idle && this.now() - candidate.lastUsed > 60_000) this.pacers.delete(other);
-      this.pacers.set(key, pacer = new DwnPacer(this.pace, this.now));
+      if (this.pacers.size >= 256)
+        for (const [other, candidate] of this.pacers)
+          if (candidate.idle && this.now() - candidate.lastUsed > 60_000) this.pacers.delete(other);
+      this.pacers.set(key, (pacer = new DwnPacer(this.pace, this.now)));
     }
     return pacer;
   }

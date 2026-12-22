@@ -15,14 +15,23 @@ import WebSocket from 'ws';
  * operations, and a worker is suspended when idle.
  */
 
-export interface Address { address: string; family: 4 | 6 }
+export interface Address {
+  address: string;
+  family: 4 | 6;
+}
 
 /** The socket could not carry the request (not connected, closed, or silent). The request can go over HTTP instead. */
 export class SocketUnavailable extends Error {
-  constructor(message: string) { super(message); this.name = 'SocketUnavailable'; }
+  constructor(message: string) {
+    super(message);
+    this.name = 'SocketUnavailable';
+  }
 }
 
-export interface JsonRpcAnswer { result?: any; error?: { code: number; message?: string; data?: any } }
+export interface JsonRpcAnswer {
+  result?: any;
+  error?: { code: number; message?: string; data?: any };
+}
 
 export interface DwnSocketOptions {
   /** How long the connection may take to open. */
@@ -37,9 +46,20 @@ export interface DwnSocketOptions {
   coolOffMs?: number;
 }
 
-const DEFAULTS = { connectTimeoutMs: 5000, responseTimeoutMs: 30_000, idleMs: 20_000, maxFrameBytes: 8 * 1024 * 1024, coolOffMs: 30_000 };
+const DEFAULTS = {
+  connectTimeoutMs: 5000,
+  responseTimeoutMs: 30_000,
+  idleMs: 20_000,
+  maxFrameBytes: 8 * 1024 * 1024,
+  coolOffMs: 30_000,
+};
 
-interface Pending { resolve: (answer: JsonRpcAnswer) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout>; release: () => void }
+interface Pending {
+  resolve: (answer: JsonRpcAnswer) => void;
+  reject: (error: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+  release: () => void;
+}
 
 /** One open connection to one DWN. */
 export class DwnSocket {
@@ -47,8 +67,14 @@ export class DwnSocket {
   private idle: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
-  private constructor(private readonly socket: WebSocket, private readonly options: Required<DwnSocketOptions>, private readonly onClose: () => void) {
-    socket.on('message', (data, isBinary) => { if (!isBinary) this.receive(data.toString()); });
+  private constructor(
+    private readonly socket: WebSocket,
+    private readonly options: Required<DwnSocketOptions>,
+    private readonly onClose: () => void,
+  ) {
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) this.receive(data.toString());
+    });
     socket.on('close', () => this.shut('The DWN closed the socket.'));
     socket.on('error', () => this.shut('The socket to the DWN failed.'));
     this.rest();
@@ -58,56 +84,111 @@ export class DwnSocket {
    * Opens a socket to `url` at exactly `address`: the name was resolved and checked by the caller, and must not be
    * resolved again here, or a second answer could point somewhere the first check would have refused.
    */
-  static connect(url: URL, address: Address, headers: Record<string, string>, options: DwnSocketOptions, onClose: () => void): Promise<DwnSocket> {
+  static connect(
+    url: URL,
+    address: Address,
+    headers: Record<string, string>,
+    options: DwnSocketOptions,
+    onClose: () => void,
+  ): Promise<DwnSocket> {
     const settings = { ...DEFAULTS, ...options };
     return new Promise((resolve, reject) => {
       let socket: WebSocket;
       try {
         socket = new WebSocket(url, {
-          headers, handshakeTimeout: settings.connectTimeoutMs, followRedirects: false, perMessageDeflate: false, maxPayload: settings.maxFrameBytes,
+          headers,
+          handshakeTimeout: settings.connectTimeoutMs,
+          followRedirects: false,
+          perMessageDeflate: false,
+          maxPayload: settings.maxFrameBytes,
           lookup: (_host: string, lookupOptions: { all?: boolean } | undefined, callback: (...args: any[]) => void) => {
-            if (typeof lookupOptions === 'object' && lookupOptions?.all) callback(null, [address]); else callback(null, address.address, address.family);
+            if (typeof lookupOptions === 'object' && lookupOptions?.all) callback(null, [address]);
+            else callback(null, address.address, address.family);
           },
         } as WebSocket.ClientOptions);
-      } catch (error) { reject(new SocketUnavailable(error instanceof Error ? error.message : 'The socket could not be opened.')); return; }
-      const fail = () => { socket.removeAllListeners(); socket.on('error', () => {}); socket.terminate(); reject(new SocketUnavailable('The socket to the DWN could not be opened.')); };
+      } catch (error) {
+        reject(new SocketUnavailable(error instanceof Error ? error.message : 'The socket could not be opened.'));
+        return;
+      }
+      const fail = () => {
+        socket.removeAllListeners();
+        socket.on('error', () => {});
+        socket.terminate();
+        reject(new SocketUnavailable('The socket to the DWN could not be opened.'));
+      };
       socket.once('error', fail);
       socket.once('unexpected-response', fail);
-      socket.once('open', () => { socket.removeListener('error', fail); socket.removeListener('unexpected-response', fail); resolve(new DwnSocket(socket, settings, onClose)); });
+      socket.once('open', () => {
+        socket.removeListener('error', fail);
+        socket.removeListener('unexpected-response', fail);
+        resolve(new DwnSocket(socket, settings, onClose));
+      });
     });
   }
 
-  get usable(): boolean { return !this.closed && this.socket.readyState === WebSocket.OPEN; }
+  get usable(): boolean {
+    return !this.closed && this.socket.readyState === WebSocket.OPEN;
+  }
 
   /** Sends one JSON-RPC request and resolves with its answer. Rejects with `SocketUnavailable` when the socket cannot carry it. */
-  request(method: string, params: unknown, limits: { signal?: AbortSignal | null; timeoutMs?: number } = {}): Promise<JsonRpcAnswer> {
+  request(
+    method: string,
+    params: unknown,
+    limits: { signal?: AbortSignal | null; timeoutMs?: number } = {},
+  ): Promise<JsonRpcAnswer> {
     return new Promise((resolve, reject) => {
-      if (!this.usable) { reject(new SocketUnavailable('The socket to the DWN is not open.')); return; }
+      if (!this.usable) {
+        reject(new SocketUnavailable('The socket to the DWN is not open.'));
+        return;
+      }
       const { signal } = limits;
-      if (signal?.aborted) { reject(signal.reason ?? new Error('The request was cancelled.')); return; }
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error('The request was cancelled.'));
+        return;
+      }
       const id = randomUUID();
-      const abandon = () => { const waiting = this.pending.get(id); if (!waiting) return; this.settle(id); reject(signal!.reason ?? new Error('The request was cancelled.')); };
-      const timer = setTimeout(() => {
-        // A socket that swallowed a request is not to be trusted with the next one.
-        this.shut('The DWN did not answer on the socket in time.');
-      }, Math.min(Math.max(limits.timeoutMs ?? this.options.responseTimeoutMs, 1000), 300_000));
+      const abandon = () => {
+        const waiting = this.pending.get(id);
+        if (!waiting) return;
+        this.settle(id);
+        reject(signal!.reason ?? new Error('The request was cancelled.'));
+      };
+      const timer = setTimeout(
+        () => {
+          // A socket that swallowed a request is not to be trusted with the next one.
+          this.shut('The DWN did not answer on the socket in time.');
+        },
+        Math.min(Math.max(limits.timeoutMs ?? this.options.responseTimeoutMs, 1000), 300_000),
+      );
       this.pending.set(id, { resolve, reject, timer, release: () => signal?.removeEventListener('abort', abandon) });
       signal?.addEventListener('abort', abandon, { once: true });
-      if (this.idle) { clearTimeout(this.idle); this.idle = undefined; }
-      this.socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }), error => { if (error) this.shut('The request could not be written to the socket.'); });
+      if (this.idle) {
+        clearTimeout(this.idle);
+        this.idle = undefined;
+      }
+      this.socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }), error => {
+        if (error) this.shut('The request could not be written to the socket.');
+      });
     });
   }
 
-  close(): void { this.shut('The socket was closed.'); }
+  close(): void {
+    this.shut('The socket was closed.');
+  }
 
   private receive(text: string): void {
     let frame: any;
-    try { frame = JSON.parse(text); } catch { return; }
+    try {
+      frame = JSON.parse(text);
+    } catch {
+      return;
+    }
     if (!frame || typeof frame.id !== 'string') return;
     const waiting = this.pending.get(frame.id);
     if (!waiting) return;
     this.settle(frame.id);
-    if (frame.result === undefined && frame.error === undefined) waiting.reject(new Error('The DWN returned an invalid RPC response.'));
+    if (frame.result === undefined && frame.error === undefined)
+      waiting.reject(new Error('The DWN returned an invalid RPC response.'));
     else waiting.resolve({ result: frame.result, error: frame.error });
   }
 
@@ -115,7 +196,8 @@ export class DwnSocket {
   private settle(id: string): void {
     const waiting = this.pending.get(id);
     if (!waiting) return;
-    clearTimeout(waiting.timer); waiting.release();
+    clearTimeout(waiting.timer);
+    waiting.release();
     this.pending.delete(id);
     if (!this.pending.size) this.rest();
   }
@@ -132,11 +214,19 @@ export class DwnSocket {
     if (this.closed) return;
     this.closed = true;
     if (this.idle) clearTimeout(this.idle);
-    for (const [, waiting] of this.pending) { clearTimeout(waiting.timer); waiting.release(); waiting.reject(new SocketUnavailable(reason)); }
+    for (const [, waiting] of this.pending) {
+      clearTimeout(waiting.timer);
+      waiting.release();
+      waiting.reject(new SocketUnavailable(reason));
+    }
     this.pending.clear();
     this.socket.removeAllListeners();
     this.socket.on('error', () => {});
-    try { this.socket.terminate(); } catch { /* Already gone. */ }
+    try {
+      this.socket.terminate();
+    } catch {
+      /* Already gone. */
+    }
     this.onClose();
   }
 }
@@ -154,7 +244,11 @@ export class DwnSockets {
    *
    * `locate` resolves and checks the endpoint's address; it runs only when a connection is actually opened.
    */
-  async get(endpoint: URL, locate: () => Promise<Address>, headers: Record<string, string> = {}): Promise<DwnSocket | undefined> {
+  async get(
+    endpoint: URL,
+    locate: () => Promise<Address>,
+    headers: Record<string, string> = {},
+  ): Promise<DwnSocket | undefined> {
     const { url, key } = this.place(endpoint, headers);
     const ready = this.open.get(key);
     if (ready?.usable) return ready;
@@ -163,13 +257,17 @@ export class DwnSockets {
     if (!opening) {
       opening = (async () => {
         try {
-          const socket = await DwnSocket.connect(url, await locate(), headers, this.options, () => { if (this.open.get(key) === socket) this.open.delete(key); });
+          const socket = await DwnSocket.connect(url, await locate(), headers, this.options, () => {
+            if (this.open.get(key) === socket) this.open.delete(key);
+          });
           this.open.set(key, socket);
           return socket;
         } catch {
           this.restingUntil.set(key, Date.now() + (this.options.coolOffMs ?? DEFAULTS.coolOffMs));
           return undefined;
-        } finally { this.opening.delete(key); }
+        } finally {
+          this.opening.delete(key);
+        }
       })();
       this.opening.set(key, opening);
     }
@@ -178,18 +276,29 @@ export class DwnSockets {
 
   /** A request on this endpoint's socket went unanswered or the socket dropped: use HTTP for a while. */
   rest(endpoint: URL, headers: Record<string, string> = {}): void {
-    this.restingUntil.set(this.place(endpoint, headers).key, Date.now() + (this.options.coolOffMs ?? DEFAULTS.coolOffMs));
+    this.restingUntil.set(
+      this.place(endpoint, headers).key,
+      Date.now() + (this.options.coolOffMs ?? DEFAULTS.coolOffMs),
+    );
   }
 
   /** The socket address of an endpoint, and the pool's name for it with the credential presented. */
   private place(endpoint: URL, headers: Record<string, string>): { url: URL; key: string } {
     const url = new URL(endpoint.href);
     url.protocol = endpoint.protocol === 'http:' ? 'ws:' : 'wss:';
-    url.search = ''; url.hash = '';
-    return { url, key: `${url.href}\0${createHash('sha256').update(JSON.stringify(Object.entries(headers).sort())).digest('hex')}` };
+    url.search = '';
+    url.hash = '';
+    return {
+      url,
+      key: `${url.href}\0${createHash('sha256')
+        .update(JSON.stringify(Object.entries(headers).sort()))
+        .digest('hex')}`,
+    };
   }
 
-  get size(): number { return this.open.size; }
+  get size(): number {
+    return this.open.size;
+  }
 
   /** Closes every socket. Called before a worker is suspended and when the process ends. */
   closeAll(): void {

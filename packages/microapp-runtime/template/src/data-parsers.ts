@@ -30,14 +30,12 @@ export function parseCsv(text: string): Array<Record<string, string>> {
     rows.push(row);
   }
   const headers = (rows.shift() ?? []).map(value => value.trim().replace(/^\uFEFF/, ''));
-  return rows.slice(0, 5000).map(values =>
-    Object.fromEntries(headers.map((header, index) => [header, values[index] ?? ''])),
-  );
+  return rows
+    .slice(0, 5000)
+    .map(values => Object.fromEntries(headers.map((header, index) => [header, values[index] ?? ''])));
 }
 
-export function parseRss(
-  text: string,
-): Array<{ title: string; url: string; summary: string; publishedAt: string }> {
+export function parseRss(text: string): Array<{ title: string; url: string; summary: string; publishedAt: string }> {
   const decode = (value: string) =>
     value
       .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
@@ -57,10 +55,7 @@ export function parseRss(
       decode(body.match(new RegExp('<(?:' + name + ')\\b[^>]*>([\\s\\S]*?)<\\/(?:' + name + ')>', 'i'))?.[1] ?? '');
     return {
       title: field('title').slice(0, 500),
-      url:
-        field('link') ||
-        body.match(/<link[^>]+href=["']([^"']+)/i)?.[1]?.replace(/&amp;/g, '&') ||
-        '',
+      url: field('link') || body.match(/<link[^>]+href=["']([^"']+)/i)?.[1]?.replace(/&amp;/g, '&') || '',
       summary: field('description|summary').slice(0, 1000),
       publishedAt: field('pubDate|published|updated'),
     };

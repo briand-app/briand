@@ -11,9 +11,27 @@ async function setupCitationMock(page: Page, options: { connected: boolean }) {
     { id: 'conv-2', title: 'Holiday Planning', updatedAt: '2026-12-18T09:00:00.000Z' },
   ];
   const messages = [
-    { id: 'msg-1', conversationId: 'conv-1', role: 'user', content: 'Let us review the storage engine.', createdAt: '2026-12-18T10:00:00.000Z' },
-    { id: 'msg-2', conversationId: 'conv-1', role: 'assistant', content: 'We chose SQLite WAL mode for local durability.', createdAt: '2026-12-18T10:01:00.000Z' },
-    { id: 'msg-3', conversationId: 'conv-2', role: 'user', content: 'Book flights to Lisbon.', createdAt: '2026-12-18T09:00:00.000Z' },
+    {
+      id: 'msg-1',
+      conversationId: 'conv-1',
+      role: 'user',
+      content: 'Let us review the storage engine.',
+      createdAt: '2026-12-18T10:00:00.000Z',
+    },
+    {
+      id: 'msg-2',
+      conversationId: 'conv-1',
+      role: 'assistant',
+      content: 'We chose SQLite WAL mode for local durability.',
+      createdAt: '2026-12-18T10:01:00.000Z',
+    },
+    {
+      id: 'msg-3',
+      conversationId: 'conv-2',
+      role: 'user',
+      content: 'Book flights to Lisbon.',
+      createdAt: '2026-12-18T09:00:00.000Z',
+    },
   ];
   const memories = [
     {
@@ -39,8 +57,18 @@ async function setupCitationMock(page: Page, options: { connected: boolean }) {
     },
   ];
   const taskRecords = [
-    { id: 'task-1', contextId: 'task-1', updatedAt: '2026-12-18T08:00:00.000Z', data: { title: 'Prepare release notes', state: 'todo' } },
-    { id: 'task-2', contextId: 'task-2', updatedAt: '2026-12-18T08:30:00.000Z', data: { title: 'Verify backup encryption', state: 'todo' } },
+    {
+      id: 'task-1',
+      contextId: 'task-1',
+      updatedAt: '2026-12-18T08:00:00.000Z',
+      data: { title: 'Prepare release notes', state: 'todo' },
+    },
+    {
+      id: 'task-2',
+      contextId: 'task-2',
+      updatedAt: '2026-12-18T08:30:00.000Z',
+      data: { title: 'Verify backup encryption', state: 'todo' },
+    },
   ];
 
   await page.route(
@@ -63,7 +91,13 @@ async function setupCitationMock(page: Page, options: { connected: boolean }) {
         definition: {
           module: TASKS_URI,
           published: false,
-          types: { task: { schema: 'https://enbox.id/schemas/task/v1', dataFormats: ['application/json'], encryptionRequired: true } },
+          types: {
+            task: {
+              schema: 'https://enbox.id/schemas/task/v1',
+              dataFormats: ['application/json'],
+              encryptionRequired: true,
+            },
+          },
           structure: { task: {} },
         },
         schemas: {
@@ -96,7 +130,14 @@ async function setupCitationMock(page: Page, options: { connected: boolean }) {
       if (path === '/api/background/reviews') return json({ reviews: [] });
       if (path === '/api/background/policies') return json({ policies: [] });
       if (path === '/api/background/memory/dream') {
-        return json({ schedule: null, config: { enabled: false }, state: null, activeJob: null, journals: [], backgroundConnected: false });
+        return json({
+          schedule: null,
+          config: { enabled: false },
+          state: null,
+          activeJob: null,
+          journals: [],
+          backgroundConnected: false,
+        });
       }
       if (path === '/api/connectors') return json({ connectors: [], unreviewedProposals: [] });
       if (path === '/__dwn-test/sync') return json({ remaining: 0 });
@@ -130,19 +171,26 @@ async function setupCitationMock(page: Page, options: { connected: boolean }) {
   );
 }
 
-test('Plan 11: signed-out deep link holds memory citation through sign-in and first sync without reload', async ({ page }) => {
+test('Plan 11: signed-out deep link holds memory citation through sign-in and first sync without reload', async ({
+  page,
+}) => {
   await setupCitationMock(page, { connected: false });
   await page.goto('/?view=memory&memory=mem-decision-1');
 
   // Signed-out user clicks Connect -> resolves cited decision immediately after first sync without reload
-  await page.getByRole('button', { name: /Connect wallet/i }).first().click();
+  await page
+    .getByRole('button', { name: /Connect wallet/i })
+    .first()
+    .click();
   const citedMemory = page.locator('[data-memory-id="mem-decision-1"]');
   await expect(citedMemory).toBeVisible();
   await expect(citedMemory).toHaveAttribute('data-cited', 'true');
   await expect(citedMemory).toContainText('Use SQLite WAL mode for local state durability.');
 });
 
-test('Plan 11: superseded revision link shows changed-revision notice and forgotten memory shows unavailable without excerpt', async ({ page }) => {
+test('Plan 11: superseded revision link shows changed-revision notice and forgotten memory shows unavailable without excerpt', async ({
+  page,
+}) => {
   await setupCitationMock(page, { connected: true });
 
   // Superseded revision link opens past versions and offers jump to active revision
@@ -161,7 +209,9 @@ test('Plan 11: superseded revision link shows changed-revision notice and forgot
   await expect(page.getByTestId('citation-unavailable')).toBeVisible();
 });
 
-test('Plan 11: signed-out message citation opens thread and focuses exact passage; missing message shows unavailable; Back/Forward preserves selection', async ({ page }) => {
+test('Plan 11: signed-out message citation opens thread and focuses exact passage; missing message shows unavailable; Back/Forward preserves selection', async ({
+  page,
+}) => {
   await setupCitationMock(page, { connected: true });
 
   // Open exact message citation

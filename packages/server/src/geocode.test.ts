@@ -6,10 +6,18 @@ import { MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES, validateCaptureInput
 import { buildGeocodeQueries, clearGeocodeCache, geocodePublicPlaces, MAX_GEOCODE_QUERIES } from './geocode.js';
 
 test('buildGeocodeQueries prioritizes concise street+locality queries, strips noise, and never degenerates to bare city/ZIP', () => {
-  const messy = buildGeocodeQueries('Art Deco Welcome Center (Oceanfront Pavilion), 1001 Ocean Dr, Miami Beach, FL 33139');
+  const messy = buildGeocodeQueries(
+    'Art Deco Welcome Center (Oceanfront Pavilion), 1001 Ocean Dr, Miami Beach, FL 33139',
+  );
   assert.equal(messy[0], '1001 Ocean Dr, Miami Beach, FL 33139');
-  assert.ok(messy.includes('Art Deco Welcome Center, Miami Beach, FL 33139'), `Expected venue+locality fallback in ${JSON.stringify(messy)}`);
-  assert.ok(!messy.includes('Miami Beach, FL 33139'), `Must not degenerate to bare city/ZIP in ${JSON.stringify(messy)}`);
+  assert.ok(
+    messy.includes('Art Deco Welcome Center, Miami Beach, FL 33139'),
+    `Expected venue+locality fallback in ${JSON.stringify(messy)}`,
+  );
+  assert.ok(
+    !messy.includes('Miami Beach, FL 33139'),
+    `Must not degenerate to bare city/ZIP in ${JSON.stringify(messy)}`,
+  );
   assert.ok(messy.length <= 5);
 
   const narrative = buildGeocodeQueries('Dinner — Wine Bar George, Orlando, FL');
@@ -21,7 +29,10 @@ test('buildGeocodeQueries prioritizes concise street+locality queries, strips no
   assert.ok(!intersection.includes('Miami Beach, FL 33139'));
 
   const missingCity = buildGeocodeQueries('3385 Pan American Drive, FL 33133');
-  assert.ok(missingCity.includes('3385 Pan American Drive, 33133'), `Expected ZIP fallback in ${JSON.stringify(missingCity)}`);
+  assert.ok(
+    missingCity.includes('3385 Pan American Drive, 33133'),
+    `Expected ZIP fallback in ${JSON.stringify(missingCity)}`,
+  );
 });
 
 test('geocodePublicPlaces falls back progressively, outputs places/v1-valid records, deduplicates, and caches hits', async () => {
@@ -91,7 +102,11 @@ test('geocodePublicPlaces falls back progressively, outputs places/v1-valid reco
     coordinates: results[0]!.coordinates,
     address: results[0]!.address,
   };
-  const validation = await validateImportedSchema(placesBundle.schemas[placeSchemaUri], placesBundle.schemas, placeRecord);
+  const validation = await validateImportedSchema(
+    placesBundle.schemas[placeSchemaUri],
+    placesBundle.schemas,
+    placeRecord,
+  );
   assert.equal(validation.valid, true, `Expected valid places/v1 record, got: ${JSON.stringify(validation.errors)}`);
 
   // Repeat call should be served from LRU cache with zero network requests.
@@ -137,7 +152,12 @@ test('geocodePublicPlaces rejects credentials and short-circuits cleanly on HTTP
           {
             type: 'Feature',
             geometry: { type: 'Point', coordinates: [-80.1361, 25.7949] },
-            properties: { name: 'Miami Beach Convention Center', city: 'Miami Beach', state: 'Florida', countrycode: 'US' },
+            properties: {
+              name: 'Miami Beach Convention Center',
+              city: 'Miami Beach',
+              state: 'Florida',
+              countrycode: 'US',
+            },
           },
         ],
       }),
@@ -173,18 +193,22 @@ test('parallel geocodePublicPlaces calls serialize across the shared transport a
   };
 
   const [batchA, batchB] = await Promise.all([
-    geocodePublicPlaces(
-      ['1901 Convention Center Dr, Miami Beach, FL', '1103 Biscayne Blvd, Miami, FL'],
-      { fetch: sharedFetch, pauseMs: 15 },
-    ),
-    geocodePublicPlaces(
-      ['1901 Convention Center Dr, Miami Beach, FL', '2217 NW 5th Ave, Miami, FL'],
-      { fetch: sharedFetch, pauseMs: 15 },
-    ),
+    geocodePublicPlaces(['1901 Convention Center Dr, Miami Beach, FL', '1103 Biscayne Blvd, Miami, FL'], {
+      fetch: sharedFetch,
+      pauseMs: 15,
+    }),
+    geocodePublicPlaces(['1901 Convention Center Dr, Miami Beach, FL', '2217 NW 5th Ave, Miami, FL'], {
+      fetch: sharedFetch,
+      pauseMs: 15,
+    }),
   ]);
 
   assert.equal(maxInFlight, 1, 'Parallel geocode calls on the same transport must never overlap');
-  assert.equal(requestedQueries.filter(q => q.includes('1901 Convention Center Dr')).length, 1, 'Overlapping in-flight venue must only hit network once');
+  assert.equal(
+    requestedQueries.filter(q => q.includes('1901 Convention Center Dr')).length,
+    1,
+    'Overlapping in-flight venue must only hit network once',
+  );
   assert.equal(requestedQueries.length, 3);
   assert.ok(batchA.every(item => item.matched));
   assert.ok(batchB.every(item => item.matched));

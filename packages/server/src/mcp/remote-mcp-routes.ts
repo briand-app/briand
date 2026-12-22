@@ -167,10 +167,16 @@ function matchesMcpNameHeader(headerValue: string, expected: string, stateless =
 
 function parseScopeListInput(raw: unknown): string[] | undefined {
   if (Array.isArray(raw)) {
-    return raw.flatMap(v => String(v || '').split(/\s+/)).map(s => s.trim()).filter(Boolean);
+    return raw
+      .flatMap(v => String(v || '').split(/\s+/))
+      .map(s => s.trim())
+      .filter(Boolean);
   }
   if (typeof raw === 'string') {
-    const parts = raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    const parts = raw
+      .split(/[\s,]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
     return parts.length ? parts : [];
   }
   return undefined;
@@ -307,7 +313,8 @@ export class RemoteMcpBridgeRegistry {
     this.unsubscribeRevoke = oauthIssuer.onConnectorRevoked((ownerDid, entryId) => {
       const entry = oauthIssuer.connectController.getConnectorById(entryId);
       if (entry && this.background) {
-        for (const jobId of this.background.coordinator.jobs.actorJobs(ownerDid, entry.spiffeId)) this.background.coordinator.jobRunner.cancel(ownerDid, jobId);
+        for (const jobId of this.background.coordinator.jobs.actorJobs(ownerDid, entry.spiffeId))
+          this.background.coordinator.jobRunner.cancel(ownerDid, jobId);
         this.background.coordinator.jobs.discardActorFollowups(ownerDid, entry.spiffeId);
       }
       this.connectorServers.delete(entryId);
@@ -343,10 +350,7 @@ export class RemoteMcpBridgeRegistry {
     return store;
   }
 
-  async getServerForConnector(
-    ownerDid: string,
-    entryId: string,
-  ): Promise<MemoryMcpServer> {
+  async getServerForConnector(ownerDid: string, entryId: string): Promise<MemoryMcpServer> {
     let server = this.connectorServers.get(entryId);
     if (!server) {
       server = new MemoryMcpServer({
@@ -384,11 +388,7 @@ function extractBearerOnly(req: Request): string {
   // Explicitly ignore any Cookie header on /mcp and /oauth endpoints.
   const header = req.headers.authorization;
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
-    throw new OAuthEnrollmentError(
-      'OAuth 2.1 Bearer token is required in Authorization header.',
-      401,
-      'missing_token',
-    );
+    throw new OAuthEnrollmentError('OAuth 2.1 Bearer token is required in Authorization header.', 401, 'missing_token');
   }
   const token = header.slice('Bearer '.length).trim();
   if (!token) {
@@ -504,8 +504,7 @@ function buildClaudeDesktopBundleZip(
     name: 'briand',
     display_name: 'Briand',
     version: '2.0.0',
-    description:
-      'Briand, your AI sidekick: your memories and collections from your own Enbox Node, in Claude Desktop.',
+    description: 'Briand, your AI sidekick: your memories and collections from your own Enbox Node, in Claude Desktop.',
     author: {
       name: 'Briand',
       url: 'https://briand.app',
@@ -759,9 +758,7 @@ function buildPublicOAuthSetupBundle(baseUrl: string): ConnectorConnectionBundle
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const mcpUrl = `${cleanBase}/mcp`;
   const cursorConfigBase64 = Buffer.from(JSON.stringify({ url: mcpUrl }), 'utf8').toString('base64');
-  const vscodePayload = encodeURIComponent(
-    JSON.stringify({ name: 'briand', type: 'http', url: mcpUrl }),
-  );
+  const vscodePayload = encodeURIComponent(JSON.stringify({ name: 'briand', type: 'http', url: mcpUrl }));
   return {
     mcpUrl,
     baseMcpUrl: mcpUrl,
@@ -878,14 +875,12 @@ function responseSchemaForOpenApiTool(tool: { name: string; outputSchema?: unkno
  * per-operation scopes, stable operationIds, and ONLY the approved canonical subset of the 13 MCP tools
  * (zero owner metadata, zero credentials, zero compatibility aliases, zero private schema proposals).
  */
-export function buildPublicOpenApiSpec(
-  baseUrl: string,
-  options?: { background?: boolean },
-) {
+export function buildPublicOpenApiSpec(baseUrl: string, options?: { background?: boolean }) {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const paths: Record<string, unknown> = {};
-  const visible = listVisibleMcpTools({ background: Boolean(options?.background) })
-    .filter(tool => (CANONICAL_MCP_TOOL_NAMES as readonly string[]).includes(tool.name));
+  const visible = listVisibleMcpTools({ background: Boolean(options?.background) }).filter(tool =>
+    (CANONICAL_MCP_TOOL_NAMES as readonly string[]).includes(tool.name),
+  );
 
   const oauthScopes: Record<string, string> = {};
   for (const scope of OAUTH_SUPPORTED_SCOPES) {
@@ -929,7 +924,8 @@ export function buildPublicOpenApiSpec(
             content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
           },
           '403': {
-            description: 'Insufficient OAuth scope, missing collection permission, or owner-only decision required in Briand.',
+            description:
+              'Insufficient OAuth scope, missing collection permission, or owner-only decision required in Briand.',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
           },
           '409': {
@@ -1061,9 +1057,7 @@ function walletConnectAppName(client: RegisteredOAuthClient, redirectUri: string
   const verifiedHost = formatRedirectHost(client.verifiedOrigin);
   if (verifiedHost) return `${client.displayName} (${verifiedHost})`;
   const redirectHost = formatRedirectHost(redirectUri);
-  return redirectHost
-    ? `${client.displayName} (unverified · ${redirectHost})`
-    : `${client.displayName} (unverified)`;
+  return redirectHost ? `${client.displayName} (unverified · ${redirectHost})` : `${client.displayName} (unverified)`;
 }
 
 const OAUTH_UPGRADE_CONFIRM_COOKIE = 'briand_oauth_confirm';
@@ -1112,20 +1106,11 @@ function writeUpgradeConfirmCookie(
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-function setUpgradeConfirmCookie(
-  res: Response,
-  transactionId: string,
-  browserNonce: string,
-  secure: boolean,
-): void {
+function setUpgradeConfirmCookie(res: Response, transactionId: string, browserNonce: string, secure: boolean): void {
   writeUpgradeConfirmCookie(res, transactionId, encodeURIComponent(browserNonce), 600, secure);
 }
 
-function clearUpgradeConfirmCookie(
-  res: Response,
-  transactionId: string,
-  secure: boolean,
-): void {
+function clearUpgradeConfirmCookie(res: Response, transactionId: string, secure: boolean): void {
   writeUpgradeConfirmCookie(res, transactionId, '', 0, secure);
 }
 
@@ -1148,11 +1133,7 @@ export function mountRemoteMcpAndOAuthRoutes(
     now: options.now,
   });
   const syntheticActorSet = new Set(
-    (
-      options.syntheticSmokeActors ??
-      (process.env.BRIAND_SYNTHETIC_SMOKE_ACTORS || '')
-        .split(/[\s,]+/)
-    )
+    (options.syntheticSmokeActors ?? (process.env.BRIAND_SYNTHETIC_SMOKE_ACTORS || '').split(/[\s,]+/))
       .map(s => s.trim())
       .filter(Boolean),
   );
@@ -1171,11 +1152,7 @@ export function mountRemoteMcpAndOAuthRoutes(
     entry: Pick<ConnectorRegistrationEntry, 'entryId' | 'ownerDid' | 'clientId'> | undefined,
     routeKind: LegacyMcpUrlRouteKind,
   ) => {
-    registry.staging.recordLegacyUrlUsage(
-      entry?.entryId || 'unauthenticated',
-      routeKind,
-      classifyLegacyTraffic(entry),
-    );
+    registry.staging.recordLegacyUrlUsage(entry?.entryId || 'unauthenticated', routeKind, classifyLegacyTraffic(entry));
   };
   app.locals.getLegacyMcpUrlUsage = (opts?: { sinceDayUtc?: string; entryId?: string }) =>
     registry.staging.listLegacyUrlUsage(opts);
@@ -1230,8 +1207,6 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
     function resCorsOrigin(_o: string) {}
   };
-
-  const VALID_CONNECTOR_TOKEN_RE = /^[A-Za-z0-9._-]{16,4096}$/;
 
   // Public @enbox/connect v0.1.29 relay transport endpoints
   app.use(
@@ -1312,9 +1287,7 @@ export function mountRemoteMcpAndOAuthRoutes(
           ? await oauthIssuer.connectController.registerCimdClient(body.metadata_url.trim())
           : oauthIssuer.connectController.registerDcrClient({
               client_name: typeof body.client_name === 'string' ? body.client_name : undefined,
-              redirect_uris: Array.isArray(body.redirect_uris)
-                ? body.redirect_uris.map(String)
-                : [],
+              redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [],
             });
       return res.status(201).json(formatRegisteredClient(registered));
     } catch (err) {
@@ -1333,7 +1306,9 @@ export function mountRemoteMcpAndOAuthRoutes(
       const responseType = String(req.query.response_type || 'code').trim();
       const codeChallenge = String(req.query.code_challenge || '').trim();
       const codeChallengeMethod = String(req.query.code_challenge_method || '').trim();
-      const resource = String(req.query.resource || `${baseUrl}/mcp`).trim().replace(/\/+$/, '');
+      const resource = String(req.query.resource || `${baseUrl}/mcp`)
+        .trim()
+        .replace(/\/+$/, '');
       const state = typeof req.query.state === 'string' && req.query.state ? req.query.state : undefined;
       const scopeRaw = typeof req.query.scope === 'string' ? req.query.scope : '';
       const requestedScopes = normalizeAndValidateOAuthScopes(
@@ -1456,44 +1431,48 @@ export function mountRemoteMcpAndOAuthRoutes(
         'Content-Security-Policy',
         `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${cspNonce}'; connect-src 'self'; ${buildAuthorizeFormActionCsp(redirectUri)}; frame-ancestors 'none'`,
       );
-      return res.status(200).type('html').send(
-        renderOAuthAuthorizeHtml({
-          transactionId: created.transactionId,
-          displayName: client.displayName,
-          verifiedOrigin: client.verifiedOrigin,
-          redirectUri,
-          allLoopbackRedirects: isAllLoopbackRedirects(client.redirectUris),
-          walletUri: created.connectUri,
-          walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
-          requestedScopes,
-          ...(activeExisting
-            ? {
-                isUpgrade: true,
-                existingScopes: activeExisting.grantedScopes ?? [],
-                existingMemoryScopes: activeExisting.allowedMemoryScopes,
-              }
-            : {}),
-          cspNonce,
-        }),
-      );
+      return res
+        .status(200)
+        .type('html')
+        .send(
+          renderOAuthAuthorizeHtml({
+            transactionId: created.transactionId,
+            displayName: client.displayName,
+            verifiedOrigin: client.verifiedOrigin,
+            redirectUri,
+            allLoopbackRedirects: isAllLoopbackRedirects(client.redirectUris),
+            walletUri: created.connectUri,
+            walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
+            requestedScopes,
+            ...(activeExisting
+              ? {
+                  isUpgrade: true,
+                  existingScopes: activeExisting.grantedScopes ?? [],
+                  existingMemoryScopes: activeExisting.allowedMemoryScopes,
+                }
+              : {}),
+            cspNonce,
+          }),
+        );
     } catch (err) {
       if (
         !wantsJson &&
-        (err instanceof OAuthEnrollmentError ||
-          err instanceof WalletConnectError ||
-          err instanceof EntitlementError)
+        (err instanceof OAuthEnrollmentError || err instanceof WalletConnectError || err instanceof EntitlementError)
       ) {
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader(
           'Content-Security-Policy',
           "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
         );
-        return res.status(err.status).type('html').send(
-          renderOAuthErrorHtml({
-            title: 'Could not start connection',
-            message: err.message,
-          }),
-        );
+        return res
+          .status(err.status)
+          .type('html')
+          .send(
+            renderOAuthErrorHtml({
+              title: 'Could not start connection',
+              message: err.message,
+            }),
+          );
       }
       next(err);
     }
@@ -1505,12 +1484,14 @@ export function mountRemoteMcpAndOAuthRoutes(
       const txId = String(req.params.transactionId || '');
       const status = oauthIssuer.walletTransactions.getTransactionStatus(txId);
       const browserOwner = auth.account(req);
-      let upgradeInfo: {
-        is_upgrade: boolean;
-        existing_scopes: string[];
-        prefill_scopes: string[];
-        existing_memory_scopes: ConnectorMemoryScope[];
-      } | undefined;
+      let upgradeInfo:
+        | {
+            is_upgrade: boolean;
+            existing_scopes: string[];
+            prefill_scopes: string[];
+            existing_memory_scopes: ConnectorMemoryScope[];
+          }
+        | undefined;
       // Never disclose existing permissions or prefill unless a verified Briand browser
       // session matches the verified callback owner. Verify the callback at most once.
       if (browserOwner && status.hasWalletResponse && status.oauthBinding) {
@@ -1662,17 +1643,12 @@ export function mountRemoteMcpAndOAuthRoutes(
       });
       const browserOwner = auth.account(req);
       const isConfirmedUpgradeFromMatchingBrowser =
-        consentMode === 'upgrade_prefilled' &&
-        Boolean(browserOwner) &&
-        browserOwner === callbackVerified.ownerDid;
+        consentMode === 'upgrade_prefilled' && Boolean(browserOwner) && browserOwner === callbackVerified.ownerDid;
 
       if (callbackVerified.isUpgrade && !isConfirmedUpgradeFromMatchingBrowser) {
         const existingScopes = callbackVerified.existingConnector?.grantedScopes ?? [];
         const existingMemoryScopes = callbackVerified.existingConnector?.allowedMemoryScopes ?? [];
-        const prefillScopes = buildUpgradePrefillScopes(
-          existingScopes,
-          callbackVerified.binding.requestedScopes,
-        );
+        const prefillScopes = buildUpgradePrefillScopes(existingScopes, callbackVerified.binding.requestedScopes);
         const consentEdited = body.consent_edited === '1' || body.consent_edited === true;
         const hasSplitFlags = body.scopes_edited !== undefined || body.memory_scopes_edited !== undefined;
         const scopesEdited = hasSplitFlags
@@ -1682,13 +1658,9 @@ export function mountRemoteMcpAndOAuthRoutes(
           ? body.memory_scopes_edited === '1' || body.memory_scopes_edited === true
           : consentEdited && (body.allowed_memory_scopes !== undefined || body.allowedMemoryScopes !== undefined);
         const rawInitialScopes =
-          body.initial_approved_scopes !== undefined
-            ? parseScopeListInput(body.initial_approved_scopes)
-            : undefined;
+          body.initial_approved_scopes !== undefined ? parseScopeListInput(body.initial_approved_scopes) : undefined;
         const rawInitialMemory =
-          body.initial_memory_scopes !== undefined
-            ? parseScopeListInput(body.initial_memory_scopes)
-            : undefined;
+          body.initial_memory_scopes !== undefined ? parseScopeListInput(body.initial_memory_scopes) : undefined;
 
         let selectedScopes: string[] = prefillScopes;
         if (scopesEdited && rawApprovedScopes !== undefined) {
@@ -1706,7 +1678,13 @@ export function mountRemoteMcpAndOAuthRoutes(
         let selectedMemoryScopes: ConnectorMemoryScope[] = existingMemoryScopes;
         if (memoryEdited && rawMemoryScopes !== undefined) {
           if (rawInitialMemory !== undefined) {
-            const allConcreteKinds: ConnectorMemoryScope[] = ['fact', 'preference', 'decision', 'constraint', 'session'];
+            const allConcreteKinds: ConnectorMemoryScope[] = [
+              'fact',
+              'preference',
+              'decision',
+              'constraint',
+              'session',
+            ];
             const baseMemory: ConnectorMemoryScope[] = existingMemoryScopes.includes('*')
               ? allConcreteKinds
               : [...existingMemoryScopes];
@@ -1743,29 +1721,30 @@ export function mountRemoteMcpAndOAuthRoutes(
           'Content-Security-Policy',
           `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; ${buildAuthorizeFormActionCsp(callbackVerified.binding.redirectUri)}; frame-ancestors 'none'`,
         );
-        return res.status(200).type('html').send(
-          renderOAuthUpgradeConfirmHtml({
-            transactionId: txId,
-            displayName: callbackVerified.client.displayName,
-            verifiedOrigin: callbackVerified.client.verifiedOrigin,
-            redirectUri: callbackVerified.binding.redirectUri,
-            allLoopbackRedirects: isAllLoopbackRedirects(callbackVerified.client.redirectUris),
-            confirmToken: challenge.confirmToken,
-            existingScopes,
-            requestedScopes: callbackVerified.binding.requestedScopes,
-            selectedScopes,
-            existingMemoryScopes,
-            selectedMemoryScopes,
-          }),
-        );
+        return res
+          .status(200)
+          .type('html')
+          .send(
+            renderOAuthUpgradeConfirmHtml({
+              transactionId: txId,
+              displayName: callbackVerified.client.displayName,
+              verifiedOrigin: callbackVerified.client.verifiedOrigin,
+              redirectUri: callbackVerified.binding.redirectUri,
+              allLoopbackRedirects: isAllLoopbackRedirects(callbackVerified.client.redirectUris),
+              confirmToken: challenge.confirmToken,
+              existingScopes,
+              requestedScopes: callbackVerified.binding.requestedScopes,
+              selectedScopes,
+              existingMemoryScopes,
+              selectedMemoryScopes,
+            }),
+          );
       }
 
       if (rawApprovedScopes !== undefined || rawMemoryScopes !== undefined) {
         oauthIssuer.walletTransactions.setOwnerConsent(txId, {
           ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
-          ...(rawMemoryScopes !== undefined
-            ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[] }
-            : {}),
+          ...(rawMemoryScopes !== undefined ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[] } : {}),
         });
       }
 
@@ -1783,7 +1762,10 @@ export function mountRemoteMcpAndOAuthRoutes(
       if (verified.state) {
         redirectTarget.searchParams.set('state', verified.state);
       }
-      redirectTarget.searchParams.set('iss', oauthIssuer.getOpenIdConfiguration(resolveSafeBaseUrl(oauthIssuer, req)).issuer);
+      redirectTarget.searchParams.set(
+        'iss',
+        oauthIssuer.getOpenIdConfiguration(resolveSafeBaseUrl(oauthIssuer, req)).issuer,
+      );
 
       if (wantsJson) {
         return res.status(200).json({
@@ -1805,13 +1787,19 @@ export function mountRemoteMcpAndOAuthRoutes(
           return res.status(err.status).json({ error: err.code, error_description: err.message });
         }
         res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'");
-        return res.status(err.status).type('html').send(
-          renderOAuthErrorHtml({
-            title: 'Connection could not be finished',
-            message: err.message,
-          }),
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
         );
+        return res
+          .status(err.status)
+          .type('html')
+          .send(
+            renderOAuthErrorHtml({
+              title: 'Connection could not be finished',
+              message: err.message,
+            }),
+          );
       }
       if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
         const setHtmlHeaders = (nonce?: string, redirectUri?: string) => {
@@ -1863,34 +1851,37 @@ export function mountRemoteMcpAndOAuthRoutes(
                     : undefined;
             const cspNonce = randomBytes(16).toString('base64');
             setHtmlHeaders(cspNonce, txStatus.oauthBinding.redirectUri);
-            return res.status(err.status).type('html').send(
-              renderOAuthAuthorizeHtml({
-                transactionId: txStatus.transactionId,
-                displayName: client?.displayName ?? 'Your AI tool',
-                verifiedOrigin: client?.verifiedOrigin,
-                redirectUri: txStatus.oauthBinding.redirectUri,
-                allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
-                walletUri: txStatus.hasWalletResponse
-                  ? undefined
-                  : oauthIssuer.walletTransactions.getPendingWalletUri(txId),
-                walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
-                walletApproved: txStatus.hasWalletResponse,
-                verificationSymbols: txStatus.verificationSymbols,
-                requestedScopes: Array.isArray(txStatus.oauthBinding.requestedScopes)
-                  ? txStatus.oauthBinding.requestedScopes
-                  : [],
-                isUpgrade: Boolean(activeExisting),
-                existingScopes: activeExisting?.grantedScopes,
-                existingMemoryScopes: activeExisting?.allowedMemoryScopes,
-                selectedScopes: retryApprovedScopes ?? [],
-                selectedMemoryScopes:
-                  retryMemoryScopes !== undefined
-                    ? (retryMemoryScopes as ConnectorMemoryScope[])
-                    : activeExisting?.allowedMemoryScopes,
-                cspNonce,
-                errorMessage: err.message,
-              }),
-            );
+            return res
+              .status(err.status)
+              .type('html')
+              .send(
+                renderOAuthAuthorizeHtml({
+                  transactionId: txStatus.transactionId,
+                  displayName: client?.displayName ?? 'Your AI tool',
+                  verifiedOrigin: client?.verifiedOrigin,
+                  redirectUri: txStatus.oauthBinding.redirectUri,
+                  allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
+                  walletUri: txStatus.hasWalletResponse
+                    ? undefined
+                    : oauthIssuer.walletTransactions.getPendingWalletUri(txId),
+                  walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
+                  walletApproved: txStatus.hasWalletResponse,
+                  verificationSymbols: txStatus.verificationSymbols,
+                  requestedScopes: Array.isArray(txStatus.oauthBinding.requestedScopes)
+                    ? txStatus.oauthBinding.requestedScopes
+                    : [],
+                  isUpgrade: Boolean(activeExisting),
+                  existingScopes: activeExisting?.grantedScopes,
+                  existingMemoryScopes: activeExisting?.allowedMemoryScopes,
+                  selectedScopes: retryApprovedScopes ?? [],
+                  selectedMemoryScopes:
+                    retryMemoryScopes !== undefined
+                      ? (retryMemoryScopes as ConnectorMemoryScope[])
+                      : activeExisting?.allowedMemoryScopes,
+                  cspNonce,
+                  errorMessage: err.message,
+                }),
+              );
           }
         }
         if (err instanceof WalletConnectError) {
@@ -1910,9 +1901,9 @@ export function mountRemoteMcpAndOAuthRoutes(
             const cspNonce = randomBytes(16).toString('base64');
             const friendlyMessage =
               err.code === 'connect-response-pending' || !txStatus.hasWalletResponse
-                ? (txStatus.verificationSymbols?.length === 3
-                    ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
-                    : 'Finish approving in your Enbox Wallet first.')
+                ? txStatus.verificationSymbols?.length === 3
+                  ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
+                  : 'Finish approving in your Enbox Wallet first.'
                 : err.code === 'wallet-verification-failed'
                   ? 'Wallet verification did not match. Please try again.'
                   : err.message;
@@ -1923,36 +1914,45 @@ export function mountRemoteMcpAndOAuthRoutes(
               ? undefined
               : oauthIssuer.walletTransactions.getPendingWalletUri(txId);
             setHtmlHeaders(cspNonce, txStatus.oauthBinding.redirectUri);
-            return res.status(err.status).type('html').send(
-              renderOAuthAuthorizeHtml({
-                transactionId: txStatus.transactionId,
-                displayName: client?.displayName ?? 'Your AI tool',
-                verifiedOrigin: client?.verifiedOrigin,
-                redirectUri: txStatus.oauthBinding.redirectUri,
-                allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
-                walletUri,
-                walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
-                walletApproved: txStatus.hasWalletResponse,
-                verificationSymbols: txStatus.verificationSymbols,
-                requestedScopes: scopes,
-                cspNonce,
-                errorMessage: friendlyMessage,
-              }),
-            );
+            return res
+              .status(err.status)
+              .type('html')
+              .send(
+                renderOAuthAuthorizeHtml({
+                  transactionId: txStatus.transactionId,
+                  displayName: client?.displayName ?? 'Your AI tool',
+                  verifiedOrigin: client?.verifiedOrigin,
+                  redirectUri: txStatus.oauthBinding.redirectUri,
+                  allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
+                  walletUri,
+                  walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
+                  walletApproved: txStatus.hasWalletResponse,
+                  verificationSymbols: txStatus.verificationSymbols,
+                  requestedScopes: scopes,
+                  cspNonce,
+                  errorMessage: friendlyMessage,
+                }),
+              );
           }
         }
         setHtmlHeaders();
-        return res.status(err.status).type('html').send(
-          renderOAuthErrorHtml({
-            title: err.code === 'verification-attempts-exhausted' ? 'Verification attempts exceeded' : 'Connection could not be finished',
-            message:
-              err.code === 'verification-attempts-exhausted'
-                ? 'This sign-in request was closed after repeated verification failures.'
-                : err.code === 'request-expired' || err.code === 'transaction-not-found'
-                  ? 'This sign-in link expired or is no longer active.'
-                  : err.message,
-          }),
-        );
+        return res
+          .status(err.status)
+          .type('html')
+          .send(
+            renderOAuthErrorHtml({
+              title:
+                err.code === 'verification-attempts-exhausted'
+                  ? 'Verification attempts exceeded'
+                  : 'Connection could not be finished',
+              message:
+                err.code === 'verification-attempts-exhausted'
+                  ? 'This sign-in request was closed after repeated verification failures.'
+                  : err.code === 'request-expired' || err.code === 'transaction-not-found'
+                    ? 'This sign-in link expired or is no longer active.'
+                    : err.message,
+            }),
+          );
       }
       next(err);
     }
@@ -1982,12 +1982,15 @@ export function mountRemoteMcpAndOAuthRoutes(
         'Content-Security-Policy',
         "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
       );
-      return res.status(200).type('html').send(
-        renderOAuthErrorHtml({
-          title: 'Permission update declined',
-          message: 'Your existing permissions were kept unchanged. You can close this tab.',
-        }),
-      );
+      return res
+        .status(200)
+        .type('html')
+        .send(
+          renderOAuthErrorHtml({
+            title: 'Permission update declined',
+            message: 'Your existing permissions were kept unchanged. You can close this tab.',
+          }),
+        );
     } catch (err) {
       if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
         clearUpgradeConfirmCookie(res, txId, secureCookie);
@@ -1996,12 +1999,15 @@ export function mountRemoteMcpAndOAuthRoutes(
           'Content-Security-Policy',
           "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
         );
-        return res.status(err.status).type('html').send(
-          renderOAuthErrorHtml({
-            title: 'Permission update could not be declined',
-            message: err.message,
-          }),
-        );
+        return res
+          .status(err.status)
+          .type('html')
+          .send(
+            renderOAuthErrorHtml({
+              title: 'Permission update could not be declined',
+              message: err.message,
+            }),
+          );
       }
       return next(err);
     }
@@ -2014,7 +2020,9 @@ export function mountRemoteMcpAndOAuthRoutes(
     const body = (req.body || {}) as Record<string, unknown>;
     const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
     const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
-    const decision = String(body.decision ?? 'continue').trim().toLowerCase();
+    const decision = String(body.decision ?? 'continue')
+      .trim()
+      .toLowerCase();
     const consentSubmitted = body.consent_submitted === '1' || body.consent_submitted === true;
     const rawApprovedScopes =
       body.approved_scopes !== undefined
@@ -2055,7 +2063,10 @@ export function mountRemoteMcpAndOAuthRoutes(
       if (verified.state) {
         redirectTarget.searchParams.set('state', verified.state);
       }
-      redirectTarget.searchParams.set('iss', oauthIssuer.getOpenIdConfiguration(resolveSafeBaseUrl(oauthIssuer, req)).issuer);
+      redirectTarget.searchParams.set(
+        'iss',
+        oauthIssuer.getOpenIdConfiguration(resolveSafeBaseUrl(oauthIssuer, req)).issuer,
+      );
       res.setHeader('Cache-Control', 'no-store');
       if (wantsJson) {
         return res.status(200).json({
@@ -2074,7 +2085,11 @@ export function mountRemoteMcpAndOAuthRoutes(
       if (!wantsJson && err instanceof OAuthEnrollmentError && err.code === 'invalid_scope') {
         const verifiedOwner = oauthIssuer.walletTransactions.getCachedVerifiedOwnerDid(txId);
         const txStatus = (() => {
-          try { return oauthIssuer.walletTransactions.getTransactionStatus(txId); } catch { return undefined; }
+          try {
+            return oauthIssuer.walletTransactions.getTransactionStatus(txId);
+          } catch {
+            return undefined;
+          }
         })();
         if (verifiedOwner && txStatus?.oauthBinding && txStatus.status === 'wallet_verified_pending_consent') {
           const existing = oauthIssuer.connectController.getConnectorByClient(
@@ -2087,40 +2102,49 @@ export function mountRemoteMcpAndOAuthRoutes(
             'Content-Security-Policy',
             `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; ${buildAuthorizeFormActionCsp(txStatus.oauthBinding.redirectUri)}; frame-ancestors 'none'`,
           );
-          return res.status(err.status).type('html').send(
-            renderOAuthUpgradeConfirmHtml({
-              transactionId: txId,
-              displayName: client?.displayName ?? 'Your AI tool',
-              verifiedOrigin: client?.verifiedOrigin,
-              redirectUri: txStatus.oauthBinding.redirectUri,
-              allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
-              confirmToken,
-              existingScopes: existing?.grantedScopes ?? [],
-              requestedScopes: txStatus.oauthBinding.requestedScopes,
-              selectedScopes: rawApprovedScopes ?? [],
-              existingMemoryScopes: existing?.allowedMemoryScopes ?? [],
-              selectedMemoryScopes:
-                rawMemoryScopes !== undefined
-                  ? (rawMemoryScopes as ConnectorMemoryScope[])
-                  : existing?.allowedMemoryScopes ?? [],
-              errorMessage: err.message,
-            }),
-          );
+          return res
+            .status(err.status)
+            .type('html')
+            .send(
+              renderOAuthUpgradeConfirmHtml({
+                transactionId: txId,
+                displayName: client?.displayName ?? 'Your AI tool',
+                verifiedOrigin: client?.verifiedOrigin,
+                redirectUri: txStatus.oauthBinding.redirectUri,
+                allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
+                confirmToken,
+                existingScopes: existing?.grantedScopes ?? [],
+                requestedScopes: txStatus.oauthBinding.requestedScopes,
+                selectedScopes: rawApprovedScopes ?? [],
+                existingMemoryScopes: existing?.allowedMemoryScopes ?? [],
+                selectedMemoryScopes:
+                  rawMemoryScopes !== undefined
+                    ? (rawMemoryScopes as ConnectorMemoryScope[])
+                    : (existing?.allowedMemoryScopes ?? []),
+                errorMessage: err.message,
+              }),
+            );
         }
       }
-      if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError || err instanceof EntitlementError)) {
+      if (
+        !wantsJson &&
+        (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError || err instanceof EntitlementError)
+      ) {
         clearUpgradeConfirmCookie(res, txId, secureCookie);
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader(
           'Content-Security-Policy',
           "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
         );
-        return res.status(err.status).type('html').send(
-          renderOAuthErrorHtml({
-            title: 'Permission update could not be completed',
-            message: err.message,
-          }),
-        );
+        return res
+          .status(err.status)
+          .type('html')
+          .send(
+            renderOAuthErrorHtml({
+              title: 'Permission update could not be completed',
+              message: err.message,
+            }),
+          );
       }
       next(err);
     }
@@ -2184,11 +2208,10 @@ export function mountRemoteMcpAndOAuthRoutes(
       assertBrowserOrigin(req);
       checkMcpRateLimit(`challenge:${req.ip || 'unknown'}`, 60);
       const callerOwnerDid = await auth.requireManagement(req, { fresh: true });
-      const { transaction, pin } =
-        oauthIssuer.connectController.readChallengeForAuthenticatedOwner(
-          String(req.params.transactionId || ''),
-          callerOwnerDid,
-        );
+      const { transaction, pin } = oauthIssuer.connectController.readChallengeForAuthenticatedOwner(
+        String(req.params.transactionId || ''),
+        callerOwnerDid,
+      );
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         transaction_id: transaction.transactionId,
@@ -2227,9 +2250,7 @@ export function mountRemoteMcpAndOAuthRoutes(
           enrollmentTransactionId: enrollmentTxId,
           walletTransactionId: body.wallet_transaction_id.trim(),
           claimToken: body.claim_token.trim(),
-          allowedProtocols: Array.isArray(body.allowed_protocols)
-            ? body.allowed_protocols.map(String)
-            : undefined,
+          allowedProtocols: Array.isArray(body.allowed_protocols) ? body.allowed_protocols.map(String) : undefined,
           allowedMemoryScopes: Array.isArray(body.allowed_memory_scopes)
             ? (body.allowed_memory_scopes.map(String) as ConnectorMemoryScope[])
             : undefined,
@@ -2249,15 +2270,9 @@ export function mountRemoteMcpAndOAuthRoutes(
       assertBrowserOrigin(req);
       const authenticatedDid = await auth.requireManagement(req, { fresh: true });
       const suppliedOwnerDid =
-        typeof body.owner_did === 'string' && body.owner_did.trim()
-          ? body.owner_did.trim()
-          : authenticatedDid;
+        typeof body.owner_did === 'string' && body.owner_did.trim() ? body.owner_did.trim() : authenticatedDid;
       if (suppliedOwnerDid !== authenticatedDid) {
-        throw new OAuthEnrollmentError(
-          'owner_did does not match authenticated browser session.',
-          403,
-          'access_denied',
-        );
+        throw new OAuthEnrollmentError('owner_did does not match authenticated browser session.', 403, 'access_denied');
       }
 
       const approvedScopes =
@@ -2270,9 +2285,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         transactionId: enrollmentTxId,
         pin: String(body.pin || ''),
         ownerDid: authenticatedDid,
-        allowedProtocols: Array.isArray(body.allowed_protocols)
-          ? body.allowed_protocols.map(String)
-          : undefined,
+        allowedProtocols: Array.isArray(body.allowed_protocols) ? body.allowed_protocols.map(String) : undefined,
         allowedMemoryScopes: Array.isArray(body.allowed_memory_scopes)
           ? (body.allowed_memory_scopes.map(String) as ConnectorMemoryScope[])
           : undefined,
@@ -2433,7 +2446,10 @@ export function mountRemoteMcpAndOAuthRoutes(
     order: 'standard' | 'openai' = 'standard',
   ): string => {
     const safeScope = requiredScope ? requiredScope.replace(/["\\\r\n]/g, '') : '';
-    const safeDesc = description.replace(/["\\\r\n]/g, ' ').trim().slice(0, 240);
+    const safeDesc = description
+      .replace(/["\\\r\n]/g, ' ')
+      .trim()
+      .slice(0, 240);
     const scopeAttr = safeScope ? `, scope="${safeScope}"` : '';
     const descAttr = safeDesc ? `, error_description="${safeDesc}"` : '';
     if (order === 'openai') {
@@ -2516,10 +2532,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       });
     }
     const expectedResource = `${baseUrl}/mcp`;
-    const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(
-      token,
-      expectedResource,
-    );
+    const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, expectedResource);
     dispatchOptions?.onVerified?.(connectorEntry);
     checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
     checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
@@ -2616,7 +2629,8 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
 
     const headerNameRaw = req.get('mcp-name')?.trim() || '';
-    const isNamedMethod = isJsonRpc && (method === 'tools/call' || method === 'prompts/get' || method === 'resources/read');
+    const isNamedMethod =
+      isJsonRpc && (method === 'tools/call' || method === 'prompts/get' || method === 'resources/read');
     let expectedTargetName = '';
     if (isJsonRpc && (method === 'tools/call' || method === 'prompts/get')) {
       expectedTargetName = typeof params.name === 'string' ? params.name : '';
@@ -2666,7 +2680,8 @@ export function mountRemoteMcpAndOAuthRoutes(
           id: requestId,
           error: {
             code: -32020,
-            message: 'HeaderMismatch: Mcp-Name header is required for tools/call, resources/read, and prompts/get on 2026-07-28 requests.',
+            message:
+              'HeaderMismatch: Mcp-Name header is required for tools/call, resources/read, and prompts/get on 2026-07-28 requests.',
             data: { reason: 'HeaderMismatch', header: 'Mcp-Name' },
           },
         });
@@ -2705,11 +2720,10 @@ export function mountRemoteMcpAndOAuthRoutes(
       }
       const compatTool = String(body.tool).trim();
       const compatArgs = isRecord(body.arguments) ? body.arguments : {};
-      const mcpServer = await registry.getServerForConnector(
-        connectorEntry.ownerDid,
-        connectorEntry.entryId,
-      );
-      const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
+      const mcpServer = await registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
+      const grantedScopes = String(claims.scope || '')
+        .split(/\s+/)
+        .filter(Boolean);
       const controller = new AbortController();
       const onClose = () => {
         if (!res.writableEnded) controller.abort();
@@ -2759,10 +2773,7 @@ export function mountRemoteMcpAndOAuthRoutes(
       });
     }
 
-    const mcpServer = await registry.getServerForConnector(
-      connectorEntry.ownerDid,
-      connectorEntry.entryId,
-    );
+    const mcpServer = await registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
     const clientCapabilities = isRecord(requestMeta['io.modelcontextprotocol/clientCapabilities'])
       ? requestMeta['io.modelcontextprotocol/clientCapabilities']
       : {};
@@ -2797,7 +2808,9 @@ export function mountRemoteMcpAndOAuthRoutes(
       const asked = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
       const negotiated = HANDSHAKE_MCP_VERSIONS.includes(asked) ? asked : HANDSHAKE_MCP_VERSIONS.at(-1)!;
       res.setHeader('MCP-Protocol-Version', negotiated);
-      const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
+      const grantedScopes = String(claims.scope || '')
+        .split(/\s+/)
+        .filter(Boolean);
       const instructions = await mcpServer.buildInitializeInstructions({
         expectedGrantGeneration: claims.grant_generation,
         grantedScopes,
@@ -2828,7 +2841,9 @@ export function mountRemoteMcpAndOAuthRoutes(
       });
     }
 
-    const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
+    const grantedScopes = String(claims.scope || '')
+      .split(/\s+/)
+      .filter(Boolean);
     if (method === 'ping') return reply({});
     const PRIVATE_LIST_TTL_MS = 120_000;
     if (method === 'tools/list') {
@@ -3018,7 +3033,9 @@ export function mountRemoteMcpAndOAuthRoutes(
     const toolName = params.name.trim();
     const toolArgs = isRecord(params.arguments) ? params.arguments : {};
 
-    const deriveDecisionDescriptor = (resObj: Record<string, unknown>): { decisionType: string; decisionRound: string } => {
+    const deriveDecisionDescriptor = (
+      resObj: Record<string, unknown>,
+    ): { decisionType: string; decisionRound: string } => {
       if (resObj.status === 'waiting_permission') {
         return { decisionType: 'permission', decisionRound: canonicalJson(resObj.permissionRequest ?? 'renew') };
       }
@@ -3082,11 +3099,12 @@ export function mountRemoteMcpAndOAuthRoutes(
           isRecord(params.inputResponses) && isRecord(params.inputResponses.approve)
             ? params.inputResponses.approve
             : undefined;
-        const action = typeof approveResp?.action === 'string'
-          ? approveResp.action
-          : isRecord(answerResp) && typeof answerResp.action === 'string'
-            ? answerResp.action
-            : 'accept';
+        const action =
+          typeof approveResp?.action === 'string'
+            ? approveResp.action
+            : isRecord(answerResp) && typeof answerResp.action === 'string'
+              ? answerResp.action
+              : 'accept';
         const stored = registry.staging.getInputContinuation(continuationKey);
         if (
           !stored ||
@@ -3111,12 +3129,25 @@ export function mountRemoteMcpAndOAuthRoutes(
           }
           return reply({
             isError: true,
-            content: [{ type: 'text', text: 'This approval continuation is no longer active. Check job_status or open the approval link in Briand.' }],
-            structuredContent: { error: 'STALE_CONTINUATION', message: 'This approval continuation is no longer active.' },
+            content: [
+              {
+                type: 'text',
+                text: 'This approval continuation is no longer active. Check job_status or open the approval link in Briand.',
+              },
+            ],
+            structuredContent: {
+              error: 'STALE_CONTINUATION',
+              message: 'This approval continuation is no longer active.',
+            },
           });
         }
 
-        if (answerResp !== undefined && stored.decisionType === 'clarification' && action !== 'decline' && action !== 'cancel') {
+        if (
+          answerResp !== undefined &&
+          stored.decisionType === 'clarification' &&
+          action !== 'decline' &&
+          action !== 'cancel'
+        ) {
           if (stored.status === 'accepted' && stored.outcome) {
             return reply({
               content: [{ type: 'text', text: resultText(stored.outcome, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
@@ -3137,7 +3168,8 @@ export function mountRemoteMcpAndOAuthRoutes(
             const pendingOutcome: Record<string, unknown> = {
               ...live,
               staleContinuation: true,
-              message: 'The pending question changed before this response arrived. Review the updated request in Briand.',
+              message:
+                'The pending question changed before this response arrived. Review the updated request in Briand.',
             };
             return reply({
               content: [{ type: 'text', text: resultText(pendingOutcome, { uiCard: UI_CARD_TOOLS.has(toolName) }) }],
@@ -3186,7 +3218,8 @@ export function mountRemoteMcpAndOAuthRoutes(
           const declinedOutcome: Record<string, unknown> = {
             ...live,
             declinedPrompt: true,
-            message: 'Approval prompt closed. The unsettled request remains visible in Briand Inbox until you approve or cancel it.',
+            message:
+              'Approval prompt closed. The unsettled request remains visible in Briand Inbox until you approve or cancel it.',
           };
           registry.staging.settleInputContinuation(
             continuationKey,
@@ -3215,13 +3248,13 @@ export function mountRemoteMcpAndOAuthRoutes(
         if (liveStatus === 'waiting_permission' || liveStatus === 'waiting_review') {
           const liveDecision = deriveDecisionDescriptor(live);
           const stale =
-            liveDecision.decisionType !== stored.decisionType ||
-            liveDecision.decisionRound !== stored.decisionRound;
+            liveDecision.decisionType !== stored.decisionType || liveDecision.decisionRound !== stored.decisionRound;
           const pendingOutcome: Record<string, unknown> = stale
             ? {
                 ...live,
                 staleContinuation: true,
-                message: 'The pending request changed before this response arrived. Review the updated request in Briand.',
+                message:
+                  'The pending request changed before this response arrived. Review the updated request in Briand.',
               }
             : {
                 ...live,
@@ -3285,8 +3318,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         error instanceof MemoryMcpError &&
         error.code === 'INSUFFICIENT_SCOPE' &&
         (connectorEntry.verifiedOrigin === 'https://chatgpt.com' ||
-          (registeredClient?.registrationKind === 'cimd' &&
-            registeredClient.verifiedOrigin === 'https://chatgpt.com'))
+          (registeredClient?.registrationKind === 'cimd' && registeredClient.verifiedOrigin === 'https://chatgpt.com'))
       ) {
         const metaUrl = `${resolveSafeBaseUrl(oauthIssuer, req)}/.well-known/oauth-protected-resource`;
         return reply({
@@ -3536,17 +3568,16 @@ export function mountRemoteMcpAndOAuthRoutes(
       const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(bearer, `${baseUrl}/mcp`);
       checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
       checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
-      const mcpServer = await registry.getServerForConnector(
-        connectorEntry.ownerDid,
-        connectorEntry.entryId,
-      );
+      const mcpServer = await registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
       const toolArgs =
         req.body && typeof req.body === 'object' && !Array.isArray(req.body)
           ? (req.body as Record<string, unknown>)
           : {};
       const output = await mcpServer.callTool(toolName, toolArgs, {
         expectedGrantGeneration: claims.grant_generation,
-        grantedScopes: String(claims.scope || '').split(/\s+/).filter(Boolean),
+        grantedScopes: String(claims.scope || '')
+          .split(/\s+/)
+          .filter(Boolean),
         signal: controller.signal,
       });
       return res.json(output);
@@ -3641,11 +3672,15 @@ export function mountRemoteMcpAndOAuthRoutes(
       const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
       recordLegacyHit(connectorEntry, 'openapi');
       recorded = true;
-      const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
-      return res.json(buildOpenApiSpecForConnector(baseUrl, token, connectorEntry, {
-        grantedScopes,
-        background: Boolean(options.background),
-      }));
+      const grantedScopes = String(claims.scope || '')
+        .split(/\s+/)
+        .filter(Boolean);
+      return res.json(
+        buildOpenApiSpecForConnector(baseUrl, token, connectorEntry, {
+          grantedScopes,
+          background: Boolean(options.background),
+        }),
+      );
     } catch (err) {
       if (!recorded) recordLegacyHit(undefined, 'openapi');
       return sendMcpErrorResponse(req, res, err, baseUrl, 'Invalid or revoked connector OpenAPI URL.');
@@ -3689,7 +3724,9 @@ export function mountRemoteMcpAndOAuthRoutes(
       const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
       recordLegacyHit(connectorEntry, 'bundle');
       recorded = true;
-      const grantedScopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
+      const grantedScopes = String(claims.scope || '')
+        .split(/\s+/)
+        .filter(Boolean);
       const visibleTools = listVisibleMcpTools({
         grantedScopes,
         background: Boolean(options.background),
@@ -3706,70 +3743,54 @@ export function mountRemoteMcpAndOAuthRoutes(
     }
   };
 
-  app.get('/mcp/c/:connectorToken/briand.dxt', (req, res) =>
-    void serveClaudeDesktopBundle(req, res, 'dxt'),
-  );
-  app.get('/mcp/c/:connectorToken/briand.mcpb', (req, res) =>
-    void serveClaudeDesktopBundle(req, res, 'mcpb'),
-  );
-  app.get('/mcp/c/:connectorToken/enbox.dxt', (req, res) =>
-    void serveClaudeDesktopBundle(req, res, 'dxt'),
-  );
-  app.get('/mcp/c/:connectorToken/enbox.mcpb', (req, res) =>
-    void serveClaudeDesktopBundle(req, res, 'mcpb'),
-  );
+  app.get('/mcp/c/:connectorToken/briand.dxt', (req, res) => void serveClaudeDesktopBundle(req, res, 'dxt'));
+  app.get('/mcp/c/:connectorToken/briand.mcpb', (req, res) => void serveClaudeDesktopBundle(req, res, 'mcpb'));
+  app.get('/mcp/c/:connectorToken/enbox.dxt', (req, res) => void serveClaudeDesktopBundle(req, res, 'dxt'));
+  app.get('/mcp/c/:connectorToken/enbox.mcpb', (req, res) => void serveClaudeDesktopBundle(req, res, 'mcpb'));
 
-  app.post(
-    '/mcp/c/:connectorToken/tools/:toolName',
-    mcpJsonMiddleware,
-    async (req, res) => {
-      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-      if (!applyMcpCorsAndCheckOrigin(req, res)) {
-        return res.status(403).json({
-          error: 'invalid_origin',
-          error_description: 'Request Origin is not allowed for MCP requests.',
-        });
-      }
-      const controller = new AbortController();
-      const onClose = () => {
-        if (!res.writableEnded) controller.abort();
-      };
-      res.on('close', onClose);
-      let recorded = false;
-      try {
-        checkMcpRateLimit(`mcp-tool:${req.ip || 'unknown'}`, 600);
-        const token = String(req.params.connectorToken || '').trim();
-        const toolName = String(req.params.toolName || '').trim();
-        const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(
-          token,
-          `${baseUrl}/mcp`,
-        );
-        recordLegacyHit(connectorEntry, 'tool');
-        recorded = true;
-        checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
-        checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
-        const mcpServer = await registry.getServerForConnector(
-          connectorEntry.ownerDid,
-          connectorEntry.entryId,
-        );
-        const toolArgs =
-          req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-            ? (req.body as Record<string, unknown>)
-            : {};
-        const output = await mcpServer.callTool(toolName, toolArgs, {
-          expectedGrantGeneration: claims.grant_generation,
-          grantedScopes: String(claims.scope || '').split(/\s+/).filter(Boolean),
-          signal: controller.signal,
-        });
-        return res.json(output);
-      } catch (err) {
-        if (!recorded) recordLegacyHit(undefined, 'tool');
-        return sendMcpErrorResponse(req, res, err, baseUrl, 'Tool execution failed.');
-      } finally {
-        res.off('close', onClose);
-      }
-    },
-  );
+  app.post('/mcp/c/:connectorToken/tools/:toolName', mcpJsonMiddleware, async (req, res) => {
+    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
+    if (!applyMcpCorsAndCheckOrigin(req, res)) {
+      return res.status(403).json({
+        error: 'invalid_origin',
+        error_description: 'Request Origin is not allowed for MCP requests.',
+      });
+    }
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on('close', onClose);
+    let recorded = false;
+    try {
+      checkMcpRateLimit(`mcp-tool:${req.ip || 'unknown'}`, 600);
+      const token = String(req.params.connectorToken || '').trim();
+      const toolName = String(req.params.toolName || '').trim();
+      const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, `${baseUrl}/mcp`);
+      recordLegacyHit(connectorEntry, 'tool');
+      recorded = true;
+      checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
+      checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
+      const mcpServer = await registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
+      const toolArgs =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const output = await mcpServer.callTool(toolName, toolArgs, {
+        expectedGrantGeneration: claims.grant_generation,
+        grantedScopes: String(claims.scope || '')
+          .split(/\s+/)
+          .filter(Boolean),
+        signal: controller.signal,
+      });
+      return res.json(output);
+    } catch (err) {
+      if (!recorded) recordLegacyHit(undefined, 'tool');
+      return sendMcpErrorResponse(req, res, err, baseUrl, 'Tool execution failed.');
+    } finally {
+      res.off('close', onClose);
+    }
+  });
 
   // Browser-authenticated Connected Tools management endpoints
   const connectorApiRouter = express.Router();
@@ -3784,9 +3805,7 @@ export function mountRemoteMcpAndOAuthRoutes(
   connectorApiRouter.get('/', async (req, res, next) => {
     try {
       const ownerDid =
-        req.query.connections === '1'
-          ? await auth.requireManagement(req, { fresh: true })
-          : requireBrowserAccount(req);
+        req.query.connections === '1' ? await auth.requireManagement(req, { fresh: true }) : requireBrowserAccount(req);
       const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
       const connectors = oauthIssuer.connectController.listConnectorsForOwner(ownerDid);
       const publicSetup = buildPublicOAuthSetupBundle(baseUrl);
@@ -3794,7 +3813,10 @@ export function mountRemoteMcpAndOAuthRoutes(
       const connections: Record<string, ConnectorConnectionBundle> = {};
       const impacts: Record<string, ConnectorReplacementImpact> = {};
       const ownerApps = options.background
-        ? await options.background.apps(ownerDid).then(r => r.apps).catch(() => [])
+        ? await options.background
+            .apps(ownerDid)
+            .then(r => r.apps)
+            .catch(() => [])
         : [];
       for (const conn of connectors) {
         if (!conn.revokedAt) {
@@ -3807,7 +3829,12 @@ export function mountRemoteMcpAndOAuthRoutes(
             ? ownerApps.filter(app =>
                 options.background!.connectorOwnsApp(
                   ownerDid,
-                  { channel: 'mcp', actorId: conn.spiffeId, grantGeneration: conn.grantGeneration, lineageGeneration: lineage },
+                  {
+                    channel: 'mcp',
+                    actorId: conn.spiffeId,
+                    grantGeneration: conn.grantGeneration,
+                    lineageGeneration: lineage,
+                  },
                   app,
                 ),
               ).length
@@ -3857,9 +3884,9 @@ export function mountRemoteMcpAndOAuthRoutes(
       if (forbidden) {
         throw new TurnError(400, 'Forbidden reserved module in allowedProtocols.');
       }
-      const grantedScopes =
-        parseScopeListInput(body.grantedScopes ?? body.approvedScopes ?? body.approved_scopes) ??
-        [...MINIMAL_INITIAL_OAUTH_SCOPES];
+      const grantedScopes = parseScopeListInput(body.grantedScopes ?? body.approvedScopes ?? body.approved_scopes) ?? [
+        ...MINIMAL_INITIAL_OAUTH_SCOPES,
+      ];
       // Never pass caller-supplied verifiedOrigin; connectController enforces CIMD-only verifiedOrigin.
       const entry = await oauthIssuer.connectController.upsertConnectorEntry({
         ownerDid,
@@ -3907,17 +3934,17 @@ export function mountRemoteMcpAndOAuthRoutes(
       const ownerDid = await auth.requireManagement(req, { fresh: true });
       const body = (req.body || {}) as Record<string, unknown>;
       const clientId = String(body.clientId || 'claude-code').trim();
-      const displayName = String(body.displayName || clientId).trim().slice(0, 120);
-      const requestedProtocols = Array.isArray(body.allowedProtocols)
-        ? body.allowedProtocols.map(String)
-        : [];
+      const displayName = String(body.displayName || clientId)
+        .trim()
+        .slice(0, 120);
+      const requestedProtocols = Array.isArray(body.allowedProtocols) ? body.allowedProtocols.map(String) : [];
       const allowedMemoryScopes = Array.isArray(body.allowedMemoryScopes)
         ? (body.allowedMemoryScopes.map(String) as ConnectorMemoryScope[])
         : [...DEFAULT_CONNECTOR_MEMORY_SCOPES];
 
-      const approvedScopes =
-        parseScopeListInput(body.grantedScopes ?? body.approvedScopes ?? body.approved_scopes) ??
-        [...MINIMAL_INITIAL_OAUTH_SCOPES];
+      const approvedScopes = parseScopeListInput(body.grantedScopes ?? body.approvedScopes ?? body.approved_scopes) ?? [
+        ...MINIMAL_INITIAL_OAUTH_SCOPES,
+      ];
 
       const created = await oauthIssuer.walletTransactions.beginConnectTransaction({
         mode: 'delegate-read',
@@ -4001,8 +4028,7 @@ export function mountRemoteMcpAndOAuthRoutes(
         clientId,
         displayName,
         mode: 'replace',
-        allowedProtocols:
-          session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI],
+        allowedProtocols: session.scopeProtocols.length > 0 ? session.scopeProtocols : [ASSISTANT_PROTOCOL_URI],
         allowedMemoryScopes: meta?.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
         grantedScopes: meta?.approvedScopes ?? [...MINIMAL_INITIAL_OAUTH_SCOPES],
         delegatedGrant: {
@@ -4113,20 +4139,30 @@ export function mountRemoteMcpAndOAuthRoutes(
       }
       if (entry.grantedScopes !== undefined) {
         if (access === 'write' && !entry.grantedScopes.includes('module:prepare')) {
-          throw new TurnError(400, 'This connection cannot save to collections yet. Reconnect it with “Prepare saves for your approval” enabled.');
+          throw new TurnError(
+            400,
+            'This connection cannot save to collections yet. Reconnect it with “Prepare saves for your approval” enabled.',
+          );
         }
         if (
           access === 'read' &&
           !entry.grantedScopes.includes('module:read') &&
           !entry.grantedScopes.includes('module:prepare')
         ) {
-          throw new TurnError(400, 'This connection does not have collection read permission yet. Reconnect it with “Read approved collections” enabled.');
+          throw new TurnError(
+            400,
+            'This connection does not have collection read permission yet. Reconnect it with “Read approved collections” enabled.',
+          );
         }
       }
       if (options.background) {
         let ready = false;
         try {
-          const check = await options.background.data(ownerDid, { operation: 'check-access', module: moduleUri, access });
+          const check = await options.background.data(ownerDid, {
+            operation: 'check-access',
+            module: moduleUri,
+            access,
+          });
           ready = Boolean(check.ready);
         } catch (err) {
           const problem = err as { status?: unknown; code?: string };

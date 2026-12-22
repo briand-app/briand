@@ -1,8 +1,4 @@
-import {
-  bytesToBase64,
-  encodeMonoWav16k,
-  type CapturedVoiceAudio,
-} from './voice-capture';
+import { bytesToBase64, encodeMonoWav16k, type CapturedVoiceAudio } from './voice-capture';
 
 export const STREAM_SAMPLE_RATE = 16_000;
 const SILENCE_PEAK_THRESHOLD = 0.0025;
@@ -188,10 +184,7 @@ export async function attachPcmTap(
   }
 
   // Path 2: Legacy ScriptProcessorNode piped into a zero-gain node (zero audio feedback)
-  if (
-    typeof ctx.createScriptProcessor === 'function' &&
-    typeof ctx.createGain === 'function'
-  ) {
+  if (typeof ctx.createScriptProcessor === 'function' && typeof ctx.createGain === 'function') {
     try {
       const processor = ctx.createScriptProcessor(4096, 1, 1);
       const silencer = ctx.createGain();
@@ -335,10 +328,7 @@ export class LiveSpeechTranscriber {
       if (chunk.start >= end) break;
       const copyStart = Math.max(start, chunk.start);
       const copyEnd = Math.min(end, chunkEnd);
-      out.set(
-        chunk.data.subarray(copyStart - chunk.start, copyEnd - chunk.start),
-        copyStart - start,
-      );
+      out.set(chunk.data.subarray(copyStart - chunk.start, copyEnd - chunk.start), copyStart - start);
     }
     return out;
   }
@@ -379,12 +369,8 @@ export class LiveSpeechTranscriber {
     // Never waste STT calls on pure silence after speech already caught up
     if (this.lastVoiceSample <= this.lastTranscribedEndSample) return;
 
-    const pauseReady =
-      !this.activeSpeech &&
-      this.lastVoiceAtMs > 0 &&
-      nowMs - this.lastVoiceAtMs >= this.pauseRefineMs;
-    const intervalReady =
-      this.lastRequestAtMs === 0 || nowMs - this.lastRequestAtMs >= this.chunkIntervalMs;
+    const pauseReady = !this.activeSpeech && this.lastVoiceAtMs > 0 && nowMs - this.lastVoiceAtMs >= this.pauseRefineMs;
+    const intervalReady = this.lastRequestAtMs === 0 || nowMs - this.lastRequestAtMs >= this.chunkIntervalMs;
     if (!pauseReady && !intervalReady) return;
 
     const reqStart = this.windowStartSample;
@@ -456,10 +442,7 @@ export class LiveSpeechTranscriber {
       return '';
     }
 
-    if (
-      this.lastTranscribedEndSample >= this.lastVoiceSample - tailTolerance &&
-      this.currentText.length > 0
-    ) {
+    if (this.lastTranscribedEndSample >= this.lastVoiceSample - tailTolerance && this.currentText.length > 0) {
       return this.currentText;
     }
 

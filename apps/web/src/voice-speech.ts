@@ -58,10 +58,7 @@ export function subscribeVoicePreference(listener: () => void): () => void {
 }
 
 /** Converts assistant Markdown replies into clean natural text suitable for TTS. */
-export function markdownToSpeechText(
-  raw: string,
-  options?: { fallbackForCodeOnly?: boolean },
-): string {
+export function markdownToSpeechText(raw: string, options?: { fallbackForCodeOnly?: boolean }): string {
   if (!raw || !raw.trim()) return '';
   let text = raw
     // Strip any leaked DeepSeek tool-call markup
@@ -81,12 +78,14 @@ export function markdownToSpeechText(
     // Markdown table separator lines
     .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm, ' ')
     // Markdown table rows -> comma-separated cells
-    .replace(/^\s*\|(.+)\|\s*$/gm, (_m, row: string) =>
-      row
-        .split('|')
-        .map(cell => cell.trim())
-        .filter(Boolean)
-        .join(', ') + '.',
+    .replace(
+      /^\s*\|(.+)\|\s*$/gm,
+      (_m, row: string) =>
+        row
+          .split('|')
+          .map(cell => cell.trim())
+          .filter(Boolean)
+          .join(', ') + '.',
     )
     // Headings, blockquotes, list markers, horizontal rules
     .replace(/^\s*#{1,6}\s+/gm, '')
@@ -304,10 +303,6 @@ export class SpeechPlayer {
     return this.state;
   }
 
-  getStateKind(): SpeechChunkKind {
-    return this.stateKind;
-  }
-
   getAudioContext(): AudioContext | undefined {
     return this.ctx && this.ctx.state !== 'closed' ? this.ctx : undefined;
   }
@@ -417,12 +412,7 @@ export class SpeechPlayer {
     }
   }
 
-  private async playBuffer(
-    audio: ArrayBuffer,
-    contentType: string,
-    gen: number,
-    kind: SpeechChunkKind,
-  ): Promise<void> {
+  private async playBuffer(audio: ArrayBuffer, contentType: string, gen: number, kind: SpeechChunkKind): Promise<void> {
     if (gen !== this.generation) return;
 
     if (this.ctx && this.ctx.state !== 'closed' && typeof this.ctx.decodeAudioData === 'function') {

@@ -3,10 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
 import { generateEd25519KeyPair } from '@briand/shared/capability-contract';
-import {
-  verifySplitPlaneAssertion,
-  type GatewayToMachineClaims,
-} from '@briand/shared/split-plane-auth';
+import { verifySplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 
 describe('CloudflareContainerProvisioner', () => {
   it('ensures, wakes with Ed25519 split-plane healthz verification, suspends, lists, and destroys', async () => {
@@ -73,13 +70,24 @@ describe('CloudflareContainerProvisioner', () => {
       }
       if (method === 'GET' && url.pathname === '/machines') {
         return Response.json({
-          machines: [{ id: machineId, state, region: 'cloudflare', volumeId, ownerDidHash: ownerHash, tier: 'starter' }],
+          machines: [
+            { id: machineId, state, region: 'cloudflare', volumeId, ownerDidHash: ownerHash, tier: 'starter' },
+          ],
         });
       }
       if (method === 'GET' && url.pathname === '/volumes') {
         return Response.json({
           volumes: volumeExists
-            ? [{ id: volumeId, name: ownerHash.slice(0, 16), region: 'cloudflare', sizeGb: 2, state: 'created', attachedMachineId: machineId }]
+            ? [
+                {
+                  id: volumeId,
+                  name: ownerHash.slice(0, 16),
+                  region: 'cloudflare',
+                  sizeGb: 2,
+                  state: 'created',
+                  attachedMachineId: machineId,
+                },
+              ]
             : [],
         });
       }

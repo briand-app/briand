@@ -274,8 +274,14 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     assert.equal(cfControl.containers.size, 1);
     const container = [...cfControl.containers.values()][0];
     assert.deepEqual(container.gatewayPublicKeyJwk, firstKey);
-    const selected = await (container.worker!.runtime as any).backgroundSessionPool.selectedDwnEndpoints(OWNER, ['https://wallet-selected.provider.test:8443/dwn']);
-    assert.deepEqual(selected, ['https://wallet-selected.provider.test:8443/dwn'], 'The standalone worker accepts its wallet session’s provider without operator registration.');
+    const selected = await (container.worker!.runtime as any).backgroundSessionPool.selectedDwnEndpoints(OWNER, [
+      'https://wallet-selected.provider.test:8443/dwn',
+    ]);
+    assert.deepEqual(
+      selected,
+      ['https://wallet-selected.provider.test:8443/dwn'],
+      'The standalone worker accepts its wallet session’s provider without operator registration.',
+    );
 
     // Restart the Gateway; the worker container keeps running.
     await stop(first);
@@ -318,14 +324,24 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     const path = join(dir, 'fleet-schedules.sqlite');
     const gateway = await boot(gatewayEnv(dir, { ENBOX_FLEET_DB: path }));
     try {
-      const schedule = gateway.coordinator.jobs.upsertSchedule({ ownerDid: OWNER, id: 'app-refresh', kind: 'apps.refresh', title: 'Refresh personal app', input: { appId: 'example' }, intervalMs: 60000, enabled: true });
+      const schedule = gateway.coordinator.jobs.upsertSchedule({
+        ownerDid: OWNER,
+        id: 'app-refresh',
+        kind: 'apps.refresh',
+        title: 'Refresh personal app',
+        input: { appId: 'example' },
+        intervalMs: 60000,
+        enabled: true,
+      });
       const db = new DatabaseSync(`${path}.jobs.sqlite`);
       db.prepare('UPDATE background_schedules SET next_run_at=? WHERE id=?').run(Date.now() - 1000, schedule.id);
       db.close();
       const fired = await waitFor(() => gateway.coordinator.jobs.list(OWNER).find(job => job.kind === 'apps.refresh'));
       assert.ok(fired, 'the durable runner enqueued the app refresh');
       assert.ok(Date.parse(gateway.coordinator.jobs.listSchedules(OWNER)[0].nextRunAt) > Date.now());
-    } finally { await stop(gateway); }
+    } finally {
+      await stop(gateway);
+    }
   });
 
   it('resolves per-workload OpenRouter models with OPENROUTER_MODEL and OPENROUTER_APP_MODEL fallbacks', () => {
@@ -342,7 +358,11 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       webSearch: 'base-model',
     });
 
-    const appShared = loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', OPENROUTER_APP_MODEL: 'app-model', ENBOX_SAFETY_FALLBACK_MODEL: 'fallback-m' });
+    const appShared = loadGatewayConfig({
+      OPENROUTER_MODEL: 'base-model',
+      OPENROUTER_APP_MODEL: 'app-model',
+      ENBOX_SAFETY_FALLBACK_MODEL: 'fallback-m',
+    });
     assert.equal(appShared.models.appPlanning, 'app-model');
     assert.equal(appShared.models.appCode, 'app-model');
     assert.equal(appShared.safetyFallbackModel, 'fallback-m');
@@ -369,13 +389,29 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     });
 
     assert.deepEqual(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model' }).appModelVariants, []);
-    assert.deepEqual(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'off' }).appModelVariants, []);
-    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'all' }).appModelVariants.length, 6);
     assert.deepEqual(
-      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'qwen4,inkling-small,bogus' }).appModelVariants.map(v => v.id),
+      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'off' }).appModelVariants,
+      [],
+    );
+    assert.equal(
+      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'all' }).appModelVariants.length,
+      6,
+    );
+    assert.deepEqual(
+      loadGatewayConfig({
+        OPENROUTER_MODEL: 'base-model',
+        ENBOX_APP_AB_VARIANTS: 'qwen4,inkling-small,bogus',
+      }).appModelVariants.map(v => v.id),
       ['qwen4', 'inkling-small'],
     );
-    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_ATTACHMENT_MODEL: 'attachment-only' }).models.appVisualQa, 'deepseek/deepseek-v4.1-flash-1214');
-    assert.equal(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_VISUAL_QA: 'off' }).models.appVisualQa, null);
+    assert.equal(
+      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_ATTACHMENT_MODEL: 'attachment-only' }).models
+        .appVisualQa,
+      'deepseek/deepseek-v4.1-flash-1214',
+    );
+    assert.equal(
+      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_VISUAL_QA: 'off' }).models.appVisualQa,
+      null,
+    );
   });
 });

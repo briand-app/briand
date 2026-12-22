@@ -62,7 +62,8 @@ function cleanText(value: unknown, label: string, max: number, min = 1): string 
 
 function cleanModules(raw: unknown): string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
-  if (!Array.isArray(raw)) throw new JobExecutionError('INVALID_ROUTINE', 'modules must be an array of module URIs.', false);
+  if (!Array.isArray(raw))
+    throw new JobExecutionError('INVALID_ROUTINE', 'modules must be an array of module URIs.', false);
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string' || !item.startsWith('https://') || item.length > 2048 || isReservedModule(item)) {
@@ -116,9 +117,7 @@ export class RoutineService {
 
   private hydrateNextRun(ownerDid: string, routine: RoutineDefinition): RoutineDefinition {
     const schedId = routineScheduleId(ownerDid, routine.id);
-    const sched = this.workspace.coordinator.jobs
-      .listSchedules(ownerDid)
-      .find(item => item.id === schedId);
+    const sched = this.workspace.coordinator.jobs.listSchedules(ownerDid).find(item => item.id === schedId);
     return {
       ...routine,
       ...(sched ? { nextRunAt: sched.nextRunAt, enabled: sched.enabled } : {}),
@@ -151,9 +150,7 @@ export class RoutineService {
     briefings: RoutineBriefing[];
     unreadCount: number;
   } {
-    const routines = this.workspace.coordinator.jobs
-      .listRoutines(ownerDid)
-      .map(r => this.hydrateNextRun(ownerDid, r));
+    const routines = this.workspace.coordinator.jobs.listRoutines(ownerDid).map(r => this.hydrateNextRun(ownerDid, r));
     const briefings = this.workspace.coordinator.jobs.listBriefings(ownerDid);
     const unreadCount = briefings.filter(b => !b.readAt).length;
     return { routines, briefings, unreadCount };
@@ -172,7 +169,8 @@ export class RoutineService {
     const prompt = cleanText(input.prompt, 'routine instructions', 2_000, 5);
     const kind: RoutineKind = ROUTINE_KINDS.includes(input.kind) ? input.kind : 'briefing';
     const cadence: RoutineCadence = ROUTINE_CADENCES.includes(input.cadence) ? input.cadence : 'daily';
-    const hourLocal = cleanHourLocal(input.hourLocal) ?? (['daily', 'weekdays', 'weekly'].includes(cadence) ? 8 : undefined);
+    const hourLocal =
+      cleanHourLocal(input.hourLocal) ?? (['daily', 'weekdays', 'weekly'].includes(cadence) ? 8 : undefined);
     const timeZone = input.timeZone ? normalizeTimeZone(input.timeZone) : undefined;
     const modules = cleanModules(input.modules);
     const nowIso = new Date(this.now()).toISOString();
@@ -220,11 +218,7 @@ export class RoutineService {
           ? normalizeTimeZone(patch.timeZone)
           : current.timeZone;
     const nextModules =
-      patch.modules === null
-        ? undefined
-        : patch.modules !== undefined
-          ? cleanModules(patch.modules)
-          : current.modules;
+      patch.modules === null ? undefined : patch.modules !== undefined ? cleanModules(patch.modules) : current.modules;
 
     const updated: RoutineDefinition = {
       ...current,
@@ -262,13 +256,10 @@ export class RoutineService {
     if (!routine) {
       throw new JobExecutionError('ROUTINE_NOT_FOUND', 'Routine not found.', false);
     }
-    return this.workspace.submit(
-      ownerDid,
-      'routine.run',
-      { trigger: 'manual', routineId: routine.id },
-      requestId,
-      { channel: 'site', actorId: ownerDid },
-    );
+    return this.workspace.submit(ownerDid, 'routine.run', { trigger: 'manual', routineId: routine.id }, requestId, {
+      channel: 'site',
+      actorId: ownerDid,
+    });
   }
 
   markBriefingRead(ownerDid: string, briefingId: string): RoutineBriefing {
@@ -311,145 +302,171 @@ export class RoutineService {
     };
 
     try {
-    if (trigger === 'schedule' && this.options.canRunRoutine && !this.options.canRunRoutine(owner)) {
-      const nowIso = new Date(this.now()).toISOString();
-      this.workspace.coordinator.jobs.upsertRoutine(owner, {
-        ...routine,
-        lastRunAt: nowIso,
-        lastStatus: 'skipped',
-        lastSummary: 'Skipped (insufficient credits).',
-      });
-      this.emitChanged(owner);
-      return { result: { skipped: true, reason: 'insufficient_credits' } };
-    }
-
-    if (!this.workspace.inference) {
-      throw new JobExecutionError('INFERENCE_UNAVAILABLE', 'Inference service is unavailable.', true);
-    }
-
-    context.checkpoint('gathering_context', { routineId: routine.id });
-    const nowIso = new Date(this.now()).toISOString();
-    let memoriesForPrompt: Array<{ id: string; content: string; kind?: string; entities?: string[] }> = [];
-    const collectionSnapshots: Array<{ module: string; label: string; path: string; records: Array<{ id: string; title: string; data: Record<string, unknown> }> }> = [];
-
-    try {
-      const [memoryRows, purgeRows] = await Promise.all([
-        this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context).catch(() => [] as BackgroundDataRecord[]),
-        this.workspace.capture.records(owner, DATA_PROTOCOL_URI, 'purge', context).catch(() => [] as BackgroundDataRecord[]),
-      ]);
-      const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
-      const allMemories = await filterActiveOwnerMemories(
-        memoryRows.map(r => normalizeMemoryRecord({ ...r.data, id: r.id } as unknown as MemoryRecord)),
-        {
-          suppressedDigests: suppressed,
-          isForgotten: id => Boolean(this.workspace.coordinator?.jobs?.isForgottenSource?.(owner, id)),
-        },
-      );
-      const { detailed, core } = await hybridRecallMemories({
-        ownerDid: owner,
-        query: routine.prompt,
-        memories: allMemories,
-        limit: 8,
-        confirmedOnly: true,
-        alreadyResolved: true,
-        nowIso,
-        semanticIndex: this.workspace.semanticIndex,
-        semanticLimit: 10,
-        semanticTimeoutMs: 800,
-        coreLimit: 4,
-        signal: context.signal,
-      });
-      memoriesForPrompt = [...detailed.memories, ...core].map(m => ({
-        id: m.id,
-        content: m.content,
-        kind: m.kind,
-        ...(m.entities?.length ? { entities: m.entities } : {}),
-      }));
-
-      // Read up to MAX_ROUTINE_MODULES authorized collections within a bounded context budget.
-      let targetModules: string[] = [];
-      if (routine.modules?.length) {
-        targetModules = routine.modules.slice(0, MAX_ROUTINE_MODULES);
-      } else {
-        const access = await this.workspace.data(owner, { operation: 'status' }, context);
-        targetModules = (access.modules ?? [])
-          .filter(uri => !isPlatformModule(uri) && !isReservedModule(uri))
-          .slice(0, MAX_ROUTINE_MODULES);
-      }
-
-      let collectionChars = 2;
-      for (const modUri of targetModules) {
-        if (collectionChars >= MAX_ROUTINE_COLLECTIONS_CHARS) break;
-        const found = findModule(modUri);
-        if (!found) continue;
-        const bundle = found.bundle;
-        const readablePaths = captureReadablePaths(bundle).filter(p => !p.parentPath).slice(0, 2);
-        for (const p of readablePaths) {
-          if (collectionChars >= MAX_ROUTINE_COLLECTIONS_CHARS) break;
-          try {
-            const rows = await this.workspace.capture.records(owner, modUri, p.path, context);
-            const cleanRows: Array<{ id: string; title: string; data: Record<string, unknown> }> = [];
-            const headerChars = JSON.stringify({ module: modUri, label: bundle.label, path: p.path, records: [] }).length + 1;
-            let addedHeader = false;
-            for (const r of rows.slice(0, MAX_RECORDS_PER_MODULE)) {
-              const safe = scrubSecretFields(r.data);
-              const entry = {
-                id: r.id,
-                title: recordTitle(safe) || p.path,
-                data: safe,
-              };
-              const entryChars = JSON.stringify(entry).length + 1 + (addedHeader ? 0 : headerChars);
-              if (collectionChars + entryChars > MAX_ROUTINE_COLLECTIONS_CHARS) break;
-              collectionChars += entryChars;
-              addedHeader = true;
-              cleanRows.push(entry);
-            }
-            if (cleanRows.length > 0) {
-              collectionSnapshots.push({
-                module: modUri,
-                label: bundle.label,
-                path: p.path,
-                records: cleanRows,
-              });
-            }
-          } catch {
-            // Skip unauthorized or unreadable paths gracefully.
-          }
-        }
-      }
-    } catch (error) {
-      const code = (error as { code?: string }).code ?? '';
-      if (['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes(code)) {
+      if (trigger === 'schedule' && this.options.canRunRoutine && !this.options.canRunRoutine(owner)) {
+        const nowIso = new Date(this.now()).toISOString();
         this.workspace.coordinator.jobs.upsertRoutine(owner, {
           ...routine,
           lastRunAt: nowIso,
-          lastStatus: 'waiting_permission',
-          lastSummary: 'Reconnect your wallet to run this routine.',
+          lastStatus: 'skipped',
+          lastSummary: 'Skipped (insufficient credits).',
         });
         this.emitChanged(owner);
-        return { result: { skipped: true, reason: 'waiting_permission' } };
+        return { result: { skipped: true, reason: 'insufficient_credits' } };
       }
-      throw error;
-    }
 
-    context.checkpoint('running_routine', { routineId: routine.id });
-    const tools: InferenceTool[] = [];
-    const collectedSources: Array<{ title: string; url: string }> = [];
-    if (routine.allowWebSearch) {
-      const pushSources = (list: readonly WebSource[]) => {
-        for (const src of list) {
-          const url = safeWebSourceUrl(src.url);
-          if (!url || collectedSources.some(s => s.url === url)) continue;
-          collectedSources.push({ title: (src.title || url).slice(0, 120), url });
-          if (collectedSources.length >= 12) break;
+      if (!this.workspace.inference) {
+        throw new JobExecutionError('INFERENCE_UNAVAILABLE', 'Inference service is unavailable.', true);
+      }
+
+      context.checkpoint('gathering_context', { routineId: routine.id });
+      const nowIso = new Date(this.now()).toISOString();
+      let memoriesForPrompt: Array<{ id: string; content: string; kind?: string; entities?: string[] }> = [];
+      const collectionSnapshots: Array<{
+        module: string;
+        label: string;
+        path: string;
+        records: Array<{ id: string; title: string; data: Record<string, unknown> }>;
+      }> = [];
+
+      try {
+        const [memoryRows, purgeRows] = await Promise.all([
+          this.workspace.capture
+            .records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context)
+            .catch(() => [] as BackgroundDataRecord[]),
+          this.workspace.capture
+            .records(owner, DATA_PROTOCOL_URI, 'purge', context)
+            .catch(() => [] as BackgroundDataRecord[]),
+        ]);
+        const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
+        const allMemories = await filterActiveOwnerMemories(
+          memoryRows.map(r => normalizeMemoryRecord({ ...r.data, id: r.id } as unknown as MemoryRecord)),
+          {
+            suppressedDigests: suppressed,
+            isForgotten: id => Boolean(this.workspace.coordinator?.jobs?.isForgottenSource?.(owner, id)),
+          },
+        );
+        const { detailed, core } = await hybridRecallMemories({
+          ownerDid: owner,
+          query: routine.prompt,
+          memories: allMemories,
+          limit: 8,
+          confirmedOnly: true,
+          alreadyResolved: true,
+          nowIso,
+          semanticIndex: this.workspace.semanticIndex,
+          semanticLimit: 10,
+          semanticTimeoutMs: 800,
+          coreLimit: 4,
+          signal: context.signal,
+        });
+        memoriesForPrompt = [...detailed.memories, ...core].map(m => ({
+          id: m.id,
+          content: m.content,
+          kind: m.kind,
+          ...(m.entities?.length ? { entities: m.entities } : {}),
+        }));
+
+        // Read up to MAX_ROUTINE_MODULES authorized collections within a bounded context budget.
+        let targetModules: string[] = [];
+        if (routine.modules?.length) {
+          targetModules = routine.modules.slice(0, MAX_ROUTINE_MODULES);
+        } else {
+          const access = await this.workspace.data(owner, { operation: 'status' }, context);
+          targetModules = (access.modules ?? [])
+            .filter(uri => !isPlatformModule(uri) && !isReservedModule(uri))
+            .slice(0, MAX_ROUTINE_MODULES);
         }
-      };
-      if (this.options.searchTools) {
-        for (const t of this.options.searchTools()) {
+
+        let collectionChars = 2;
+        for (const modUri of targetModules) {
+          if (collectionChars >= MAX_ROUTINE_COLLECTIONS_CHARS) break;
+          const found = findModule(modUri);
+          if (!found) continue;
+          const bundle = found.bundle;
+          const readablePaths = captureReadablePaths(bundle)
+            .filter(p => !p.parentPath)
+            .slice(0, 2);
+          for (const p of readablePaths) {
+            if (collectionChars >= MAX_ROUTINE_COLLECTIONS_CHARS) break;
+            try {
+              const rows = await this.workspace.capture.records(owner, modUri, p.path, context);
+              const cleanRows: Array<{ id: string; title: string; data: Record<string, unknown> }> = [];
+              const headerChars =
+                JSON.stringify({ module: modUri, label: bundle.label, path: p.path, records: [] }).length + 1;
+              let addedHeader = false;
+              for (const r of rows.slice(0, MAX_RECORDS_PER_MODULE)) {
+                const safe = scrubSecretFields(r.data);
+                const entry = {
+                  id: r.id,
+                  title: recordTitle(safe) || p.path,
+                  data: safe,
+                };
+                const entryChars = JSON.stringify(entry).length + 1 + (addedHeader ? 0 : headerChars);
+                if (collectionChars + entryChars > MAX_ROUTINE_COLLECTIONS_CHARS) break;
+                collectionChars += entryChars;
+                addedHeader = true;
+                cleanRows.push(entry);
+              }
+              if (cleanRows.length > 0) {
+                collectionSnapshots.push({
+                  module: modUri,
+                  label: bundle.label,
+                  path: p.path,
+                  records: cleanRows,
+                });
+              }
+            } catch {
+              // Skip unauthorized or unreadable paths gracefully.
+            }
+          }
+        }
+      } catch (error) {
+        const code = (error as { code?: string }).code ?? '';
+        if (['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes(code)) {
+          this.workspace.coordinator.jobs.upsertRoutine(owner, {
+            ...routine,
+            lastRunAt: nowIso,
+            lastStatus: 'waiting_permission',
+            lastSummary: 'Reconnect your wallet to run this routine.',
+          });
+          this.emitChanged(owner);
+          return { result: { skipped: true, reason: 'waiting_permission' } };
+        }
+        throw error;
+      }
+
+      context.checkpoint('running_routine', { routineId: routine.id });
+      const tools: InferenceTool[] = [];
+      const collectedSources: Array<{ title: string; url: string }> = [];
+      if (routine.allowWebSearch) {
+        const pushSources = (list: readonly WebSource[]) => {
+          for (const src of list) {
+            const url = safeWebSourceUrl(src.url);
+            if (!url || collectedSources.some(s => s.url === url)) continue;
+            collectedSources.push({ title: (src.title || url).slice(0, 120), url });
+            if (collectedSources.length >= 12) break;
+          }
+        };
+        if (this.options.searchTools) {
+          for (const t of this.options.searchTools()) {
+            tools.push({
+              ...t,
+              execute: async (args, toolCtx) => {
+                const out = await t.execute(args, toolCtx);
+                if (isRecord(out.result) && Array.isArray(out.result.sources)) {
+                  pushSources(out.result.sources as WebSource[]);
+                }
+                return out;
+              },
+            });
+          }
+        }
+        if (this.options.webFetchTool) {
+          const fetchTool = this.options.webFetchTool();
           tools.push({
-            ...t,
+            ...fetchTool,
             execute: async (args, toolCtx) => {
-              const out = await t.execute(args, toolCtx);
+              const out = await fetchTool.execute(args, toolCtx);
               if (isRecord(out.result) && Array.isArray(out.result.sources)) {
                 pushSources(out.result.sources as WebSource[]);
               }
@@ -458,212 +475,197 @@ export class RoutineService {
           });
         }
       }
-      if (this.options.webFetchTool) {
-        const fetchTool = this.options.webFetchTool();
-        tools.push({
-          ...fetchTool,
-          execute: async (args, toolCtx) => {
-            const out = await fetchTool.execute(args, toolCtx);
-            if (isRecord(out.result) && Array.isArray(out.result.sources)) {
-              pushSources(out.result.sources as WebSource[]);
-            }
-            return out;
-          },
-        });
-      }
-    }
 
-    const routineMeta = {
-      routineName: routine.name,
-      kind: routine.kind,
-      instructions: routine.prompt,
-      trigger,
-      stageReviews: routine.stageReviews,
-      currentTimeUtc: nowIso,
-      timeZone: routine.timeZone ?? 'UTC',
-    };
-    const trustedRoutineIntent = JSON.stringify(routineMeta);
-    const userPromptPayload = JSON.stringify({
-      ...routineMeta,
-      memories: memoriesForPrompt,
-      collections: collectionSnapshots,
-    });
-
-    let response;
-    try {
-      response = await withUsageScope(
-        { accountId: owner, operationId: context.lease.job.id, purpose: 'answer' },
-        () =>
-          routine.allowWebSearch
-            ? this.workspace.inference!.run({
-                execution: 'routine',
-                routineContext: {
-                  systemPrompt: ROUTINE_SYSTEM_PROMPT,
-                  collections: collectionSnapshots,
-                },
-                messages: [{ role: 'user', content: trustedRoutineIntent }],
-                memories: memoriesForPrompt.map(m => ({ id: m.id, content: m.content, kind: m.kind })),
-                tools,
-                userTimeZone: routine.timeZone ?? 'UTC',
-                research: true,
-                signal: context.signal,
-              })
-            : this.workspace.inference!.generate({
-                purpose: 'routine',
-                system: ROUTINE_SYSTEM_PROMPT,
-                prompt: userPromptPayload,
-                maxTokens: 2048,
-                signal: context.signal,
-              }),
-      );
-    } catch (error) {
-      if (error instanceof InferenceError && error.status === 403) {
-        throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output did not pass safety checks.', false);
-      }
-      throw error;
-    }
-    if ('policy' in response && response.policy?.blocked) {
-      throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output did not pass safety checks.', false);
-    }
-    if ('sources' in response && Array.isArray(response.sources)) {
-      for (const src of response.sources) {
-        const url = safeWebSourceUrl(src.url);
-        if (!url || collectedSources.some(s => s.url === url)) continue;
-        collectedSources.push({ title: (src.title || url).slice(0, 120), url });
-        if (collectedSources.length >= 12) break;
-      }
-    }
-
-    const parsed = parseGeneratedJson(response.content);
-    const obj = isRecord(parsed) ? parsed : {};
-    const triggered =
-      routine.kind === 'briefing'
-        ? true
-        : typeof obj.triggered === 'boolean'
-          ? obj.triggered
-          : trigger === 'manual';
-    const rawHeadline =
-      typeof obj.headline === 'string' && obj.headline.trim()
-        ? obj.headline.trim().slice(0, 120)
-        : routine.name;
-    const rawSummary =
-      typeof obj.summary === 'string' && obj.summary.trim()
-        ? obj.summary.trim().slice(0, 260)
-        : triggered
-          ? 'New update ready in Briand Inbox.'
-          : 'No change detected.';
-    const rawMarkdown =
-      typeof obj.markdown === 'string' && obj.markdown.trim()
-        ? obj.markdown.trim().slice(0, 12_000)
-        : (response.content || rawSummary).slice(0, 12_000);
-
-    if (detectCredentialLeak(rawMarkdown).leaked || detectCredentialLeak(rawSummary).leaked) {
-      throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output contained sensitive credential text and was withheld.', false);
-    }
-    if (this.options.safety && !isGuardedInference(this.workspace.inference)) {
-      const safetyVerdict = await this.options.safety.check({
-        stage: 'output',
-        content: `${rawHeadline}\n${rawSummary}\n${rawMarkdown}`,
-        intent: routine.prompt,
-        signal: context.signal,
-      });
-      if (!safetyVerdict.allowed) {
-        throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output did not pass safety checks.', false);
-      }
-    }
-
-    // Hard safety rule: NEVER auto-write collections from routines.
-    // Proposed records ONLY become follow-up `capture.records` jobs with `requireReview: true`.
-    const followups: NonNullable<JobOutcome['followups']> = [];
-    let stagedReviewCount = 0;
-    if (routine.stageReviews && triggered && Array.isArray(obj.proposedRecords) && obj.proposedRecords.length > 0) {
-      const candidates: NonNullable<CaptureInput['candidates']> = [];
-      for (const item of obj.proposedRecords.slice(0, MAX_PROPOSED_RECORDS)) {
-        if (!isRecord(item) || typeof item.module !== 'string' || typeof item.path !== 'string' || !isRecord(item.data)) continue;
-        if (!item.module.startsWith('https://') || isReservedModule(item.module) || isPlatformModule(item.module)) continue;
-        candidates.push({
-          module: item.module,
-          path: item.path,
-          data: item.data,
-          excerpt: `Proposed by routine "${routine.name}"`,
-          confidence: 0.85,
-          requireReview: true,
-        });
-      }
-      if (candidates.length > 0) {
-        stagedReviewCount = candidates.length;
-        const idempotencyKey = `routine-review:${routine.id}:${context.lease.job.id}`;
-        followups.push({
-          kind: 'capture.records',
-          title: `Review from ${routine.name}`,
-          input: {
-            source: 'site',
-            sourceId: `routine:${routine.id}:${context.lease.job.id}`,
-            actorId: owner,
-            text: `Proposed by routine "${routine.name}": ${rawSummary}`,
-            candidates,
-          },
-          idempotencyKey,
-        });
-      }
-    }
-
-    const shouldSaveBriefing = routine.kind === 'briefing' || triggered || trigger === 'manual';
-    let briefing: RoutineBriefing | undefined;
-    if (shouldSaveBriefing) {
-      briefing = this.workspace.coordinator.jobs.saveBriefing(owner, {
-        id: `br-${randomUUID()}`,
-        routineId: routine.id,
+      const routineMeta = {
         routineName: routine.name,
         kind: routine.kind,
-        triggered,
-        headline: rawHeadline,
-        summary: rawSummary,
-        markdown: rawMarkdown,
-        ...(collectedSources.length ? { sources: collectedSources } : {}),
-        createdAt: nowIso,
+        instructions: routine.prompt,
+        trigger,
+        stageReviews: routine.stageReviews,
+        currentTimeUtc: nowIso,
+        timeZone: routine.timeZone ?? 'UTC',
+      };
+      const trustedRoutineIntent = JSON.stringify(routineMeta);
+      const userPromptPayload = JSON.stringify({
+        ...routineMeta,
+        memories: memoriesForPrompt,
+        collections: collectionSnapshots,
       });
-    }
 
-    const updatedRoutine: RoutineDefinition = {
-      ...routine,
-      lastRunAt: nowIso,
-      lastStatus: 'succeeded',
-      lastSummary: rawSummary,
-      ...(triggered ? { lastTriggeredAt: nowIso } : {}),
-    };
-    this.workspace.coordinator.jobs.upsertRoutine(owner, updatedRoutine);
-    rescheduleNext();
-    this.emitChanged(owner);
+      let response;
+      try {
+        response = await withUsageScope(
+          { accountId: owner, operationId: context.lease.job.id, purpose: 'answer' },
+          () =>
+            routine.allowWebSearch
+              ? this.workspace.inference!.run({
+                  execution: 'routine',
+                  routineContext: {
+                    systemPrompt: ROUTINE_SYSTEM_PROMPT,
+                    collections: collectionSnapshots,
+                  },
+                  messages: [{ role: 'user', content: trustedRoutineIntent }],
+                  memories: memoriesForPrompt.map(m => ({ id: m.id, content: m.content, kind: m.kind })),
+                  tools,
+                  userTimeZone: routine.timeZone ?? 'UTC',
+                  research: true,
+                  signal: context.signal,
+                })
+              : this.workspace.inference!.generate({
+                  purpose: 'routine',
+                  system: ROUTINE_SYSTEM_PROMPT,
+                  prompt: userPromptPayload,
+                  maxTokens: 2048,
+                  signal: context.signal,
+                }),
+        );
+      } catch (error) {
+        if (error instanceof InferenceError && error.status === 403) {
+          throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output did not pass safety checks.', false);
+        }
+        throw error;
+      }
+      if ('policy' in response && response.policy?.blocked) {
+        throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output did not pass safety checks.', false);
+      }
+      if ('sources' in response && Array.isArray(response.sources)) {
+        for (const src of response.sources) {
+          const url = safeWebSourceUrl(src.url);
+          if (!url || collectedSources.some(s => s.url === url)) continue;
+          collectedSources.push({ title: (src.title || url).slice(0, 120), url });
+          if (collectedSources.length >= 12) break;
+        }
+      }
 
-    const shouldPush =
-      Boolean(this.options.webPush) &&
-      routine.notifyPush &&
-      (routine.kind === 'briefing' || triggered);
-    if (shouldPush) {
-      // Lock-screen privacy: keep push bodies high-level with a deep link; never expose raw DWN data.
-      await this.options.webPush!.notifyOwner(
-        owner,
-        routine.kind === 'watch' ? 'watch_alert' : 'routine_briefing',
-        {
+      const parsed = parseGeneratedJson(response.content);
+      const obj = isRecord(parsed) ? parsed : {};
+      const triggered =
+        routine.kind === 'briefing' ? true : typeof obj.triggered === 'boolean' ? obj.triggered : trigger === 'manual';
+      const rawHeadline =
+        typeof obj.headline === 'string' && obj.headline.trim() ? obj.headline.trim().slice(0, 120) : routine.name;
+      const rawSummary =
+        typeof obj.summary === 'string' && obj.summary.trim()
+          ? obj.summary.trim().slice(0, 260)
+          : triggered
+            ? 'New update ready in Briand Inbox.'
+            : 'No change detected.';
+      const rawMarkdown =
+        typeof obj.markdown === 'string' && obj.markdown.trim()
+          ? obj.markdown.trim().slice(0, 12_000)
+          : (response.content || rawSummary).slice(0, 12_000);
+
+      if (detectCredentialLeak(rawMarkdown).leaked || detectCredentialLeak(rawSummary).leaked) {
+        throw new JobExecutionError(
+          'SAFETY_BLOCKED',
+          'Routine output contained sensitive credential text and was withheld.',
+          false,
+        );
+      }
+      if (this.options.safety && !isGuardedInference(this.workspace.inference)) {
+        const safetyVerdict = await this.options.safety.check({
+          stage: 'output',
+          content: `${rawHeadline}\n${rawSummary}\n${rawMarkdown}`,
+          intent: routine.prompt,
+          signal: context.signal,
+        });
+        if (!safetyVerdict.allowed) {
+          throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output did not pass safety checks.', false);
+        }
+      }
+
+      // Hard safety rule: NEVER auto-write collections from routines.
+      // Proposed records ONLY become follow-up `capture.records` jobs with `requireReview: true`.
+      const followups: NonNullable<JobOutcome['followups']> = [];
+      let stagedReviewCount = 0;
+      if (routine.stageReviews && triggered && Array.isArray(obj.proposedRecords) && obj.proposedRecords.length > 0) {
+        const candidates: NonNullable<CaptureInput['candidates']> = [];
+        for (const item of obj.proposedRecords.slice(0, MAX_PROPOSED_RECORDS)) {
+          if (
+            !isRecord(item) ||
+            typeof item.module !== 'string' ||
+            typeof item.path !== 'string' ||
+            !isRecord(item.data)
+          )
+            continue;
+          if (!item.module.startsWith('https://') || isReservedModule(item.module) || isPlatformModule(item.module))
+            continue;
+          candidates.push({
+            module: item.module,
+            path: item.path,
+            data: item.data,
+            excerpt: `Proposed by routine "${routine.name}"`,
+            confidence: 0.85,
+            requireReview: true,
+          });
+        }
+        if (candidates.length > 0) {
+          stagedReviewCount = candidates.length;
+          const idempotencyKey = `routine-review:${routine.id}:${context.lease.job.id}`;
+          followups.push({
+            kind: 'capture.records',
+            title: `Review from ${routine.name}`,
+            input: {
+              source: 'site',
+              sourceId: `routine:${routine.id}:${context.lease.job.id}`,
+              actorId: owner,
+              text: `Proposed by routine "${routine.name}": ${rawSummary}`,
+              candidates,
+            },
+            idempotencyKey,
+          });
+        }
+      }
+
+      const shouldSaveBriefing = routine.kind === 'briefing' || triggered || trigger === 'manual';
+      let briefing: RoutineBriefing | undefined;
+      if (shouldSaveBriefing) {
+        briefing = this.workspace.coordinator.jobs.saveBriefing(owner, {
+          id: `br-${randomUUID()}`,
+          routineId: routine.id,
+          routineName: routine.name,
+          kind: routine.kind,
+          triggered,
+          headline: rawHeadline,
+          summary: rawSummary,
+          markdown: rawMarkdown,
+          ...(collectedSources.length ? { sources: collectedSources } : {}),
+          createdAt: nowIso,
+        });
+      }
+
+      const updatedRoutine: RoutineDefinition = {
+        ...routine,
+        lastRunAt: nowIso,
+        lastStatus: 'succeeded',
+        lastSummary: rawSummary,
+        ...(triggered ? { lastTriggeredAt: nowIso } : {}),
+      };
+      this.workspace.coordinator.jobs.upsertRoutine(owner, updatedRoutine);
+      rescheduleNext();
+      this.emitChanged(owner);
+
+      const shouldPush =
+        Boolean(this.options.webPush) && routine.notifyPush && (routine.kind === 'briefing' || triggered);
+      if (shouldPush) {
+        // Lock-screen privacy: keep push bodies high-level with a deep link; never expose raw DWN data.
+        await this.options.webPush!.notifyOwner(owner, routine.kind === 'watch' ? 'watch_alert' : 'routine_briefing', {
           title: routine.kind === 'watch' ? `Alert: ${routine.name}` : routine.name,
           body: rawHeadline.slice(0, 120) || 'Open Briand Inbox to read your update.',
           url: '/?view=activity&tab=briefings',
           tag: `routine-${routine.id}`,
-        },
-      );
-    }
+        });
+      }
 
-    return {
-      result: {
-        routineId: routine.id,
-        triggered,
-        briefingId: briefing?.id,
-        stagedReviewCount,
-        summary: rawSummary,
-      },
-      followups,
-    };
+      return {
+        result: {
+          routineId: routine.id,
+          triggered,
+          briefingId: briefing?.id,
+          stagedReviewCount,
+          summary: rawSummary,
+        },
+        followups,
+      };
     } finally {
       rescheduleNext();
     }

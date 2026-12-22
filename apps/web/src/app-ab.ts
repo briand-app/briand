@@ -24,7 +24,9 @@ function writeStorage(key: string, value: string | null): void {
     if (typeof localStorage === 'undefined') return;
     if (value === null) localStorage.removeItem(key);
     else localStorage.setItem(key, value);
-  } catch { /* ignore private mode / storage failures */ }
+  } catch {
+    /* ignore private mode / storage failures */
+  }
 }
 
 let enabled = readStorage(AB_ENABLED_KEY) === '1';
@@ -76,8 +78,14 @@ if (typeof window !== 'undefined') {
 }
 
 export function setServerAppModelVariants(variants: readonly AppModelVariant[]): void {
-  const same = serverVariants.length === variants.length && serverVariants.every((item, idx) =>
-    item.id === variants[idx]?.id && item.appPlanning === variants[idx]?.appPlanning && item.appCode === variants[idx]?.appCode);
+  const same =
+    serverVariants.length === variants.length &&
+    serverVariants.every(
+      (item, idx) =>
+        item.id === variants[idx]?.id &&
+        item.appPlanning === variants[idx]?.appPlanning &&
+        item.appCode === variants[idx]?.appCode,
+    );
   if (same) return;
   serverVariants = variants;
   notify();
@@ -113,7 +121,9 @@ export function useAppAb(): AppAbState {
   return useSyncExternalStore(
     listener => {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      return () => {
+        listeners.delete(listener);
+      };
     },
     () => snapshot,
   );

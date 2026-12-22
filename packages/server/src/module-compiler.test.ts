@@ -2,17 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import {
-  compileModuleDraft,
-  verifyCompiledModule,
-  type ModuleDraft,
-} from '@briand/shared/module-compiler';
+import { compileModuleDraft, verifyCompiledModule, type ModuleDraft } from '@briand/shared/module-compiler';
 import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
-import {
-  captureDescriptors,
-  hasSensitiveFields,
-  moduleFingerprintSource,
-} from '@briand/shared/module-directory';
+import { captureDescriptors, hasSensitiveFields, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { reachableAppPaths } from '@briand/shared/personal-apps';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { BrowserProtocolService } from '@briand/web/browser-protocols';
@@ -21,7 +13,10 @@ import { RESERVED_MODULE_URIS } from '@briand/shared/reserved-modules';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
-import { createOpenWeightModelsDraft, createTelescopeObservationsDraft } from './test-support/module-authoring-fixtures.js';
+import {
+  createOpenWeightModelsDraft,
+  createTelescopeObservationsDraft,
+} from './test-support/module-authoring-fixtures.js';
 
 const openWeightFixture: Record<string, Record<string, unknown>[]> = JSON.parse(
   readFileSync(new URL('../../modules/examples/open-weight-models.fixture.json', import.meta.url), 'utf8'),
@@ -36,8 +31,19 @@ test('deterministic compiler builds all five open-weight model paths, validates 
   assert.match(compiled.moduleUri, /^https:\/\/briand\.app\/modules\/private\/m[0-9a-f]{24}$/);
   assert.equal(compiled.bundle.definition.published, false);
   assert.equal('publicLookupFields' in (compiled.bundle.capture ?? {}), false, 'model never sets publicLookupFields');
-  assert.deepEqual(captureDescriptors(compiled.bundle).map(p => p.path).sort(), ['artifact', 'benchmark', 'ranking', 'release', 'runtime']);
-  assert.deepEqual(reachableAppPaths(compiled.bundle, [compiled.bundle]).sort(), ['artifact', 'benchmark', 'ranking', 'release', 'runtime']);
+  assert.deepEqual(
+    captureDescriptors(compiled.bundle)
+      .map(p => p.path)
+      .sort(),
+    ['artifact', 'benchmark', 'ranking', 'release', 'runtime'],
+  );
+  assert.deepEqual(reachableAppPaths(compiled.bundle, [compiled.bundle]).sort(), [
+    'artifact',
+    'benchmark',
+    'ranking',
+    'release',
+    'runtime',
+  ]);
 
   // Verify compiled schemas, generated preview rows, and generated negative examples with Ajv.
   const verified = await verifyCompiledModule(compiled, validateImportedSchema);
@@ -97,7 +103,12 @@ test('deterministic compiler builds all five open-weight model paths, validates 
     const detail = await browser.import(compiled.bundle);
     assert.equal(detail.authorized, false);
     const stored = await browser.bundle(detail.id);
-    assert.deepEqual(captureDescriptors(stored).map(p => p.path).sort(), ['artifact', 'benchmark', 'ranking', 'release', 'runtime']);
+    assert.deepEqual(
+      captureDescriptors(stored)
+        .map(p => p.path)
+        .sort(),
+      ['artifact', 'benchmark', 'ranking', 'release', 'runtime'],
+    );
     assert.equal(moduleFingerprintSource(stored), moduleFingerprintSource(compiled.bundle));
 
     const store = new MicroAppArtifactStore({
@@ -111,7 +122,14 @@ test('deterministic compiler builds all five open-weight model paths, validates 
         name: 'Models',
         description: 'Compare releases.',
         runtimeVersion: 1,
-        bindings: [{ module: compiled.moduleUri, fingerprint: compiled.contractHash, paths: captureDescriptors(compiled.bundle).map(p => p.path), permissions: ['read'] }],
+        bindings: [
+          {
+            module: compiled.moduleUri,
+            fingerprint: compiled.contractHash,
+            paths: captureDescriptors(compiled.bundle).map(p => p.path),
+            permissions: ['read'],
+          },
+        ],
         dataSources: [],
       },
       modules: [{ ...compiled.bundle, paths: protocolPaths(compiled.bundle) }],
@@ -119,7 +137,10 @@ test('deterministic compiler builds all five open-weight model paths, validates 
     });
     const fixturesFile = artifact.files.find(file => file.path === 'fixtures.json');
     assert.ok(fixturesFile, 'fixtures.json must be emitted');
-    const decodedFixtures = JSON.parse(Buffer.from(fixturesFile.data, 'base64').toString('utf8')) as Record<string, Array<{ data: Record<string, unknown> }>>;
+    const decodedFixtures = JSON.parse(Buffer.from(fixturesFile.data, 'base64').toString('utf8')) as Record<
+      string,
+      Array<{ data: Record<string, unknown> }>
+    >;
     let totalFixtureRows = 0;
     for (const [key, rows] of Object.entries(decodedFixtures)) {
       const pathName = key.split('#')[1];
@@ -145,7 +166,10 @@ test('deterministic compiler builds all five open-weight model paths, validates 
     for (const row of decodedFixtures[`${compiled.moduleUri}#benchmark`]) {
       assert.ok(releaseIds.has(row.data.releaseId), 'benchmark.releaseId must link to emitted release.releaseId');
       if (row.data.artifactId !== undefined) {
-        assert.ok(artifactIds.has(row.data.artifactId), 'benchmark.artifactId must link to emitted artifact.artifactId');
+        assert.ok(
+          artifactIds.has(row.data.artifactId),
+          'benchmark.artifactId must link to emitted artifact.artifactId',
+        );
       }
     }
   } finally {
@@ -159,8 +183,13 @@ test('the exact same compiler handles an unrelated second domain (telescope targ
   if (!result.ok) return;
   const { compiled } = result;
 
-  assert.deepEqual(captureDescriptors(compiled.bundle).map(p => p.path), ['target', 'session']);
-  assert.deepEqual(compiled.links, [{ fromType: 'session', fromField: 'targetId', toType: 'target', toField: 'targetId', array: false }]);
+  assert.deepEqual(
+    captureDescriptors(compiled.bundle).map(p => p.path),
+    ['target', 'session'],
+  );
+  assert.deepEqual(compiled.links, [
+    { fromType: 'session', fromField: 'targetId', toType: 'target', toField: 'targetId', array: false },
+  ]);
   assert.equal(compiled.previewRows.session.length, 2, 'generates multiple observation preview rows');
   assert.notEqual(compiled.previewRows.session[0].sessionId, compiled.previewRows.session[1].sessionId);
 
@@ -171,7 +200,13 @@ test('the exact same compiler handles an unrelated second domain (telescope targ
   const editedDraft = createTelescopeObservationsDraft();
   const updatedTypes = editedDraft.types.map(t =>
     t.name === 'session'
-      ? { ...t, fields: [...t.fields, { name: 'filterName', kind: 'text' as const, maxLength: 64, description: 'Optical filter used' }] }
+      ? {
+          ...t,
+          fields: [
+            ...t.fields,
+            { name: 'filterName', kind: 'text' as const, maxLength: 64, description: 'Optical filter used' },
+          ],
+        }
       : t,
   );
   const edited = await compileModuleDraft(
@@ -195,7 +230,10 @@ test('the exact same compiler handles an unrelated second domain (telescope targ
     });
     const detail = await browser.import(compiled.bundle);
     assert.equal(detail.label, 'Telescope observations');
-    assert.deepEqual(captureDescriptors(await browser.bundle(detail.id)).map(p => p.path), ['target', 'session']);
+    assert.deepEqual(
+      captureDescriptors(await browser.bundle(detail.id)).map(p => p.path),
+      ['target', 'session'],
+    );
   } finally {
     await f.close();
   }
@@ -209,7 +247,12 @@ test('compiler rejects dangling links, nonexistent/optional identity fields, wro
     ...base,
     types: base.types.map(t =>
       t.name === 'session'
-        ? { ...t, fields: t.fields.map(f => (f.name === 'targetId' ? { ...f, references: { type: 'ghost', field: 'targetId' } } : f)) }
+        ? {
+            ...t,
+            fields: t.fields.map(f =>
+              f.name === 'targetId' ? { ...f, references: { type: 'ghost', field: 'targetId' } } : f,
+            ),
+          }
         : t,
     ),
   });
@@ -230,7 +273,17 @@ test('compiler rejects dangling links, nonexistent/optional identity fields, wro
     ...base,
     types: base.types.map(t =>
       t.name === 'session'
-        ? { ...t, rules: [{ kind: 'unit_bounds', unitField: 'qualityScale', valueField: 'qualityScore', cases: [{ unit: 'kelvin', minimum: 0 }] }] }
+        ? {
+            ...t,
+            rules: [
+              {
+                kind: 'unit_bounds',
+                unitField: 'qualityScale',
+                valueField: 'qualityScore',
+                cases: [{ unit: 'kelvin', minimum: 0 }],
+              },
+            ],
+          }
         : t,
     ),
   });
@@ -281,7 +334,10 @@ test('compiler rejects dangling links, nonexistent/optional identity fields, wro
       identity: ['id'],
       updateRule: 'Update by id',
       missingValueRule: 'Omit unknown fields',
-      fields: [{ name: 'id', kind: 'id' as const, required: true, description: 'Stable id' }, ...hugeFields.slice(0, 39)],
+      fields: [
+        { name: 'id', kind: 'id' as const, required: true, description: 'Stable id' },
+        ...hugeFields.slice(0, 39),
+      ],
     })),
   });
   assert.equal(overLimit.ok, false);
@@ -301,8 +357,16 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
   });
   assert.equal(recompiled.ok, true);
   if (!recompiled.ok) return;
-  assert.equal(recompiled.compiled.proposalHash, first.compiled.proposalHash, 'proposalHash must be idempotent on recompile');
-  assert.equal(recompiled.compiled.contractHash, first.compiled.contractHash, 'contractHash must be idempotent on recompile');
+  assert.equal(
+    recompiled.compiled.proposalHash,
+    first.compiled.proposalHash,
+    'proposalHash must be idempotent on recompile',
+  );
+  assert.equal(
+    recompiled.compiled.contractHash,
+    first.compiled.contractHash,
+    'contractHash must be idempotent on recompile',
+  );
   assert.equal(
     recompiled.compiled.bundle.definition.metadata?.agentGuidance,
     first.compiled.bundle.definition.metadata?.agentGuidance,
@@ -321,8 +385,16 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
   );
   assert.equal(sizeEdited.ok, true);
   if (!sizeEdited.ok) return;
-  assert.notEqual(sizeEdited.compiled.contractHash, first.compiled.contractHash, 'maxSizeBytes edit must change contractHash');
-  assert.equal(sizeEdited.compiled.diffFromPrevious?.contractChanged, true, 'maxSizeBytes edit must set contractChanged: true');
+  assert.notEqual(
+    sizeEdited.compiled.contractHash,
+    first.compiled.contractHash,
+    'maxSizeBytes edit must change contractHash',
+  );
+  assert.equal(
+    sizeEdited.compiled.diffFromPrevious?.contractChanged,
+    true,
+    'maxSizeBytes edit must set contractChanged: true',
+  );
 
   // 3. Removing a typed reference -> contractChanged: true AND changes contractHash!
   const unlinked = await compileModuleDraft(
@@ -338,7 +410,11 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
   );
   assert.equal(unlinked.ok, true);
   if (!unlinked.ok) return;
-  assert.notEqual(unlinked.compiled.contractHash, first.compiled.contractHash, 'removing a typed reference must change contractHash');
+  assert.notEqual(
+    unlinked.compiled.contractHash,
+    first.compiled.contractHash,
+    'removing a typed reference must change contractHash',
+  );
   assert.equal(unlinked.compiled.diffFromPrevious?.contractChanged, true);
 
   // 4. Unit change -> contractChanged: true AND changes contractHash!
@@ -422,28 +498,43 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
         name: 'Telescope',
         description: 'Inspect targets and sessions.',
         runtimeVersion: 1,
-        bindings: [{
-          module: renamedCompiled.compiled.moduleUri,
-          fingerprint: renamedCompiled.compiled.contractHash,
-          paths: ['session', 'target'], // intentionally reverse order to verify topological sort!
-          permissions: ['read'],
-        }],
+        bindings: [
+          {
+            module: renamedCompiled.compiled.moduleUri,
+            fingerprint: renamedCompiled.compiled.contractHash,
+            paths: ['session', 'target'], // intentionally reverse order to verify topological sort!
+            permissions: ['read'],
+          },
+        ],
         dataSources: [],
       },
       modules: [{ ...renamedCompiled.compiled.bundle, paths: protocolPaths(renamedCompiled.compiled.bundle) }],
-      source: { tsx: "import React from 'react'; export default function App(){return <main>Telescope</main>;}", css: '' },
+      source: {
+        tsx: "import React from 'react'; export default function App(){return <main>Telescope</main>;}",
+        css: '',
+      },
     });
-    const fx = JSON.parse(Buffer.from(artifact.files.find(file => file.path === 'fixtures.json')!.data, 'base64').toString('utf8')) as Record<string, Array<{ data: Record<string, unknown> }>>;
+    const fx = JSON.parse(
+      Buffer.from(artifact.files.find(file => file.path === 'fixtures.json')!.data, 'base64').toString('utf8'),
+    ) as Record<string, Array<{ data: Record<string, unknown> }>>;
     const targetRows = fx[`${renamedCompiled.compiled.moduleUri}#target`];
     const sessionRows = fx[`${renamedCompiled.compiled.moduleUri}#session`];
     const targetIds = new Set(targetRows.map(r => r.data.targetId));
     const descs = new Map(captureDescriptors(renamedCompiled.compiled.bundle).map(d => [d.path, d]));
     for (const row of targetRows) {
-      const check = await validateImportedSchema(descs.get('target')!.schema!, renamedCompiled.compiled.bundle.schemas, row.data);
+      const check = await validateImportedSchema(
+        descs.get('target')!.schema!,
+        renamedCompiled.compiled.bundle.schemas,
+        row.data,
+      );
       assert.equal(check.valid, true, JSON.stringify(check.errors));
     }
     for (const row of sessionRows) {
-      const check = await validateImportedSchema(descs.get('session')!.schema!, renamedCompiled.compiled.bundle.schemas, row.data);
+      const check = await validateImportedSchema(
+        descs.get('session')!.schema!,
+        renamedCompiled.compiled.bundle.schemas,
+        row.data,
+      );
       assert.equal(check.valid, true, `session conditional/FK row failed Ajv: ${JSON.stringify(check.errors)}`);
       assert.ok(
         targetIds.has(row.data.observedObjectKey),
@@ -455,14 +546,20 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
     const descEdited = await compileModuleDraft(
       {
         ...first.compiled.draft,
-        types: first.compiled.draft.types.map(t => (t.name === 'target' ? { ...t, description: 'Updated celestial target description.' } : t)),
+        types: first.compiled.draft.types.map(t =>
+          t.name === 'target' ? { ...t, description: 'Updated celestial target description.' } : t,
+        ),
       },
       { opaqueId: first.compiled.opaqueId, previousDraft: first.compiled.draft },
     );
     assert.equal(descEdited.ok, true);
     if (descEdited.ok) {
       assert.notEqual(descEdited.compiled.contractHash, first.compiled.contractHash);
-      assert.equal(descEdited.compiled.diffFromPrevious?.contractChanged, true, 'type description edit must set contractChanged: true');
+      assert.equal(
+        descEdited.compiled.diffFromPrevious?.contractChanged,
+        true,
+        'type description edit must set contractChanged: true',
+      );
     }
 
     const protoType = await compileModuleDraft({
@@ -488,7 +585,14 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
           missingValueRule: 'Omit unmeasured channels.',
           fields: [
             { name: 'readingId', kind: 'id', required: true, description: 'Reading ID' },
-            { name: 'labels', kind: 'string-array', required: true, minItems: 2, maxItems: 5, description: 'At least two distinct labels' },
+            {
+              name: 'labels',
+              kind: 'string-array',
+              required: true,
+              minItems: 2,
+              maxItems: 5,
+              description: 'At least two distinct labels',
+            },
             { name: 'channelA', kind: 'number', minimum: 0, description: 'Channel A value' },
             { name: 'channelB', kind: 'number', minimum: 0, description: 'Channel B value' },
           ],
@@ -506,21 +610,40 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
         name: 'Readings',
         description: 'Readings preview.',
         runtimeVersion: 1,
-        bindings: [{ module: edgeCompiled.compiled.moduleUri, fingerprint: edgeCompiled.compiled.contractHash, paths: ['reading'], permissions: ['read'] }],
+        bindings: [
+          {
+            module: edgeCompiled.compiled.moduleUri,
+            fingerprint: edgeCompiled.compiled.contractHash,
+            paths: ['reading'],
+            permissions: ['read'],
+          },
+        ],
         dataSources: [],
       },
       modules: [{ ...edgeCompiled.compiled.bundle, paths: protocolPaths(edgeCompiled.compiled.bundle) }],
-      source: { tsx: "import React from 'react'; export default function App(){return <main>Readings</main>;}", css: '' },
+      source: {
+        tsx: "import React from 'react'; export default function App(){return <main>Readings</main>;}",
+        css: '',
+      },
     });
-    const edgeFx = JSON.parse(Buffer.from(edgeArtifact.files.find(file => file.path === 'fixtures.json')!.data, 'base64').toString('utf8')) as Record<string, Array<{ data: Record<string, unknown> }>>;
+    const edgeFx = JSON.parse(
+      Buffer.from(edgeArtifact.files.find(file => file.path === 'fixtures.json')!.data, 'base64').toString('utf8'),
+    ) as Record<string, Array<{ data: Record<string, unknown> }>>;
     const readingRows = edgeFx[`${edgeCompiled.compiled.moduleUri}#reading`];
     const readingSchema = captureDescriptors(edgeCompiled.compiled.bundle)[0].schema!;
     assert.equal(readingRows.length, 3);
     for (const row of readingRows) {
       assert.equal(typeof row.data, 'object');
-      assert.ok(Array.isArray(row.data.labels) && row.data.labels.length >= 2, 'minItems: 2 array must emit >= 2 items');
+      assert.ok(
+        Array.isArray(row.data.labels) && row.data.labels.length >= 2,
+        'minItems: 2 array must emit >= 2 items',
+      );
       const check = await validateImportedSchema(readingSchema, edgeCompiled.compiled.bundle.schemas, row.data);
-      assert.equal(check.valid, true, `root require_any_of + minItems>=2 row failed Ajv: ${JSON.stringify(check.errors)}`);
+      assert.equal(
+        check.valid,
+        true,
+        `root require_any_of + minItems>=2 row failed Ajv: ${JSON.stringify(check.errors)}`,
+      );
     }
 
     // 9. Composite field kinds (money, quantity, record-ref) + personal user-statement provenance (uri optional for user-statement, required for import).
@@ -542,9 +665,22 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
           fields: [
             { name: 'shotId', kind: 'id', required: true, description: 'Shot identifier' },
             { name: 'bean', kind: 'text', required: true, description: 'Roaster and bean name' },
-            { name: 'dose', kind: 'quantity', required: true, unit: 'g', minimum: 1, maximum: 40, description: 'Dry coffee dose' },
+            {
+              name: 'dose',
+              kind: 'quantity',
+              required: true,
+              unit: 'g',
+              minimum: 1,
+              maximum: 40,
+              description: 'Dry coffee dose',
+            },
             { name: 'bagPrice', kind: 'money', minimum: 0, description: 'Price paid for bag' },
-            { name: 'roasterPlace', kind: 'record-ref', targetModule: 'https://enbox.id/modules/places/v1', description: 'Optional linked Place record' },
+            {
+              name: 'roasterPlace',
+              kind: 'record-ref',
+              targetModule: 'https://enbox.id/modules/places/v1',
+              description: 'Optional linked Place record',
+            },
           ],
         },
       ],
@@ -563,7 +699,11 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
       roasterPlace: { recordId: 'place-1', moduleUri: 'https://enbox.id/modules/places/v1', modulePath: 'place' },
       source: { kind: 'user-statement', observedAt: '2026-11-16T08:30:00Z' },
     });
-    assert.equal(userStatedValid.valid, true, `user-statement without uri should pass: ${JSON.stringify(userStatedValid.errors)}`);
+    assert.equal(
+      userStatedValid.valid,
+      true,
+      `user-statement without uri should pass: ${JSON.stringify(userStatedValid.errors)}`,
+    );
     const importMissingUri = await validateImportedSchema(shotSchema, espCompiled.compiled.bundle.schemas, {
       shotId: 'shot-02',
       bean: 'Sey Ethiopia',
@@ -581,13 +721,20 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
     assert.equal(wrongTargetMod.valid, false, 'record-ref must enforce targetModule const constraint');
     const reservedTargetRejected = await compileModuleDraft({
       ...espressoDraft,
-      types: [{
-        ...espressoDraft.types[0],
-        fields: [
-          ...espressoDraft.types[0].fields.slice(0, 3),
-          { name: 'badRef', kind: 'record-ref', targetModule: RESERVED_MODULE_URIS[0], description: 'Bad internal target' },
-        ],
-      }],
+      types: [
+        {
+          ...espressoDraft.types[0],
+          fields: [
+            ...espressoDraft.types[0].fields.slice(0, 3),
+            {
+              name: 'badRef',
+              kind: 'record-ref',
+              targetModule: RESERVED_MODULE_URIS[0],
+              description: 'Bad internal target',
+            },
+          ],
+        },
+      ],
     });
     assert.equal(reservedTargetRejected.ok, false, 'record-ref targeting a reserved internal module must be rejected');
 
@@ -599,13 +746,25 @@ test('Finding #13 & #15: no-op recompile is strictly idempotent, maxSizeBytes/un
         name: 'Espresso',
         description: 'Espresso preview.',
         runtimeVersion: 1,
-        bindings: [{ module: espCompiled.compiled.moduleUri, fingerprint: espCompiled.compiled.contractHash, paths: ['shot'], permissions: ['read'] }],
+        bindings: [
+          {
+            module: espCompiled.compiled.moduleUri,
+            fingerprint: espCompiled.compiled.contractHash,
+            paths: ['shot'],
+            permissions: ['read'],
+          },
+        ],
         dataSources: [],
       },
       modules: [{ ...espCompiled.compiled.bundle, paths: protocolPaths(espCompiled.compiled.bundle) }],
-      source: { tsx: "import React from 'react'; export default function App(){return <main>Espresso</main>;}", css: '' },
+      source: {
+        tsx: "import React from 'react'; export default function App(){return <main>Espresso</main>;}",
+        css: '',
+      },
     });
-    const espFx = JSON.parse(Buffer.from(espArtifact.files.find(file => file.path === 'fixtures.json')!.data, 'base64').toString('utf8')) as Record<string, Array<{ data: Record<string, unknown> }>>;
+    const espFx = JSON.parse(
+      Buffer.from(espArtifact.files.find(file => file.path === 'fixtures.json')!.data, 'base64').toString('utf8'),
+    ) as Record<string, Array<{ data: Record<string, unknown> }>>;
     const shotRows = espFx[`${espCompiled.compiled.moduleUri}#shot`];
     assert.equal(shotRows.length, 3);
     for (const row of shotRows) {
@@ -633,7 +792,13 @@ test('Step 4 (Topic 6B): strictly additive upgrades succeed in place on versionl
             ...t,
             fields: [
               ...t.fields,
-              { name: 'bortleScale', kind: 'integer', minimum: 1, maximum: 9, description: 'Sky darkness Bortle class' },
+              {
+                name: 'bortleScale',
+                kind: 'integer',
+                minimum: 1,
+                maximum: 9,
+                description: 'Sky darkness Bortle class',
+              },
             ],
           }
         : t,
@@ -658,7 +823,13 @@ test('Step 4 (Topic 6B): strictly additive upgrades succeed in place on versionl
             ...t,
             fields: [
               ...t.fields,
-              { name: 'observatoryCode', kind: 'text', required: true, maxLength: 32, description: 'Mandatory observatory code' },
+              {
+                name: 'observatoryCode',
+                kind: 'text',
+                required: true,
+                maxLength: 32,
+                description: 'Mandatory observatory code',
+              },
             ],
           }
         : t,
@@ -678,9 +849,7 @@ test('Step 4 (Topic 6B): strictly additive upgrades succeed in place on versionl
   const rmBreakingDraft: ModuleDraft = {
     ...baseDraft,
     types: baseDraft.types.map(t =>
-      t.name === 'target'
-        ? { ...t, fields: t.fields.filter(f => f.name !== 'apparentMagnitude') }
-        : t,
+      t.name === 'target' ? { ...t, fields: t.fields.filter(f => f.name !== 'apparentMagnitude') } : t,
     ),
   };
   const rmBreakingRes = await compileModuleDraft(rmBreakingDraft, {

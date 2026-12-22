@@ -7,11 +7,7 @@ const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})T/;
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
   const check = new Date(Date.UTC(year, month - 1, day));
-  return (
-    check.getUTCFullYear() === year &&
-    check.getUTCMonth() === month - 1 &&
-    check.getUTCDate() === day
-  );
+  return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
 }
 const TEMPORAL_DATA_KEYS = [
   'startsAt',
@@ -99,11 +95,7 @@ export function extractRecordTimestampMs(data: unknown, fallbackIso?: string): n
   return parseValueToMs(fallbackIso);
 }
 
-export function matchesTemporalWindow(
-  recordMs: number | undefined,
-  sinceMs?: number,
-  untilMs?: number,
-): boolean {
+export function matchesTemporalWindow(recordMs: number | undefined, sinceMs?: number, untilMs?: number): boolean {
   if (sinceMs === undefined && untilMs === undefined) return true;
   if (recordMs === undefined) return false;
   if (sinceMs !== undefined && recordMs < sinceMs) return false;

@@ -34,12 +34,7 @@ export async function mapWithConcurrency<T, R>(
 function isRateLimitError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const err = error as { name?: unknown; status?: unknown; statusCode?: unknown; code?: unknown };
-  return (
-    err.name === 'RateLimitError' ||
-    err.status === 429 ||
-    err.statusCode === 429 ||
-    err.code === -50429
-  );
+  return err.name === 'RateLimitError' || err.status === 429 || err.statusCode === 429 || err.code === -50429;
 }
 
 function isRateLimitReply(reply: unknown): boolean {
@@ -49,11 +44,13 @@ function isRateLimitReply(reply: unknown): boolean {
 }
 
 function extractRetryAfterMs(error: unknown, reply?: unknown): number {
-  const candidate = (error && typeof error === 'object' ? error : reply) as {
-    retryAfterSec?: unknown;
-    retryAfterMs?: unknown;
-    status?: { retryAfterSec?: unknown; retryAfterMs?: unknown };
-  } | undefined;
+  const candidate = (error && typeof error === 'object' ? error : reply) as
+    | {
+        retryAfterSec?: unknown;
+        retryAfterMs?: unknown;
+        status?: { retryAfterSec?: unknown; retryAfterMs?: unknown };
+      }
+    | undefined;
   const sec = candidate?.retryAfterSec ?? candidate?.status?.retryAfterSec;
   if (typeof sec === 'number' && Number.isFinite(sec) && sec >= 0) {
     return Math.max(500, Math.round(sec * 1000));

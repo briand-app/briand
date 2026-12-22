@@ -2,7 +2,14 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import { ApiError } from '@briand/web/api';
-import { errorCodeOf, errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError, isTransientWorkspaceConnectError } from '@briand/web/error-text';
+import {
+  errorCodeOf,
+  errorText,
+  isEntitlementErrorCode,
+  isRenewalRequiredError,
+  isTenantInactiveError,
+  isTransientWorkspaceConnectError,
+} from '@briand/web/error-text';
 import { BrowserDataClient } from '@briand/web/enbox-client';
 import {
   claimInviteAndSplitForWallet,
@@ -84,9 +91,13 @@ async function createWave4TestMint() {
     }
     if (url.endsWith('/v1/invites/info')) {
       if (body.inviteCode !== 'ENBOX-STARTER104' || remainingUses <= 0) {
-        return new Response(JSON.stringify({ valid: false, credits: 0, remainingUses: 0, expiresAt: null }), { status: 200 });
+        return new Response(JSON.stringify({ valid: false, credits: 0, remainingUses: 0, expiresAt: null }), {
+          status: 200,
+        });
       }
-      return new Response(JSON.stringify({ valid: true, credits: 104, remainingUses, expiresAt: null }), { status: 200 });
+      return new Response(JSON.stringify({ valid: true, credits: 104, remainingUses, expiresAt: null }), {
+        status: 200,
+      });
     }
     if (url.endsWith('/v1/invites/redeem')) {
       mintCalls++;
@@ -184,11 +195,17 @@ describe('Wave 4 consumer hardening', () => {
     // Unclaimed popup split must remain preserved until explicitly claimed or reclaimed so storage credits are never silently dropped.
     assert.equal(hasOnboardingStorageSplit(storage), true);
     assert.equal(getSavedMintChangeCredits('did:dht:wave4owner', mint.config, storage), 84);
-    assert.ok(planBriandAllocation(getSavedMintChangeCredits('did:dht:wave4owner', mint.config, storage), 'starter').creditsUsed > 0);
+    assert.ok(
+      planBriandAllocation(getSavedMintChangeCredits('did:dht:wave4owner', mint.config, storage), 'starter')
+        .creditsUsed > 0,
+    );
     assert.equal(planBriandAllocation(3, 'starter').creditsUsed, 0);
 
     // Once the popup confirms claiming the split, owner migration clears the split guard cleanly.
-    const rawSplit = JSON.parse(storage.getItem('briand:onboarding-storage-split:v1') ?? '{}') as Record<string, unknown>;
+    const rawSplit = JSON.parse(storage.getItem('briand:onboarding-storage-split:v1') ?? '{}') as Record<
+      string,
+      unknown
+    >;
     storage.setItem('briand:onboarding-storage-split:v1', JSON.stringify({ ...rawSplit, openerClaimed: true }));
     migrateOnboardingTokensToOwner('did:dht:wave4owner', storage);
     assert.equal(hasOnboardingStorageSplit(storage), false);
@@ -198,24 +215,52 @@ describe('Wave 4 consumer hardening', () => {
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Bad gateway', 502)), true);
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Service waking', 503, [], 'SERVICE_WAKING')), true);
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Gateway timeout', 504)), true);
-    assert.equal(isTransientWorkspaceConnectError(new ApiError('Identity propagating', 503, [], 'WORKSPACE_IDENTITY_UNAVAILABLE')), true);
-    assert.equal(isTransientWorkspaceConnectError(new ApiError('DWN propagating', 503, [], 'WORKSPACE_DWN_UNAVAILABLE')), true);
-    assert.equal(isTransientWorkspaceConnectError(new ApiError('Auth unavailable', 503, [], 'WORKSPACE_AUTH_UNAVAILABLE')), true);
+    assert.equal(
+      isTransientWorkspaceConnectError(new ApiError('Identity propagating', 503, [], 'WORKSPACE_IDENTITY_UNAVAILABLE')),
+      true,
+    );
+    assert.equal(
+      isTransientWorkspaceConnectError(new ApiError('DWN propagating', 503, [], 'WORKSPACE_DWN_UNAVAILABLE')),
+      true,
+    );
+    assert.equal(
+      isTransientWorkspaceConnectError(new ApiError('Auth unavailable', 503, [], 'WORKSPACE_AUTH_UNAVAILABLE')),
+      true,
+    );
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Auth busy', 503, [], 'WORKSPACE_AUTH_BUSY')), true);
     assert.equal(isTransientWorkspaceConnectError(new TypeError('Failed to fetch')), true);
-    assert.equal(isTransientWorkspaceConnectError(new Error('Briand could not be reached.', { cause: new TypeError('Failed to fetch') })), true);
-    assert.equal(isTransientWorkspaceConnectError(new Error('Worker container cf-wkr-1 failed internal health check after start.')), true);
+    assert.equal(
+      isTransientWorkspaceConnectError(
+        new Error('Briand could not be reached.', { cause: new TypeError('Failed to fetch') }),
+      ),
+      true,
+    );
+    assert.equal(
+      isTransientWorkspaceConnectError(
+        new Error('Worker container cf-wkr-1 failed internal health check after start.'),
+      ),
+      true,
+    );
     assert.equal(isTransientWorkspaceConnectError(new Error('Container still starting')), true);
 
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Pass missing', 402, [], 'VM_SEAT_REQUIRED')), false);
-    assert.equal(isTransientWorkspaceConnectError(new ApiError('Credits missing', 402, [], 'LLM_CREDITS_REQUIRED')), false);
+    assert.equal(
+      isTransientWorkspaceConnectError(new ApiError('Credits missing', 402, [], 'LLM_CREDITS_REQUIRED')),
+      false,
+    );
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Unauthorized', 401)), false);
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Forbidden', 403)), false);
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Conflict', 409)), false);
     assert.equal(isTransientWorkspaceConnectError(new ApiError('Suspended', 403, [], 'ACCOUNT_SUSPENDED')), false);
-    assert.equal(isTransientWorkspaceConnectError(new ApiError('Inactive node', 403, [], 'WORKSPACE_TENANT_INACTIVE')), false);
+    assert.equal(
+      isTransientWorkspaceConnectError(new ApiError('Inactive node', 403, [], 'WORKSPACE_TENANT_INACTIVE')),
+      false,
+    );
     assert.equal(isTransientWorkspaceConnectError(new Error('DID did:dht:abc is not an active tenant.')), false);
-    assert.equal(isTransientWorkspaceConnectError(new ApiError('Revoked', 401, [], 'WORKSPACE_MANAGEMENT_REVOKED')), false);
+    assert.equal(
+      isTransientWorkspaceConnectError(new ApiError('Revoked', 401, [], 'WORKSPACE_MANAGEMENT_REVOKED')),
+      false,
+    );
     const cancelled = new Error('User cancelled connect');
     cancelled.name = 'ConnectDeniedError';
     assert.equal(isTransientWorkspaceConnectError(cancelled), false);
@@ -250,7 +295,11 @@ describe('Wave 4 consumer hardening', () => {
           id: 'mem-local-1',
           timestamp: '00000001',
           dataCid: 'cid-1',
-          value: async () => ({ content: 'Offline synced memory', category: 'fact', updatedAt: '2026-11-24T00:00:00Z' }),
+          value: async () => ({
+            content: 'Offline synced memory',
+            category: 'fact',
+            updatedAt: '2026-11-24T00:00:00Z',
+          }),
           update: async () => {},
         },
       ],

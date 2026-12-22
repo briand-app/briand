@@ -107,7 +107,10 @@ export async function refreshSharedReceipts(
   return promise;
 }
 
-export function useSharedReceipts(ownerDid: string | undefined, enabled = true): {
+export function useSharedReceipts(
+  ownerDid: string | undefined,
+  enabled = true,
+): {
   receipts: CaptureReceipt[];
   loaded: boolean;
   error: string;
@@ -214,11 +217,18 @@ export async function refreshSharedApps(
         appsDirty = false;
         appsNeedsRevalidate = false;
         try {
-          const data = await backgroundApi<{ apps: PersonalApp[]; suggestions: PersonalAppSuggestion[]; accessRequired?: boolean }>('/apps');
+          const data = await backgroundApi<{
+            apps: PersonalApp[];
+            suggestions: PersonalAppSuggestion[];
+            accessRequired?: boolean;
+          }>('/apps');
           if (browserData.getSnapshot().did !== activeOwner || appsCache?.ownerDid !== activeOwner) {
             return undefined;
           }
-          const dismissed = (await browserData.readLocalState<string[]>(activeOwner, 'dismissed-app-suggestions').catch(() => undefined)) ?? [];
+          const dismissed =
+            (await browserData
+              .readLocalState<string[]>(activeOwner, 'dismissed-app-suggestions')
+              .catch(() => undefined)) ?? [];
           if (browserData.getSnapshot().did !== activeOwner || appsCache?.ownerDid !== activeOwner) {
             return undefined;
           }
@@ -262,11 +272,20 @@ export async function refreshSharedApps(
   return promise;
 }
 
-export async function dismissSharedSuggestion(ownerDid: string, suggestionId: string, accessRequired: boolean): Promise<void> {
+export async function dismissSharedSuggestion(
+  ownerDid: string,
+  suggestionId: string,
+  accessRequired: boolean,
+): Promise<void> {
   if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
   if (accessRequired) {
-    const previous = (await browserData.readLocalState<string[]>(ownerDid, 'dismissed-app-suggestions').catch(() => undefined)) ?? [];
-    await browserData.writeLocalState(ownerDid, 'dismissed-app-suggestions', [...new Set([...previous, suggestionId])].slice(-100));
+    const previous =
+      (await browserData.readLocalState<string[]>(ownerDid, 'dismissed-app-suggestions').catch(() => undefined)) ?? [];
+    await browserData.writeLocalState(
+      ownerDid,
+      'dismissed-app-suggestions',
+      [...new Set([...previous, suggestionId])].slice(-100),
+    );
   } else {
     await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
     if (browserData.getSnapshot().did !== ownerDid) return;
@@ -278,7 +297,10 @@ export async function dismissSharedSuggestion(ownerDid: string, suggestionId: st
   await refreshSharedApps(ownerDid);
 }
 
-export function useSharedApps(ownerDid: string | undefined, enabled = true): {
+export function useSharedApps(
+  ownerDid: string | undefined,
+  enabled = true,
+): {
   apps: PersonalApp[];
   suggestions: PersonalAppSuggestion[];
   dismissedIds: string[];
@@ -403,25 +425,19 @@ export function trackUndoJob(
   const prev = nextMap.get(operationId);
   const job = typeof jobOrId === 'string' ? undefined : jobOrId;
   const jobId = typeof jobOrId === 'string' ? jobOrId : jobOrId.id;
-  const nextJob =
-    job
-      ? (prev?.jobId === jobId && !shouldAdoptUndoJob(prev.job, job) ? prev.job : job)
-      : (prev?.jobId === jobId ? prev.job : undefined);
+  const nextJob = job
+    ? prev?.jobId === jobId && !shouldAdoptUndoJob(prev.job, job)
+      ? prev.job
+      : job
+    : prev?.jobId === jobId
+      ? prev.job
+      : undefined;
   nextMap.set(operationId, {
     operationId,
     jobId,
     attempt: attempt ?? prev?.attempt ?? 0,
     job: nextJob,
   });
-  trackedUndoByOwner.set(ownerDid, nextMap);
-  emitUndo();
-}
-
-export function clearTrackedUndo(ownerDid: string, operationId: string): void {
-  const prevMap = trackedUndoByOwner.get(ownerDid);
-  if (!prevMap?.has(operationId)) return;
-  const nextMap = new Map(prevMap);
-  nextMap.delete(operationId);
   trackedUndoByOwner.set(ownerDid, nextMap);
   emitUndo();
 }
@@ -490,7 +506,9 @@ export function useTrackedUndo(
   useEffect(() => {
     const listener = () => bump(n => n + 1);
     undoListeners.add(listener);
-    return () => { undoListeners.delete(listener); };
+    return () => {
+      undoListeners.delete(listener);
+    };
   }, []);
 
   // Sync live updates from recentJobs into the retained cache and follow evicted non-terminal jobs by exact ID.

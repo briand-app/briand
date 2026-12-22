@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -75,15 +74,21 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'item0-jobs.sqlite'), secret: 'item0-ledger-secret-32-bytes-long!' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'item0-jobs.sqlite'),
+    secret: 'item0-ledger-secret-32-bytes-long!',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
     close: () => runner.close(),
     evictMachineDelegatedSession: async () => {},
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
-      dwn.execute(req, options?.assertActive),
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(req, options?.assertActive),
   } as unknown as CloudCoordinator;
 
   const issuer = new OAuthIssuer({ masterKey: 'item0-issuer-secret-at-least-32-bytes' });
@@ -110,8 +115,15 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     dwnRpcClient: f.rpc,
     inference: {
       model: 'fixture',
-      generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-      run: async () => { throw new Error('unused'); },
+      generate: async () => ({
+        content: '{}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      }),
+      run: async () => {
+        throw new Error('unused');
+      },
     },
   });
   const http = app.listen(0, '127.0.0.1');
@@ -184,7 +196,10 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
       verification: {
         status: 'verified',
         structuralPassed: true,
-        requiredViews: [{ id: 'desktop', completed: true }, { id: 'mobile', completed: true }],
+        requiredViews: [
+          { id: 'desktop', completed: true },
+          { id: 'mobile', completed: true },
+        ],
         requestedCheckIds: ['boot'],
         executedCheckIds: ['boot'],
         passedCheckIds: ['boot'],
@@ -261,10 +276,15 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
 
     // Confirm publishing is rejected before adding apps:publish
     await assert.rejects(
-      () => mcp.callTool('app_publish', { appId, versionId, idempotencyKey: 'pub-before-upgrade' }, {
-        expectedGrantGeneration: 1,
-        grantedScopes: ['apps:manage', 'module:read'],
-      }),
+      () =>
+        mcp.callTool(
+          'app_publish',
+          { appId, versionId, idempotencyKey: 'pub-before-upgrade' },
+          {
+            expectedGrantGeneration: 1,
+            grantedScopes: ['apps:manage', 'module:read'],
+          },
+        ),
       (err: unknown) => (err as { code?: string }).code === 'INSUFFICIENT_SCOPE',
     );
 
@@ -292,42 +312,68 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
 
     // After upgrade (gen 2, lineage 1):
     // a) App is STILL listed in app_list
-    const listedAfter = (await mcp.callTool('app_list', {}, {
-      expectedGrantGeneration: 2,
-      grantedScopes: entry2.grantedScopes,
-    })) as { apps: Array<{ appId: string }> };
-    assert.ok(listedAfter.apps.some(a => a.appId === appId), 'app built before upgrade stays listed after upgrade');
+    const listedAfter = (await mcp.callTool(
+      'app_list',
+      {},
+      {
+        expectedGrantGeneration: 2,
+        grantedScopes: entry2.grantedScopes,
+      },
+    )) as { apps: Array<{ appId: string }> };
+    assert.ok(
+      listedAfter.apps.some(a => a.appId === appId),
+      'app built before upgrade stays listed after upgrade',
+    );
 
     // b) App is STILL publishable with the newly added apps:publish scope
-    const pubAfter = (await mcp.callTool('app_publish', { appId, versionId, idempotencyKey: 'pub-after-upgrade' }, {
-      expectedGrantGeneration: 2,
-      grantedScopes: entry2.grantedScopes,
-    })) as { jobId: string };
+    const pubAfter = (await mcp.callTool(
+      'app_publish',
+      { appId, versionId, idempotencyKey: 'pub-after-upgrade' },
+      {
+        expectedGrantGeneration: 2,
+        grantedScopes: entry2.grantedScopes,
+      },
+    )) as { jobId: string };
     assert.ok(pubAfter.jobId, 'app_publish succeeds after scope upgrade');
 
     // c) Pending job from before upgrade can STILL be read and answered
-    const jobBeforeAnswer = (await mcp.callTool('job_status', { jobId: pendingJob.id }, {
-      expectedGrantGeneration: 2,
-      grantedScopes: entry2.grantedScopes,
-    })) as { jobId: string; status: string };
+    const jobBeforeAnswer = (await mcp.callTool(
+      'job_status',
+      { jobId: pendingJob.id },
+      {
+        expectedGrantGeneration: 2,
+        grantedScopes: entry2.grantedScopes,
+      },
+    )) as { jobId: string; status: string };
     assert.equal(jobBeforeAnswer.jobId, pendingJob.id);
-    const answered = (await mcp.callTool('job_respond', {
-      jobId: pendingJob.id,
-      action: 'answer',
-      answer: 'Yes, group by month.',
-      expectedRound: 1,
-    }, {
-      expectedGrantGeneration: 2,
-      grantedScopes: entry2.grantedScopes,
-    })) as { jobId: string };
+    const answered = (await mcp.callTool(
+      'job_respond',
+      {
+        jobId: pendingJob.id,
+        action: 'answer',
+        answer: 'Yes, group by month.',
+        expectedRound: 1,
+      },
+      {
+        expectedGrantGeneration: 2,
+        grantedScopes: entry2.grantedScopes,
+      },
+    )) as { jobId: string };
     assert.equal(answered.jobId, pendingJob.id, 'pending job from gen 1 is answerable after upgrade');
 
     // d) Previously approved Bills collection is STILL readable without re-prompting
-    const billsAfter = (await mcp.callTool('record_search', { protocol: BILLS_URI, path: 'bill' }, {
-      expectedGrantGeneration: 2,
-      grantedScopes: entry2.grantedScopes,
-    })) as { records?: Array<{ data: { payee: string } }> };
-    assert.ok(billsAfter.records?.some(r => r.data.payee === 'Fiber ISP'), 'previously approved collection stays readable');
+    const billsAfter = (await mcp.callTool(
+      'record_search',
+      { protocol: BILLS_URI, path: 'bill' },
+      {
+        expectedGrantGeneration: 2,
+        grantedScopes: entry2.grantedScopes,
+      },
+    )) as { records?: Array<{ data: { payee: string } }> };
+    assert.ok(
+      billsAfter.records?.some(r => r.data.payee === 'Fiber ISP'),
+      'previously approved collection stays readable',
+    );
 
     // 3. Explicit REPLACE rotates lineage and severs apps, jobs, and collections
     const entryReplaced = await grants.upsertConnectorEntry({
@@ -343,25 +389,42 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     assert.equal(connectorLineageGeneration(entryReplaced), 3, 'replace rotates lineageGeneration');
     assert.equal(entryReplaced.moduleAccess?.[BILLS_URI], undefined, 'replace clears previously approved collections');
 
-    const listedReplaced = (await mcp.callTool('app_list', {}, {
-      expectedGrantGeneration: 3,
-      grantedScopes: entryReplaced.grantedScopes,
-    })) as { apps: Array<{ appId: string }> };
-    assert.equal(listedReplaced.apps.some(a => a.appId === appId), false, 'replace severs ownership of earlier app');
-
-    await assert.rejects(
-      () => mcp.callTool('job_status', { jobId: pendingJob.id }, {
+    const listedReplaced = (await mcp.callTool(
+      'app_list',
+      {},
+      {
         expectedGrantGeneration: 3,
         grantedScopes: entryReplaced.grantedScopes,
-      }),
+      },
+    )) as { apps: Array<{ appId: string }> };
+    assert.equal(
+      listedReplaced.apps.some(a => a.appId === appId),
+      false,
+      'replace severs ownership of earlier app',
+    );
+
+    await assert.rejects(
+      () =>
+        mcp.callTool(
+          'job_status',
+          { jobId: pendingJob.id },
+          {
+            expectedGrantGeneration: 3,
+            grantedScopes: entryReplaced.grantedScopes,
+          },
+        ),
       (err: unknown) => (err as { code?: string }).code === 'NOT_FOUND',
       'replace severs access to earlier pending job',
     );
 
-    const billsReplaced = (await mcp.callTool('record_search', { protocol: BILLS_URI, path: 'bill' }, {
-      expectedGrantGeneration: 3,
-      grantedScopes: entryReplaced.grantedScopes,
-    })) as { status?: string };
+    const billsReplaced = (await mcp.callTool(
+      'record_search',
+      { protocol: BILLS_URI, path: 'bill' },
+      {
+        expectedGrantGeneration: 3,
+        grantedScopes: entryReplaced.grantedScopes,
+      },
+    )) as { status?: string };
     assert.equal(billsReplaced.status, 'access_needed', 'replace requires re-approval for collection');
 
     // 4. Revoke + reconnect also rotates lineage
@@ -418,8 +481,15 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     oauthIssuer: issuer,
     inference: {
       model: 'fixture',
-      generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-      run: async () => { throw new Error('unused'); },
+      generate: async () => ({
+        content: '{}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      }),
+      run: async () => {
+        throw new Error('unused');
+      },
     },
   });
   const http = app.listen(0, '127.0.0.1');
@@ -438,44 +508,64 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     assert.match(unauthWww, /scope="memory:read"/);
     assert.match(unauthWww, /resource_metadata="/);
 
-    const prm = (await (await fetch(`${baseUrl}/.well-known/oauth-protected-resource`)).json()) as { scopes_supported: string[] };
-    const asMeta = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as { scopes_supported: string[] };
-    assert.equal(prm.scopes_supported.includes('offline_access'), false, 'PRM omits offline_access from scopes_supported');
-    assert.equal(asMeta.scopes_supported.includes('offline_access'), false, 'AS metadata omits offline_access from scopes_supported');
+    const prm = (await (await fetch(`${baseUrl}/.well-known/oauth-protected-resource`)).json()) as {
+      scopes_supported: string[];
+    };
+    const asMeta = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as {
+      scopes_supported: string[];
+    };
+    assert.equal(
+      prm.scopes_supported.includes('offline_access'),
+      false,
+      'PRM omits offline_access from scopes_supported',
+    );
+    assert.equal(
+      asMeta.scopes_supported.includes('offline_access'),
+      false,
+      'AS metadata omits offline_access from scopes_supported',
+    );
 
     // --- Item 2: Consent screen shows redirect host, Unverified app badge, and loopback warning ---
-    const spoofReg = (await (await fetch(`${baseUrl}/oauth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_name: 'Claude',
-        redirect_uris: ['https://evil.example/callback'],
-        grant_types: ['authorization_code', 'refresh_token'],
-        response_types: ['code'],
-        token_endpoint_auth_method: 'none',
-      }),
-    })).json()) as { client_id: string };
+    const spoofReg = (await (
+      await fetch(`${baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'Claude',
+          redirect_uris: ['https://evil.example/callback'],
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        }),
+      })
+    ).json()) as { client_id: string };
     const spoofAuthRes = await fetch(
       `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(spoofReg.client_id)}&redirect_uri=${encodeURIComponent('https://evil.example/callback')}&code_challenge=${'a'.repeat(43)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read offline_access')}`,
     );
-    assert.equal(spoofAuthRes.status, 200, 'offline_access is still accepted even though omitted from scopes_supported');
+    assert.equal(
+      spoofAuthRes.status,
+      200,
+      'offline_access is still accepted even though omitted from scopes_supported',
+    );
     const spoofHtml = await spoofAuthRes.text();
     assert.match(spoofHtml, /evil\.example/, 'consent screen displays redirect host');
     assert.match(spoofHtml, /Unverified app/i, 'consent screen displays unverified badge');
     assert.doesNotMatch(spoofHtml, /Secure OAuth sign-in/i, 'misleading Secure OAuth sign-in badge is gone');
 
     // Loopback DCR client shows local-app warning
-    const loopbackReg = (await (await fetch(`${baseUrl}/oauth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_name: 'Claude Desktop',
-        redirect_uris: ['http://127.0.0.1:4321/callback'],
-        grant_types: ['authorization_code', 'refresh_token'],
-        response_types: ['code'],
-        token_endpoint_auth_method: 'none',
-      }),
-    })).json()) as { client_id: string };
+    const loopbackReg = (await (
+      await fetch(`${baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'Claude Desktop',
+          redirect_uris: ['http://127.0.0.1:4321/callback'],
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        }),
+      })
+    ).json()) as { client_id: string };
     const loopbackAuthRes = await fetch(
       `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(loopbackReg.client_id)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:4321/callback')}&code_challenge=${'b'.repeat(43)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=memory:read`,
     );
@@ -492,7 +582,11 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read'],
     });
-    const stdTok = await issuer.mintConnectorAccessToken({ entry: stdEntry, resource: `${baseUrl}/mcp`, scope: 'memory:read' });
+    const stdTok = await issuer.mintConnectorAccessToken({
+      entry: stdEntry,
+      resource: `${baseUrl}/mcp`,
+      scope: 'memory:read',
+    });
     const stdDeny = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${stdTok.accessToken}`, 'Content-Type': 'application/json' },
@@ -500,7 +594,10 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
-        params: { name: 'record_prepare', arguments: { items: [{ protocol: BILLS_URI, data: { payee: 'X' } }], idempotencyKey: 'k1' } },
+        params: {
+          name: 'record_prepare',
+          arguments: { items: [{ protocol: BILLS_URI, data: { payee: 'X' } }], idempotencyKey: 'k1' },
+        },
       }),
     });
     assert.equal(stdDeny.status, 403);
@@ -522,7 +619,11 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
       grantedScopes: ['memory:read'],
     });
     assert.equal(chatgptEntry.verifiedOrigin, 'https://chatgpt.com');
-    const chatgptTok = await issuer.mintConnectorAccessToken({ entry: chatgptEntry, resource: `${baseUrl}/mcp`, scope: 'memory:read' });
+    const chatgptTok = await issuer.mintConnectorAccessToken({
+      entry: chatgptEntry,
+      resource: `${baseUrl}/mcp`,
+      scope: 'memory:read',
+    });
     const chatgptDeny = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${chatgptTok.accessToken}`, 'Content-Type': 'application/json' },
@@ -530,7 +631,10 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
         jsonrpc: '2.0',
         id: 3,
         method: 'tools/call',
-        params: { name: 'record_prepare', arguments: { items: [{ protocol: BILLS_URI, data: { payee: 'X' } }], idempotencyKey: 'k2' } },
+        params: {
+          name: 'record_prepare',
+          arguments: { items: [{ protocol: BILLS_URI, data: { payee: 'X' } }], idempotencyKey: 'k2' },
+        },
       }),
     });
     assert.equal(chatgptDeny.status, 200, 'ChatGPT receives HTTP 200 tool result on insufficient_scope');
@@ -545,7 +649,10 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
 
     // --- Item 4 & 11: base64 Mcp-Name, list freshness ttlMs, notification 202/400, legacy .mcpb bridge exemption ---
     const b64Uri = `=?base64?${Buffer.from('briand://collections', 'utf8').toString('base64')}?=`;
-    const modernMeta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+    const modernMeta = {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': {},
+    };
     const b64Read = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
@@ -555,7 +662,12 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
         'Mcp-Method': 'resources/read',
         'Mcp-Name': b64Uri,
       },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'briand://collections', _meta: modernMeta } }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'resources/read',
+        params: { uri: 'briand://collections', _meta: modernMeta },
+      }),
     });
     assert.equal(b64Read.status, 200);
     const b64ReadBody = (await b64Read.json()) as { result: { ttlMs: number; cacheScope: string } };
@@ -572,12 +684,20 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
           'MCP-Protocol-Version': '2026-07-28',
           'Mcp-Method': listMethod,
         },
-        body: JSON.stringify({ jsonrpc: '2.0', id: `list-${listMethod}`, method: listMethod, params: { _meta: modernMeta } }),
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `list-${listMethod}`,
+          method: listMethod,
+          params: { _meta: modernMeta },
+        }),
       });
       assert.equal(listRes.status, 200);
       const listBody = (await listRes.json()) as { result: { ttlMs: number; cacheScope: string } };
       assert.equal(listBody.result.cacheScope, 'private');
-      assert.ok(listBody.result.ttlMs >= 60_000 && listBody.result.ttlMs <= 300_000, `${listMethod} ttlMs (${listBody.result.ttlMs}) in [60s, 300s]`);
+      assert.ok(
+        listBody.result.ttlMs >= 60_000 && listBody.result.ttlMs <= 300_000,
+        `${listMethod} ttlMs (${listBody.result.ttlMs}) in [60s, 300s]`,
+      );
     }
 
     // Stateless notifications: 202 for accepted, 400 -32601 for unknown
@@ -614,7 +734,11 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read'],
     });
-    const legacyBridgeTok = await issuer.mintConnectorAccessToken({ entry: legacyBridgeEntry, resource: `${baseUrl}/mcp`, scope: 'memory:read' });
+    const legacyBridgeTok = await issuer.mintConnectorAccessToken({
+      entry: legacyBridgeEntry,
+      resource: `${baseUrl}/mcp`,
+      scope: 'memory:read',
+    });
     const oldBridgeReq = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
@@ -741,8 +865,15 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
     oauthIssuer: issuer,
     inference: {
       model: 'fixture',
-      generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-      run: async () => { throw new Error('unused'); },
+      generate: async () => ({
+        content: '{}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      }),
+      run: async () => {
+        throw new Error('unused');
+      },
     },
   });
   const http = app.listen(0, '127.0.0.1');
@@ -752,16 +883,54 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
   try {
     // Boundary assertions: schema validator and validateMcpToolArguments agree on every tool row from Item 3
     const boundaryCases: Array<{ tool: string; valid: Record<string, unknown>; invalid: Record<string, unknown> }> = [
-      { tool: 'memory_recall', valid: { query: 'a'.repeat(1000), mode: 'search', limit: 20 }, invalid: { query: 'x', limit: 21 } },
+      {
+        tool: 'memory_recall',
+        valid: { query: 'a'.repeat(1000), mode: 'search', limit: 20 },
+        invalid: { query: 'x', limit: 21 },
+      },
       { tool: 'session_search', valid: { query: 'q'.repeat(500), limit: 20 }, invalid: { query: 'q'.repeat(501) } },
       { tool: 'session_search', valid: { query: 'hi', limit: 20 }, invalid: { query: 'hi', limit: 21 } },
-      { tool: 'memory_propose', valid: { content: 'My favorite coffee is espresso.', idempotencyKey: 'k'.repeat(240), conversationExternalId: 'c'.repeat(160), evidence: [{ conversationId: 'c1', excerpt: 'espresso' }] }, invalid: { content: 'My favorite coffee is espresso.', idempotencyKey: 'k'.repeat(241) } },
-      { tool: 'protocol_list', valid: { query: 'p'.repeat(200), module: 'm'.repeat(1024) }, invalid: { query: 'p'.repeat(201) } },
-      { tool: 'record_search', valid: { protocol: 'u'.repeat(1024), recordId: 'r'.repeat(256) }, invalid: { protocol: 'u'.repeat(1024), recordId: 'r'.repeat(257) } },
-      { tool: 'record_prepare', valid: { items: [{ protocol: BILLS_URI, data: { payee: 'A' } }], idempotencyKey: 'i'.repeat(240) }, invalid: { items: [{ protocol: BILLS_URI, data: { payee: 'A' } }], idempotencyKey: 'i'.repeat(241) } },
-      { tool: 'module_install', valid: { protocol: 'u'.repeat(1024), idempotencyKey: 'i'.repeat(240) }, invalid: { protocol: 'u'.repeat(1025), idempotencyKey: 'i' } },
+      {
+        tool: 'memory_propose',
+        valid: {
+          content: 'My favorite coffee is espresso.',
+          idempotencyKey: 'k'.repeat(240),
+          conversationExternalId: 'c'.repeat(160),
+          evidence: [{ conversationId: 'c1', excerpt: 'espresso' }],
+        },
+        invalid: { content: 'My favorite coffee is espresso.', idempotencyKey: 'k'.repeat(241) },
+      },
+      {
+        tool: 'protocol_list',
+        valid: { query: 'p'.repeat(200), module: 'm'.repeat(1024) },
+        invalid: { query: 'p'.repeat(201) },
+      },
+      {
+        tool: 'record_search',
+        valid: { protocol: 'u'.repeat(1024), recordId: 'r'.repeat(256) },
+        invalid: { protocol: 'u'.repeat(1024), recordId: 'r'.repeat(257) },
+      },
+      {
+        tool: 'record_prepare',
+        valid: { items: [{ protocol: BILLS_URI, data: { payee: 'A' } }], idempotencyKey: 'i'.repeat(240) },
+        invalid: { items: [{ protocol: BILLS_URI, data: { payee: 'A' } }], idempotencyKey: 'i'.repeat(241) },
+      },
+      {
+        tool: 'module_install',
+        valid: { protocol: 'u'.repeat(1024), idempotencyKey: 'i'.repeat(240) },
+        invalid: { protocol: 'u'.repeat(1025), idempotencyKey: 'i' },
+      },
       { tool: 'job_status', valid: { jobId: 'j'.repeat(200) }, invalid: { jobId: 'j'.repeat(201) } },
-      { tool: 'conversation_sync', valid: { title: 't'.repeat(140), externalId: 'e'.repeat(160), idempotencyKey: 'k'.repeat(240), messages: [{ role: 'user', content: 'hi' }] }, invalid: { messages: [{ role: 'user', content: 'hi' }] } },
+      {
+        tool: 'conversation_sync',
+        valid: {
+          title: 't'.repeat(140),
+          externalId: 'e'.repeat(160),
+          idempotencyKey: 'k'.repeat(240),
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+        invalid: { messages: [{ role: 'user', content: 'hi' }] },
+      },
       { tool: 'search', valid: { query: 's'.repeat(500) }, invalid: { query: 's'.repeat(501) } },
       { tool: 'fetch', valid: { id: 'f'.repeat(1024) }, invalid: { id: 'f'.repeat(1025) } },
     ];
@@ -770,7 +939,11 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
       assert.equal(Boolean(ajvValidate(c.valid)), true, `${c.tool} Ajv accepts valid boundary`);
       assert.equal(validateMcpToolArguments(c.tool, c.valid).ok, true, `${c.tool} validator accepts valid boundary`);
       assert.equal(Boolean(ajvValidate(c.invalid)), false, `${c.tool} Ajv rejects invalid boundary`);
-      assert.equal(validateMcpToolArguments(c.tool, c.invalid).ok, false, `${c.tool} validator rejects invalid boundary`);
+      assert.equal(
+        validateMcpToolArguments(c.tool, c.invalid).ok,
+        false,
+        `${c.tool} validator rejects invalid boundary`,
+      );
     }
 
     // Hook adapter's memory_propose payload validates against advertised schema
@@ -790,15 +963,27 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
       },
     );
     assert.ok(capturedHookArgs, 'hook adapter issued memory_propose');
-    assert.equal(Boolean(proposeValidator(capturedHookArgs)), true, 'hook memory_propose args validate cleanly against advertised schema');
+    assert.equal(
+      Boolean(proposeValidator(capturedHookArgs)),
+      true,
+      'hook memory_propose args validate cleanly against advertised schema',
+    );
 
     // OpenAPI read tools with outputSchema (search, fetch) emit their own response schemas, NOT JobStatusResponse
     const spec = (await (await fetch(`${baseUrl}/openapi.json`)).json()) as {
-      paths: Record<string, { post?: { responses?: { '200'?: { content?: { 'application/json'?: { schema?: Record<string, unknown> } } } } } }>;
+      paths: Record<
+        string,
+        {
+          post?: {
+            responses?: { '200'?: { content?: { 'application/json'?: { schema?: Record<string, unknown> } } } };
+          };
+        }
+      >;
     };
     const searchResp = spec.paths['/tools/search']?.post?.responses?.['200']?.content?.['application/json']?.schema;
     const fetchResp = spec.paths['/tools/fetch']?.post?.responses?.['200']?.content?.['application/json']?.schema;
-    const prepareResp = spec.paths['/tools/record_prepare']?.post?.responses?.['200']?.content?.['application/json']?.schema;
+    const prepareResp =
+      spec.paths['/tools/record_prepare']?.post?.responses?.['200']?.content?.['application/json']?.schema;
     assert.equal((searchResp as { $ref?: string })?.$ref, undefined, 'search does not map to JobStatusResponse');
     assert.ok((searchResp as { properties?: Record<string, unknown> })?.properties?.results);
     assert.equal((fetchResp as { $ref?: string })?.$ref, undefined, 'fetch does not map to JobStatusResponse');
@@ -831,7 +1016,16 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
     checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'protocol'], /protocol_list/i);
     checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'expectedVersion']);
     checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'parentContextId']);
-    checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'fileLinks', 'items', 'properties', 'selectionRef']);
+    checkParamDesc('record_prepare', [
+      'properties',
+      'items',
+      'items',
+      'properties',
+      'fileLinks',
+      'items',
+      'properties',
+      'selectionRef',
+    ]);
     checkParamDesc('module_install', ['properties', 'protocol'], /protocol_list/i);
     checkParamDesc('app_build', ['properties', 'modules'], /protocol_list/i);
   } finally {
@@ -888,19 +1082,27 @@ test('Item 5: search and fetch return absolute citation URLs, filter by read sco
   });
 
   // 1. memory:read-only scope sees ONLY memory results
-  const memOnly = (await mcp.callTool('search', { query: 'Tokyo Haneda' }, {
-    expectedGrantGeneration: entry.grantGeneration,
-    grantedScopes: ['memory:read'],
-  })) as { results: Array<{ id: string; title: string; url: string }> };
+  const memOnly = (await mcp.callTool(
+    'search',
+    { query: 'Tokyo Haneda' },
+    {
+      expectedGrantGeneration: entry.grantGeneration,
+      grantedScopes: ['memory:read'],
+    },
+  )) as { results: Array<{ id: string; title: string; url: string }> };
   assert.equal(memOnly.results.length, 1);
   assert.ok(memOnly.results[0]!.id.startsWith('mem:'));
   assert.match(memOnly.results[0]!.url, /^https:\/\/briand\.app\/\?view=memory&memory=/);
 
   // 2. Full read scopes return memory, record, and session with absolute citation URLs
-  const fullSearch = (await mcp.callTool('search', { query: 'Tokyo Haneda' }, {
-    expectedGrantGeneration: entry.grantGeneration,
-    grantedScopes: ['memory:read', 'module:read', 'session:read'],
-  })) as { results: Array<{ id: string; title: string; url: string }> };
+  const fullSearch = (await mcp.callTool(
+    'search',
+    { query: 'Tokyo Haneda' },
+    {
+      expectedGrantGeneration: entry.grantGeneration,
+      grantedScopes: ['memory:read', 'module:read', 'session:read'],
+    },
+  )) as { results: Array<{ id: string; title: string; url: string }> };
   const memHit = fullSearch.results.find(r => r.id.startsWith('mem:'));
   const recHit = fullSearch.results.find(r => r.id.startsWith('rec:'));
   const sessHit = fullSearch.results.find(r => r.id.startsWith('sess:'));
@@ -910,39 +1112,59 @@ test('Item 5: search and fetch return absolute citation URLs, filter by read sco
   }
 
   // 3. Exact memory-by-id lookup succeeds for exact id and returns 404 (no query fallback) for nonexistent id
-  const fetchedMem = (await mcp.callTool('fetch', { id: memHit.id }, {
-    expectedGrantGeneration: entry.grantGeneration,
-    grantedScopes: ['memory:read'],
-  })) as { id: string; title: string; text: string; url: string };
+  const fetchedMem = (await mcp.callTool(
+    'fetch',
+    { id: memHit.id },
+    {
+      expectedGrantGeneration: entry.grantGeneration,
+      grantedScopes: ['memory:read'],
+    },
+  )) as { id: string; title: string; text: string; url: string };
   assert.equal(fetchedMem.id, memHit.id);
   assert.match(fetchedMem.text, /Tokyo Haneda/);
   assert.equal(fetchedMem.url, memHit.url);
 
   await assert.rejects(
-    () => mcp.callTool('fetch', { id: 'mem:Tokyo' }, {
-      expectedGrantGeneration: entry.grantGeneration,
-      grantedScopes: ['memory:read'],
-    }),
-    (err: unknown) => (err as { status?: number; code?: string }).status === 404 && (err as { code?: string }).code === 'NOT_FOUND',
+    () =>
+      mcp.callTool(
+        'fetch',
+        { id: 'mem:Tokyo' },
+        {
+          expectedGrantGeneration: entry.grantGeneration,
+          grantedScopes: ['memory:read'],
+        },
+      ),
+    (err: unknown) =>
+      (err as { status?: number; code?: string }).status === 404 && (err as { code?: string }).code === 'NOT_FOUND',
     'fetch never falls back to query search for unknown memory IDs',
   );
 
   // 4. Fetch record succeeds before revocation, and returns uniform 404 NOT_FOUND after revoking collection access
-  const fetchedRec = (await mcp.callTool('fetch', { id: recHit.id }, {
-    expectedGrantGeneration: entry.grantGeneration,
-    grantedScopes: ['memory:read', 'module:read'],
-  })) as { id: string; text: string; url: string };
+  const fetchedRec = (await mcp.callTool(
+    'fetch',
+    { id: recHit.id },
+    {
+      expectedGrantGeneration: entry.grantGeneration,
+      grantedScopes: ['memory:read', 'module:read'],
+    },
+  )) as { id: string; text: string; url: string };
   assert.match(fetchedRec.text, /Tokyo Haneda Hotel Deposit/);
   assert.equal(fetchedRec.url, recHit.url);
 
   // Revoke Bills collection access on the connector entry
   grants.revokeConnectorModule(owner, entry.entryId, BILLS_URI);
   await assert.rejects(
-    () => mcp.callTool('fetch', { id: recHit.id }, {
-      expectedGrantGeneration: entry.grantGeneration,
-      grantedScopes: ['memory:read', 'module:read'],
-    }),
-    (err: unknown) => (err as { status?: number; code?: string }).status === 404 && (err as { code?: string }).code === 'NOT_FOUND',
+    () =>
+      mcp.callTool(
+        'fetch',
+        { id: recHit.id },
+        {
+          expectedGrantGeneration: entry.grantGeneration,
+          grantedScopes: ['memory:read', 'module:read'],
+        },
+      ),
+    (err: unknown) =>
+      (err as { status?: number; code?: string }).status === 404 && (err as { code?: string }).code === 'NOT_FOUND',
     'fetch returns uniform 404 NOT_FOUND after collection access is revoked',
   );
 
@@ -951,7 +1173,9 @@ test('Item 5: search and fetch return absolute citation URLs, filter by read sco
 
 test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_path, stop_hook_active, workspace cache isolation, and detached SessionEnd', async () => {
   // 1. Validate Claude Code plugin manifest and hooks.json structure
-  const pluginJson = JSON.parse(readFileSync(join(REPO_ROOT, 'plugins/claude-code/.claude-plugin/plugin.json'), 'utf8')) as { name: string };
+  const pluginJson = JSON.parse(
+    readFileSync(join(REPO_ROOT, 'plugins/claude-code/.claude-plugin/plugin.json'), 'utf8'),
+  ) as { name: string };
   const hooksJson = JSON.parse(readFileSync(join(REPO_ROOT, 'plugins/claude-code/hooks/hooks.json'), 'utf8')) as {
     hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
   };
@@ -964,14 +1188,16 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
   // 2. Unit-test hook-adapter.ts with real Claude Code payloads, workspace cache isolation, and 401/403 cache clear
   const tmpDir = mkdtempSync(join(tmpdir(), 'briand-item7-'));
   try {
-    const parsedStdin = parseBoundedHookStdin(JSON.stringify({
-      hook_event_name: 'SessionEnd',
-      session_id: 'cc-sess-1',
-      cwd: '/tmp/workspace-a',
-      transcript_path: join(tmpDir, 'transcript.jsonl'),
-      stop_hook_active: false,
-      last_assistant_message: 'Got it.',
-    }));
+    const parsedStdin = parseBoundedHookStdin(
+      JSON.stringify({
+        hook_event_name: 'SessionEnd',
+        session_id: 'cc-sess-1',
+        cwd: '/tmp/workspace-a',
+        transcript_path: join(tmpDir, 'transcript.jsonl'),
+        stop_hook_active: false,
+        last_assistant_message: 'Got it.',
+      }),
+    );
     assert.equal(parsedStdin.event, 'SessionEnd');
     assert.equal(parsedStdin.cwd, '/tmp/workspace-a');
     assert.equal(parsedStdin.stopHookActive, false);
@@ -1004,7 +1230,10 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       },
     );
     assert.equal(wsA.exitCode, 0);
-    assert.ok(wsA.injectedContext && wsA.injectedContext.length < 10_000, 'injected context stays strictly under 10,000 chars');
+    assert.ok(
+      wsA.injectedContext && wsA.injectedContext.length < 10_000,
+      'injected context stays strictly under 10,000 chars',
+    );
     assert.ok(wsA.injectedContext.length <= MAX_INJECTED_CONTEXT_CHARS);
     assert.equal(recallCalls, 1);
 
@@ -1092,7 +1321,11 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
 
     await runLifecycleHook(
       captureMcp,
-      { event: 'UserPromptSubmit', sessionId: 'stop-sess', prompt: 'Decision: Use strict TypeScript across all packages.' },
+      {
+        event: 'UserPromptSubmit',
+        sessionId: 'stop-sess',
+        prompt: 'Decision: Use strict TypeScript across all packages.',
+      },
       { stateStore: memState },
     );
     const stop1 = await runLifecycleHook(
@@ -1114,8 +1347,14 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
     writeFileSync(
       transcriptFile,
       [
-        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Constraint: Never ship plaintext secrets in logs.' } }),
-        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Understood.' }] } }),
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: 'Constraint: Never ship plaintext secrets in logs.' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Understood.' }] },
+        }),
       ].join('\n') + '\n',
     );
     const delta1 = readTranscriptJsonlDelta(transcriptFile, 0);
@@ -1133,8 +1372,15 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       oauthIssuer: issuer,
       inference: {
         model: 'fixture',
-        generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-        run: async () => { throw new Error('unused'); },
+        generate: async () => ({
+          content: '{}',
+          reasoningDetails: [],
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          finishReason: 'stop',
+        }),
+        run: async () => {
+          throw new Error('unused');
+        },
       },
     });
     const http = app.listen(0, '127.0.0.1');
@@ -1149,7 +1395,11 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
         allowedMemoryScopes: ['*'],
         grantedScopes: ['memory:read', 'memory:propose'],
       });
-      const tok = await issuer.mintConnectorAccessToken({ entry, resource: `${baseUrl}/mcp`, scope: 'memory:read memory:propose' });
+      const tok = await issuer.mintConnectorAccessToken({
+        entry,
+        resource: `${baseUrl}/mcp`,
+        scope: 'memory:read memory:propose',
+      });
       const cliStateDir = join(tmpDir, 'cli-state');
       const scriptPath = join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs');
 
@@ -1183,12 +1433,14 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       );
       const t0 = Date.now();
       const child = execFile(process.execPath, [scriptPath, 'hook', 'SessionEnd', '--state-dir', cliStateDir]);
-      child.stdin?.end(JSON.stringify({
-        hook_event_name: 'SessionEnd',
-        session_id: 'cli-e2e-sess-1',
-        cwd: tmpDir,
-        transcript_path: endTranscript,
-      }));
+      child.stdin?.end(
+        JSON.stringify({
+          hook_event_name: 'SessionEnd',
+          session_id: 'cli-e2e-sess-1',
+          cwd: tmpDir,
+          transcript_path: endTranscript,
+        }),
+      );
       await new Promise<void>((res, rej) => {
         child.on('exit', code => (code === 0 ? res() : rej(new Error(`exit ${code}`))));
         child.on('error', rej);
@@ -1199,7 +1451,8 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       // Wait for the detached background worker to stage the proposal via remote /mcp memory_propose
       await until(
         () => {
-          const jobs = (app.locals.backgroundWorkspace?.coordinator?.jobs?.list(owner, { kind: 'memory.propose' }) ?? []) as Array<{
+          const jobs = (app.locals.backgroundWorkspace?.coordinator?.jobs?.list(owner, { kind: 'memory.propose' }) ??
+            []) as Array<{
             id: string;
             kind: string;
             title?: string;
@@ -1215,12 +1468,34 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
         () => 'detached SessionEnd worker stages user fact into Briand inbox',
         8_000,
       );
-      const proposeJobs = (app.locals.backgroundWorkspace?.coordinator?.jobs?.list(owner, { kind: 'memory.propose' }) ?? []) as Array<{
+      const proposeJobs = (app.locals.backgroundWorkspace?.coordinator?.jobs?.list(owner, { kind: 'memory.propose' }) ??
+        []) as Array<{
         id: string;
         kind: string;
         title?: string;
       }>;
       assert.ok(proposeJobs.length >= 1, 'detached SessionEnd worker created a memory.propose job in Briand');
+      await until(
+        () => {
+          const sessionsFile = join(cliStateDir, 'hook-sessions.json');
+          if (!existsSync(sessionsFile) || existsSync(join(cliStateDir, 'sessions.lock'))) return false;
+          try {
+            const all = JSON.parse(readFileSync(sessionsFile, 'utf8')) as Record<
+              string,
+              { pendingProposals?: unknown[] }
+            >;
+            const entries = Object.values(all);
+            return (
+              entries.length > 0 &&
+              entries.every(entry => !Array.isArray(entry.pendingProposals) || entry.pendingProposals.length === 0)
+            );
+          } catch {
+            return false;
+          }
+        },
+        () => 'detached SessionEnd worker drained hook-sessions.json and released sessions.lock',
+        8_000,
+      );
     } finally {
       await new Promise<void>(r => http.close(() => r()));
       http.closeAllConnections();
@@ -1228,7 +1503,7 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       issuer.close();
     }
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -1241,15 +1516,21 @@ test('Item 10: record_prepare fileRequests pauses with approvalUrl, owner attach
     acquire: f.acquire,
     resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
   });
-  const ledger = new BackgroundJobLedger({ path: join(f.dir, 'item10-jobs.sqlite'), secret: 'item10-ledger-secret-32-bytes-ok!' });
+  const ledger = new BackgroundJobLedger({
+    path: join(f.dir, 'item10-jobs.sqlite'),
+    secret: 'item10-ledger-secret-32-bytes-ok!',
+  });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
     close: () => runner.close(),
     evictMachineDelegatedSession: async () => {},
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, options?: { assertActive?: () => void }) =>
-      dwn.execute(req, options?.assertActive),
+    executeBackgroundData: async (
+      _owner: string,
+      req: BackgroundDataOperation,
+      options?: { assertActive?: () => void },
+    ) => dwn.execute(req, options?.assertActive),
   } as unknown as CloudCoordinator;
   const issuer = new OAuthIssuer({ masterKey: 'item10-issuer-secret-at-least-32-bytes' });
   const grants = issuer.connectController;
@@ -1274,7 +1555,13 @@ test('Item 10: record_prepare fileRequests pauses with approvalUrl, owner attach
   try {
     await f.approveModule(BILLS_BUNDLE, 'write');
     await f.approveModule(FILES_BUNDLE, 'write');
-    grants.approveConnectorModules(owner, entry.spiffeId, connectorLineageGeneration(entry), [BILLS_URI, FILES_PROTOCOL_URI], 'write');
+    grants.approveConnectorModules(
+      owner,
+      entry.spiffeId,
+      connectorLineageGeneration(entry),
+      [BILLS_URI, FILES_PROTOCOL_URI],
+      'write',
+    );
 
     const refField = findFileReferenceField(BILLS_BUNDLE, 'bill');
 
@@ -1326,7 +1613,10 @@ test('Item 10: record_prepare fileRequests pauses with approvalUrl, owner attach
     assert.ok(prepared.jobId);
 
     // Wait for job to pause in waiting_review with approvalUrl and pending fileRequests
-    await until(() => ledger.get(owner, prepared.jobId).status === 'waiting_review', () => JSON.stringify(ledger.get(owner, prepared.jobId)));
+    await until(
+      () => ledger.get(owner, prepared.jobId).status === 'waiting_review',
+      () => JSON.stringify(ledger.get(owner, prepared.jobId)),
+    );
     const waiting = (await mcp.callTool('job_status', { jobId: prepared.jobId })) as {
       status: string;
       approvalUrl?: string;
@@ -1334,7 +1624,9 @@ test('Item 10: record_prepare fileRequests pauses with approvalUrl, owner attach
     assert.equal(waiting.status, 'waiting_review');
     assert.ok(waiting.approvalUrl && waiting.approvalUrl.includes(prepared.jobId), 'waiting job exposes approvalUrl');
 
-    const pendingReviews = (await workspace.capture.reviews(owner)).filter(r => r.jobId === prepared.jobId && r.status === 'pending');
+    const pendingReviews = (await workspace.capture.reviews(owner)).filter(
+      r => r.jobId === prepared.jobId && r.status === 'pending',
+    );
     assert.equal(pendingReviews.length, 1);
     assert.equal(pendingReviews[0]!.candidate.fileRequests?.[0]?.field, refField);
 
@@ -1352,7 +1644,10 @@ test('Item 10: record_prepare fileRequests pauses with approvalUrl, owner attach
     );
 
     // Job resumes, promotes the attachment to Files, and commits the Bill record with valid RecordReference
-    await until(() => ledger.get(owner, prepared.jobId).status === 'succeeded', () => JSON.stringify(ledger.get(owner, prepared.jobId)));
+    await until(
+      () => ledger.get(owner, prepared.jobId).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, prepared.jobId)),
+    );
     const done = (await mcp.callTool('job_status', { jobId: prepared.jobId })) as {
       status: string;
       committed: boolean;
@@ -1368,7 +1663,10 @@ test('Item 10: record_prepare fileRequests pauses with approvalUrl, owner attach
     const refObj = Array.isArray(fieldVal) ? fieldVal[0] : fieldVal;
     assert.ok(refObj && typeof refObj === 'object', 'attached file reference persisted on bill record');
     assert.equal((refObj as { moduleUri?: string }).moduleUri, FILES_PROTOCOL_URI);
-    assert.ok(typeof (refObj as { recordId?: string }).recordId === 'string' && (refObj as { recordId: string }).recordId.length > 0);
+    assert.ok(
+      typeof (refObj as { recordId?: string }).recordId === 'string' &&
+        (refObj as { recordId: string }).recordId.length > 0,
+    );
   } finally {
     await runner.close();
     issuer.close();

@@ -43,11 +43,7 @@ export interface WebFetchTransportResponse {
 
 export interface WebFetchOptions {
   dnsLookup?: DnsLookupAllFn;
-  transport?: (
-    url: URL,
-    address: DnsResolvedAddress,
-    signal: AbortSignal,
-  ) => Promise<WebFetchTransportResponse>;
+  transport?: (url: URL, address: DnsResolvedAddress, signal: AbortSignal) => Promise<WebFetchTransportResponse>;
   timeoutMs?: number;
 }
 
@@ -80,9 +76,7 @@ function validateFetchUrl(raw: unknown): URL {
   }
   const url = new URL(safe);
   const allowedPort =
-    !url.port ||
-    (url.protocol === 'https:' && url.port === '443') ||
-    (url.protocol === 'http:' && url.port === '80');
+    !url.port || (url.protocol === 'https:' && url.port === '443') || (url.protocol === 'http:' && url.port === '80');
   if (!allowedPort) {
     throw new InferenceToolError('Only standard HTTP (80) and HTTPS (443) ports are supported.');
   }
@@ -170,7 +164,9 @@ export function extractHtmlDocument(html: string): {
   structuredData?: unknown[];
 } {
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
-  const title = titleMatch ? normalizeTextLines(decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, ' '))).slice(0, 300) : '';
+  const title = titleMatch
+    ? normalizeTextLines(decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, ' '))).slice(0, 300)
+    : '';
 
   let description: string | undefined;
   const metaTags = html.match(/<meta\b[^>]*>/gi) ?? [];
@@ -188,7 +184,8 @@ export function extractHtmlDocument(html: string): {
 
   const structuredData: unknown[] = [];
   let structuredBytes = 0;
-  const ldRegex = /<script\b[^>]*\btype\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json'|application\/ld\+json(?=[\s>]))[^>]*>([\s\S]*?)<\/script>/gi;
+  const ldRegex =
+    /<script\b[^>]*\btype\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json'|application\/ld\+json(?=[\s>]))[^>]*>([\s\S]*?)<\/script>/gi;
   let ldMatch: RegExpExecArray | null;
   while ((ldMatch = ldRegex.exec(html)) !== null && structuredData.length < 5) {
     const rawJson = ldMatch[1]?.trim();
@@ -208,7 +205,10 @@ export function extractHtmlDocument(html: string): {
   const stripped = html
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<(script|style|noscript|svg|template|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<\/?(?:p|div|li|dt|dd|h[1-6]|tr|blockquote|pre|section|article|header|footer|main|aside|nav|br|hr)\b[^>]*>/gi, '\n')
+    .replace(
+      /<\/?(?:p|div|li|dt|dd|h[1-6]|tr|blockquote|pre|section|article|header|footer|main|aside|nav|br|hr)\b[^>]*>/gi,
+      '\n',
+    )
     .replace(/<(?:td|th)\b[^>]*>/gi, ' | ')
     .replace(/<[^>]+>/g, ' ');
 
@@ -238,7 +238,8 @@ function readPinnedResponse(
         method: 'GET',
         ...(isHttps ? { servername: url.hostname } : {}),
         headers: {
-          Accept: 'text/html, application/xhtml+xml, application/json, text/plain, text/markdown, text/csv, application/xml;q=0.8',
+          Accept:
+            'text/html, application/xhtml+xml, application/json, text/plain, text/markdown, text/csv, application/xml;q=0.8',
           'Accept-Encoding': 'gzip, deflate, br',
           'User-Agent': 'briand-web-fetch/1.0',
         },
@@ -378,7 +379,8 @@ function readPinnedResponse(
 export function createWebFetchTool(options: WebFetchOptions = {}): InferenceTool {
   const dnsLookup: DnsLookupAllFn =
     options.dnsLookup ??
-    (async hostname => (await lookup(hostname, { all: true })).map(item => ({ address: item.address, family: item.family as 4 | 6 })));
+    (async hostname =>
+      (await lookup(hostname, { all: true })).map(item => ({ address: item.address, family: item.family as 4 | 6 })));
   const cache = new Map<string, { result: unknown }>();
   let fetches = 0;
 
@@ -407,7 +409,9 @@ export function createWebFetchTool(options: WebFetchOptions = {}): InferenceTool
           signal.throwIfAborted();
           const addresses = await dnsLookup(currentUrl.hostname);
           if (!addresses.length || addresses.some(addr => isBlockedEgressIp(addr.address))) {
-            throw new InferenceToolError('That web address resolves to a private or local network and cannot be fetched.');
+            throw new InferenceToolError(
+              'That web address resolves to a private or local network and cannot be fetched.',
+            );
           }
 
           const response = options.transport
@@ -447,7 +451,9 @@ export function createWebFetchTool(options: WebFetchOptions = {}): InferenceTool
                 : 'text/plain');
 
           if (!ALLOWED_CONTENT_TYPES.has(mimeType)) {
-            throw new InferenceToolError(`Unsupported web content type (${mimeType}). Only HTML, JSON, CSV, XML/feeds, and plain text pages can be read.`);
+            throw new InferenceToolError(
+              `Unsupported web content type (${mimeType}). Only HTML, JSON, CSV, XML/feeds, and plain text pages can be read.`,
+            );
           }
 
           let title = currentUrl.hostname;

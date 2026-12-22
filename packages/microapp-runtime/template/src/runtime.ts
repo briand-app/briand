@@ -20,11 +20,7 @@ import {
   type TypedModule,
 } from '@enbox/browser';
 import { useEnboxConnection, useFeature } from '@enbox/react';
-import {
-  normalizeRecordForSchema,
-  prepareForwardCompatiblePatch,
-  validateBriandRefs,
-} from './record-normalize';
+import { normalizeRecordForSchema, prepareForwardCompatiblePatch, validateBriandRefs } from './record-normalize';
 import { createParent, type PreviewFixtures } from './preview-records';
 export { parseCsv, parseRss } from './data-parsers';
 
@@ -171,12 +167,7 @@ export interface AppStoreApi {
 export const FILES_PROTOCOL_URI = 'https://enbox.id/modules/files/v1';
 
 /** Only safe raster images may be rendered inline in `<img>`. SVGs, HTML, PDFs, etc. are download-only. */
-export const SAFE_INLINE_IMAGE_MIMES = new Set<string>([
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/gif',
-]);
+export const SAFE_INLINE_IMAGE_MIMES = new Set<string>(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 export function isSafeInlineImageMime(mimeType: string | undefined): boolean {
   if (!mimeType) return false;
@@ -255,13 +246,27 @@ export function externalHostsOf(manifest: AppManifest): string[] {
 
 /** Live metadata snapshot of the running app (populated before App mounts). */
 export const appMeta = {
-  get appId(): string { return activeBoot.manifest.appId; },
-  get name(): string { return activeBoot.manifest.name; },
-  get description(): string { return activeBoot.manifest.description; },
-  get demo(): boolean { return activeBoot.demo; },
-  get bindings(): readonly AppBinding[] { return activeBoot.manifest.bindings; },
-  get dataSources(): readonly AppDataSource[] { return activeBoot.manifest.dataSources; },
-  get externalHosts(): string[] { return externalHostsOf(activeBoot.manifest); },
+  get appId(): string {
+    return activeBoot.manifest.appId;
+  },
+  get name(): string {
+    return activeBoot.manifest.name;
+  },
+  get description(): string {
+    return activeBoot.manifest.description;
+  },
+  get demo(): boolean {
+    return activeBoot.demo;
+  },
+  get bindings(): readonly AppBinding[] {
+    return activeBoot.manifest.bindings;
+  },
+  get dataSources(): readonly AppDataSource[] {
+    return activeBoot.manifest.dataSources;
+  },
+  get externalHosts(): string[] {
+    return externalHostsOf(activeBoot.manifest);
+  },
 };
 
 const hexDigest = async (value: string) =>
@@ -273,7 +278,11 @@ const canonicalValue = (value: any): any =>
   Array.isArray(value)
     ? value.map(canonicalValue)
     : value && typeof value === 'object'
-      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalValue(value[key])]))
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map(key => [key, canonicalValue(value[key])]),
+        )
       : value;
 
 const orderedBySchema = (schema: any, value: any): any =>
@@ -386,7 +395,9 @@ function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<strin
             let toWrite: Record<string, unknown>;
             if (context?.recordId) {
               const prior = decodedSnapshots.get(snapshotCacheKey(uri, modulePath, context.recordId)) ?? {};
-              const prepared = prepareForwardCompatiblePatch(prior, rawObj, schema, bundle.schemas, { mode: 'replace' });
+              const prepared = prepareForwardCompatiblePatch(prior, rawObj, schema, bundle.schemas, {
+                mode: 'replace',
+              });
               toValidate = prepared.toValidate;
               toWrite = prepared.toWrite;
             } else {
@@ -418,7 +429,10 @@ function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<strin
                     if (page.status.code !== 200) break;
                     for (const rec of page.records) {
                       const recData = await rec.data.json().catch(() => undefined);
-                      const v = recData && typeof recData === 'object' ? (recData as Record<string, unknown>)[targetField] : undefined;
+                      const v =
+                        recData && typeof recData === 'object'
+                          ? (recData as Record<string, unknown>)[targetField]
+                          : undefined;
                       if (typeof v === 'string' && v.trim()) found.add(v);
                     }
                     cursor = page.cursor;
@@ -456,7 +470,8 @@ function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<strin
                 !parsed ||
                 typeof parsed !== 'object' ||
                 (parsed as any).schemaVersion !== 1 ||
-                (parsed as any).inputDigest !== (await hexDigest(bundle.id + '\0' + JSON.stringify(orderedBySchema(schema, (parsed as any).data))))
+                (parsed as any).inputDigest !==
+                  (await hexDigest(bundle.id + '\0' + JSON.stringify(orderedBySchema(schema, (parsed as any).data))))
               ) {
                 throw new Error('A saved record failed integrity validation.');
               }
@@ -466,7 +481,10 @@ function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<strin
               throw new Error('A saved record has an unsupported format.');
             }
             if (context?.recordId) {
-              decodedSnapshots.set(snapshotCacheKey(uri, modulePath, context.recordId), structuredClone(parsed as Record<string, unknown>));
+              decodedSnapshots.set(
+                snapshotCacheKey(uri, modulePath, context.recordId),
+                structuredClone(parsed as Record<string, unknown>),
+              );
             }
             return parsed;
           },
@@ -477,7 +495,7 @@ function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<strin
             data: new Blob([String(value ?? '')], { type: 'text/plain' }),
             dataFormat: 'text/plain',
           }),
-          decode: async (data) => data.text(),
+          decode: async data => data.text(),
         };
       } else {
         const format = formats[0] ?? 'application/octet-stream';
@@ -486,7 +504,7 @@ function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<strin
             data: value instanceof Blob ? value : new Blob([value as BlobPart], { type: format }),
             dataFormat: format,
           }),
-          decode: async (data) => data.blob(),
+          decode: async data => data.blob(),
         };
       }
     }
@@ -589,7 +607,13 @@ function createMultiParentCollection<T>(
   const listeners = new Set<(snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void>();
   let snapshot: StoreCollectionState<TypedMaterializedRecord<T>> =
     validatedParents.length === 0
-      ? Object.freeze({ status: 'ready' as const, records: Object.freeze([]), hasMore: false as const, current: true as const, isLoadingMore: false as const })
+      ? Object.freeze({
+          status: 'ready' as const,
+          records: Object.freeze([]),
+          hasMore: false as const,
+          current: true as const,
+          isLoadingMore: false as const,
+        })
       : EMPTY_COLLECTION_STATE;
   let active = false;
   let seq = 0;
@@ -632,7 +656,8 @@ function createMultiParentCollection<T>(
           });
           if (page.status.code !== 200) throw new Error('Could not query child records.');
           for (const rec of page.records) {
-            const pCtx = rec.parentId && rec.contextId ? rec.contextId.slice(0, rec.contextId.lastIndexOf('/')) : undefined;
+            const pCtx =
+              rec.parentId && rec.contextId ? rec.contextId.slice(0, rec.contextId.lastIndexOf('/')) : undefined;
             if (!pCtx || !allowedParents.has(pCtx)) continue;
             const value = (await rec.data.json()) as T;
             collected.push({ record: rec as any, value });
@@ -673,17 +698,21 @@ function createMultiParentCollection<T>(
     try {
       const typed = moduleStore.native();
       const ac = new AbortController();
-      Promise.resolve((typed.records as any).subscribe(path, { signal: ac.signal }, () => {
-        void load(true);
-      })).then((sub: any) => {
-        const closeSub = () => {
-          ac.abort();
-          if (typeof sub === 'function') sub();
-          else if (typeof sub?.close === 'function') void Promise.resolve(sub.close()).catch(() => {});
-        };
-        if (!active || closed) closeSub();
-        else subCleanup = closeSub;
-      }).catch(() => {});
+      Promise.resolve(
+        (typed.records as any).subscribe(path, { signal: ac.signal }, () => {
+          void load(true);
+        }),
+      )
+        .then((sub: any) => {
+          const closeSub = () => {
+            ac.abort();
+            if (typeof sub === 'function') sub();
+            else if (typeof sub?.close === 'function') void Promise.resolve(sub.close()).catch(() => {});
+          };
+          if (!active || closed) closeSub();
+          else subCleanup = closeSub;
+        })
+        .catch(() => {});
     } catch {
       /* optional subscription */
     }
@@ -780,7 +809,14 @@ function createSingletonCollection<T>(
       if (call !== seq || closed) return snapshot;
       const error = err instanceof Error ? err : new Error(String(err ?? 'Could not load record.'));
       if (silent && snapshot.status === 'ready') return snapshot;
-      publish({ status: 'error', records: Object.freeze([]), hasMore: false, current: false, error, isLoadingMore: false });
+      publish({
+        status: 'error',
+        records: Object.freeze([]),
+        hasMore: false,
+        current: false,
+        error,
+        isLoadingMore: false,
+      });
       return snapshot;
     }
   };
@@ -834,23 +870,30 @@ function createSingletonCollection<T>(
         if (listeners.size === 0) active = false;
       };
     },
-    retain() { return this.subscribe(() => {}); },
-    async ready() { return snapshot.status === 'ready' ? (snapshot as any) : load(false); },
-    async retry() { await load(false); },
-    async refresh() { return load(false); },
+    retain() {
+      return this.subscribe(() => {});
+    },
+    async ready() {
+      return snapshot.status === 'ready' ? (snapshot as any) : load(false);
+    },
+    async retry() {
+      await load(false);
+    },
+    async refresh() {
+      return load(false);
+    },
     async loadMore() {},
-    async close() { closed = true; active = false; },
+    async close() {
+      closed = true;
+      active = false;
+    },
     create,
     patch,
     delete: del,
   };
 }
 
-function createSafeFilesApi(
-  getEnbox: () => any,
-  pool: BlobUrlPool,
-  manifest: AppManifest,
-): AppStoreApi['files'] {
+function createSafeFilesApi(getEnbox: () => any, pool: BlobUrlPool, manifest: AppManifest): AppStoreApi['files'] {
   const hasFilesPermission = manifest.bindings.some(b => b.module === FILES_PROTOCOL_URI);
   return {
     async acquire(ref: FileMediaRef): Promise<AcquiredFileMedia | undefined> {
@@ -885,7 +928,10 @@ function createSafeFilesApi(
       }
       if (!contentRecord) return undefined;
       const rawBlob: Blob = await contentRecord.data.blob();
-      const mimeType = (meta.mediaType || rawBlob.type || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+      const mimeType = (meta.mediaType || rawBlob.type || 'application/octet-stream')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
       const filename = meta.name?.trim() || `file-${ref.recordId.slice(0, 10)}`;
       const isInlineImage = isSafeInlineImageMime(mimeType);
       // Non-raster files (PDF, SVG, HTML, scripts, etc.) are forced to application/octet-stream so they can only be downloaded.
@@ -1007,7 +1053,9 @@ function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<string, Ty
         ): ObservedCollectionStore<TypedMaterializedRecord<T>> {
           const { descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');
           if (!descriptor.parentPath) throw new Error('This record does not have a parent.');
-          const normalizedIds = [...new Set(parentContextIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0))].sort();
+          const normalizedIds = [
+            ...new Set(parentContextIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)),
+          ].sort();
           const key = JSON.stringify([moduleUri, path, normalizedIds]);
           let cached = childrenCache.get(key);
           if (!cached) {
@@ -1266,10 +1314,7 @@ export async function openSourceLink(sourceId: string, urlText: string): Promise
 }
 
 /** React hook for reading a declared manifest data source reactively when connected. */
-export function useDataSource<T = unknown>(
-  id: string,
-  parameters: Record<string, string | number> = {},
-) {
+export function useDataSource<T = unknown>(id: string, parameters: Record<string, string | number> = {}) {
   const connection = useEnboxConnection();
   const key = JSON.stringify(parameters);
   const [result, setResult] = useState<SourceResult<T>>();

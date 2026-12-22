@@ -8,10 +8,7 @@ import {
   PcmResampler,
 } from '../apps/web/src/voice-pcm-stream';
 
-async function installMockMic(
-  page: Page,
-  options: { denyPermission?: boolean; emitVoice?: boolean } = {},
-) {
+async function installMockMic(page: Page, options: { denyPermission?: boolean; emitVoice?: boolean } = {}) {
   const { denyPermission = false, emitVoice = true } = options;
   await page.addInitScript(
     ({ deny, audible }) => {
@@ -218,7 +215,9 @@ async function setupVoiceFixture(
       const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
       if (history) {
         const [, id, kind] = history;
-        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+        return json({
+          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
+        });
       }
       return json({ error: `Unexpected endpoint ${path}` }, 500);
     },
@@ -234,7 +233,9 @@ async function setupVoiceFixture(
   return { records, requests };
 }
 
-test('ChatGPT-style voice dictation records with live waveform, inserts into composer, and sends normally', async ({ page }) => {
+test('ChatGPT-style voice dictation records with live waveform, inserts into composer, and sends normally', async ({
+  page,
+}) => {
   const mock = await setupVoiceFixture(page);
   await page.goto('/');
 
@@ -296,7 +297,9 @@ test('cancelling dictation via button or Escape stops mic tracks without calling
   expect(await page.evaluate(() => (window as any).__voiceTest.stoppedTracks.length)).toBe(2);
 });
 
-test('surfaces microphone permission denial clearly without losing draft and hides mic when speechReady is false', async ({ page }) => {
+test('surfaces microphone permission denial clearly without losing draft and hides mic when speechReady is false', async ({
+  page,
+}) => {
   await setupVoiceFixture(page, { denyPermission: true });
   await page.goto('/');
 
@@ -336,22 +339,16 @@ test('LiveSpeechTranscriber downsamples cleanly at 44.1/48kHz, self-corrects ear
   expect(total44).toBeLessThanOrEqual(7440);
 
   // Overlap deduplication removes boundary duplicates and stray partial periods
-  expect(
-    joinTranscriptParts(
-      'What is the weather in Miami.',
-      'in Miami today and tomorrow?',
-    ),
-  ).toBe('What is the weather in Miami today and tomorrow?');
+  expect(joinTranscriptParts('What is the weather in Miami.', 'in Miami today and tomorrow?')).toBe(
+    'What is the weather in Miami today and tomorrow?',
+  );
   expect(joinTranscriptParts('Hello world', 'how are you?')).toBe('Hello world how are you?');
 
   // LiveSpeechTranscriber keeps full audio from sample 0 (even after a brief 500ms breath pause!)
   // so an early garbled partial self-corrects completely instead of freezing a bad prefix.
   const partials: string[] = [];
   const calls: Array<{ durationMs: number; replace?: boolean }> = [];
-  const replies = [
-    'When the man',
-    "I'm going to Miami BitDevs tonight, what are some good topics?",
-  ];
+  const replies = ['When the man', "I'm going to Miami BitDevs tonight, what are some good topics?"];
   const streamer = new LiveSpeechTranscriber({
     chunkIntervalMs: 500,
     clausePauseMs: 300,
@@ -390,7 +387,9 @@ test('LiveSpeechTranscriber downsamples cleanly at 44.1/48kHz, self-corrects ear
   streamer.dispose();
 });
 
-test('streaming composer dictation populates the prompt live while speaking, restores draft on cancel, and auto-submits on pause', async ({ page }) => {
+test('streaming composer dictation populates the prompt live while speaking, restores draft on cancel, and auto-submits on pause', async ({
+  page,
+}) => {
   // Install PCM-streaming mock mic with controllable speaking/paused state
   await page.addInitScript(() => {
     const stoppedTracks: string[] = [];
@@ -526,10 +525,7 @@ test('streaming composer dictation populates the prompt live while speaking, res
       if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
       if (path === '/api/inference/transcribe') {
         sttCalls++;
-        const text =
-          sttCalls === 1
-            ? 'What is the weather'
-            : 'What is the weather in Miami today?';
+        const text = sttCalls === 1 ? 'What is the weather' : 'What is the weather in Miami today?';
         return json({
           text,
           model: 'mistralai/voxtral-mini-transcribe-3-0',
@@ -560,7 +556,9 @@ test('streaming composer dictation populates the prompt live while speaking, res
       const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
       if (history) {
         const [, id, kind] = history;
-        return json({ [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id) });
+        return json({
+          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
+        });
       }
       return json({ error: `Unexpected endpoint ${path}` }, 500);
     },

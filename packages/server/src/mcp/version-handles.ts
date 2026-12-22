@@ -46,11 +46,7 @@ function safeEqual(a: string, b: string): boolean {
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
-export function issueRecordVersionHandle(
-  secret: string,
-  binding: RecordVersionBinding,
-  dataCid: string,
-): string {
+export function issueRecordVersionHandle(secret: string, binding: RecordVersionBinding, dataCid: string): string {
   const encoded = Buffer.from(JSON.stringify({ c: dataCid }), 'utf8').toString('base64url');
   const mac = signPayload(secret, 'record-version-v1', binding as unknown as Record<string, unknown>, dataCid);
   return `${RECORD_PREFIX}${encoded}.${mac}`;
@@ -76,7 +72,12 @@ export function verifyRecordVersionHandle(
   } catch {
     return { ok: false };
   }
-  const expectedMac = signPayload(secret, 'record-version-v1', expectedBinding as unknown as Record<string, unknown>, dataCid);
+  const expectedMac = signPayload(
+    secret,
+    'record-version-v1',
+    expectedBinding as unknown as Record<string, unknown>,
+    dataCid,
+  );
   if (!safeEqual(mac, expectedMac)) return { ok: false };
   return { ok: true, dataCid };
 }
@@ -87,7 +88,12 @@ export function issueMemoryVersionHandle(
   revisionFingerprint: string,
 ): string {
   const encoded = Buffer.from(JSON.stringify({ r: revisionFingerprint }), 'utf8').toString('base64url');
-  const mac = signPayload(secret, 'memory-version-v1', binding as unknown as Record<string, unknown>, revisionFingerprint);
+  const mac = signPayload(
+    secret,
+    'memory-version-v1',
+    binding as unknown as Record<string, unknown>,
+    revisionFingerprint,
+  );
   return `${MEMORY_PREFIX}${encoded}.${mac}`;
 }
 
@@ -111,7 +117,12 @@ export function verifyMemoryVersionHandle(
   } catch {
     return { ok: false };
   }
-  const expectedMac = signPayload(secret, 'memory-version-v1', expectedBinding as unknown as Record<string, unknown>, revisionFingerprint);
+  const expectedMac = signPayload(
+    secret,
+    'memory-version-v1',
+    expectedBinding as unknown as Record<string, unknown>,
+    revisionFingerprint,
+  );
   if (!safeEqual(mac, expectedMac)) return { ok: false };
   return { ok: true, revisionFingerprint };
 }

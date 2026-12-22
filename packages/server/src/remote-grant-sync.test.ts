@@ -20,22 +20,22 @@ import { BrowserDataClient } from '@briand/web/enbox-client';
 const GOALS_BUNDLE = PROTOCOL_CATALOG.find(bundle => bundle.id === 'goals')!;
 const GOALS_URI = GOALS_BUNDLE.definition.module;
 
-function makeBrowserAuthStub(params: {
-  agent: EnboxPlatformAgent;
-  ownerDid: string;
-  delegateDid: string;
-}) {
+function makeBrowserAuthStub(params: { agent: EnboxPlatformAgent; ownerDid: string; delegateDid: string }) {
   return {
     agent: params.agent,
     session: { did: params.ownerDid, delegateDid: params.delegateDid, agent: params.agent },
     restoreSession: async () => ({
-      did         : params.ownerDid,
-      delegateDid : params.delegateDid,
-      agent       : params.agent,
+      did: params.ownerDid,
+      delegateDid: params.delegateDid,
+      agent: params.agent,
     }),
     getConnectionStatus: async () => ({ state: 'active' as const, expiresAt: '2099-01-01T00:00:00.000Z' }),
-    connect: async () => { throw new Error('Unexpected interactive connect'); },
-    refresh: async () => { throw new Error('Unexpected interactive refresh'); },
+    connect: async () => {
+      throw new Error('Unexpected interactive connect');
+    },
+    refresh: async () => {
+      throw new Error('Unexpected interactive refresh');
+    },
     disconnect: async () => {},
   };
 }
@@ -46,32 +46,33 @@ async function setupHarnessPair() {
   const deviceADir = await mkdtemp(join(tmpdir(), 'enbox-grant-sync-deva-'));
 
   const ownerHarness = await PlatformAgentTestHarness.setup({
-    agentClass       : EnboxUserAgent,
-    agentStores      : 'memory',
-    testDataLocation : ownerDir,
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: ownerDir,
   });
   const deviceBHarness = await PlatformAgentTestHarness.setup({
-    agentClass       : EnboxUserAgent,
-    agentStores      : 'memory',
-    testDataLocation : deviceBDir,
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: deviceBDir,
   });
   const deviceAHarness = await PlatformAgentTestHarness.setup({
-    agentClass       : EnboxUserAgent,
-    agentStores      : 'memory',
-    testDataLocation : deviceADir,
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: deviceADir,
   });
 
   const rpc = mock.method(
     EnboxRpcClient.prototype,
     'sendDwnRequest',
     async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) => {
-      const dataStream = request.data === undefined
-        ? undefined
-        : request.data instanceof Readable
-          ? (Readable.toWeb(request.data) as ReadableStream<Uint8Array>)
-          : request.data instanceof ReadableStream
-            ? request.data
-            : new Response(request.data).body!;
+      const dataStream =
+        request.data === undefined
+          ? undefined
+          : request.data instanceof Readable
+            ? (Readable.toWeb(request.data) as ReadableStream<Uint8Array>)
+            : request.data instanceof ReadableStream
+              ? request.data
+              : new Response(request.data).body!;
       return ownerHarness.dwn.processMessage(request.targetDid, request.message, { dataStream });
     },
   );
@@ -81,9 +82,9 @@ async function setupHarnessPair() {
   await deviceAHarness.createAgentDid({ publish: false });
 
   const ownerIdentity = await ownerHarness.createIdentity({
-    name        : 'Sync test owner',
-    publish     : false,
-    testDwnUrls : ['https://dwn.grant-sync.test'],
+    name: 'Sync test owner',
+    publish: false,
+    testDwnUrls: ['https://dwn.grant-sync.test'],
   });
   const ownerDid = ownerIdentity.did.uri;
 
@@ -129,57 +130,58 @@ test('syncRemoteGrants adopts owner-minted encrypted grants without another wall
     await ownerEnbox.modules.ensureReady({ application: ownerBaseApp });
 
     const createdGoal = await ownerEnbox.using(goalsTyped).records.create('goal', {
-      from : ownerDid,
-      data : { name: 'Secret Sanctuary Goal', state: 'active' },
+      from: ownerDid,
+      data: { name: 'Secret Sanctuary Goal', state: 'active' },
     });
     assert.ok(createdGoal.encryption, 'Owner goal record must be encrypted at rest');
 
     // Device B initially connects with only base modules (Assistant + Profile, NO Goals).
     const baseManifest = defineApplicationManifest({
-      modules: [
-        ...AssistantApplication.modules,
-        { module: ProfileModule, permissions: ['read', 'write'] },
-      ],
+      modules: [...AssistantApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
     });
     const baseApproval = await executeConnectApproval({
-      agent                   : ownerHarness.agent,
-      providerDid             : ownerDid,
-      transport               : 'postMessage',
-      verifiedRequesterOrigin : 'https://briand.app',
-      request                 : {
-        appName            : 'Briand',
-        permissionRequests : normalizeModuleRequests(getApplicationModuleRequests(baseManifest)),
+      agent: ownerHarness.agent,
+      providerDid: ownerDid,
+      transport: 'postMessage',
+      verifiedRequesterOrigin: 'https://briand.app',
+      request: {
+        appName: 'Briand',
+        permissionRequests: normalizeModuleRequests(getApplicationModuleRequests(baseManifest)),
       },
     });
     await deviceBHarness.agent.identity.import({
       portableIdentity: {
-        portableDid : baseApproval.delegatePortableDid!,
-        metadata    : {
-          connectedDid : ownerDid,
-          name         : 'Default',
-          uri          : baseApproval.delegatePortableDid!.uri,
-          tenant       : deviceBHarness.agent.agentDid.uri,
+        portableDid: baseApproval.delegatePortableDid!,
+        metadata: {
+          connectedDid: ownerDid,
+          name: 'Default',
+          uri: baseApproval.delegatePortableDid!.uri,
+          tenant: deviceBHarness.agent.agentDid.uri,
         },
       },
     });
     await processConnectedGrants({
-      agent          : deviceBHarness.agent as EnboxUserAgent,
-      connectedDid   : ownerDid,
-      delegateDid    : baseApproval.delegateDid,
-      grants         : baseApproval.delegateGrants!,
+      agent: deviceBHarness.agent as EnboxUserAgent,
+      connectedDid: ownerDid,
+      delegateDid: baseApproval.delegateDid,
+      grants: baseApproval.delegateGrants!,
     });
 
     const client = new BrowserDataClient({
-      createAuth: async () => makeBrowserAuthStub({
-        agent       : deviceBHarness.agent,
-        ownerDid,
-        delegateDid : baseApproval.delegateDid,
-      }) as any,
+      createAuth: async () =>
+        makeBrowserAuthStub({
+          agent: deviceBHarness.agent,
+          ownerDid,
+          delegateDid: baseApproval.delegateDid,
+        }) as any,
     });
     await client.initialize();
 
     assert.equal(await client.isAuthorized(GOALS_URI, 'read'), false);
-    assert.equal((await client.approvedBundles()).some(b => b.definition.module === GOALS_URI), false);
+    assert.equal(
+      (await client.approvedBundles()).some(b => b.definition.module === GOALS_URI),
+      false,
+    );
 
     // Wallet cross-device approval (inheritance / fan-out) mints Goals grants + wrappedGrantKeys
     // directly on the owner DWN for Device B's delegateDid without touching Device B directly.
@@ -187,14 +189,14 @@ test('syncRemoteGrants adopts owner-minted encrypted grants without another wall
       modules: [{ module: goalsTyped, permissions: ['read', 'write', 'delete'] }],
     });
     await executeConnectApproval({
-      agent                   : ownerHarness.agent,
-      providerDid             : ownerDid,
-      transport               : 'postMessage',
-      verifiedRequesterOrigin : 'https://briand.app',
-      request                 : {
-        appName            : 'Briand',
-        delegateDid        : baseApproval.delegateDid,
-        permissionRequests : normalizeModuleRequests(getApplicationModuleRequests(goalsManifest)),
+      agent: ownerHarness.agent,
+      providerDid: ownerDid,
+      transport: 'postMessage',
+      verifiedRequesterOrigin: 'https://briand.app',
+      request: {
+        appName: 'Briand',
+        delegateDid: baseApproval.delegateDid,
+        permissionRequests: normalizeModuleRequests(getApplicationModuleRequests(goalsManifest)),
       },
     });
 
@@ -223,17 +225,21 @@ test('syncRemoteGrants adopts owner-minted encrypted grants without another wall
 
     // Device B writes a new encrypted goal record back to Owner's DWN.
     const written = await deviceBEnbox.using(goalsTyped).records.create('goal', {
-      from : ownerDid,
-      data : { name: 'Cross-Device Verified', state: 'planned' },
+      from: ownerDid,
+      data: { name: 'Cross-Device Verified', state: 'planned' },
     });
     assert.ok(written.encryption, 'Delegate goal write must also be encrypted');
 
     const ownerRead = await ownerEnbox.using(goalsTyped).records.query('goal', { from: ownerDid });
-    const ownerNames = await Promise.all(ownerRead.records.map(async r => ((await r.value()) as { name?: string }).name));
+    const ownerNames = await Promise.all(
+      ownerRead.records.map(async r => ((await r.value()) as { name?: string }).name),
+    );
     assert.ok(ownerNames.includes('Cross-Device Verified'));
 
     // Sealing for background worker now includes the newly adopted Goals collection.
-    const machineJwk = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ format: 'jwk' }) as JsonWebKey;
+    const machineJwk = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({
+      format: 'jwk',
+    }) as JsonWebKey;
     const sealed = await client.sealWorkspaceSession('machine-1', machineJwk, 1);
     assert.ok(sealed.allowedProtocols.includes(GOALS_URI));
 
@@ -262,8 +268,8 @@ test('revoking one device delegate preserves encrypted access on sibling device'
     });
     await ownerEnbox.modules.ensureReady({ application: fullApp });
     await ownerEnbox.using(goalsTyped).records.create('goal', {
-      from : ownerDid,
-      data : { name: 'Shared Sanctuary', state: 'active' },
+      from: ownerDid,
+      data: { name: 'Shared Sanctuary', state: 'active' },
     });
 
     const goalsOnlyApp = defineApplicationManifest({
@@ -272,68 +278,83 @@ test('revoking one device delegate preserves encrypted access on sibling device'
 
     // Connect Device A with Assistant + Profile, then fan-out Goals to Device A before initialize().
     const devABase = await executeConnectApproval({
-      agent                   : ownerHarness.agent,
-      providerDid             : ownerDid,
-      transport               : 'postMessage',
-      verifiedRequesterOrigin : 'https://briand.app',
-      request                 : {
-        appName            : 'Briand',
-        permissionRequests : normalizeModuleRequests(getApplicationModuleRequests(defineApplicationManifest({
-          modules: [...AssistantApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
-        }))),
+      agent: ownerHarness.agent,
+      providerDid: ownerDid,
+      transport: 'postMessage',
+      verifiedRequesterOrigin: 'https://briand.app',
+      request: {
+        appName: 'Briand',
+        permissionRequests: normalizeModuleRequests(
+          getApplicationModuleRequests(
+            defineApplicationManifest({
+              modules: [...AssistantApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
+            }),
+          ),
+        ),
       },
     });
     await executeConnectApproval({
-      agent                   : ownerHarness.agent,
-      providerDid             : ownerDid,
-      transport               : 'postMessage',
-      verifiedRequesterOrigin : 'https://briand.app',
-      request                 : {
-        appName            : 'Briand',
-        delegateDid        : devABase.delegateDid,
-        permissionRequests : normalizeModuleRequests(getApplicationModuleRequests(goalsOnlyApp)),
+      agent: ownerHarness.agent,
+      providerDid: ownerDid,
+      transport: 'postMessage',
+      verifiedRequesterOrigin: 'https://briand.app',
+      request: {
+        appName: 'Briand',
+        delegateDid: devABase.delegateDid,
+        permissionRequests: normalizeModuleRequests(getApplicationModuleRequests(goalsOnlyApp)),
       },
     });
     await deviceAHarness.agent.identity.import({
       portableIdentity: {
-        portableDid : devABase.delegatePortableDid!,
-        metadata    : { connectedDid: ownerDid, name: 'Device A', uri: devABase.delegatePortableDid!.uri, tenant: deviceAHarness.agent.agentDid.uri },
+        portableDid: devABase.delegatePortableDid!,
+        metadata: {
+          connectedDid: ownerDid,
+          name: 'Device A',
+          uri: devABase.delegatePortableDid!.uri,
+          tenant: deviceAHarness.agent.agentDid.uri,
+        },
       },
     });
     await processConnectedGrants({
-      agent        : deviceAHarness.agent as EnboxUserAgent,
-      connectedDid : ownerDid,
-      delegateDid  : devABase.delegateDid,
-      grants       : devABase.delegateGrants!,
+      agent: deviceAHarness.agent as EnboxUserAgent,
+      connectedDid: ownerDid,
+      delegateDid: devABase.delegateDid,
+      grants: devABase.delegateGrants!,
     });
 
     // Connect Device B with full access (simulating the primary device).
     const devBApproval = await executeConnectApproval({
-      agent                   : ownerHarness.agent,
-      providerDid             : ownerDid,
-      transport               : 'postMessage',
-      verifiedRequesterOrigin : 'https://briand.app',
-      request                 : {
-        appName            : 'Briand',
-        permissionRequests : normalizeModuleRequests(getApplicationModuleRequests(fullApp)),
+      agent: ownerHarness.agent,
+      providerDid: ownerDid,
+      transport: 'postMessage',
+      verifiedRequesterOrigin: 'https://briand.app',
+      request: {
+        appName: 'Briand',
+        permissionRequests: normalizeModuleRequests(getApplicationModuleRequests(fullApp)),
       },
     });
     await deviceBHarness.agent.identity.import({
       portableIdentity: {
-        portableDid : devBApproval.delegatePortableDid!,
-        metadata    : { connectedDid: ownerDid, name: 'Device B', uri: devBApproval.delegatePortableDid!.uri, tenant: deviceBHarness.agent.agentDid.uri },
+        portableDid: devBApproval.delegatePortableDid!,
+        metadata: {
+          connectedDid: ownerDid,
+          name: 'Device B',
+          uri: devBApproval.delegatePortableDid!.uri,
+          tenant: deviceBHarness.agent.agentDid.uri,
+        },
       },
     });
     await processConnectedGrants({
-      agent        : deviceBHarness.agent as EnboxUserAgent,
-      connectedDid : ownerDid,
-      delegateDid  : devBApproval.delegateDid,
-      grants       : devBApproval.delegateGrants!,
+      agent: deviceBHarness.agent as EnboxUserAgent,
+      connectedDid: ownerDid,
+      delegateDid: devBApproval.delegateDid,
+      grants: devBApproval.delegateGrants!,
     });
 
     // initialize() automatically runs syncRemoteGrants and adopts Goals without another call.
     const clientA = new BrowserDataClient({
-      createAuth: async () => makeBrowserAuthStub({ agent: deviceAHarness.agent, ownerDid, delegateDid: devABase.delegateDid }) as any,
+      createAuth: async () =>
+        makeBrowserAuthStub({ agent: deviceAHarness.agent, ownerDid, delegateDid: devABase.delegateDid }) as any,
     });
     await clientA.initialize();
     assert.equal(await clientA.isAuthorized(GOALS_URI, 'read'), true);
@@ -341,17 +362,17 @@ test('revoking one device delegate preserves encrypted access on sibling device'
 
     // Owner revokes Device B's Goals grants only.
     const devBGrants = await ownerHarness.agent.permissions.fetchGrants({
-      author  : ownerDid,
-      target  : ownerDid,
-      grantee : devBApproval.delegateDid,
-      module  : GOALS_URI,
+      author: ownerDid,
+      target: ownerDid,
+      grantee: devBApproval.delegateDid,
+      module: GOALS_URI,
     });
     assert.ok(devBGrants.length > 0);
     for (const { grant } of devBGrants) {
       const revocation = await ownerHarness.agent.permissions.createRevocation({
-        author : ownerDid,
+        author: ownerDid,
         grant,
-        store  : true,
+        store: true,
       });
       await ownerHarness.dwn.processMessage(ownerDid, revocation.message, {
         dataStream: DataStream.fromBytes(Uint8Array.from(Buffer.from(revocation.message.encodedData, 'base64url'))),
@@ -360,15 +381,18 @@ test('revoking one device delegate preserves encrypted access on sibling device'
 
     // Device B no longer sees active Goals grants on remote DWN.
     const remainingRemoteB = await deviceBHarness.agent.permissions.fetchGrants({
-      author       : devBApproval.delegateDid,
-      target       : ownerDid,
-      grantee      : devBApproval.delegateDid,
-      grantor      : ownerDid,
-      remote       : true,
-      activeOnly   : true,
-      checkRevoked : true,
+      author: devBApproval.delegateDid,
+      target: ownerDid,
+      grantee: devBApproval.delegateDid,
+      grantor: ownerDid,
+      remote: true,
+      activeOnly: true,
+      checkRevoked: true,
     });
-    assert.equal(remainingRemoteB.some(g => 'module' in g.grant.scope && g.grant.scope.module === GOALS_URI), false);
+    assert.equal(
+      remainingRemoteB.some(g => 'module' in g.grant.scope && g.grant.scope.module === GOALS_URI),
+      false,
+    );
 
     // Sibling Device A still queries & decrypts Owner's encrypted Goals record unaffected.
     const enboxA = await clientA.access(ownerDid);

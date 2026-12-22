@@ -5,7 +5,8 @@ import { isRecord } from './record-schema';
 const MAX_SUMMARY_CHARS = 1_200;
 const MAX_FIELD_VALUE_CHARS = 280;
 const MAX_FIELDS = 28;
-const SKIP_KEY_RE = /^(?:id|recordId|contentRecordId|contextId|parentContextId|dataCid|sha256|moduleUri|modulePath|schemaVersion|etag)$/i;
+const SKIP_KEY_RE =
+  /^(?:id|recordId|contentRecordId|contextId|parentContextId|dataCid|sha256|moduleUri|modulePath|schemaVersion|etag)$/i;
 const DATA_URL_RE = /^data:[^;,]+[;,]/i;
 const LONG_BLOB_RE = /^[A-Za-z0-9+/=_-]{96,}$/;
 

@@ -85,23 +85,35 @@ test('PR2: 5 assistant-only examples produce zero proposals across Stop, PreComp
     };
     const store = new InMemoryHookStateStore();
     for (const [idx, msg] of examples.entries()) {
-      await runLifecycleHook(mockMcp, {
-        event: 'Stop',
-        sessionId: `s-${idx}`,
-        lastAssistantMessage: msg,
-      }, { stateStore: store });
+      await runLifecycleHook(
+        mockMcp,
+        {
+          event: 'Stop',
+          sessionId: `s-${idx}`,
+          lastAssistantMessage: msg,
+        },
+        { stateStore: store },
+      );
       const file = join(tmp, `t-${idx}.jsonl`);
       writeFileSync(file, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: msg } }) + '\n');
-      await runLifecycleHook(mockMcp, {
-        event: 'PreCompact',
-        sessionId: `pc-${idx}`,
-        transcriptPath: file,
-      }, { stateStore: store });
-      await runLifecycleHook(mockMcp, {
-        event: 'SessionEnd',
-        sessionId: `se-${idx}`,
-        transcriptPath: file,
-      }, { stateStore: store });
+      await runLifecycleHook(
+        mockMcp,
+        {
+          event: 'PreCompact',
+          sessionId: `pc-${idx}`,
+          transcriptPath: file,
+        },
+        { stateStore: store },
+      );
+      await runLifecycleHook(
+        mockMcp,
+        {
+          event: 'SessionEnd',
+          sessionId: `se-${idx}`,
+          transcriptPath: file,
+        },
+        { stateStore: store },
+      );
     }
     assert.equal(proposeCalls, 0);
   } finally {
@@ -145,9 +157,13 @@ test('PR2: 40-item delivery interrupted after first 20 regroups cleanly with PR 
     };
     writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
     const transcriptPath = join(tmp, 'session-40.jsonl');
-    const lines = Array.from({ length: 40 }, (_, i) =>
-      JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Keep invariant rule #${i + 1} documented in repo.` } }),
-    ).join('\n') + '\n';
+    const lines =
+      Array.from({ length: 40 }, (_, i) =>
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: `Decision: Keep invariant rule #${i + 1} documented in repo.` },
+        }),
+      ).join('\n') + '\n';
     writeFileSync(transcriptPath, lines);
 
     // First attempt: allow batch 1 (20 items) to commit on server, fail batch 2 before sending!
@@ -188,9 +204,14 @@ test('PR2: marketplace manifest, plugin metadata, icon asset, and packed npm tar
     name: string;
     plugins: Array<{ name: string; source: string }>;
   };
-  assert.equal(marketplace.plugins.some(p => p.name === 'briand' && p.source === './plugins/claude-code'), true);
+  assert.equal(
+    marketplace.plugins.some(p => p.name === 'briand' && p.source === './plugins/claude-code'),
+    true,
+  );
 
-  const pluginJson = JSON.parse(readFileSync(join(REPO_ROOT, 'plugins/claude-code/.claude-plugin/plugin.json'), 'utf8')) as {
+  const pluginJson = JSON.parse(
+    readFileSync(join(REPO_ROOT, 'plugins/claude-code/.claude-plugin/plugin.json'), 'utf8'),
+  ) as {
     name: string;
     author: { name: string };
     icon: string;
@@ -357,8 +378,10 @@ test('PR2 Finding #8: server runLifecycleHook removes 60-marker pre-dedup cap, f
 
     // 3. Interrupted batch 2 checkpoints offset strictly after line 20 so retry delivers remaining 25 with zero loss/duplicates
     const t45 = join(tmp, 't45.jsonl');
-    const lines45 = Array.from({ length: 45 }, (_, i) =>
-      `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Checkpointed line #${i + 1}.` } })}\n`,
+    const lines45 = Array.from(
+      { length: 45 },
+      (_, i) =>
+        `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Decision: Checkpointed line #${i + 1}.` } })}\n`,
     );
     writeFileSync(t45, lines45.join(''));
     const offsetAfter20 = Buffer.byteLength(lines45.slice(0, 20).join(''), 'utf8');
@@ -407,13 +430,16 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
   try {
     const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
     const makeMcpFetch = (mcp: MemoryMcpServer) => async (_url: string, init?: RequestInit) => {
-      const rpc = JSON.parse(String(init?.body ?? '{}')) as { id?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+      const rpc = JSON.parse(String(init?.body ?? '{}')) as {
+        id?: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
       try {
         const out = await mcp.callTool(rpc.params?.name ?? '', rpc.params?.arguments ?? {});
-        return new Response(
-          JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: out } }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: out } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       } catch (err) {
         const e = err as { code?: string; message?: string };
         return new Response(
@@ -469,8 +495,14 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
       tA,
       [
         JSON.stringify({ type: 'user', message: { role: 'user', content: 'Decision: Disallowed decision item one.' } }),
-        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Prefer dark theme in editor.' } }),
-        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Prefer concise terminal diffs.' } }),
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: 'Preference: Prefer dark theme in editor.' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: 'Preference: Prefer concise terminal diffs.' },
+        }),
       ].join('\n') + '\n',
     );
     let fetchCallsA = 0;
@@ -489,7 +521,10 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
     const statusA = pluginMod.computeStatus(dirA);
     assert.equal(statusA.pendingProposalCount, 0);
     assert.equal(statusA.rejectedProposalCount, 1);
-    const sessionsA = JSON.parse(readFileSync(join(dirA, 'hook-sessions.json'), 'utf8')) as Record<string, { rejectedProposals: Array<{ reason: string }> }>;
+    const sessionsA = JSON.parse(readFileSync(join(dirA, 'hook-sessions.json'), 'utf8')) as Record<
+      string,
+      { rejectedProposals: Array<{ reason: string }> }
+    >;
     assert.equal(Object.values(sessionsA)[0].rejectedProposals[0].reason, 'FORBIDDEN_SCOPE');
 
     const callsBeforeFlushA = fetchCallsA;
@@ -530,15 +565,26 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
     });
     const dirB = join(tmp, 'b');
     mkdirSync(dirB, { recursive: true, mode: 0o700 });
-    const authB = { ...authA, clientId: entryAll.clientId, connectorEntryId: entryAll.entryId, grantGeneration: entryAll.grantGeneration };
+    const authB = {
+      ...authA,
+      clientId: entryAll.clientId,
+      connectorEntryId: entryAll.entryId,
+      grantGeneration: entryAll.grantGeneration,
+    };
     writeFileSync(join(dirB, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
     writeFileSync(join(dirB, 'auth.json'), JSON.stringify(authB), { mode: 0o600 });
     const tB = join(tmp, 'tB.jsonl');
     writeFileSync(
       tB,
       [
-        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Contains BAD_POLICY_TEXT marker.' } }),
-        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Keep clean spacing in tables.' } }),
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: 'Preference: Contains BAD_POLICY_TEXT marker.' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: 'Preference: Keep clean spacing in tables.' },
+        }),
         JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Use monospace logs in CI.' } }),
       ].join('\n') + '\n',
     );
@@ -558,7 +604,10 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
     assert.equal(statusB.pendingProposalCount, 0);
     assert.equal(statusB.rejectedProposalCount, 1);
     assert.match(statusB.nextStep, /refused by policy/i);
-    const sessionsB = JSON.parse(readFileSync(join(dirB, 'hook-sessions.json'), 'utf8')) as Record<string, { rejectedProposals: Array<{ reason: string; content: string }> }>;
+    const sessionsB = JSON.parse(readFileSync(join(dirB, 'hook-sessions.json'), 'utf8')) as Record<
+      string,
+      { rejectedProposals: Array<{ reason: string; content: string }> }
+    >;
     assert.equal(Object.values(sessionsB)[0].rejectedProposals[0].reason, 'JEV_BLOCKED');
     assert.equal(Object.values(sessionsB)[0].rejectedProposals[0].content, '[redacted]');
 
@@ -573,7 +622,13 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
       writeFileSync(join(dirC, 'config.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
       writeFileSync(join(dirC, 'auth.json'), JSON.stringify(authB), { mode: 0o600 });
       const tC = join(tmp, `tC-${code}.jsonl`);
-      writeFileSync(tC, JSON.stringify({ type: 'user', message: { role: 'user', content: 'Preference: Keep pending during outage.' } }) + '\n');
+      writeFileSync(
+        tC,
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: 'Preference: Keep pending during outage.' },
+        }) + '\n',
+      );
       const resC = await pluginMod.runHookFromPayload(
         'PreCompact',
         { session_id: `rr1-c-${code}`, transcript_path: tC },
@@ -588,7 +643,9 @@ test('PR2 re-review Finding #1: plugin isolates FORBIDDEN_SCOPE (memory kind) an
                 id: '1',
                 result: {
                   isError: true,
-                  content: [{ type: 'text', text: code === 'REVOKED' ? 'Reconnect this tool.' : 'Safety unavailable.' }],
+                  content: [
+                    { type: 'text', text: code === 'REVOKED' ? 'Reconnect this tool.' : 'Safety unavailable.' },
+                  ],
                   structuredContent: { error: code },
                 },
               }),
@@ -660,12 +717,18 @@ test('PR2 re-review Finding #2: server adapter derives batch key from slice item
     };
 
     // (a) 40 preference markers inside ONE JSONL user line
-    const oneLineContent = Array.from({ length: 40 }, (_, i) => `Preference: One-line preference item #${i + 1}.`).join('\n');
-    await runScenario('one-line', [`${JSON.stringify({ type: 'user', message: { role: 'user', content: oneLineContent } })}\n`]);
+    const oneLineContent = Array.from({ length: 40 }, (_, i) => `Preference: One-line preference item #${i + 1}.`).join(
+      '\n',
+    );
+    await runScenario('one-line', [
+      `${JSON.stringify({ type: 'user', message: { role: 'user', content: oneLineContent } })}\n`,
+    ]);
 
     // (b) 40 separate JSONL lines with a fixed eventId
-    const manyLines = Array.from({ length: 40 }, (_, i) =>
-      `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Preference: Separate-line preference item #${i + 1}.` } })}\n`,
+    const manyLines = Array.from(
+      { length: 40 },
+      (_, i) =>
+        `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Preference: Separate-line preference item #${i + 1}.` } })}\n`,
     );
     await runScenario('fixed-event', manyLines, 'fixed-evt-1');
 
@@ -695,7 +758,15 @@ test('SessionStart injects [PROFILE] and [COLLECTIONS] inside data-only envelope
   const sessionRes = await runLifecycleHook(
     mockMcp,
     { event: 'SessionStart', sessionId: 'sess-prof-1', prompt: 'Hello' },
-    { stateStore: store, cacheScope: { ownerDid: 'did:dht:hook-owner-123', connectorEntryId: 'c1', grantGeneration: 1, workspacePath: '/tmp/ws' } },
+    {
+      stateStore: store,
+      cacheScope: {
+        ownerDid: 'did:dht:hook-owner-123',
+        connectorEntryId: 'c1',
+        grantGeneration: 1,
+        workspacePath: '/tmp/ws',
+      },
+    },
   );
   assert.ok(sessionRes.injectedContext);
   assert.match(sessionRes.injectedContext, /authority="data-only"/);
@@ -705,7 +776,15 @@ test('SessionStart injects [PROFILE] and [COLLECTIONS] inside data-only envelope
   const promptRes = await runLifecycleHook(
     mockMcp,
     { event: 'UserPromptSubmit', sessionId: 'sess-prof-1', prompt: 'Hello' },
-    { stateStore: store, cacheScope: { ownerDid: 'did:dht:hook-owner-123', connectorEntryId: 'c1', grantGeneration: 1, workspacePath: '/tmp/ws' } },
+    {
+      stateStore: store,
+      cacheScope: {
+        ownerDid: 'did:dht:hook-owner-123',
+        connectorEntryId: 'c1',
+        grantGeneration: 1,
+        workspacePath: '/tmp/ws',
+      },
+    },
   );
   assert.equal(promptRes.injectedContext, undefined);
 });

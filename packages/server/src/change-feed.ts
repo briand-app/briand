@@ -2,14 +2,15 @@ import type { Response } from 'express';
 
 /** What changed for an account: jobs, the connector queue, reviews, save receipts, apps, imported directory or routines. */
 export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps' | 'directory' | 'routines';
-export const CHANGE_TOPICS: readonly ChangeTopic[] = ['jobs', 'connectors', 'reviews', 'receipts', 'apps', 'directory', 'routines'];
 
 /** Owner-scoped change listeners a store calls after it writes, naming what changed when it can (a job ID). */
 export class OwnerChangeListeners {
   private readonly listeners = new Set<(owner: string, key?: string) => void>();
   add(listener: (owner: string, key?: string) => void): () => void {
     this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
+    return () => {
+      this.listeners.delete(listener);
+    };
   }
   emit(owner: string, key?: string): void {
     for (const listener of this.listeners) listener(owner, key);
@@ -29,7 +30,11 @@ const MAX_STREAMS = 2_000;
 /** A tab that stops reading is dropped rather than buffered without limit. */
 const MAX_BUFFERED_BYTES = 256 * 1024;
 
-interface Stream { owner: string; res: Response; heartbeat: ReturnType<typeof setInterval> }
+interface Stream {
+  owner: string;
+  res: Response;
+  heartbeat: ReturnType<typeof setInterval>;
+}
 
 /**
  * Pushes an account's changes to its open browser tabs, so nothing polls. Events carry the
@@ -56,7 +61,7 @@ export class ChangeFeed {
       queueMicrotask(() => this.flush(owner));
     }
     let keys = topics.get(topic);
-    if (!keys) topics.set(topic, keys = new Set());
+    if (!keys) topics.set(topic, (keys = new Set()));
     if (key) keys.add(key);
   }
 
@@ -75,12 +80,17 @@ export class ChangeFeed {
       heartbeat: setInterval(() => {
         this.write(stream, ': ping\n\n');
         if (++beats % REAUTHORIZE_EVERY_BEATS === 0) {
-          void stillAuthorized().then(ok => { if (!ok) res.end(); }, () => res.end());
+          void stillAuthorized().then(
+            ok => {
+              if (!ok) res.end();
+            },
+            () => res.end(),
+          );
         }
       }, HEARTBEAT_MS),
     };
     let owned = this.streams.get(owner);
-    if (!owned) this.streams.set(owner, owned = new Set());
+    if (!owned) this.streams.set(owner, (owned = new Set()));
     if (owned.size >= MAX_STREAMS_PER_OWNER) owned.values().next().value?.res.end();
     owned.add(stream);
     this.count++;
@@ -103,7 +113,11 @@ export class ChangeFeed {
     if (!topics || !streams) return;
     for (const [topic, keys] of topics) {
       let detail: Record<string, unknown> | undefined;
-      try { detail = this.details[topic]?.(owner, [...keys]); } catch { detail = undefined; }
+      try {
+        detail = this.details[topic]?.(owner, [...keys]);
+      } catch {
+        detail = undefined;
+      }
       let frame = `event: change\ndata: ${JSON.stringify({ ...detail, topic })}\n\n`;
       if (frame.length > MAX_EVENT_BYTES) frame = `event: change\ndata: ${JSON.stringify({ topic })}\n\n`;
       for (const stream of streams) this.write(stream, frame);
@@ -112,7 +126,10 @@ export class ChangeFeed {
 
   private write(stream: Stream, frame: string): void {
     if (stream.res.writableEnded) return;
-    if (stream.res.writableLength > MAX_BUFFERED_BYTES) { stream.res.end(); return; }
+    if (stream.res.writableLength > MAX_BUFFERED_BYTES) {
+      stream.res.end();
+      return;
+    }
     stream.res.write(frame);
   }
 

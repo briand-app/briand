@@ -13,14 +13,28 @@ const server = createServer(async (request, response) => {
   try {
     const { pathname } = new URL(request.url, 'http://localhost');
     const file = resolve(root, '.' + pathname + (pathname.endsWith('/') ? 'index.html' : ''));
-    if (!file.startsWith(root + '/')) { response.writeHead(404).end(); return; }
+    if (!file.startsWith(root + '/')) {
+      response.writeHead(404).end();
+      return;
+    }
     for (const line of headers.split('\n').slice(1)) {
       const colon = line.indexOf(':');
       if (colon > 0) response.setHeader(line.slice(0, colon).trim(), line.slice(colon + 1).trim());
     }
-    response.setHeader('Content-Type', file.endsWith('.js') ? 'application/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.json') ? 'application/json' : 'text/html');
+    response.setHeader(
+      'Content-Type',
+      file.endsWith('.js')
+        ? 'application/javascript'
+        : file.endsWith('.css')
+          ? 'text/css'
+          : file.endsWith('.json')
+            ? 'application/json'
+            : 'text/html',
+    );
     response.end(sampleRecords && pathname === '/fixtures.json' ? JSON.stringify(sampleRecords) : await readFile(file));
-  } catch { response.writeHead(404).end(); }
+  } catch {
+    response.writeHead(404).end();
+  }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const browser = await chromium.launch({ headless: true });
@@ -31,9 +45,14 @@ async function openApp() {
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${server.address().port}/?demo=1`);
   const app = page.locator('#app');
-  try { await app.locator('h1,h2,main').first().waitFor({ timeout: 15000 }); }
-  catch (error) {
-    console.error({ status: await page.locator('#runtime-status').innerText(), frameText: await app.innerText(), errors });
+  try {
+    await app.locator('h1,h2,main').first().waitFor({ timeout: 15000 });
+  } catch (error) {
+    console.error({
+      status: await page.locator('#runtime-status').innerText(),
+      frameText: await app.innerText(),
+      errors,
+    });
     throw error;
   }
   return { page, app };
@@ -49,20 +68,45 @@ const today = new Date();
 const dateOffset = days => new Date(today.valueOf() + days * 86400000).toISOString().slice(0, 10);
 function goalAndBookmarkRecords(changed) {
   const timestamp = dateOffset(-1) + 'T12:00:00Z';
-  const row = (id, data, parent) => ({ id, data, dataCid: 'synthetic', createdAt: timestamp, updatedAt: timestamp,
-    contextId: parent ? `${parent}/${id}` : id, ...(parent ? { parentContextId: parent } : {}) });
+  const row = (id, data, parent) => ({
+    id,
+    data,
+    dataCid: 'synthetic',
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    contextId: parent ? `${parent}/${id}` : id,
+    ...(parent ? { parentContextId: parent } : {}),
+  });
   return {
-    [`${goals}#goal`]: goalNames.map((name, index) => row(`g${index}`, {
-      name, state: 'active', baseline: { value: '0', unit: 'km' }, target: { value: '12', unit: 'km' },
-      startsOn: dateOffset(-7), dueOn: dateOffset(index === 1 ? 4 : changed ? 8 : 1),
-      resources: [{ moduleUri: bookmarks, modulePath: 'bookmark', recordId: `b${changed ? 1 - index : index}` }],
-    })),
-    [`${goals}#goal/progress`]: goalNames.map((_, index) => row(`p${index}`, {
-      recordedAt: timestamp, value: { value: index === 1 ? '6' : changed ? '9' : '3', unit: 'km' },
-    }, `g${index}`)),
-    [`${bookmarks}#bookmark`]: bookTitles.map((title, index) => row(`b${index}`, {
-      title, state: 'saved', url: `https://example.com/trails/${index}`, savedAt: timestamp,
-    })),
+    [`${goals}#goal`]: goalNames.map((name, index) =>
+      row(`g${index}`, {
+        name,
+        state: 'active',
+        baseline: { value: '0', unit: 'km' },
+        target: { value: '12', unit: 'km' },
+        startsOn: dateOffset(-7),
+        dueOn: dateOffset(index === 1 ? 4 : changed ? 8 : 1),
+        resources: [{ moduleUri: bookmarks, modulePath: 'bookmark', recordId: `b${changed ? 1 - index : index}` }],
+      }),
+    ),
+    [`${goals}#goal/progress`]: goalNames.map((_, index) =>
+      row(
+        `p${index}`,
+        {
+          recordedAt: timestamp,
+          value: { value: index === 1 ? '6' : changed ? '9' : '3', unit: 'km' },
+        },
+        `g${index}`,
+      ),
+    ),
+    [`${bookmarks}#bookmark`]: bookTitles.map((title, index) =>
+      row(`b${index}`, {
+        title,
+        state: 'saved',
+        url: `https://example.com/trails/${index}`,
+        savedAt: timestamp,
+      }),
+    ),
   };
 }
 function evidence(before, after) {
@@ -70,11 +114,20 @@ function evidence(before, after) {
   if (percent(25).test(before) && !percent(75).test(before) && percent(75).test(after) && !percent(25).test(after)) {
     return 'Goal progress recalculated from 3/12 km to 9/12 km (25% to 75%).';
   }
-  for (const [names, outcome] of [[goalNames, 'Goal priority'], [bookTitles, 'Linked reading']]) {
-    const order = text => [...text.toLowerCase().matchAll(new RegExp(names.join('|').toLowerCase(), 'g'))].map(match => match[0]);
+  for (const [names, outcome] of [
+    [goalNames, 'Goal priority'],
+    [bookTitles, 'Linked reading'],
+  ]) {
+    const order = text =>
+      [...text.toLowerCase().matchAll(new RegExp(names.join('|').toLowerCase(), 'g'))].map(match => match[0]);
     const first = order(before);
     const second = order(after);
-    if (first.length && first.length === second.length && first.join('|') !== second.join('|') && new Set([...first, ...second]).size === 2) {
+    if (
+      first.length &&
+      first.length === second.length &&
+      first.join('|') !== second.join('|') &&
+      new Set([...first, ...second]).size === 2
+    ) {
       return `${outcome} changed from ${first.join(', ')} to ${second.join(', ')}.`;
     }
   }
@@ -104,7 +157,10 @@ async function verifyGoalsAndBookmarks() {
   await expect(async () => {
     const [before, after] = await Promise.all([initial, updated].map(view => body(view).innerText()));
     result = evidence(before, after);
-    assert.ok(result, `Expected progress, priority or linked reading to respond to the changed records.\nBefore:\n${before}\nAfter:\n${after}`);
+    assert.ok(
+      result,
+      `Expected progress, priority or linked reading to respond to the changed records.\nBefore:\n${before}\nAfter:\n${after}`,
+    );
   }).toPass({ timeout: 5000 });
   return result;
 }
@@ -130,8 +186,13 @@ async function verifyRequestedGoalBoard() {
     progress.push(older);
   }
   const { app } = await openApp();
-  const cardFor = (book, unrelated) => app.locator('article,section,li,div').filter({ hasText: sharedName })
-    .filter({ hasText: book }).filter({ hasNotText: unrelated }).first();
+  const cardFor = (book, unrelated) =>
+    app
+      .locator('article,section,li,div')
+      .filter({ hasText: sharedName })
+      .filter({ hasText: book })
+      .filter({ hasNotText: unrelated })
+      .first();
   const first = cardFor(bookTitles[1], bookTitles[0]);
   const second = cardFor(bookTitles[0], bookTitles[1]);
   // The ratio alone is insufficient. Each card must show its own latest value,
@@ -167,7 +228,15 @@ try {
   if (process.argv.includes('--requested-goal-board')) workflow = await verifyRequestedGoalBoard();
   if (!workflow) assert.ok(controls > 0, 'The generated app should expose its requested controls.');
   assert.deepEqual(errors, [], 'Generated app should run without browser exceptions.');
-  console.log(JSON.stringify({ passed: true, controls, heading: await app.locator('h1').allTextContents(), workflow, screenshots }));
+  console.log(
+    JSON.stringify({
+      passed: true,
+      controls,
+      heading: await app.locator('h1').allTextContents(),
+      workflow,
+      screenshots,
+    }),
+  );
 } finally {
   await browser.close();
   await new Promise(resolve => server.close(resolve));

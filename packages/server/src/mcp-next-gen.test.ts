@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,10 +35,6 @@ import { BackgroundJobRunner } from './background-job-runner.js';
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
 const MASTER_KEY = 'mcp-next-gen-test-master-key-32-bytes!!';
-
-function s256(verifier: string): string {
-  return createHash('sha256').update(verifier).digest('base64url');
-}
 
 test('Item 1: temporal validity, stemming/concept clusters, coreContext brief, and RRF conflict preservation', async () => {
   const nowIso = '2026-12-21T16:00:00Z';
@@ -103,15 +99,32 @@ test('Item 1: temporal validity, stemming/concept clusters, coreContext brief, a
 
   // Offline concept clustering connects "weekend dinner plans" -> "Vegetarian, lives in Wynwood"
   const recalled = recallMemoriesDetailed('weekend dinner plans', memories, 6, { nowIso });
-  assert.ok(recalled.memories.some(m => m.id === 'm-diet'), 'concept cluster matches dining/location query');
-  assert.equal(recalled.memories.some(m => m.id === 'm-expired'), false, 'expired memory excluded');
-  assert.equal(recalled.memories.some(m => m.id === 'm-future'), false, 'future memory excluded');
+  assert.ok(
+    recalled.memories.some(m => m.id === 'm-diet'),
+    'concept cluster matches dining/location query',
+  );
+  assert.equal(
+    recalled.memories.some(m => m.id === 'm-expired'),
+    false,
+    'expired memory excluded',
+  );
+  assert.equal(
+    recalled.memories.some(m => m.id === 'm-future'),
+    false,
+    'future memory excluded',
+  );
 
   // Core brief selects constraints/profile/preferences not already returned
   const core = selectCoreMemories(memories, new Set(['m-diet']), 5, { confirmedOnly: true, nowIso });
   assert.ok(core.some(m => m.id === 'm-constraint'));
-  assert.equal(core.some(m => m.id === 'm-diet'), false);
-  assert.equal(core.some(m => m.id === 'm-expired'), false);
+  assert.equal(
+    core.some(m => m.id === 'm-diet'),
+    false,
+  );
+  assert.equal(
+    core.some(m => m.id === 'm-expired'),
+    false,
+  );
 
   // RRF fusion surfaces both conflicting heads when semantic hit touches a conflicted slot
   const fused = fuseRecallRankings([], [{ id: 'm-conflict-a', score: 0.9 }], memories, 5, { nowIso });
@@ -190,7 +203,10 @@ test('Item 1: MemorySemanticIndex caches per owner, isolates owners, evicts on r
     },
   });
   const vecs = await openRouter.embed(['a', 'b']);
-  assert.deepEqual(vecs, [[1, 0], [0, 1]]);
+  assert.deepEqual(vecs, [
+    [1, 0],
+    [0, 1],
+  ]);
 });
 
 test('Item 1: memory_recall returns coreContext & hybrid results; record_search filters since/until/sort and binds cursors', async () => {
@@ -237,9 +253,27 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
       },
     ],
     moduleRecords: [
-      { id: 'ev-1', protocol: EVENTS_URI, path: 'event', data: { title: 'Jan Event', startsAt: '2026-01-10T10:00:00Z' }, updatedAt: '2026-01-01T00:00:00Z' },
-      { id: 'ev-2', protocol: EVENTS_URI, path: 'event', data: { title: 'Jun Event', startsAt: '2026-06-15T10:00:00Z' }, updatedAt: '2026-06-01T00:00:00Z' },
-      { id: 'ev-3', protocol: EVENTS_URI, path: 'event', data: { title: 'Dec Event', startsAt: '2026-12-22T10:00:00Z' }, updatedAt: '2026-12-01T00:00:00Z' },
+      {
+        id: 'ev-1',
+        protocol: EVENTS_URI,
+        path: 'event',
+        data: { title: 'Jan Event', startsAt: '2026-01-10T10:00:00Z' },
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'ev-2',
+        protocol: EVENTS_URI,
+        path: 'event',
+        data: { title: 'Jun Event', startsAt: '2026-06-15T10:00:00Z' },
+        updatedAt: '2026-06-01T00:00:00Z',
+      },
+      {
+        id: 'ev-3',
+        protocol: EVENTS_URI,
+        path: 'event',
+        data: { title: 'Dec Event', startsAt: '2026-12-22T10:00:00Z' },
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
       { id: 'ev-nodate', protocol: EVENTS_URI, path: 'event', data: { title: 'Undated Event' }, updatedAt: '' },
     ],
   });
@@ -269,15 +303,19 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
   };
   assert.ok(recall.memories.some(m => m.id === 'mem-sem'));
   assert.ok(recall.coreContext?.some(m => m.id === 'mem-constraint'));
-  assert.ok(
-    recall.memories.some(m => m.id === 'mem-core') || recall.coreContext?.some(m => m.id === 'mem-core'),
-  );
+  assert.ok(recall.memories.some(m => m.id === 'mem-core') || recall.coreContext?.some(m => m.id === 'mem-core'));
   assert.equal(
     recall.memories.some(m => m.id === 'mem-constraint') && recall.coreContext?.some(m => m.id === 'mem-constraint'),
     false,
   );
-  assert.equal(recall.memories.some(m => m.id === 'mem-exp'), false);
-  assert.equal(recall.coreContext?.some(m => m.id === 'mem-exp'), false);
+  assert.equal(
+    recall.memories.some(m => m.id === 'mem-exp'),
+    false,
+  );
+  assert.equal(
+    recall.coreContext?.some(m => m.id === 'mem-exp'),
+    false,
+  );
 
   const history = (await mcp.callTool('memory_recall', { query: 'quantum', mode: 'history' })) as {
     memories: Array<{ id: string }>;
@@ -291,7 +329,9 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
   assert.equal(parseTemporalBound('2026-02-31T10:00:00Z', 'start').ok, false);
   await assert.rejects(() => mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-02-31' }));
   await assert.rejects(() => mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-02-31T10:00:00Z' }));
-  await assert.rejects(() => mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-12-01', until: '2026-01-01' }));
+  await assert.rejects(() =>
+    mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-12-01', until: '2026-01-01' }),
+  );
 
   // Temporal window filter returns only matching events (never falls back to all rows!)
   const windowed = (await mcp.callTool('record_search', {
@@ -300,7 +340,10 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
     until: '2026-12-31',
     sort: 'recent',
   })) as { records: Array<{ id: string }> };
-  assert.deepEqual(windowed.records.map(r => r.id), ['ev-3', 'ev-2']);
+  assert.deepEqual(
+    windowed.records.map(r => r.id),
+    ['ev-3', 'ev-2'],
+  );
 
   const emptyWindow = (await mcp.callTool('record_search', {
     protocol: EVENTS_URI,
@@ -314,7 +357,10 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
     sort: 'recent',
     limit: 2,
   })) as { records: Array<{ id: string }>; nextCursor?: string };
-  assert.deepEqual(sortedPage1.records.map(r => r.id), ['ev-3', 'ev-2']);
+  assert.deepEqual(
+    sortedPage1.records.map(r => r.id),
+    ['ev-3', 'ev-2'],
+  );
   assert.ok(sortedPage1.nextCursor);
 
   // Cursor rejects reuse with different sort order
@@ -328,7 +374,10 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
     limit: 2,
     cursor: sortedPage1.nextCursor,
   })) as { records: Array<{ id: string }> };
-  assert.deepEqual(sortedPage2.records.map(r => r.id), ['ev-1', 'ev-nodate']);
+  assert.deepEqual(
+    sortedPage2.records.map(r => r.id),
+    ['ev-1', 'ev-nodate'],
+  );
 });
 
 test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitation, and SessionStart coreContext fallback', async () => {
@@ -345,8 +394,10 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
     result: { ok: true },
   }));
   const jobRunner = {
-    register: (kind: Parameters<BackgroundJobRunner['register']>[0], handler: Parameters<BackgroundJobRunner['register']>[1]) =>
-      runner.register(kind, handler),
+    register: (
+      kind: Parameters<BackgroundJobRunner['register']>[0],
+      handler: Parameters<BackgroundJobRunner['register']>[1],
+    ) => runner.register(kind, handler),
     start: () => {},
     tick: () => {},
     cancel: (ownerDid: string, jobId: string) => runner.cancel(ownerDid, jobId),
@@ -355,13 +406,24 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
   const fakeCoordinator = { jobs, jobRunner, close: () => {} } as unknown as CloudCoordinator;
   const app = createApp({
     origin: 'http://127.0.0.1:5173',
-    auth: new InferenceAuth({ managementVerifier: async () => true, audience: ['http://127.0.0.1:5173'], secure: false }),
+    auth: new InferenceAuth({
+      managementVerifier: async () => true,
+      audience: ['http://127.0.0.1:5173'],
+      secure: false,
+    }),
     oauthIssuer: issuer,
     coordinator: fakeCoordinator,
     inference: {
       model: 'fixture',
-      generate: async () => ({ content: '{}', reasoningDetails: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, finishReason: 'stop' }),
-      run: async () => { throw new Error('unused'); },
+      generate: async () => ({
+        content: '{}',
+        reasoningDetails: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      }),
+      run: async () => {
+        throw new Error('unused');
+      },
     },
   });
   const server = app.listen(0, '127.0.0.1');
@@ -434,12 +496,22 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
     // 2. skills/list, skills/get, unknown skill -32602, and skill:// resource read with matching SHA-256
     const skillsList = await statelessPost(tokA, 'skills/list', {});
     assert.equal(skillsList.result?.cacheScope, 'public');
-    const skillEntry = ((skillsList.result?.skills as Array<{ uri: string; frontmatter: { name: string }; resources: Array<{ uri: string; digest: string; size: number }> }>) ?? [])[0]!;
+    const skillEntry = ((skillsList.result?.skills as Array<{
+      uri: string;
+      frontmatter: { name: string };
+      resources: Array<{ uri: string; digest: string; size: number }>;
+    }>) ?? [])[0]!;
     assert.equal(skillEntry.uri, BRIAND_SKILL_URI);
     assert.equal(skillEntry.frontmatter.name, 'briand');
     const skillGet = await statelessPost(tokA, 'skills/get', { uri: BRIAND_SKILL_URI }, {}, BRIAND_SKILL_URI);
     assert.deepEqual(skillGet.result?.skill, skillEntry);
-    const badSkill = await statelessPost(tokA, 'skills/get', { uri: 'skill://briand/missing.md' }, {}, 'skill://briand/missing.md');
+    const badSkill = await statelessPost(
+      tokA,
+      'skills/get',
+      { uri: 'skill://briand/missing.md' },
+      {},
+      'skill://briand/missing.md',
+    );
     assert.equal(badSkill.error?.code, -32602);
     const skillRes = await statelessPost(tokA, 'resources/read', { uri: BRIAND_SKILL_URI }, {}, BRIAND_SKILL_URI);
     assert.equal(skillRes.result?.cacheScope, 'public');
@@ -459,7 +531,13 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
       title: 'Make an events view',
       input: { request: 'Make an events view', modules: [EVENTS_URI] },
       idempotencyKey: 'nextgen-build-1',
-      origin: { channel: 'mcp', actorId: connA.spiffeId, grantGeneration: connA.grantGeneration, lineageGeneration: connA.grantGeneration, grantedScopes: ['apps:manage'] },
+      origin: {
+        channel: 'mcp',
+        actorId: connA.spiffeId,
+        grantGeneration: connA.grantGeneration,
+        lineageGeneration: connA.grantGeneration,
+        grantedScopes: ['apps:manage'],
+      },
     });
     const buildLease = jobs.claim(30_000, ['apps.build'])!;
     assert.equal(buildLease.job.id, buildJob.id);
@@ -471,7 +549,11 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
     );
 
     const taskGot = await statelessPost(tokA, 'tasks/get', { taskId: buildJob.id });
-    const taskObj = taskGot.result?.task as { taskId: string; status: string; inputRequests?: { answer?: { params?: { mode?: string } } } };
+    const taskObj = taskGot.result?.task as {
+      taskId: string;
+      status: string;
+      inputRequests?: { answer?: { params?: { mode?: string } } };
+    };
     assert.equal(taskObj.taskId, buildJob.id);
     assert.equal(taskObj.status, 'input_required');
     assert.equal(taskObj.inputRequests?.answer?.params?.mode, 'form');
@@ -489,7 +571,13 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
       title: 'Save events',
       input: { items: [] },
       idempotencyKey: 'nextgen-perm-1',
-      origin: { channel: 'mcp', actorId: connA.spiffeId, grantGeneration: connA.grantGeneration, lineageGeneration: connA.grantGeneration, grantedScopes: ['module:prepare'] },
+      origin: {
+        channel: 'mcp',
+        actorId: connA.spiffeId,
+        grantGeneration: connA.grantGeneration,
+        lineageGeneration: connA.grantGeneration,
+        grantedScopes: ['module:prepare'],
+      },
     });
     const permLease = jobs.claim(30_000, ['capture.records'])!;
     assert.equal(permLease.job.id, permJob.id);
@@ -499,8 +587,15 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
       { code: 'MODULE_PERMISSION_REQUIRED', message: 'Allow Events write access.' },
       { permissionRequest: { modules: [EVENTS_URI], access: 'write' } },
     );
-    await statelessPost(tokA, 'tasks/update', { taskId: permJob.id, inputResponses: { approve: { action: 'accept' } } });
-    assert.equal(jobs.get(owner, permJob.id).status, 'waiting_permission', 'tasks/update must never approve wallet permissions');
+    await statelessPost(tokA, 'tasks/update', {
+      taskId: permJob.id,
+      inputResponses: { approve: { action: 'accept' } },
+    });
+    assert.equal(
+      jobs.get(owner, permJob.id).status,
+      'waiting_permission',
+      'tasks/update must never approve wallet permissions',
+    );
 
     // tasks/update with form answer advances clarification job back to queued
     const ansRes = await statelessPost(tokA, 'tasks/update', {
@@ -540,7 +635,10 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
     assert.deepEqual(verifyMrtrRequestState('secret-1', signed)?.jobId, 'j-1');
     assert.equal(verifyMrtrRequestState('secret-1', `${signed}x`), undefined);
     assert.equal(verifyMrtrRequestState('other-secret', signed), undefined);
-    assert.equal(buildElicitationInputRequests({ status: 'waiting_configuration', approvalUrl: 'https://briand.app/?job=1' }), undefined);
+    assert.equal(
+      buildElicitationInputRequests({ status: 'waiting_configuration', approvalUrl: 'https://briand.app/?job=1' }),
+      undefined,
+    );
     const reviewWithQuestion = buildElicitationInputRequests({
       status: 'waiting_review',
       question: 'Should not become form',
@@ -580,7 +678,13 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
       title: 'Make a layout view',
       input: { request: 'Make a layout view', modules: [EVENTS_URI] },
       idempotencyKey: 'nextgen-form-mrtr-1',
-      origin: { channel: 'mcp', actorId: connA.spiffeId, grantGeneration: connA.grantGeneration, lineageGeneration: connA.grantGeneration, grantedScopes: ['apps:manage'] },
+      origin: {
+        channel: 'mcp',
+        actorId: connA.spiffeId,
+        grantGeneration: connA.grantGeneration,
+        lineageGeneration: connA.grantGeneration,
+        grantedScopes: ['apps:manage'],
+      },
     });
     const formLease1 = jobs.claim(30_000, ['apps.build'])!;
     assert.equal(formLease1.job.id, formJob.id);
@@ -624,7 +728,10 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
       { elicitation: { form: {} } },
       'job_status',
     );
-    assert.equal((staleFormReply.result?.structuredContent as { staleContinuation?: boolean })?.staleContinuation, true);
+    assert.equal(
+      (staleFormReply.result?.structuredContent as { staleContinuation?: boolean })?.staleContinuation,
+      true,
+    );
     const stillRound2 = jobs.get(owner, formJob.id);
     assert.equal(stillRound2.status, 'waiting_review');
     assert.equal((stillRound2.result as { question?: string } | undefined)?.question, 'Which font?');
@@ -647,8 +754,16 @@ test('Hook SessionStart falls back to coreContext when query-matched memories ar
       coreContext: [{ id: 'core-1', kind: 'constraint', content: 'Always use TypeScript strict mode.' }],
     }),
   };
-  const started = await runLifecycleHook(mockMcp, { event: 'SessionStart', sessionId: 's-core-1' }, { stateStore: store });
+  const started = await runLifecycleHook(
+    mockMcp,
+    { event: 'SessionStart', sessionId: 's-core-1' },
+    { stateStore: store },
+  );
   assert.match(started.injectedContext ?? '', /Always use TypeScript strict mode\./);
-  const prompted = await runLifecycleHook(mockMcp, { event: 'UserPromptSubmit', sessionId: 's-core-1', prompt: 'hi' }, { stateStore: store });
+  const prompted = await runLifecycleHook(
+    mockMcp,
+    { event: 'UserPromptSubmit', sessionId: 's-core-1', prompt: 'hi' },
+    { stateStore: store },
+  );
   assert.equal(prompted.injectedContext, undefined);
 });
