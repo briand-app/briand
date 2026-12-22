@@ -12,7 +12,7 @@ import {
 } from './speech-synthesis.js';
 import { UsageLedger } from './usage-ledger.js';
 import { UsageMeter, withUsageScope } from './usage-meter.js';
-import { validateBackgroundChat } from './background-chat.js';
+import { validateBackgroundChat } from './chat/index.js';
 import { OpenRouterClient } from './inference.js';
 
 function streamFromChunks(chunks: Uint8Array[]): ReadableStream<Uint8Array> {

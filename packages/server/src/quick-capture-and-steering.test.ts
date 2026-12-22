@@ -15,7 +15,7 @@ import type {
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { CaptureService } from './capture-service.js';
-import { BackgroundChatService } from './background-chat.js';
+import { BackgroundChatService } from './chat/index.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import { MicroAppService } from './microapp-service.js';
 import { createBackgroundRouter } from './background-routes.js';

@@ -24,7 +24,7 @@ import { BackgroundDwnStore } from './background-dwn-store.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { ConnectDefinition, PreferencesDefinition, ProfileDefinition } from '@enbox/modules';
 import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
-import { chatModuleDirectory } from './background-chat.js';
+import { chatModuleDirectory } from './chat/index.js';
 import { buildReadOnlyPermissionRequest } from './wallet-oauth/wallet-transactions.js';
 
 test('chat sees the complete catalog in one call within the inference tool budget and requests schemas by path', () => {

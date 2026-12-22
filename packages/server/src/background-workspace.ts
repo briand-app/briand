@@ -63,7 +63,7 @@ import { InferenceError, type InferenceProvider } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import type { MemorySemanticIndex } from './memory-embeddings.js';
-import { BackgroundChatService, validateBackgroundChat } from './background-chat.js';
+import { BackgroundChatService, validateBackgroundChat } from './chat/index.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
 import type { ImageGenerator } from './image-generation.js';
 import type { CodeSandboxRunner } from './code-sandbox.js';
