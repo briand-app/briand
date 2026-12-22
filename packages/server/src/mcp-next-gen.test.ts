@@ -19,7 +19,8 @@ import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { MemorySemanticIndex, OpenRouterEmbeddingProvider, type MemoryEmbeddingProvider } from './memory-embeddings.js';
-import { InMemoryMcpStore, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { BRIAND_SKILL_URI, MCP_SKILLS_EXTENSION } from './mcp/mcp-skills.js';
 import {
   buildElicitationInputRequests,
@@ -27,7 +28,8 @@ import {
   signMrtrRequestState,
   verifyMrtrRequestState,
 } from './mcp/mcp-tasks.js';
-import { InMemoryHookStateStore, runLifecycleHook } from './mcp/hook-adapter.js';
+import { runLifecycleHook } from './mcp/hook-adapter.js';
+import { InMemoryHookStateStore } from './test-support/hook-state-stores.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';

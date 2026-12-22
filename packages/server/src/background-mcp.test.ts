@@ -15,7 +15,8 @@ import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
-import { MemoryMcpServer, InMemoryMcpStore } from './mcp/mcp-server.js';
+import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 
 const until = async (read: () => boolean, message: () => string) => {

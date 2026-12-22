@@ -10,12 +10,12 @@ import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { DelegatedDwnSessionPool } from './mcp/delegated-dwn-store.js';
 import {
-  InMemoryMcpStore,
   MemoryMcpError,
   MemoryMcpServer,
   createDefaultLocalConnectorEntry,
   scrubSecretFields,
 } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import type { PolicyDecision, SafetyChecker } from './safety-classifier.js';
 import { WalletConnectController } from './wallet-oauth/connect-controller.js';

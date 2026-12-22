@@ -8,12 +8,8 @@ import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { computeMemoryRevisionFingerprint, type MemoryRecord } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import {
-  InMemoryMcpStore,
-  MemoryMcpServer,
-  createDefaultLocalConnectorEntry,
-  type MemoryMcpDataStore,
-} from './mcp/mcp-server.js';
+import { MemoryMcpServer, createDefaultLocalConnectorEntry, type MemoryMcpDataStore } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';

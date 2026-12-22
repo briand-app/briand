@@ -21,14 +21,14 @@ import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
 import {
-  FileHookStateStore,
-  InMemoryHookStateStore,
   MAX_INJECTED_CONTEXT_CHARS,
   parseBoundedHookStdin,
   readTranscriptJsonlDelta,
   runLifecycleHook,
 } from './mcp/hook-adapter.js';
-import { InMemoryMcpStore, MEMORY_MCP_TOOLS, MemoryMcpServer } from './mcp/mcp-server.js';
+import { FileHookStateStore, InMemoryHookStateStore } from './test-support/hook-state-stores.js';
+import { MEMORY_MCP_TOOLS, MemoryMcpServer } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   CANONICAL_MCP_TOOL_NAMES,
   getToolSchemaValidator,

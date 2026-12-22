@@ -32,7 +32,8 @@ import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/syn
 import { createApp } from './app.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { InferenceAuth } from './inference-auth.js';
-import { InMemoryMcpStore, MemoryMcpServer } from './mcp/mcp-server.js';
+import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { MCP_TOOL_INPUT_SCHEMAS, validateMcpToolArguments } from './mcp/tool-contracts.js';
 import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { WalletTransactionStore } from './wallet-oauth/wallet-transactions.js';

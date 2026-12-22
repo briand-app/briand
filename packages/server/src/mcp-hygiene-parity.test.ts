@@ -11,7 +11,6 @@ import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { DwnPermissionGrant } from '@enbox/agent';
 import {
   ENBOX_MCP_SERVER_INSTRUCTIONS,
-  InMemoryMcpStore,
   listVisibleMcpTools,
   MCP_RESULT_META,
   MEMORY_MCP_TOOLS,
@@ -19,6 +18,7 @@ import {
   SAVE_CARD_URI,
   createDefaultLocalConnectorEntry,
 } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { resultText } from './mcp/presentation.js';
 import { extractSaveCardScript } from './mcp/save-card.js';
 import { mountRemoteMcpAndOAuthRoutes } from './mcp/remote-mcp-routes.js';

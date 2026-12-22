@@ -12,8 +12,10 @@ import {
   extractUserTextFromTranscriptEntry,
 } from '@briand/shared/memory-extraction-rules';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { InMemoryHookStateStore, readTranscriptJsonlDelta, runLifecycleHook } from './mcp/hook-adapter.js';
-import { InMemoryMcpStore, MemoryMcpServer } from './mcp/mcp-server.js';
+import { readTranscriptJsonlDelta, runLifecycleHook } from './mcp/hook-adapter.js';
+import { InMemoryHookStateStore } from './test-support/hook-state-stores.js';
+import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const execFileAsync = promisify(execFile);
